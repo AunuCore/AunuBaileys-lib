@@ -9,7 +9,7 @@
 // connect + handshake hello counts), never with wall-clock timing.
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { after } from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
 import { decodeNode, encodeNode } from '../dist/esm/kernel/codec/index.js'
@@ -23,6 +23,15 @@ import {
 	generateEd25519KeyPair,
 	generateX25519KeyPair
 } from '../dist/esm/kernel/session/index.js'
+
+// The prewarm job timer is unref'd by design (a scheduled warm-up must
+// not keep a host process alive), so a test that only awaits a prewarm
+// promise can leave the event loop with no ref'd handle — Node 20's
+// runner then cancels the pending tests ('Promise resolution is still
+// pending but the event loop has already resolved'). Keep one ref'd
+// handle for the life of this file; the library timer stays unref'd.
+const keepAlive = setInterval(() => {}, 20)
+after(() => clearInterval(keepAlive))
 
 const FAR_FUTURE = 4_102_444_800
 
