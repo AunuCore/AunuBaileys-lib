@@ -1,0 +1,1 @@
+{"version":3,"file":"node.d.ts","sourceRoot":"","sources":["../../../../src/kernel/codec/node.ts"],"names":[],"mappings":"AAAA,wCAAwC;AACxC,MAAM,WAAW,UAAU;IAC1B,GAAG,EAAE,MAAM,CAAA;IACX,KAAK,EAAE,MAAM,CAAC,MAAM,EAAE,MAAM,CAAC,CAAA;IAC7B,OAAO,CAAC,EAAE,MAAM,GAAG,UAAU,GAAG,UAAU,EAAE,CAAA;CAC5C"}

@@ -1,0 +1,142 @@
+import type { TypedBus } from '../bus/bus.js';
+import type { SessionPort } from '../client/client.js';
+import type { ServiceEventMap } from './events-config.js';
+import type { DomainService } from './host.js';
+export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video';
+export interface MediaFetchResponse {
+    ok: boolean;
+    status: number;
+    json(): Promise<unknown>;
+    arrayBuffer(): Promise<ArrayBuffer>;
+    /**
+     * Streaming body when the fetch implementation provides one.
+     * downloadMedia reads through it in bounded chunks so a hostile
+     * response cannot grow the process without limit; fetches without
+     * a body fall back to arrayBuffer() with a post-hoc length check.
+     */
+    body?: ReadableStream<Uint8Array> | null;
+}
+export type MediaFetch = (url: string, init: {
+    method: string;
+    headers?: Record<string, string>;
+    body?: Uint8Array;
+    signal?: AbortSignal;
+}) => Promise<MediaFetchResponse>;
+export interface MediaServiceOptions {
+    fetch?: MediaFetch;
+    now?: () => number;
+    /** Max downloaded media bytes; defaults to 256 MiB. The server-advertised per-host limit applies when smaller. */
+    maxDownloadBytes?: number;
+    /** Bound on each media HTTP fetch in ms; defaults to 120000. A fetch that exceeds it fails with 'service/media-timeout'. */
+    timeoutMs?: number;
+    /** Extra upload hosts tried before the server-provided ones. Invalid entries are ignored. */
+    customUploadHosts?: string[];
+}
+export interface MediaConnInfo {
+    hosts: {
+        hostname: string;
+        maxContentLengthBytes?: number;
+    }[];
+    auth: string;
+    ttlSeconds: number;
+    fetchedAt: number;
+}
+export interface UploadResult {
+    directPath: string;
+    url: string;
+    mediaKey: Uint8Array;
+    fileSha256: Uint8Array;
+    fileEncSha256: Uint8Array;
+}
+export interface DownloadRequest {
+    url?: string;
+    directPath?: string;
+    mediaKey: Uint8Array;
+    mediaType: MediaType;
+    mediaHost?: string;
+}
+export declare class MediaService implements DomainService {
+    private readonly port;
+    private readonly bus?;
+    readonly name = "media";
+    private readonly iq;
+    private readonly fetchFn;
+    private readonly now;
+    private readonly maxDownloadBytes;
+    private readonly timeoutMs;
+    private readonly customUploadHosts;
+    private cachedConn;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: MediaServiceOptions);
+    start(): void;
+    dispose(): void;
+    /**
+     * One fetch bounded by the configured timeout. The timeout covers
+     * the whole exchange, not just time-to-headers: the timer stays
+     * armed until the caller finishes reading the body and calls
+     * `finish()` — a host that sends headers and then stalls the body
+     * still trips the timeout (HB-530 addendum). An abort-driven
+     * rejection is translated into the stable
+     * 'service/media-timeout' code so callers never have to recognise
+     * a platform AbortError. Any other failure passes through
+     * unchanged, with the timer cleared.
+     */
+    private fetchWithTimeout;
+    /**
+     * Await one body-phase operation under the same timeout that
+     * bounded the fetch: when the abort fires first, the wait rejects
+     * with 'service/media-timeout' even if the underlying promise
+     * (a stalled stream read, a never-settling json()) never settles
+     * on its own. The underlying operation is left to settle or hang
+     * on its own; its late rejection is swallowed by the race, never
+     * an orphaned rejection.
+     */
+    private bodyWithTimeout;
+    /** Upload hosts in attempt order: caller-supplied hosts first, then the server-advertised ones, deduplicated. */
+    private uploadHostnames;
+    refreshMediaConn(force?: boolean): Promise<MediaConnInfo>;
+    /**
+     * The size limit one upload host advertised for itself, when it
+     * advertised a usable one. Caller-supplied hosts carry no
+     * advertised limit and are never size-skipped.
+     */
+    private uploadLimitFor;
+    uploadMedia(bytes: Uint8Array, options: {
+        mediaType: MediaType;
+        mediaKey?: Uint8Array;
+    }): Promise<UploadResult>;
+    downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
+    /** One download attempt against one resolved url. */
+    private fetchDownload;
+    /**
+     * Download a directPath with the same failover discipline as the
+     * upload loop (HB-552): the media connection is consulted (and
+     * refreshed when stale) instead of trusting whatever host a
+     * possibly-stale cache holds, a failed host force-refreshes the
+     * connection, and the next untried host is attempted under the
+     * shared attempt budget. Only fetch-level failures fail over — a
+     * blob that arrived but is oversize, fails its MAC, or fails to
+     * decrypt is a property of the blob, not of the host, so those
+     * errors propagate immediately.
+     */
+    private downloadWithFailover;
+    /**
+     * Resolve the fetch URL for a download request. Both inputs are
+     * peer-controlled, so neither is trusted verbatim: the url path
+     * must be https on an allowlisted host, and a caller-supplied
+     * mediaHost that fails the allowlist falls back to the default
+     * host instead of being fetched. The cached connection host comes
+     * from the server, so it is trusted as-is.
+     */
+    private resolveDownloadUrl;
+    /** The download cap: the configured bound, tightened by the server-advertised per-host limit when present. */
+    private downloadLimitBytes;
+    /**
+     * Read a download body without letting it grow past the cap. A
+     * streaming body is consumed chunk by chunk and aborted the moment
+     * the cap is crossed; without a stream the whole buffer is checked
+     * after the fact (the fallback only serves fetch implementations
+     * that cannot stream).
+     */
+    private readBoundedBody;
+}
+//# sourceMappingURL=media.d.ts.map

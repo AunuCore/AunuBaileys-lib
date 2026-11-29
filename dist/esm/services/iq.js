@@ -1,0 +1,202 @@
+// IQ transport helper shared by the L5 domain services.
+//
+// Every domain method in this layer is built on one pattern: build an
+// iq stanza, hand it to SessionPort.query (the facade fills the id and
+// matches the response), then parse the response defensively. Two
+// invariants live here so no domain re-implements them badly:
+//
+// - a response stanza of type "error" (or carrying an <error> child)
+//   always becomes a KernelError with code 'iq/error' that carries the
+//   stanza's own code/text — never a fabricated success;
+// - an empty or wrongly-shaped response is a structured error, never
+//   an empty result dressed up as success.
+import { KernelError } from '../kernel/errors.js';
+/** The server JID most iq namespaces are addressed to (wire fact). */
+export const SERVER_JID = 's.whatsapp.net';
+/** The group server JID used by group-level iq addressing (wire fact). */
+export const GROUP_SERVER_JID = '@g.us';
+// ---- guarded node access ---------------------------------------------------
+/** Children of a node, or an empty list when the node carries none. */
+export const childrenOf = (node) => {
+    if (!node || !Array.isArray(node.content)) {
+        return [];
+    }
+    return node.content.filter((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
+};
+/** First child with the given tag, guarded. */
+export const childOf = (node, tag) => {
+    return childrenOf(node).find((entry) => entry.tag === tag);
+};
+/** All children with the given tag, guarded. */
+export const childrenNamed = (node, tag) => {
+    return childrenOf(node).filter((entry) => entry.tag === tag);
+};
+/** Text payload of a node: string content, or UTF-8 decoded bytes. */
+export const textOf = (node) => {
+    if (!node) {
+        return undefined;
+    }
+    if (typeof node.content === 'string') {
+        return node.content;
+    }
+    if (node.content instanceof Uint8Array) {
+        return new TextDecoder().decode(node.content);
+    }
+    return undefined;
+};
+/** Text payload of the first child with the given tag. */
+export const childText = (node, tag) => {
+    return textOf(childOf(node, tag));
+};
+/** A string attribute, or undefined when absent/not a string. */
+export const attrOf = (node, name) => {
+    const value = node?.attrs?.[name];
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+};
+/**
+ * Sanitise a wire number: non-finite or out-of-range input collapses to
+ * the fallback instead of leaking NaN/Infinity downstream.
+ */
+export const sanitizeInt = (value, fallback, min = 0, max = Number.MAX_SAFE_INTEGER) => {
+    const num = typeof value === 'string' ? Number(value) : typeof value === 'number' ? value : NaN;
+    if (!Number.isFinite(num)) {
+        return fallback;
+    }
+    return Math.min(max, Math.max(min, Math.trunc(num)));
+};
+/** Sanitise a caller-supplied count/limit into a bounded positive int. */
+export const sanitizeLimit = (value, fallback, max) => {
+    if (value === undefined || !Number.isFinite(value)) {
+        return fallback;
+    }
+    return Math.min(max, Math.max(1, Math.trunc(value)));
+};
+/** Extract the <error> child of a stanza, if it carries one. */
+export const stanzaErrorOf = (node) => {
+    if (!node) {
+        return undefined;
+    }
+    const errorNode = childOf(node, 'error');
+    if (!errorNode && node.attrs?.type !== 'error') {
+        return undefined;
+    }
+    const source = errorNode ?? node;
+    const info = {};
+    const code = attrOf(source, 'code');
+    if (code !== undefined) {
+        info.code = code;
+    }
+    const text = attrOf(source, 'text');
+    if (text !== undefined) {
+        info.text = text;
+    }
+    return info;
+};
+/** Throw the structured 'iq/error' for a stanza, when it is an error stanza. */
+export const assertIqOk = (node, operation) => {
+    const info = stanzaErrorOf(node);
+    if (info) {
+        throw new KernelError('iq/error', `${operation} failed on the server${info.text ? `: ${info.text}` : ''}`, {
+            operation,
+            ...(info.code !== undefined ? { stanzaCode: info.code } : {}),
+            ...(info.text !== undefined ? { stanzaText: info.text } : {})
+        });
+    }
+};
+/** A response that is missing or not an iq stanza is a structured failure. */
+export const requireIqResult = (node, operation) => {
+    if (!node || typeof node !== 'object' || node.tag !== 'iq') {
+        throw new KernelError('iq/invalid-response', `${operation} received no usable iq response`, { operation });
+    }
+    assertIqOk(node, operation);
+    return node;
+};
+export class IqClient {
+    port;
+    constructor(port) {
+        this.port = port;
+    }
+    /** Build one iq stanza, send it through the port, and validate the reply. */
+    async queryIq(request) {
+        const content = [];
+        if (request.children) {
+            content.push(...request.children);
+        }
+        else if (request.child) {
+            content.push(request.child);
+        }
+        const node = {
+            tag: 'iq',
+            attrs: {
+                to: request.to,
+                type: request.type,
+                xmlns: request.xmlns,
+                ...(request.extraAttrs ?? {})
+            },
+            ...(content.length > 0 ? { content } : {})
+        };
+        const result = await this.port.query(node, request.timeoutMs);
+        return requireIqResult(result, `${request.xmlns}:${request.type}`);
+    }
+    /**
+     * Mex-style query: an iq to the server in the 'w:mex' namespace whose
+     * <query> child carries a JSON { variables } body keyed by query_id;
+     * the reply's <result> child is a JSON envelope { data, errors? } and
+     * the payload lives under data[dataPath]. Any deviation — GraphQL
+     * errors, non-JSON body, missing data path — is a structured error.
+     */
+    async queryMex(variables, queryId, dataPath) {
+        const result = await this.port.query({
+            tag: 'iq',
+            attrs: { type: 'get', to: SERVER_JID, xmlns: 'w:mex' },
+            content: [
+                {
+                    tag: 'query',
+                    attrs: { query_id: queryId },
+                    content: new TextEncoder().encode(JSON.stringify({ variables }))
+                }
+            ]
+        });
+        requireIqResult(result, 'w:mex');
+        const resultChild = childOf(result, 'result');
+        const raw = textOf(resultChild);
+        if (raw === undefined || raw.length === 0) {
+            throw new KernelError('service/invalid-response', 'mex response carried no result body', { dataPath });
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            throw new KernelError('service/invalid-response', 'mex response body was not valid JSON', { dataPath });
+        }
+        if (!parsed || typeof parsed !== 'object') {
+            throw new KernelError('service/invalid-response', 'mex response body was not an object', { dataPath });
+        }
+        const envelope = parsed;
+        if (Array.isArray(envelope.errors) && envelope.errors.length > 0) {
+            const first = envelope.errors[0];
+            const message = first && typeof first === 'object' && typeof first.message === 'string'
+                ? first.message
+                : 'unknown mex error';
+            throw new KernelError('iq/error', `mex query failed: ${message}`, { dataPath, queryId });
+        }
+        if (!envelope.data || typeof envelope.data !== 'object') {
+            throw new KernelError('service/invalid-response', 'mex response carried no data object', { dataPath });
+        }
+        const payload = envelope.data[dataPath];
+        if (payload === undefined) {
+            throw new KernelError('service/invalid-response', `mex response had no payload at "${dataPath}"`, { dataPath });
+        }
+        return payload;
+    }
+}
+/** Build a structured unsupported error for an out-of-scope surface. */
+export const unsupportedError = (family, method, reason) => {
+    return new KernelError('service/unsupported', `${family}.${method} is not supported by this session layer: ${reason}`, {
+        family,
+        method,
+        reason
+    });
+};
+//# sourceMappingURL=iq.js.map

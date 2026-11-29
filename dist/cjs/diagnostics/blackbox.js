@@ -1,0 +1,413 @@
+"use strict";
+// BlackBox flight recorder: a bounded, redacting, in-memory diagnostic
+// recorder that attaches to typed buses from the outside.
+//
+// Budget (spec/resource-budget.md, row "Perekam sesi (BlackBox)"): the
+// recording lives in memory as a rolling ring of at most 2.000 entries
+// or 32 MiB of estimated bytes, whichever is hit first. The oldest
+// entries are evicted first and every eviction is counted, so a full
+// recorder is observable through stats() instead of silently dropping
+// history. This module owns no timers; dispose() removes every bus
+// subscription it made and empties the ring.
+//
+// Redaction is the core contract. Entries store metadata only: a
+// timestamp, a category, an event name, and the SHAPE of the payload
+// (field names plus value types). Payload values are never stored.
+// On top of that, any field whose name marks it as key material, a
+// secret, a credential, or a pairing challenge has its shape entry
+// replaced by the REDACTED marker, and message-bearing fields are
+// recorded only as a coarse type (with an element count for arrays) —
+// their inner fields are never walked.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.BlackBoxRecorder = exports.BLACKBOX_REDACTED = exports.BLACKBOX_MAX_BYTES = exports.BLACKBOX_MAX_ENTRIES = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+const events_config_js_1 = require("../services/events-config.js");
+/** Hard caps from the resource budget; host options may only lower them. */
+exports.BLACKBOX_MAX_ENTRIES = 2000;
+exports.BLACKBOX_MAX_BYTES = 32 * 1024 * 1024;
+/** Marker stored in place of the shape of a redacted field. */
+exports.BLACKBOX_REDACTED = '[redacted]';
+// Field-name fragments (lowercase, alphanumeric only) that mark a field
+// as sensitive wherever it appears. Matching is by substring on the
+// normalized name, so compound names are caught as well.
+const SENSITIVE_FRAGMENTS = [
+    'key',
+    'secret',
+    'token',
+    'private',
+    'adv',
+    'password',
+    'passwd',
+    'credential',
+    'creds',
+    'auth',
+    'signature',
+    'nonce',
+    'seed',
+    'pairingcode',
+    'qr',
+    'cert',
+    'pin',
+    'otp'
+];
+// Field-name fragments whose values carry message content. These are
+// recorded as a coarse type only; the walker never descends into them,
+// so no inner field name or content of a message can reach an entry.
+const CONTENT_FRAGMENTS = ['message', 'messages', 'content', 'text', 'body', 'caption', 'conversation', 'payload'];
+// Per-event extra sensitive fields: the challenge value hides behind a
+// generic field name, so the event name decides the redaction.
+const EVENT_SENSITIVE_FIELDS = {
+    qr: ['value'],
+    pairingCode: ['code']
+};
+const MAX_SHAPE_DEPTH = 3;
+const MAX_STANZA_DEPTH = 64;
+const ENTRY_OVERHEAD_BYTES = 48;
+const normalizeFieldName = (name) => {
+    return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+};
+const isSensitiveField = (field, event) => {
+    const normalized = normalizeFieldName(field);
+    if (SENSITIVE_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+        return true;
+    }
+    const extras = EVENT_SENSITIVE_FIELDS[event];
+    return extras !== undefined && extras.includes(field);
+};
+const isContentField = (field) => {
+    const normalized = normalizeFieldName(field);
+    return CONTENT_FRAGMENTS.some((fragment) => normalized.includes(fragment));
+};
+const isPlainObject = (value) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return false;
+    }
+    if (value instanceof Uint8Array || value instanceof Date) {
+        return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+};
+const describeType = (value) => {
+    if (value === null) {
+        return 'null';
+    }
+    if (Array.isArray(value)) {
+        return `array(len=${value.length})`;
+    }
+    if (value instanceof Uint8Array) {
+        return `bytes(len=${value.length})`;
+    }
+    if (value instanceof Date) {
+        return 'date';
+    }
+    if (typeof value === 'object') {
+        return `object(keys=${Object.keys(value).length})`;
+    }
+    return typeof value;
+};
+const buildShape = (payload, event) => {
+    const shape = {};
+    const redactedFields = [];
+    const visit = (path, field, value, depth) => {
+        if (isSensitiveField(field, event)) {
+            shape[path] = exports.BLACKBOX_REDACTED;
+            redactedFields.push(path);
+            return;
+        }
+        if (isContentField(field)) {
+            shape[path] = describeType(value);
+            return;
+        }
+        if (isPlainObject(value) && depth < MAX_SHAPE_DEPTH) {
+            shape[path] = describeType(value);
+            for (const [childField, childValue] of Object.entries(value)) {
+                visit(`${path}.${childField}`, childField, childValue, depth + 1);
+            }
+            return;
+        }
+        shape[path] = describeType(value);
+    };
+    if (isPlainObject(payload)) {
+        for (const [field, value] of Object.entries(payload)) {
+            visit(field, field, value, 1);
+        }
+    }
+    else if (payload !== undefined) {
+        // A scalar or array payload has no fields to name; if the event
+        // itself is a challenge channel, even its type stays hidden.
+        const eventSensitive = EVENT_SENSITIVE_FIELDS[event] !== undefined || isSensitiveField(event, event);
+        if (eventSensitive && (typeof payload === 'string' || payload instanceof Uint8Array)) {
+            shape['$payload'] = exports.BLACKBOX_REDACTED;
+            redactedFields.push('$payload');
+        }
+        else {
+            shape['$payload'] = describeType(payload);
+        }
+    }
+    return { shape, redactedFields };
+};
+/** Byte estimator for stanza summaries: counts lengths only, retains nothing. */
+const estimateStanzaBytes = (node, depth) => {
+    if (depth > MAX_STANZA_DEPTH || node === null || node === undefined) {
+        return 0;
+    }
+    if (typeof node === 'string') {
+        return node.length;
+    }
+    if (node instanceof Uint8Array) {
+        return node.length;
+    }
+    if (Array.isArray(node)) {
+        let total = 0;
+        for (const child of node) {
+            total += estimateStanzaBytes(child, depth + 1);
+        }
+        return total;
+    }
+    if (typeof node === 'object') {
+        let total = 0;
+        for (const [field, value] of Object.entries(node)) {
+            total += field.length + estimateStanzaBytes(value, depth + 1);
+        }
+        return total;
+    }
+    return 8;
+};
+const sanitizeLimit = (value, fallback, cap, code, label) => {
+    if (value === undefined) {
+        return fallback;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new errors_js_1.ConfigError(code, `BlackBoxRecorder ${label} must be a finite number, got ${String(value)}`);
+    }
+    const truncated = Math.trunc(value);
+    if (truncated < 1) {
+        throw new errors_js_1.ConfigError(code, `BlackBoxRecorder ${label} must be at least 1, got ${truncated}`);
+    }
+    return Math.min(truncated, cap);
+};
+const copyEntry = (entry) => {
+    return {
+        ...entry,
+        shape: { ...entry.shape },
+        redactedFields: [...entry.redactedFields],
+        ...(entry.stanza ? { stanza: { ...entry.stanza } } : {})
+    };
+};
+/**
+ * The recorder itself. All state lives on the instance; attaching the
+ * same recorder to several buses is supported, and dispose() detaches
+ * it from every one of them.
+ */
+class BlackBoxRecorder {
+    maxEntries;
+    maxBytes;
+    now;
+    ring = [];
+    detachments = new Set();
+    estimatedBytes = 0;
+    seq = 0;
+    recordedCount = 0;
+    evictedCount = 0;
+    droppedCount = 0;
+    redactedCount = 0;
+    disposed = false;
+    constructor(options = {}) {
+        if (!options || typeof options !== 'object') {
+            throw new errors_js_1.ConfigError('invalid-options', 'BlackBoxRecorder options must be an object');
+        }
+        this.maxEntries = sanitizeLimit(options.maxEntries, exports.BLACKBOX_MAX_ENTRIES, exports.BLACKBOX_MAX_ENTRIES, 'invalid-max-entries', 'maxEntries');
+        this.maxBytes = sanitizeLimit(options.maxBytes, exports.BLACKBOX_MAX_BYTES, exports.BLACKBOX_MAX_BYTES, 'invalid-max-bytes', 'maxBytes');
+        if (options.now !== undefined && typeof options.now !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-clock', 'BlackBoxRecorder now must be a function returning milliseconds');
+        }
+        this.now = options.now ?? Date.now;
+    }
+    get isDisposed() {
+        return this.disposed;
+    }
+    get size() {
+        return this.ring.length;
+    }
+    /**
+     * Attach to any typed bus for the named events. Returns an
+     * idempotent detach function; dispose() also detaches everything.
+     */
+    attach(bus, options) {
+        if (this.disposed) {
+            throw new errors_js_1.KernelError('diagnostics/disposed', 'cannot attach a disposed BlackBoxRecorder');
+        }
+        if (!bus || typeof bus.on !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-bus', 'BlackBoxRecorder.attach requires a typed bus');
+        }
+        if (!options || !Array.isArray(options.events) || options.events.length === 0) {
+            throw new errors_js_1.ConfigError('invalid-events', 'BlackBoxRecorder.attach requires a non-empty events list');
+        }
+        const category = options.category ?? 'generic';
+        const offs = [];
+        for (const event of options.events) {
+            if (typeof event !== 'string' || event.length === 0) {
+                throw new errors_js_1.ConfigError('invalid-events', 'BlackBoxRecorder.attach event names must be non-empty strings');
+            }
+            const eventName = event;
+            offs.push(bus.on(event, (payload) => {
+                this.record(category, eventName, payload);
+            }));
+        }
+        let detached = false;
+        const detach = () => {
+            if (detached) {
+                return;
+            }
+            detached = true;
+            this.detachments.delete(detach);
+            for (const off of offs) {
+                off();
+            }
+        };
+        this.detachments.add(detach);
+        return detach;
+    }
+    /** Attach to a client facade bus: session, pairing, and transport lifecycle events. */
+    attachClientEvents(bus) {
+        const detaches = [
+            this.attach(bus, { events: ['connection', 'close'], category: 'client' }),
+            this.attach(bus, { events: ['pairingState', 'qr', 'pairingCode'], category: 'pairing' }),
+            this.attach(bus, { events: ['creds', 'prekeys.upload'], category: 'session' })
+        ];
+        let detached = false;
+        return () => {
+            if (detached) {
+                return;
+            }
+            detached = true;
+            for (const detach of detaches) {
+                detach();
+            }
+        };
+    }
+    /** Attach to a service-layer bus for every known service event name. */
+    attachServiceEvents(bus) {
+        return this.attach(bus, { events: [...events_config_js_1.SERVICE_EVENT_NAMES], category: 'service' });
+    }
+    /** Record one event payload directly. Returns the stored entry copy, or undefined when the entry was dropped. */
+    record(category, event, payload) {
+        if (typeof event !== 'string' || event.length === 0) {
+            throw new errors_js_1.ConfigError('invalid-event', 'BlackBoxRecorder.record requires a non-empty event name');
+        }
+        const { shape, redactedFields } = buildShape(payload, event);
+        return this.store(category, event, shape, redactedFields, undefined);
+    }
+    /**
+     * Record one stanza by summary only: tag, child count, and an
+     * estimated byte length. The stanza content itself is never walked
+     * for shape and never stored.
+     */
+    recordStanza(node) {
+        if (!isPlainObject(node) || typeof node.tag !== 'string' || node.tag.length === 0) {
+            throw new errors_js_1.KernelError('diagnostics/bad-stanza', 'recordStanza requires a stanza object with a non-empty tag');
+        }
+        const content = node.content;
+        const childCount = Array.isArray(content) ? content.length : content === undefined ? 0 : 1;
+        const stanza = { tag: node.tag, childCount, byteLength: estimateStanzaBytes(node, 0) };
+        const shape = { tag: 'string', childCount: 'number', byteLength: 'number' };
+        return this.store('stanza', node.tag, shape, [], stanza);
+    }
+    /** Bounded copy of the current ring, oldest first. Safe to share: it holds metadata only. */
+    entries() {
+        return this.ring.map(copyEntry);
+    }
+    /** Host inspection point: a bounded entries copy plus the counters. */
+    snapshot() {
+        return { entries: this.entries(), stats: this.stats() };
+    }
+    stats() {
+        return {
+            entries: this.ring.length,
+            recorded: this.recordedCount,
+            evicted: this.evictedCount,
+            dropped: this.droppedCount,
+            redactedFieldCount: this.redactedCount,
+            estimatedBytes: this.estimatedBytes,
+            maxEntries: this.maxEntries,
+            maxBytes: this.maxBytes,
+            attachments: this.detachments.size,
+            disposed: this.disposed
+        };
+    }
+    /** Empty the ring without detaching; counters keep accumulating so the loss stays observable. */
+    clear() {
+        this.ring.length = 0;
+        this.estimatedBytes = 0;
+    }
+    /**
+     * Detach from every bus and empty the ring. Idempotent. Afterwards
+     * record() counts drops instead of storing, and attach() throws a
+     * structured error.
+     */
+    dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        for (const detach of [...this.detachments]) {
+            try {
+                detach();
+            }
+            catch {
+                // One failing detach must not strand the remaining ones.
+            }
+        }
+        this.detachments.clear();
+        this.clear();
+    }
+    store(category, event, shape, redactedFields, stanza) {
+        if (this.disposed) {
+            this.droppedCount += 1;
+            return undefined;
+        }
+        let byteEstimate = ENTRY_OVERHEAD_BYTES + category.length + event.length;
+        for (const [field, descriptor] of Object.entries(shape)) {
+            byteEstimate += field.length + descriptor.length;
+        }
+        for (const field of redactedFields) {
+            byteEstimate += field.length;
+        }
+        if (stanza) {
+            byteEstimate += stanza.tag.length + 16;
+        }
+        if (byteEstimate > this.maxBytes) {
+            // A single entry that can never fit is dropped whole and
+            // counted; truncating its shape would corrupt the record.
+            this.droppedCount += 1;
+            return undefined;
+        }
+        while (this.ring.length >= this.maxEntries || this.estimatedBytes + byteEstimate > this.maxBytes) {
+            const evicted = this.ring.shift();
+            if (!evicted) {
+                break;
+            }
+            this.estimatedBytes -= evicted.byteEstimate;
+            this.evictedCount += 1;
+        }
+        const rawNow = this.now();
+        const entry = {
+            seq: ++this.seq,
+            timestamp: Number.isFinite(rawNow) ? Math.trunc(rawNow) : 0,
+            category,
+            event,
+            shape,
+            redactedFields,
+            byteEstimate,
+            ...(stanza ? { stanza } : {})
+        };
+        this.ring.push(entry);
+        this.estimatedBytes += byteEstimate;
+        this.recordedCount += 1;
+        this.redactedCount += redactedFields.length;
+        return copyEntry(entry);
+    }
+}
+exports.BlackBoxRecorder = BlackBoxRecorder;
+//# sourceMappingURL=blackbox.js.map

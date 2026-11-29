@@ -1,0 +1,282 @@
+// Media download readiness classifier (D-1475-B).
+//
+// A pure inspection helper: given a message in either of the shapes
+// this tree already uses — the wire-shaped message object (media
+// under `imageMessage` / `videoMessage` / …, wrappers under
+// `viewOnceMessage` / `ephemeralMessage` / …) or the parsed shape
+// produced by the message reader (content under `content`, media
+// fields directly on the content entry) — it unwraps the wrapper
+// chain and reports whether a media download can actually be
+// attempted: a media node is present, it carries a media key, and it
+// carries a location to fetch from (a direct path or a url). A
+// location message needs no download and is ready on its own.
+//
+// The classifier performs no I/O, never throws on malformed input,
+// and bounds its work: at most 16 wrapper layers are unwrapped and a
+// visited set stops wrapper cycles, so hostile or corrupt message
+// graphs terminate with an 'unavailable' verdict instead of hanging.
+
+import type { MediaType } from './media.js'
+
+export interface InspectedMedia {
+	mediaKey?: Uint8Array
+	directPath?: string
+	url?: string
+	mimetype?: string
+	fileSha256?: Uint8Array
+	fileEncSha256?: Uint8Array
+	fileLength?: number
+}
+
+export interface InspectedLocation {
+	degreesLatitude: number
+	degreesLongitude: number
+}
+
+export type MediaDownloadUnavailableReason =
+	| 'message-absent'
+	| 'view-once-unavailable'
+	| 'missing-media'
+	| 'missing-media-key'
+	| 'missing-media-location'
+	| 'wrapper-cycle'
+	| 'wrapper-too-deep'
+
+export interface MediaDownloadInspection {
+	status: 'ready' | 'unavailable'
+	reason: 'ready' | MediaDownloadUnavailableReason
+	/** True when any layer of the wrapper chain marks the message view-once. */
+	viewOnce: boolean
+	/** Wrapper field names traversed, outermost first. */
+	wrappers: string[]
+	mediaType?: MediaType
+	media?: InspectedMedia
+	location?: InspectedLocation
+}
+
+const MAX_UNWRAP_DEPTH = 16
+
+const WRAPPER_KEYS = [
+	'deviceSentMessage',
+	'ephemeralMessage',
+	'documentWithCaptionMessage',
+	'viewOnceMessage',
+	'viewOnceMessageV2',
+	'viewOnceMessageV2Extension',
+	'editedMessage',
+	'associatedChildMessage'
+] as const
+
+const VIEW_ONCE_WRAPPERS: ReadonlySet<string> = new Set(['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'])
+
+const MEDIA_KEYS: readonly (readonly [string, MediaType])[] = [
+	['imageMessage', 'image'],
+	['videoMessage', 'video'],
+	['audioMessage', 'audio'],
+	['documentMessage', 'document'],
+	['stickerMessage', 'sticker'],
+	['image', 'image'],
+	['video', 'video'],
+	['audio', 'audio'],
+	['document', 'document'],
+	['sticker', 'sticker']
+]
+
+const LOCATION_KEYS = ['locationMessage', 'liveLocationMessage', 'location'] as const
+
+const VIEW_ONCE_STUB_PATTERN = /view[_ -]?once[_ -]?unavailable/i
+const ABSENT_STUB_PATTERN = /message absent from node/i
+
+type RecordLike = Record<string, unknown>
+
+const isRecord = (value: unknown): value is RecordLike =>
+	typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array)
+
+const nonEmptyString = (value: unknown): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined)
+
+const finiteNumber = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+
+/** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
+const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefined => {
+	const raw = node['messageStubParameters']
+	const params: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : []
+	for (const param of params) {
+		if (typeof param !== 'string') {
+			continue
+		}
+
+		if (VIEW_ONCE_STUB_PATTERN.test(param)) {
+			return 'view-once-unavailable'
+		}
+
+		if (ABSENT_STUB_PATTERN.test(param)) {
+			return 'message-absent'
+		}
+	}
+
+	return undefined
+}
+
+const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike } | undefined => {
+	for (const [key, mediaType] of MEDIA_KEYS) {
+		const value = node[key]
+		if (isRecord(value)) {
+			return { mediaType, record: value }
+		}
+	}
+
+	return undefined
+}
+
+const findLocation = (node: RecordLike): InspectedLocation | undefined => {
+	for (const key of LOCATION_KEYS) {
+		const value = node[key]
+		if (!isRecord(value)) {
+			continue
+		}
+
+		const latitude = finiteNumber(value['degreesLatitude'] ?? value['latitude'])
+		const longitude = finiteNumber(value['degreesLongitude'] ?? value['longitude'])
+		if (latitude !== undefined && longitude !== undefined) {
+			return { degreesLatitude: latitude, degreesLongitude: longitude }
+		}
+	}
+
+	return undefined
+}
+
+const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: boolean; hasLocation: boolean } => {
+	const media: InspectedMedia = {}
+	const key = record['mediaKey']
+	const hasKey = (key instanceof Uint8Array && key.byteLength > 0) || nonEmptyString(key) !== undefined
+	if (key instanceof Uint8Array && key.byteLength > 0) {
+		media.mediaKey = key
+	}
+
+	const directPath = nonEmptyString(record['directPath'])
+	if (directPath !== undefined) {
+		media.directPath = directPath
+	}
+
+	const url = nonEmptyString(record['url'])
+	if (url !== undefined) {
+		media.url = url
+	}
+
+	const mimetype = nonEmptyString(record['mimetype'])
+	if (mimetype !== undefined) {
+		media.mimetype = mimetype
+	}
+
+	if (record['fileSha256'] instanceof Uint8Array) {
+		media.fileSha256 = record['fileSha256']
+	}
+
+	if (record['fileEncSha256'] instanceof Uint8Array) {
+		media.fileEncSha256 = record['fileEncSha256']
+	}
+
+	const fileLength = finiteNumber(record['fileLength'])
+	if (fileLength !== undefined && fileLength >= 0) {
+		media.fileLength = Math.trunc(fileLength)
+	}
+
+	return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined }
+}
+
+export const inspectMediaDownload = (input: unknown): MediaDownloadInspection => {
+	const wrappers: string[] = []
+	let viewOnce = false
+	const visited = new Set<object>()
+	let current: unknown = input
+
+	const unavailable = (reason: MediaDownloadUnavailableReason, mediaType?: MediaType): MediaDownloadInspection => {
+		const result: MediaDownloadInspection = { status: 'unavailable', reason, viewOnce, wrappers: [...wrappers] }
+		if (mediaType !== undefined) {
+			result.mediaType = mediaType
+		}
+
+		return result
+	}
+
+	for (;;) {
+		if (!isRecord(current)) {
+			return unavailable('message-absent')
+		}
+
+		if (visited.has(current)) {
+			return unavailable('wrapper-cycle')
+		}
+
+		visited.add(current)
+		if (current['viewOnce'] !== undefined && current['viewOnce'] !== false) {
+			viewOnce = true
+		}
+
+		const stub = stubReason(current)
+		if (stub !== undefined) {
+			return unavailable(stub)
+		}
+
+		const found = findMedia(current)
+		if (found !== undefined) {
+			if (found.record['viewOnce'] === true) {
+				viewOnce = true
+			}
+
+			const { media, hasKey, hasLocation } = extractMedia(found.record)
+			if (!hasKey) {
+				return unavailable('missing-media-key', found.mediaType)
+			}
+
+			if (!hasLocation) {
+				return unavailable('missing-media-location', found.mediaType)
+			}
+
+			return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], mediaType: found.mediaType, media }
+		}
+
+		const location = findLocation(current)
+		if (location !== undefined) {
+			return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], location }
+		}
+
+		// Descend one layer: a wrapper field, the parsed `content`
+		// entry, or a bare `message` envelope, in that order.
+		let next: unknown
+		let wrapper: string | undefined
+		for (const key of WRAPPER_KEYS) {
+			const value = current[key]
+			if (isRecord(value)) {
+				wrapper = key
+				next = isRecord(value['message']) ? value['message'] : value
+				break
+			}
+		}
+
+		if (wrapper === undefined) {
+			if (isRecord(current['content'])) {
+				next = current['content']
+			} else if (isRecord(current['message'])) {
+				next = current['message']
+			} else {
+				break
+			}
+		}
+
+		if (wrapper !== undefined) {
+			if (wrappers.length >= MAX_UNWRAP_DEPTH) {
+				return unavailable('wrapper-too-deep')
+			}
+
+			wrappers.push(wrapper)
+			if (VIEW_ONCE_WRAPPERS.has(wrapper)) {
+				viewOnce = true
+			}
+		}
+
+		current = next
+	}
+
+	return unavailable(viewOnce ? 'view-once-unavailable' : 'missing-media')
+}

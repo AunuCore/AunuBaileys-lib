@@ -1,0 +1,168 @@
+"use strict";
+// Contact domain service.
+//
+// Status and on-device checks ride USync (namespace 'usync', one
+// <query> element naming the protocol and one <list> of <user>
+// elements carrying the per-user payload). Blocklist operations are
+// plain iq in the 'blocklist' namespace. Contact book edits ride the
+// app-state patcher and are therefore keys-gated.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ContactsService = void 0;
+const node_crypto_1 = require("node:crypto");
+const errors_js_1 = require("../kernel/errors.js");
+const proto_js_1 = require("../kernel/session/proto.js");
+const appstate_js_1 = require("./appstate.js");
+const iq_js_1 = require("./iq.js");
+const MAX_USYNC_USERS = 256;
+class ContactsService {
+    port;
+    bus;
+    name = 'contacts';
+    iq;
+    patcher;
+    constructor(port, bus, patcher) {
+        this.port = port;
+        this.bus = bus;
+        this.iq = new iq_js_1.IqClient(port);
+        this.patcher = patcher ?? new appstate_js_1.AppStatePatcher(port);
+    }
+    start() { }
+    dispose() { }
+    /** Run one single-protocol USync query and return the <list> node. */
+    async usync(protocol, queryElement, users) {
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'usync',
+            type: 'get',
+            child: {
+                tag: 'usync',
+                attrs: {
+                    context: 'interactive',
+                    mode: 'query',
+                    sid: (0, node_crypto_1.randomBytes)(8).toString('hex'),
+                    last: 'true',
+                    index: '0'
+                },
+                content: [
+                    { tag: 'query', attrs: {}, content: [queryElement] },
+                    { tag: 'list', attrs: {}, content: users }
+                ]
+            }
+        });
+        const usyncNode = (0, iq_js_1.childOf)(result, 'usync');
+        const listNode = (0, iq_js_1.childOf)(usyncNode, 'list');
+        if (!listNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', `usync ${protocol} response carried no list node`, { protocol });
+        }
+        return listNode;
+    }
+    async fetchStatus(jid) {
+        const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }]);
+        const user = (0, iq_js_1.childrenNamed)(list, 'user')[0];
+        const statusNode = (0, iq_js_1.childOf)(user, 'status');
+        if (!user || !statusNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid });
+        }
+        const rawStatus = (0, iq_js_1.textOf)(statusNode);
+        const t = (0, iq_js_1.attrOf)(statusNode, 't');
+        return {
+            jid: (0, iq_js_1.attrOf)(user, 'jid') ?? jid,
+            status: rawStatus && rawStatus.length > 0 ? rawStatus : null,
+            ...(t !== undefined && Number.isFinite(Number(t)) ? { setAt: new Date((0, iq_js_1.sanitizeInt)(t, 0) * 1000) } : {})
+        };
+    }
+    async onWhatsApp(numbers) {
+        const cleaned = numbers.filter((entry) => typeof entry === 'string' && entry.length > 0);
+        // One usync query carries at most MAX_USYNC_USERS users: query a
+        // larger list as successive batches and merge the results, so no
+        // requested number is silently left unchecked.
+        const results = [];
+        for (let offset = 0; offset < cleaned.length; offset += MAX_USYNC_USERS) {
+            const batch = cleaned.slice(offset, offset + MAX_USYNC_USERS);
+            const users = batch.map((number) => {
+                const phone = `+${number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? ''}`;
+                return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] };
+            });
+            const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users);
+            for (const user of (0, iq_js_1.childrenNamed)(list, 'user')) {
+                const contactNode = (0, iq_js_1.childOf)(user, 'contact');
+                const jid = (0, iq_js_1.attrOf)(user, 'jid');
+                if (!jid || !contactNode) {
+                    continue;
+                }
+                results.push({ jid, exists: (0, iq_js_1.attrOf)(contactNode, 'type') === 'in' });
+            }
+        }
+        return results;
+    }
+    async profilePictureUrl(jid, type = 'preview') {
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:profile:picture',
+            type: 'get',
+            extraAttrs: { target: jid },
+            child: { tag: 'picture', attrs: { type, query: 'url' } }
+        });
+        const picture = (0, iq_js_1.childOf)(result, 'picture');
+        if (!picture) {
+            return undefined;
+        }
+        return (0, iq_js_1.attrOf)(picture, 'url');
+    }
+    async fetchBlocklist() {
+        const result = await this.iq.queryIq({ to: iq_js_1.SERVER_JID, xmlns: 'blocklist', type: 'get' });
+        const listNode = (0, iq_js_1.childOf)(result, 'list');
+        if (!listNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'blocklist response carried no list node', {});
+        }
+        const blocklist = (0, iq_js_1.childrenNamed)(listNode, 'item')
+            .map((entry) => (0, iq_js_1.attrOf)(entry, 'jid'))
+            .filter((jid) => jid !== undefined);
+        // A fetch returns the whole list at once: that is the 'set'
+        // event, distinct from the per-jid 'update' of updateBlockStatus.
+        this.bus?.emit('blocklist.set', { blocklist });
+        return blocklist;
+    }
+    async updateBlockStatus(jid, action) {
+        await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'blocklist',
+            type: 'set',
+            child: { tag: 'item', attrs: { action, jid } }
+        });
+        this.bus?.emit('blocklist.update', { blocklist: [jid], action });
+    }
+    async addOrEditContact(jid, contact) {
+        if (!contact || typeof contact.fullName !== 'string' || contact.fullName.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {});
+        }
+        const writer = new proto_js_1.ProtoWriter().stringField(1, contact.fullName);
+        if (contact.firstName) {
+            writer.stringField(2, contact.firstName);
+        }
+        writer.stringField(5, jid);
+        await this.patcher.applyPatch({
+            collection: 'critical_unblock_low',
+            index: ['contact', jid],
+            apiVersion: 2,
+            operation: 'SET',
+            actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
+            actionInner: writer.finish()
+        });
+        this.bus?.emit('contacts.upsert', {
+            contacts: [{ jid, name: contact.fullName, ...(contact.firstName ? { firstName: contact.firstName } : {}) }]
+        });
+    }
+    async removeContact(jid) {
+        await this.patcher.applyPatch({
+            collection: 'critical_unblock_low',
+            index: ['contact', jid],
+            apiVersion: 2,
+            operation: 'REMOVE',
+            actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
+            actionInner: new Uint8Array(0)
+        });
+    }
+}
+exports.ContactsService = ContactsService;
+//# sourceMappingURL=contacts.js.map

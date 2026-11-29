@@ -1,0 +1,171 @@
+"use strict";
+// Encrypted message-edit add-on decryption.
+//
+// Protocol facts this module relies on (behaviour specification):
+// - An encrypted edit arrives as a secret-encrypted message node
+//   whose secret type is MESSAGE_EDIT. The node carries the target
+//   message key (its id is the original message id), the encrypted
+//   payload, and a 12-byte IV.
+// - The decryption key is HKDF-HMAC-SHA256 over the 32-byte message
+//   secret of the original message:
+//     info = utf8(originalMsgId) | utf8(senderJid) | utf8(editorJid) |
+//            utf8('Message Edit') | 0x01
+//     key0 = HMAC-SHA256(key = 32 zero bytes, data = messageSecret)
+//     key  = HMAC-SHA256(key = key0, data = info)
+//   That pair is the HKDF extract step plus the first (and only
+//   needed) expand block, whose counter byte is the trailing 0x01 in
+//   info. Both JIDs are normalised — device suffix stripped — before
+//   they enter info.
+// - The payload is AES-256-GCM ciphertext with the 16-byte tag
+//   appended; the plaintext is a proto message decoded with this
+//   tree's existing message decoder.
+//
+// The module is a standalone surface: the host pulls the add-on node
+// out of an incoming message and calls decryptMessageEdit. Every
+// validation breach is a structured KernelError with a stable code,
+// never a raw throw.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.decryptMessageEdit = exports.deriveMessageEditKey = exports.isEncryptedMessageEdit = void 0;
+const node_crypto_1 = require("node:crypto");
+const jid_js_1 = require("../kernel/codec/jid.js");
+const errors_js_1 = require("../kernel/errors.js");
+const message_proto_js_1 = require("./message-proto.js");
+const GCM_TAG_LENGTH = 16;
+const GCM_IV_LENGTH = 12;
+const MESSAGE_SECRET_LENGTH = 32;
+/** Secret-type tag of an edit add-on: the string form, or its numeric wire value. */
+const isEditSecretType = (value) => value === 'MESSAGE_EDIT' || value === 2;
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
+const utf8 = (text) => new TextEncoder().encode(text);
+const hmacSha256 = (key, data) => new Uint8Array((0, node_crypto_1.createHmac)('sha256', key).update(data).digest());
+const joinChunks = (chunks) => {
+    let total = 0;
+    for (const chunk of chunks) {
+        total += chunk.length;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+};
+/** Pull the add-on node out of a message-shaped value; the node itself is also accepted bare. */
+const extractNode = (message) => {
+    if (!isRecord(message)) {
+        return undefined;
+    }
+    const wrapped = message['secretEncryptedMessage'];
+    if (isRecord(wrapped)) {
+        return wrapped;
+    }
+    if ('encPayload' in message || 'secretEncType' in message || 'targetMessageKey' in message) {
+        return message;
+    }
+    return undefined;
+};
+const requireSecret = (secret) => {
+    if (!(secret instanceof Uint8Array) || secret.length !== MESSAGE_SECRET_LENGTH) {
+        throw new errors_js_1.KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
+            length: secret instanceof Uint8Array ? secret.length : -1
+        });
+    }
+    return secret;
+};
+/** Normalise a JID for key derivation: it must parse as a JID, and any device suffix is stripped. */
+const requireNormalisedJid = (value, role) => {
+    const parsed = typeof value === 'string' ? (0, jid_js_1.parseJid)(value) : undefined;
+    if (parsed === undefined) {
+        throw new errors_js_1.KernelError('messages/message-edit-jid-invalid', `decrypting a message edit requires a valid ${role} JID`, {
+            role,
+            received: typeof value
+        });
+    }
+    return (0, jid_js_1.formatJid)(parsed.user, parsed.server);
+};
+const requireOriginalMsgId = (node) => {
+    const key = node['targetMessageKey'];
+    const id = isRecord(key) ? key['id'] : undefined;
+    if (typeof id !== 'string' || id.length === 0) {
+        throw new errors_js_1.KernelError('messages/message-edit-target-missing', 'the edit add-on carries no target message key id, so the original message is unknown');
+    }
+    return id;
+};
+/** True when the value is a message (or bare node) carrying a MESSAGE_EDIT secret-encrypted add-on. */
+const isEncryptedMessageEdit = (message) => {
+    const node = extractNode(message);
+    return node !== undefined && isEditSecretType(node['secretEncType']);
+};
+exports.isEncryptedMessageEdit = isEncryptedMessageEdit;
+/**
+ * Derive the AES-256-GCM key for one encrypted edit, following the
+ * HKDF-HMAC-SHA256 schedule recorded at the top of this file. Inputs
+ * are validated exactly as decryptMessageEdit validates them.
+ */
+const deriveMessageEditKey = (messageSecret, originalMsgId, senderJid, editorJid) => {
+    const secret = requireSecret(messageSecret);
+    if (typeof originalMsgId !== 'string' || originalMsgId.length === 0) {
+        throw new errors_js_1.KernelError('messages/message-edit-target-missing', 'deriving a message edit key requires the original message id');
+    }
+    const sender = requireNormalisedJid(senderJid, 'sender');
+    const editor = requireNormalisedJid(editorJid, 'editor');
+    const info = joinChunks([utf8(originalMsgId), utf8(sender), utf8(editor), utf8('Message Edit'), new Uint8Array([0x01])]);
+    const key0 = hmacSha256(new Uint8Array(MESSAGE_SECRET_LENGTH), secret);
+    return hmacSha256(key0, info);
+};
+exports.deriveMessageEditKey = deriveMessageEditKey;
+/** Decrypt one encrypted message-edit add-on and decode the replacement message it carries. */
+const decryptMessageEdit = (input) => {
+    if (!isRecord(input)) {
+        throw new errors_js_1.KernelError('messages/message-edit-payload-missing', 'decryptMessageEdit requires an input object carrying the edit add-on');
+    }
+    const secret = requireSecret(input.messageSecret);
+    const node = extractNode(input.message);
+    if (node === undefined) {
+        throw new errors_js_1.KernelError('messages/message-edit-payload-missing', 'the message carries no secret-encrypted add-on node');
+    }
+    if (!isEditSecretType(node['secretEncType'])) {
+        throw new errors_js_1.KernelError('messages/message-edit-wrong-type', 'the secret-encrypted add-on is not a message edit', {
+            secretEncType: typeof node['secretEncType']
+        });
+    }
+    const payload = node['encPayload'];
+    if (!(payload instanceof Uint8Array) || payload.length === 0) {
+        throw new errors_js_1.KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload');
+    }
+    const iv = node['encIv'];
+    if (!(iv instanceof Uint8Array) || iv.length !== GCM_IV_LENGTH) {
+        throw new errors_js_1.KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
+            length: iv instanceof Uint8Array ? iv.length : -1
+        });
+    }
+    const originalMsgId = requireOriginalMsgId(node);
+    const key = (0, exports.deriveMessageEditKey)(secret, originalMsgId, input.senderJid, input.editorJid);
+    if (payload.length <= GCM_TAG_LENGTH) {
+        throw new errors_js_1.KernelError('messages/message-edit-decrypt-failed', 'the edit payload is too short to carry a GCM tag');
+    }
+    let plaintext;
+    try {
+        const decipher = (0, node_crypto_1.createDecipheriv)('aes-256-gcm', Buffer.from(key), Buffer.from(iv));
+        decipher.setAuthTag(Buffer.from(payload.subarray(payload.length - GCM_TAG_LENGTH)));
+        plaintext = Buffer.concat([decipher.update(Buffer.from(payload.subarray(0, payload.length - GCM_TAG_LENGTH))), decipher.final()]);
+    }
+    catch (err) {
+        throw new errors_js_1.KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${err instanceof Error ? err.message : String(err)}`, {
+            originalMsgId
+        });
+    }
+    let message;
+    try {
+        message = (0, message_proto_js_1.parseMessageProto)(new Uint8Array(plaintext));
+    }
+    catch (err) {
+        throw new errors_js_1.KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${err instanceof Error ? err.message : String(err)}`, {
+            originalMsgId
+        });
+    }
+    return { originalMsgId, message };
+};
+exports.decryptMessageEdit = decryptMessageEdit;
+//# sourceMappingURL=message-edit.js.map

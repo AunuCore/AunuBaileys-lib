@@ -1,0 +1,89 @@
+export declare class ProtoWriter {
+    private readonly parts;
+    varint(value: number | bigint): this;
+    private tag;
+    varintField(field: number, value: number | bigint): this;
+    boolField(field: number, value: boolean): this;
+    bytesField(field: number, data: Uint8Array): this;
+    stringField(field: number, value: string): this;
+    finish(): Uint8Array;
+}
+export interface ProtoField {
+    field: number;
+    wire: 0 | 1 | 2 | 5;
+    varint?: bigint;
+    bytes?: Uint8Array;
+}
+export declare const readProtoFields: (data: Uint8Array) => ProtoField[];
+export interface ServerHello {
+    ephemeral: Uint8Array;
+    encryptedStatic: Uint8Array;
+    encryptedPayload: Uint8Array;
+}
+export interface ClientFinish {
+    encryptedStatic: Uint8Array;
+    encryptedPayload: Uint8Array;
+}
+export type HandshakeMessage = {
+    kind: 'clientHello';
+    ephemeral: Uint8Array;
+} | {
+    kind: 'serverHello';
+    hello: ServerHello;
+} | {
+    kind: 'clientFinish';
+    finish: ClientFinish;
+};
+export declare const encodeClientHello: (ephemeral: Uint8Array) => Uint8Array;
+export declare const encodeServerHello: (hello: ServerHello) => Uint8Array;
+export declare const encodeClientFinish: (finish: ClientFinish) => Uint8Array;
+export declare const decodeHandshakeMessage: (data: Uint8Array) => HandshakeMessage;
+export interface NoiseCertificate {
+    /** Serialized CertificateDetails protobuf bytes. */
+    details: Uint8Array;
+    signature: Uint8Array;
+}
+export interface CertChain {
+    leaf: NoiseCertificate;
+    intermediate: NoiseCertificate;
+}
+export declare const encodeCertChain: (chain: CertChain) => Uint8Array;
+export declare const decodeCertChain: (data: Uint8Array) => CertChain;
+export interface CertificateDetails {
+    serial: number;
+    issuer: string;
+    expires: number;
+    subject: string;
+    /** Ed25519 public key this certificate certifies. */
+    key: Uint8Array;
+    issuerSerial?: number;
+}
+export declare const encodeCertificateDetails: (details: CertificateDetails) => Uint8Array;
+export declare const decodeCertificateDetails: (data: Uint8Array) => CertificateDetails;
+export interface AppVersionData {
+    primary: number;
+    secondary: number;
+    tertiary: number;
+    quaternary?: number;
+}
+export interface UserAgentData {
+    platform?: number;
+    appVersion?: AppVersionData;
+    mcc?: string;
+    mnc?: string;
+    osVersion?: string;
+    manufacturer?: string;
+    device?: string;
+    osBuildNumber?: string;
+}
+export interface ClientPayloadData {
+    username?: number;
+    passive?: boolean;
+    userAgent?: UserAgentData;
+    webInfo?: {
+        webSubPlatform?: number;
+    };
+}
+export declare const encodeClientPayload: (payload: ClientPayloadData) => Uint8Array;
+export declare const decodeClientPayload: (data: Uint8Array) => ClientPayloadData;
+//# sourceMappingURL=proto.d.ts.map

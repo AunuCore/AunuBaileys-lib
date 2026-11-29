@@ -1,0 +1,2179 @@
+"use strict";
+// Message content protobuf: a hand-built encoder/decoder for the content
+// shapes in spec/content-catalog.md, layered on the kernel ProtoWriter /
+// readProtoFields pair. Field numbers and sub-message layouts are the
+// maintained message-schema facts recorded in the catalog; the encoder
+// structure, validation and public shape names are this layer's own.
+//
+// Every malformed caller input is rejected at this boundary with a
+// structured KernelError whose code starts with 'content/'. Nothing is
+// silently coerced, truncated or stubbed.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.parseMessageProto = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.contentKindOf = void 0;
+const node_crypto_1 = require("node:crypto");
+const errors_js_1 = require("../kernel/errors.js");
+const proto_js_1 = require("../kernel/session/proto.js");
+// ---- errors and input guards ----------------------------------------------
+const fail = (code, message, context) => {
+    throw new errors_js_1.KernelError(`content/${code}`, message, context);
+};
+/**
+ * Safety cap on content nesting (forward chains, quoted stubs, view-once
+ * wrappers, nested carousels, limit-sharing wraps). Mirrors the codec's
+ * MAX_NODE_DEPTH: without it a cyclic or deeply nested host object (or a
+ * hostile wire payload) recurses until the stack overflows into a raw
+ * RangeError instead of a structured error. Legitimate nesting is a
+ * handful of levels; 32 leaves generous headroom while staying far
+ * below any stack limit.
+ */
+const MAX_CONTENT_DEPTH = 32;
+/** Cap on text sub-messages inside one rich response shape: the collection is caller-built, so it gets an explicit bound like every other collection in the tree. */
+const MAX_RICH_SUBMESSAGES = 64;
+const checkDepth = (depth) => {
+    if (depth > MAX_CONTENT_DEPTH) {
+        fail('depth-exceeded', `content nesting exceeds the ${MAX_CONTENT_DEPTH}-level safety cap`);
+    }
+};
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const reqRecord = (value, what) => {
+    if (!isRecord(value)) {
+        fail('invalid-shape', `${what} must be an object`, { what });
+    }
+    return value;
+};
+const reqString = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0) {
+        fail('invalid-string', `${what} must be a non-empty string`, { what });
+    }
+    return value;
+};
+const optString = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'string') {
+        fail('invalid-string', `${what} must be a string when present`, { what });
+    }
+    return value;
+};
+const reqBytes = (value, what, exactLength) => {
+    if (!(value instanceof Uint8Array) || value.length === 0) {
+        fail('invalid-bytes', `${what} must be a non-empty Uint8Array`, { what });
+    }
+    if (exactLength !== undefined && value.length !== exactLength) {
+        fail('invalid-bytes', `${what} must be exactly ${exactLength} bytes`, { what, length: value.length });
+    }
+    return value;
+};
+const optBytes = (value, what, exactLength) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    return reqBytes(value, what, exactLength);
+};
+const optCount = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        fail('invalid-number', `${what} must be a finite non-negative number when present`, { what });
+    }
+    return Math.trunc(value);
+};
+const reqCount = (value, what) => {
+    const result = optCount(value, what);
+    if (result === undefined) {
+        fail('invalid-number', `${what} is required`, { what });
+    }
+    return result;
+};
+const optBool = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'boolean') {
+        fail('invalid-boolean', `${what} must be a boolean when present`, { what });
+    }
+    return value;
+};
+const optFinite = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        fail('invalid-number', `${what} must be a finite number when present`, { what });
+    }
+    return value;
+};
+const reqFinite = (value, what) => {
+    const result = optFinite(value, what);
+    if (result === undefined) {
+        fail('invalid-number', `${what} is required`, { what });
+    }
+    return result;
+};
+/** Mentions are a string array by contract: a non-string element is a structured rejection, never an encode-time explosion. */
+const optMentions = (value) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (!Array.isArray(value)) {
+        fail('invalid-mentions', 'mentions must be an array of strings');
+    }
+    for (const entry of value) {
+        if (typeof entry !== 'string') {
+            fail('invalid-mentions', 'every mention must be a string', { entry: String(entry) });
+        }
+    }
+    return [...value];
+};
+const CONTENT_KEYS = new Set([
+    'text',
+    'extendedText',
+    'image',
+    'video',
+    'audio',
+    'sticker',
+    'document',
+    'event',
+    'pollCreation',
+    'pollVote',
+    'pollResult',
+    'album',
+    'contacts',
+    'location',
+    'reaction',
+    'buttonReply',
+    'listReply',
+    'groupInvite',
+    'pin',
+    'product',
+    'aiRichResponse',
+    'sharePhoneNumber',
+    'requestPhoneNumber',
+    'forward',
+    'delete',
+    'disappearingSetting',
+    'limitSharing',
+    'stickerAudio',
+    'stickerPack',
+    'interactive',
+    'buttons',
+    'list',
+    'a2ui',
+    'senderKeyDistribution'
+]);
+/** The single shape key of a content value; malformed unions are rejected structurally. */
+const contentKindOf = (content) => {
+    if (!isRecord(content)) {
+        fail('invalid-content', 'content must be an object with exactly one shape key');
+    }
+    const keys = Object.keys(content).filter((key) => CONTENT_KEYS.has(key));
+    if (keys.length !== 1) {
+        fail('invalid-content', `content must carry exactly one known shape key, got ${keys.length}`, { keys });
+    }
+    return keys[0];
+};
+exports.contentKindOf = contentKindOf;
+// ---- low-level field helpers ------------------------------------------------
+const joinBytes = (chunks) => {
+    let total = 0;
+    for (const chunk of chunks) {
+        total += chunk.length;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+};
+const varintChunk = (value) => {
+    const bytes = [];
+    let v = value;
+    while (v > 0x7f) {
+        bytes.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+    }
+    bytes.push(v);
+    return Uint8Array.from(bytes);
+};
+/** 64-bit fixed field (wire type 1), used for the double coordinates of location shapes. */
+const fixed64Field = (field, value) => {
+    const tag = varintChunk((field << 3) | 1);
+    const body = new Uint8Array(8);
+    new DataView(body.buffer).setFloat64(0, value, true);
+    return joinBytes([tag, body]);
+};
+const fBytes = (fields, field) => fields.find((entry) => entry.field === field)?.bytes;
+const fAllBytes = (fields, field) => fields.filter((entry) => entry.field === field && entry.bytes !== undefined).map((entry) => entry.bytes);
+const fString = (fields, field) => {
+    const bytes = fBytes(fields, field);
+    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+};
+const fNum = (fields, field) => {
+    const entry = fields.find((candidate) => candidate.field === field);
+    return entry?.varint === undefined ? undefined : Number(entry.varint);
+};
+const fBool = (fields, field) => {
+    const value = fNum(fields, field);
+    return value === undefined ? undefined : value !== 0;
+};
+const fDouble = (fields, field) => {
+    const bytes = fBytes(fields, field);
+    if (bytes === undefined || bytes.length !== 8) {
+        return undefined;
+    }
+    return new DataView(bytes.buffer, bytes.byteOffset, 8).getFloat64(0, true);
+};
+// ---- shared sub-message builders ---------------------------------------------
+const validateQuoted = (value) => {
+    const quoted = reqRecord(value, 'quoted');
+    const id = quoted['id'];
+    const chat = quoted['chat'];
+    const sender = quoted['sender'];
+    if (typeof id !== 'string' || id.length === 0 || typeof chat !== 'string' || chat.length === 0 || typeof sender !== 'string' || sender.length === 0) {
+        fail('invalid-quote-key', 'a quoted reference needs a complete key: non-empty id, chat and sender strings');
+    }
+    const ref = { id: id, chat: chat, sender: sender };
+    if (quoted['stub'] !== undefined) {
+        ref.stub = quoted['stub'];
+    }
+    return ref;
+};
+const buildContextInfo = (patch, depth = 0) => {
+    const writer = new proto_js_1.ProtoWriter();
+    let any = false;
+    if (patch.quoted !== undefined) {
+        const quoted = validateQuoted(patch.quoted);
+        writer.stringField(1, quoted.id);
+        writer.stringField(2, quoted.sender);
+        if (quoted.stub !== undefined) {
+            writer.bytesField(3, (0, exports.buildMessageProto)(quoted.stub, {}, depth + 1));
+        }
+        writer.stringField(4, quoted.chat);
+        any = true;
+    }
+    if (patch.mentions !== undefined) {
+        for (const mention of patch.mentions) {
+            writer.stringField(15, mention);
+        }
+        any = true;
+    }
+    if (patch.forwardingScore !== undefined) {
+        writer.varintField(21, patch.forwardingScore);
+        any = true;
+    }
+    if (patch.isForwarded === true) {
+        writer.boolField(22, true);
+        any = true;
+    }
+    return any ? writer.finish() : undefined;
+};
+const contextPatchOf = (input, extra) => {
+    const patch = { ...extra };
+    const mentions = optMentions(input['mentions']);
+    if (mentions !== undefined) {
+        patch.mentions = mentions;
+    }
+    if (input['quoted'] !== undefined) {
+        patch.quoted = validateQuoted(input['quoted']);
+    }
+    return patch;
+};
+const withContext = (writer, field, input, extra, depth = 0) => {
+    const bytes = buildContextInfo(contextPatchOf(input, extra), depth);
+    if (bytes !== undefined) {
+        writer.bytesField(field, bytes);
+    }
+};
+const parseContextInfo = (bytes, depth = 0) => {
+    if (bytes === undefined) {
+        return { present: false };
+    }
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const patch = { present: true };
+    const mentions = fAllBytes(fields, 15).map((entry) => new TextDecoder().decode(entry));
+    if (mentions.length > 0) {
+        patch.mentions = mentions;
+    }
+    const stanzaId = fString(fields, 1);
+    if (stanzaId !== undefined) {
+        const quoted = {
+            id: stanzaId,
+            chat: fString(fields, 4) ?? '',
+            sender: fString(fields, 2) ?? ''
+        };
+        const stubBytes = fBytes(fields, 3);
+        if (stubBytes !== undefined && stubBytes.length > 0) {
+            quoted.stub = (0, exports.parseMessageProto)(stubBytes, depth + 1).content;
+        }
+        patch.quoted = quoted;
+    }
+    const score = fNum(fields, 21);
+    if (score !== undefined) {
+        patch.forwardingScore = score;
+    }
+    if (fBool(fields, 22) === true) {
+        patch.isForwarded = true;
+    }
+    return patch;
+};
+const applyContext = (target, patch) => {
+    if (patch.mentions !== undefined) {
+        target.mentions = patch.mentions;
+    }
+    if (patch.quoted !== undefined) {
+        target.quoted = patch.quoted;
+    }
+    return target;
+};
+const buildMessageKey = (value, what) => {
+    const key = reqRecord(value, what);
+    const chat = key['chat'];
+    const id = key['id'];
+    if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
+        fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings`, { what });
+    }
+    const writer = new proto_js_1.ProtoWriter().stringField(1, chat);
+    if (key['fromMe'] !== undefined) {
+        writer.boolField(2, optBool(key['fromMe'], `${what}.fromMe`));
+    }
+    writer.stringField(3, id);
+    const participant = optString(key['participant'], `${what}.participant`);
+    if (participant !== undefined) {
+        writer.stringField(4, participant);
+    }
+    return writer.finish();
+};
+const parseMessageKey = (bytes) => {
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const key = {
+        chat: fString(fields, 1) ?? '',
+        id: fString(fields, 3) ?? ''
+    };
+    const fromMe = fBool(fields, 2);
+    if (fromMe !== undefined) {
+        key.fromMe = fromMe;
+    }
+    const participant = fString(fields, 4);
+    if (participant !== undefined) {
+        key.participant = participant;
+    }
+    return key;
+};
+// ---- media field writers ------------------------------------------------------
+const writeMediaCore = (writer, media, fields) => {
+    const url = reqString(media.url, 'media.url');
+    const mimetype = reqString(media.mimetype, 'media.mimetype');
+    const fileSha256 = reqBytes(media.fileSha256, 'media.fileSha256', 32);
+    writer.stringField(fields.url, url);
+    writer.stringField(fields.mimetype, mimetype);
+    if (fields.caption !== undefined && media.caption !== undefined) {
+        writer.stringField(fields.caption, media.caption);
+    }
+    writer.bytesField(fields.fileSha256, fileSha256);
+    const fileLength = optCount(media.fileLength, 'media.fileLength');
+    if (fields.fileLength !== undefined && fileLength !== undefined) {
+        writer.varintField(fields.fileLength, BigInt(fileLength));
+    }
+    const mediaKey = optBytes(media.mediaKey, 'media.mediaKey', 32);
+    if (fields.mediaKey !== undefined && mediaKey !== undefined) {
+        writer.bytesField(fields.mediaKey, mediaKey);
+    }
+    const fileEncSha256 = optBytes(media.fileEncSha256, 'media.fileEncSha256', 32);
+    if (fields.fileEncSha256 !== undefined && fileEncSha256 !== undefined) {
+        writer.bytesField(fields.fileEncSha256, fileEncSha256);
+    }
+    if (fields.directPath !== undefined && media.directPath !== undefined) {
+        writer.stringField(fields.directPath, media.directPath);
+    }
+    const mediaKeyTimestamp = optCount(media.mediaKeyTimestamp, 'media.mediaKeyTimestamp');
+    if (fields.mediaKeyTimestamp !== undefined && mediaKeyTimestamp !== undefined) {
+        writer.varintField(fields.mediaKeyTimestamp, BigInt(mediaKeyTimestamp));
+    }
+    const jpegThumbnail = optBytes(media.jpegThumbnail, 'media.jpegThumbnail');
+    if (fields.jpegThumbnail !== undefined && jpegThumbnail !== undefined) {
+        writer.bytesField(fields.jpegThumbnail, jpegThumbnail);
+    }
+};
+const readMediaCore = (fields, map) => {
+    const parsed = {
+        url: fString(fields, map.url) ?? '',
+        mimetype: fString(fields, map.mimetype) ?? '',
+        fileSha256: fBytes(fields, map.fileSha256) ?? new Uint8Array(0)
+    };
+    if (map.caption !== undefined) {
+        const caption = fString(fields, map.caption);
+        if (caption !== undefined) {
+            parsed.caption = caption;
+        }
+    }
+    if (map.fileLength !== undefined) {
+        const value = fNum(fields, map.fileLength);
+        if (value !== undefined) {
+            parsed.fileLength = value;
+        }
+    }
+    if (map.mediaKey !== undefined) {
+        const value = fBytes(fields, map.mediaKey);
+        if (value !== undefined) {
+            parsed.mediaKey = value;
+        }
+    }
+    if (map.fileEncSha256 !== undefined) {
+        const value = fBytes(fields, map.fileEncSha256);
+        if (value !== undefined) {
+            parsed.fileEncSha256 = value;
+        }
+    }
+    if (map.directPath !== undefined) {
+        const value = fString(fields, map.directPath);
+        if (value !== undefined) {
+            parsed.directPath = value;
+        }
+    }
+    if (map.mediaKeyTimestamp !== undefined) {
+        const value = fNum(fields, map.mediaKeyTimestamp);
+        if (value !== undefined) {
+            parsed.mediaKeyTimestamp = value;
+        }
+    }
+    if (map.jpegThumbnail !== undefined) {
+        const value = fBytes(fields, map.jpegThumbnail);
+        if (value !== undefined) {
+            parsed.jpegThumbnail = value;
+        }
+    }
+    return parsed;
+};
+// ---- per-shape encoders ---------------------------------------------------------
+const sha256Hex = (text) => (0, node_crypto_1.createHash)('sha256').update(text, 'utf8').digest('hex');
+const encodeShape = (content, forwardPatch, depth = 0) => {
+    checkDepth(depth);
+    const kind = (0, exports.contentKindOf)(content);
+    const writer = new proto_js_1.ProtoWriter();
+    switch (kind) {
+        case 'text': {
+            const text = content.text;
+            if (typeof text !== 'string' || text.length === 0) {
+                fail('invalid-text', 'text content must be a non-empty string');
+            }
+            if (forwardPatch !== undefined) {
+                // A forwarded plain text carries its forwarding context on the
+                // extended-text form, the only text form with a context field.
+                const inner = new proto_js_1.ProtoWriter().stringField(1, text);
+                const context = buildContextInfo(forwardPatch, depth);
+                if (context !== undefined) {
+                    inner.bytesField(17, context);
+                }
+                writer.bytesField(6, inner.finish());
+                return writer.finish();
+            }
+            writer.stringField(1, text);
+            return writer.finish();
+        }
+        case 'extendedText': {
+            const input = content.extendedText;
+            const record = reqRecord(input, 'extendedText');
+            const inner = new proto_js_1.ProtoWriter().stringField(1, reqString(record['text'], 'extendedText.text'));
+            const matchedText = optString(record['matchedText'], 'extendedText.matchedText');
+            if (matchedText !== undefined) {
+                inner.stringField(2, matchedText);
+            }
+            const description = optString(record['description'], 'extendedText.description');
+            if (description !== undefined) {
+                inner.stringField(5, description);
+            }
+            const title = optString(record['title'], 'extendedText.title');
+            if (title !== undefined) {
+                inner.stringField(6, title);
+            }
+            const jpegThumbnail = optBytes(record['jpegThumbnail'], 'extendedText.jpegThumbnail');
+            if (jpegThumbnail !== undefined) {
+                inner.bytesField(16, jpegThumbnail);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(6, inner.finish());
+            return writer.finish();
+        }
+        case 'image': {
+            const input = content.image;
+            reqRecord(input, 'image');
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 });
+            const height = optCount(input.height, 'image.height');
+            if (height !== undefined) {
+                inner.varintField(6, height);
+            }
+            const width = optCount(input.width, 'image.width');
+            if (width !== undefined) {
+                inner.varintField(7, width);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.viewOnce, 'image.viewOnce') === true) {
+                inner.boolField(25, true);
+            }
+            writer.bytesField(3, inner.finish());
+            return writer.finish();
+        }
+        case 'video': {
+            const input = content.video;
+            reqRecord(input, 'video');
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 });
+            const seconds = optCount(input.seconds, 'video.seconds');
+            if (seconds !== undefined) {
+                inner.varintField(5, seconds);
+            }
+            if (optBool(input.gifPlayback, 'video.gifPlayback') === true) {
+                inner.boolField(8, true);
+            }
+            const height = optCount(input.height, 'video.height');
+            if (height !== undefined) {
+                inner.varintField(9, height);
+            }
+            const width = optCount(input.width, 'video.width');
+            if (width !== undefined) {
+                inner.varintField(10, width);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.viewOnce, 'video.viewOnce') === true) {
+                inner.boolField(20, true);
+            }
+            writer.bytesField(input.ptv === true ? 66 : 9, inner.finish());
+            return writer.finish();
+        }
+        case 'audio': {
+            const input = content.audio;
+            reqRecord(input, 'audio');
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 });
+            const seconds = optCount(input.seconds, 'audio.seconds');
+            if (seconds !== undefined) {
+                inner.varintField(5, seconds);
+            }
+            if (optBool(input.ptt, 'audio.ptt') !== undefined) {
+                inner.boolField(6, input.ptt);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            const waveform = optBytes(input.waveform, 'audio.waveform');
+            if (waveform !== undefined) {
+                inner.bytesField(19, waveform);
+            }
+            writer.bytesField(8, inner.finish());
+            return writer.finish();
+        }
+        case 'sticker': {
+            const input = content.sticker;
+            reqRecord(input, 'sticker');
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, input, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 });
+            const height = optCount(input.height, 'sticker.height');
+            if (height !== undefined) {
+                inner.varintField(6, height);
+            }
+            const width = optCount(input.width, 'sticker.width');
+            if (width !== undefined) {
+                inner.varintField(7, width);
+            }
+            if (optBool(input.isAnimated, 'sticker.isAnimated') === true) {
+                inner.boolField(13, true);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.isAvatar, 'sticker.isAvatar') === true) {
+                inner.boolField(19, true);
+            }
+            const emojis = optString(input.emojis, 'sticker.emojis');
+            if (emojis !== undefined) {
+                inner.stringField(25, emojis);
+            }
+            writer.bytesField(26, inner.finish());
+            return writer.finish();
+        }
+        case 'document': {
+            const input = content.document;
+            const record = reqRecord(input, 'document');
+            const fileName = reqString(record['fileName'], 'document.fileName');
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 });
+            const title = optString(record['title'], 'document.title');
+            if (title !== undefined) {
+                inner.stringField(3, title);
+            }
+            const pageCount = optCount(input.pageCount, 'document.pageCount');
+            if (pageCount !== undefined) {
+                inner.varintField(6, pageCount);
+            }
+            inner.stringField(8, fileName);
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(7, inner.finish());
+            return writer.finish();
+        }
+        case 'event': {
+            const input = content.event;
+            const record = reqRecord(input, 'event');
+            const inner = new proto_js_1.ProtoWriter();
+            withContext(inner, 1, input, forwardPatch, depth);
+            if (optBool(record['canceled'], 'event.canceled') === true) {
+                inner.boolField(2, true);
+            }
+            inner.stringField(3, reqString(record['name'], 'event.name'));
+            const description = optString(record['description'], 'event.description');
+            if (description !== undefined) {
+                inner.stringField(4, description);
+            }
+            if (record['location'] !== undefined) {
+                const location = reqRecord(record['location'], 'event.location');
+                const locationBytes = joinBytes([
+                    fixed64Field(1, reqFinite(location['latitude'], 'event.location.latitude')),
+                    fixed64Field(2, reqFinite(location['longitude'], 'event.location.longitude')),
+                    ...(optString(location['name'], 'event.location.name') !== undefined
+                        ? [new proto_js_1.ProtoWriter().stringField(3, location['name']).finish()]
+                        : [])
+                ]);
+                inner.bytesField(5, locationBytes);
+            }
+            const joinLink = optString(record['joinLink'], 'event.joinLink');
+            if (joinLink !== undefined) {
+                inner.stringField(6, joinLink);
+            }
+            inner.varintField(7, BigInt(reqCount(record['startTime'], 'event.startTime')));
+            const endTime = optCount(record['endTime'], 'event.endTime');
+            if (endTime !== undefined) {
+                inner.varintField(8, BigInt(endTime));
+            }
+            if (optBool(record['extraGuestsAllowed'], 'event.extraGuestsAllowed') === true) {
+                inner.boolField(9, true);
+            }
+            writer.bytesField(75, inner.finish());
+            return writer.finish();
+        }
+        case 'pollCreation': {
+            const input = content.pollCreation;
+            const record = reqRecord(input, 'pollCreation');
+            const name = reqString(record['name'], 'pollCreation.name');
+            const optionsRaw = record['options'];
+            if (!Array.isArray(optionsRaw) || optionsRaw.length === 0) {
+                fail('invalid-poll-options', 'pollCreation.options must be a non-empty array of option names');
+            }
+            const options = [];
+            for (const entry of optionsRaw) {
+                if (typeof entry !== 'string' || entry.length === 0) {
+                    fail('invalid-poll-options', 'every poll option must be a non-empty string');
+                }
+                options.push(entry);
+            }
+            const inner = new proto_js_1.ProtoWriter();
+            const encKey = optBytes(record['encKey'], 'pollCreation.encKey', 32);
+            if (encKey !== undefined) {
+                inner.bytesField(1, encKey);
+            }
+            inner.stringField(2, name);
+            for (const option of options) {
+                const optionWriter = new proto_js_1.ProtoWriter().stringField(1, option).stringField(2, sha256Hex(option));
+                inner.bytesField(3, optionWriter.finish());
+            }
+            const selectableCount = optCount(record['selectableCount'], 'pollCreation.selectableCount');
+            if (selectableCount !== undefined) {
+                if (selectableCount < 1 || selectableCount > options.length) {
+                    fail('invalid-poll-options', 'pollCreation.selectableCount must be between 1 and the number of options');
+                }
+                inner.varintField(4, selectableCount);
+            }
+            withContext(inner, 5, input, forwardPatch, depth);
+            writer.bytesField(64, inner.finish());
+            return writer.finish();
+        }
+        case 'pollVote': {
+            const input = content.pollVote;
+            const record = reqRecord(input, 'pollVote');
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, buildMessageKey(record['pollKey'], 'pollVote.pollKey'));
+            const vote = new proto_js_1.ProtoWriter()
+                .bytesField(1, reqBytes(record['encPayload'], 'pollVote.encPayload'))
+                .bytesField(2, reqBytes(record['encIv'], 'pollVote.encIv'));
+            inner.bytesField(2, vote.finish());
+            const senderTimestampMs = optCount(record['senderTimestampMs'], 'pollVote.senderTimestampMs');
+            if (senderTimestampMs !== undefined) {
+                inner.varintField(4, BigInt(senderTimestampMs));
+            }
+            writer.bytesField(50, inner.finish());
+            return writer.finish();
+        }
+        case 'pollResult': {
+            const input = content.pollResult;
+            const record = reqRecord(input, 'pollResult');
+            const votesRaw = record['votes'];
+            if (!Array.isArray(votesRaw)) {
+                fail('invalid-poll-result', 'pollResult.votes must be an array');
+            }
+            const inner = new proto_js_1.ProtoWriter().stringField(1, reqString(record['name'], 'pollResult.name'));
+            for (const entry of votesRaw) {
+                const vote = reqRecord(entry, 'pollResult.votes[]');
+                const voteWriter = new proto_js_1.ProtoWriter()
+                    .stringField(1, reqString(vote['optionName'], 'pollResult.votes[].optionName'))
+                    .varintField(2, BigInt(reqCount(vote['count'], 'pollResult.votes[].count')));
+                inner.bytesField(2, voteWriter.finish());
+            }
+            withContext(inner, 3, input, forwardPatch, depth);
+            writer.bytesField(88, inner.finish());
+            return writer.finish();
+        }
+        case 'album': {
+            const input = content.album;
+            const record = reqRecord(input, 'album');
+            let imageCount = optCount(record['expectedImageCount'], 'album.expectedImageCount');
+            let videoCount = optCount(record['expectedVideoCount'], 'album.expectedVideoCount');
+            if (record['items'] !== undefined) {
+                if (!Array.isArray(record['items']) || record['items'].length === 0) {
+                    fail('invalid-album', 'album.items must be a non-empty array when present');
+                }
+                let images = 0;
+                let videos = 0;
+                for (const item of record['items']) {
+                    const itemKind = (0, exports.contentKindOf)(item);
+                    if (itemKind === 'image') {
+                        images += 1;
+                    }
+                    else if (itemKind === 'video') {
+                        videos += 1;
+                    }
+                    else {
+                        fail('invalid-album', `album items must be image or video content, got "${itemKind}"`);
+                    }
+                }
+                imageCount = images;
+                videoCount = videos;
+            }
+            if (imageCount === undefined && videoCount === undefined) {
+                fail('invalid-album', 'album needs expected counts or an items array');
+            }
+            const inner = new proto_js_1.ProtoWriter();
+            if (imageCount !== undefined) {
+                inner.varintField(2, imageCount);
+            }
+            if (videoCount !== undefined) {
+                inner.varintField(3, videoCount);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(83, inner.finish());
+            return writer.finish();
+        }
+        case 'contacts': {
+            const input = content.contacts;
+            const record = reqRecord(input, 'contacts');
+            const listRaw = record['list'];
+            if (!Array.isArray(listRaw) || listRaw.length === 0) {
+                fail('invalid-contacts', 'contacts.list must be a non-empty array of contact cards');
+            }
+            const cards = [];
+            for (const entry of listRaw) {
+                const card = reqRecord(entry, 'contacts.list[]');
+                cards.push({
+                    displayName: reqString(card['displayName'], 'contacts.list[].displayName'),
+                    vcard: reqString(card['vcard'], 'contacts.list[].vcard')
+                });
+            }
+            if (cards.length === 1) {
+                const card = cards[0];
+                const inner = new proto_js_1.ProtoWriter().stringField(1, card.displayName).stringField(16, card.vcard);
+                withContext(inner, 17, input, forwardPatch, depth);
+                writer.bytesField(4, inner.finish());
+                return writer.finish();
+            }
+            const inner = new proto_js_1.ProtoWriter();
+            const displayName = optString(record['displayName'], 'contacts.displayName');
+            if (displayName !== undefined) {
+                inner.stringField(1, displayName);
+            }
+            for (const card of cards) {
+                const cardWriter = new proto_js_1.ProtoWriter().stringField(1, card.displayName).stringField(16, card.vcard);
+                inner.bytesField(2, cardWriter.finish());
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(13, inner.finish());
+            return writer.finish();
+        }
+        case 'location': {
+            const input = content.location;
+            const record = reqRecord(input, 'location');
+            const latitude = reqFinite(record['latitude'], 'location.latitude');
+            const longitude = reqFinite(record['longitude'], 'location.longitude');
+            if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+                fail('invalid-location', 'location coordinates are out of range', { latitude, longitude });
+            }
+            const accuracy = optCount(record['accuracyInMeters'], 'location.accuracyInMeters');
+            if (optBool(record['live'], 'location.live') === true) {
+                const chunks = [fixed64Field(1, latitude), fixed64Field(2, longitude)];
+                if (accuracy !== undefined) {
+                    chunks.push(new proto_js_1.ProtoWriter().varintField(3, accuracy).finish());
+                }
+                const caption = optString(record['caption'], 'location.caption');
+                if (caption !== undefined) {
+                    chunks.push(new proto_js_1.ProtoWriter().stringField(6, caption).finish());
+                }
+                const context = buildContextInfo(contextPatchOf(input, forwardPatch), depth);
+                if (context !== undefined) {
+                    chunks.push(new proto_js_1.ProtoWriter().bytesField(17, context).finish());
+                }
+                writer.bytesField(18, joinBytes(chunks));
+                return writer.finish();
+            }
+            const chunks = [fixed64Field(1, latitude), fixed64Field(2, longitude)];
+            const name = optString(record['name'], 'location.name');
+            if (name !== undefined) {
+                chunks.push(new proto_js_1.ProtoWriter().stringField(3, name).finish());
+            }
+            const address = optString(record['address'], 'location.address');
+            if (address !== undefined) {
+                chunks.push(new proto_js_1.ProtoWriter().stringField(4, address).finish());
+            }
+            if (accuracy !== undefined) {
+                chunks.push(new proto_js_1.ProtoWriter().varintField(7, accuracy).finish());
+            }
+            const context = buildContextInfo(contextPatchOf(input, forwardPatch), depth);
+            if (context !== undefined) {
+                chunks.push(new proto_js_1.ProtoWriter().bytesField(17, context).finish());
+            }
+            writer.bytesField(5, joinBytes(chunks));
+            return writer.finish();
+        }
+        case 'reaction': {
+            const input = content.reaction;
+            const record = reqRecord(input, 'reaction');
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, buildMessageKey(record['key'], 'reaction.key'));
+            inner.stringField(2, reqString(record['text'], 'reaction.text'));
+            const senderTimestampMs = optCount(record['senderTimestampMs'], 'reaction.senderTimestampMs');
+            if (senderTimestampMs !== undefined) {
+                inner.varintField(4, BigInt(senderTimestampMs));
+            }
+            writer.bytesField(46, inner.finish());
+            return writer.finish();
+        }
+        case 'buttonReply': {
+            const input = content.buttonReply;
+            const record = reqRecord(input, 'buttonReply');
+            const inner = new proto_js_1.ProtoWriter().stringField(1, reqString(record['selectedButtonId'], 'buttonReply.selectedButtonId'));
+            const displayText = optString(record['displayText'], 'buttonReply.displayText');
+            if (displayText !== undefined) {
+                inner.stringField(2, displayText);
+            }
+            withContext(inner, 3, input, forwardPatch, depth);
+            writer.bytesField(29, inner.finish());
+            return writer.finish();
+        }
+        case 'listReply': {
+            const input = content.listReply;
+            const record = reqRecord(input, 'listReply');
+            const inner = new proto_js_1.ProtoWriter();
+            const title = optString(record['title'], 'listReply.title');
+            if (title !== undefined) {
+                inner.stringField(1, title);
+            }
+            inner.varintField(2, 1);
+            const reply = new proto_js_1.ProtoWriter().stringField(1, reqString(record['selectedRowId'], 'listReply.selectedRowId'));
+            inner.bytesField(3, reply.finish());
+            withContext(inner, 4, input, forwardPatch, depth);
+            const description = optString(record['description'], 'listReply.description');
+            if (description !== undefined) {
+                inner.stringField(5, description);
+            }
+            writer.bytesField(39, inner.finish());
+            return writer.finish();
+        }
+        case 'groupInvite': {
+            const input = content.groupInvite;
+            const record = reqRecord(input, 'groupInvite');
+            const inner = new proto_js_1.ProtoWriter()
+                .stringField(1, reqString(record['groupJid'], 'groupInvite.groupJid'))
+                .stringField(2, reqString(record['inviteCode'], 'groupInvite.inviteCode'));
+            const inviteExpiration = optCount(record['inviteExpiration'], 'groupInvite.inviteExpiration');
+            if (inviteExpiration !== undefined) {
+                inner.varintField(3, BigInt(inviteExpiration));
+            }
+            const groupName = optString(record['groupName'], 'groupInvite.groupName');
+            if (groupName !== undefined) {
+                inner.stringField(4, groupName);
+            }
+            const caption = optString(record['caption'], 'groupInvite.caption');
+            if (caption !== undefined) {
+                inner.stringField(6, caption);
+            }
+            withContext(inner, 7, input, forwardPatch, depth);
+            writer.bytesField(28, inner.finish());
+            return writer.finish();
+        }
+        case 'pin': {
+            const input = content.pin;
+            const record = reqRecord(input, 'pin');
+            const type = record['type'];
+            if (type !== 'pin' && type !== 'unpin') {
+                fail('invalid-pin', 'pin.type must be "pin" or "unpin"');
+            }
+            const inner = new proto_js_1.ProtoWriter()
+                .bytesField(1, buildMessageKey(record['key'], 'pin.key'))
+                .varintField(2, type === 'pin' ? 1 : 2);
+            const senderTimestampMs = optCount(record['senderTimestampMs'], 'pin.senderTimestampMs');
+            if (senderTimestampMs !== undefined) {
+                inner.varintField(3, BigInt(senderTimestampMs));
+            }
+            writer.bytesField(63, inner.finish());
+            return writer.finish();
+        }
+        case 'product': {
+            const input = content.product;
+            const record = reqRecord(input, 'product');
+            const snapshot = new proto_js_1.ProtoWriter();
+            if (record['image'] !== undefined) {
+                const image = reqRecord(record['image'], 'product.image');
+                const imageWriter = new proto_js_1.ProtoWriter();
+                writeMediaCore(imageWriter, image, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 });
+                snapshot.bytesField(1, imageWriter.finish());
+            }
+            snapshot.stringField(2, reqString(record['productId'], 'product.productId'));
+            snapshot.stringField(3, reqString(record['title'], 'product.title'));
+            const description = optString(record['description'], 'product.description');
+            if (description !== undefined) {
+                snapshot.stringField(4, description);
+            }
+            const currencyCode = optString(record['currencyCode'], 'product.currencyCode');
+            if (currencyCode !== undefined) {
+                snapshot.stringField(5, currencyCode);
+            }
+            const priceAmount1000 = optCount(record['priceAmount1000'], 'product.priceAmount1000');
+            if (priceAmount1000 !== undefined) {
+                snapshot.varintField(6, BigInt(priceAmount1000));
+            }
+            const retailerId = optString(record['retailerId'], 'product.retailerId');
+            if (retailerId !== undefined) {
+                snapshot.stringField(7, retailerId);
+            }
+            const url = optString(record['url'], 'product.url');
+            if (url !== undefined) {
+                snapshot.stringField(8, url);
+            }
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, snapshot.finish());
+            const businessOwnerJid = optString(record['businessOwnerJid'], 'product.businessOwnerJid');
+            if (businessOwnerJid !== undefined) {
+                inner.stringField(2, businessOwnerJid);
+            }
+            const body = optString(record['body'], 'product.body');
+            if (body !== undefined) {
+                inner.stringField(5, body);
+            }
+            const footer = optString(record['footer'], 'product.footer');
+            if (footer !== undefined) {
+                inner.stringField(6, footer);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(30, inner.finish());
+            return writer.finish();
+        }
+        case 'aiRichResponse': {
+            const input = content.aiRichResponse;
+            const record = reqRecord(input, 'aiRichResponse');
+            const texts = [record['text']];
+            const extra = record['additionalTexts'];
+            if (extra !== undefined) {
+                if (!Array.isArray(extra)) {
+                    fail('invalid-shape', 'aiRichResponse.additionalTexts must be an array of strings when present');
+                }
+                texts.push(...extra);
+            }
+            if (texts.length > MAX_RICH_SUBMESSAGES) {
+                fail('invalid-rich', `aiRichResponse carries at most ${MAX_RICH_SUBMESSAGES} text sub-messages, got ${texts.length}`, {
+                    count: texts.length
+                });
+            }
+            const inner = new proto_js_1.ProtoWriter().varintField(1, 1);
+            for (const [index, text] of texts.entries()) {
+                const sub = new proto_js_1.ProtoWriter()
+                    .varintField(1, 2)
+                    .stringField(3, reqString(text, index === 0 ? 'aiRichResponse.text' : `aiRichResponse.additionalTexts[${index - 1}]`));
+                inner.bytesField(2, sub.finish());
+            }
+            withContext(inner, 4, input, forwardPatch, depth);
+            writer.bytesField(97, inner.finish());
+            return writer.finish();
+        }
+        case 'sharePhoneNumber': {
+            const inner = new proto_js_1.ProtoWriter().varintField(2, 11);
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
+        case 'requestPhoneNumber': {
+            writer.bytesField(54, new proto_js_1.ProtoWriter().finish());
+            return writer.finish();
+        }
+        case 'forward': {
+            const input = content.forward;
+            const record = reqRecord(input, 'forward');
+            if (record['content'] === undefined) {
+                fail('invalid-forward', 'forward.content is required');
+            }
+            const score = optCount(record['score'], 'forward.score');
+            const patch = { isForwarded: true, ...(score !== undefined ? { forwardingScore: score } : {}) };
+            return encodeShape(record['content'], patch, depth + 1);
+        }
+        case 'delete': {
+            const input = content.delete;
+            const record = reqRecord(input, 'delete');
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, buildMessageKey(record['key'], 'delete.key')).varintField(2, 0);
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
+        case 'disappearingSetting': {
+            const input = content.disappearingSetting;
+            const record = reqRecord(input, 'disappearingSetting');
+            const inner = new proto_js_1.ProtoWriter()
+                .varintField(2, 3)
+                .varintField(4, reqCount(record['expirationSeconds'], 'disappearingSetting.expirationSeconds'));
+            const settingTimestamp = optCount(record['settingTimestamp'], 'disappearingSetting.settingTimestamp');
+            if (settingTimestamp !== undefined) {
+                inner.varintField(5, BigInt(settingTimestamp));
+            }
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
+        case 'limitSharing': {
+            const input = content.limitSharing;
+            const record = reqRecord(input, 'limitSharing');
+            const sharingLimited = optBool(record['sharingLimited'], 'limitSharing.sharingLimited');
+            if (sharingLimited === undefined) {
+                fail('invalid-limit-sharing', 'limitSharing.sharingLimited is required');
+            }
+            const limit = new proto_js_1.ProtoWriter().boolField(1, sharingLimited);
+            const trigger = optCount(record['trigger'], 'limitSharing.trigger');
+            if (trigger !== undefined) {
+                limit.varintField(2, trigger);
+            }
+            if (optBool(record['initiatedByMe'], 'limitSharing.initiatedByMe') === true) {
+                limit.boolField(4, true);
+            }
+            const inner = new proto_js_1.ProtoWriter().varintField(2, 27).bytesField(24, limit.finish());
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
+        case 'stickerAudio': {
+            const input = content.stickerAudio;
+            const record = reqRecord(input, 'stickerAudio');
+            const sticker = reqRecord(record['sticker'], 'stickerAudio.sticker');
+            const audio = reqRecord(record['audio'], 'stickerAudio.audio');
+            const soundSha256 = optString(record['soundSha256'], 'stickerAudio.soundSha256');
+            if (soundSha256 !== undefined && !/^[0-9a-f]{64}$/i.test(soundSha256)) {
+                fail('invalid-sound-sticker', 'stickerAudio.soundSha256 must be 64 hex characters');
+            }
+            const inner = new proto_js_1.ProtoWriter();
+            writeMediaCore(inner, sticker, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 });
+            inner.boolField(13, true);
+            const audioWriter = new proto_js_1.ProtoWriter();
+            writeMediaCore(audioWriter, audio, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 });
+            const seconds = optCount(audio['seconds'], 'stickerAudio.audio.seconds');
+            if (seconds !== undefined) {
+                audioWriter.varintField(5, seconds);
+            }
+            if (optBool(audio['ptt'], 'stickerAudio.audio.ptt') === true) {
+                audioWriter.boolField(6, true);
+            }
+            inner.bytesField(26, audioWriter.finish());
+            writer.bytesField(26, inner.finish());
+            return writer.finish();
+        }
+        case 'stickerPack': {
+            const input = content.stickerPack;
+            const record = reqRecord(input, 'stickerPack');
+            const stickersRaw = record['stickers'];
+            if (!Array.isArray(stickersRaw) || stickersRaw.length === 0) {
+                fail('invalid-sticker-pack', 'stickerPack.stickers must be a non-empty array');
+            }
+            const inner = new proto_js_1.ProtoWriter()
+                .stringField(1, reqString(record['stickerPackId'], 'stickerPack.stickerPackId'))
+                .stringField(2, reqString(record['name'], 'stickerPack.name'))
+                .stringField(3, reqString(record['publisher'], 'stickerPack.publisher'));
+            for (const entry of stickersRaw) {
+                const sticker = reqRecord(entry, 'stickerPack.stickers[]');
+                const stickerWriter = new proto_js_1.ProtoWriter();
+                const fileName = optString(sticker['fileName'], 'stickerPack.stickers[].fileName');
+                if (fileName !== undefined) {
+                    stickerWriter.stringField(1, fileName);
+                }
+                if (optBool(sticker['isAnimated'], 'stickerPack.stickers[].isAnimated') === true) {
+                    stickerWriter.boolField(2, true);
+                }
+                if (sticker['emojis'] !== undefined) {
+                    if (!Array.isArray(sticker['emojis'])) {
+                        fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis must be an array of strings');
+                    }
+                    for (const emoji of sticker['emojis']) {
+                        if (typeof emoji !== 'string') {
+                            fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis entries must be strings');
+                        }
+                        stickerWriter.stringField(3, emoji);
+                    }
+                }
+                inner.bytesField(4, stickerWriter.finish());
+            }
+            const fileLength = optCount(record['fileLength'], 'stickerPack.fileLength');
+            if (fileLength !== undefined) {
+                inner.varintField(5, BigInt(fileLength));
+            }
+            const fileSha256 = optBytes(record['fileSha256'], 'stickerPack.fileSha256', 32);
+            if (fileSha256 !== undefined) {
+                inner.bytesField(6, fileSha256);
+            }
+            const caption = optString(record['caption'], 'stickerPack.caption');
+            if (caption !== undefined) {
+                inner.stringField(10, caption);
+            }
+            withContext(inner, 11, input, forwardPatch, depth);
+            const packDescription = optString(record['packDescription'], 'stickerPack.packDescription');
+            if (packDescription !== undefined) {
+                inner.stringField(12, packDescription);
+            }
+            writer.bytesField(86, inner.finish());
+            return writer.finish();
+        }
+        case 'interactive': {
+            const input = content.interactive;
+            writer.bytesField(45, encodeInteractive(input, forwardPatch, true, depth));
+            return writer.finish();
+        }
+        case 'buttons': {
+            const input = content.buttons;
+            const record = reqRecord(input, 'buttons');
+            const buttonsRaw = record['buttons'];
+            if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+                fail('invalid-interactive', 'buttons.buttons must be a non-empty array');
+            }
+            const inner = new proto_js_1.ProtoWriter().stringField(6, reqString(record['contentText'], 'buttons.contentText'));
+            const footerText = optString(record['footerText'], 'buttons.footerText');
+            if (footerText !== undefined) {
+                inner.stringField(7, footerText);
+            }
+            withContext(inner, 8, input, forwardPatch, depth);
+            for (const entry of buttonsRaw) {
+                const button = reqRecord(entry, 'buttons.buttons[]');
+                const textWriter = new proto_js_1.ProtoWriter().stringField(1, reqString(button['displayText'], 'buttons.buttons[].displayText'));
+                const buttonWriter = new proto_js_1.ProtoWriter()
+                    .stringField(1, reqString(button['buttonId'], 'buttons.buttons[].buttonId'))
+                    .bytesField(2, textWriter.finish())
+                    .varintField(3, 1);
+                inner.bytesField(9, buttonWriter.finish());
+            }
+            inner.varintField(10, 2);
+            writer.bytesField(42, inner.finish());
+            return writer.finish();
+        }
+        case 'list': {
+            const input = content.list;
+            const record = reqRecord(input, 'list');
+            const sectionsRaw = record['sections'];
+            if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
+                fail('invalid-interactive', 'list.sections must be a non-empty array');
+            }
+            const inner = new proto_js_1.ProtoWriter()
+                .stringField(1, reqString(record['title'], 'list.title'))
+                .stringField(3, reqString(record['buttonText'], 'list.buttonText'))
+                .varintField(4, 1);
+            const description = optString(record['description'], 'list.description');
+            if (description !== undefined) {
+                inner.stringField(2, description);
+            }
+            for (const entry of sectionsRaw) {
+                const section = reqRecord(entry, 'list.sections[]');
+                const rowsRaw = section['rows'];
+                if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
+                    fail('invalid-interactive', 'list.sections[].rows must be a non-empty array');
+                }
+                const sectionWriter = new proto_js_1.ProtoWriter();
+                const sectionTitle = optString(section['title'], 'list.sections[].title');
+                if (sectionTitle !== undefined) {
+                    sectionWriter.stringField(1, sectionTitle);
+                }
+                for (const rowEntry of rowsRaw) {
+                    const row = reqRecord(rowEntry, 'list.sections[].rows[]');
+                    const rowWriter = new proto_js_1.ProtoWriter().stringField(1, reqString(row['title'], 'list.sections[].rows[].title'));
+                    const rowDescription = optString(row['description'], 'list.sections[].rows[].description');
+                    if (rowDescription !== undefined) {
+                        rowWriter.stringField(2, rowDescription);
+                    }
+                    rowWriter.stringField(3, reqString(row['rowId'], 'list.sections[].rows[].rowId'));
+                    sectionWriter.bytesField(2, rowWriter.finish());
+                }
+                inner.bytesField(5, sectionWriter.finish());
+            }
+            const footerText = optString(record['footerText'], 'list.footerText');
+            if (footerText !== undefined) {
+                inner.stringField(7, footerText);
+            }
+            withContext(inner, 8, input, forwardPatch, depth);
+            writer.bytesField(36, inner.finish());
+            return writer.finish();
+        }
+        case 'a2ui': {
+            const input = content.a2ui;
+            const record = reqRecord(input, 'a2ui');
+            const data = reqString(record['data'], 'a2ui.data');
+            const inner = new proto_js_1.ProtoWriter();
+            const text = optString(record['text'], 'a2ui.text');
+            if (text !== undefined) {
+                inner.bytesField(2, new proto_js_1.ProtoWriter().stringField(1, text).finish());
+            }
+            const widget = new proto_js_1.ProtoWriter();
+            const uuid = optString(record['uuid'], 'a2ui.uuid');
+            if (uuid !== undefined) {
+                widget.stringField(1, uuid);
+            }
+            widget.stringField(2, data);
+            const type = optString(record['type'], 'a2ui.type');
+            if (type !== undefined) {
+                widget.stringField(3, type);
+            }
+            const fallback = optString(record['fallback'], 'a2ui.fallback');
+            if (fallback !== undefined) {
+                widget.stringField(4, fallback);
+            }
+            inner.bytesField(8, widget.finish());
+            withContext(inner, 15, input, forwardPatch, depth);
+            writer.bytesField(45, inner.finish());
+            return writer.finish();
+        }
+        case 'senderKeyDistribution': {
+            const input = content.senderKeyDistribution;
+            const record = reqRecord(input, 'senderKeyDistribution');
+            const inner = new proto_js_1.ProtoWriter()
+                .stringField(1, reqString(record['groupId'], 'senderKeyDistribution.groupId'))
+                .bytesField(2, reqBytes(record['distribution'], 'senderKeyDistribution.distribution'));
+            writer.bytesField(2, inner.finish());
+            return writer.finish();
+        }
+        default:
+            return fail('unknown-shape', `no encoder for content kind "${kind}"`);
+    }
+};
+const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => {
+    checkDepth(depth);
+    const record = reqRecord(input, 'interactive');
+    const buttonsRaw = record['buttons'];
+    const cardsRaw = record['cards'];
+    // A present-but-malformed field used to be dropped silently: a string
+    // `buttons` or a numeric `headerTitle` encoded as if absent, shipping
+    // a different message than the one the host asked for. Fail structured
+    // instead — the same rule the legacy buttons/list encoders already apply.
+    if (buttonsRaw !== undefined && (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0)) {
+        fail('invalid-interactive', 'interactive.buttons must be a non-empty array when present');
+    }
+    if (cardsRaw !== undefined && (!Array.isArray(cardsRaw) || cardsRaw.length === 0)) {
+        fail('invalid-interactive', 'interactive.cards must be a non-empty array when present');
+    }
+    if (record['bodyText'] !== undefined && typeof record['bodyText'] !== 'string') {
+        fail('invalid-interactive', 'interactive.bodyText must be a string when present');
+    }
+    if (record['headerTitle'] !== undefined && typeof record['headerTitle'] !== 'string') {
+        fail('invalid-interactive', 'interactive.headerTitle must be a string when present');
+    }
+    const hasBody = typeof record['bodyText'] === 'string' && record['bodyText'].length > 0;
+    const hasHeader = typeof record['headerTitle'] === 'string' && record['headerTitle'].length > 0;
+    const hasButtons = Array.isArray(buttonsRaw) && buttonsRaw.length > 0;
+    const hasCards = Array.isArray(cardsRaw) && cardsRaw.length > 0;
+    if (!hasBody && !hasHeader && !hasButtons && !hasCards) {
+        fail('invalid-interactive', 'an interactive card must carry a header, a body, buttons or cards; an empty card is rejected');
+    }
+    const inner = new proto_js_1.ProtoWriter();
+    if (hasHeader || record['headerSubtitle'] !== undefined) {
+        const header = new proto_js_1.ProtoWriter();
+        if (hasHeader) {
+            header.stringField(1, record['headerTitle']);
+        }
+        const subtitle = optString(record['headerSubtitle'], 'interactive.headerSubtitle');
+        if (subtitle !== undefined) {
+            header.stringField(2, subtitle);
+        }
+        inner.bytesField(1, header.finish());
+    }
+    if (hasBody) {
+        inner.bytesField(2, new proto_js_1.ProtoWriter().stringField(1, record['bodyText']).finish());
+    }
+    const footerText = optString(record['footerText'], 'interactive.footerText');
+    if (footerText !== undefined) {
+        inner.bytesField(3, new proto_js_1.ProtoWriter().stringField(1, footerText).finish());
+    }
+    if (hasButtons || record['messageParamsJson'] !== undefined) {
+        const flow = new proto_js_1.ProtoWriter();
+        if (hasButtons) {
+            for (const entry of buttonsRaw) {
+                const button = reqRecord(entry, 'interactive.buttons[]');
+                const buttonWriter = new proto_js_1.ProtoWriter()
+                    .stringField(1, reqString(button['name'], 'interactive.buttons[].name'))
+                    .stringField(2, reqString(button['paramsJson'], 'interactive.buttons[].paramsJson'));
+                flow.bytesField(1, buttonWriter.finish());
+            }
+        }
+        const messageParamsJson = optString(record['messageParamsJson'], 'interactive.messageParamsJson');
+        if (messageParamsJson !== undefined) {
+            flow.stringField(2, messageParamsJson);
+        }
+        flow.varintField(3, 1);
+        inner.bytesField(6, flow.finish());
+    }
+    if (hasCards) {
+        if (!topLevel) {
+            fail('invalid-interactive', 'carousel cards cannot nest a further carousel');
+        }
+        const carousel = new proto_js_1.ProtoWriter();
+        for (const card of cardsRaw) {
+            carousel.bytesField(1, encodeInteractive(card, undefined, false, depth + 1));
+        }
+        carousel.varintField(2, 1);
+        carousel.varintField(3, 1);
+        inner.bytesField(7, carousel.finish());
+    }
+    withContext(inner, 15, input, forwardPatch, depth);
+    return inner.finish();
+};
+const VIEW_ONCE_FIELD = { v1: 37, v2: 55, v2ext: 59 };
+const buildMessageProto = (content, options = {}, depth = 0) => {
+    checkDepth(depth);
+    let bytes = encodeShape(content, undefined, depth);
+    const secret = options.messageSecret;
+    if (secret !== undefined) {
+        reqBytes(secret, 'messageSecret', 32);
+    }
+    if (secret !== undefined || options.aiLabel === true) {
+        const contextInfo = new proto_js_1.ProtoWriter();
+        if (secret !== undefined) {
+            contextInfo.bytesField(3, secret);
+        }
+        if (options.aiLabel === true) {
+            // An empty bot-metadata sub-message is the label's presence marker.
+            contextInfo.bytesField(7, new proto_js_1.ProtoWriter().finish());
+        }
+        bytes = joinBytes([bytes, new proto_js_1.ProtoWriter().bytesField(35, contextInfo.finish()).finish()]);
+    }
+    if (options.viewOnce !== undefined) {
+        const field = VIEW_ONCE_FIELD[options.viewOnce];
+        const wrapped = new proto_js_1.ProtoWriter().bytesField(1, bytes).finish();
+        bytes = new proto_js_1.ProtoWriter().bytesField(field, wrapped).finish();
+    }
+    return bytes;
+};
+exports.buildMessageProto = buildMessageProto;
+/** Standalone encoder for the group sender-key distribution shape (message field 2). */
+const buildSenderKeyDistributionProto = (groupId, distribution) => {
+    return (0, exports.buildMessageProto)({ senderKeyDistribution: { groupId, distribution } });
+};
+exports.buildSenderKeyDistributionProto = buildSenderKeyDistributionProto;
+const parseInteractive = (bytes, depth = 0) => {
+    checkDepth(depth);
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const input = {};
+    const headerBytes = fBytes(fields, 1);
+    if (headerBytes !== undefined) {
+        const header = (0, proto_js_1.readProtoFields)(headerBytes);
+        const title = fString(header, 1);
+        if (title !== undefined) {
+            input.headerTitle = title;
+        }
+        const subtitle = fString(header, 2);
+        if (subtitle !== undefined) {
+            input.headerSubtitle = subtitle;
+        }
+    }
+    const bodyBytes = fBytes(fields, 2);
+    if (bodyBytes !== undefined) {
+        const text = fString((0, proto_js_1.readProtoFields)(bodyBytes), 1);
+        if (text !== undefined) {
+            input.bodyText = text;
+        }
+    }
+    const footerBytes = fBytes(fields, 3);
+    if (footerBytes !== undefined) {
+        const text = fString((0, proto_js_1.readProtoFields)(footerBytes), 1);
+        if (text !== undefined) {
+            input.footerText = text;
+        }
+    }
+    const flowBytes = fBytes(fields, 6);
+    if (flowBytes !== undefined) {
+        const flow = (0, proto_js_1.readProtoFields)(flowBytes);
+        const buttons = [];
+        for (const buttonBytes of fAllBytes(flow, 1)) {
+            const button = (0, proto_js_1.readProtoFields)(buttonBytes);
+            buttons.push({ name: fString(button, 1) ?? '', paramsJson: fString(button, 2) ?? '' });
+        }
+        if (buttons.length > 0) {
+            input.buttons = buttons;
+        }
+        const messageParamsJson = fString(flow, 2);
+        if (messageParamsJson !== undefined) {
+            input.messageParamsJson = messageParamsJson;
+        }
+    }
+    const carouselBytes = fBytes(fields, 7);
+    if (carouselBytes !== undefined) {
+        const carousel = (0, proto_js_1.readProtoFields)(carouselBytes);
+        const cards = fAllBytes(carousel, 1).map((card) => parseInteractive(card, depth + 1));
+        if (cards.length > 0) {
+            input.cards = cards;
+        }
+    }
+    const context = parseContextInfo(fBytes(fields, 15), depth);
+    applyContext(input, context);
+    return input;
+};
+const parseCore = (fields, depth = 0) => {
+    checkDepth(depth);
+    const result = { content: { text: '' } };
+    const present = (field) => fBytes(fields, field);
+    const conversation = fString(fields, 1);
+    if (conversation !== undefined) {
+        result.content = { text: conversation };
+        return result;
+    }
+    const distribution = present(2);
+    if (distribution !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(distribution);
+        result.content = {
+            senderKeyDistribution: {
+                groupId: fString(inner, 1) ?? '',
+                distribution: fBytes(inner, 2) ?? new Uint8Array(0)
+            }
+        };
+        return result;
+    }
+    const image = present(3);
+    if (image !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(image);
+        const parsed = {
+            ...readMediaCore(inner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 })
+        };
+        const height = fNum(inner, 6);
+        if (height !== undefined) {
+            parsed.height = height;
+        }
+        const width = fNum(inner, 7);
+        if (width !== undefined) {
+            parsed.width = width;
+        }
+        if (fBool(inner, 25) === true) {
+            parsed.viewOnce = true;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { image: parsed };
+        return result;
+    }
+    const contact = present(4);
+    if (contact !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(contact);
+        const card = { displayName: fString(inner, 1) ?? '', vcard: fString(inner, 16) ?? '' };
+        const parsed = { list: [card] };
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { contacts: parsed };
+        return result;
+    }
+    const location = present(5);
+    if (location !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(location);
+        const parsed = {
+            latitude: fDouble(inner, 1) ?? 0,
+            longitude: fDouble(inner, 2) ?? 0
+        };
+        const name = fString(inner, 3);
+        if (name !== undefined) {
+            parsed.name = name;
+        }
+        const address = fString(inner, 4);
+        if (address !== undefined) {
+            parsed.address = address;
+        }
+        const accuracy = fNum(inner, 7);
+        if (accuracy !== undefined) {
+            parsed.accuracyInMeters = accuracy;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { location: parsed };
+        return result;
+    }
+    const extended = present(6);
+    if (extended !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(extended);
+        const parsed = { text: fString(inner, 1) ?? '' };
+        const matchedText = fString(inner, 2);
+        if (matchedText !== undefined) {
+            parsed.matchedText = matchedText;
+        }
+        const description = fString(inner, 5);
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+        const title = fString(inner, 6);
+        if (title !== undefined) {
+            parsed.title = title;
+        }
+        const jpegThumbnail = fBytes(inner, 16);
+        if (jpegThumbnail !== undefined) {
+            parsed.jpegThumbnail = jpegThumbnail;
+        }
+        const context = parseContextInfo(fBytes(inner, 17), depth);
+        applyContext(parsed, context);
+        result.content = { extendedText: parsed };
+        if (context.isForwarded === true) {
+            result.forwarded = true;
+        }
+        if (context.forwardingScore !== undefined) {
+            result.forwardingScore = context.forwardingScore;
+        }
+        return result;
+    }
+    const document = present(7);
+    if (document !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(document);
+        const parsed = {
+            ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 }),
+            fileName: fString(inner, 8) ?? ''
+        };
+        const title = fString(inner, 3);
+        if (title !== undefined) {
+            parsed.title = title;
+        }
+        const pageCount = fNum(inner, 6);
+        if (pageCount !== undefined) {
+            parsed.pageCount = pageCount;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { document: parsed };
+        return result;
+    }
+    const audio = present(8);
+    if (audio !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(audio);
+        const parsed = {
+            ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
+        };
+        const seconds = fNum(inner, 5);
+        if (seconds !== undefined) {
+            parsed.seconds = seconds;
+        }
+        const ptt = fBool(inner, 6);
+        if (ptt !== undefined) {
+            parsed.ptt = ptt;
+        }
+        const waveform = fBytes(inner, 19);
+        if (waveform !== undefined) {
+            parsed.waveform = waveform;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { audio: parsed };
+        return result;
+    }
+    const videoBytes = present(9) ?? present(66);
+    if (videoBytes !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(videoBytes);
+        const parsed = {
+            ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 })
+        };
+        const seconds = fNum(inner, 5);
+        if (seconds !== undefined) {
+            parsed.seconds = seconds;
+        }
+        if (fBool(inner, 8) === true) {
+            parsed.gifPlayback = true;
+        }
+        const height = fNum(inner, 9);
+        if (height !== undefined) {
+            parsed.height = height;
+        }
+        const width = fNum(inner, 10);
+        if (width !== undefined) {
+            parsed.width = width;
+        }
+        if (fBool(inner, 20) === true) {
+            parsed.viewOnce = true;
+        }
+        if (present(66) !== undefined) {
+            parsed.ptv = true;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { video: parsed };
+        return result;
+    }
+    const protocol = present(12);
+    if (protocol !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(protocol);
+        const type = fNum(inner, 2) ?? 0;
+        const keyBytes = fBytes(inner, 1);
+        if (type === 0 && keyBytes !== undefined) {
+            result.content = { delete: { key: parseMessageKey(keyBytes) } };
+            return result;
+        }
+        if (type === 11) {
+            result.content = { sharePhoneNumber: true };
+            return result;
+        }
+        if (type === 3) {
+            const parsed = { expirationSeconds: fNum(inner, 4) ?? 0 };
+            const settingTimestamp = fNum(inner, 5);
+            if (settingTimestamp !== undefined) {
+                parsed.settingTimestamp = settingTimestamp;
+            }
+            result.content = { disappearingSetting: parsed };
+            return result;
+        }
+        if (type === 27) {
+            const limitBytes = fBytes(inner, 24);
+            const parsed = { sharingLimited: false };
+            if (limitBytes !== undefined) {
+                const limit = (0, proto_js_1.readProtoFields)(limitBytes);
+                parsed.sharingLimited = fBool(limit, 1) ?? false;
+                const trigger = fNum(limit, 2);
+                if (trigger !== undefined) {
+                    parsed.trigger = trigger;
+                }
+                if (fBool(limit, 4) === true) {
+                    parsed.initiatedByMe = true;
+                }
+            }
+            result.content = { limitSharing: parsed };
+            return result;
+        }
+        fail('unknown-shape', `protocol message type ${type} has no content shape in this layer`);
+    }
+    const contactsArray = present(13);
+    if (contactsArray !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(contactsArray);
+        const parsed = {
+            list: fAllBytes(inner, 2).map((cardBytes) => {
+                const card = (0, proto_js_1.readProtoFields)(cardBytes);
+                return { displayName: fString(card, 1) ?? '', vcard: fString(card, 16) ?? '' };
+            })
+        };
+        const displayName = fString(inner, 1);
+        if (displayName !== undefined) {
+            parsed.displayName = displayName;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { contacts: parsed };
+        return result;
+    }
+    const liveLocation = present(18);
+    if (liveLocation !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(liveLocation);
+        const parsed = {
+            latitude: fDouble(inner, 1) ?? 0,
+            longitude: fDouble(inner, 2) ?? 0,
+            live: true
+        };
+        const accuracy = fNum(inner, 3);
+        if (accuracy !== undefined) {
+            parsed.accuracyInMeters = accuracy;
+        }
+        const caption = fString(inner, 6);
+        if (caption !== undefined) {
+            parsed.caption = caption;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { location: parsed };
+        return result;
+    }
+    const sticker = present(26);
+    if (sticker !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(sticker);
+        const audioBytes = fBytes(inner, 26);
+        if (audioBytes !== undefined) {
+            const stickerParsed = {
+                ...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
+            };
+            const audioInner = (0, proto_js_1.readProtoFields)(audioBytes);
+            const audioParsed = {
+                ...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
+            };
+            const seconds = fNum(audioInner, 5);
+            if (seconds !== undefined) {
+                audioParsed.seconds = seconds;
+            }
+            if (fBool(audioInner, 6) === true) {
+                audioParsed.ptt = true;
+            }
+            result.content = { stickerAudio: { sticker: stickerParsed, audio: audioParsed } };
+            return result;
+        }
+        const parsed = {
+            ...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
+        };
+        const height = fNum(inner, 6);
+        if (height !== undefined) {
+            parsed.height = height;
+        }
+        const width = fNum(inner, 7);
+        if (width !== undefined) {
+            parsed.width = width;
+        }
+        if (fBool(inner, 13) === true) {
+            parsed.isAnimated = true;
+        }
+        if (fBool(inner, 19) === true) {
+            parsed.isAvatar = true;
+        }
+        const emojis = fString(inner, 25);
+        if (emojis !== undefined) {
+            parsed.emojis = emojis;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { sticker: parsed };
+        return result;
+    }
+    const groupInvite = present(28);
+    if (groupInvite !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(groupInvite);
+        const parsed = {
+            groupJid: fString(inner, 1) ?? '',
+            inviteCode: fString(inner, 2) ?? ''
+        };
+        const inviteExpiration = fNum(inner, 3);
+        if (inviteExpiration !== undefined) {
+            parsed.inviteExpiration = inviteExpiration;
+        }
+        const groupName = fString(inner, 4);
+        if (groupName !== undefined) {
+            parsed.groupName = groupName;
+        }
+        const caption = fString(inner, 6);
+        if (caption !== undefined) {
+            parsed.caption = caption;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 7), depth));
+        result.content = { groupInvite: parsed };
+        return result;
+    }
+    const templateReply = present(29);
+    if (templateReply !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(templateReply);
+        const parsed = { selectedButtonId: fString(inner, 1) ?? '' };
+        const displayText = fString(inner, 2);
+        if (displayText !== undefined) {
+            parsed.displayText = displayText;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        result.content = { buttonReply: parsed };
+        return result;
+    }
+    const product = present(30);
+    if (product !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(product);
+        const snapshotBytes = fBytes(inner, 1);
+        const snapshot = snapshotBytes !== undefined ? (0, proto_js_1.readProtoFields)(snapshotBytes) : [];
+        const parsed = {
+            productId: fString(snapshot, 2) ?? '',
+            title: fString(snapshot, 3) ?? ''
+        };
+        const imageBytes = fBytes(snapshot, 1);
+        if (imageBytes !== undefined) {
+            const imageInner = (0, proto_js_1.readProtoFields)(imageBytes);
+            parsed.image = readMediaCore(imageInner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 });
+        }
+        const description = fString(snapshot, 4);
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+        const currencyCode = fString(snapshot, 5);
+        if (currencyCode !== undefined) {
+            parsed.currencyCode = currencyCode;
+        }
+        const priceAmount1000 = fNum(snapshot, 6);
+        if (priceAmount1000 !== undefined) {
+            parsed.priceAmount1000 = priceAmount1000;
+        }
+        const retailerId = fString(snapshot, 7);
+        if (retailerId !== undefined) {
+            parsed.retailerId = retailerId;
+        }
+        const url = fString(snapshot, 8);
+        if (url !== undefined) {
+            parsed.url = url;
+        }
+        const businessOwnerJid = fString(inner, 2);
+        if (businessOwnerJid !== undefined) {
+            parsed.businessOwnerJid = businessOwnerJid;
+        }
+        const body = fString(inner, 5);
+        if (body !== undefined) {
+            parsed.body = body;
+        }
+        const footer = fString(inner, 6);
+        if (footer !== undefined) {
+            parsed.footer = footer;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { product: parsed };
+        return result;
+    }
+    const list = present(36);
+    if (list !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(list);
+        const parsed = {
+            title: fString(inner, 1) ?? '',
+            buttonText: fString(inner, 3) ?? '',
+            sections: fAllBytes(inner, 5).map((sectionBytes) => {
+                const section = (0, proto_js_1.readProtoFields)(sectionBytes);
+                const parsedSection = {
+                    rows: fAllBytes(section, 2).map((rowBytes) => {
+                        const row = (0, proto_js_1.readProtoFields)(rowBytes);
+                        const parsedRow = {
+                            title: fString(row, 1) ?? '',
+                            rowId: fString(row, 3) ?? ''
+                        };
+                        const rowDescription = fString(row, 2);
+                        if (rowDescription !== undefined) {
+                            parsedRow.description = rowDescription;
+                        }
+                        return parsedRow;
+                    })
+                };
+                const sectionTitle = fString(section, 1);
+                if (sectionTitle !== undefined) {
+                    parsedSection.title = sectionTitle;
+                }
+                return parsedSection;
+            })
+        };
+        const description = fString(inner, 2);
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+        const footerText = fString(inner, 7);
+        if (footerText !== undefined) {
+            parsed.footerText = footerText;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth));
+        result.content = { list: parsed };
+        return result;
+    }
+    const listResponse = present(39);
+    if (listResponse !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(listResponse);
+        const parsed = { selectedRowId: '' };
+        const title = fString(inner, 1);
+        if (title !== undefined) {
+            parsed.title = title;
+        }
+        const replyBytes = fBytes(inner, 3);
+        if (replyBytes !== undefined) {
+            parsed.selectedRowId = fString((0, proto_js_1.readProtoFields)(replyBytes), 1) ?? '';
+        }
+        const description = fString(inner, 5);
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth));
+        result.content = { listReply: parsed };
+        return result;
+    }
+    const buttons = present(42);
+    if (buttons !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(buttons);
+        const parsed = {
+            contentText: fString(inner, 6) ?? '',
+            buttons: fAllBytes(inner, 9).map((buttonBytes) => {
+                const button = (0, proto_js_1.readProtoFields)(buttonBytes);
+                const textBytes = fBytes(button, 2);
+                return {
+                    buttonId: fString(button, 1) ?? '',
+                    displayText: textBytes !== undefined ? (fString((0, proto_js_1.readProtoFields)(textBytes), 1) ?? '') : ''
+                };
+            })
+        };
+        const footerText = fString(inner, 7);
+        if (footerText !== undefined) {
+            parsed.footerText = footerText;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth));
+        result.content = { buttons: parsed };
+        return result;
+    }
+    const buttonsResponse = present(43);
+    if (buttonsResponse !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(buttonsResponse);
+        const parsed = { selectedButtonId: fString(inner, 1) ?? '' };
+        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        result.content = { buttonReply: parsed };
+        return result;
+    }
+    const interactive = present(45);
+    if (interactive !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(interactive);
+        const widgetBytes = fBytes(inner, 8);
+        if (widgetBytes !== undefined) {
+            const widget = (0, proto_js_1.readProtoFields)(widgetBytes);
+            const parsed = { data: fString(widget, 2) ?? '' };
+            const uuid = fString(widget, 1);
+            if (uuid !== undefined) {
+                parsed.uuid = uuid;
+            }
+            const type = fString(widget, 3);
+            if (type !== undefined) {
+                parsed.type = type;
+            }
+            const fallback = fString(widget, 4);
+            if (fallback !== undefined) {
+                parsed.fallback = fallback;
+            }
+            const bodyBytes = fBytes(inner, 2);
+            if (bodyBytes !== undefined) {
+                const text = fString((0, proto_js_1.readProtoFields)(bodyBytes), 1);
+                if (text !== undefined) {
+                    parsed.text = text;
+                }
+            }
+            applyContext(parsed, parseContextInfo(fBytes(inner, 15), depth));
+            result.content = { a2ui: parsed };
+            return result;
+        }
+        result.content = { interactive: parseInteractive(interactive, depth) };
+        return result;
+    }
+    const reaction = present(46);
+    if (reaction !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(reaction);
+        const keyBytes = fBytes(inner, 1);
+        const parsed = {
+            key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
+            text: fString(inner, 2) ?? ''
+        };
+        const senderTimestampMs = fNum(inner, 4);
+        if (senderTimestampMs !== undefined) {
+            parsed.senderTimestampMs = senderTimestampMs;
+        }
+        result.content = { reaction: parsed };
+        return result;
+    }
+    const pollCreationBytes = present(64) ?? present(49);
+    if (pollCreationBytes !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(pollCreationBytes);
+        const parsed = {
+            name: fString(inner, 2) ?? '',
+            options: fAllBytes(inner, 3).map((optionBytes) => fString((0, proto_js_1.readProtoFields)(optionBytes), 1) ?? '')
+        };
+        const encKey = fBytes(inner, 1);
+        if (encKey !== undefined) {
+            parsed.encKey = encKey;
+        }
+        const selectableCount = fNum(inner, 4);
+        if (selectableCount !== undefined) {
+            parsed.selectableCount = selectableCount;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 5), depth));
+        result.content = { pollCreation: parsed };
+        return result;
+    }
+    const pollUpdate = present(50);
+    if (pollUpdate !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(pollUpdate);
+        const keyBytes = fBytes(inner, 1);
+        const voteBytes = fBytes(inner, 2);
+        const vote = voteBytes !== undefined ? (0, proto_js_1.readProtoFields)(voteBytes) : [];
+        const parsed = {
+            pollKey: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
+            encPayload: fBytes(vote, 1) ?? new Uint8Array(0),
+            encIv: fBytes(vote, 2) ?? new Uint8Array(0)
+        };
+        const senderTimestampMs = fNum(inner, 4);
+        if (senderTimestampMs !== undefined) {
+            parsed.senderTimestampMs = senderTimestampMs;
+        }
+        result.content = { pollVote: parsed };
+        return result;
+    }
+    const requestPhone = present(54);
+    if (requestPhone !== undefined) {
+        result.content = { requestPhoneNumber: true };
+        return result;
+    }
+    const pin = present(63);
+    if (pin !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(pin);
+        const keyBytes = fBytes(inner, 1);
+        const parsed = {
+            key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
+            type: fNum(inner, 2) === 2 ? 'unpin' : 'pin'
+        };
+        const senderTimestampMs = fNum(inner, 3);
+        if (senderTimestampMs !== undefined) {
+            parsed.senderTimestampMs = senderTimestampMs;
+        }
+        result.content = { pin: parsed };
+        return result;
+    }
+    const event = present(75);
+    if (event !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(event);
+        const parsed = {
+            name: fString(inner, 3) ?? '',
+            startTime: fNum(inner, 7) ?? 0
+        };
+        const description = fString(inner, 4);
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+        const endTime = fNum(inner, 8);
+        if (endTime !== undefined) {
+            parsed.endTime = endTime;
+        }
+        const joinLink = fString(inner, 6);
+        if (joinLink !== undefined) {
+            parsed.joinLink = joinLink;
+        }
+        if (fBool(inner, 9) === true) {
+            parsed.extraGuestsAllowed = true;
+        }
+        if (fBool(inner, 2) === true) {
+            parsed.canceled = true;
+        }
+        const locationBytes = fBytes(inner, 5);
+        if (locationBytes !== undefined) {
+            const locationFields = (0, proto_js_1.readProtoFields)(locationBytes);
+            const location = {
+                latitude: fDouble(locationFields, 1) ?? 0,
+                longitude: fDouble(locationFields, 2) ?? 0
+            };
+            const locationName = fString(locationFields, 3);
+            if (locationName !== undefined) {
+                location.name = locationName;
+            }
+            parsed.location = location;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 1), depth));
+        result.content = { event: parsed };
+        return result;
+    }
+    const album = present(83);
+    if (album !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(album);
+        const parsed = {};
+        const imageCount = fNum(inner, 2);
+        if (imageCount !== undefined) {
+            parsed.expectedImageCount = imageCount;
+        }
+        const videoCount = fNum(inner, 3);
+        if (videoCount !== undefined) {
+            parsed.expectedVideoCount = videoCount;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        result.content = { album: parsed };
+        return result;
+    }
+    const stickerPack = present(86);
+    if (stickerPack !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(stickerPack);
+        const parsed = {
+            stickerPackId: fString(inner, 1) ?? '',
+            name: fString(inner, 2) ?? '',
+            publisher: fString(inner, 3) ?? '',
+            stickers: fAllBytes(inner, 4).map((stickerBytes) => {
+                const stickerFields = (0, proto_js_1.readProtoFields)(stickerBytes);
+                const entry = {};
+                const fileName = fString(stickerFields, 1);
+                if (fileName !== undefined) {
+                    entry.fileName = fileName;
+                }
+                if (fBool(stickerFields, 2) === true) {
+                    entry.isAnimated = true;
+                }
+                const emojis = fAllBytes(stickerFields, 3).map((emoji) => new TextDecoder().decode(emoji));
+                if (emojis.length > 0) {
+                    entry.emojis = emojis;
+                }
+                return entry;
+            })
+        };
+        const fileLength = fNum(inner, 5);
+        if (fileLength !== undefined) {
+            parsed.fileLength = fileLength;
+        }
+        const fileSha256 = fBytes(inner, 6);
+        if (fileSha256 !== undefined) {
+            parsed.fileSha256 = fileSha256;
+        }
+        const caption = fString(inner, 10);
+        if (caption !== undefined) {
+            parsed.caption = caption;
+        }
+        const packDescription = fString(inner, 12);
+        if (packDescription !== undefined) {
+            parsed.packDescription = packDescription;
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 11), depth));
+        result.content = { stickerPack: parsed };
+        return result;
+    }
+    const pollResult = present(88);
+    if (pollResult !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(pollResult);
+        const parsed = {
+            name: fString(inner, 1) ?? '',
+            votes: fAllBytes(inner, 2).map((voteBytes) => {
+                const vote = (0, proto_js_1.readProtoFields)(voteBytes);
+                return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 };
+            })
+        };
+        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        result.content = { pollResult: parsed };
+        return result;
+    }
+    const rich = present(97);
+    if (rich !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(rich);
+        const subs = fAllBytes(inner, 2);
+        const texts = subs.map((sub) => fString((0, proto_js_1.readProtoFields)(sub), 3) ?? '');
+        const parsed = { text: texts[0] ?? '' };
+        if (texts.length > 1) {
+            parsed.additionalTexts = texts.slice(1);
+        }
+        applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth));
+        result.content = { aiRichResponse: parsed };
+        return result;
+    }
+    const limitSharingWrap = present(99);
+    if (limitSharingWrap !== undefined) {
+        const innerFields = (0, proto_js_1.readProtoFields)(limitSharingWrap);
+        const innerMessage = fBytes(innerFields, 1);
+        if (innerMessage !== undefined) {
+            return parseCore((0, proto_js_1.readProtoFields)(innerMessage), depth + 1);
+        }
+    }
+    return fail('unknown-shape', 'message proto carries no content shape known to this layer');
+};
+const parseMessageProto = (bytes, depth = 0) => {
+    checkDepth(depth);
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+        fail('empty-message', 'message proto bytes must be a non-empty Uint8Array');
+    }
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    for (const version of ['v1', 'v2', 'v2ext']) {
+        const wrapped = fBytes(fields, VIEW_ONCE_FIELD[version]);
+        if (wrapped !== undefined) {
+            const inner = fBytes((0, proto_js_1.readProtoFields)(wrapped), 1);
+            if (inner === undefined) {
+                fail('invalid-view-once', 'view-once wrapper carries no inner message');
+            }
+            const parsed = (0, exports.parseMessageProto)(inner, depth + 1);
+            parsed.viewOnce = version;
+            return parsed;
+        }
+    }
+    const parsed = parseCore(fields, depth);
+    const contextInfoBytes = fBytes(fields, 35);
+    if (contextInfoBytes !== undefined) {
+        const contextInfo = (0, proto_js_1.readProtoFields)(contextInfoBytes);
+        const secret = fBytes(contextInfo, 3);
+        if (secret !== undefined) {
+            parsed.messageSecret = secret;
+        }
+        if (fBytes(contextInfo, 7) !== undefined) {
+            parsed.aiLabel = true;
+        }
+    }
+    return parsed;
+};
+exports.parseMessageProto = parseMessageProto;
+//# sourceMappingURL=message-proto.js.map

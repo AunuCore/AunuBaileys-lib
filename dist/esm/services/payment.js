@@ -1,0 +1,364 @@
+// Payment reminder and split-payment builders (D-1475-C).
+//
+// Shape honesty: this tree records no native payment, payment-invite
+// or reminder message shape — the content catalog carries no entry for
+// the family and the message encoder carries no field for it, so no
+// native field number is invented here. What the tree does encode,
+// and what these builders honestly ride, is:
+// - money: the product shape's money convention (a currency code
+//   string plus an amount in thousandths of the major unit), and
+// - transport: the interactive message shape, whose flow params slot
+//   carries a structured JSON payload by design. Every builder emits
+//   an interactive content value whose params slot carries the
+//   validated payment payload, so the output encodes and decodes
+//   through the existing message proto path and the payload is
+//   recovered verbatim by readPaymentContent.
+// A native payment message field stays deferred until a shape for it
+// is recorded in the catalog.
+//
+// The family offset recorded for this surface is 1000: the numeric
+// code of every enum value below is the offset plus the value's index
+// in its list, and the codes ride inside the JSON payload.
+//
+// All builders are pure (no I/O, no state) and every malformed input
+// is rejected at the boundary with a structured KernelError whose code
+// starts with 'payment/'. Nothing is silently coerced.
+import { KernelError } from '../kernel/errors.js';
+// ---- errors -----------------------------------------------------------------
+const fail = (code, message, context) => {
+    throw new KernelError(`payment/${code}`, message, context);
+};
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const reqRecord = (value, code, what) => {
+    if (!isRecord(value)) {
+        fail(code, `${what} must be an object`, { what });
+    }
+    return value;
+};
+const reqString = (value, code, what) => {
+    if (typeof value !== 'string' || value.length === 0) {
+        fail(code, `${what} must be a non-empty string`, { what });
+    }
+    return value;
+};
+const optString = (value, code, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    return reqString(value, code, what);
+};
+/** Timestamps and expiries: finite, non-negative, exactly representable integers. */
+const optTimestamp = (value, code, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        fail(code, `${what} must be a finite non-negative integer when present`, { what });
+    }
+    return value;
+};
+// ---- enums --------------------------------------------------------------------
+/** Recorded field offset for this payment family; enum codes start here. */
+export const PAYMENT_FIELD_OFFSET = 1000;
+export const SPLIT_PAYMENT_STATUSES = ['pending', 'partially-paid', 'paid', 'cancelled', 'expired'];
+export const REMINDER_FREQUENCIES = ['once', 'daily', 'weekly', 'monthly'];
+export const REMINDER_STATUSES = ['scheduled', 'sent', 'cancelled', 'completed'];
+export const isSplitPaymentStatus = (value) => typeof value === 'string' && SPLIT_PAYMENT_STATUSES.includes(value);
+export const isReminderFrequency = (value) => typeof value === 'string' && REMINDER_FREQUENCIES.includes(value);
+export const isReminderStatus = (value) => typeof value === 'string' && REMINDER_STATUSES.includes(value);
+const statusCodeOf = (values, value) => PAYMENT_FIELD_OFFSET + values.indexOf(value);
+const reqSplitStatus = (value, what) => {
+    if (!isSplitPaymentStatus(value)) {
+        fail('invalid-status', `${what} must be one of: ${SPLIT_PAYMENT_STATUSES.join(', ')}`, { what });
+    }
+    return value;
+};
+const reqReminderStatus = (value, what) => {
+    if (!isReminderStatus(value)) {
+        fail('invalid-status', `${what} must be one of: ${REMINDER_STATUSES.join(', ')}`, { what });
+    }
+    return value;
+};
+const reqReminderFrequency = (value, what) => {
+    if (!isReminderFrequency(value)) {
+        fail('invalid-reminder', `${what} must be one of: ${REMINDER_FREQUENCIES.join(', ')}`, { what });
+    }
+    return value;
+};
+const CURRENCY_PATTERN = /^[A-Z]{3}$/;
+const MAX_AMOUNT1000 = Number.MAX_SAFE_INTEGER;
+const checkCurrency = (value, what) => {
+    if (typeof value !== 'string' || !CURRENCY_PATTERN.test(value)) {
+        fail('invalid-money', `${what} must be a three-letter uppercase currency code`, { what });
+    }
+    return value;
+};
+/**
+ * Build a money value from a major-unit amount. Negative, non-finite
+ * and over-precise amounts (more than three decimal places, which the
+ * thousandths wire form cannot represent) are rejected, never rounded
+ * silently.
+ */
+export const money = (amount, currencyCode) => {
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) {
+        fail('invalid-money', 'a money amount must be a finite non-negative number', { amount: String(amount) });
+    }
+    const currency = checkCurrency(currencyCode, 'money currency');
+    const scaled = amount * 1000;
+    const amount1000 = Math.round(scaled);
+    if (Math.abs(scaled - amount1000) > 1e-6 || amount1000 > MAX_AMOUNT1000) {
+        fail('invalid-money', 'a money amount carries more precision than the thousandths form can hold', { amount: String(amount) });
+    }
+    return { currencyCode: currency, amount1000 };
+};
+const readAmount1000 = (value, what) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        fail('invalid-money', `${what} must be a finite non-negative integer in thousandths`, { what });
+    }
+    return value;
+};
+/**
+ * Guarded reader for money values arriving as unknown data. Accepts
+ * the canonical shape ({ currencyCode, amount1000 }), the product
+ * shape's field name ({ currencyCode, priceAmount1000 }) and a
+ * major-unit form ({ currency | currencyCode, amount }); anything
+ * else is a structured rejection.
+ */
+export const readMoney = (value) => {
+    const record = reqRecord(value, 'invalid-money', 'money');
+    const currency = checkCurrency(record['currencyCode'] ?? record['currency'], 'money currency');
+    if (record['amount1000'] !== undefined) {
+        return { currencyCode: currency, amount1000: readAmount1000(record['amount1000'], 'money.amount1000') };
+    }
+    if (record['priceAmount1000'] !== undefined) {
+        return { currencyCode: currency, amount1000: readAmount1000(record['priceAmount1000'], 'money.priceAmount1000') };
+    }
+    if (record['amount'] !== undefined) {
+        return money(record['amount'], currency);
+    }
+    return fail('invalid-money', 'money needs an amount1000, priceAmount1000 or amount field');
+};
+const reqPositiveMoney = (value, code, what) => {
+    const parsed = readMoney(value);
+    if (parsed.amount1000 <= 0) {
+        fail(code, `${what} must be a positive amount`, { what });
+    }
+    return parsed;
+};
+/** Plain major-unit rendering for the human-readable body text: 50000 thousandths in IDR renders as "IDR 50". */
+const formatMoney = (value) => {
+    const whole = Math.floor(value.amount1000 / 1000);
+    const fraction = value.amount1000 % 1000;
+    if (fraction === 0) {
+        return `${value.currencyCode} ${whole}`;
+    }
+    const fractionText = String(fraction).padStart(3, '0').replace(/0+$/, '');
+    return `${value.currencyCode} ${whole}.${fractionText}`;
+};
+const toContent = (heading, bodyLines, payload) => {
+    return {
+        interactive: {
+            headerTitle: heading,
+            bodyText: bodyLines.join('\n'),
+            messageParamsJson: JSON.stringify(payload)
+        }
+    };
+};
+const readParticipants = (value, currencyCode) => {
+    if (!Array.isArray(value) || value.length === 0) {
+        fail('invalid-split-payment', 'splitPayment.participants must be a non-empty array');
+    }
+    const seen = new Set();
+    const participants = [];
+    for (const entry of value) {
+        const record = reqRecord(entry, 'invalid-split-payment', 'splitPayment.participants[]');
+        const participant = reqString(record['participant'], 'invalid-split-payment', 'splitPayment.participants[].participant');
+        if (seen.has(participant)) {
+            fail('invalid-split-payment', `split payment participant "${participant}" appears twice`, { participant });
+        }
+        seen.add(participant);
+        const amount = reqPositiveMoney(record['amount'], 'invalid-split-payment', 'splitPayment.participants[].amount');
+        if (amount.currencyCode !== currencyCode) {
+            fail('invalid-split-payment', 'every split share must use the total currency', { participant });
+        }
+        participants.push({ participant, amount });
+    }
+    return participants;
+};
+const validateSplitPayload = (record) => {
+    const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPayment.requestId');
+    const total = reqPositiveMoney(record['total'], 'invalid-split-payment', 'splitPayment.total');
+    const participants = readParticipants(record['participants'], total.currencyCode);
+    let sum = 0;
+    for (const entry of participants) {
+        sum += entry.amount.amount1000;
+    }
+    if (sum !== total.amount1000) {
+        fail('invalid-split-payment', 'split shares must add up to the total', { total: total.amount1000, sum });
+    }
+    const status = record['status'] === undefined ? 'pending' : reqSplitStatus(record['status'], 'splitPayment.status');
+    const payload = {
+        kind: 'split-payment',
+        version: 1,
+        requestId,
+        status: status,
+        statusCode: statusCodeOf(SPLIT_PAYMENT_STATUSES, status),
+        total,
+        participants
+    };
+    const title = optString(record['title'], 'invalid-split-payment', 'splitPayment.title');
+    if (title !== undefined) {
+        payload.title = title;
+    }
+    const note = optString(record['note'], 'invalid-split-payment', 'splitPayment.note');
+    if (note !== undefined) {
+        payload.note = note;
+    }
+    const expiresAt = optTimestamp(record['expiresAt'], 'invalid-split-payment', 'splitPayment.expiresAt');
+    if (expiresAt !== undefined) {
+        payload.expiresAt = expiresAt;
+    }
+    return payload;
+};
+/** Build a split-payment request: one total, split into per-participant shares that must add up to it. */
+export const buildSplitPayment = (input) => {
+    const record = reqRecord(input, 'invalid-split-payment', 'splitPayment');
+    const payload = validateSplitPayload(record);
+    const lines = [`Total: ${formatMoney(payload.total)}`];
+    for (const entry of payload.participants) {
+        lines.push(`${entry.participant}: ${formatMoney(entry.amount)}`);
+    }
+    if (payload.note !== undefined) {
+        lines.push(payload.note);
+    }
+    return { payload, content: toContent(payload.title ?? 'Split payment', lines, payload) };
+};
+const validateSplitUpdatePayload = (record) => {
+    const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPaymentUpdate.requestId');
+    if (record['status'] === undefined) {
+        fail('invalid-split-payment', 'splitPaymentUpdate.status is required');
+    }
+    const status = reqSplitStatus(record['status'], 'splitPaymentUpdate.status');
+    const payload = {
+        kind: 'split-payment-update',
+        version: 1,
+        requestId,
+        status,
+        statusCode: statusCodeOf(SPLIT_PAYMENT_STATUSES, status)
+    };
+    const participant = optString(record['participant'], 'invalid-split-payment', 'splitPaymentUpdate.participant');
+    if (participant !== undefined) {
+        payload.participant = participant;
+    }
+    if (record['amount'] !== undefined) {
+        payload.amount = reqPositiveMoney(record['amount'], 'invalid-split-payment', 'splitPaymentUpdate.amount');
+    }
+    const note = optString(record['note'], 'invalid-split-payment', 'splitPaymentUpdate.note');
+    if (note !== undefined) {
+        payload.note = note;
+    }
+    const updatedAt = optTimestamp(record['updatedAt'], 'invalid-split-payment', 'splitPaymentUpdate.updatedAt');
+    if (updatedAt !== undefined) {
+        payload.updatedAt = updatedAt;
+    }
+    return payload;
+};
+/** Build an update to an existing split payment (a status change, optionally one participant's share). */
+export const buildSplitPaymentUpdate = (input) => {
+    const record = reqRecord(input, 'invalid-split-payment', 'splitPaymentUpdate');
+    const payload = validateSplitUpdatePayload(record);
+    const lines = [`Split ${payload.requestId}: ${payload.status}`];
+    if (payload.participant !== undefined && payload.amount !== undefined) {
+        lines.push(`${payload.participant}: ${formatMoney(payload.amount)}`);
+    }
+    else if (payload.participant !== undefined) {
+        lines.push(payload.participant);
+    }
+    else if (payload.amount !== undefined) {
+        lines.push(formatMoney(payload.amount));
+    }
+    if (payload.note !== undefined) {
+        lines.push(payload.note);
+    }
+    return { payload, content: toContent('Split payment update', lines, payload) };
+};
+const validateReminderPayload = (record) => {
+    const referenceId = reqString(record['referenceId'], 'invalid-reminder', 'paymentReminder.referenceId');
+    const amount = reqPositiveMoney(record['amount'], 'invalid-reminder', 'paymentReminder.amount');
+    const frequency = reqReminderFrequency(record['frequency'], 'paymentReminder.frequency');
+    const status = record['status'] === undefined ? 'scheduled' : reqReminderStatus(record['status'], 'paymentReminder.status');
+    const payload = {
+        kind: 'payment-reminder',
+        version: 1,
+        referenceId,
+        amount,
+        frequency,
+        frequencyCode: statusCodeOf(REMINDER_FREQUENCIES, frequency),
+        status: status,
+        statusCode: statusCodeOf(REMINDER_STATUSES, status)
+    };
+    const recipient = optString(record['recipient'], 'invalid-reminder', 'paymentReminder.recipient');
+    if (recipient !== undefined) {
+        payload.recipient = recipient;
+    }
+    const dueAt = optTimestamp(record['dueAt'], 'invalid-reminder', 'paymentReminder.dueAt');
+    if (dueAt !== undefined) {
+        payload.dueAt = dueAt;
+    }
+    const note = optString(record['note'], 'invalid-reminder', 'paymentReminder.note');
+    if (note !== undefined) {
+        payload.note = note;
+    }
+    return payload;
+};
+/** Build a payment reminder for one amount on a repeating (or one-off) schedule. */
+export const buildPaymentReminder = (input) => {
+    const record = reqRecord(input, 'invalid-reminder', 'paymentReminder');
+    const payload = validateReminderPayload(record);
+    const lines = [`Amount: ${formatMoney(payload.amount)}`, `Frequency: ${payload.frequency}`, `Status: ${payload.status}`];
+    if (payload.note !== undefined) {
+        lines.push(payload.note);
+    }
+    return { payload, content: toContent('Payment reminder', lines, payload) };
+};
+// ---- reading back ------------------------------------------------------------------------
+/**
+ * Recover and fully re-validate a payment payload from a content value
+ * (typically the parsed form of a message built here). Content that is
+ * not an interactive payment carrier, carries unparseable params, or
+ * carries a payload that fails the builder validation is rejected
+ * with a structured error — never returned half-checked.
+ */
+export const readPaymentContent = (content) => {
+    const record = reqRecord(content, 'invalid-payload', 'payment content');
+    const interactive = record['interactive'];
+    if (!isRecord(interactive)) {
+        fail('invalid-payload', 'payment content must be an interactive content value');
+    }
+    const params = interactive['messageParamsJson'];
+    if (typeof params !== 'string' || params.length === 0) {
+        fail('invalid-payload', 'payment content carries no params payload');
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(params);
+    }
+    catch {
+        fail('invalid-payload', 'payment content params are not valid JSON');
+    }
+    const payloadRecord = reqRecord(parsed, 'invalid-payload', 'payment payload');
+    if (payloadRecord['version'] !== 1) {
+        fail('invalid-payload', 'payment payload version must be 1');
+    }
+    switch (payloadRecord['kind']) {
+        case 'split-payment':
+            return validateSplitPayload(payloadRecord);
+        case 'split-payment-update':
+            return validateSplitUpdatePayload(payloadRecord);
+        case 'payment-reminder':
+            return validateReminderPayload(payloadRecord);
+        default:
+            return fail('invalid-payload', `unknown payment payload kind "${String(payloadRecord['kind'])}"`);
+    }
+};
+//# sourceMappingURL=payment.js.map

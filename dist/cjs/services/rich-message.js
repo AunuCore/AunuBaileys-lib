@@ -1,0 +1,348 @@
+"use strict";
+// Rich message primitive builder (spec/content-catalog.md, the rich
+// response entry and its builder sub-entry).
+//
+// Callers describe a rich message as a list of structured primitives.
+// This module validates every primitive at the boundary and compiles
+// the ones whose wire shape is recorded in the catalog into the rich
+// response content shape, through the ONE shared encoder in
+// message-proto.ts — so a built rich message and a relayed one can
+// never diverge (invariant D).
+//
+// Honesty rule: a primitive whose sub-message shape is NOT recorded in
+// the catalog is never encoded with invented wire fields and never
+// dropped silently. It is validated like every other primitive and
+// then reported back in the result's `deferred` list, per primitive,
+// so the caller decides what to do with it. A primitive list with no
+// encodable primitive at all is a structured refusal, not an empty
+// rich message.
+//
+// The same primitives can be wrapped as a pending edit: a protocol
+// message (outer field 12) carrying the target message key, the edit
+// type of the protocol type enum already partially recorded in
+// message-proto.ts (share-phone 11, limit-sharing 27), and the rebuilt
+// rich message embedded whole as the edited message (field 14).
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.parseRichEdit = exports.buildRichEdit = exports.buildRichMessage = exports.compileRichMessage = exports.RICH_EDIT_PROTOCOL_TYPE = exports.MAX_RICH_PRIMITIVES = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+const proto_js_1 = require("../kernel/session/proto.js");
+const message_proto_js_1 = require("./message-proto.js");
+// ---- errors and bounds ------------------------------------------------------
+const fail = (code, message, context) => {
+    throw new errors_js_1.KernelError(`content/${code}`, message, context);
+};
+/** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
+exports.MAX_RICH_PRIMITIVES = 64;
+const MAX_RICH_TEXT_LENGTH = 65536;
+const MAX_TABLE_ROWS = 256;
+const MAX_TABLE_CELLS = 64;
+const MAX_HSCROLL_ITEMS = 64;
+const MAX_SOURCES = 32;
+const MAX_SUGGESTIONS = 32;
+const MAX_CITATIONS = 64;
+const MAX_ENTITIES = 64;
+/** Protocol message type for a message edit, from the same protocol type enum whose other values are recorded in message-proto.ts. */
+exports.RICH_EDIT_PROTOCOL_TYPE = 14;
+const DEFERRED_REASON = 'no sub-message shape for this primitive is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
+// ---- input guards ---------------------------------------------------------------
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const reqRecord = (value, what) => {
+    if (!isRecord(value)) {
+        fail('rich-invalid-primitive', `${what} must be an object`, { what });
+    }
+    return value;
+};
+const reqText = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0) {
+        fail('rich-invalid-primitive', `${what} must be a non-empty string`, { what });
+    }
+    if (value.length > MAX_RICH_TEXT_LENGTH) {
+        fail('rich-invalid-primitive', `${what} exceeds the ${MAX_RICH_TEXT_LENGTH}-character cap`, { what, length: value.length });
+    }
+    return value;
+};
+const optText = (value, what) => {
+    if (value === undefined) {
+        return;
+    }
+    if (typeof value !== 'string' || value.length === 0) {
+        fail('rich-invalid-primitive', `${what} must be a non-empty string when present`, { what });
+    }
+};
+/** Wire-adjacent numbers are sanitized at the boundary: safe integers inside an explicit range, never a bare typeof check. */
+const reqIndex = (value, what) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        fail('rich-invalid-primitive', `${what} must be a finite non-negative safe integer`, { what });
+    }
+    return value;
+};
+const reqList = (value, what, max) => {
+    if (!Array.isArray(value) || value.length === 0 || value.length > max) {
+        fail('rich-invalid-primitive', `${what} must be an array of 1..${max} entries`, { what });
+    }
+    return value;
+};
+const validateCitations = (value, textLength, what) => {
+    if (value === undefined) {
+        return;
+    }
+    for (const entry of reqList(value, what, MAX_CITATIONS)) {
+        const citation = reqRecord(entry, `${what} entry`);
+        const start = reqIndex(citation['startIndex'], `${what}.startIndex`);
+        const end = reqIndex(citation['endIndex'], `${what}.endIndex`);
+        if (end <= start || end > textLength) {
+            fail('rich-invalid-primitive', `${what} needs startIndex < endIndex within the owning text`, {
+                what,
+                startIndex: start,
+                endIndex: end,
+                textLength
+            });
+        }
+        optText(citation['title'], `${what}.title`);
+        optText(citation['url'], `${what}.url`);
+    }
+};
+const validateEntities = (value, textLength, what) => {
+    if (value === undefined) {
+        return;
+    }
+    for (const entry of reqList(value, what, MAX_ENTITIES)) {
+        const entity = reqRecord(entry, `${what} entry`);
+        if (typeof entity['type'] !== 'string' || entity['type'].length === 0) {
+            fail('rich-invalid-primitive', `${what}.type must be a non-empty string`, { what });
+        }
+        const offset = reqIndex(entity['offset'], `${what}.offset`);
+        const length = reqIndex(entity['length'], `${what}.length`);
+        if (length === 0 || offset + length > textLength) {
+            fail('rich-invalid-primitive', `${what} needs a positive length staying inside the owning text`, {
+                what,
+                offset,
+                length,
+                textLength
+            });
+        }
+    }
+};
+const validateDeferredPrimitive = (kind, record, what) => {
+    switch (kind) {
+        case 'code': {
+            reqText(record['code'], `${what}.code`);
+            optText(record['language'], `${what}.language`);
+            return;
+        }
+        case 'table': {
+            for (const row of reqList(record['rows'], `${what}.rows`, MAX_TABLE_ROWS)) {
+                for (const cell of reqList(row, `${what}.rows entry`, MAX_TABLE_CELLS)) {
+                    if (typeof cell !== 'string') {
+                        fail('rich-invalid-primitive', `${what}.rows cells must be strings`, { what });
+                    }
+                }
+            }
+            return;
+        }
+        case 'html': {
+            reqText(record['html'], `${what}.html`);
+            return;
+        }
+        case 'image':
+        case 'imageV2': {
+            reqText(record['url'], `${what}.url`);
+            optText(record['caption'], `${what}.caption`);
+            return;
+        }
+        case 'hscroll': {
+            for (const item of reqList(record['items'], `${what}.items`, MAX_HSCROLL_ITEMS)) {
+                const entry = reqRecord(item, `${what}.items entry`);
+                reqText(entry['id'], `${what}.items.id`);
+                reqText(entry['title'], `${what}.items.title`);
+            }
+            return;
+        }
+        case 'sources': {
+            for (const source of reqList(record['sources'], `${what}.sources`, MAX_SOURCES)) {
+                const entry = reqRecord(source, `${what}.sources entry`);
+                reqText(entry['title'], `${what}.sources.title`);
+                reqText(entry['url'], `${what}.sources.url`);
+            }
+            return;
+        }
+        case 'tip':
+        case 'footer': {
+            reqText(record['text'], `${what}.text`);
+            return;
+        }
+        case 'suggestions': {
+            for (const suggestion of reqList(record['suggestions'], `${what}.suggestions`, MAX_SUGGESTIONS)) {
+                if (typeof suggestion !== 'string' || suggestion.length === 0) {
+                    fail('rich-invalid-primitive', `${what}.suggestions entries must be non-empty strings`, { what });
+                }
+            }
+            return;
+        }
+        case 'footerAction': {
+            reqText(record['label'], `${what}.label`);
+            optText(record['url'], `${what}.url`);
+            optText(record['actionId'], `${what}.actionId`);
+            return;
+        }
+        default: {
+            fail('rich-invalid-primitive', `unknown rich primitive kind "${kind}"`, { what, kind });
+        }
+    }
+};
+// ---- compile ----------------------------------------------------------------------
+/**
+ * Validates the whole primitive list and compiles the encodable part.
+ * Text primitives become the rich shape's text sub-messages in caller
+ * order (first text is the primary sub-message, the rest follow it);
+ * every other validated primitive is reported in `deferred`.
+ */
+const compileRichMessage = (primitives) => {
+    const raw = primitives;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > exports.MAX_RICH_PRIMITIVES) {
+        fail('rich-invalid-primitives', `a rich message needs 1..${exports.MAX_RICH_PRIMITIVES} primitives`, {
+            count: Array.isArray(raw) ? raw.length : -1
+        });
+    }
+    const texts = [];
+    const deferred = [];
+    const list = raw;
+    for (let index = 0; index < list.length; index += 1) {
+        const what = `primitives[${index}]`;
+        const record = reqRecord(list[index], what);
+        const kind = record['kind'];
+        if (typeof kind !== 'string' || kind.length === 0) {
+            fail('rich-invalid-primitive', `${what}.kind must be a non-empty string`, { what });
+        }
+        if (kind === 'text') {
+            const text = reqText(record['text'], `${what}.text`);
+            validateCitations(record['citations'], text.length, `${what}.citations`);
+            validateEntities(record['entities'], text.length, `${what}.entities`);
+            texts.push(text);
+            if (Array.isArray(record['citations']) && record['citations'].length > 0) {
+                deferred.push({ index, kind: 'citation', reason: DEFERRED_REASON });
+            }
+            if (Array.isArray(record['entities']) && record['entities'].length > 0) {
+                deferred.push({ index, kind: 'inlineEntity', reason: DEFERRED_REASON });
+            }
+            continue;
+        }
+        validateDeferredPrimitive(kind, record, what);
+        deferred.push({ index, kind: kind, reason: DEFERRED_REASON });
+    }
+    const [first, ...rest] = texts;
+    if (first === undefined) {
+        fail('rich-no-encodable-primitive', 'none of the supplied primitives has a recorded wire shape yet; refusing to build an empty rich message', { deferredKinds: deferred.map((entry) => entry.kind) });
+    }
+    const rich = { text: first };
+    if (rest.length > 0) {
+        rich.additionalTexts = rest;
+    }
+    return { content: { aiRichResponse: rich }, deferred };
+};
+exports.compileRichMessage = compileRichMessage;
+/** Compiles and encodes through the shared message-proto encoder: the exact bytes a relay of the same content reproduces. */
+const buildRichMessage = (primitives) => {
+    const compiled = (0, exports.compileRichMessage)(primitives);
+    return { content: compiled.content, deferred: compiled.deferred, protoBytes: (0, message_proto_js_1.buildMessageProto)(compiled.content) };
+};
+exports.buildRichMessage = buildRichMessage;
+// ---- pending edit via protocol message ----------------------------------------------
+const validateKey = (value) => {
+    if (!isRecord(value)) {
+        fail('rich-invalid-key', 'a rich edit needs the target message key as an object');
+    }
+    const record = value;
+    const chat = record['chat'];
+    const id = record['id'];
+    if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
+        fail('rich-invalid-key', 'a rich edit key needs non-empty chat and id strings');
+    }
+    const key = { chat: chat, id: id };
+    if (record['fromMe'] !== undefined) {
+        if (typeof record['fromMe'] !== 'boolean') {
+            fail('rich-invalid-key', 'a rich edit key fromMe must be a boolean when present');
+        }
+        key.fromMe = record['fromMe'];
+    }
+    if (record['participant'] !== undefined) {
+        if (typeof record['participant'] !== 'string') {
+            fail('rich-invalid-key', 'a rich edit key participant must be a string when present');
+        }
+        key.participant = record['participant'];
+    }
+    return key;
+};
+/** Message key layout identical to the one the shared encoder writes for its other keyed shapes (chat 1, fromMe 2, id 3, participant 4). */
+const buildKeyBytes = (key) => {
+    const writer = new proto_js_1.ProtoWriter().stringField(1, key.chat);
+    if (key.fromMe !== undefined) {
+        writer.boolField(2, key.fromMe);
+    }
+    writer.stringField(3, key.id);
+    if (key.participant !== undefined) {
+        writer.stringField(4, key.participant);
+    }
+    return writer.finish();
+};
+const parseKeyBytes = (bytes) => {
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const decode = (field) => {
+        const entry = fields.find((candidate) => candidate.field === field);
+        return entry?.bytes === undefined ? undefined : new TextDecoder().decode(entry.bytes);
+    };
+    const key = { chat: decode(1) ?? '', id: decode(3) ?? '' };
+    const fromMeEntry = fields.find((candidate) => candidate.field === 2);
+    if (fromMeEntry?.varint !== undefined) {
+        key.fromMe = fromMeEntry.varint !== 0n;
+    }
+    const participant = decode(4);
+    if (participant !== undefined) {
+        key.participant = participant;
+    }
+    return key;
+};
+/**
+ * Wraps the compiled primitives as a pending edit of an already-sent
+ * message: a protocol message carrying the target key, the edit type,
+ * and the rebuilt rich message embedded whole. The caller sends it
+ * after the original message, exactly like the other protocol shapes.
+ */
+const buildRichEdit = (keyInput, primitives) => {
+    const key = validateKey(keyInput);
+    const compiled = (0, exports.compileRichMessage)(primitives);
+    const protocol = new proto_js_1.ProtoWriter()
+        .bytesField(1, buildKeyBytes(key))
+        .varintField(2, exports.RICH_EDIT_PROTOCOL_TYPE)
+        .bytesField(14, (0, message_proto_js_1.buildMessageProto)(compiled.content));
+    const protoBytes = new proto_js_1.ProtoWriter().bytesField(12, protocol.finish()).finish();
+    return { protoBytes, key, content: compiled.content, deferred: compiled.deferred };
+};
+exports.buildRichEdit = buildRichEdit;
+/** Inverse of buildRichEdit: rejects anything that is not an edit protocol message carrying an embedded message. */
+const parseRichEdit = (bytes) => {
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+        fail('rich-edit-invalid', 'a rich edit must be a non-empty Uint8Array of protocol message bytes');
+    }
+    const outer = (0, proto_js_1.readProtoFields)(bytes);
+    const protocolBytes = outer.find((field) => field.field === 12)?.bytes;
+    if (protocolBytes === undefined) {
+        fail('rich-edit-invalid', 'the message carries no protocol sub-message');
+    }
+    const protocol = (0, proto_js_1.readProtoFields)(protocolBytes);
+    const type = protocol.find((field) => field.field === 2)?.varint;
+    if (type !== BigInt(exports.RICH_EDIT_PROTOCOL_TYPE)) {
+        fail('rich-edit-invalid', 'the protocol message is not a message edit', { type: type === undefined ? -1 : Number(type) });
+    }
+    const keyBytes = protocol.find((field) => field.field === 1)?.bytes;
+    if (keyBytes === undefined) {
+        fail('rich-edit-invalid', 'the edit protocol message carries no target key');
+    }
+    const editedBytes = protocol.find((field) => field.field === 14)?.bytes;
+    if (editedBytes === undefined) {
+        fail('rich-edit-invalid', 'the edit protocol message carries no edited message');
+    }
+    return { key: parseKeyBytes(keyBytes), content: (0, message_proto_js_1.parseMessageProto)(editedBytes).content };
+};
+exports.parseRichEdit = parseRichEdit;
+//# sourceMappingURL=rich-message.js.map

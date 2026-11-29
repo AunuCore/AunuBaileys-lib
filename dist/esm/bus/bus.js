@@ -1,0 +1,95 @@
+// Typed internal event bus.
+//
+// Design constraints (AGENTS.md, Bagian A): listeners are owned by the bus
+// instance, `dispose()` returns it to zero listeners, and a throwing
+// listener can never break the emitter or the other listeners — failures
+// are routed to the optional error hook and otherwise counted.
+import { KernelError } from '../kernel/errors.js';
+export class TypedBus {
+    onListenerError;
+    handlers = new Map();
+    disposed = false;
+    /** Number of listener failures swallowed because no error hook was set. */
+    listenerErrorCount = 0;
+    constructor(onListenerError) {
+        this.onListenerError = onListenerError;
+    }
+    get isDisposed() {
+        return this.disposed;
+    }
+    /** Subscribe; returns an unsubscribe function. */
+    on(event, handler) {
+        if (this.disposed) {
+            throw new KernelError('bus/disposed', 'cannot subscribe on a disposed bus');
+        }
+        let set = this.handlers.get(event);
+        if (!set) {
+            set = new Set();
+            this.handlers.set(event, set);
+        }
+        set.add(handler);
+        return () => this.off(event, handler);
+    }
+    off(event, handler) {
+        this.handlers.get(event)?.delete(handler);
+    }
+    /**
+     * Emit to a snapshot of the current handlers; listener failures are
+     * isolated. Snapshot semantics cover unsubscribes mid-emit, but
+     * dispose() is the terminal lifecycle switch: once a handler
+     * disposes the bus, no further handler runs on it.
+     */
+    emit(event, payload) {
+        if (this.disposed) {
+            return;
+        }
+        const set = this.handlers.get(event);
+        if (!set || set.size === 0) {
+            return;
+        }
+        for (const handler of [...set]) {
+            if (this.disposed) {
+                return;
+            }
+            try {
+                const result = handler(payload);
+                if (result && typeof result.catch === 'function') {
+                    ;
+                    result.catch((err) => this.reportError(err, event));
+                }
+            }
+            catch (err) {
+                this.reportError(err, event);
+            }
+        }
+    }
+    listenerCount(event) {
+        if (event !== undefined) {
+            return this.handlers.get(event)?.size ?? 0;
+        }
+        let total = 0;
+        for (const set of this.handlers.values()) {
+            total += set.size;
+        }
+        return total;
+    }
+    /** Remove every listener and refuse new subscriptions. Idempotent. */
+    dispose() {
+        this.handlers.clear();
+        this.disposed = true;
+    }
+    reportError(error, event) {
+        if (this.onListenerError) {
+            try {
+                this.onListenerError(error, event);
+            }
+            catch {
+                this.listenerErrorCount += 1;
+            }
+        }
+        else {
+            this.listenerErrorCount += 1;
+        }
+    }
+}
+//# sourceMappingURL=bus.js.map

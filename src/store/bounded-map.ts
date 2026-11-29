@@ -1,0 +1,186 @@
+// Bounded collections (Bagian A): every long-lived collection in the
+// kernel is capped and evicts deliberately — unbounded growth is a defect
+// class here, not an accident waiting to happen.
+
+import { ConfigError } from '../kernel/errors.js'
+
+export interface BoundedMapOptions<K, V> {
+	/** Maximum live entries; inserting beyond this evicts least-recently-used entries. */
+	maxEntries: number
+	/** Optional per-entry time-to-live in milliseconds. */
+	ttlMs?: number
+	/** Clock override for tests. */
+	now?: () => number
+	/**
+	 * Called with each entry evicted for capacity when a new entry is
+	 * inserted — never for explicit deletes, TTL expiry, or clear().
+	 * The entry is already removed when the hook runs, so the hook may
+	 * safely interact with the map. A throwing hook is ignored: eviction
+	 * bookkeeping must never break insertion.
+	 */
+	onEvict?: (key: K, value: V) => void
+}
+
+interface Entry<V> {
+	value: V
+	expiresAt?: number
+}
+
+/**
+ * A Map with a hard size cap, LRU eviction, and optional TTL. Iteration
+ * order is insertion order refreshed on access (standard Map semantics
+ * plus delete+set on get).
+ */
+export class BoundedMap<K, V> {
+	private readonly entries = new Map<K, Entry<V>>()
+	private readonly now: () => number
+	private readonly maxEntries: number
+	private readonly ttlMs: number | undefined
+	private readonly onEvict: ((key: K, value: V) => void) | undefined
+
+	constructor(options: BoundedMapOptions<K, V>) {
+		if (!options || typeof options !== 'object') {
+			throw new ConfigError('invalid-options', 'BoundedMap requires an options object', {
+				received: options === null ? 'null' : typeof options
+			})
+		}
+
+		if (!Number.isInteger(options.maxEntries) || options.maxEntries < 1) {
+			throw new ConfigError(
+				'invalid-max-entries',
+				`BoundedMap maxEntries must be a positive integer, got ${String(options.maxEntries)}`,
+				{ maxEntries: options.maxEntries }
+			)
+		}
+
+		// A NaN TTL would make entries immortal (now >= NaN is always
+		// false), a negative one instantly dead, and Infinity immortal;
+		// all are config mistakes, not policies, so reject them here.
+		if (
+			options.ttlMs !== undefined &&
+			(typeof options.ttlMs !== 'number' || !Number.isFinite(options.ttlMs) || options.ttlMs < 0)
+		) {
+			throw new ConfigError('invalid-ttl', `BoundedMap ttlMs must be a finite non-negative number, got ${String(options.ttlMs)}`, {
+				ttlMs: options.ttlMs
+			})
+		}
+
+		if (options.now !== undefined && typeof options.now !== 'function') {
+			throw new ConfigError('invalid-clock', 'BoundedMap now must be a function returning milliseconds', {
+				received: typeof options.now
+			})
+		}
+
+		if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
+			throw new ConfigError('invalid-eviction-hook', 'BoundedMap onEvict must be a function', {
+				received: typeof options.onEvict
+			})
+		}
+
+		// Snapshot the validated values: retaining the caller's options
+		// object would let later mutation silently change the cap or TTL.
+		this.maxEntries = options.maxEntries
+		this.ttlMs = options.ttlMs
+		this.now = options.now ?? Date.now
+		this.onEvict = options.onEvict
+	}
+
+	get size(): number {
+		this.pruneExpired()
+		return this.entries.size
+	}
+
+	get(key: K): V | undefined {
+		const entry = this.entries.get(key)
+		if (!entry) {
+			return undefined
+		}
+
+		if (this.isExpired(entry)) {
+			this.entries.delete(key)
+			return undefined
+		}
+
+		// refresh recency
+		this.entries.delete(key)
+		this.entries.set(key, entry)
+		return entry.value
+	}
+
+	set(key: K, value: V): void {
+		// Expired entries are dead weight: drop them before eviction so
+		// the LRU victim is always a live entry, never a live entry
+		// evicted while an expired one kept its slot.
+		this.pruneExpired()
+		const entry: Entry<V> = { value }
+		if (this.ttlMs !== undefined) {
+			entry.expiresAt = this.now() + this.ttlMs
+		}
+
+		this.entries.delete(key)
+		this.entries.set(key, entry)
+		while (this.entries.size > this.maxEntries) {
+			const oldestKey = this.entries.keys().next().value as K
+			const oldest = this.entries.get(oldestKey)
+			this.entries.delete(oldestKey)
+			if (oldest && this.onEvict) {
+				try {
+					this.onEvict(oldestKey, oldest.value)
+				} catch {
+					// Eviction already happened; a failing hook must not
+					// break insertion or leave the map over its cap.
+				}
+			}
+		}
+	}
+
+	has(key: K): boolean {
+		// Existence is a property of the entry, not of its value: a key
+		// explicitly set to undefined is still present.
+		const entry = this.entries.get(key)
+		if (!entry) {
+			return false
+		}
+
+		if (this.isExpired(entry)) {
+			this.entries.delete(key)
+			return false
+		}
+
+		// refresh recency, matching get()
+		this.entries.delete(key)
+		this.entries.set(key, entry)
+		return true
+	}
+
+	delete(key: K): boolean {
+		const entry = this.entries.get(key)
+		if (!entry) {
+			return false
+		}
+
+		this.entries.delete(key)
+		// An expired entry was already logically absent.
+		return !this.isExpired(entry)
+	}
+
+	clear(): void {
+		this.entries.clear()
+	}
+
+	private isExpired(entry: Entry<V>): boolean {
+		return entry.expiresAt !== undefined && this.now() >= entry.expiresAt
+	}
+
+	private pruneExpired(): void {
+		if (this.ttlMs === undefined) {
+			return
+		}
+
+		for (const [key, entry] of this.entries) {
+			if (this.isExpired(entry)) {
+				this.entries.delete(key)
+			}
+		}
+	}
+}

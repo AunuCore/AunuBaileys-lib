@@ -1,0 +1,37 @@
+import type { TypedBus } from '../bus/bus.js';
+import type { SessionPort } from '../client/client.js';
+import { AppStatePatcher } from './appstate.js';
+import type { ServiceEventMap } from './events-config.js';
+import type { DomainService } from './host.js';
+export interface ContactStatus {
+    jid: string;
+    status: string | null;
+    setAt?: Date;
+}
+export interface OnWhatsAppResult {
+    jid: string;
+    exists: boolean;
+}
+export declare class ContactsService implements DomainService {
+    private readonly port;
+    private readonly bus?;
+    readonly name = "contacts";
+    private readonly iq;
+    private readonly patcher;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
+    start(): void;
+    dispose(): void;
+    /** Run one single-protocol USync query and return the <list> node. */
+    private usync;
+    fetchStatus(jid: string): Promise<ContactStatus>;
+    onWhatsApp(numbers: string[]): Promise<OnWhatsAppResult[]>;
+    profilePictureUrl(jid: string, type?: 'preview' | 'image'): Promise<string | undefined>;
+    fetchBlocklist(): Promise<string[]>;
+    updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void>;
+    addOrEditContact(jid: string, contact: {
+        fullName: string;
+        firstName?: string;
+    }): Promise<void>;
+    removeContact(jid: string): Promise<void>;
+}
+//# sourceMappingURL=contacts.d.ts.map

@@ -1,0 +1,145 @@
+// L0 transport contract.
+//
+// A Transport moves raw byte messages between this process and the server.
+// It knows nothing about framing or encryption: message boundaries are the
+// WebSocket message boundaries, and everything above (length prefixes,
+// Noise) belongs to the session layer. Implementations must be replaceable
+// without touching the layers above.
+
+export type TransportState = 'idle' | 'connecting' | 'open' | 'closing' | 'closed'
+
+export interface TransportCloseInfo {
+	code?: number
+	reason?: string
+	/** True when the close was not initiated through close()/dispose(). */
+	unexpected: boolean
+}
+
+export interface Transport {
+	readonly state: TransportState
+	/** Open the connection. Resolves once the transport can send. */
+	connect(): Promise<void>
+	/** Send one message. Throws TransportError unless state is 'open'. */
+	send(data: Uint8Array): void
+	/**
+	 * Send one message and settle with the write itself: resolves only
+	 * when the socket confirms the write, rejects with TransportError
+	 * 'send-failed' when the write fails and 'not-open' unless state is
+	 * 'open'. Callers that commit state on a successful send must use
+	 * this form — the plain send() cannot observe an async write
+	 * failure (HB-526).
+	 */
+	sendTracked(data: Uint8Array): Promise<void>
+	/** Close the connection. Idempotent; resolves when fully closed. */
+	close(): Promise<void>
+	/** Release every timer/listener this transport owns. Idempotent. */
+	dispose(): void
+	onData(handler: (data: Uint8Array) => void): () => void
+	onClose(handler: (info: TransportCloseInfo) => void): () => void
+	onError(handler: (error: Error) => void): () => void
+}
+
+/**
+ * Deterministic reconnect backoff: delay = min(cap, base * factor^attempt).
+ * No jitter — the schedule is a pure function of the attempt count so it
+ * can be asserted exactly in tests and reasoned about in incident review.
+ */
+export interface BackoffOptions {
+	baseMs?: number
+	factor?: number
+	maxMs?: number
+}
+
+/** Largest delay a platform timer accepts without overflowing to ~1ms. */
+const MAX_TIMER_MS = 2_147_483_647
+
+const sanitizePositiveMs = (value: number | undefined, fallback: number): number => {
+	// Clamped to the 32-bit timer range (HB-547): an unclamped base or
+	// cap above MAX_TIMER_MS overflows Node's setTimeout to ~1ms, so a
+	// huge configured backoff would fire almost immediately instead of
+	// waiting — the same overflow HB-542 clamped in the socket layer.
+	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback
+}
+
+export const backoffDelay = (attempt: number, options: BackoffOptions = {}): number => {
+	// Options come from host config, so every field is sanitized at this
+	// boundary: a NaN/negative/zero base, a sub-1 factor, or a NaN cap must
+	// degrade to the defaults, never to a NaN or negative timer delay.
+	const base = sanitizePositiveMs(options.baseMs, 1000)
+	const factor = options.factor !== undefined && Number.isFinite(options.factor) && options.factor >= 1 ? options.factor : 2
+	const cap = sanitizePositiveMs(options.maxMs, 60_000)
+	if (!Number.isFinite(attempt) || attempt < 0) {
+		return base
+	}
+
+	const raw = base * factor ** Math.floor(attempt)
+	if (!Number.isFinite(raw)) {
+		return cap
+	}
+
+	return Math.min(cap, Math.round(raw))
+}
+
+/**
+ * Owns the single reconnect timer for a transport. `stop()` clears the
+ * pending timer and disarms the timer: after `stop()` the callback can
+ * never fire and `schedule()` is a no-op until `reset()` re-arms it.
+ * `reset()` also zeroes the attempt count; it does not cancel a timer
+ * that is already pending.
+ */
+export class ReconnectTimer {
+	private timer: ReturnType<typeof setTimeout> | undefined
+	private attempt = 0
+	private stopped = false
+
+	constructor(
+		private readonly options: BackoffOptions,
+		private readonly callback: () => void
+	) {}
+
+	get attempts(): number {
+		return this.attempt
+	}
+
+	get pending(): boolean {
+		return this.timer !== undefined
+	}
+
+	/** Schedule the next attempt; returns the delay used, or 0 when stopped. No-op if already pending. */
+	schedule(): number {
+		if (this.stopped) {
+			return 0
+		}
+
+		if (this.timer !== undefined) {
+			return backoffDelay(this.attempt, this.options)
+		}
+
+		const delay = backoffDelay(this.attempt, this.options)
+		this.attempt += 1
+		this.timer = setTimeout(() => {
+			this.timer = undefined
+			try {
+				this.callback()
+			} catch {
+				// A throwing callback must not take the process down as an
+				// uncaught exception; the owner surfaces failures through
+				// its own error channel.
+			}
+		}, delay)
+		return delay
+	}
+
+	reset(): void {
+		this.attempt = 0
+		this.stopped = false
+	}
+
+	stop(): void {
+		this.stopped = true
+		if (this.timer !== undefined) {
+			clearTimeout(this.timer)
+			this.timer = undefined
+		}
+	}
+}

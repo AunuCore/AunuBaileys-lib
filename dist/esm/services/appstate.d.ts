@@ -1,0 +1,109 @@
+import type { SessionPort } from '../client/client.js';
+import type { BinaryNode } from '../kernel/codec/node.js';
+import type { DomainService } from './host.js';
+/** SyncActionValue field numbers (wire facts from the generated schema). */
+export declare const SYNC_ACTION_FIELD: {
+    readonly star: 2;
+    readonly contact: 3;
+    readonly mute: 4;
+    readonly pin: 5;
+    readonly archive: 17;
+    readonly markRead: 20;
+    readonly clearChat: 21;
+    readonly deleteChat: 22;
+    readonly favorites: 56;
+};
+/** Mutation operation values (wire facts): SET = 0, REMOVE = 1. */
+export type PatchOperation = 'SET' | 'REMOVE';
+export interface AppStateKeyMaterial {
+    /** Raw key-id bytes the server issued for this key set. */
+    keyId: Uint8Array;
+    indexKey: Uint8Array;
+    valueEncryptionKey: Uint8Array;
+    valueMacKey: Uint8Array;
+    snapshotMacKey: Uint8Array;
+    patchMacKey: Uint8Array;
+}
+export interface AppStateCollectionState {
+    version: number;
+    /** 128-byte LT-hash accumulator. */
+    hash: Uint8Array;
+    /** base64(indexMac) -> valueMac for every live index. */
+    indexValueMap: ReadonlyMap<string, Uint8Array>;
+}
+export interface AppStateKeysProvider {
+    keys(): AppStateKeyMaterial | undefined;
+    /** Optional persisted LT state for a collection; a fresh zero state is used when absent. */
+    state?(collection: string): AppStateCollectionState | undefined;
+}
+export interface AppStatePatchSpec {
+    /** Collection (patch) name, e.g. 'regular_low'. */
+    collection: string;
+    /** Index parts; JSON-encoded verbatim into the patch index. */
+    index: string[];
+    apiVersion: number;
+    operation: PatchOperation;
+    /** SyncActionValue field number carrying the action. */
+    actionField: number;
+    /** Encoded inner action message bytes. */
+    actionInner: Uint8Array;
+    /** Action timestamp in ms; defaults to now. */
+    timestampMs?: number;
+}
+export declare class AppStatePatcher implements DomainService {
+    private readonly port;
+    private readonly keysProvider?;
+    readonly name = "appstate";
+    private readonly states;
+    /** Per-collection tail of the apply queue: patches to one collection run in order. */
+    private readonly applyQueue;
+    constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined);
+    start(): void;
+    dispose(): void;
+    /** True when key material is available and patches can be sent. */
+    get hasKeys(): boolean;
+    private requireKeys;
+    private stateFor;
+    /**
+     * Build the full patch iq node for a spec without sending it.
+     * Pure with respect to local state: building consumes no version
+     * and folds no hash — only a successful `applyPatch` advances the
+     * collection. The node is therefore a preview: send it through
+     * `applyPatch`, not by hand, or the version it carries will be
+     * reused by the next patch.
+     * Throws 'service/requires-app-state-keys' when no keys are available.
+     */
+    buildPatchNode(spec: AppStatePatchSpec): BinaryNode;
+    /** Read-only snapshot of a collection's local LT state, or undefined when never patched. */
+    collectionState(collection: string): AppStateCollectionState | undefined;
+    /**
+     * Replace a collection's local LT state with a snapshot the server
+     * is known to hold (for example after a snapshot fetch). Use this
+     * when the local version is suspected to have diverged from the
+     * server — for example after repeated patch failures against a
+     * collection whose server state moved on without us. The snapshot
+     * is copied in; later patches build on it.
+     */
+    resyncCollection(collection: string, snapshot: AppStateCollectionState): void;
+    /**
+     * Compute the patch node and the post-patch state for a spec,
+     * without touching live state. Everything is folded on copies of
+     * the collection's version, hash and index map; the caller commits
+     * `nextState` only after the server accepts the patch.
+     */
+    private computePatch;
+    /**
+     * Build and send one patch; resolves only after the server answers.
+     * Patches to the same collection run in order: two concurrent
+     * patches must not compute from the same base version, and a
+     * failed patch must not consume a version the next patch then
+     * skips. The local version, hash and index map advance only after
+     * the server accepts the patch.
+     */
+    applyPatch(spec: AppStatePatchSpec): Promise<void>;
+    private applyPatchOnce;
+    private generateMac;
+}
+/** Encode a one-bool-field inner action message (star/pin/archive/read shape). */
+export declare const boolAction: (value: boolean) => Uint8Array;
+//# sourceMappingURL=appstate.d.ts.map

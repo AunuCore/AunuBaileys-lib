@@ -1,0 +1,200 @@
+"use strict";
+// Credentials: schema, the single key-material normalization point, and
+// the store contract. Written from spec/pairing-state-machine.md (Bagian B).
+//
+// Invariant: raw key material is normalized exactly once, here, when
+// credentials enter the process. Every other layer receives validated
+// 32-byte Buffers and never re-interprets encodings — the 2.x failure
+// class where a base64 string flowed into a key schedule as UTF-8 bytes
+// is designed out by this boundary.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MemoryCredsStore = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = void 0;
+const errors_js_1 = require("../errors.js");
+const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+/** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */
+const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024;
+/**
+ * Normalize one piece of key material to a Buffer of exactly
+ * `expectedLength` bytes. Accepts Buffer/Uint8Array or a base64 string;
+ * anything else — or a wrong length after decoding — is a descriptive
+ * SessionError, never a silent coercion.
+ */
+const normalizeKeyMaterial = (input, expectedLength, label) => {
+    let bytes;
+    if (typeof input === 'string') {
+        const compact = input.replace(/\s+/g, '');
+        if (!BASE64_SHAPE.test(compact) || compact.length % 4 !== 0) {
+            throw new errors_js_1.SessionError('bad-key-material', `${label} is a string but not valid base64 — key material must be raw bytes or base64`, {
+                label
+            });
+        }
+        bytes = Buffer.from(compact, 'base64');
+    }
+    else if (input instanceof Uint8Array) {
+        bytes = Buffer.from(input);
+    }
+    else {
+        throw new errors_js_1.SessionError('bad-key-material', `${label} has unsupported type ${typeof input} — expected bytes or a base64 string`, {
+            label
+        });
+    }
+    if (bytes.length !== expectedLength) {
+        throw new errors_js_1.SessionError('bad-key-material', `${label} must be ${expectedLength} bytes after decoding, got ${bytes.length}`, {
+            label,
+            expected: expectedLength,
+            actual: bytes.length
+        });
+    }
+    return bytes;
+};
+exports.normalizeKeyMaterial = normalizeKeyMaterial;
+const normalizePair = (pair, label) => {
+    if (!pair || typeof pair !== 'object') {
+        throw new errors_js_1.SessionError('bad-credentials', `credentials are missing the ${label} key pair`);
+    }
+    return {
+        publicKey: (0, exports.normalizeKeyMaterial)(pair.public, 32, `${label}.public`),
+        privateKey: (0, exports.normalizeKeyMaterial)(pair.private, 32, `${label}.private`)
+    };
+};
+/**
+ * THE normalization boundary. Converts host-supplied raw credentials into
+ * validated Credentials, or throws a descriptive SessionError naming the
+ * offending field. Partial restores fail here, loudly, instead of deep
+ * inside the handshake.
+ */
+const normalizeCredentials = (raw) => {
+    if (!raw || typeof raw !== 'object') {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials are missing or not an object');
+    }
+    const identityKey = normalizePair(raw.identityKey, 'identityKey');
+    const noiseKey = normalizePair(raw.noiseKey, 'noiseKey');
+    if (!Number.isInteger(raw.registrationId) || raw.registrationId < 0 || raw.registrationId > 16383) {
+        throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(raw.registrationId)}`);
+    }
+    const creds = { identityKey, noiseKey, registrationId: raw.registrationId };
+    if (raw.me) {
+        if (typeof raw.me.id !== 'string' || raw.me.id.length === 0) {
+            throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
+        }
+        if (raw.me.name !== undefined && typeof raw.me.name !== 'string') {
+            throw new errors_js_1.SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof raw.me.name}`);
+        }
+        creds.me = { id: raw.me.id, ...(raw.me.name !== undefined ? { name: raw.me.name } : {}) };
+    }
+    if (raw.advSecretKey !== undefined) {
+        creds.advSecretKey = (0, exports.normalizeKeyMaterial)(raw.advSecretKey, 32, 'advSecretKey');
+    }
+    if (raw.accountDetails !== undefined) {
+        if (!(raw.accountDetails instanceof Uint8Array)) {
+            throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be bytes');
+        }
+        if (raw.accountDetails.length > MAX_ACCOUNT_DETAILS_BYTES) {
+            throw new errors_js_1.SessionError('bad-credentials', `credentials.accountDetails is ${raw.accountDetails.length} bytes, above the ${MAX_ACCOUNT_DETAILS_BYTES}-byte cap`);
+        }
+        creds.accountDetails = Buffer.from(raw.accountDetails);
+    }
+    return creds;
+};
+exports.normalizeCredentials = normalizeCredentials;
+const requirePairShape = (pair, label) => {
+    if (!pair || typeof pair !== 'object' || !(pair.publicKey instanceof Uint8Array) || !(pair.privateKey instanceof Uint8Array)) {
+        throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} must be a key pair of byte arrays`);
+    }
+};
+/** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
+const snapshotCredentials = (creds) => {
+    // The input claims to be validated Credentials, but a hand-assembled
+    // object from a JS host may not be: dereferencing it blindly would
+    // leak a raw TypeError, and Buffer.from on a string field would
+    // silently re-encode it as UTF-8 key material.
+    if (!creds || typeof creds !== 'object') {
+        throw new errors_js_1.SessionError('bad-credentials', 'cannot snapshot missing or non-object credentials');
+    }
+    requirePairShape(creds.identityKey, 'identityKey');
+    requirePairShape(creds.noiseKey, 'noiseKey');
+    if (creds.advSecretKey !== undefined && !(creds.advSecretKey instanceof Uint8Array)) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.advSecretKey must be bytes');
+    }
+    if (creds.accountDetails !== undefined && !(creds.accountDetails instanceof Uint8Array)) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be bytes');
+    }
+    const copy = {
+        identityKey: {
+            publicKey: Buffer.from(creds.identityKey.publicKey),
+            privateKey: Buffer.from(creds.identityKey.privateKey)
+        },
+        noiseKey: {
+            publicKey: Buffer.from(creds.noiseKey.publicKey),
+            privateKey: Buffer.from(creds.noiseKey.privateKey)
+        },
+        registrationId: creds.registrationId
+    };
+    if (creds.me) {
+        copy.me = { ...creds.me };
+    }
+    if (creds.advSecretKey) {
+        copy.advSecretKey = Buffer.from(creds.advSecretKey);
+    }
+    if (creds.accountDetails) {
+        copy.accountDetails = Buffer.from(creds.accountDetails);
+    }
+    return copy;
+};
+exports.snapshotCredentials = snapshotCredentials;
+const assertPairingWindowShape = (window) => {
+    if (!window ||
+        typeof window !== 'object' ||
+        !Number.isInteger(window.attempts) ||
+        window.attempts < 0 ||
+        !Number.isFinite(window.windowStartedAt) ||
+        window.windowStartedAt < 0) {
+        throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt');
+    }
+};
+/**
+ * In-memory CredsStore. Saves and loads pass through snapshot copies, so a
+ * caller mutating its own object can never corrupt the stored state, and
+ * rollback is always "save the previous snapshot again".
+ */
+class MemoryCredsStore {
+    stored;
+    pairingWindow;
+    async loadPairingWindow() {
+        return this.pairingWindow ? { ...this.pairingWindow } : undefined;
+    }
+    async savePairingWindow(window) {
+        assertPairingWindowShape(window);
+        this.pairingWindow = { attempts: window.attempts, windowStartedAt: window.windowStartedAt };
+    }
+    async clearPairingWindow() {
+        this.pairingWindow = undefined;
+    }
+    async load() {
+        return this.stored ? (0, exports.snapshotCredentials)(this.stored) : undefined;
+    }
+    async save(creds) {
+        // Guard the shape before dereferencing it into the raw view below:
+        // a null or pair-less object from a JS host must fail with the
+        // structured boundary error, not a raw TypeError.
+        if (!creds || typeof creds !== 'object' || !creds.identityKey || typeof creds.identityKey !== 'object' || !creds.noiseKey || typeof creds.noiseKey !== 'object') {
+            throw new errors_js_1.SessionError('bad-credentials', 'cannot save credentials without identityKey and noiseKey pairs');
+        }
+        // Re-run the normalization boundary on the way in: a Credentials
+        // object assembled by hand is validated exactly like raw input.
+        const rawView = {
+            identityKey: { public: creds.identityKey.publicKey, private: creds.identityKey.privateKey },
+            noiseKey: { public: creds.noiseKey.publicKey, private: creds.noiseKey.privateKey },
+            registrationId: creds.registrationId,
+            ...(creds.me ? { me: creds.me } : {}),
+            ...(creds.advSecretKey ? { advSecretKey: creds.advSecretKey } : {}),
+            ...(creds.accountDetails ? { accountDetails: creds.accountDetails } : {})
+        };
+        this.stored = (0, exports.snapshotCredentials)((0, exports.normalizeCredentials)(rawView));
+    }
+    async clear() {
+        this.stored = undefined;
+    }
+}
+exports.MemoryCredsStore = MemoryCredsStore;
+//# sourceMappingURL=creds.js.map

@@ -1,0 +1,53 @@
+import type { TypedBus } from '../bus/bus.js';
+import type { SessionPort } from '../client/client.js';
+import { AppStatePatcher } from './appstate.js';
+import type { ServiceEventMap } from './events-config.js';
+import type { DomainService } from './host.js';
+export interface ChatModification {
+    archive?: boolean;
+    pin?: boolean;
+    /** Mute end timestamp in seconds, or null to unmute. */
+    mute?: number | null;
+    markRead?: boolean;
+    delete?: boolean;
+    clear?: boolean;
+    star?: {
+        messageId: string;
+        fromMe?: boolean;
+        starred: boolean;
+    };
+}
+export declare class ChatsService implements DomainService {
+    private readonly bus?;
+    readonly name = "chats";
+    private readonly patcher;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
+    start(): void;
+    dispose(): void;
+    private apply;
+    /** Apply one chat modification as a single app-state patch. */
+    chatModify(jid: string, mod: ChatModification): Promise<void>;
+    archiveChat(jid: string, archived: boolean): Promise<void>;
+    pinChat(jid: string, pinned: boolean): Promise<void>;
+    muteChat(jid: string, muteEndTimestampSeconds: number | null): Promise<void>;
+    markChatRead(jid: string, read?: boolean): Promise<void>;
+    deleteChat(jid: string): Promise<void>;
+    clearChat(jid: string): Promise<void>;
+    starMessage(jid: string, messageId: string, starred: boolean, fromMe?: boolean): Promise<void>;
+    /**
+     * Favorites: one patch against the 'favorites' index of the
+     * 'regular_low' collection (apiVersion 5). The action is
+     * SyncActionValue field 56, a repeated list of favorite entries
+     * whose field 1 is the chat id; adding uses a SET mutation and
+     * removing a REMOVE mutation.
+     */
+    addToFavorites(jids: string[]): Promise<void>;
+    removeFromFavorites(jids: string[]): Promise<void>;
+    private favoritesPatch;
+    setDirectChatWallpaper(jid: string, imageBytes?: Uint8Array): Promise<never>;
+    resetDirectChatWallpaper(jid: string): Promise<never>;
+    setDirectChatColorScheme(jid: string, scheme: string): Promise<never>;
+    /** Exposed for tests and hosts that need the encoded index bytes. */
+    static encodeIndex(index: string[]): Uint8Array;
+}
+//# sourceMappingURL=chats.d.ts.map

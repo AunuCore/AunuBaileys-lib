@@ -1,0 +1,231 @@
+"use strict";
+// Pairing as an explicit state machine. Written from
+// spec/pairing-state-machine.md (Bagian B).
+//
+// Every state and transition is named; every failure has a defined
+// recovery edge; attempts are bounded by a counter with a cooldown state
+// instead of the permanent latch the predecessor line suffered from.
+// This module defines the machine and its guards only — the QR scan and
+// pairing-code channels plug into the awaiting states later.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.PairingMachine = exports.PAIRING_ATTEMPT_WINDOW_MS = exports.PAIRING_TRANSITIONS = exports.PAIRING_EVENTS = exports.PAIRING_STATES = void 0;
+const errors_js_1 = require("../errors.js");
+// Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
+// spec order — including `closed`, the deliberate end-of-session marker.
+exports.PAIRING_STATES = [
+    'idle',
+    'connecting',
+    'handshake',
+    'awaiting-scan',
+    'awaiting-code',
+    'validating',
+    'registered',
+    'failed',
+    'recovering',
+    'closed'
+];
+exports.PAIRING_EVENTS = [
+    'begin',
+    'transport-open',
+    'handshake-done',
+    'scan-completed',
+    'code-accepted',
+    'validation-ok',
+    'transport-lost',
+    'attempt-failed',
+    'attempts-exhausted',
+    'retry',
+    'reset',
+    'challenge-reissued',
+    'handshake-done-code',
+    'close'
+];
+exports.PAIRING_TRANSITIONS = [
+    { from: 'idle', event: 'begin', to: 'connecting', note: 'start a fresh pairing attempt' },
+    { from: 'connecting', event: 'transport-open', to: 'handshake', note: 'socket open, start the Noise handshake' },
+    { from: 'handshake', event: 'handshake-done', to: 'awaiting-scan', note: 'QR channel: wait for the primary device to scan' },
+    // Spec Bagian 5: handshake finished in pairing-code mode enters
+    // awaiting-code, mirroring the scan-mode edge above.
+    { from: 'handshake', event: 'handshake-done-code', to: 'awaiting-code', note: 'pairing-code channel: wait for the code to be entered on the primary device' },
+    // Spec Bagian 5: handshake finished with a prior session acknowledged
+    // goes straight to registered — no challenge is issued.
+    { from: 'handshake', event: 'validation-ok', to: 'registered', note: 'existing session acknowledged at handshake; persist creds atomically' },
+    // Spec Bagian 5: the server may re-issue a challenge while the client
+    // is still in the matching awaiting state; the state does not change.
+    { from: 'awaiting-scan', event: 'challenge-reissued', to: 'awaiting-scan', note: 'fresh QR challenge replaces the previous one' },
+    { from: 'awaiting-code', event: 'challenge-reissued', to: 'awaiting-code', note: 'fresh pairing code replaces the previous one' },
+    { from: 'handshake', event: 'code-accepted', to: 'validating', note: 'pairing-code channel: server accepted the code' },
+    { from: 'awaiting-scan', event: 'scan-completed', to: 'validating', note: 'primary device confirmed the link' },
+    { from: 'awaiting-code', event: 'code-accepted', to: 'validating', note: 'code entry completed' },
+    { from: 'awaiting-scan', event: 'begin', to: 'awaiting-code', note: 'switch from QR channel to pairing-code channel' },
+    { from: 'awaiting-code', event: 'begin', to: 'awaiting-scan', note: 'switch from pairing-code channel back to QR' },
+    { from: 'validating', event: 'validation-ok', to: 'registered', note: 'server issued account details; persist creds atomically' },
+    // Failure and recovery edges — defined for every active state.
+    { from: 'connecting', event: 'transport-lost', to: 'recovering', note: 'resume from snapshot when the transport returns' },
+    { from: 'handshake', event: 'transport-lost', to: 'recovering', note: 'handshake restarts from scratch on the new transport' },
+    { from: 'awaiting-scan', event: 'transport-lost', to: 'recovering', note: 'scan state is server-side; re-enter awaiting-scan after reconnect' },
+    { from: 'awaiting-code', event: 'transport-lost', to: 'recovering', note: 'code may need re-entry after reconnect' },
+    { from: 'validating', event: 'transport-lost', to: 'recovering', note: 'validation is idempotent; re-validate after reconnect' },
+    { from: 'connecting', event: 'attempt-failed', to: 'recovering', note: 'bounded retry with backoff' },
+    { from: 'handshake', event: 'attempt-failed', to: 'recovering', note: 'bounded retry with backoff' },
+    { from: 'awaiting-scan', event: 'attempt-failed', to: 'recovering', note: 'e.g. QR expired — issue a fresh code on retry' },
+    { from: 'awaiting-code', event: 'attempt-failed', to: 'recovering', note: 'e.g. wrong code — the user may re-enter' },
+    { from: 'validating', event: 'attempt-failed', to: 'failed', note: 'server rejected the pairing; do not auto-retry a rejection' },
+    { from: 'recovering', event: 'retry', to: 'connecting', note: 'resume semantics: creds snapshot is intact, restart the attempt' },
+    { from: 'recovering', event: 'attempts-exhausted', to: 'failed', note: 'attempt budget spent; surface a cooldown to the user' },
+    // Spec Bagian 5: a scheduled or requested retry out of `failed` enters
+    // `recovering` (snapshot reload, temp material cleanup) — it does not
+    // jump straight back to connecting, and `reset` is not the only exit.
+    { from: 'failed', event: 'retry', to: 'recovering', note: 'retry from failure goes through recovery first' },
+    { from: 'failed', event: 'reset', to: 'idle', note: 'explicit user/host action clears the failure' },
+    { from: 'registered', event: 'reset', to: 'idle', note: 'logout / re-pair path' },
+    // Spec Bagian 5, last row: the caller may close the session from ANY
+    // state except `closed` itself. `closed` is terminal — it has no
+    // outgoing edges, so every event dispatched there is illegal.
+    ...exports.PAIRING_STATES.filter((state) => state !== 'closed').map((state) => ({
+        from: state,
+        event: 'close',
+        to: 'closed',
+        note: 'caller closes the session; cancel timers and challenges, persist the final state'
+    }))
+];
+const HISTORY_LIMIT = 64;
+/** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
+exports.PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+/**
+ * The pairing state machine. Pure and synchronous: transport and UI layers
+ * feed it events; it owns the state, the attempt counter, and a bounded
+ * transition history.
+ */
+class PairingMachine {
+    _state = 'idle';
+    _attempts = 0;
+    _windowStartedAt;
+    history = [];
+    maxAttempts;
+    attemptWindowMs;
+    now;
+    constructor(options = {}) {
+        this.maxAttempts = options.maxAttempts ?? 5;
+        if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
+            throw new errors_js_1.SessionError('bad-pairing-config', `maxAttempts must be a positive integer, got ${String(options.maxAttempts)}`);
+        }
+        this.attemptWindowMs = options.attemptWindowMs ?? exports.PAIRING_ATTEMPT_WINDOW_MS;
+        if (!Number.isFinite(this.attemptWindowMs) || this.attemptWindowMs <= 0) {
+            throw new errors_js_1.SessionError('bad-pairing-config', `attemptWindowMs must be a positive finite number, got ${String(options.attemptWindowMs)}`);
+        }
+        if (options.now !== undefined && typeof options.now !== 'function') {
+            throw new errors_js_1.SessionError('bad-pairing-config', 'the pairing clock override must be a function');
+        }
+        this.now = options.now ?? (() => Date.now());
+    }
+    get state() {
+        return this._state;
+    }
+    get attempts() {
+        this.pruneWindow();
+        return this._attempts;
+    }
+    /** Snapshot the running attempt window for persistence across restarts (spec Bagian 9). */
+    snapshotAttemptWindow() {
+        this.pruneWindow();
+        return { attempts: this._attempts, windowStartedAt: this._windowStartedAt ?? 0 };
+    }
+    /**
+     * Restore a window snapshot taken by another instance (a restarted
+     * process). A snapshot whose window has already shifted restores as
+     * a fresh budget; one whose budget is spent restores a fresh machine
+     * straight into `failed`, so the cooldown survives the restart
+     * instead of silently re-arming.
+     */
+    restoreAttemptWindow(snapshot) {
+        if (!snapshot ||
+            typeof snapshot !== 'object' ||
+            !Number.isInteger(snapshot.attempts) ||
+            snapshot.attempts < 0 ||
+            !Number.isFinite(snapshot.windowStartedAt) ||
+            snapshot.windowStartedAt < 0) {
+            throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window snapshot needs a non-negative integer attempts count and a finite windowStartedAt');
+        }
+        this._attempts = snapshot.attempts;
+        this._windowStartedAt = snapshot.windowStartedAt > 0 ? snapshot.windowStartedAt : undefined;
+        this.pruneWindow();
+        if (this._attempts >= this.maxAttempts && this._state === 'idle') {
+            this._state = 'failed';
+        }
+    }
+    /**
+     * Spec Bagian 10: once the stored window start is a full window in
+     * the past, the window has shifted — the count resets and `failed`
+     * stops being a latch. Runs at every observation point so no timer
+     * is needed to shift the window.
+     */
+    pruneWindow() {
+        if (this._windowStartedAt !== undefined && this.now() - this._windowStartedAt >= this.attemptWindowMs) {
+            this._attempts = 0;
+            this._windowStartedAt = undefined;
+        }
+    }
+    clearWindow() {
+        this._attempts = 0;
+        this._windowStartedAt = undefined;
+    }
+    get transitions() {
+        return this.history;
+    }
+    can(event) {
+        return exports.PAIRING_TRANSITIONS.some((t) => t.from === this._state && t.event === event);
+    }
+    /**
+     * Apply an event. Illegal transitions throw a descriptive SessionError.
+     * 'attempt-failed' increments the counter; once the budget is spent the
+     * machine reports `attemptsExhausted` so the caller dispatches the
+     * dedicated event instead of retrying forever.
+     */
+    dispatch(event) {
+        this.pruneWindow();
+        const transition = exports.PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event);
+        if (!transition) {
+            throw new errors_js_1.SessionError('illegal-transition', `pairing event "${event}" is not valid in state "${this._state}"`, {
+                state: this._state,
+                event
+            });
+        }
+        // A transport lost after the session opened but before
+        // registration (from an awaiting or validating state) consumes
+        // one attempt from the same window: each drop-and-reconnect
+        // cycle is a pairing attempt, so a peer that drops every
+        // post-handshake connection burns the budget exactly like a
+        // pre-open failure instead of looping forever. transport-lost
+        // from connecting/handshake does not count — that failure is
+        // reported separately as attempt-failed by the connect path.
+        if (event === 'attempt-failed' ||
+            (event === 'transport-lost' &&
+                (transition.from === 'awaiting-scan' || transition.from === 'awaiting-code' || transition.from === 'validating'))) {
+            if (this._attempts === 0) {
+                this._windowStartedAt = this.now();
+            }
+            this._attempts += 1;
+        }
+        if (event === 'retry' && this._attempts >= this.maxAttempts) {
+            throw new errors_js_1.SessionError('attempts-exhausted', `pairing attempt budget (${this.maxAttempts}) is spent — dispatch attempts-exhausted`, {
+                attempts: this._attempts
+            });
+        }
+        if (event === 'reset') {
+            this.clearWindow();
+        }
+        if (event === 'validation-ok') {
+            this.clearWindow();
+        }
+        const from = this._state;
+        this._state = transition.to;
+        this.history.push({ from, event, to: transition.to });
+        if (this.history.length > HISTORY_LIMIT) {
+            this.history.splice(0, this.history.length - HISTORY_LIMIT);
+        }
+        return { state: this._state, attemptsExhausted: this._attempts >= this.maxAttempts };
+    }
+}
+exports.PairingMachine = PairingMachine;
+//# sourceMappingURL=pairing.js.map

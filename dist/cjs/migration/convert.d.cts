@@ -1,0 +1,89 @@
+import { type IdentityMap } from '../identity/identity.js';
+import { type Credentials, type CredsStore } from '../kernel/session/creds.js';
+import type { PreKeyRecord, SignedPreKeyRecord } from '../signal/provider.js';
+import type { SenderKeyState, SignalStore } from '../signal/signal-store.js';
+export type MigrationComponentStatus = 'moved' | 'rejected' | 'lost-accepted';
+export interface MigrationComponentReport {
+    component: string;
+    status: MigrationComponentStatus;
+    detail: string;
+    sourceFile?: string;
+}
+export interface MigratedSession {
+    /** v3 peer address form: `name.device`, the device always explicit (a missing device means device 1). */
+    address: string;
+    serialized: string;
+}
+export interface MigratedPeerIdentity {
+    identifier: string;
+    identityKey: Uint8Array;
+}
+export interface MigratedSenderKey {
+    stateKey: string;
+    state: SenderKeyState;
+}
+export interface MigratedAppStateSyncKey {
+    /** Key id exactly as named in the source file name (base64url). */
+    keyId: string;
+    keyIdBytes: Uint8Array;
+    keyData: Uint8Array;
+}
+export interface MigratedAppStateSyncVersion {
+    collection: string;
+    version?: number;
+    serialized: string;
+}
+export interface MigratedLidMapping {
+    pnJid: string;
+    lidJid: string;
+}
+export interface MigrationResult {
+    creds: Credentials;
+    preKeys: PreKeyRecord[];
+    signedPreKey?: SignedPreKeyRecord;
+    sessions: MigratedSession[];
+    peerIdentities: MigratedPeerIdentity[];
+    senderKeys: MigratedSenderKey[];
+    /**
+     * App-state sync keys move as conversion data: the v3 SignalStore
+     * contract has no slot for them yet, so `applyMigration` cannot
+     * persist them. They are returned here for the host to keep or to
+     * feed an app-state keys provider. See spec/panduan-migrasi.md.
+     */
+    appStateSyncKeys: MigratedAppStateSyncKey[];
+    appStateSyncVersions: MigratedAppStateSyncVersion[];
+    /** LID<->PN pairs; applied only when the caller supplies an IdentityMap. */
+    lidMappings: MigratedLidMapping[];
+    report: MigrationComponentReport[];
+}
+export interface MigrationTargets {
+    credsStore: CredsStore;
+    signalStore: SignalStore;
+    identityMap?: IdentityMap;
+}
+export interface MigrationApplySummary {
+    preKeys: number;
+    signedPreKey: boolean;
+    sessions: number;
+    peerIdentities: number;
+    senderKeys: number;
+    lidMappings: number;
+}
+/**
+ * Convert a predecessor multi-file auth-state directory into a
+ * store-ready v3 migration result. Pure with respect to the v3
+ * stores: nothing is written anywhere; use `applyMigration` to apply
+ * the result. Fatal credential problems throw a KernelError with a
+ * stable `migration/*` code; per-entity problems land in the report.
+ */
+export declare const convertLegacyAuthState: (sourceDir: string) => Promise<MigrationResult>;
+/**
+ * Apply a conversion result to caller-supplied v3 stores: credentials
+ * to the CredsStore, identity/registration/pre-keys/signed pre-key/
+ * sessions/peer identities/sender keys to the SignalStore, and LID
+ * mappings to the IdentityMap when one is supplied. App-state sync
+ * keys and versions have no v3 store slot yet and stay in the result
+ * for the host (see the note on MigrationResult).
+ */
+export declare const applyMigration: (result: MigrationResult, targets: MigrationTargets) => Promise<MigrationApplySummary>;
+//# sourceMappingURL=convert.d.ts.map

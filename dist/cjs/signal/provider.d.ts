@@ -1,0 +1,97 @@
+export interface PreKeyRecord {
+    keyId: number;
+    keyPair: {
+        publicKey: Uint8Array;
+        privateKey: Uint8Array;
+    };
+}
+export interface SignedPreKeyRecord extends PreKeyRecord {
+    signature: Uint8Array;
+}
+export interface PeerPreKeyBundle {
+    registrationId: number;
+    identityKey: Uint8Array;
+    signedPreKey: {
+        keyId: number;
+        publicKey: Uint8Array;
+        signature: Uint8Array;
+    };
+    oneTimePreKey?: {
+        keyId: number;
+        publicKey: Uint8Array;
+    };
+}
+export type CiphertextKind = 'pkmsg' | 'msg' | 'skmsg';
+/**
+ * Our own publishable pre-key bundle material: the current signed
+ * pre-key plus a fresh batch of one-time pre-keys. `signedPreKeyChanged`
+ * tells the caller whether the signed pre-key was rotated by this call,
+ * so it knows the bundle must be re-published even if it was before.
+ */
+export interface OwnPreKeyBundle {
+    signedPreKey: SignedPreKeyRecord;
+    preKeys: PreKeyRecord[];
+    signedPreKeyChanged: boolean;
+}
+/**
+ * The complete provider contract: identity, sessions, pre-keys, 1:1
+ * ratchet traffic, and group sender-key traffic.
+ */
+export interface SignalProvider {
+    readonly kind: string;
+    identityKeyPair(): Promise<{
+        publicKey: Uint8Array;
+        privateKey: Uint8Array;
+    }>;
+    registrationId(): Promise<number>;
+    generatePreKeys(startId: number, count: number): Promise<PreKeyRecord[]>;
+    generateSignedPreKey(keyId: number): Promise<SignedPreKeyRecord>;
+    ownPreKeyBundle(options: {
+        oneTimeCount: number;
+        rotateSignedPreKey?: boolean;
+    }): Promise<OwnPreKeyBundle>;
+    processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>;
+    encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{
+        kind: CiphertextKind;
+        body: Uint8Array;
+    }>;
+    decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>;
+    createGroupSession(groupId: string): Promise<{
+        distributionMessage: Uint8Array;
+        keyId: number;
+    }>;
+    processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
+    encryptForGroup(groupId: string, plaintext: Uint8Array): Promise<Uint8Array>;
+    decryptFromGroup(groupId: string, senderId: string, body: Uint8Array): Promise<Uint8Array>;
+}
+/**
+ * Placeholder used until a real engine is connected. Every method throws
+ * SignalError with code `signal/not-connected` — a loud, structured
+ * failure, by design (AGENTS.md forbids silent stubs).
+ */
+export declare class UnconnectedSignalProvider implements SignalProvider {
+    readonly kind = "unconnected";
+    private fail;
+    identityKeyPair(): Promise<{
+        publicKey: Uint8Array;
+        privateKey: Uint8Array;
+    }>;
+    registrationId(): Promise<number>;
+    generatePreKeys(): Promise<PreKeyRecord[]>;
+    generateSignedPreKey(): Promise<SignedPreKeyRecord>;
+    ownPreKeyBundle(): Promise<OwnPreKeyBundle>;
+    processPeerBundle(): Promise<void>;
+    encryptForPeer(): Promise<{
+        kind: CiphertextKind;
+        body: Uint8Array;
+    }>;
+    decryptFromPeer(): Promise<Uint8Array>;
+    createGroupSession(): Promise<{
+        distributionMessage: Uint8Array;
+        keyId: number;
+    }>;
+    processGroupDistribution(): Promise<void>;
+    encryptForGroup(): Promise<Uint8Array>;
+    decryptFromGroup(): Promise<Uint8Array>;
+}
+//# sourceMappingURL=provider.d.ts.map

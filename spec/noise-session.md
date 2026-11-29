@@ -1,0 +1,129 @@
+# Sesi Noise — Library WhatsApp Independen AunuCore v3
+
+Status: Spesifikasi Fase 0 — draf kerja lokal
+Tanggal: 27 November 2026
+
+## 1. Tujuan
+
+Dokumen ini menetapkan sesi Noise generasi v3: pola jabat tangan XX, suite kriptografi, penurunan kunci, verifikasi sertifikat server, guard bentuk pesan jabat tangan, manajemen penghitung, dan transisi ke transport terenkripsi. Dokumen ini adalah satu-satunya pengecualian, bersama dokumen audit string protokol, tempat konstanta fakta-wire tertentu boleh ditulis konkret karena wajib byte-identik.
+
+## 2. Suite dan keadaan awal
+
+- Pola jabat tangan: XX.
+- Nama suite: `Noise_XX_25519_AESGCM_SHA256`.
+- Nama suite di-NUL-pad menjadi tepat 32 byte; hasil padding itu adalah nilai hash awal sesi.
+- Kurva pertukaran kunci: 25519. Enkripsi simetris jabat tangan dan transport: AES-256-GCM. Fungsi hash dan HKDF: SHA-256.
+
+## 3. Prologue dan fungsi authenticate
+
+Sebelum transport aktif, dua data di-authenticate secara berurutan:
+
+1. Header aliran (byte `WA` + versi protokol + versi kamus, termasuk awalan routing bila dipakai — persis byte yang dikirim di aliran).
+2. Kunci publik ephemeral klien.
+
+Fungsi authenticate: `h := SHA-256(h ‖ data)`, dengan `h` adalah hash berjalan. Sesudah transport aktif, authenticate tidak dipakai lagi; pembaruan hash berjalan selama jabat tangan mengikuti aturan enkripsi/dekripsi Bagian 5.
+
+## 4. HKDF dan mixIntoKey
+
+- HKDF-SHA256 dengan: salt = hash/salt berjalan saat ini, info = string kosong, bahan kunci masukan sesuai konteks, keluaran 64 byte.
+- Dari 64 byte keluaran: 32 byte pertama menjadi salt baru, 32 byte terakhir menjadi kunci cipher.
+- Kedua arah jabat tangan berbagi kunci cipher jabat tangan yang sama dan **satu penghitung bersama**. Ini penyimpangan yang disengaja dari intuisi dua-arah dan wajib dipertahankan: penghitung tidak dipisah per arah selama jabat tangan.
+- `mixIntoKey(dh)`: keluaran pertukaran kunci DH dipakai sebagai bahan kunci masukan HKDF di atas, salt diperbarui sesuai aturan keluaran, dan penghitung bersama direset ke 0.
+
+## 5. Enkripsi dan dekripsi jabat tangan
+
+- Algoritma: AES-256-GCM dengan kunci cipher jabat tangan saat ini.
+- IV: 12 byte nol, dengan penghitung 32-bit big-endian ditulis pada 4 byte terakhir IV.
+- Data terkait tambahan (AAD): hash berjalan sebelum enkripsi/dekripsi pesan yang bersangkutan.
+- Sesudah enkripsi: hash berjalan diperbarui dengan ciphertext yang dihasilkan.
+- Saat dekripsi: sesudah dekripsi berhasil, hash berjalan diperbarui dengan ciphertext yang diterima. Dekripsi yang gagal tidak memperbarui hash dan menggagalkan jabat tangan.
+- Penghitung bertambah satu untuk setiap operasi enkripsi atau dekripsi jabat tangan, dari penghitung bersama yang sama, dan direset oleh setiap `mixIntoKey`.
+
+## 6. Alur jabat tangan XX
+
+Pesan jabat tangan berbentuk protobuf `HandshakeMessage`:
+
+| Field | Nomor | Isi |
+|---|---|---|
+| `clientHello` | 1 | `{ ephemeral = 1 }` |
+| `serverHello` | 2 | `{ ephemeral = 1, static = 2, payload = 3 }` |
+| `clientFinish` | 3 | `{ static = 1, payload = 2 }` |
+
+### Langkah 1 — klien mengirim clientHello
+
+- Klien membangkitkan pasangan kunci ephemeral dan mengirim kunci publiknya.
+- Klien meng-authenticate kunci publik ephemeralnya sendiri (Bagian 3).
+
+### Langkah 2 — server membalas serverHello
+
+- Klien mencampur (mix) kunci publik ephemeral server ke hash berjalan.
+- Klien menjalankan `mixIntoKey(DH(ephemeral klien, ephemeral server))`.
+- Klien mendekripsi field `static` serverHello → kunci identitas statis server.
+- Klien menjalankan `mixIntoKey(DH(ephemeral klien, static server))`.
+- Klien mendekripsi field `payload` → rantai sertifikat server (Bagian 7) dan memverifikasinya. Verifikasi gagal menggagalkan jabat tangan sebelum langkah 3.
+
+### Langkah 3 — klien mengirim clientFinish
+
+- Klien mengenkripsi kunci statis identitasnya sendiri dan mengirimnya sebagai field `static`.
+- Klien menjalankan `mixIntoKey(DH(static klien, ephemeral server))`.
+- Klien mengenkripsi payload klien (`ClientPayload`) dan mengirimnya sebagai field `payload`.
+- Bentuk `ClientPayload` yang ditetapkan pada Fase 0: `username = 1` (varint), `passive = 2` (bool), `userAgent = 3` (pesan), `webInfo = 5` (pesan). Susunan lengkapnya adalah hutang verifikasi Fase 2 (lihat akhir dokumen).
+
+## 7. Sertifikat server dan verifikasi
+
+### 7.1 Bentuk
+
+- Payload sertifikat adalah protobuf `CertChain`: `leaf = 1`, `intermediate = 2`.
+- Setiap sertifikat adalah `NoiseCertificate`: `details = 1` (bytes), `signature = 2`.
+- `Details` di dalam bytes details: `serial = 1`, `issuer = 2`, `expires = 3`, `subject = 4`, `key = 5`, `issuerSerial = 6`. Nomor field `issuerSerial` dicatat sebagai hutang verifikasi (lihat akhir dokumen); aturan verifikasi di bawah memakai nilai field tersebut apa adanya sesudah terkonfirmasi.
+
+### 7.2 Konstanta pin (fakta wire)
+
+- Issuer root: `WhatsAppLongTerm1`
+- Kunci publik root (hex): `142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b`
+- Serial root: 0
+
+Konstanta ini juga tercatat di dokumen audit string protokol.
+
+### 7.3 Pemeriksaan wajib klien
+
+Klien wajib memeriksa semuanya; satu kegagalan menggagalkan jabat tangan dengan error terstruktur:
+
+1. Tanda tangan Ed25519 pada leaf sah terhadap kunci publik intermediate.
+2. Tanda tangan Ed25519 pada intermediate sah terhadap kunci publik root yang di-pin.
+3. Field `issuerSerial` pada intermediate sama dengan serial root yang di-pin (0).
+4. Kunci identitas server yang dipakai untuk pemeriksaan langkah 2 pada Bagian 6 adalah kunci pada leaf yang terverifikasi, bukan kunci lain dari sumber lain.
+5. Masa berlaku (`expires`) leaf dan intermediate belum lampau pada waktu verifikasi.
+
+## 8. Guard bentuk serverHello
+
+Sebelum dekripsi apa pun atas serverHello, bentuknya diperiksa:
+
+- Field ephemeral tepat 32 byte.
+- Field static tepat 48 byte: 32 byte kunci terenkripsi + 16 byte tag GCM.
+- Field payload tidak kosong.
+
+Semua kegagalan pada jalur jabat tangan — guard bentuk, dekripsi, penguraian protobuf, verifikasi sertifikat — menghasilkan error terstruktur deskriptif yang menyebut tahap dan penyebab terklasifikasi. Tidak ada error mentah dari lapisan kriptografi atau protobuf yang diteruskan ke pemanggil.
+
+## 9. Transisi ke transport terenkripsi
+
+Sesudah langkah 3 selesai:
+
+- Jalankan HKDF dengan bahan kunci masukan kosong terhadap keadaan akhir jabat tangan, keluaran 64 byte.
+- 32 byte pertama = kunci tulis (arah klien → server).
+- 32 byte terakhir = kunci baca (arah server → klien).
+- Penghitung per arah dimulai dari 0, terpisah untuk baca dan tulis (berbeda dari penghitung bersama selama jabat tangan).
+- Enkripsi transport: AES-256-GCM, IV 12 byte nol dengan penghitung 32-bit big-endian arah yang bersangkutan pada 4 byte terakhir, tanpa AAD.
+- Penghitung arah tulis tidak boleh dipakai ulang untuk kunci yang sama; sesi yang penghitungnya mendekati luapan 32-bit wajib menegosiasikan sesi baru, bukan membungkus penghitung ke nol.
+
+## 10. Kesalahan dan pemulihan sesi
+
+- Kegagalan jabat tangan adalah kegagalan koneksi, bukan kegagalan pairing permanen: mesin keadaan pairing (dokumen mesin keadaan pairing) memutuskan percobaan berikutnya dari klasifikasinya.
+- Tidak ada fallback ke transport tanpa enkripsi, ke suite lain, atau ke verifikasi sertifikat yang dilonggarkan. Satu-satunya pemulihan adalah jabat tangan baru yang utuh.
+- Rahasia sesi (kunci tulis/baca, salt akhir) tidak pernah dicatat ke log dan tidak pernah masuk payload kejadian.
+
+## Hutang verifikasi
+
+- Nomor field `issuerSerial` (= 6 menurut catatan Fase 0) pada `Details` sertifikat adalah hutang verifikasi Fase 2 terhadap observasi bundle dan sertifikat live.
+- Susunan lengkap `ClientPayload` — field selain `username`, `passive`, `userAgent`, dan `webInfo` yang sudah tercatat, termasuk nomor field dan kewajiban masing-masing — adalah hutang verifikasi Fase 2 terhadap bundle WA Web yang ter-pin.
+- Apakah pemeriksaan masa berlaku sertifikat diterapkan server secara simetris terhadap sertifikat klien pada varian jabat tangan lain di luar XX adalah hutang verifikasi Fase 2; v3 hanya menetapkan alur XX.

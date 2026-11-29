@@ -1,0 +1,281 @@
+// Binary node decoder. Written from spec/wire-codec.md.
+//
+// All reads are bounds-checked; malformed input fails with a structured
+// CodecError, never a raw RangeError. Length fields accumulate unsigned so
+// a poisoned length becomes "huge" and is rejected by the EOS check
+// instead of wrapping negative. Recursion is depth-capped and zlib output
+// is size-capped so hostile frames cannot exhaust the process.
+import { inflateSync } from 'node:zlib';
+import { CodecError } from '../errors.js';
+import { formatJid, JID_DOMAIN, serverForDomainType } from './jid.js';
+import { DOUBLE_TOKENS, SINGLE_TOKENS, TAG } from './tokens.js';
+/** Deepest node nesting accepted from the wire. Legitimate stanzas nest far shallower. */
+export const MAX_NODE_DEPTH = 512;
+/** Largest accepted decompressed stanza size (128 MiB). */
+export const MAX_DECOMPRESSED_SIZE = 128 * 1024 * 1024;
+const COMPRESSION_FLAG = 0x02;
+class ByteReader {
+    buffer;
+    cursor = 0;
+    constructor(buffer) {
+        this.buffer = buffer;
+    }
+    get remaining() {
+        return this.buffer.length - this.cursor;
+    }
+    get position() {
+        return this.cursor;
+    }
+    set position(value) {
+        this.cursor = value;
+    }
+    byte() {
+        if (this.cursor + 1 > this.buffer.length) {
+            throw new CodecError('end-of-stream', 'unexpected end of frame while reading a byte');
+        }
+        return this.buffer[this.cursor++];
+    }
+    bytes(length) {
+        if (!Number.isSafeInteger(length) || length < 0 || this.cursor + length > this.buffer.length) {
+            throw new CodecError('end-of-stream', `unexpected end of frame while reading ${length} bytes`, {
+                length
+            });
+        }
+        const out = this.buffer.subarray(this.cursor, this.cursor + length);
+        this.cursor += length;
+        return out;
+    }
+    int(length) {
+        let value = 0;
+        for (let i = 0; i < length; i++) {
+            value = value * 256 + this.byte();
+        }
+        return value;
+    }
+    int20() {
+        return (this.byte() & 0x0f) * 65536 + this.byte() * 256 + this.byte();
+    }
+    utf8(length) {
+        return new TextDecoder().decode(this.bytes(length));
+    }
+}
+const unpackNibble = (value) => {
+    if (value >= 0 && value <= 9) {
+        return String.fromCharCode('0'.charCodeAt(0) + value);
+    }
+    if (value === 10) {
+        return '-';
+    }
+    if (value === 11) {
+        return '.';
+    }
+    // 12-14 are unmapped and 15 is only legal as the final pad slot of an
+    // odd-length packed string (spec/wire-codec.md section 8); readPacked
+    // handles that slot itself and never calls this for it.
+    throw new CodecError('invalid-nibble', `invalid packed nibble value ${value}`);
+};
+const unpackHex = (value) => {
+    if (value >= 0 && value < 16) {
+        return String.fromCharCode(value < 10 ? '0'.charCodeAt(0) + value : 'A'.charCodeAt(0) + value - 10);
+    }
+    throw new CodecError('invalid-hex', `invalid packed hex value ${value}`);
+};
+const readPacked = (reader, kind) => {
+    const unpack = kind === 'nibble' ? unpackNibble : unpackHex;
+    const startByte = reader.byte();
+    const count = startByte & 0x7f;
+    const odd = startByte >> 7 !== 0;
+    let value = '';
+    for (let i = 0; i < count; i++) {
+        const current = reader.byte();
+        value += unpack((current & 0xf0) >> 4);
+        const low = current & 0x0f;
+        if (odd && i === count - 1) {
+            // Final slot of an odd-length string is padding, not a
+            // character: it must carry the pad value 15 and is dropped.
+            if (low !== 15) {
+                throw new CodecError(kind === 'nibble' ? 'invalid-nibble' : 'invalid-hex', `packed ${kind} string ends with pad value ${low} instead of 15`);
+            }
+            break;
+        }
+        value += unpack(low);
+    }
+    return value;
+};
+const isListTag = (tag) => tag === TAG.LIST_EMPTY || tag === TAG.LIST_8 || tag === TAG.LIST_16;
+const readListSize = (reader, tag) => {
+    switch (tag) {
+        case TAG.LIST_EMPTY:
+            return 0;
+        case TAG.LIST_8:
+            return reader.byte();
+        case TAG.LIST_16:
+            return reader.int(2);
+        default:
+            throw new CodecError('invalid-list-tag', `tag ${tag} cannot declare a list size`);
+    }
+};
+const readString = (reader, tag) => {
+    if (tag >= 1 && tag < SINGLE_TOKENS.length) {
+        return SINGLE_TOKENS[tag];
+    }
+    switch (tag) {
+        case TAG.DICTIONARY_0:
+        case TAG.DICTIONARY_1:
+        case TAG.DICTIONARY_2:
+        case TAG.DICTIONARY_3: {
+            const dict = DOUBLE_TOKENS[tag - TAG.DICTIONARY_0];
+            const index = reader.byte();
+            const token = dict?.[index];
+            if (token === undefined) {
+                throw new CodecError('invalid-double-token', `unknown double token dict ${tag - TAG.DICTIONARY_0} index ${index}`);
+            }
+            return token;
+        }
+        case TAG.LIST_EMPTY:
+            return '';
+        case TAG.BINARY_8:
+            return reader.utf8(reader.byte());
+        case TAG.BINARY_20:
+            return reader.utf8(reader.int20());
+        case TAG.BINARY_32:
+            return reader.utf8(reader.int(4));
+        case TAG.JID_PAIR: {
+            const user = readString(reader, reader.byte());
+            const server = readString(reader, reader.byte());
+            if (!server) {
+                throw new CodecError('invalid-jid-pair', 'JID pair without a server part');
+            }
+            return formatJid(user, server);
+        }
+        case TAG.FB_JID: {
+            const user = readString(reader, reader.byte());
+            const device = reader.int(2);
+            const server = readString(reader, reader.byte());
+            if (!server) {
+                throw new CodecError('invalid-fb-jid', 'FB JID without a server part');
+            }
+            return formatJid(user, server, device);
+        }
+        case TAG.INTEROP_JID: {
+            const user = readString(reader, reader.byte());
+            const device = reader.int(2);
+            const integrator = reader.int(2);
+            let server = 'interop';
+            const before = reader.position;
+            try {
+                server = readString(reader, reader.byte());
+            }
+            catch {
+                reader.position = before;
+            }
+            if (!server) {
+                server = 'interop';
+            }
+            return `${integrator}-${formatJid(user, server, device)}`;
+        }
+        case TAG.AD_JID: {
+            const domainType = reader.byte();
+            const device = reader.byte();
+            const user = readString(reader, reader.byte());
+            // Only the four mapped domain types are legal here (spec
+            // section 9.2); anything else is a structured decode error,
+            // not a silent fallback to the default server.
+            if (domainType !== JID_DOMAIN.WHATSAPP &&
+                domainType !== JID_DOMAIN.LID &&
+                domainType !== JID_DOMAIN.HOSTED &&
+                domainType !== JID_DOMAIN.HOSTED_LID) {
+                throw new CodecError('invalid-domain-type', `AD JID with unknown domain type ${domainType}`, { domainType });
+            }
+            return formatJid(user, serverForDomainType(domainType), device);
+        }
+        case TAG.HEX_8:
+            return readPacked(reader, 'hex');
+        case TAG.NIBBLE_8:
+            return readPacked(reader, 'nibble');
+        default:
+            throw new CodecError('invalid-string-tag', `tag ${tag} cannot start a string`);
+    }
+};
+const readNode = (reader, depth) => {
+    if (depth > MAX_NODE_DEPTH) {
+        throw new CodecError('depth-exceeded', `binary node nesting exceeds the ${MAX_NODE_DEPTH}-level safety cap`);
+    }
+    const listSize = readListSize(reader, reader.byte());
+    const header = readString(reader, reader.byte());
+    if (listSize < 1 || header.length === 0) {
+        throw new CodecError('invalid-node', 'a node requires a list size of at least 1 and a non-empty tag');
+    }
+    const attrs = {};
+    const attrCount = (listSize - 1) >> 1;
+    for (let i = 0; i < attrCount; i++) {
+        const key = readString(reader, reader.byte());
+        const value = readString(reader, reader.byte());
+        attrs[key] = value;
+    }
+    let content;
+    if (listSize % 2 === 0) {
+        const tag = reader.byte();
+        if (isListTag(tag)) {
+            const count = readListSize(reader, tag);
+            const children = [];
+            for (let i = 0; i < count; i++) {
+                children.push(readNode(reader, depth + 1));
+            }
+            content = children;
+        }
+        else if (tag === TAG.BINARY_8) {
+            content = reader.bytes(reader.byte());
+        }
+        else if (tag === TAG.BINARY_20) {
+            content = reader.bytes(reader.int20());
+        }
+        else if (tag === TAG.BINARY_32) {
+            content = reader.bytes(reader.int(4));
+        }
+        else {
+            content = readString(reader, tag);
+        }
+    }
+    const node = { tag: header, attrs };
+    if (content !== undefined) {
+        node.content = content;
+    }
+    return node;
+};
+/**
+ * Decode a wire frame into a node. The frame starts with a flag byte;
+ * when its compression bit is set the remainder is zlib-inflated first.
+ */
+export const decodeNode = (frame) => {
+    if (!(frame instanceof Uint8Array)) {
+        throw new CodecError('invalid-frame', 'a frame must be a Uint8Array of wire bytes', {
+            received: frame === null ? 'null' : typeof frame
+        });
+    }
+    if (frame.length < 1) {
+        throw new CodecError('empty-frame', 'cannot decode an empty frame');
+    }
+    let payload = frame.subarray(1);
+    if ((frame[0] & COMPRESSION_FLAG) !== 0) {
+        try {
+            payload = inflateSync(payload, { maxOutputLength: MAX_DECOMPRESSED_SIZE });
+        }
+        catch (err) {
+            throw new CodecError('inflate-failed', 'compressed stanza could not be inflated within the size cap', {
+                cause: err instanceof Error ? err.message : String(err)
+            });
+        }
+    }
+    const reader = new ByteReader(payload);
+    const node = readNode(reader, 0);
+    // One frame carries exactly one node (spec section 2); leftover bytes
+    // mean the frame was corrupt or mis-framed upstream.
+    if (reader.remaining !== 0) {
+        throw new CodecError('trailing-bytes', `${reader.remaining} unconsumed byte(s) after the decoded node`, {
+            remaining: reader.remaining
+        });
+    }
+    return node;
+};
+//# sourceMappingURL=decode.js.map

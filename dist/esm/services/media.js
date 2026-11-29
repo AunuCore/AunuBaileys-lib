@@ -1,0 +1,699 @@
+// Media domain service.
+//
+// Upload/download follow the recorded media facts: keys are derived
+// from a 32-byte media key with HKDF (112 bytes expanded; the info
+// string is `WhatsApp <Type> Keys`), encryption is AES-256-CBC under
+// the derived cipher key and IV, and the stored blob is
+// ciphertext || HMAC-SHA256(macKey, iv || ciphertext)[0..10].
+// Downloads verify the MAC before decrypting — a mismatch is a
+// structured error, never partially-decrypted output.
+//
+// The HTTP fetch is injectable (options.fetch) so the whole round trip
+// is testable offline; the media connection (hosts + auth + ttl) comes
+// from the 'w:m' iq and is cached only until its ttl lapses.
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { KernelError } from '../kernel/errors.js';
+import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt } from './iq.js';
+/** HKDF info fragments per media type (wire facts). */
+const HKDF_INFO = {
+    image: 'Image',
+    video: 'Video',
+    audio: 'Audio',
+    document: 'Document',
+    sticker: 'Image',
+    gif: 'Video',
+    ptt: 'Audio',
+    product: 'Image',
+    'thumbnail-image': 'Image Thumbnail',
+    'thumbnail-video': 'Video Thumbnail'
+};
+/** Upload path per media type (wire facts). */
+const MEDIA_PATH = {
+    image: '/mms/image',
+    video: '/mms/video',
+    audio: '/mms/audio',
+    document: '/mms/document',
+    sticker: '/mms/image',
+    gif: '/mms/video',
+    ptt: '/mms/audio'
+};
+const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net';
+const MAC_LENGTH = 10;
+/** Default download cap: generous for legitimate media, but a fixed bound against hostile blobs. */
+const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+/**
+ * Hosts a media download may be fetched from. Media is served from
+ * the operator's own hosts only; anything else is either rejected
+ * (a caller-supplied url) or folded back to the default host (a
+ * caller-supplied mediaHost paired with a directPath). The suffix
+ * match is exact — 'evilwhatsapp.net' does not end in
+ * '.whatsapp.net' — and the bare domains are included for completeness.
+ */
+const ALLOWED_MEDIA_HOST_SUFFIXES = ['.whatsapp.net', '.fbcdn.net'];
+const isAllowedMediaHost = (hostname) => {
+    const host = hostname.toLowerCase();
+    return (host === 'whatsapp.net' ||
+        host === 'fbcdn.net' ||
+        ALLOWED_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)));
+};
+/** Default bound on a single media HTTP fetch, so a host that accepts the connection and then goes silent cannot hang an upload or download forever. */
+const DEFAULT_MEDIA_TIMEOUT_MS = 120_000;
+/**
+ * Hard cap on upload attempts per uploadMedia call. The failover loop
+ * force-refreshes the media connection after each failure, and a server
+ * that keeps advertising NEW hostnames would otherwise keep the loop
+ * finding untried hosts forever (HB-538). Real host lists are a handful
+ * of entries, so eight attempts leave generous failover headroom while
+ * bounding the total work — and the tried set — per call.
+ */
+const MAX_UPLOAD_ATTEMPTS = 8;
+/** Download failover shares the upload attempt budget (HB-538 / HB-552): the same handful-of-hosts reasoning applies in both directions. */
+const MAX_DOWNLOAD_ATTEMPTS = 8;
+/** Largest delay a 32-bit timer accepts; larger values overflow and fire immediately. */
+const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * Sanitise caller-supplied extra upload hosts: only non-empty strings
+ * survive, duplicates collapse, order is preserved. Anything else is
+ * ignored rather than trusted as a hostname.
+ */
+const sanitizeCustomUploadHosts = (value) => {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    const seen = new Set();
+    const hosts = [];
+    for (const entry of value) {
+        if (typeof entry !== 'string') {
+            continue;
+        }
+        const hostname = entry.trim();
+        if (hostname.length === 0 || seen.has(hostname)) {
+            continue;
+        }
+        seen.add(hostname);
+        hosts.push(hostname);
+    }
+    return hosts;
+};
+/** Hostnames of a media connection in advertised order, deduplicated, empties dropped. */
+const dedupHostnames = (conn) => {
+    const seen = new Set();
+    const hostnames = [];
+    for (const entry of conn?.hosts ?? []) {
+        if (entry.hostname.length > 0 && !seen.has(entry.hostname)) {
+            seen.add(entry.hostname);
+            hostnames.push(entry.hostname);
+        }
+    }
+    return hostnames;
+};
+/**
+ * Whether a failed download attempt is a property of the host (worth
+ * failing over to the next one) rather than of the blob or the
+ * request: an HTTP failure, a fetch-level timeout, or a raw fetch
+ * rejection. Structured content errors (oversize, MAC, decrypt,
+ * invalid request) never fail over.
+ */
+const isDownloadFailoverError = (error) => {
+    if (!(error instanceof KernelError)) {
+        return true;
+    }
+    return error.code === 'service/download-failed' || error.code === 'service/media-timeout';
+};
+const deriveMediaKeys = (mediaKey, mediaType) => {
+    const expanded = new Uint8Array(hkdfSync('sha256', mediaKey, new Uint8Array(0), new TextEncoder().encode(`WhatsApp ${HKDF_INFO[mediaType]} Keys`), 112));
+    return {
+        iv: expanded.subarray(0, 16),
+        cipherKey: expanded.subarray(16, 48),
+        macKey: expanded.subarray(48, 80)
+    };
+};
+const computeMac = (macKey, iv, ciphertext) => {
+    const hmac = createHmac('sha256', macKey);
+    hmac.update(iv);
+    hmac.update(ciphertext);
+    return new Uint8Array(hmac.digest()).subarray(0, MAC_LENGTH);
+};
+const encryptMedia = (plaintext, keys) => {
+    const cipher = createCipheriv('aes-256-cbc', keys.cipherKey, keys.iv);
+    const ciphertext = new Uint8Array(Buffer.concat([cipher.update(plaintext), cipher.final()]));
+    const mac = computeMac(keys.macKey, keys.iv, ciphertext);
+    return new Uint8Array(Buffer.concat([ciphertext, mac]));
+};
+const decryptMedia = (blob, keys) => {
+    if (blob.length <= MAC_LENGTH) {
+        throw new KernelError('service/invalid-response', 'media blob is too short to carry a MAC', {});
+    }
+    const ciphertext = blob.subarray(0, blob.length - MAC_LENGTH);
+    const mac = blob.subarray(blob.length - MAC_LENGTH);
+    const expected = computeMac(keys.macKey, keys.iv, new Uint8Array(ciphertext));
+    if (!timingSafeEqual(Buffer.from(expected), Buffer.from(mac))) {
+        throw new KernelError('service/media-mac-mismatch', 'media MAC verification failed; refusing to decrypt', {});
+    }
+    try {
+        const decipher = createDecipheriv('aes-256-cbc', keys.cipherKey, keys.iv);
+        return new Uint8Array(Buffer.concat([decipher.update(ciphertext), decipher.final()]));
+    }
+    catch {
+        throw new KernelError('service/media-decrypt-failed', 'media decryption failed after MAC verification', {});
+    }
+};
+/** URL-safe base64 without padding, as the upload endpoint expects. */
+const encodeForUpload = (bytes) => {
+    return encodeURIComponent(Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+};
+const defaultFetch = async (url, init) => {
+    const response = await globalThis.fetch(url, {
+        method: init.method,
+        ...(init.headers ? { headers: init.headers } : {}),
+        ...(init.body ? { body: Buffer.from(init.body) } : {}),
+        ...(init.signal ? { signal: init.signal } : {})
+    });
+    return {
+        ok: response.ok,
+        status: response.status,
+        json: () => response.json(),
+        arrayBuffer: () => response.arrayBuffer(),
+        body: response.body
+    };
+};
+const mediaTimeoutError = (timeoutMs) => new KernelError('service/media-timeout', `media fetch timed out after ${timeoutMs} ms`, { timeoutMs });
+export class MediaService {
+    port;
+    bus;
+    name = 'media';
+    iq;
+    fetchFn;
+    now;
+    maxDownloadBytes;
+    timeoutMs;
+    customUploadHosts;
+    cachedConn;
+    constructor(port, bus, options = {}) {
+        this.port = port;
+        this.bus = bus;
+        this.iq = new IqClient(port);
+        this.fetchFn = options.fetch ?? defaultFetch;
+        this.now = options.now ?? Date.now;
+        const configuredCap = options.maxDownloadBytes;
+        this.maxDownloadBytes =
+            configuredCap !== undefined && Number.isInteger(configuredCap) && configuredCap > 0
+                ? configuredCap
+                : DEFAULT_MAX_DOWNLOAD_BYTES;
+        const configuredTimeout = options.timeoutMs;
+        if (configuredTimeout !== undefined && (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0)) {
+            throw new KernelError('service/invalid-request', 'timeoutMs must be a finite positive number of milliseconds', {
+                timeoutMs: configuredTimeout
+            });
+        }
+        this.timeoutMs =
+            configuredTimeout === undefined
+                ? DEFAULT_MEDIA_TIMEOUT_MS
+                : Math.max(1, Math.min(MAX_TIMER_MS, Math.round(configuredTimeout)));
+        this.customUploadHosts = sanitizeCustomUploadHosts(options.customUploadHosts);
+    }
+    start() { }
+    dispose() {
+        this.cachedConn = undefined;
+    }
+    /**
+     * One fetch bounded by the configured timeout. The timeout covers
+     * the whole exchange, not just time-to-headers: the timer stays
+     * armed until the caller finishes reading the body and calls
+     * `finish()` — a host that sends headers and then stalls the body
+     * still trips the timeout (HB-530 addendum). An abort-driven
+     * rejection is translated into the stable
+     * 'service/media-timeout' code so callers never have to recognise
+     * a platform AbortError. Any other failure passes through
+     * unchanged, with the timer cleared.
+     */
+    async fetchWithTimeout(url, init) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            controller.abort();
+        }, this.timeoutMs);
+        const finish = () => {
+            clearTimeout(timer);
+        };
+        try {
+            // The fetch promise itself is raced against the abort, not
+            // merely signalled: a fetch implementation that ignores its
+            // AbortSignal and never settles would otherwise hang the
+            // call forever even after the timer fired (HB-530 addendum
+            // facet 2). Both handlers are attached unconditionally, so
+            // a fetch that loses the race and rejects later is consumed
+            // by the race — never an orphaned rejection.
+            const response = await new Promise((resolve, reject) => {
+                const onAbort = () => {
+                    reject(mediaTimeoutError(this.timeoutMs));
+                };
+                if (controller.signal.aborted) {
+                    onAbort();
+                    return;
+                }
+                controller.signal.addEventListener('abort', onAbort, { once: true });
+                this.fetchFn(url, { ...init, signal: controller.signal }).then((value) => {
+                    controller.signal.removeEventListener('abort', onAbort);
+                    resolve(value);
+                }, (error) => {
+                    controller.signal.removeEventListener('abort', onAbort);
+                    reject(error);
+                });
+            });
+            return { response, signal: controller.signal, finish };
+        }
+        catch (error) {
+            finish();
+            if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+                throw mediaTimeoutError(this.timeoutMs);
+            }
+            throw error;
+        }
+    }
+    /**
+     * Await one body-phase operation under the same timeout that
+     * bounded the fetch: when the abort fires first, the wait rejects
+     * with 'service/media-timeout' even if the underlying promise
+     * (a stalled stream read, a never-settling json()) never settles
+     * on its own. The underlying operation is left to settle or hang
+     * on its own; its late rejection is swallowed by the race, never
+     * an orphaned rejection.
+     */
+    async bodyWithTimeout(signal, operation) {
+        if (signal.aborted) {
+            throw mediaTimeoutError(this.timeoutMs);
+        }
+        return new Promise((resolve, reject) => {
+            const onAbort = () => {
+                reject(mediaTimeoutError(this.timeoutMs));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            operation().then((value) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            }, (error) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(signal.aborted ? mediaTimeoutError(this.timeoutMs) : error);
+            });
+        });
+    }
+    /** Upload hosts in attempt order: caller-supplied hosts first, then the server-advertised ones, deduplicated. */
+    uploadHostnames(conn) {
+        const seen = new Set();
+        const hostnames = [];
+        for (const hostname of [...this.customUploadHosts, ...conn.hosts.map((entry) => entry.hostname)]) {
+            if (!seen.has(hostname)) {
+                seen.add(hostname);
+                hostnames.push(hostname);
+            }
+        }
+        return hostnames;
+    }
+    async refreshMediaConn(force = false) {
+        if (!force && this.cachedConn && this.now() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
+            return this.cachedConn;
+        }
+        const result = await this.iq.queryIq({
+            to: SERVER_JID,
+            xmlns: 'w:m',
+            type: 'set',
+            child: { tag: 'media_conn', attrs: {} }
+        });
+        const connNode = childOf(result, 'media_conn');
+        const auth = attrOf(connNode, 'auth');
+        if (!connNode || !auth) {
+            throw new KernelError('service/invalid-response', 'media_conn response is missing the media_conn node or its auth', {});
+        }
+        const hosts = childrenNamed(connNode, 'host')
+            .map((entry) => ({
+            hostname: attrOf(entry, 'hostname') ?? '',
+            ...(attrOf(entry, 'maxContentLengthBytes') !== undefined
+                ? { maxContentLengthBytes: sanitizeInt(attrOf(entry, 'maxContentLengthBytes'), 0) }
+                : {})
+        }))
+            .filter((entry) => entry.hostname.length > 0);
+        if (hosts.length === 0) {
+            throw new KernelError('service/invalid-response', 'media_conn response carried no usable host', {});
+        }
+        const ttlRaw = Number(attrOf(connNode, 'ttl'));
+        const info = {
+            hosts,
+            auth,
+            ttlSeconds: Number.isFinite(ttlRaw) && ttlRaw > 0 ? Math.trunc(ttlRaw) : 3600,
+            fetchedAt: this.now()
+        };
+        this.cachedConn = info;
+        return info;
+    }
+    /**
+     * The size limit one upload host advertised for itself, when it
+     * advertised a usable one. Caller-supplied hosts carry no
+     * advertised limit and are never size-skipped.
+     */
+    uploadLimitFor(conn, hostname) {
+        const advertised = conn.hosts.find((entry) => entry.hostname === hostname)?.maxContentLengthBytes;
+        return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined;
+    }
+    async uploadMedia(bytes, options) {
+        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+            throw new KernelError('service/invalid-request', 'uploadMedia requires non-empty bytes', {});
+        }
+        if (!options || typeof options !== 'object') {
+            throw new KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {});
+        }
+        const path = MEDIA_PATH[options.mediaType];
+        if (!path) {
+            throw new KernelError('service/unsupported', `media type "${options.mediaType}" has no recorded upload path`, {
+                mediaType: options.mediaType
+            });
+        }
+        const mediaKey = options.mediaKey && options.mediaKey.length === 32 ? new Uint8Array(options.mediaKey) : new Uint8Array(randomBytes(32));
+        const keys = deriveMediaKeys(mediaKey, options.mediaType);
+        const encBytes = encryptMedia(bytes, keys);
+        const fileSha256 = new Uint8Array(createHash('sha256').update(bytes).digest());
+        const fileEncSha256 = new Uint8Array(createHash('sha256').update(encBytes).digest());
+        const fileEncSha256B64 = encodeForUpload(fileEncSha256);
+        let conn = await this.refreshMediaConn(false);
+        let hostnames = this.uploadHostnames(conn);
+        if (hostnames.length === 0) {
+            throw new KernelError('service/invalid-response', 'no media host available for upload', {});
+        }
+        // Fail over across every advertised host instead of giving up on
+        // the first: a failed attempt force-refreshes the media
+        // connection (the server may advertise a fresh host set) and the
+        // next untried host is attempted. The refresh may replace the
+        // candidate list, so termination is NOT left to the list: the
+        // attempt budget below caps the total work per call even when
+        // every refresh advertises brand-new hostnames (HB-538).
+        const tried = new Set();
+        let lastError;
+        let lastHost = '';
+        let attempted = false;
+        let skippedForLimit = false;
+        for (;;) {
+            if (tried.size >= MAX_UPLOAD_ATTEMPTS) {
+                break;
+            }
+            const host = hostnames.find((hostname) => !tried.has(hostname));
+            if (host === undefined) {
+                break;
+            }
+            tried.add(host);
+            lastHost = host;
+            // A host that advertised a content limit smaller than the
+            // encrypted payload will certainly reject it, so skip it
+            // without sending a byte — the same advertised value the
+            // download side already enforces as a cap (HB-546). A skip
+            // is not a failure: no refresh is spent on it.
+            const limit = this.uploadLimitFor(conn, host);
+            if (limit !== undefined && encBytes.byteLength > limit) {
+                skippedForLimit = true;
+                continue;
+            }
+            attempted = true;
+            const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}`;
+            try {
+                const timed = await this.fetchWithTimeout(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/octet-stream' },
+                    body: encBytes
+                });
+                try {
+                    const response = timed.response;
+                    if (!response.ok) {
+                        throw new KernelError('service/upload-failed', `media upload failed with HTTP ${response.status}`, { status: response.status });
+                    }
+                    let payload;
+                    try {
+                        payload = await this.bodyWithTimeout(timed.signal, () => response.json());
+                    }
+                    catch (error) {
+                        // A body-phase timeout keeps its own code; only
+                        // a genuinely malformed body becomes
+                        // 'service/invalid-response'.
+                        if (error instanceof KernelError && error.code === 'service/media-timeout') {
+                            throw error;
+                        }
+                        throw new KernelError('service/invalid-response', 'media upload response was not JSON', {});
+                    }
+                    if (!payload || typeof payload !== 'object') {
+                        throw new KernelError('service/invalid-response', 'media upload response was not an object', {});
+                    }
+                    const record = payload;
+                    const directPath = typeof record.direct_path === 'string' ? record.direct_path : undefined;
+                    const mediaUrl = typeof record.url === 'string' ? record.url : undefined;
+                    if (!directPath && !mediaUrl) {
+                        throw new KernelError('service/invalid-response', 'media upload response carried neither direct_path nor url', {});
+                    }
+                    const resolvedDirectPath = directPath ?? '';
+                    const resolvedUrl = mediaUrl ?? `https://${host}${resolvedDirectPath}`;
+                    return { directPath: resolvedDirectPath, url: resolvedUrl, mediaKey, fileSha256, fileEncSha256 };
+                }
+                finally {
+                    // The body is fully read (or abandoned) here, so the
+                    // timeout timer may finally be released.
+                    timed.finish();
+                }
+            }
+            catch (error) {
+                lastError = error;
+                // No refresh once the attempt budget is spent: no further
+                // attempt would consume the fresh connection.
+                if (tried.size < MAX_UPLOAD_ATTEMPTS) {
+                    try {
+                        conn = await this.refreshMediaConn(true);
+                        hostnames = this.uploadHostnames(conn);
+                    }
+                    catch {
+                        // A failed refresh keeps the current host list; the
+                        // upload error above stays the one that is reported.
+                    }
+                }
+            }
+        }
+        if (!attempted && skippedForLimit) {
+            throw new KernelError('service/media-too-large', `media upload of ${encBytes.byteLength} bytes exceeds the advertised limit of every upload host`, { size: encBytes.byteLength });
+        }
+        if (lastError instanceof KernelError && lastError.code === 'service/media-timeout') {
+            throw lastError;
+        }
+        throw new KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost });
+    }
+    async downloadMedia(request) {
+        if (!request || typeof request !== 'object') {
+            throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {});
+        }
+        if (!request.mediaKey || request.mediaKey.length !== 32) {
+            throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {});
+        }
+        if (!Object.prototype.hasOwnProperty.call(HKDF_INFO, request.mediaType)) {
+            throw new KernelError('service/invalid-request', `downloadMedia has no recorded keys for media type "${String(request.mediaType)}"`, {
+                mediaType: String(request.mediaType)
+            });
+        }
+        if (!request.directPath) {
+            // A caller-supplied url names one exact location: it stays a
+            // single attempt (documented boundary, run-1461 O1).
+            return this.fetchDownload(request, this.resolveDownloadUrl(request));
+        }
+        if (request.mediaHost !== undefined) {
+            // An explicitly named host is likewise a single attempt;
+            // resolveDownloadUrl applies the allowlist (folding an
+            // unlisted host back to the default).
+            return this.fetchDownload(request, this.resolveDownloadUrl(request));
+        }
+        return this.downloadWithFailover(request);
+    }
+    /** One download attempt against one resolved url. */
+    async fetchDownload(request, url) {
+        const timed = await this.fetchWithTimeout(url, { method: 'GET' });
+        try {
+            const response = timed.response;
+            if (!response.ok) {
+                throw new KernelError('service/download-failed', `media download failed with HTTP ${response.status}`, { status: response.status });
+            }
+            const blob = await this.readBoundedBody(response, timed.signal);
+            const keys = deriveMediaKeys(new Uint8Array(request.mediaKey), request.mediaType);
+            return decryptMedia(blob, keys);
+        }
+        finally {
+            timed.finish();
+        }
+    }
+    /**
+     * Download a directPath with the same failover discipline as the
+     * upload loop (HB-552): the media connection is consulted (and
+     * refreshed when stale) instead of trusting whatever host a
+     * possibly-stale cache holds, a failed host force-refreshes the
+     * connection, and the next untried host is attempted under the
+     * shared attempt budget. Only fetch-level failures fail over — a
+     * blob that arrived but is oversize, fails its MAC, or fails to
+     * decrypt is a property of the blob, not of the host, so those
+     * errors propagate immediately.
+     */
+    async downloadWithFailover(request) {
+        const directPath = request.directPath;
+        if (!directPath) {
+            throw new KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
+        }
+        // Validation only: the resolved url is rebuilt per host below.
+        this.resolveDownloadUrl(request);
+        let conn;
+        try {
+            conn = await this.refreshMediaConn(false);
+        }
+        catch {
+            // A failed refresh falls back to whatever connection is
+            // already cached; with no cache the default host is tried.
+            conn = this.cachedConn;
+        }
+        let hostnames = dedupHostnames(conn);
+        if (hostnames.length === 0) {
+            hostnames = [DEFAULT_MEDIA_HOST];
+        }
+        const tried = new Set();
+        let lastError;
+        let lastHost = '';
+        for (;;) {
+            if (tried.size >= MAX_DOWNLOAD_ATTEMPTS) {
+                break;
+            }
+            const host = hostnames.find((hostname) => !tried.has(hostname));
+            if (host === undefined) {
+                break;
+            }
+            tried.add(host);
+            lastHost = host;
+            try {
+                return await this.fetchDownload(request, `https://${host}${directPath}`);
+            }
+            catch (error) {
+                if (!isDownloadFailoverError(error)) {
+                    throw error;
+                }
+                lastError = error;
+                if (tried.size < MAX_DOWNLOAD_ATTEMPTS) {
+                    try {
+                        conn = await this.refreshMediaConn(true);
+                        const refreshed = dedupHostnames(conn);
+                        if (refreshed.length > 0) {
+                            hostnames = refreshed;
+                        }
+                    }
+                    catch {
+                        // A failed refresh keeps the current host list.
+                    }
+                }
+            }
+        }
+        if (lastError instanceof KernelError && lastError.code === 'service/media-timeout') {
+            throw lastError;
+        }
+        throw new KernelError('service/download-failed', `media download failed on every host (last tried: ${lastHost})`, { host: lastHost });
+    }
+    /**
+     * Resolve the fetch URL for a download request. Both inputs are
+     * peer-controlled, so neither is trusted verbatim: the url path
+     * must be https on an allowlisted host, and a caller-supplied
+     * mediaHost that fails the allowlist falls back to the default
+     * host instead of being fetched. The cached connection host comes
+     * from the server, so it is trusted as-is.
+     */
+    resolveDownloadUrl(request) {
+        if (request.directPath) {
+            if (!request.directPath.startsWith('/') || request.directPath.split('/').includes('..')) {
+                throw new KernelError('service/invalid-request', 'directPath must be an absolute path without parent segments', {});
+            }
+            const host = request.mediaHost !== undefined
+                ? isAllowedMediaHost(request.mediaHost)
+                    ? request.mediaHost
+                    : DEFAULT_MEDIA_HOST
+                : (this.cachedConn?.hosts[0]?.hostname ?? DEFAULT_MEDIA_HOST);
+            return `https://${host}${request.directPath}`;
+        }
+        if (request.url) {
+            let parsed;
+            try {
+                parsed = new URL(request.url);
+            }
+            catch {
+                throw new KernelError('service/invalid-request', 'downloadMedia requires a valid download url', {});
+            }
+            if (parsed.protocol !== 'https:') {
+                throw new KernelError('service/invalid-request', 'downloadMedia requires an https download url', {
+                    scheme: parsed.protocol
+                });
+            }
+            if (!isAllowedMediaHost(parsed.hostname)) {
+                throw new KernelError('service/invalid-request', 'downloadMedia refuses a download host outside the media allowlist', {
+                    host: parsed.hostname
+                });
+            }
+            return parsed.toString();
+        }
+        throw new KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
+    }
+    /** The download cap: the configured bound, tightened by the server-advertised per-host limit when present. */
+    downloadLimitBytes() {
+        const advertised = this.cachedConn?.hosts[0]?.maxContentLengthBytes;
+        if (advertised !== undefined && Number.isInteger(advertised) && advertised > 0) {
+            return Math.min(this.maxDownloadBytes, advertised);
+        }
+        return this.maxDownloadBytes;
+    }
+    /**
+     * Read a download body without letting it grow past the cap. A
+     * streaming body is consumed chunk by chunk and aborted the moment
+     * the cap is crossed; without a stream the whole buffer is checked
+     * after the fact (the fallback only serves fetch implementations
+     * that cannot stream).
+     */
+    async readBoundedBody(response, signal) {
+        const limit = this.downloadLimitBytes();
+        const body = response.body;
+        if (body && typeof body.getReader === 'function') {
+            const reader = body.getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+                for (;;) {
+                    // Each chunk read runs under the same timeout as
+                    // the fetch itself, so a stalled stream trips
+                    // 'service/media-timeout' instead of hanging.
+                    const { done, value } = await this.bodyWithTimeout(signal, () => reader.read());
+                    if (done) {
+                        break;
+                    }
+                    if (value) {
+                        total += value.byteLength;
+                        if (total > limit) {
+                            throw new KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit });
+                        }
+                        chunks.push(new Uint8Array(value));
+                    }
+                }
+            }
+            finally {
+                try {
+                    await reader.cancel();
+                }
+                catch {
+                    // The reader may already be closed; cancellation is best-effort.
+                }
+            }
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const chunk of chunks) {
+                out.set(chunk, offset);
+                offset += chunk.byteLength;
+            }
+            return out;
+        }
+        const buffered = new Uint8Array(await this.bodyWithTimeout(signal, () => response.arrayBuffer()));
+        if (buffered.byteLength > limit) {
+            throw new KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit });
+        }
+        return buffered;
+    }
+}
+//# sourceMappingURL=media.js.map

@@ -1,0 +1,57 @@
+{
+  "_senderKeyStates": [
+    {
+      "senderKeyId": 777,
+      "senderChainKey": {
+        "iteration": 3,
+        "seed": {
+          "type": "Buffer",
+          "data": [
+            191,
+            198,
+            205,
+            212,
+            219,
+            226,
+            233,
+            240,
+            247,
+            254,
+            5,
+            12,
+            19,
+            26,
+            33,
+            40,
+            47,
+            54,
+            61,
+            68,
+            75,
+            82,
+            89,
+            96,
+            103,
+            110,
+            117,
+            124,
+            131,
+            138,
+            145,
+            152
+          ]
+        }
+      },
+      "senderSigningKey": {
+        "public": "Bd7l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3",
+        "private": "/QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9Y="
+      },
+      "senderMessageKeys": [
+        {
+          "iteration": 1,
+          "seed": "HCMqMTg/Rk1UW2JpcHd+hYyTmqGor7a9xMvS2eDn7vU="
+        }
+      ]
+    }
+  ]
+}

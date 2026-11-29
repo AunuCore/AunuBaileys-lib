@@ -1,0 +1,201 @@
+// Contact domain service.
+//
+// Status and on-device checks ride USync (namespace 'usync', one
+// <query> element naming the protocol and one <list> of <user>
+// elements carrying the per-user payload). Blocklist operations are
+// plain iq in the 'blocklist' namespace. Contact book edits ride the
+// app-state patcher and are therefore keys-gated.
+
+import { randomBytes } from 'node:crypto'
+
+import type { TypedBus } from '../bus/bus.js'
+import type { SessionPort } from '../client/client.js'
+import type { BinaryNode } from '../kernel/codec/node.js'
+import { KernelError } from '../kernel/errors.js'
+import { ProtoWriter } from '../kernel/session/proto.js'
+import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
+import type { ServiceEventMap } from './events-config.js'
+import type { DomainService } from './host.js'
+import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js'
+
+export interface ContactStatus {
+	jid: string
+	status: string | null
+	setAt?: Date
+}
+
+export interface OnWhatsAppResult {
+	jid: string
+	exists: boolean
+}
+
+const MAX_USYNC_USERS = 256
+
+export class ContactsService implements DomainService {
+	readonly name = 'contacts'
+	private readonly iq: IqClient
+	private readonly patcher: AppStatePatcher
+
+	constructor(
+		private readonly port: SessionPort,
+		private readonly bus?: TypedBus<ServiceEventMap>,
+		patcher?: AppStatePatcher
+	) {
+		this.iq = new IqClient(port)
+		this.patcher = patcher ?? new AppStatePatcher(port)
+	}
+
+	start(): void {}
+	dispose(): void {}
+
+	/** Run one single-protocol USync query and return the <list> node. */
+	private async usync(protocol: string, queryElement: BinaryNode, users: BinaryNode[]): Promise<BinaryNode> {
+		const result = await this.iq.queryIq({
+			to: SERVER_JID,
+			xmlns: 'usync',
+			type: 'get',
+			child: {
+				tag: 'usync',
+				attrs: {
+					context: 'interactive',
+					mode: 'query',
+					sid: randomBytes(8).toString('hex'),
+					last: 'true',
+					index: '0'
+				},
+				content: [
+					{ tag: 'query', attrs: {}, content: [queryElement] },
+					{ tag: 'list', attrs: {}, content: users }
+				]
+			}
+		})
+		const usyncNode = childOf(result, 'usync')
+		const listNode = childOf(usyncNode, 'list')
+		if (!listNode) {
+			throw new KernelError('service/invalid-response', `usync ${protocol} response carried no list node`, { protocol })
+		}
+
+		return listNode
+	}
+
+	async fetchStatus(jid: string): Promise<ContactStatus> {
+		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }])
+		const user = childrenNamed(list, 'user')[0]
+		const statusNode = childOf(user, 'status')
+		if (!user || !statusNode) {
+			throw new KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid })
+		}
+
+		const rawStatus = textOf(statusNode)
+		const t = attrOf(statusNode, 't')
+		return {
+			jid: attrOf(user, 'jid') ?? jid,
+			status: rawStatus && rawStatus.length > 0 ? rawStatus : null,
+			...(t !== undefined && Number.isFinite(Number(t)) ? { setAt: new Date(sanitizeInt(t, 0) * 1000) } : {})
+		}
+	}
+
+	async onWhatsApp(numbers: string[]): Promise<OnWhatsAppResult[]> {
+		const cleaned = numbers.filter((entry) => typeof entry === 'string' && entry.length > 0)
+		// One usync query carries at most MAX_USYNC_USERS users: query a
+		// larger list as successive batches and merge the results, so no
+		// requested number is silently left unchecked.
+		const results: OnWhatsAppResult[] = []
+		for (let offset = 0; offset < cleaned.length; offset += MAX_USYNC_USERS) {
+			const batch = cleaned.slice(offset, offset + MAX_USYNC_USERS)
+			const users: BinaryNode[] = batch.map((number) => {
+				const phone = `+${number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? ''}`
+				return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] }
+			})
+			const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users)
+			for (const user of childrenNamed(list, 'user')) {
+				const contactNode = childOf(user, 'contact')
+				const jid = attrOf(user, 'jid')
+				if (!jid || !contactNode) {
+					continue
+				}
+
+				results.push({ jid, exists: attrOf(contactNode, 'type') === 'in' })
+			}
+		}
+
+		return results
+	}
+
+	async profilePictureUrl(jid: string, type: 'preview' | 'image' = 'preview'): Promise<string | undefined> {
+		const result = await this.iq.queryIq({
+			to: SERVER_JID,
+			xmlns: 'w:profile:picture',
+			type: 'get',
+			extraAttrs: { target: jid },
+			child: { tag: 'picture', attrs: { type, query: 'url' } }
+		})
+		const picture = childOf(result, 'picture')
+		if (!picture) {
+			return undefined
+		}
+
+		return attrOf(picture, 'url')
+	}
+
+	async fetchBlocklist(): Promise<string[]> {
+		const result = await this.iq.queryIq({ to: SERVER_JID, xmlns: 'blocklist', type: 'get' })
+		const listNode = childOf(result, 'list')
+		if (!listNode) {
+			throw new KernelError('service/invalid-response', 'blocklist response carried no list node', {})
+		}
+
+		const blocklist = childrenNamed(listNode, 'item')
+			.map((entry) => attrOf(entry, 'jid'))
+			.filter((jid): jid is string => jid !== undefined)
+		// A fetch returns the whole list at once: that is the 'set'
+		// event, distinct from the per-jid 'update' of updateBlockStatus.
+		this.bus?.emit('blocklist.set', { blocklist })
+		return blocklist
+	}
+
+	async updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void> {
+		await this.iq.queryIq({
+			to: SERVER_JID,
+			xmlns: 'blocklist',
+			type: 'set',
+			child: { tag: 'item', attrs: { action, jid } }
+		})
+		this.bus?.emit('blocklist.update', { blocklist: [jid], action })
+	}
+
+	async addOrEditContact(jid: string, contact: { fullName: string; firstName?: string }): Promise<void> {
+		if (!contact || typeof contact.fullName !== 'string' || contact.fullName.length === 0) {
+			throw new KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {})
+		}
+
+		const writer = new ProtoWriter().stringField(1, contact.fullName)
+		if (contact.firstName) {
+			writer.stringField(2, contact.firstName)
+		}
+
+		writer.stringField(5, jid)
+		await this.patcher.applyPatch({
+			collection: 'critical_unblock_low',
+			index: ['contact', jid],
+			apiVersion: 2,
+			operation: 'SET',
+			actionField: SYNC_ACTION_FIELD.contact,
+			actionInner: writer.finish()
+		})
+		this.bus?.emit('contacts.upsert', {
+			contacts: [{ jid, name: contact.fullName, ...(contact.firstName ? { firstName: contact.firstName } : {}) }]
+		})
+	}
+
+	async removeContact(jid: string): Promise<void> {
+		await this.patcher.applyPatch({
+			collection: 'critical_unblock_low',
+			index: ['contact', jid],
+			apiVersion: 2,
+			operation: 'REMOVE',
+			actionField: SYNC_ACTION_FIELD.contact,
+			actionInner: new Uint8Array(0)
+		})
+	}
+}

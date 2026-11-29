@@ -1,0 +1,200 @@
+import { TypedBus } from '../bus/bus.js';
+import { IdentityMap } from '../identity/identity.js';
+import { type BinaryNode } from '../kernel/codec/index.js';
+import { type Credentials, type CredsStore, type RawCredentials } from '../kernel/session/creds.js';
+import { type PairingEvent, type PairingState } from '../kernel/session/pairing.js';
+import { type BackoffOptions, type Transport } from '../kernel/transport/transport.js';
+import { type SignalProvider } from '../signal/index.js';
+import { type ClientPayloadOptions } from './payload.js';
+export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
+export type ClientEventMap = {
+    connection: {
+        state: ConnectionState;
+        reason?: string;
+    };
+    pairingState: {
+        from: PairingState;
+        to: PairingState;
+        event: PairingEvent;
+    };
+    qr: {
+        value: string;
+        expiresAt?: number;
+    };
+    pairingCode: {
+        code: string;
+    };
+    /** Emitted only after the creds write to the store has succeeded (spec pairing Bagian 8). Carries the redacted public view — event payloads never contain private key material or the ADV secret (spec pairing Bagian 11). */
+    creds: {
+        creds: PublicCredentialsView;
+    };
+    close: {
+        unexpected: boolean;
+        code?: number;
+        reason?: string;
+    };
+    /** Outcome of a pre-key replenishment pass (HB-528): never thrown, always reported here. */
+    'prekeys.upload': {
+        status: 'uploaded' | 'sufficient' | 'failed';
+        serverCount?: number;
+        uploaded?: number;
+        code?: string;
+    };
+    /**
+     * Lifecycle of the single scheduled warm-up job (spec
+     * resource-budget.md, Prewarm row): scheduled -> started -> ready |
+     * failed, or cancelled before it started (reason: 'replaced' |
+     * 'superseded-by-connect' | 'client-ended'). A failed warm-up
+     * carries the structured error code of the attempt; the attempt
+     * itself is an ordinary connect attempt, so its failure handling
+     * (attempt budget, reconnect scheduling) is unchanged.
+     */
+    prewarm: {
+        status: 'scheduled' | 'started' | 'ready' | 'failed' | 'cancelled';
+        reason?: string;
+        code?: string;
+    };
+};
+/**
+ * Event-safe view of the credentials: public keys and metadata only.
+ * Private keys and the ADV secret never leave through an event payload.
+ */
+export interface PublicCredentialsView {
+    registrationId: number;
+    me?: {
+        id: string;
+        name?: string;
+    };
+    identityKeyPublic: Buffer;
+    noiseKeyPublic: Buffer;
+    advSecretPresent: boolean;
+    accountDetailsPresent: boolean;
+}
+export interface PairingChallenge {
+    kind: 'qr' | 'code';
+    value: string;
+    expiresAt?: number;
+}
+/**
+ * The port domain services use once the session is open. Sending before
+ * `registered` is a structured SessionError, never a silent drop.
+ */
+export interface SessionPort {
+    /** Encode, encrypt and send one stanza. Throws SessionError unless the session is open. */
+    sendNode(node: BinaryNode): void;
+    /**
+     * Like sendNode, but the promise settles with the socket write
+     * itself: it resolves only when the transport confirms the frame
+     * was written, and rejects when the write fails or the transport
+     * closes mid-send (HB-526). Optional on the port: transports
+     * without a tracked send degrade to resolving at handoff.
+     */
+    sendNodeTracked?(node: BinaryNode): Promise<void>;
+    /** Send an iq-style stanza and await the response stanza with the matching id. */
+    query(node: BinaryNode, timeoutMs?: number): Promise<BinaryNode>;
+    /** Route incoming stanzas by tag; returns an unsubscribe function. */
+    onNode(tag: string, handler: (node: BinaryNode) => void): () => void;
+    /** Current pairing state. */
+    state(): PairingState;
+    readonly signal: SignalProvider;
+    readonly identity: IdentityMap;
+    /** The current validated credentials, if any have been loaded or issued. */
+    creds(): Credentials | undefined;
+}
+export interface ClientReconnectOptions {
+    enabled?: boolean;
+    backoff?: BackoffOptions;
+}
+export interface ClientOptions {
+    url: string;
+    credsStore?: CredsStore;
+    /** Seed credentials; when present they win over the store contents. Normalized through the single boundary. */
+    initialCreds?: RawCredentials;
+    signalProvider?: SignalProvider;
+    transportFactory?: (url: string) => Transport;
+    routingInfo?: Uint8Array;
+    payloadOptions?: ClientPayloadOptions;
+    /** Which challenge channel to enter after the handshake when unregistered. Default 'scan'. */
+    pairingMode?: 'scan' | 'code';
+    connectTimeoutMs?: number;
+    /** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
+    keepAliveIntervalMs?: number;
+    /** Signed pre-key rotation period. Undefined selects the 24h default; 0 disables rotation; positive values are clamped to the 32-bit timer range. */
+    signedPreKeyRotationMs?: number;
+    /** Delay before a scheduled prewarm job starts its connect attempt. Default 0; invalid or negative values degrade to 0; positive values are clamped to the 32-bit timer range. The delay is what makes a not-yet-started job replaceable (spec resource-budget.md, Prewarm row). */
+    prewarmDelayMs?: number;
+    /** Drain bound for end(), sanitized into the 0..30000 ms range of spec/send-receive-pipeline.md Bagian 4. Default 5000. */
+    flushTimeoutMs?: number;
+    reconnect?: ClientReconnectOptions;
+    /** Certificate root override for offline rigs; defaults to the pinned wire root. */
+    certRootPublicKey?: Uint8Array;
+    certRootSerial?: number;
+    certNowSeconds?: number;
+}
+export interface Client {
+    readonly events: TypedBus<ClientEventMap>;
+    readonly session: SessionPort;
+    connect(): Promise<void>;
+    /**
+     * Schedule the single warm-up job (spec resource-budget.md, Prewarm
+     * row): after `prewarmDelayMs` the job runs one ordinary connect
+     * attempt — the same transport build, handshake, pairing-machine
+     * transitions and attempt budget as connect() — so a later
+     * connect() or first send reuses the warmed session instead of
+     * paying the full connect cost. Exactly one job is active at a
+     * time: calling prewarm() again while a job is still scheduled
+     * replaces it (the old job is cancelled observably on the 'prewarm'
+     * event); calling it while a job is running, or while the session
+     * is already open, returns the in-flight job / resolves at once.
+     * A connect() call supersedes a not-yet-started job and starts
+     * immediately. The returned promise resolves when the job settles
+     * (ready, failed or cancelled) and never rejects for an attempt
+     * failure — outcomes are reported on the 'prewarm' event; it
+     * rejects only with 'session/client-closed' when the client has
+     * already ended, exactly like connect().
+     */
+    prewarm(): Promise<void>;
+    /**
+     * Internal pairing port (see the debt note at the top of this file):
+     * a verified wire adapter calls this when the server issues or
+     * re-issues a challenge. Only valid in the matching awaiting state.
+     */
+    supplyChallenge(challenge: PairingChallenge): void;
+    /**
+     * Switch the pairing challenge channel while the machine is in an
+     * awaiting state (spec pairing Bagian 5: `begin` from awaiting-scan
+     * enters awaiting-code and vice versa). The new channel also governs
+     * any later reconnect in this session. Only valid from
+     * awaiting-scan / awaiting-code; any other state — and any channel
+     * other than 'scan' | 'code' — raises a structured SessionError.
+     * Switching to the channel already in use is a no-op.
+     */
+    switchPairingChannel(mode: 'scan' | 'code'): void;
+    /**
+     * Internal pairing port: completes pairing with the server-issued
+     * credentials. Only valid in an awaiting or validating state. The
+     * creds are normalized, snapshotted and saved to the store BEFORE the
+     * 'creds' event fires and before the machine enters registered.
+     */
+    completePairing(rawCreds: RawCredentials): Promise<void>;
+    /**
+     * Explicit reset out of `failed` (spec pairing Bagian 5/10): clears
+     * the attempt budget and the reconnect timer so a fresh connect()
+     * can start a new window. Only valid while the machine is failed;
+     * other states raise a structured SessionError.
+     */
+    resetPairing(): void;
+    /**
+     * Rotate the local signed pre-key now and, when the session is
+     * open, upload the replacement bundle. Failures are reported on
+     * the 'prekeys.upload' event; this method never throws (HB-528).
+     */
+    rotateSignedPreKey(): Promise<void>;
+    /** Idempotent close: rejects pending queries, stops timers, closes the transport, moves the machine to closed. */
+    end(): Promise<void>;
+    /** end() plus bus disposal. */
+    dispose(): Promise<void>;
+}
+/** Create a client facade. See ClientOptions for the wiring knobs. */
+export declare const createClient: (options: ClientOptions) => Client;
+//# sourceMappingURL=client.d.ts.map

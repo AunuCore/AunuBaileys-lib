@@ -1,0 +1,116 @@
+// JID parsing and construction.
+//
+// A JID is `user@server`, optionally with a device suffix on the user part
+// (`user:device@server`). Four servers carry addressing-domain semantics
+// for the compact AD_JID wire form; the domain type byte values below are
+// wire constants (see spec/wire-codec.md).
+
+import { CodecError } from '../errors.js'
+
+/** Addressing domains for the compact JID wire form. */
+export const JID_DOMAIN = {
+	WHATSAPP: 0,
+	LID: 1,
+	HOSTED: 128,
+	HOSTED_LID: 129
+} as const
+
+export interface ParsedJid {
+	user: string
+	server: string
+	/** Device index, present only when the string form carries one. */
+	device?: number
+	/** Wire domain type byte for the compact form. */
+	domainType: number
+}
+
+const SERVER_TO_DOMAIN: Readonly<Record<string, number>> = {
+	's.whatsapp.net': JID_DOMAIN.WHATSAPP,
+	lid: JID_DOMAIN.LID,
+	hosted: JID_DOMAIN.HOSTED,
+	'hosted.lid': JID_DOMAIN.HOSTED_LID
+}
+
+const DOMAIN_TO_SERVER: Readonly<Record<number, string>> = {
+	[JID_DOMAIN.WHATSAPP]: 's.whatsapp.net',
+	[JID_DOMAIN.LID]: 'lid',
+	[JID_DOMAIN.HOSTED]: 'hosted',
+	[JID_DOMAIN.HOSTED_LID]: 'hosted.lid'
+}
+
+/** Server implied by a wire domain type byte; unknown types fall back to the default user server. */
+export const serverForDomainType = (domainType: number): string => {
+	return DOMAIN_TO_SERVER[domainType] ?? 's.whatsapp.net'
+}
+
+/** Parse a JID string. Returns undefined when the string is not JID-shaped. */
+export const parseJid = (value: string): ParsedJid | undefined => {
+	if (typeof value !== 'string') {
+		return undefined
+	}
+
+	const at = value.lastIndexOf('@')
+	if (at <= 0 || at === value.length - 1) {
+		return undefined
+	}
+
+	const userPart = value.slice(0, at)
+	const server = value.slice(at + 1)
+	if (!server || userPart.includes('@')) {
+		return undefined
+	}
+
+	let user = userPart
+	let device: number | undefined
+	const colon = userPart.lastIndexOf(':')
+	if (colon > 0) {
+		const deviceText = userPart.slice(colon + 1)
+		if (/^\d+$/.test(deviceText)) {
+			device = Number(deviceText)
+			// A digit string long enough to lose integer precision is not a
+			// device index this protocol can represent; reject the whole
+			// string instead of leaking an unsanitised number downstream.
+			if (!Number.isSafeInteger(device)) {
+				return undefined
+			}
+
+			user = userPart.slice(0, colon)
+		}
+	}
+
+	if (!user && device === undefined) {
+		return undefined
+	}
+
+	const domainType = SERVER_TO_DOMAIN[server] ?? JID_DOMAIN.WHATSAPP
+	const parsed: ParsedJid = { user, server, domainType }
+	if (device !== undefined) {
+		parsed.device = device
+	}
+
+	return parsed
+}
+
+/** Build the canonical string form of a JID. */
+export const formatJid = (user: string, server: string, device?: number): string => {
+	if (typeof user !== 'string' || typeof server !== 'string' || server.length === 0) {
+		throw new CodecError('invalid-jid', 'a JID requires a string user part and a non-empty string server part', {
+			user: typeof user,
+			server: typeof server
+		})
+	}
+
+	// The widest wire device field is a uint16 (FB / interop forms); a
+	// device outside that range cannot be represented and must not be
+	// stringified into a corrupt address.
+	if (device !== undefined && (!Number.isInteger(device) || device < 0 || device > 0xffff)) {
+		throw new CodecError('invalid-jid-device', `JID device index ${String(device)} is outside the representable range 0..65535`, {
+			device
+		})
+	}
+
+	return device === undefined ? `${user}@${server}` : `${user}:${device}@${server}`
+}
+
+/** True when the value parses as a JID. */
+export const isJid = (value: string): boolean => parseJid(value) !== undefined

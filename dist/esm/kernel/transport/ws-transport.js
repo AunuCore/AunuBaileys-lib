@@ -1,0 +1,359 @@
+// WebSocket transport built on the `ws` package.
+//
+// The socket is an implementation detail behind the Transport interface:
+// swapping it for another WebSocket client must not affect the session
+// layer. All timers created here (connect timeout, keepalive) are owned
+// by this instance and cleared on close/dispose.
+import WebSocket from 'ws';
+import { TransportError } from '../errors.js';
+import { backoffDelay, ReconnectTimer } from './transport.js';
+/** Largest delay a platform timer accepts without overflowing to ~1ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+const positiveMsOr = (value, fallback) => {
+    // Clamped to the 32-bit timer range (HB-542): an unclamped
+    // connectTimeoutMs above MAX_TIMER_MS overflows Node's setTimeout to
+    // ~1ms and aborts the connect almost immediately instead of waiting.
+    return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback;
+};
+/** Every error leaving this transport is a TransportError; raw socket errors never cross the boundary. */
+const wrapSocketError = (error, code, context) => {
+    return error instanceof TransportError
+        ? error
+        : new TransportError(code, `${context}: ${error.message}`);
+};
+export class WsTransport {
+    options;
+    socket;
+    _state = 'idle';
+    connectTimer;
+    keepAliveTimer;
+    reconnectTimer;
+    dataHandlers = new Set();
+    closeHandlers = new Set();
+    errorHandlers = new Set();
+    disposed = false;
+    closeExpected = false;
+    lastAttemptFailed = false;
+    /** Last moment the peer proved liveness (any inbound message or a pong). */
+    lastActivityAt = 0;
+    constructor(options) {
+        this.options = options;
+        if (options.reconnect) {
+            this.reconnectTimer = new ReconnectTimer(options.reconnect, () => {
+                void this.connect().catch(() => {
+                    // A failed attempt reports through onError; the close path
+                    // schedules the next attempt.
+                });
+            });
+        }
+    }
+    get state() {
+        return this._state;
+    }
+    connect() {
+        if (this.disposed) {
+            return Promise.reject(new TransportError('disposed', 'transport has been disposed'));
+        }
+        if (this._state === 'open' || this._state === 'connecting' || this._state === 'closing') {
+            return Promise.reject(new TransportError('bad-state', `cannot connect while ${this._state}`));
+        }
+        this._state = 'connecting';
+        this.closeExpected = false;
+        this.lastAttemptFailed = false;
+        const timeoutMs = positiveMsOr(this.options.connectTimeoutMs, 30_000);
+        return new Promise((resolve, reject) => {
+            let socket;
+            try {
+                socket = new WebSocket(this.options.url, { headers: this.options.headers ?? {} });
+            }
+            catch (err) {
+                // The constructor throws raw errors (e.g. SyntaxError for a
+                // malformed URL); the caller only ever sees TransportError.
+                this._state = 'closed';
+                const error = wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`);
+                this.emitError(error);
+                reject(error);
+                return;
+            }
+            this.socket = socket;
+            let settled = false;
+            const fail = (error) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                this.lastAttemptFailed = true;
+                this.clearConnectTimer();
+                this._state = 'closed';
+                this.emitError(error);
+                reject(error);
+            };
+            this.connectTimer = setTimeout(() => {
+                try {
+                    socket.terminate();
+                }
+                catch {
+                    // already gone
+                }
+                fail(new TransportError('connect-timeout', `connection did not open within ${timeoutMs}ms`));
+            }, timeoutMs);
+            socket.on('open', () => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                this.clearConnectTimer();
+                this._state = 'open';
+                this.lastActivityAt = Date.now();
+                this.reconnectTimer?.reset();
+                this.startKeepAlive();
+                resolve();
+            });
+            socket.on('pong', () => {
+                this.lastActivityAt = Date.now();
+            });
+            socket.on('message', (data) => {
+                this.lastActivityAt = Date.now();
+                const bytes = toBytes(data);
+                if (bytes) {
+                    for (const handler of [...this.dataHandlers]) {
+                        try {
+                            handler(bytes);
+                        }
+                        catch {
+                            // A throwing data handler must not crash the socket
+                            // loop or starve the remaining handlers.
+                        }
+                    }
+                }
+            });
+            socket.on('error', (err) => {
+                if (!settled) {
+                    fail(wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`));
+                }
+                else {
+                    this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.options.url}`));
+                }
+            });
+            socket.on('close', (code, reason) => {
+                this.stopKeepAlive();
+                if (!settled) {
+                    // close()/dispose() or a peer drop before 'open': the pending
+                    // connect() promise must settle, never hang.
+                    fail(new TransportError('closed-before-open', 'connection closed before it opened'));
+                }
+                const wasOpen = this._state === 'open';
+                const failedAttempt = this.lastAttemptFailed;
+                this.lastAttemptFailed = false;
+                this._state = 'closed';
+                this.socket = undefined;
+                const info = {
+                    code,
+                    reason: reason.toString('utf8'),
+                    unexpected: !this.closeExpected && (wasOpen || failedAttempt)
+                };
+                for (const handler of [...this.closeHandlers]) {
+                    try {
+                        handler(info);
+                    }
+                    catch {
+                        // close handlers must not cascade into the socket loop
+                    }
+                }
+                if (info.unexpected && this.reconnectTimer && !this.disposed) {
+                    this.reconnectTimer.schedule();
+                }
+            });
+        });
+    }
+    send(data) {
+        if (this._state !== 'open' || !this.socket) {
+            throw new TransportError('not-open', `cannot send while transport is ${this._state}`);
+        }
+        this.socket.send(data, (err) => {
+            if (err) {
+                this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`));
+            }
+        });
+    }
+    sendTracked(data) {
+        if (this._state !== 'open' || !this.socket) {
+            return Promise.reject(new TransportError('not-open', `cannot send while transport is ${this._state}`));
+        }
+        const socket = this.socket;
+        return new Promise((resolve, reject) => {
+            try {
+                socket.send(data, (err) => {
+                    if (err) {
+                        const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`);
+                        this.emitError(error);
+                        reject(error);
+                        return;
+                    }
+                    resolve();
+                });
+            }
+            catch (err) {
+                const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`);
+                this.emitError(error);
+                reject(error);
+            }
+        });
+    }
+    async close() {
+        this.closeExpected = true;
+        this.reconnectTimer?.stop();
+        this.stopKeepAlive();
+        this.clearConnectTimer();
+        const socket = this.socket;
+        if (!socket) {
+            this._state = 'closed';
+            return;
+        }
+        this._state = 'closing';
+        await new Promise((resolve) => {
+            let forceTimer;
+            const done = () => {
+                if (forceTimer !== undefined) {
+                    clearTimeout(forceTimer);
+                    forceTimer = undefined;
+                }
+                resolve();
+            };
+            socket.once('close', done);
+            try {
+                socket.close();
+            }
+            catch {
+                done();
+                return;
+            }
+            forceTimer = setTimeout(() => {
+                forceTimer = undefined;
+                try {
+                    socket.terminate();
+                }
+                catch {
+                    // already gone
+                }
+                resolve();
+            }, 2000);
+            forceTimer.unref?.();
+        });
+        this._state = 'closed';
+    }
+    dispose() {
+        this.disposed = true;
+        this.reconnectTimer?.stop();
+        this.stopKeepAlive();
+        this.clearConnectTimer();
+        if (this.socket) {
+            try {
+                this.socket.terminate();
+            }
+            catch {
+                // already gone
+            }
+            this.socket = undefined;
+        }
+        this._state = 'closed';
+        this.dataHandlers.clear();
+        this.closeHandlers.clear();
+        this.errorHandlers.clear();
+    }
+    onData(handler) {
+        this.dataHandlers.add(handler);
+        return () => this.dataHandlers.delete(handler);
+    }
+    onClose(handler) {
+        this.closeHandlers.add(handler);
+        return () => this.closeHandlers.delete(handler);
+    }
+    onError(handler) {
+        this.errorHandlers.add(handler);
+        return () => this.errorHandlers.delete(handler);
+    }
+    /** Number of currently registered external handlers (lifecycle assertions in tests). */
+    get handlerCount() {
+        return this.dataHandlers.size + this.closeHandlers.size + this.errorHandlers.size;
+    }
+    /** Delay the reconnect policy would use for the next attempt (diagnostics/tests). */
+    nextReconnectDelay() {
+        return backoffDelay(this.reconnectTimer?.attempts ?? 0, this.options.reconnect || {});
+    }
+    startKeepAlive() {
+        // Clamped to the 32-bit timer range (HB-542): an unclamped
+        // keepAliveMs above MAX_TIMER_MS overflows Node's setInterval
+        // to ~1ms and turns the keep-alive into a ping storm.
+        const interval = Math.min(this.options.keepAliveMs ?? 0, MAX_TIMER_MS);
+        if (!Number.isFinite(interval) || interval <= 0 || !this.socket) {
+            return;
+        }
+        this.keepAliveTimer = setInterval(() => {
+            const socket = this.socket;
+            if (!socket) {
+                return;
+            }
+            // A peer that has produced nothing — no message, no pong —
+            // for three whole ping cycles is dead, however healthy the
+            // local socket object still looks. Terminate so the close
+            // path reports an unexpected close and the owner runs its
+            // reconnect policy, instead of pinging a corpse forever
+            // (HB-527). A live peer answers every ping with a pong, so
+            // its activity timestamp never ages past one interval.
+            if (Date.now() - this.lastActivityAt > 3 * interval) {
+                try {
+                    socket.terminate();
+                }
+                catch {
+                    // already gone; the close path handles the fallout
+                }
+                return;
+            }
+            try {
+                socket.ping();
+            }
+            catch {
+                // the close path handles the fallout
+            }
+        }, interval);
+    }
+    stopKeepAlive() {
+        if (this.keepAliveTimer !== undefined) {
+            clearInterval(this.keepAliveTimer);
+            this.keepAliveTimer = undefined;
+        }
+    }
+    clearConnectTimer() {
+        if (this.connectTimer !== undefined) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = undefined;
+        }
+    }
+    emitError(error) {
+        for (const handler of [...this.errorHandlers]) {
+            try {
+                handler(error);
+            }
+            catch {
+                // error handlers must not cascade
+            }
+        }
+    }
+}
+const toBytes = (data) => {
+    if (data instanceof Uint8Array) {
+        return data;
+    }
+    if (Array.isArray(data)) {
+        return Buffer.concat(data);
+    }
+    if (typeof data === 'string') {
+        return new TextEncoder().encode(data);
+    }
+    if (data instanceof ArrayBuffer) {
+        return new Uint8Array(data);
+    }
+    return undefined;
+};
+//# sourceMappingURL=ws-transport.js.map

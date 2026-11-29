@@ -1,0 +1,74 @@
+// Pluggable persistence contract for the signal layer.
+//
+// The provider keeps no state of its own beyond an identity-bootstrap
+// memo: identity material, pre-keys, 1:1 sessions, peer trust records
+// and group sender-key states all live behind this interface, so a
+// host can back the provider with memory, disk, or a database without
+// the provider noticing. Session records are stored as an opaque
+// serialized string produced by the engine — the store never needs to
+// understand their contents.
+
+import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js'
+
+export interface StoredIdentityKeyPair {
+	publicKey: Uint8Array
+	privateKey: Uint8Array
+}
+
+/**
+ * One sender-key state for a group: either our own sending state for
+ * the group (signingPrivateKey present) or a peer's state learned from
+ * their distribution message. `iteration` is the chain position the
+ * stored `chainKey` corresponds to; `skippedMessageKeys` holds message
+ * keys for iterations that were jumped over, oldest first.
+ */
+export interface SenderKeyState {
+	keyId: number
+	iteration: number
+	chainKey: Uint8Array
+	signingPublicKey: Uint8Array
+	signingPrivateKey?: Uint8Array
+	skippedMessageKeys: Array<{ iteration: number; messageKey: Uint8Array }>
+	/**
+	 * The distribution message for this chain as first created
+	 * (iteration 0, original chain key), present on our own sending
+	 * states. A chain's distribution is immutable: re-encoding it
+	 * from the advanced state would hand a late recipient a chain
+	 * that starts past the messages they missed, so re-sends use
+	 * this snapshot, never a fresh encoding.
+	 */
+	distributionMessage?: Uint8Array
+}
+
+/**
+ * Copy semantics: a store MAY return live references to its stored
+ * objects — only the bundled in-memory store copies on the way in
+ * and out. Callers must therefore treat every loaded value as
+ * read-only and copy it before mutating; the provider does exactly
+ * that for sender-key states, whose load-modify-save cycles would
+ * otherwise leak chain advances and skipped-key consumption into a
+ * live-reference store when an operation fails before its save
+ * (HB-559). Symmetrically, a store that keeps a saved object by
+ * reference must expect its owner to keep treating its own copy as
+ * authoritative until the next save.
+ */
+export interface SignalStore {
+	loadIdentity(): Promise<StoredIdentityKeyPair | undefined>
+	saveIdentity(identity: StoredIdentityKeyPair): Promise<void>
+	loadRegistrationId(): Promise<number | undefined>
+	saveRegistrationId(registrationId: number): Promise<void>
+	loadPreKey(keyId: number): Promise<PreKeyRecord | undefined>
+	savePreKey(record: PreKeyRecord): Promise<void>
+	removePreKey(keyId: number): Promise<void>
+	/** Ids of every one-time pre-key currently stored, in storage order. */
+	preKeyIds(): Promise<number[]>
+	/** With no keyId, returns the most recently saved signed pre-key. */
+	loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>
+	saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>
+	loadSession(address: string): Promise<string | undefined>
+	saveSession(address: string, serialized: string): Promise<void>
+	loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>
+	savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>
+	loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>
+	saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>
+}

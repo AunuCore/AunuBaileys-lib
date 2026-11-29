@@ -1,0 +1,58 @@
+import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js';
+import type { SenderKeyState, SignalStore, StoredIdentityKeyPair } from './signal-store.js';
+/**
+ * Which collection an eviction came from. The event carries the kind
+ * and the key only — never the evicted value, which is key material
+ * (a session blob, a pre-key pair) and must not leak into a log.
+ */
+export type SignalStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey';
+export interface SignalStoreEviction {
+    kind: SignalStoreEvictionKind;
+    key: string | number;
+}
+export interface InMemorySignalStoreOptions {
+    /**
+     * Called once per capacity eviction, after the entry is removed.
+     * Silent eviction was the HELD run-1441 observation: a host that
+     * needs to know a session or pre-key is gone (to expect a fresh
+     * pre-key message / retry receipt) registers here instead of
+     * discovering the loss on a failed encrypt. A throwing hook is
+     * swallowed: eviction bookkeeping never breaks a save.
+     */
+    onEvict?: (eviction: SignalStoreEviction) => void;
+}
+export declare class InMemorySignalStore implements SignalStore {
+    private readonly onEvict;
+    private readonly evictionCountsByKind;
+    private identity;
+    private registration;
+    private readonly preKeys;
+    private readonly signedPreKeys;
+    private readonly sessions;
+    private readonly peerIdentities;
+    private readonly senderKeyStates;
+    constructor(options?: InMemorySignalStoreOptions);
+    /**
+     * Capacity evictions so far, per collection kind. A read-only
+     * snapshot for hosts that poll instead of registering a hook.
+     */
+    evictionCounts(): Record<SignalStoreEvictionKind, number>;
+    private noteEviction;
+    loadIdentity(): Promise<StoredIdentityKeyPair | undefined>;
+    saveIdentity(identity: StoredIdentityKeyPair): Promise<void>;
+    loadRegistrationId(): Promise<number | undefined>;
+    saveRegistrationId(registrationId: number): Promise<void>;
+    loadPreKey(keyId: number): Promise<PreKeyRecord | undefined>;
+    savePreKey(record: PreKeyRecord): Promise<void>;
+    removePreKey(keyId: number): Promise<void>;
+    preKeyIds(): Promise<number[]>;
+    loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>;
+    saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>;
+    loadSession(address: string): Promise<string | undefined>;
+    saveSession(address: string, serialized: string): Promise<void>;
+    loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>;
+    savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>;
+    loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
+    saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
+}
+//# sourceMappingURL=memory-store.d.ts.map

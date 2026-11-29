@@ -1,0 +1,175 @@
+{
+  "creds": {
+    "identityKey": {
+      "public": "j/fPtPkkDYzZvJEQYxWyerimUOTaV2daqY6U/Ya1eAM=",
+      "private": "kJsJr6h39dxCccIHQcb8kqtonnMPzPum/xctaymbv1Y="
+    },
+    "noiseKey": {
+      "public": "viYtyiwIoPJ6Tte4vEbrPD7/q8Jpp8bkBt8qBqjnwnw=",
+      "private": "MBJ8e5av7nR2T3RF2XBsNn5P9vS/BlOK1tN2OCdWtUs="
+    },
+    "registrationId": 1234,
+    "me": {
+      "id": "628111@s.whatsapp.net",
+      "name": "Migration Fixture"
+    },
+    "advSecretKey": "qK+2vcTL0tng5+71/AMKERgfJi00O0JJUFdeZWxzeoE=",
+    "accountDetails": "eyJkaXNwbGF5TmFtZSI6IkZpeHR1cmUgQWNjb3VudCIsImFjY291bnRUeXBlIjoicGVyc29uYWwifQ=="
+  },
+  "preKeys": [
+    {
+      "keyId": 1,
+      "public": "JCsyOUBHTlVcY2pxeH+GjZSboqmwt77FzNPa4ejv9v0=",
+      "private": "Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRw="
+    },
+    {
+      "keyId": 2,
+      "public": "Ymlwd36FjJOaoaivtr3Ey9LZ4Ofu9fwDChEYHyYtNDs=",
+      "private": "gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1o="
+    }
+  ],
+  "signedPreKey": {
+    "keyId": 1,
+    "public": "x87V3OPq8fj/Bg0UGyIpMDc+RUxTWmFob3Z9hIuSmaA=",
+    "private": "5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL8=",
+    "signature": "BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vg=="
+  },
+  "sessions": [
+    {
+      "address": "628222.5",
+      "serialized": "{\"version\":2,\"record\":{\"rootKey\":\"t77FzNPa4ejv9v0ECxIZICcuNTxDSlFYX2ZtdHuCiZA=\",\"index\":4,\"peer\":\"628222\"}}"
+    },
+    {
+      "address": "628333.1",
+      "serialized": "{\"version\":2,\"record\":{\"rootKey\":\"1t3k6/L5AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK8=\",\"index\":1,\"peer\":\"628333\"}}"
+    }
+  ],
+  "peerIdentities": [
+    {
+      "identifier": "628222.5",
+      "identityKey": "BaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM6QUhPVl1ka3J5"
+    }
+  ],
+  "senderKeys": [
+    {
+      "stateKey": "peer:120363012345678901@g.us:628222.1",
+      "keyId": 777,
+      "iteration": 3,
+      "chainKey": "v8bN1Nvi6fD3/gUMExohKC82PURLUllgZ251fIOKkZg=",
+      "signingPublicKey": "Bd7l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3",
+      "signingPrivateKey": "/QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9Y=",
+      "skippedMessageKeys": [
+        {
+          "iteration": 1,
+          "messageKey": "HCMqMTg/Rk1UW2JpcHd+hYyTmqGor7a9xMvS2eDn7vU="
+        }
+      ]
+    }
+  ],
+  "appStateSyncKeys": [
+    {
+      "keyId": "O0JJUFde",
+      "keyIdBytes": "O0JJUFde",
+      "keyData": "WmFob3Z9hIuSmaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM6QUhPVl1ka3J5gIeOlZyjqrG4v8bN1Nvi6fD3/gUMEw=="
+    }
+  ],
+  "appStateSyncVersions": [
+    {
+      "collection": "regular_low",
+      "version": 7,
+      "serialized": "{\"version\":7,\"hash\":{\"note\":\"fixture\"}}"
+    }
+  ],
+  "lidMappings": [
+    {
+      "pnJid": "628111@s.whatsapp.net",
+      "lidJid": "99887766554433@lid"
+    }
+  ],
+  "report": [
+    [
+      "app-state-sync-key/O0JJUFde",
+      "moved"
+    ],
+    [
+      "app-state-sync-version/regular_low",
+      "moved"
+    ],
+    [
+      "creds/account-details",
+      "moved"
+    ],
+    [
+      "creds/adv-secret-key",
+      "moved"
+    ],
+    [
+      "creds/app-state-key-pointer",
+      "lost-accepted"
+    ],
+    [
+      "creds/device-metadata",
+      "lost-accepted"
+    ],
+    [
+      "creds/history-progress",
+      "lost-accepted"
+    ],
+    [
+      "creds/identity-key",
+      "moved"
+    ],
+    [
+      "creds/me",
+      "moved"
+    ],
+    [
+      "creds/noise-key",
+      "moved"
+    ],
+    [
+      "creds/pairing-ephemeral-key-pair",
+      "lost-accepted"
+    ],
+    [
+      "creds/pre-key-counters",
+      "lost-accepted"
+    ],
+    [
+      "creds/registration-id",
+      "moved"
+    ],
+    [
+      "creds/signal-identities",
+      "moved"
+    ],
+    [
+      "creds/signed-pre-key",
+      "moved"
+    ],
+    [
+      "lid-mapping/628111",
+      "moved"
+    ],
+    [
+      "pre-key/1",
+      "moved"
+    ],
+    [
+      "pre-key/2",
+      "moved"
+    ],
+    [
+      "sender-key/120363012345678901@g.us",
+      "moved"
+    ],
+    [
+      "session/628222.5",
+      "moved"
+    ],
+    [
+      "session/628333.1",
+      "moved"
+    ]
+  ]
+}

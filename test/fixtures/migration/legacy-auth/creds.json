@@ -1,0 +1,175 @@
+{
+  "noiseKey": {
+    "public": "viYtyiwIoPJ6Tte4vEbrPD7/q8Jpp8bkBt8qBqjnwnw=",
+    "private": {
+      "type": "Buffer",
+      "data": [
+        48,
+        18,
+        124,
+        123,
+        150,
+        175,
+        238,
+        116,
+        118,
+        79,
+        116,
+        69,
+        217,
+        112,
+        108,
+        54,
+        126,
+        79,
+        246,
+        244,
+        191,
+        6,
+        83,
+        138,
+        214,
+        211,
+        118,
+        56,
+        39,
+        86,
+        181,
+        75
+      ]
+    }
+  },
+  "pairingEphemeralKeyPair": {
+    "public": "eYCHjpWco6qxuL/GzdTb4unw9/4FDBMaISgvNj1ES1I=",
+    "private": "mJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanE="
+  },
+  "signedIdentityKey": {
+    "public": "j/fPtPkkDYzZvJEQYxWyerimUOTaV2daqY6U/Ya1eAM=",
+    "private": "kJsJr6h39dxCccIHQcb8kqtonnMPzPum/xctaymbv1Y="
+  },
+  "signedPreKey": {
+    "keyPair": {
+      "public": "x87V3OPq8fj/Bg0UGyIpMDc+RUxTWmFob3Z9hIuSmaA=",
+      "private": {
+        "type": "Buffer",
+        "data": [
+          230,
+          237,
+          244,
+          251,
+          2,
+          9,
+          16,
+          23,
+          30,
+          37,
+          44,
+          51,
+          58,
+          65,
+          72,
+          79,
+          86,
+          93,
+          100,
+          107,
+          114,
+          121,
+          128,
+          135,
+          142,
+          149,
+          156,
+          163,
+          170,
+          177,
+          184,
+          191
+        ]
+      }
+    },
+    "signature": "BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vg==",
+    "keyId": 1
+  },
+  "registrationId": 1234,
+  "advSecretKey": "qK+2vcTL0tng5+71/AMKERgfJi00O0JJUFdeZWxzeoE=",
+  "platform": "fixture-os",
+  "account": {
+    "displayName": "Fixture Account",
+    "accountType": "personal"
+  },
+  "me": {
+    "id": "628111@s.whatsapp.net",
+    "name": "Migration Fixture"
+  },
+  "signalIdentities": [
+    {
+      "identifier": {
+        "name": "628222",
+        "deviceId": 5
+      },
+      "identifierKey": {
+        "type": "Buffer",
+        "data": [
+          5,
+          160,
+          167,
+          174,
+          181,
+          188,
+          195,
+          202,
+          209,
+          216,
+          223,
+          230,
+          237,
+          244,
+          251,
+          2,
+          9,
+          16,
+          23,
+          30,
+          37,
+          44,
+          51,
+          58,
+          65,
+          72,
+          79,
+          86,
+          93,
+          100,
+          107,
+          114,
+          121
+        ]
+      }
+    }
+  ],
+  "myAppStateKeyId": "O0JJUFde",
+  "firstUnuploadedPreKeyId": 1,
+  "nextPreKeyId": 3,
+  "processedHistoryMessages": [
+    {
+      "key": {
+        "remoteJid": "628222@s.whatsapp.net",
+        "id": "HIST-1"
+      },
+      "messageTimestamp": 1700000000
+    }
+  ],
+  "accountSyncCounter": 4,
+  "accountSettings": {
+    "unarchiveChats": false
+  },
+  "deviceId": "fixture-device",
+  "phoneId": "fixture-phone",
+  "identityId": "fixture-identity",
+  "registered": true,
+  "backupToken": "fixture-backup-token",
+  "registration": {
+    "registered": true
+  }
+}

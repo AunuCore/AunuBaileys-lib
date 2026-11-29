@@ -1,27 +1,98 @@
-import makeWASocket from './Socket/index'
+// Public surface of the v3 kernel (codename package — local, unreleased).
+//
+// Layers: kernel/codec (L1 binary node codec), kernel/transport (L0),
+// kernel/session (L2 Noise + credentials + pairing), signal (L3 provider
+// boundary), identity (L4), bus (typed internal events), store (bounded
+// collections), services (L5 host). See spec/ for the specifications each
+// layer is implemented from.
 
-export * from '../WAProto/index.js'
-// AunuBaileys (2.3.0): upstream renamed the generated namespace
-// proto -> waproto. The canonical export is `waproto`, but downstream
-// bots (Tenka) still import `proto` — keep it as a compatibility
-// alias so the rename does not break them; new code should use
-// `waproto` (or the `WAProto` alias from Types/Message).
-export { waproto as proto } from '../WAProto/index.js'
-export * from './Utils/index'
-export * from './Types/index'
-export * from './Defaults/index'
-export * from './WABinary/index'
-export * from './WAM/index'
-export * from './WAUSync/index'
+export {
+	CodecError,
+	ConfigError,
+	KernelError,
+	SessionError,
+	SignalError,
+	TransportError
+} from './kernel/errors.js'
+export * as codec from './kernel/codec/index.js'
+export * as transport from './kernel/transport/index.js'
+export * as session from './kernel/session/index.js'
+export { TypedBus, type BusErrorHook, type BusHandler } from './bus/index.js'
+export {
+	EngineSignalProvider,
+	InMemorySignalStore,
+	parsePeerId,
+	UnconnectedSignalProvider,
+	type CiphertextKind,
+	type InMemorySignalStoreOptions,
+	type PeerPreKeyBundle,
+	type PreKeyRecord,
+	type SenderKeyState,
+	type SignalProvider,
+	type SignalStore,
+	type SignalStoreEviction,
+	type SignalStoreEvictionKind,
+	type SignedPreKeyRecord,
+	type StoredIdentityKeyPair
+} from './signal/index.js'
+export {
+	classifyAddress,
+	IdentityMap,
+	PN_ONLY_CONTENT_KINDS,
+	resolveOutboundAddress,
+	type AddressKind,
+	type OutboundAddressDecision,
+	type OutboundAddressInput
+} from './identity/index.js'
+export { BoundedMap, type BoundedMapOptions } from './store/index.js'
+export { ServiceHost, type DomainService, type ServiceFault } from './services/index.js'
+export * as services from './services/index.js'
 
-export type WASocket = ReturnType<typeof makeWASocket>
-export { makeWASocket }
-export default makeWASocket
-export * from './Store/index'
-export * from './Utils/builders'
-export { processedMessages, initInMemoryKeyStore } from './Utils/fork-compat'
-export { PHONENUMBER_MCC } from './Utils/phonenumber-mcc'
-export * from './Utils/antiban'
-export * from './Utils/lid-store'
-export * from './Utils/sent-message-cache'
-export * from './Utils/aunu-handler'
+// Convenience flat exports for the most-used codec entry points.
+export { decodeNode, encodeNode, type BinaryNode } from './kernel/codec/index.js'
+
+// Client facade (L2/L3 composition): createClient plus its public types.
+export {
+	composeClientPayload,
+	createClient,
+	type Client,
+	type ClientEventMap,
+	type ClientOptions,
+	type ClientPayloadOptions,
+	type ClientReconnectOptions,
+	type ConnectionState,
+	type PairingChallenge,
+	type PublicCredentialsView,
+	type SessionPort
+} from './client/index.js'
+
+// Diagnostics (flight recorder): bounded, redacted session diagnostics.
+export {
+	BLACKBOX_MAX_BYTES,
+	BLACKBOX_MAX_ENTRIES,
+	BLACKBOX_REDACTED,
+	BlackBoxRecorder,
+	type BlackBoxAttachOptions,
+	type BlackBoxCategory,
+	type BlackBoxEntry,
+	type BlackBoxOptions,
+	type BlackBoxSnapshot,
+	type BlackBoxStats
+} from './diagnostics/index.js'
+
+// Migration: legacy auth-state conversion into the v3 store formats.
+export {
+	applyMigration,
+	convertLegacyAuthState,
+	type MigratedAppStateSyncKey,
+	type MigratedAppStateSyncVersion,
+	type MigratedLidMapping,
+	type MigratedPeerIdentity,
+	type MigratedSenderKey,
+	type MigratedSession,
+	type MigrationApplySummary,
+	type MigrationComponentReport,
+	type MigrationComponentStatus,
+	type MigrationResult,
+	type MigrationTargets
+} from './migration/index.js'

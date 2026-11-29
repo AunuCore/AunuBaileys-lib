@@ -1,0 +1,62 @@
+import type { SessionPort } from '../client/client.js';
+import type { BinaryNode } from '../kernel/codec/node.js';
+import { KernelError } from '../kernel/errors.js';
+/** The server JID most iq namespaces are addressed to (wire fact). */
+export declare const SERVER_JID = "s.whatsapp.net";
+/** The group server JID used by group-level iq addressing (wire fact). */
+export declare const GROUP_SERVER_JID = "@g.us";
+/** Children of a node, or an empty list when the node carries none. */
+export declare const childrenOf: (node: BinaryNode | undefined) => BinaryNode[];
+/** First child with the given tag, guarded. */
+export declare const childOf: (node: BinaryNode | undefined, tag: string) => BinaryNode | undefined;
+/** All children with the given tag, guarded. */
+export declare const childrenNamed: (node: BinaryNode | undefined, tag: string) => BinaryNode[];
+/** Text payload of a node: string content, or UTF-8 decoded bytes. */
+export declare const textOf: (node: BinaryNode | undefined) => string | undefined;
+/** Text payload of the first child with the given tag. */
+export declare const childText: (node: BinaryNode | undefined, tag: string) => string | undefined;
+/** A string attribute, or undefined when absent/not a string. */
+export declare const attrOf: (node: BinaryNode | undefined, name: string) => string | undefined;
+/**
+ * Sanitise a wire number: non-finite or out-of-range input collapses to
+ * the fallback instead of leaking NaN/Infinity downstream.
+ */
+export declare const sanitizeInt: (value: unknown, fallback: number, min?: number, max?: number) => number;
+/** Sanitise a caller-supplied count/limit into a bounded positive int. */
+export declare const sanitizeLimit: (value: number | undefined, fallback: number, max: number) => number;
+export interface StanzaErrorInfo {
+    code?: string;
+    text?: string;
+}
+/** Extract the <error> child of a stanza, if it carries one. */
+export declare const stanzaErrorOf: (node: BinaryNode | undefined) => StanzaErrorInfo | undefined;
+/** Throw the structured 'iq/error' for a stanza, when it is an error stanza. */
+export declare const assertIqOk: (node: BinaryNode, operation: string) => void;
+/** A response that is missing or not an iq stanza is a structured failure. */
+export declare const requireIqResult: (node: BinaryNode | undefined, operation: string) => BinaryNode;
+export interface IqRequest {
+    to: string;
+    xmlns: string;
+    type: 'get' | 'set';
+    child?: BinaryNode;
+    children?: BinaryNode[];
+    timeoutMs?: number;
+    extraAttrs?: Record<string, string>;
+}
+export declare class IqClient {
+    private readonly port;
+    constructor(port: SessionPort);
+    /** Build one iq stanza, send it through the port, and validate the reply. */
+    queryIq(request: IqRequest): Promise<BinaryNode>;
+    /**
+     * Mex-style query: an iq to the server in the 'w:mex' namespace whose
+     * <query> child carries a JSON { variables } body keyed by query_id;
+     * the reply's <result> child is a JSON envelope { data, errors? } and
+     * the payload lives under data[dataPath]. Any deviation — GraphQL
+     * errors, non-JSON body, missing data path — is a structured error.
+     */
+    queryMex<T>(variables: Record<string, unknown>, queryId: string, dataPath: string): Promise<T>;
+}
+/** Build a structured unsupported error for an out-of-scope surface. */
+export declare const unsupportedError: (family: string, method: string, reason: string) => KernelError;
+//# sourceMappingURL=iq.d.ts.map

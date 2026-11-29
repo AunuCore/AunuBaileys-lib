@@ -1,0 +1,144 @@
+"use strict";
+// L5 domain services host.
+//
+// Domain services (messaging, groups, media, app-state, ...) plug into
+// the kernel through this host. The host's one hard guarantee is
+// isolation: a service that fails to start or dispose is reported in the
+// result and never takes the other services down with it.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ServiceHost = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+class ServiceHost {
+    services = [];
+    started = [];
+    startRun = null;
+    disposeRun = null;
+    /**
+     * Bumped every time a dispose run begins. A start run captures the
+     * generation it started under; a service whose start() resolves after
+     * a dispose began is never recorded as running — the dispose run
+     * already snapshotted without it, so the start run disposes it
+     * itself instead of leaking a service no later dispose will reach.
+     */
+    generation = 0;
+    /**
+     * Register a service. Registration stays open after startAll(): a
+     * service registered late is pending — it is never started implicitly
+     * and starts on the next startAll() call.
+     */
+    register(service) {
+        if (!service ||
+            typeof service !== 'object' ||
+            typeof service.name !== 'string' ||
+            service.name.length === 0 ||
+            typeof service.start !== 'function' ||
+            typeof service.dispose !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-service', 'a service must be an object with a non-empty string name and start/dispose functions');
+        }
+        if (this.services.some((s) => s.name === service.name)) {
+            throw new errors_js_1.ConfigError('duplicate-service', `a service named "${service.name}" is already registered`);
+        }
+        this.services.push(service);
+    }
+    /**
+     * Start every not-yet-running service in registration order; faults are
+     * collected, not thrown. Already-running services are never restarted,
+     * and a call made while a start run is in flight joins that run instead
+     * of starting the same services a second time. A call made while a
+     * dispose run is in flight waits for the dispose to finish first, so
+     * a service cannot start mid-dispose and escape the dispose snapshot.
+     */
+    async startAll() {
+        if (this.disposeRun) {
+            await this.disposeRun;
+        }
+        if (this.startRun) {
+            return this.startRun;
+        }
+        const run = this.runStartAll();
+        this.startRun = run;
+        try {
+            return await run;
+        }
+        finally {
+            if (this.startRun === run) {
+                this.startRun = null;
+            }
+        }
+    }
+    async runStartAll() {
+        const faults = [];
+        const generation = this.generation;
+        // Snapshot: services registered while this run is in flight are
+        // pending for the next run, not silently adopted by this one.
+        for (const service of [...this.services]) {
+            if (this.started.includes(service)) {
+                continue;
+            }
+            try {
+                await service.start();
+            }
+            catch (error) {
+                faults.push({ service: service.name, phase: 'start', error });
+                continue;
+            }
+            if (this.generation !== generation) {
+                // A dispose began while this service was starting. The
+                // dispose run snapshotted without it, so dispose it here
+                // rather than recording a running service that no later
+                // dispose will ever reach.
+                try {
+                    await service.dispose();
+                }
+                catch (error) {
+                    faults.push({ service: service.name, phase: 'dispose', error });
+                }
+                continue;
+            }
+            this.started.push(service);
+        }
+        return faults;
+    }
+    /**
+     * Dispose started services in reverse order; faults are collected, not
+     * thrown. Idempotent, and concurrent calls join one run instead of
+     * disposing the same services twice.
+     */
+    async disposeAll() {
+        if (this.disposeRun) {
+            return this.disposeRun;
+        }
+        const run = this.runDisposeAll();
+        this.disposeRun = run;
+        try {
+            return await run;
+        }
+        finally {
+            if (this.disposeRun === run) {
+                this.disposeRun = null;
+            }
+        }
+    }
+    async runDisposeAll() {
+        // Runs synchronously at run start, before the first await below,
+        // so any start resolving after this point sees the new generation.
+        this.generation++;
+        const faults = [];
+        const toDispose = [...this.started].reverse();
+        this.started = [];
+        for (const service of toDispose) {
+            try {
+                await service.dispose();
+            }
+            catch (error) {
+                faults.push({ service: service.name, phase: 'dispose', error });
+            }
+        }
+        return faults;
+    }
+    get runningCount() {
+        return this.started.length;
+    }
+}
+exports.ServiceHost = ServiceHost;
+//# sourceMappingURL=host.js.map

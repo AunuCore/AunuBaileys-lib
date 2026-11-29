@@ -1,0 +1,407 @@
+"use strict";
+// Noise XX session: handshake state machine and the post-handshake
+// transport cipher. Written from spec/noise-session.md.
+//
+// Both roles are implemented over one shared core because the test rig
+// needs a responder; the responder is also what a future relay/test
+// server would use. The core tracks the transcript hash, the HKDF salt,
+// the shared handshake cipher key, and one handshake counter — exactly
+// the moving parts the XX pattern defines, nothing more.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.NoiseResponder = exports.NoiseInitiator = exports.verifyCertChain = exports.TransportCipher = exports.FrameReassembler = exports.frameMessage = exports.buildStreamIntro = exports.MAX_FRAME_SIZE = exports.PINNED_CERT_ROOT = exports.STREAM_HEADER = void 0;
+const errors_js_1 = require("../errors.js");
+const crypto_js_1 = require("./crypto.js");
+const proto_js_1 = require("./proto.js");
+/** Protocol name of the handshake suite, NUL-padded to the 32-byte hash width. Wire fact. */
+const PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8');
+/** Stream header prepended to the first frame: 'WA', protocol 6, dictionary 3. Wire fact. */
+exports.STREAM_HEADER = Uint8Array.of(87, 65, 6, 3);
+/** Pinned certificate root the server chain must anchor to. Wire fact — see spec/protocol-strings-audit.md. */
+exports.PINNED_CERT_ROOT = {
+    serial: 0,
+    issuer: 'WhatsAppLongTerm1',
+    publicKey: Buffer.from('142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b', 'hex')
+};
+/** Largest frame payload accepted on the receive path. */
+exports.MAX_FRAME_SIZE = 10 * 1024 * 1024;
+const MAX_WIRE_LENGTH = 0xffffff;
+/** Build the stream intro: the plain header, or the routed variant when routing info exists. */
+const buildStreamIntro = (routingInfo) => {
+    if (!routingInfo || routingInfo.length === 0) {
+        return Uint8Array.from(exports.STREAM_HEADER);
+    }
+    // The routed intro declares the routing length in 3 bytes; a longer
+    // blob would have its length silently truncated by the shifts below
+    // while the full blob is still written, corrupting the stream head.
+    if (routingInfo.length > MAX_WIRE_LENGTH) {
+        throw new errors_js_1.SessionError('bad-routing-info', `routing info of ${routingInfo.length} bytes exceeds the 24-bit stream intro length`);
+    }
+    const intro = new Uint8Array(2 + 1 + 1 + 3 + routingInfo.length + exports.STREAM_HEADER.length);
+    let offset = 0;
+    intro[offset++] = 0x45; // 'E'
+    intro[offset++] = 0x44; // 'D'
+    intro[offset++] = 0;
+    intro[offset++] = 1;
+    intro[offset++] = (routingInfo.length >> 16) & 0xff;
+    intro[offset++] = (routingInfo.length >> 8) & 0xff;
+    intro[offset++] = routingInfo.length & 0xff;
+    intro.set(routingInfo, offset);
+    offset += routingInfo.length;
+    intro.set(exports.STREAM_HEADER, offset);
+    return intro;
+};
+exports.buildStreamIntro = buildStreamIntro;
+/** Prefix a payload with its 3-byte big-endian frame length. */
+const frameMessage = (payload) => {
+    if (payload.length > MAX_WIRE_LENGTH) {
+        throw new errors_js_1.SessionError('frame-too-large', `frame payload of ${payload.length} bytes exceeds the 24-bit wire length`);
+    }
+    const framed = new Uint8Array(3 + payload.length);
+    framed[0] = (payload.length >> 16) & 0xff;
+    framed[1] = (payload.length >> 8) & 0xff;
+    framed[2] = payload.length & 0xff;
+    framed.set(payload, 3);
+    return framed;
+};
+exports.frameMessage = frameMessage;
+/**
+ * Reassembles length-prefixed frames from arbitrary transport chunks.
+ * A zero length header is skipped (it can never be a real frame, and
+ * leaving it in place would wedge the stream); an oversize header is a
+ * fatal session error.
+ */
+class FrameReassembler {
+    pending = new Uint8Array(0);
+    push(chunk) {
+        // A non-byte chunk from a JS host must fail structured: reading
+        // `.length` off null throws a raw TypeError, and a string would be
+        // silently treated as zero bytes and drop wire data.
+        if (!(chunk instanceof Uint8Array)) {
+            throw new errors_js_1.SessionError('bad-frame', 'a frame chunk must be a Uint8Array of wire bytes', {
+                received: chunk === null ? 'null' : typeof chunk
+            });
+        }
+        const merged = new Uint8Array(this.pending.length + chunk.length);
+        merged.set(this.pending);
+        merged.set(chunk, this.pending.length);
+        this.pending = merged;
+        const frames = [];
+        for (;;) {
+            if (this.pending.length < 3) {
+                break;
+            }
+            const size = (this.pending[0] << 16) | (this.pending[1] << 8) | this.pending[2];
+            if (size === 0) {
+                this.pending = this.pending.subarray(3);
+                continue;
+            }
+            if (size > exports.MAX_FRAME_SIZE) {
+                // Fatal: drop the bad header instead of retaining it.
+                // Retaining it would make every later push throw again
+                // against the same bytes and let pending grow without
+                // bound on a session that is already dead.
+                this.pending = new Uint8Array(0);
+                throw new errors_js_1.SessionError('frame-too-large', `incoming frame declares ${size} bytes, above the ${exports.MAX_FRAME_SIZE}-byte cap`, {
+                    fatal: true
+                });
+            }
+            if (this.pending.length < size + 3) {
+                break;
+            }
+            frames.push(this.pending.subarray(3, size + 3));
+            this.pending = this.pending.subarray(size + 3);
+        }
+        return frames;
+    }
+    get bufferedBytes() {
+        return this.pending.length;
+    }
+    reset() {
+        this.pending = new Uint8Array(0);
+    }
+}
+exports.FrameReassembler = FrameReassembler;
+const MAX_FRAME_COUNTER = 0xffffffff;
+const requireCounterStart = (value, direction) => {
+    if (!Number.isInteger(value) || value < 0 || value > MAX_FRAME_COUNTER) {
+        throw new errors_js_1.SessionError('bad-counter', `transport ${direction} counter must start as an integer in [0, 4294967295], got ${String(value)}`);
+    }
+    return value;
+};
+/** Post-handshake frame cipher: per-direction keys and counters, no AAD. */
+class TransportCipher {
+    sendKey;
+    recvKey;
+    sendCounter;
+    recvCounter;
+    constructor(sendKey, recvKey, initialCounters = {}) {
+        this.sendKey = sendKey;
+        this.recvKey = recvKey;
+        this.sendCounter = requireCounterStart(initialCounters.send ?? 0, 'send');
+        this.recvCounter = requireCounterStart(initialCounters.receive ?? 0, 'receive');
+    }
+    encrypt(plaintext) {
+        // Spec Bagian 9: a direction counter must never wrap into nonce reuse;
+        // exhaustion is a structured failure demanding a fresh session.
+        if (this.sendCounter > MAX_FRAME_COUNTER) {
+            throw new errors_js_1.SessionError('counter-exhausted', 'transport send counter is exhausted — negotiate a new session instead of reusing a nonce');
+        }
+        return (0, crypto_js_1.aesGcmEncrypt)(this.sendKey, (0, crypto_js_1.counterIv)(this.sendCounter++), plaintext);
+    }
+    decrypt(ciphertext) {
+        if (this.recvCounter > MAX_FRAME_COUNTER) {
+            throw new errors_js_1.SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce');
+        }
+        return (0, crypto_js_1.aesGcmDecrypt)(this.recvKey, (0, crypto_js_1.counterIv)(this.recvCounter++), ciphertext);
+    }
+}
+exports.TransportCipher = TransportCipher;
+class NoiseCore {
+    hash;
+    salt;
+    cipherKey;
+    counter = 0;
+    constructor(prologue) {
+        this.hash = Buffer.from(PROTOCOL_NAME);
+        this.salt = Buffer.from(PROTOCOL_NAME);
+        this.cipherKey = Buffer.from(PROTOCOL_NAME);
+        this.authenticate(prologue);
+    }
+    authenticate(data) {
+        this.hash = (0, crypto_js_1.sha256)(Buffer.concat([this.hash, Buffer.from(data)]));
+    }
+    mixKey(dhOutput) {
+        const derived = (0, crypto_js_1.hkdfSha256)(dhOutput, this.salt, new Uint8Array(0), 64);
+        this.salt = derived.subarray(0, 32);
+        this.cipherKey = derived.subarray(32);
+        this.counter = 0;
+    }
+    encrypt(plaintext) {
+        const ciphertext = (0, crypto_js_1.aesGcmEncrypt)(this.cipherKey, (0, crypto_js_1.counterIv)(this.counter++), plaintext, this.hash);
+        this.authenticate(ciphertext);
+        return ciphertext;
+    }
+    decrypt(ciphertext) {
+        const plaintext = (0, crypto_js_1.aesGcmDecrypt)(this.cipherKey, (0, crypto_js_1.counterIv)(this.counter++), ciphertext, this.hash);
+        this.authenticate(ciphertext);
+        return plaintext;
+    }
+    /** Final key split. The initiator sends with the first half; the responder swaps. */
+    finishTransport(isInitiator) {
+        const derived = (0, crypto_js_1.hkdfSha256)(new Uint8Array(0), this.salt, new Uint8Array(0), 64);
+        const first = derived.subarray(0, 32);
+        const second = derived.subarray(32);
+        return isInitiator ? new TransportCipher(first, second) : new TransportCipher(second, first);
+    }
+}
+const requireKey32 = (value, what) => {
+    if (value.length !== 32) {
+        throw new errors_js_1.SessionError('malformed-handshake', `${what} must be a 32-byte key, got ${value.length} bytes`);
+    }
+};
+/**
+ * Verify a server certificate chain against a pinned root. Returns the leaf's
+ * certified key. Throws SessionError on any mismatch. `nowSeconds` is the
+ * verification clock in epoch seconds (spec Bagian 7.3 check 5); it is
+ * injectable for tests and defaults to the wall clock.
+ */
+const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = Math.floor(Date.now() / 1000)) => {
+    // The chain normally arrives via decodeCertChain, which guarantees
+    // the shape; a direct caller handing in anything else must get the
+    // structured certificate error, not a raw TypeError from a deref.
+    if (!chain ||
+        typeof chain !== 'object' ||
+        !(chain.leaf?.details instanceof Uint8Array) ||
+        !(chain.leaf?.signature instanceof Uint8Array) ||
+        !(chain.intermediate?.details instanceof Uint8Array) ||
+        !(chain.intermediate?.signature instanceof Uint8Array) ||
+        !(rootPublicKey instanceof Uint8Array)) {
+        throw new errors_js_1.SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures');
+    }
+    const now = Number.isFinite(nowSeconds) ? Math.floor(nowSeconds) : Math.floor(Date.now() / 1000);
+    const leafDetails = (0, proto_js_1.decodeCertificateDetails)(chain.leaf.details);
+    const intermediateDetails = (0, proto_js_1.decodeCertificateDetails)(chain.intermediate.details);
+    if (leafDetails.key.length !== 32 || intermediateDetails.key.length !== 32) {
+        throw new errors_js_1.SessionError('cert-bad-key', 'certificate details carry a non-32-byte key');
+    }
+    if (!(0, crypto_js_1.ed25519Verify)(intermediateDetails.key, chain.leaf.details, chain.leaf.signature)) {
+        throw new errors_js_1.SessionError('cert-leaf-signature', 'noise leaf certificate signature is invalid');
+    }
+    if (!(0, crypto_js_1.ed25519Verify)(rootPublicKey, chain.intermediate.details, chain.intermediate.signature)) {
+        throw new errors_js_1.SessionError('cert-intermediate-signature', 'noise intermediate certificate signature is invalid');
+    }
+    if (intermediateDetails.issuerSerial !== rootSerial) {
+        throw new errors_js_1.SessionError('cert-issuer-serial', 'intermediate certificate was not issued by the pinned root', {
+            expected: rootSerial,
+            actual: intermediateDetails.issuerSerial
+        });
+    }
+    if (leafDetails.expires <= now) {
+        throw new errors_js_1.SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.expires, now });
+    }
+    if (intermediateDetails.expires <= now) {
+        throw new errors_js_1.SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.expires, now });
+    }
+    return Buffer.from(leafDetails.key);
+};
+exports.verifyCertChain = verifyCertChain;
+/** Client side of the XX handshake. One instance per connection attempt. */
+class NoiseInitiator {
+    options;
+    core;
+    ephemeral;
+    serverIdentity;
+    stage = 'start';
+    constructor(options) {
+        this.options = options;
+        this.ephemeral = options.ephemeral ?? (0, crypto_js_1.generateX25519KeyPair)();
+        this.core = new NoiseCore(options.prologue);
+        this.core.authenticate(this.ephemeral.publicKey);
+    }
+    requireStage(expected, action) {
+        if (this.stage !== expected) {
+            throw new errors_js_1.SessionError('handshake-state', `${action} is not valid while the initiator handshake is in stage '${this.stage}'`);
+        }
+    }
+    /** First handshake flight: the client hello message bytes (unframed). */
+    clientHello() {
+        this.requireStage('start', 'clientHello');
+        this.stage = 'hello-sent';
+        return (0, proto_js_1.encodeClientHello)(this.ephemeral.publicKey);
+    }
+    /**
+     * Consume the server hello, verify its certificate chain, and produce
+     * the client finish message bytes (unframed).
+     */
+    acceptServerHello(messageBytes) {
+        this.requireStage('hello-sent', 'acceptServerHello');
+        try {
+            return this.acceptServerHelloInner(messageBytes);
+        }
+        catch (err) {
+            // The transcript state is half-mixed after a failed flight; the
+            // instance is dead and any retry must use a fresh handshake.
+            this.stage = 'failed';
+            throw err;
+        }
+    }
+    acceptServerHelloInner(messageBytes) {
+        const message = (0, proto_js_1.decodeHandshakeMessage)(messageBytes);
+        if (message.kind !== 'serverHello') {
+            throw new errors_js_1.SessionError('malformed-handshake', `expected a server hello, got ${message.kind}`);
+        }
+        const { ephemeral, encryptedStatic, encryptedPayload } = message.hello;
+        requireKey32(ephemeral, 'serverHello.ephemeral');
+        if (encryptedStatic.length !== 48) {
+            throw new errors_js_1.SessionError('malformed-handshake', `serverHello.static must be 48 bytes (32-byte key + 16-byte GCM tag), got ${encryptedStatic.length} bytes`);
+        }
+        if (encryptedPayload.length === 0) {
+            throw new errors_js_1.SessionError('malformed-handshake', 'serverHello.payload is empty');
+        }
+        this.core.authenticate(ephemeral);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.ephemeral, ephemeral));
+        const serverStatic = this.core.decrypt(encryptedStatic);
+        requireKey32(serverStatic, 'decrypted server static');
+        this.serverIdentity = Buffer.from(serverStatic);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.ephemeral, serverStatic));
+        const certBytes = this.core.decrypt(encryptedPayload);
+        const chain = (0, proto_js_1.decodeCertChain)(certBytes);
+        const certifiedKey = (0, exports.verifyCertChain)(chain, this.options.certRootPublicKey ?? exports.PINNED_CERT_ROOT.publicKey, this.options.certRootSerial ?? exports.PINNED_CERT_ROOT.serial, this.options.certNowSeconds ?? Math.floor(Date.now() / 1000));
+        if (!certifiedKey.equals(this.serverIdentity)) {
+            throw new errors_js_1.SessionError('cert-key-mismatch', 'the decrypted server static key does not match the key certified by the leaf certificate');
+        }
+        const encryptedStaticOut = this.core.encrypt(this.options.identity.publicKey);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.options.identity, ephemeral));
+        const encryptedPayloadOut = this.core.encrypt((0, proto_js_1.encodeClientPayload)(this.options.clientPayload));
+        this.stage = 'finished';
+        return (0, proto_js_1.encodeClientFinish)({ encryptedStatic: encryptedStaticOut, encryptedPayload: encryptedPayloadOut });
+    }
+    /** The server's static identity key, known after a successful server hello. */
+    get serverIdentityKey() {
+        return this.serverIdentity;
+    }
+    /** Switch to the encrypted transport. Call once, after the finish flight is sent. */
+    transport() {
+        this.requireStage('finished', 'transport');
+        this.stage = 'transport-taken';
+        return this.core.finishTransport(true);
+    }
+}
+exports.NoiseInitiator = NoiseInitiator;
+/** Server side of the XX handshake — used by the offline test rig. */
+class NoiseResponder {
+    options;
+    core;
+    ephemeral;
+    clientIdentity;
+    clientPayloadBytes;
+    stage = 'start';
+    constructor(options) {
+        this.options = options;
+        this.ephemeral = options.ephemeral ?? (0, crypto_js_1.generateX25519KeyPair)();
+        this.core = new NoiseCore(options.prologue);
+    }
+    requireStage(expected, action) {
+        if (this.stage !== expected) {
+            throw new errors_js_1.SessionError('handshake-state', `${action} is not valid while the responder handshake is in stage '${this.stage}'`);
+        }
+    }
+    acceptClientHello(messageBytes) {
+        this.requireStage('start', 'acceptClientHello');
+        try {
+            return this.acceptClientHelloInner(messageBytes);
+        }
+        catch (err) {
+            this.stage = 'failed';
+            throw err;
+        }
+    }
+    acceptClientHelloInner(messageBytes) {
+        const message = (0, proto_js_1.decodeHandshakeMessage)(messageBytes);
+        if (message.kind !== 'clientHello') {
+            throw new errors_js_1.SessionError('malformed-handshake', `expected a client hello, got ${message.kind}`);
+        }
+        requireKey32(message.ephemeral, 'clientHello.ephemeral');
+        this.core.authenticate(message.ephemeral);
+        this.core.authenticate(this.ephemeral.publicKey);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.ephemeral, message.ephemeral));
+        const encryptedStatic = this.core.encrypt(this.options.identity.publicKey);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.options.identity, message.ephemeral));
+        const encryptedPayload = this.core.encrypt((0, proto_js_1.encodeCertChain)(this.options.certChain));
+        this.stage = 'hello-accepted';
+        return (0, proto_js_1.encodeServerHello)({ ephemeral: this.ephemeral.publicKey, encryptedStatic, encryptedPayload });
+    }
+    acceptClientFinish(messageBytes) {
+        this.requireStage('hello-accepted', 'acceptClientFinish');
+        try {
+            return this.acceptClientFinishInner(messageBytes);
+        }
+        catch (err) {
+            this.stage = 'failed';
+            throw err;
+        }
+    }
+    acceptClientFinishInner(messageBytes) {
+        const message = (0, proto_js_1.decodeHandshakeMessage)(messageBytes);
+        if (message.kind !== 'clientFinish') {
+            throw new errors_js_1.SessionError('malformed-handshake', `expected a client finish, got ${message.kind}`);
+        }
+        const clientStatic = this.core.decrypt(message.finish.encryptedStatic);
+        requireKey32(clientStatic, 'decrypted client static');
+        this.clientIdentity = Buffer.from(clientStatic);
+        this.core.mixKey((0, crypto_js_1.x25519SharedSecret)(this.ephemeral, clientStatic));
+        this.clientPayloadBytes = this.core.decrypt(message.finish.encryptedPayload);
+        this.stage = 'finished';
+        return { clientIdentity: this.clientIdentity, clientPayload: this.clientPayloadBytes };
+    }
+    get peerIdentityKey() {
+        return this.clientIdentity;
+    }
+    transport() {
+        this.requireStage('finished', 'transport');
+        this.stage = 'transport-taken';
+        return this.core.finishTransport(false);
+    }
+}
+exports.NoiseResponder = NoiseResponder;
+//# sourceMappingURL=noise.js.map

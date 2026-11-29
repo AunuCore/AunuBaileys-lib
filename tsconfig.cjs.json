@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"CommonJS","moduleResolution":"Node10","outDir":"dist/cjs","verbatimModuleSyntax":false},"extends":"./tsconfig.json"}

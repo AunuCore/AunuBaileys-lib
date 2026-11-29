@@ -1,0 +1,85 @@
+export declare const PAIRING_STATES: readonly ["idle", "connecting", "handshake", "awaiting-scan", "awaiting-code", "validating", "registered", "failed", "recovering", "closed"];
+export type PairingState = (typeof PAIRING_STATES)[number];
+export declare const PAIRING_EVENTS: readonly ["begin", "transport-open", "handshake-done", "scan-completed", "code-accepted", "validation-ok", "transport-lost", "attempt-failed", "attempts-exhausted", "retry", "reset", "challenge-reissued", "handshake-done-code", "close"];
+export type PairingEvent = (typeof PAIRING_EVENTS)[number];
+export interface PairingTransition {
+    from: PairingState;
+    event: PairingEvent;
+    to: PairingState;
+    /** Why this edge exists — recovery semantics live here, not in call sites. */
+    note: string;
+}
+export declare const PAIRING_TRANSITIONS: readonly PairingTransition[];
+/** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
+export declare const PAIRING_ATTEMPT_WINDOW_MS: number;
+export interface PairingMachineOptions {
+    /** Maximum consecutive failed attempts before attempts-exhausted applies. Default 5. */
+    maxAttempts?: number;
+    /** Length of the attempt window the budget is counted over. Default PAIRING_ATTEMPT_WINDOW_MS (spec Bagian 10). */
+    attemptWindowMs?: number;
+    /** Clock override, in milliseconds — tests drive the window shift with it instead of waiting. */
+    now?: () => number;
+}
+/**
+ * The persistent shape of the attempt window (spec Bagian 9/10): the
+ * count plus the timestamp the running window started at. A snapshot is
+ * all a restarted process needs to continue the same window — restart
+ * neither resets the count nor extends the penalty past the window.
+ */
+export interface PairingAttemptWindow {
+    attempts: number;
+    /** Start of the running window, ms since epoch; 0 when no window is running. */
+    windowStartedAt: number;
+}
+/**
+ * The pairing state machine. Pure and synchronous: transport and UI layers
+ * feed it events; it owns the state, the attempt counter, and a bounded
+ * transition history.
+ */
+export declare class PairingMachine {
+    private _state;
+    private _attempts;
+    private _windowStartedAt;
+    private readonly history;
+    private readonly maxAttempts;
+    private readonly attemptWindowMs;
+    private readonly now;
+    constructor(options?: PairingMachineOptions);
+    get state(): PairingState;
+    get attempts(): number;
+    /** Snapshot the running attempt window for persistence across restarts (spec Bagian 9). */
+    snapshotAttemptWindow(): PairingAttemptWindow;
+    /**
+     * Restore a window snapshot taken by another instance (a restarted
+     * process). A snapshot whose window has already shifted restores as
+     * a fresh budget; one whose budget is spent restores a fresh machine
+     * straight into `failed`, so the cooldown survives the restart
+     * instead of silently re-arming.
+     */
+    restoreAttemptWindow(snapshot: PairingAttemptWindow): void;
+    /**
+     * Spec Bagian 10: once the stored window start is a full window in
+     * the past, the window has shifted — the count resets and `failed`
+     * stops being a latch. Runs at every observation point so no timer
+     * is needed to shift the window.
+     */
+    private pruneWindow;
+    private clearWindow;
+    get transitions(): readonly {
+        from: PairingState;
+        event: PairingEvent;
+        to: PairingState;
+    }[];
+    can(event: PairingEvent): boolean;
+    /**
+     * Apply an event. Illegal transitions throw a descriptive SessionError.
+     * 'attempt-failed' increments the counter; once the budget is spent the
+     * machine reports `attemptsExhausted` so the caller dispatches the
+     * dedicated event instead of retrying forever.
+     */
+    dispatch(event: PairingEvent): {
+        state: PairingState;
+        attemptsExhausted: boolean;
+    };
+}
+//# sourceMappingURL=pairing.d.ts.map

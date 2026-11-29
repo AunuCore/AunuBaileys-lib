@@ -1,0 +1,141 @@
+"use strict";
+// Bounded collections (Bagian A): every long-lived collection in the
+// kernel is capped and evicts deliberately — unbounded growth is a defect
+// class here, not an accident waiting to happen.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.BoundedMap = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+/**
+ * A Map with a hard size cap, LRU eviction, and optional TTL. Iteration
+ * order is insertion order refreshed on access (standard Map semantics
+ * plus delete+set on get).
+ */
+class BoundedMap {
+    entries = new Map();
+    now;
+    maxEntries;
+    ttlMs;
+    onEvict;
+    constructor(options) {
+        if (!options || typeof options !== 'object') {
+            throw new errors_js_1.ConfigError('invalid-options', 'BoundedMap requires an options object', {
+                received: options === null ? 'null' : typeof options
+            });
+        }
+        if (!Number.isInteger(options.maxEntries) || options.maxEntries < 1) {
+            throw new errors_js_1.ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer, got ${String(options.maxEntries)}`, { maxEntries: options.maxEntries });
+        }
+        // A NaN TTL would make entries immortal (now >= NaN is always
+        // false), a negative one instantly dead, and Infinity immortal;
+        // all are config mistakes, not policies, so reject them here.
+        if (options.ttlMs !== undefined &&
+            (typeof options.ttlMs !== 'number' || !Number.isFinite(options.ttlMs) || options.ttlMs < 0)) {
+            throw new errors_js_1.ConfigError('invalid-ttl', `BoundedMap ttlMs must be a finite non-negative number, got ${String(options.ttlMs)}`, {
+                ttlMs: options.ttlMs
+            });
+        }
+        if (options.now !== undefined && typeof options.now !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-clock', 'BoundedMap now must be a function returning milliseconds', {
+                received: typeof options.now
+            });
+        }
+        if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-eviction-hook', 'BoundedMap onEvict must be a function', {
+                received: typeof options.onEvict
+            });
+        }
+        // Snapshot the validated values: retaining the caller's options
+        // object would let later mutation silently change the cap or TTL.
+        this.maxEntries = options.maxEntries;
+        this.ttlMs = options.ttlMs;
+        this.now = options.now ?? Date.now;
+        this.onEvict = options.onEvict;
+    }
+    get size() {
+        this.pruneExpired();
+        return this.entries.size;
+    }
+    get(key) {
+        const entry = this.entries.get(key);
+        if (!entry) {
+            return undefined;
+        }
+        if (this.isExpired(entry)) {
+            this.entries.delete(key);
+            return undefined;
+        }
+        // refresh recency
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+        return entry.value;
+    }
+    set(key, value) {
+        // Expired entries are dead weight: drop them before eviction so
+        // the LRU victim is always a live entry, never a live entry
+        // evicted while an expired one kept its slot.
+        this.pruneExpired();
+        const entry = { value };
+        if (this.ttlMs !== undefined) {
+            entry.expiresAt = this.now() + this.ttlMs;
+        }
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+        while (this.entries.size > this.maxEntries) {
+            const oldestKey = this.entries.keys().next().value;
+            const oldest = this.entries.get(oldestKey);
+            this.entries.delete(oldestKey);
+            if (oldest && this.onEvict) {
+                try {
+                    this.onEvict(oldestKey, oldest.value);
+                }
+                catch {
+                    // Eviction already happened; a failing hook must not
+                    // break insertion or leave the map over its cap.
+                }
+            }
+        }
+    }
+    has(key) {
+        // Existence is a property of the entry, not of its value: a key
+        // explicitly set to undefined is still present.
+        const entry = this.entries.get(key);
+        if (!entry) {
+            return false;
+        }
+        if (this.isExpired(entry)) {
+            this.entries.delete(key);
+            return false;
+        }
+        // refresh recency, matching get()
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+        return true;
+    }
+    delete(key) {
+        const entry = this.entries.get(key);
+        if (!entry) {
+            return false;
+        }
+        this.entries.delete(key);
+        // An expired entry was already logically absent.
+        return !this.isExpired(entry);
+    }
+    clear() {
+        this.entries.clear();
+    }
+    isExpired(entry) {
+        return entry.expiresAt !== undefined && this.now() >= entry.expiresAt;
+    }
+    pruneExpired() {
+        if (this.ttlMs === undefined) {
+            return;
+        }
+        for (const [key, entry] of this.entries) {
+            if (this.isExpired(entry)) {
+                this.entries.delete(key);
+            }
+        }
+    }
+}
+exports.BoundedMap = BoundedMap;
+//# sourceMappingURL=bounded-map.js.map

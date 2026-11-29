@@ -1,0 +1,161 @@
+// Presence domain service.
+//
+// Two different wire shapes share this surface (protocol facts):
+// 'available'/'unavailable' are global presence stanzas, while
+// 'composing'/'recording'/'paused' are per-chat chatstate stanzas that
+// require a target chat and carry the sender as `from`. 'recording' is
+// a composing chatstate with media="audio".
+
+import type { TypedBus } from '../bus/bus.js'
+import type { SessionPort } from '../client/client.js'
+import type { BinaryNode } from '../kernel/codec/index.js'
+import { KernelError } from '../kernel/errors.js'
+import type { ServiceEventMap } from './events-config.js'
+import type { DomainService } from './host.js'
+
+export type PresenceType = 'available' | 'unavailable' | 'composing' | 'recording' | 'paused'
+
+/** The sender of a stanza: peer data, so a missing or empty `from` is dropped, never trusted. */
+const peerId = (node: BinaryNode): string | undefined => {
+	const from = node.attrs?.from
+	return typeof from === 'string' && from.length > 0 ? from : undefined
+}
+
+/**
+ * Map one chatstate child to a presence type. Only the first child with
+ * a recognised tag counts; anything else (unknown tags, non-node
+ * entries) is ignored so a malformed stanza stays silent.
+ */
+const chatstatePresence = (child: BinaryNode): PresenceType | undefined => {
+	if (typeof child !== 'object' || child === null) {
+		return undefined
+	}
+
+	if (child.tag === 'paused') {
+		return 'paused'
+	}
+
+	if (child.tag !== 'composing') {
+		return undefined
+	}
+
+	return child.attrs?.media === 'audio' ? 'recording' : 'composing'
+}
+
+export class PresenceService implements DomainService {
+	readonly name = 'presence'
+	private presenceUnsubscribe: (() => void) | undefined
+	private chatstateUnsubscribe: (() => void) | undefined
+
+	constructor(
+		private readonly port: SessionPort,
+		private readonly bus?: TypedBus<ServiceEventMap>
+	) {}
+
+	start(): void {
+		if (this.presenceUnsubscribe !== undefined) {
+			return
+		}
+
+		this.presenceUnsubscribe = this.port.onNode('presence', (node) => {
+			try {
+				this.handlePresence(node)
+			} catch {
+				// Peer data must never break the receive loop: a stanza
+				// that cannot be read is dropped, not thrown.
+			}
+		})
+		this.chatstateUnsubscribe = this.port.onNode('chatstate', (node) => {
+			try {
+				this.handleChatstate(node)
+			} catch {
+				// See above.
+			}
+		})
+	}
+
+	dispose(): void {
+		this.presenceUnsubscribe?.()
+		this.presenceUnsubscribe = undefined
+		this.chatstateUnsubscribe?.()
+		this.chatstateUnsubscribe = undefined
+	}
+
+	private handlePresence(node: BinaryNode): void {
+		const from = peerId(node)
+		if (from === undefined) {
+			return
+		}
+
+		const type = node.attrs?.type
+		// Subscription handshakes (subscribe/subscribed/unsubscribe and
+		// friends) carry no presence state of their own; only the
+		// server's availability answer is surfaced.
+		if (type !== 'available' && type !== 'unavailable') {
+			return
+		}
+
+		this.emitPresence(from, type)
+	}
+
+	private handleChatstate(node: BinaryNode): void {
+		const from = peerId(node)
+		if (from === undefined || !Array.isArray(node.content)) {
+			return
+		}
+
+		for (const child of node.content) {
+			const mapped = chatstatePresence(child)
+			if (mapped !== undefined) {
+				this.emitPresence(from, mapped)
+				return
+			}
+		}
+	}
+
+	private emitPresence(id: string, lastKnownPresence: PresenceType): void {
+		this.bus?.emit('presence.update', {
+			id,
+			presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
+		})
+	}
+
+	async sendPresenceUpdate(type: PresenceType, jid?: string): Promise<void> {
+		if (type === 'available' || type === 'unavailable') {
+			const name = this.port.creds()?.me?.name
+			this.port.sendNode({
+				tag: 'presence',
+				attrs: { type, ...(name ? { name: name.replace(/@/g, '') } : {}) }
+			})
+			this.bus?.emit('presence.update', { id: this.port.creds()?.me?.id ?? '', presences: {} })
+			return
+		}
+
+		if (!jid) {
+			throw new KernelError('service/invalid-request', `presence type "${type}" is a chatstate and requires a target jid`, { type })
+		}
+
+		const meId = this.port.creds()?.me?.id
+		if (!meId) {
+			throw new KernelError('service/not-authenticated', 'cannot send a chatstate before the session identity is known', {})
+		}
+
+		this.port.sendNode({
+			tag: 'chatstate',
+			attrs: { from: meId, to: jid },
+			content: [
+				{
+					tag: type === 'recording' ? 'composing' : type,
+					attrs: type === 'recording' ? { media: 'audio' } : {}
+				}
+			]
+		})
+	}
+
+	async presenceSubscribe(jid: string): Promise<void> {
+		this.port.sendNode({
+			tag: 'presence',
+			attrs: { to: jid, type: 'subscribe' }
+		})
+	}
+}

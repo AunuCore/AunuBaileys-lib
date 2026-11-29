@@ -1,0 +1,327 @@
+"use strict";
+// Business / catalog domain service.
+//
+// Catalog reads and writes ride iq in the 'w:biz:catalog' namespace,
+// order details ride 'fb:thrift_iq', and profile/cover changes ride
+// 'w:biz' (wire facts). Parsing is guarded throughout: a catalog or
+// order response without its payload node is a structured error, and
+// numeric fields are sanitised at the boundary.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.BusinessService = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+const iq_js_1 = require("./iq.js");
+/** One delete stanza carries at most this many product ids (wire cap). */
+const MAX_PRODUCTS_PER_DELETE = 256;
+const textEncoder = new TextEncoder();
+const textNode = (tag, value) => {
+    return { tag, attrs: {}, content: textEncoder.encode(value) };
+};
+const parseProductNode = (node) => {
+    const id = (0, iq_js_1.childText)(node, 'id');
+    if (!id) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'product node carried no id', {});
+    }
+    const mediaNode = (0, iq_js_1.childOf)(node, 'media');
+    const imageUrls = [];
+    if (mediaNode) {
+        for (const image of (0, iq_js_1.childrenNamed)(mediaNode, 'image')) {
+            const url = (0, iq_js_1.childText)(image, 'url');
+            if (url) {
+                imageUrls.push(url);
+            }
+        }
+    }
+    const statusNode = (0, iq_js_1.childOf)(node, 'status_info');
+    const product = {
+        id,
+        isHidden: node.attrs?.is_hidden === 'true',
+        imageUrls
+    };
+    const assignText = (key, tag) => {
+        const value = (0, iq_js_1.childText)(node, tag);
+        if (value !== undefined) {
+            product[key] = value;
+        }
+    };
+    assignText('name', 'name');
+    assignText('description', 'description');
+    assignText('retailerId', 'retailer_id');
+    assignText('url', 'url');
+    assignText('currency', 'currency');
+    const priceRaw = (0, iq_js_1.childText)(node, 'price');
+    if (priceRaw !== undefined) {
+        product.price = (0, iq_js_1.sanitizeInt)(priceRaw, 0);
+    }
+    if (statusNode) {
+        const reviewStatus = (0, iq_js_1.childText)(statusNode, 'status');
+        if (reviewStatus !== undefined) {
+            product.reviewStatus = reviewStatus;
+        }
+    }
+    return product;
+};
+/**
+ * Parse a list of product nodes with per-item isolation: one malformed
+ * node is skipped instead of failing the whole list read. Single-product
+ * responses (create/update) keep the strict parseProductNode behaviour.
+ */
+const parseProductList = (nodes) => {
+    const products = [];
+    for (const entry of nodes) {
+        try {
+            products.push(parseProductNode(entry));
+        }
+        catch {
+            // One malformed product node must not kill the whole fetch.
+            continue;
+        }
+    }
+    return products;
+};
+const toProductNode = (productId, product) => {
+    const content = [];
+    if (productId !== undefined) {
+        content.push(textNode('id', productId));
+    }
+    if (product.name !== undefined) {
+        content.push(textNode('name', product.name));
+    }
+    if (product.description !== undefined) {
+        content.push(textNode('description', product.description));
+    }
+    if (product.retailerId !== undefined) {
+        content.push(textNode('retailer_id', product.retailerId));
+    }
+    if (product.imageUrls && product.imageUrls.length > 0) {
+        content.push({
+            tag: 'media',
+            attrs: {},
+            content: product.imageUrls.map((url) => ({ tag: 'image', attrs: {}, content: [textNode('url', url)] }))
+        });
+    }
+    if (product.price !== undefined && Number.isFinite(product.price)) {
+        content.push(textNode('price', String(Math.trunc(product.price))));
+    }
+    if (product.currency !== undefined) {
+        content.push(textNode('currency', product.currency));
+    }
+    if (product.url !== undefined) {
+        content.push(textNode('url', product.url));
+    }
+    return {
+        tag: 'product',
+        attrs: product.isHidden !== undefined ? { is_hidden: String(product.isHidden) } : {},
+        content
+    };
+};
+class BusinessService {
+    bus;
+    name = 'business';
+    iq;
+    constructor(port, bus) {
+        this.bus = bus;
+        this.iq = new iq_js_1.IqClient(port);
+    }
+    start() { }
+    dispose() { }
+    async getCatalog(jid, limit, cursor) {
+        const params = [textNode('limit', String((0, iq_js_1.sanitizeLimit)(limit, 10, 100))), textNode('width', '100'), textNode('height', '100')];
+        if (cursor) {
+            params.push(textNode('after', cursor));
+        }
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz:catalog',
+            type: 'get',
+            child: { tag: 'product_catalog', attrs: { jid, allow_shop_source: 'true' }, content: params }
+        });
+        const catalogNode = (0, iq_js_1.childOf)(result, 'product_catalog');
+        if (!catalogNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'catalog response carried no product_catalog node', {});
+        }
+        const paging = (0, iq_js_1.childOf)(catalogNode, 'paging');
+        const out = {
+            products: parseProductList((0, iq_js_1.childrenNamed)(catalogNode, 'product'))
+        };
+        const nextCursor = paging ? (0, iq_js_1.childText)(paging, 'after') : undefined;
+        if (nextCursor !== undefined) {
+            out.nextPageCursor = nextCursor;
+        }
+        return out;
+    }
+    async getCollections(jid, limit) {
+        const size = (0, iq_js_1.sanitizeLimit)(limit, 51, 200);
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz:catalog',
+            type: 'get',
+            extraAttrs: { smax_id: '35' },
+            child: {
+                tag: 'collections',
+                attrs: { biz_jid: jid },
+                content: [textNode('collection_limit', String(size)), textNode('item_limit', String(size)), textNode('width', '100'), textNode('height', '100')]
+            }
+        });
+        const collectionsNode = (0, iq_js_1.childOf)(result, 'collections');
+        if (!collectionsNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'collections response carried no collections node', {});
+        }
+        return {
+            collections: (0, iq_js_1.childrenNamed)(collectionsNode, 'collection').map((entry) => ({
+                id: (0, iq_js_1.childText)(entry, 'id') ?? '',
+                name: (0, iq_js_1.childText)(entry, 'name') ?? '',
+                products: parseProductList((0, iq_js_1.childrenNamed)(entry, 'product'))
+            }))
+        };
+    }
+    async createProduct(product) {
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz:catalog',
+            type: 'set',
+            child: {
+                tag: 'product_catalog_add',
+                attrs: { v: '1' },
+                content: [toProductNode(undefined, { ...product, isHidden: product.isHidden ?? false }), textNode('width', '100'), textNode('height', '100')]
+            }
+        });
+        const productNode = (0, iq_js_1.childOf)((0, iq_js_1.childOf)(result, 'product_catalog_add'), 'product');
+        if (!productNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'product create response carried no product node', {});
+        }
+        return parseProductNode(productNode);
+    }
+    async updateProduct(productId, product) {
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz:catalog',
+            type: 'set',
+            child: {
+                tag: 'product_catalog_edit',
+                attrs: { v: '1' },
+                content: [toProductNode(productId, product), textNode('width', '100'), textNode('height', '100')]
+            }
+        });
+        const productNode = (0, iq_js_1.childOf)((0, iq_js_1.childOf)(result, 'product_catalog_edit'), 'product');
+        if (!productNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'product update response carried no product node', {});
+        }
+        return parseProductNode(productNode);
+    }
+    async deleteProduct(productIds) {
+        // One delete stanza carries at most MAX_PRODUCTS_PER_DELETE ids:
+        // send a larger list as successive stanzas and sum the per-batch
+        // counts, so no requested id is silently dropped. A later batch
+        // that fails rejects — partial success is never dressed up as a
+        // full one.
+        let deleted = 0;
+        for (let offset = 0; offset < productIds.length; offset += MAX_PRODUCTS_PER_DELETE) {
+            const batch = productIds.slice(offset, offset + MAX_PRODUCTS_PER_DELETE);
+            const result = await this.iq.queryIq({
+                to: iq_js_1.SERVER_JID,
+                xmlns: 'w:biz:catalog',
+                type: 'set',
+                child: {
+                    tag: 'product_catalog_delete',
+                    attrs: { v: '1' },
+                    content: batch.map((id) => ({ tag: 'product', attrs: {}, content: [textNode('id', id)] }))
+                }
+            });
+            const deleteNode = (0, iq_js_1.childOf)(result, 'product_catalog_delete');
+            if (!deleteNode) {
+                throw new errors_js_1.KernelError('service/invalid-response', 'product delete response carried no product_catalog_delete node', {});
+            }
+            deleted += (0, iq_js_1.sanitizeInt)(deleteNode.attrs?.deleted_count, 0);
+        }
+        return { deleted };
+    }
+    async getOrderDetails(orderId, token) {
+        const result = await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'fb:thrift_iq',
+            type: 'get',
+            extraAttrs: { smax_id: '5' },
+            child: {
+                tag: 'order',
+                attrs: { op: 'get', id: orderId },
+                content: [
+                    {
+                        tag: 'image_dimensions',
+                        attrs: {},
+                        content: [textNode('width', '100'), textNode('height', '100')]
+                    },
+                    textNode('token', token ?? '')
+                ]
+            }
+        });
+        const orderNode = (0, iq_js_1.childOf)(result, 'order');
+        if (!orderNode) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'order details response carried no order node', {});
+        }
+        const priceNode = (0, iq_js_1.childOf)(orderNode, 'price');
+        const price = { total: (0, iq_js_1.sanitizeInt)((0, iq_js_1.childText)(priceNode, 'total'), 0) };
+        const currency = (0, iq_js_1.childText)(priceNode, 'currency');
+        if (currency !== undefined) {
+            price.currency = currency;
+        }
+        const products = (0, iq_js_1.childrenNamed)(orderNode, 'product').map((entry) => {
+            const item = { id: (0, iq_js_1.childText)(entry, 'id') ?? '' };
+            const name = (0, iq_js_1.childText)(entry, 'name');
+            if (name !== undefined) {
+                item.name = name;
+            }
+            const imageUrl = (0, iq_js_1.childText)((0, iq_js_1.childOf)(entry, 'image'), 'url');
+            if (imageUrl !== undefined) {
+                item.imageUrl = imageUrl;
+            }
+            const itemPrice = (0, iq_js_1.childText)(entry, 'price');
+            if (itemPrice !== undefined) {
+                item.price = (0, iq_js_1.sanitizeInt)(itemPrice, 0);
+            }
+            const itemCurrency = (0, iq_js_1.childText)(entry, 'currency');
+            if (itemCurrency !== undefined) {
+                item.currency = itemCurrency;
+            }
+            const quantity = (0, iq_js_1.childText)(entry, 'quantity');
+            if (quantity !== undefined) {
+                item.quantity = (0, iq_js_1.sanitizeInt)(quantity, 0);
+            }
+            return item;
+        });
+        return { price, products };
+    }
+    /**
+     * Cover photo update. The caller supplies a ready-to-use directPath
+     * (or upload id) so this service does not depend on the media
+     * upload pipeline; the stanza is the recorded 'w:biz' delta shape.
+     */
+    async updateCoverPhoto(jid, directPath) {
+        void jid;
+        await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz',
+            type: 'set',
+            child: {
+                tag: 'business_profile',
+                attrs: { v: '3', mutation_type: 'delta' },
+                content: [{ tag: 'cover_photo', attrs: { id: directPath, op: 'update' } }]
+            }
+        });
+    }
+    async removeCoverPhoto(jid, photoId) {
+        void jid;
+        await this.iq.queryIq({
+            to: iq_js_1.SERVER_JID,
+            xmlns: 'w:biz',
+            type: 'set',
+            child: {
+                tag: 'business_profile',
+                attrs: { v: '3', mutation_type: 'delta' },
+                content: [{ tag: 'cover_photo', attrs: { op: 'delete', id: photoId } }]
+            }
+        });
+        this.bus?.emit('settings.update', { coverPhoto: 'removed' });
+    }
+}
+exports.BusinessService = BusinessService;
+//# sourceMappingURL=business.js.map

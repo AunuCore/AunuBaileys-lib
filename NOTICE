@@ -1,0 +1,44 @@
+NOTICE — third-party components actually used by this package
+==============================================================
+
+This package is an original work of AunuCore, licensed under the
+GNU Affero General Public License v3.0 (see LICENSE). It was written
+clean-room from a protocol specification; it contains no code copied
+from any other WhatsApp client implementation.
+
+Runtime dependencies
+--------------------
+- ws (MIT License) — WebSocket client used behind the replaceable
+  transport interface in src/kernel/transport.
+- libsignal 6.0.0 (GPL-3.0 License) — signal-protocol engine
+  (identity keys, pre-keys, X3DH session setup and the 1:1 double
+  ratchet) used as the runtime signal engine behind the
+  SignalProvider interface in src/signal. GPL-3.0 is compatible
+  with this package's AGPL-3.0 license. The group sender-key part
+  of the provider contract is implemented in src/signal itself on
+  top of this engine's curve/crypto primitives, because the engine
+  package ships no group API.
+
+Platform built-ins (no third-party code)
+----------------------------------------
+- Node.js >= 20 standard library: node:crypto provides X25519 key
+  agreement, Ed25519 signatures, AES-256-GCM, SHA-256 and HKDF;
+  node:zlib provides stanza compression support. The signal engine
+  itself is the libsignal dependency listed above, connected behind
+  the SignalProvider interface in src/signal.
+
+Development-only tooling (not shipped in the built package)
+-----------------------------------------------------------
+- TypeScript (Apache License 2.0) — compiler; the dual ESM + CommonJS
+  build is produced by two tsc configurations plus a small postbuild
+  script, no bundler.
+- @types/node, @types/ws (MIT License) — type definitions.
+
+Protocol facts
+--------------
+Wire-format constants (token dictionaries, handshake parameters,
+framing) are documented protocol facts recorded in spec/ — notably
+spec/wire-codec.md, spec/noise-session.md and
+spec/protocol-strings-audit.md. Facts are not code and carry no
+third-party copyright; the audit document lists every retained
+wire string with its protocol justification.

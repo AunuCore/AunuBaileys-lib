@@ -1,0 +1,94 @@
+// Interop identifier helpers (pure, local — no wire I/O).
+//
+// The interop JID string form is a recorded wire fact: the binary
+// codec's INTEROP_JID form (spec/wire-codec.md section 9.4) carries
+// user, device (uint16), integrator (uint16) and an optional server,
+// and this tree's decoder materialises it as the string
+// `<integrator>-<user>[:<device>]@<server>`, deriving the server as
+// 'interop' when none is readable (see also the 'interop' domain entry
+// in spec/protocol-strings-audit.md). Parsing that string form back is
+// therefore deterministic and needs no protocol guesswork.
+//
+// The check is structural: it validates the recorded string shape and
+// the uint16 ranges of the integrator and device fields. It does not
+// claim the address is reachable or that an interop session exists —
+// every other interop operation stays unsupported (see
+// unsupported.ts), because no query id or payload shape for them is
+// recorded.
+
+import { parseJid } from '../kernel/codec/jid.js'
+
+/** Server derived for an interop JID whose wire form carries none (wire fact). */
+export const INTEROP_DEFAULT_SERVER = 'interop'
+
+export interface ParsedInteropJid {
+	/** Integrator index, a uint16 on the wire. */
+	integrator: number
+	user: string
+	server: string
+	/** Device index (uint16 on the wire), present only when the string form carries one. */
+	device?: number
+}
+
+const UINT16_MAX = 0xffff
+
+const parseUint16 = (text: string): number | undefined => {
+	if (!/^\d+$/.test(text)) {
+		return undefined
+	}
+
+	const value = Number(text)
+	return Number.isSafeInteger(value) && value <= UINT16_MAX ? value : undefined
+}
+
+/**
+ * Parse the recorded interop JID string form. Returns undefined when
+ * the value does not match it — a plain JID, a missing integrator
+ * prefix, or an out-of-range integrator/device all land here.
+ */
+export const parseInteropJid = (value: unknown): ParsedInteropJid | undefined => {
+	if (typeof value !== 'string' || value.length === 0) {
+		return undefined
+	}
+
+	const dash = value.indexOf('-')
+	if (dash <= 0) {
+		return undefined
+	}
+
+	const integrator = parseUint16(value.slice(0, dash))
+	if (integrator === undefined) {
+		return undefined
+	}
+
+	const parsed = parseJid(value.slice(dash + 1))
+	if (!parsed || parsed.user.length === 0) {
+		return undefined
+	}
+
+	if (parsed.device !== undefined && parsed.device > UINT16_MAX) {
+		return undefined
+	}
+
+	const out: ParsedInteropJid = { integrator, user: parsed.user, server: parsed.server }
+	if (parsed.device !== undefined) {
+		out.device = parsed.device
+	}
+
+	return out
+}
+
+/** True when the value matches the recorded interop JID string form. */
+export const isInteropJid = (value: unknown): boolean => {
+	return parseInteropJid(value) !== undefined
+}
+
+export interface InteropHelpers {
+	isInteropJid: typeof isInteropJid
+	parseInteropJid: typeof parseInteropJid
+}
+
+/** Build the interop helper surface (the implemented part of the interop family). */
+export const createInteropHelpers = (): InteropHelpers => {
+	return { isInteropJid, parseInteropJid }
+}
