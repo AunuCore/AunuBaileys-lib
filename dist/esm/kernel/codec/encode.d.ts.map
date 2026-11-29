@@ -1,1 +1,1 @@
-{"version":3,"file":"encode.d.ts","sourceRoot":"","sources":["../../../../src/kernel/codec/encode.ts"],"names":[],"mappings":"AAWA,OAAO,KAAK,EAAE,UAAU,EAAE,MAAM,WAAW,CAAA;AA6O3C,oEAAoE;AACpE,eAAO,MAAM,UAAU,GAAI,MAAM,UAAU,KAAG,UAK7C,CAAA"}
+{"version":3,"file":"encode.d.ts","sourceRoot":"","sources":["../../../../src/kernel/codec/encode.ts"],"names":[],"mappings":"AAWA,OAAO,KAAK,EAAE,UAAU,EAAE,MAAM,WAAW,CAAA;AAkP3C,oEAAoE;AACpE,eAAO,MAAM,UAAU,GAAI,MAAM,UAAU,KAAG,UAK7C,CAAA"}

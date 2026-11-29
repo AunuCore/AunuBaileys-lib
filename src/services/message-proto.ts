@@ -33,6 +33,9 @@ const MAX_CONTENT_DEPTH = 32
 /** Cap on text sub-messages inside one rich response shape: the collection is caller-built, so it gets an explicit bound like every other collection in the tree. */
 const MAX_RICH_SUBMESSAGES = 64
 
+/** Cap on poll options in the shared encoder (HB-583): the option list is caller-built, so it gets the same explicit bound as the other caller-built collections in this tree (MAX_RICH_* = 64). Without it a 5,000-option poll encoded into a ~389 KB proto with no gate at all (invariant A). */
+const MAX_POLL_OPTIONS = 64
+
 const checkDepth = (depth: number): void => {
 	if (depth > MAX_CONTENT_DEPTH) {
 		fail('depth-exceeded', `content nesting exceeds the ${MAX_CONTENT_DEPTH}-level safety cap`)
@@ -180,12 +183,41 @@ export interface MessageKeyInput {
 	participant?: string
 }
 
+/**
+ * Channel-forward attribution carried on a content's context
+ * (D-1501-A, recorded fact): the channel JID and name, the channel
+ * message's server id and the forwarding score (both defaulting to 1
+ * at the surface that normalises this shape), plus the optional
+ * content-type and accessibility labels. The field NAMES and their
+ * context placement are recorded; the context field number for the
+ * sub-message is recorded nowhere, so the byte encoder refuses this
+ * facet by name instead of inventing a number (see buildContextInfo).
+ */
+export interface ForwardedNewsletterInfo {
+	newsletterJid: string
+	newsletterName: string
+	serverMessageId?: number
+	contentType?: string
+	accessibilityText?: string
+	forwardingScore?: number
+}
+
 interface Contextual {
 	mentions?: string[]
 	quoted?: QuotedRef
+	forwardedNewsletter?: ForwardedNewsletterInfo
 }
 
 export interface MediaInput extends Contextual {
+	/**
+	 * Media spoiler mark (D-1506-A, recorded fact): on the wire this
+	 * travels as the context flag `isSpoiler` of the media message,
+	 * not as a wrapper message. The context field number for that
+	 * flag is recorded nowhere, so the byte encoder refuses the facet
+	 * by name instead of inventing a number (see buildContextInfo);
+	 * the object-level surface lives in content.ts / media-inspect.ts.
+	 */
+	spoiler?: boolean
 	url: string
 	mimetype: string
 	fileSha256: Uint8Array
@@ -349,6 +381,134 @@ export interface AiRichInput extends Contextual {
 	additionalTexts?: string[]
 }
 
+/**
+ * Bot capability names and their recorded wire values, offered on the
+ * rich tag card's bot metadata. A caller may use a name or the raw
+ * number; an unknown NAME is rejected at build, never silently
+ * dropped. Wire fact — the recorded capability enum.
+ */
+export const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>> = {
+	UNKNOWN: 0,
+	PROGRESS_INDICATOR: 1,
+	RICH_RESPONSE_HEADING: 2,
+	RICH_RESPONSE_NESTED_LIST: 3,
+	AI_MEMORY: 4,
+	RICH_RESPONSE_THREAD_SURFING: 5,
+	RICH_RESPONSE_TABLE: 6,
+	RICH_RESPONSE_CODE: 7,
+	RICH_RESPONSE_STRUCTURED_RESPONSE: 8,
+	RICH_RESPONSE_INLINE_IMAGE: 9,
+	WA_IG_1P_PLUGIN_RANKING_CONTROL: 10,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_1: 11,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_2: 12,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_3: 13,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_4: 14,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_5: 15,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_6: 16,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_7: 17,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_8: 18,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_9: 19,
+	WA_IG_1P_PLUGIN_RANKING_UPDATE_10: 20,
+	RICH_RESPONSE_SUB_HEADING: 21,
+	RICH_RESPONSE_GRID_IMAGE: 22,
+	AI_STUDIO_UGC_MEMORY: 23,
+	RICH_RESPONSE_LATEX: 24,
+	RICH_RESPONSE_MAPS: 25,
+	RICH_RESPONSE_INLINE_REELS: 26,
+	AGENTIC_PLANNING: 27,
+	ACCOUNT_LINKING: 28,
+	STREAMING_DISAGGREGATION: 29,
+	RICH_RESPONSE_GRID_IMAGE_3P: 30,
+	RICH_RESPONSE_LATEX_INLINE: 31,
+	QUERY_PLAN: 32,
+	PROACTIVE_MESSAGE: 33,
+	RICH_RESPONSE_UNIFIED_RESPONSE: 34,
+	PROMOTION_MESSAGE: 35,
+	SIMPLIFIED_PROFILE_PAGE: 36,
+	RICH_RESPONSE_SOURCES_IN_MESSAGE: 37,
+	RICH_RESPONSE_SIDE_BY_SIDE_SURVEY: 38,
+	RICH_RESPONSE_UNIFIED_TEXT_COMPONENT: 39,
+	AI_SHARED_MEMORY: 40,
+	RICH_RESPONSE_UNIFIED_SOURCES: 41,
+	RICH_RESPONSE_UNIFIED_DOMAIN_CITATIONS: 42,
+	RICH_RESPONSE_UR_INLINE_REELS_ENABLED: 43,
+	RICH_RESPONSE_UR_MEDIA_GRID_ENABLED: 44,
+	RICH_RESPONSE_UR_TIMESTAMP_PLACEHOLDER: 45,
+	RICH_RESPONSE_IN_APP_SURVEY: 46,
+	AI_RESPONSE_MODEL_BRANDING: 47,
+	SESSION_TRANSPARENCY_SYSTEM_MESSAGE: 48,
+	RICH_RESPONSE_UR_REASONING: 49,
+	RICH_RESPONSE_UR_ZEITGEIST_CITATIONS: 50,
+	RICH_RESPONSE_UR_ZEITGEIST_CAROUSEL: 51,
+	AI_IMAGINE_LOADING_INDICATOR: 52,
+	RICH_RESPONSE_UR_IMAGINE: 53,
+	AI_IMAGINE_UR_TO_NATIVE_LOADING_INDICATOR: 54,
+	RICH_RESPONSE_UR_BLOKS_ENABLED: 55,
+	RICH_RESPONSE_INLINE_LINKS_ENABLED: 56,
+	RICH_RESPONSE_UR_IMAGINE_VIDEO: 57,
+	JSON_PATCH_STREAMING: 58,
+	AI_TAB_FORCE_CLIPPY: 59,
+	UNIFIED_RESPONSE_EMBEDDED_SCREENS: 60,
+	AI_SUBSCRIPTION_ENABLED: 61,
+	UNIFIED_RESPONSE_AI_CONTENT_SEARCH_ENABLED: 62,
+	UNIFIED_RESPONSE_MARKDOWN_LINKS_ENABLED: 63,
+	AI_RICH_RESPONSE_MAPS_V2_ENABLED: 64,
+	AI_SUBSCRIPTION_METERING_ENABLED: 65,
+	RICH_RESPONSE_SPORTS_WIDGET_ENABLED: 66,
+	AI_RICH_RESPONSE_ARTIFACTS_ENABLED: 67,
+	AI_RICH_RESPONSE_EMAIL_CALENDAR_ENABLED: 68,
+	AI_RICH_RESPONSE_REMINDERS_ENABLED: 69,
+	AI_STOP_GENERATION_ENABLED: 70,
+	AI_RICH_RESPONSE_3P_LINKING_CARD_ENABLED: 71,
+	HATCH_NOTIFICATION_METADATA_EVENT_ENABLED: 72,
+	AI_SUGGESTED_REPLIES_ENABLED: 73,
+	RICH_RESPONSE_IN_APP_SURVEY_BLOKS: 74,
+	RICH_RESPONSE_IMAGE_SOURCE_ATTRIBUTION: 75,
+	HATCH_CONNECTOR_ACTION_CARD_ENABLED: 76,
+	HATCH_SECURE_CREDENTIAL_CARD_ENABLED: 77,
+	HATCH_BROWSER_TASK_CARD_ENABLED: 78,
+	HATCH_ARTIFACT_CARD_ENABLED: 79,
+	AI_STUDY_CENTER_ENABLED: 80,
+	AI_MUSE_JARVIS_SCHEMA_ENABLED: 81,
+	AI_STUDY_QUIZ_ENABLED: 82,
+	HATCH_CVM_ENABLED: 83,
+	RICH_RESPONSE_SOCIAL_ENTITY_PREFETCH_SCHEDULER_ENABLED: 84,
+	AI_MUSE_JARVIS_EXTENDED_CARDS_ENABLED: 85,
+	AI_INTERJECTIONS_ENABLED: 86,
+	AI_RICH_RESPONSE_READ_ALOUD_ENABLED: 87,
+	AI_RICH_RESPONSE_ITEM_LISTS_ENABLED: 88,
+	RICH_RESPONSE_SIDE_BY_SIDE_BUFFER_BOTH: 89,
+	AI_MUSE_JARVIS_ENVELOPE_GZIP_ENABLED: 90
+}
+
+export interface RichTagCardSubmessage {
+	/** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */
+	messageType?: number
+	messageText?: string
+}
+
+/**
+ * Rich tag card (HB-604): a rich response tagged as coming from a
+ * named AI model. The envelope is a bot-forwarded wrapper (message
+ * field 104) around a rich response (field 97) whose context info
+ * carries the forward stamp (score 1, forwarded, the bot JID, forward
+ * origin META_AI), while the tag itself — model name override,
+ * invoker, capabilities — rides in the message context info's bot
+ * metadata (field 35 / 7) of the OUTER message. The kind is
+ * address-agnostic by recorded evidence: it is NOT a PN-only kind.
+ */
+export interface RichTagCardInput {
+	/** Convenience primary text; becomes the single text sub-message when `submessages` is absent. */
+	text?: string
+	submessages?: RichTagCardSubmessage[]
+	modelNameOverride?: string
+	invokerJid?: string
+	/** Capability names from BOT_CAPABILITY_TYPES or their recorded numbers; normalized to numbers at build and on parse. */
+	caps?: (string | number)[]
+	/** Bot JID stamped into the inner forward info; defaults to the recorded bot address. */
+	botJid?: string
+}
+
 export interface ForwardInput {
 	content: ContentInput
 	score?: number
@@ -448,6 +608,7 @@ export type ContentInput =
 	| { pin: PinInput }
 	| { product: ProductInput }
 	| { aiRichResponse: AiRichInput }
+	| { richTagCard: RichTagCardInput }
 	| { sharePhoneNumber: true }
 	| { requestPhoneNumber: true }
 	| { forward: ForwardInput }
@@ -489,6 +650,7 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'pin',
 	'product',
 	'aiRichResponse',
+	'richTagCard',
 	'sharePhoneNumber',
 	'requestPhoneNumber',
 	'forward',
@@ -610,9 +772,59 @@ interface ContextPatch {
 	quoted?: QuotedRef
 	isForwarded?: boolean
 	forwardingScore?: number
+	forwardedNewsletter?: ForwardedNewsletterInfo
+	isSpoiler?: boolean
+}
+
+const validateForwardedNewsletter = (value: unknown): ForwardedNewsletterInfo => {
+	const info = reqRecord(value, 'forwardedNewsletter')
+	const jid = info['newsletterJid']
+	const name = info['newsletterName']
+	if (typeof jid !== 'string' || jid.length === 0 || typeof name !== 'string' || name.length === 0) {
+		fail('invalid-forwarded-newsletter', 'forwardedNewsletter needs non-empty newsletterJid and newsletterName strings')
+	}
+
+	const result: ForwardedNewsletterInfo = { newsletterJid: jid as string, newsletterName: name as string }
+	const serverMessageId = optCount(info['serverMessageId'], 'forwardedNewsletter.serverMessageId')
+	if (serverMessageId !== undefined) {
+		result.serverMessageId = serverMessageId
+	}
+
+	const contentType = optString(info['contentType'], 'forwardedNewsletter.contentType')
+	if (contentType !== undefined) {
+		result.contentType = contentType
+	}
+
+	const accessibilityText = optString(info['accessibilityText'], 'forwardedNewsletter.accessibilityText')
+	if (accessibilityText !== undefined) {
+		result.accessibilityText = accessibilityText
+	}
+
+	const forwardingScore = optCount(info['forwardingScore'], 'forwardedNewsletter.forwardingScore')
+	if (forwardingScore !== undefined) {
+		result.forwardingScore = forwardingScore
+	}
+
+	return result
 }
 
 const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefined => {
+	// Two recorded context facets carry field NAMES but no recorded
+	// field NUMBER anywhere in the tree's sources. Encoding either
+	// would mean inventing wire bytes, and dropping either silently
+	// would hide a caller-requested facet — so both refuse by name
+	// until a number is recorded (catalog entries D-1501-A / D-1506-A).
+	if (patch.forwardedNewsletter !== undefined) {
+		fail(
+			'forwarded-newsletter-wire-unrecorded',
+			'the context field number for the forwarded-channel attribution is not recorded; refusing to invent it'
+		)
+	}
+
+	if (patch.isSpoiler === true) {
+		fail('spoiler-wire-unrecorded', 'the context field number for the media spoiler flag is not recorded; refusing to invent it')
+	}
+
 	const writer = new ProtoWriter()
 	let any = false
 	if (patch.quoted !== undefined) {
@@ -657,6 +869,21 @@ const contextPatchOf = (input: Contextual, extra?: ContextPatch): ContextPatch =
 
 	if ((input as Record<string, unknown>)['quoted'] !== undefined) {
 		patch.quoted = validateQuoted((input as Record<string, unknown>)['quoted'])
+	}
+
+	if ((input as Record<string, unknown>)['forwardedNewsletter'] !== undefined) {
+		patch.forwardedNewsletter = validateForwardedNewsletter((input as Record<string, unknown>)['forwardedNewsletter'])
+	}
+
+	const spoiler = (input as Record<string, unknown>)['spoiler']
+	if (spoiler !== undefined) {
+		if (typeof spoiler !== 'boolean') {
+			fail('invalid-spoiler', 'spoiler must be a boolean when present')
+		}
+
+		if (spoiler === true) {
+			patch.isSpoiler = true
+		}
 	}
 
 	return patch
@@ -718,6 +945,209 @@ const applyContext = <T extends Contextual>(target: T, patch: ContextPatch): T =
 	}
 
 	return target
+}
+
+// ---- rich tag card (HB-604) ---------------------------------------------------
+
+/** Local guard: a card never carries more capabilities than this. */
+const MAX_RICH_TAG_CARD_CAPS = 64
+/** Recorded default bot address stamped into the card's forward info. */
+const RICH_TAG_CARD_DEFAULT_BOT_JID = '0@bot'
+
+interface NormalizedRichTagCard {
+	submessages: { messageType: number; messageText?: string }[]
+	botJid: string
+	modelNameOverride?: string
+	invokerJid?: string
+	caps?: number[]
+}
+
+const normalizeRichTagCardCap = (cap: unknown, index: number): number => {
+	if (typeof cap === 'number') {
+		if (!Number.isInteger(cap) || cap < 0 || cap > 0x7fffffff) {
+			fail('invalid-rich-tag-card', `richTagCard.caps[${index}] must be a non-negative integer within the enum range`, { index })
+		}
+
+		return cap as number
+	}
+
+	if (typeof cap === 'string' && Object.prototype.hasOwnProperty.call(BOT_CAPABILITY_TYPES, cap)) {
+		return BOT_CAPABILITY_TYPES[cap as string] as number
+	}
+
+	// An unknown capability name is a build error, never a silent drop.
+	return fail('invalid-rich-tag-card', `richTagCard.caps[${index}] is not a recorded bot capability name or number`, { index })
+}
+
+const validateRichTagCardInput = (value: unknown): NormalizedRichTagCard => {
+	const record = reqRecord(value, 'richTagCard')
+	const subsRaw = record['submessages']
+	let submessages: { messageType: number; messageText?: string }[]
+	if (Array.isArray(subsRaw) && subsRaw.length > 0) {
+		submessages = subsRaw.map((entry, index) => {
+			const sub = reqRecord(entry, `richTagCard.submessages[${index}]`)
+			const typeRaw = sub['messageType']
+			const textRaw = sub['messageText']
+			if (typeRaw !== undefined && (!Number.isInteger(typeRaw) || (typeRaw as number) < 0)) {
+				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}].messageType must be a non-negative integer`, { index })
+			}
+
+			if (textRaw !== undefined && typeof textRaw !== 'string') {
+				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}].messageText must be a string`, { index })
+			}
+
+			if (typeRaw === undefined && textRaw === undefined) {
+				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}] carries neither a type nor a text`, { index })
+			}
+
+			const normalized: { messageType: number; messageText?: string } = { messageType: (typeRaw as number | undefined) ?? 2 }
+			if (textRaw !== undefined) {
+				normalized.messageText = textRaw as string
+			}
+
+			return normalized
+		})
+	} else {
+		const text = record['text']
+		if (typeof text !== 'string' || text.length === 0) {
+			fail('invalid-rich-tag-card', 'richTagCard needs a non-empty text or a non-empty submessages array')
+		}
+
+		submessages = [{ messageType: 2, messageText: text as string }]
+	}
+
+	if (submessages.length > MAX_RICH_SUBMESSAGES) {
+		fail('invalid-rich-tag-card', `richTagCard carries at most ${MAX_RICH_SUBMESSAGES} sub-messages, got ${submessages.length}`, {
+			count: submessages.length
+		})
+	}
+
+	const normalized: NormalizedRichTagCard = { submessages, botJid: RICH_TAG_CARD_DEFAULT_BOT_JID }
+	const modelNameOverride = record['modelNameOverride']
+	if (modelNameOverride !== undefined) {
+		if (typeof modelNameOverride !== 'string' || modelNameOverride.length === 0) {
+			fail('invalid-rich-tag-card', 'richTagCard.modelNameOverride must be a non-empty string')
+		}
+
+		normalized.modelNameOverride = modelNameOverride as string
+	}
+
+	const invokerJid = record['invokerJid']
+	if (invokerJid !== undefined) {
+		if (typeof invokerJid !== 'string' || !invokerJid.includes('@')) {
+			fail('invalid-rich-tag-card', 'richTagCard.invokerJid must be an address string')
+		}
+
+		normalized.invokerJid = invokerJid as string
+	}
+
+	const capsRaw: unknown = record['caps']
+	if (capsRaw !== undefined) {
+		if (!Array.isArray(capsRaw)) {
+			fail('invalid-rich-tag-card', 'richTagCard.caps must be an array of capability names or numbers')
+		}
+
+		const capsList = capsRaw as unknown[]
+		if (capsList.length > MAX_RICH_TAG_CARD_CAPS) {
+			fail('invalid-rich-tag-card', `richTagCard.caps carries at most ${MAX_RICH_TAG_CARD_CAPS} entries, got ${capsList.length}`, {
+				count: capsList.length
+			})
+		}
+
+		normalized.caps = capsList.map((cap, index) => normalizeRichTagCardCap(cap, index))
+	}
+
+	const botJid = record['botJid']
+	if (botJid !== undefined) {
+		if (typeof botJid !== 'string' || !botJid.includes('@')) {
+			fail('invalid-rich-tag-card', 'richTagCard.botJid must be an address string')
+		}
+
+		normalized.botJid = botJid as string
+	}
+
+	return normalized
+}
+
+/**
+ * The card's bot metadata (message context info field 7): invoker
+ * (field 5), model metadata (field 10, name override at field 3), and
+ * capability metadata (field 13, capabilities packed at field 1 —
+ * the packed form is what the recorded encoder emits). Empty when the
+ * card carries no tag fields; the caller still writes the field,
+ * because the envelope always carries a bot metadata entry.
+ */
+const buildBotMetadataBytes = (card: NormalizedRichTagCard): Uint8Array => {
+	const writer = new ProtoWriter()
+	if (card.invokerJid !== undefined) {
+		writer.stringField(5, card.invokerJid)
+	}
+
+	if (card.modelNameOverride !== undefined) {
+		writer.bytesField(10, new ProtoWriter().stringField(3, card.modelNameOverride).finish())
+	}
+
+	if (card.caps !== undefined) {
+		const packed = joinBytes(card.caps.map((cap) => varintChunk(cap)))
+		writer.bytesField(13, new ProtoWriter().bytesField(1, packed).finish())
+	}
+
+	return writer.finish()
+}
+
+/** Parse the card's bot metadata back into tag fields (capabilities return as numbers). */
+const parseBotMetadata = (bytes: Uint8Array): Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps'> => {
+	const fields = readProtoFields(bytes)
+	const parsed: Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps'> = {}
+	const invokerJid = fString(fields, 5)
+	if (invokerJid !== undefined) {
+		parsed.invokerJid = invokerJid
+	}
+
+	const modelBytes = fBytes(fields, 10)
+	if (modelBytes !== undefined) {
+		const modelNameOverride = fString(readProtoFields(modelBytes), 3)
+		if (modelNameOverride !== undefined) {
+			parsed.modelNameOverride = modelNameOverride
+		}
+	}
+
+	const capabilityBytes = fBytes(fields, 13)
+	if (capabilityBytes !== undefined) {
+		const caps: number[] = []
+		for (const entry of readProtoFields(capabilityBytes)) {
+			if (entry.field !== 1) {
+				continue
+			}
+
+			if (entry.varint !== undefined) {
+				caps.push(Number(entry.varint))
+			} else if (entry.bytes !== undefined) {
+				// Packed varints: decode the byte stream value by value.
+				let offset = 0
+				while (offset < entry.bytes.length) {
+					let value = 0
+					let shift = 0
+					while (offset < entry.bytes.length) {
+						const byte = entry.bytes[offset] as number
+						offset += 1
+						value |= (byte & 0x7f) << shift
+						if ((byte & 0x80) === 0) {
+							break
+						}
+
+						shift += 7
+					}
+
+					caps.push(value)
+				}
+			}
+		}
+
+		parsed.caps = caps
+	}
+
+	return parsed
 }
 
 const buildMessageKey = (value: unknown, what: string): Uint8Array => {
@@ -1126,6 +1556,12 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				fail('invalid-poll-options', 'pollCreation.options must be a non-empty array of option names')
 			}
 
+			if ((optionsRaw as unknown[]).length > MAX_POLL_OPTIONS) {
+				fail('invalid-poll-options', `pollCreation.options carries at most ${MAX_POLL_OPTIONS} options, got ${(optionsRaw as unknown[]).length}`, {
+					count: (optionsRaw as unknown[]).length
+				})
+			}
+
 			const options: string[] = []
 			for (const entry of optionsRaw as unknown[]) {
 				if (typeof entry !== 'string' || entry.length === 0) {
@@ -1512,6 +1948,30 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 			withContext(inner, 4, input, forwardPatch, depth)
 			writer.bytesField(97, inner.finish())
+			return writer.finish()
+		}
+		case 'richTagCard': {
+			const card = validateRichTagCardInput((content as { richTagCard: RichTagCardInput }).richTagCard)
+			const rich = new ProtoWriter().varintField(1, 1)
+			for (const sub of card.submessages) {
+				const subWriter = new ProtoWriter().varintField(1, sub.messageType)
+				if (sub.messageText !== undefined) {
+					subWriter.stringField(3, sub.messageText)
+				}
+
+				rich.bytesField(2, subWriter.finish())
+			}
+
+			// The recorded forward stamp: score 1, forwarded, the bot
+			// JID, and the META_AI forward origin (enum value 4).
+			const context = new ProtoWriter()
+				.varintField(21, 1)
+				.boolField(22, true)
+				.bytesField(56, new ProtoWriter().stringField(2, card.botJid).finish())
+				.varintField(67, 4)
+			rich.bytesField(4, context.finish())
+			const innerMessage = new ProtoWriter().bytesField(97, rich.finish()).finish()
+			writer.bytesField(104, new ProtoWriter().bytesField(1, innerMessage).finish())
 			return writer.finish()
 		}
 		case 'sharePhoneNumber': {
@@ -1922,13 +2382,18 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 		reqBytes(secret, 'messageSecret', 32)
 	}
 
-	if (secret !== undefined || options.aiLabel === true) {
+	const richTagCard = (content as { richTagCard?: RichTagCardInput }).richTagCard
+	if (secret !== undefined || options.aiLabel === true || richTagCard !== undefined) {
 		const contextInfo = new ProtoWriter()
 		if (secret !== undefined) {
 			contextInfo.bytesField(3, secret)
 		}
 
-		if (options.aiLabel === true) {
+		if (richTagCard !== undefined) {
+			// The card's envelope always carries its bot metadata at
+			// field 7 — the real tag, not the label's empty marker.
+			contextInfo.bytesField(7, buildBotMetadataBytes(validateRichTagCardInput(richTagCard)))
+		} else if (options.aiLabel === true) {
 			// An empty bot-metadata sub-message is the label's presence marker.
 			contextInfo.bytesField(7, new ProtoWriter().finish())
 		}
@@ -2858,6 +3323,52 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		return result
 	}
 
+	const botForwarded = present(104)
+	if (botForwarded !== undefined) {
+		const innerMessage = fBytes(readProtoFields(botForwarded), 1)
+		const richBytes = innerMessage !== undefined ? fBytes(readProtoFields(innerMessage), 97) : undefined
+		if (richBytes !== undefined) {
+			// Rich tag card (HB-604): the bot-forwarded envelope around
+			// a rich response. The tag fields themselves live in the
+			// OUTER message context info and are merged in by
+			// parseMessageProto; here the inner shape is recovered.
+			const rich = readProtoFields(richBytes)
+			const subs = fAllBytes(rich, 2).map((subBytes) => {
+				const sub = readProtoFields(subBytes)
+				const entry: RichTagCardSubmessage = {}
+				const type = fNum(sub, 1)
+				if (type !== undefined) {
+					entry.messageType = type
+				}
+
+				const text = fString(sub, 3)
+				if (text !== undefined) {
+					entry.messageText = text
+				}
+
+				return entry
+			})
+			const parsed: RichTagCardInput = {}
+			if (subs.length === 1 && subs[0]!.messageType === 2 && subs[0]!.messageText !== undefined) {
+				parsed.text = subs[0]!.messageText
+			} else {
+				parsed.submessages = subs
+			}
+
+			const contextBytes = fBytes(rich, 4)
+			if (contextBytes !== undefined) {
+				const botInfoBytes = fBytes(readProtoFields(contextBytes), 56)
+				const botJid = botInfoBytes !== undefined ? fString(readProtoFields(botInfoBytes), 2) : undefined
+				if (botJid !== undefined) {
+					parsed.botJid = botJid
+				}
+			}
+
+			result.content = { richTagCard: parsed }
+			return result
+		}
+	}
+
 	const limitSharingWrap = present(99)
 	if (limitSharingWrap !== undefined) {
 		const innerFields = readProtoFields(limitSharingWrap)
@@ -2900,8 +3411,15 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 			parsed.messageSecret = secret
 		}
 
-		if (fBytes(contextInfo, 7) !== undefined) {
+		const botMetadataBytes = fBytes(contextInfo, 7)
+		if (botMetadataBytes !== undefined) {
 			parsed.aiLabel = true
+			const cardContent = (parsed.content as { richTagCard?: RichTagCardInput }).richTagCard
+			if (cardContent !== undefined) {
+				// Merge the outer tag into the recovered card so a relay
+				// rebuilds the identical envelope (HB-604).
+				Object.assign(cardContent, parseBotMetadata(botMetadataBytes))
+			}
 		}
 	}
 

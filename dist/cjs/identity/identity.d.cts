@@ -4,7 +4,13 @@ export declare const classifyAddress: (jid: string) => AddressKind;
 /**
  * Content kinds that must be addressed to the phone-number form because
  * they do not render when addressed to a LID. Extend only with a spec
- * entry in spec/content-catalog.md.
+ * entry in spec/content-catalog.md. The catalogued PN-required kinds
+ * are the interactive family: `interactive`, `buttons` and `list` carry
+ * the "PN form required" addressing rule, and `a2ui` inherits it as the
+ * same render-risk family. Kinds the catalog marks as following the
+ * chat mode (for example `album`) do not belong here, and a kind with
+ * no catalog entry at all has no basis for an entry here either
+ * (invariant D).
  */
 export declare const PN_ONLY_CONTENT_KINDS: ReadonlySet<string>;
 export interface OutboundAddressInput {

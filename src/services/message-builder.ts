@@ -1,0 +1,542 @@
+// Unified message builder set (spec/catalog-fragments/p2-builder.md,
+// entry A; recorded as a unified builder at version 4.7 whose namespace
+// groups a rich-response builder, a native-flow button builder, a
+// classic button builder, a carousel builder and a toolkit).
+//
+// Clean-room rule for this whole module: the builders compile ONLY
+// into content shapes already verified in the catalog (rich response,
+// interactive card, legacy buttons) through the ONE shared encoder in
+// message-proto.ts, so a built message and a relayed one can never
+// diverge (invariant D). Facets whose behaviour is recorded but whose
+// wire shape is NOT recorded in the catalog are validated in full and
+// then reported per-facet in the result's `deferred` list — the same
+// honesty pattern as the rich primitive builder — never encoded with
+// invented fields and never dropped silently.
+//
+// Builders are plain per-call instances (no module-level state, per
+// the dual-package hazard rule). Sending is optional: a builder built
+// with a sender port can `send(jid)`; without one, `send` refuses with
+// a structured error while `build()` keeps working offline.
+
+import { KernelError } from '../kernel/errors.js'
+import {
+	buildMessageProto,
+	type ButtonsInput,
+	type ContentInput,
+	type InteractiveInput
+} from './message-proto.js'
+import { compileRichMessage, type RichDeferred, type RichPrimitive } from './rich-message.js'
+
+// ---- errors, bounds, sender port ---------------------------------------------
+
+const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`content/${code}`, message, context)
+}
+
+/** The recorded builder version, surfaced so callers can pin behaviour. */
+export const MESSAGE_BUILDER_VERSION = '4.7'
+
+/** Bounded collections (invariant A): every caller-built list in this module has an explicit cap. */
+export const MAX_BUILDER_BUTTONS = 32
+export const MAX_CAROUSEL_CARDS = 32
+
+const MAX_BUILDER_TEXT_LENGTH = 65536
+const MAX_BUILDER_LABEL_LENGTH = 256
+
+const DEFERRED_REASON =
+	'this facet is recorded in the builder description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields'
+
+/**
+ * Minimal send port a builder needs: anything that can deliver one
+ * content value to one chat. The messages service satisfies this
+ * structurally; tests inject a recording fake.
+ */
+export interface BuilderSender {
+	send: (chatJid: string, content: ContentInput) => Promise<unknown>
+}
+
+export interface BuiltBuilderMessage {
+	content: ContentInput
+	protoBytes: Uint8Array
+	deferred: RichDeferred[]
+}
+
+// ---- input guards --------------------------------------------------------------
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const reqText = (value: unknown, what: string, max = MAX_BUILDER_TEXT_LENGTH): string => {
+	if (typeof value !== 'string' || value.length === 0 || value.length > max) {
+		fail('builder-invalid-input', `${what} must be a non-empty string of at most ${max} characters`, { what })
+	}
+
+	return value as string
+}
+
+const reqLabel = (value: unknown, what: string): string => reqText(value, what, MAX_BUILDER_LABEL_LENGTH)
+
+const reqUrl = (value: unknown, what: string): string => {
+	const url = reqText(value, what)
+	let parsed: URL
+	try {
+		parsed = new URL(url)
+	} catch {
+		return fail('builder-invalid-input', `${what} must be a valid http(s) URL`, { what })
+	}
+
+	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+		fail('builder-invalid-input', `${what} must be a valid http(s) URL`, { what })
+	}
+
+	return url
+}
+
+const reqJid = (value: unknown): string => {
+	if (typeof value !== 'string' || value.length === 0 || !value.includes('@')) {
+		fail('builder-invalid-input', 'send target must be a non-empty JID string', { what: 'jid' })
+	}
+
+	return value as string
+}
+
+const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, built: BuiltBuilderMessage): Promise<unknown> => {
+	const jid = reqJid(jidInput)
+	if (sender === undefined) {
+		return fail('builder-no-sender', 'this builder was created without a sender port; call build() and deliver the content yourself')
+	}
+
+	return (sender as BuilderSender).send(jid, built.content)
+}
+
+// ---- rich-response builder -------------------------------------------------------
+
+interface AirichState {
+	title?: string
+	footer?: string
+	primitives: RichPrimitive[]
+}
+
+/**
+ * Fluent rich-response builder. Text primitives compile through the
+ * rich primitive compiler; title/footer and the code/table/suggestion
+ * primitives follow that compiler's deferred rule.
+ */
+export class AIRichBuilder {
+	private readonly state: AirichState = { primitives: [] }
+
+	constructor(private readonly sender?: BuilderSender) {}
+
+	setTitle(title: string): this {
+		this.state.title = reqText(title, 'title')
+		return this
+	}
+
+	setFooter(footer: string): this {
+		this.state.footer = reqText(footer, 'footer')
+		return this
+	}
+
+	addText(text: string): this {
+		this.state.primitives.push({ kind: 'text', text: reqText(text, 'text') })
+		return this
+	}
+
+	addCode(language: string, code: string): this {
+		this.state.primitives.push({ kind: 'code', code: reqText(code, 'code'), language: reqText(language, 'language') })
+		return this
+	}
+
+	addTable(rows: string[][]): this {
+		if (!Array.isArray(rows)) {
+			fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' })
+		}
+
+		// Copy so later caller mutation cannot rewrite a built message.
+		const copied = rows.map((row) => {
+			if (!Array.isArray(row)) {
+				return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' })
+			}
+
+			return [...row]
+		})
+		this.state.primitives.push({ kind: 'table', rows: copied })
+		return this
+	}
+
+	addSuggest(suggestions: string[]): this {
+		if (!Array.isArray(suggestions)) {
+			fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' })
+		}
+
+		this.state.primitives.push({ kind: 'suggestions', suggestions: [...suggestions] })
+		return this
+	}
+
+	build(): BuiltBuilderMessage {
+		const compiled = compileRichMessage(this.state.primitives)
+		const deferred: RichDeferred[] = []
+		// The rich shape carries no title/footer fields: both facets are
+		// recorded builder behaviour with no recorded wire home.
+		if (this.state.title !== undefined) {
+			deferred.push({ index: -1, kind: 'title', reason: DEFERRED_REASON })
+		}
+
+		if (this.state.footer !== undefined) {
+			deferred.push({ index: -1, kind: 'footer', reason: DEFERRED_REASON })
+		}
+
+		deferred.push(...compiled.deferred)
+		return { content: compiled.content, protoBytes: buildMessageProto(compiled.content), deferred }
+	}
+
+	async send(jid: string): Promise<unknown> {
+		return sendVia(this.sender, jid, this.build())
+	}
+}
+
+// ---- native-flow button builder ----------------------------------------------------
+
+type ButtonAction =
+	| { kind: 'reply'; label: string; id: string }
+	| { kind: 'url'; label: string; url: string }
+	| { kind: 'copy'; label: string; code: string }
+
+interface ButtonState {
+	title?: string
+	body?: string
+	footer?: string
+	imageUrl?: string
+	actions: ButtonAction[]
+}
+
+/** A carousel-ready card: the compiled interactive input plus the facets deferred while compiling it. */
+export interface BuilderCard {
+	content: InteractiveInput
+	deferred: RichDeferred[]
+	/** Recorded carousel rule: every card carries an image or video header. The URL is validated and reported here; the media facet itself is deferred on the wire (see the fragment). */
+	imageUrl?: string
+}
+
+/**
+ * Fluent native-flow button builder, compiling to the interactive
+ * card shape. Reply buttons follow the catalog vector pattern exactly
+ * (name `cta`, paramsJson `{"id":...}`); URL and copy buttons have no
+ * recorded params shape and are deferred per action.
+ */
+export class ButtonBuilder {
+	private readonly state: ButtonState = { actions: [] }
+
+	constructor(private readonly sender?: BuilderSender) {}
+
+	setTitle(title: string): this {
+		this.state.title = reqText(title, 'title')
+		return this
+	}
+
+	setBody(body: string): this {
+		this.state.body = reqText(body, 'body')
+		return this
+	}
+
+	setFooter(footer: string): this {
+		this.state.footer = reqText(footer, 'footer')
+		return this
+	}
+
+	setImage(url: string): this {
+		this.state.imageUrl = reqUrl(url, 'image')
+		return this
+	}
+
+	addReply(label: string, id: string): this {
+		this.pushAction({ kind: 'reply', label: reqLabel(label, 'label'), id: reqText(id, 'id', MAX_BUILDER_LABEL_LENGTH) })
+		return this
+	}
+
+	addUrl(label: string, url: string): this {
+		this.pushAction({ kind: 'url', label: reqLabel(label, 'label'), url: reqUrl(url, 'url') })
+		return this
+	}
+
+	addCopy(label: string, code: string): this {
+		this.pushAction({ kind: 'copy', label: reqLabel(label, 'label'), code: reqText(code, 'code', MAX_BUILDER_LABEL_LENGTH) })
+		return this
+	}
+
+	private pushAction(action: ButtonAction): void {
+		if (this.state.actions.length >= MAX_BUILDER_BUTTONS) {
+			fail('builder-invalid-input', `a button message carries at most ${MAX_BUILDER_BUTTONS} actions`, {
+				what: 'actions'
+			})
+		}
+
+		this.state.actions.push(action)
+	}
+
+	private compile(): { content: InteractiveInput; deferred: RichDeferred[] } {
+		const deferred: RichDeferred[] = []
+		const buttons: { name: string; paramsJson: string }[] = []
+		this.state.actions.forEach((action, index) => {
+			if (action.kind === 'reply') {
+				buttons.push({ name: 'cta', paramsJson: JSON.stringify({ id: action.id }) })
+				return
+			}
+
+			deferred.push({ index, kind: action.kind === 'url' ? 'urlButton' : 'copyButton', reason: DEFERRED_REASON })
+		})
+		if (this.state.imageUrl !== undefined) {
+			deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON })
+		}
+
+		const content: InteractiveInput = {}
+		if (this.state.title !== undefined) {
+			content.headerTitle = this.state.title
+		}
+
+		if (this.state.body !== undefined) {
+			content.bodyText = this.state.body
+		}
+
+		if (this.state.footer !== undefined) {
+			content.footerText = this.state.footer
+		}
+
+		if (buttons.length > 0) {
+			content.buttons = buttons
+		}
+
+		if (content.headerTitle === undefined && content.bodyText === undefined && content.buttons === undefined) {
+			fail(
+				'builder-no-encodable-content',
+				'a button message needs a title, a body or at least one encodable reply button; URL/copy buttons alone have no recorded wire shape yet'
+			)
+		}
+
+		return { content, deferred }
+	}
+
+	build(): BuiltBuilderMessage {
+		const compiled = this.compile()
+		const content: ContentInput = { interactive: compiled.content }
+		return { content, protoBytes: buildMessageProto(content), deferred: compiled.deferred }
+	}
+
+	/** Compiles this builder into one carousel card (see BuilderCard for the media rule). */
+	toCard(): BuilderCard {
+		const compiled = this.compile()
+		const card: BuilderCard = { content: compiled.content, deferred: compiled.deferred }
+		if (this.state.imageUrl !== undefined) {
+			card.imageUrl = this.state.imageUrl
+		}
+
+		return card
+	}
+
+	async send(jid: string): Promise<unknown> {
+		return sendVia(this.sender, jid, this.build())
+	}
+}
+
+// ---- classic button builder -----------------------------------------------------------
+
+interface ButtonV2State {
+	title?: string
+	subtitle?: string
+	body?: string
+	footer?: string
+	thumbnailUrl?: string
+	buttons: { buttonId: string; displayText: string }[]
+}
+
+/**
+ * Fluent classic button builder, compiling to the legacy buttons
+ * shape. That shape carries only body/footer/buttons, so the recorded
+ * title, subtitle and thumbnail facets are deferred per facet.
+ */
+export class ButtonV2Builder {
+	private readonly state: ButtonV2State = { buttons: [] }
+
+	constructor(private readonly sender?: BuilderSender) {}
+
+	setTitle(title: string): this {
+		this.state.title = reqText(title, 'title')
+		return this
+	}
+
+	setSubtitle(subtitle: string): this {
+		this.state.subtitle = reqText(subtitle, 'subtitle')
+		return this
+	}
+
+	setBody(body: string): this {
+		this.state.body = reqText(body, 'body')
+		return this
+	}
+
+	setFooter(footer: string): this {
+		this.state.footer = reqText(footer, 'footer')
+		return this
+	}
+
+	setThumbnail(url: string): this {
+		this.state.thumbnailUrl = reqUrl(url, 'thumbnail')
+		return this
+	}
+
+	addButton(label: string, id: string): this {
+		if (this.state.buttons.length >= MAX_BUILDER_BUTTONS) {
+			fail('builder-invalid-input', `a classic button message carries at most ${MAX_BUILDER_BUTTONS} buttons`, {
+				what: 'buttons'
+			})
+		}
+
+		this.state.buttons.push({ buttonId: reqText(id, 'id', MAX_BUILDER_LABEL_LENGTH), displayText: reqLabel(label, 'label') })
+		return this
+	}
+
+	build(): BuiltBuilderMessage {
+		const bodyText = this.state.body
+		if (bodyText === undefined) {
+			fail('builder-invalid-input', 'a classic button message needs a body (setBody) as its content text', { what: 'body' })
+		}
+
+		if (this.state.buttons.length === 0) {
+			fail('builder-invalid-input', 'a classic button message needs at least one button', { what: 'buttons' })
+		}
+
+		const deferred: RichDeferred[] = []
+		if (this.state.title !== undefined) {
+			deferred.push({ index: -1, kind: 'title', reason: DEFERRED_REASON })
+		}
+
+		if (this.state.subtitle !== undefined) {
+			deferred.push({ index: -1, kind: 'subtitle', reason: DEFERRED_REASON })
+		}
+
+		if (this.state.thumbnailUrl !== undefined) {
+			deferred.push({ index: -1, kind: 'thumbnail', reason: DEFERRED_REASON })
+		}
+
+		const buttons: ButtonsInput = { contentText: bodyText as string, buttons: this.state.buttons.map((entry) => ({ ...entry })) }
+		if (this.state.footer !== undefined) {
+			buttons.footerText = this.state.footer
+		}
+
+		const content: ContentInput = { buttons }
+		return { content, protoBytes: buildMessageProto(content), deferred }
+	}
+
+	async send(jid: string): Promise<unknown> {
+		return sendVia(this.sender, jid, this.build())
+	}
+}
+
+// ---- carousel builder ---------------------------------------------------------------------
+
+interface CarouselState {
+	body?: string
+	footer?: string
+	cards: BuilderCard[]
+}
+
+/**
+ * Fluent carousel builder, compiling to the interactive shape's
+ * carousel field. Cards come from ButtonBuilder.toCard(); per the
+ * recorded rule every card must carry an image (or video) header —
+ * enforced here at builder level even though the media facet itself
+ * is deferred on the wire.
+ */
+export class CarouselBuilder {
+	private readonly state: CarouselState = { cards: [] }
+
+	constructor(private readonly sender?: BuilderSender) {}
+
+	setBody(body: string): this {
+		this.state.body = reqText(body, 'body')
+		return this
+	}
+
+	setFooter(footer: string): this {
+		this.state.footer = reqText(footer, 'footer')
+		return this
+	}
+
+	addCard(cards: readonly BuilderCard[]): this {
+		if (!Array.isArray(cards) || cards.length === 0) {
+			fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' })
+		}
+
+		for (const card of cards as unknown[]) {
+			if (!isRecord(card) || !isRecord((card as Record<string, unknown>)['content'])) {
+				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' })
+			}
+		}
+
+		if (this.state.cards.length + cards.length > MAX_CAROUSEL_CARDS) {
+			fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' })
+		}
+
+		this.state.cards.push(...cards)
+		return this
+	}
+
+	build(): BuiltBuilderMessage {
+		if (this.state.cards.length === 0) {
+			fail('builder-invalid-input', 'a carousel needs at least one card', { what: 'cards' })
+		}
+
+		const deferred: RichDeferred[] = []
+		const cards: InteractiveInput[] = this.state.cards.map((card, index) => {
+			if (card.imageUrl === undefined) {
+				fail('builder-card-missing-media', 'every carousel card must carry an image or video header (setImage on the card builder)', {
+					cardIndex: index
+				})
+			}
+
+			deferred.push(...card.deferred)
+			return card.content
+		})
+		const interactive: InteractiveInput = { cards }
+		if (this.state.body !== undefined) {
+			interactive.bodyText = this.state.body
+		}
+
+		if (this.state.footer !== undefined) {
+			interactive.footerText = this.state.footer
+		}
+
+		const content: ContentInput = { interactive }
+		return { content, protoBytes: buildMessageProto(content), deferred }
+	}
+
+	async send(jid: string): Promise<unknown> {
+		return sendVia(this.sender, jid, this.build())
+	}
+}
+
+// ---- toolkit ---------------------------------------------------------------------------------
+
+/**
+ * Recorded toolkit surface. Its one recorded helper generates a video
+ * frame preview with an external media tool that is not part of this
+ * tree and whose input/output shape is not recorded in the catalog —
+ * DEFERRED: the helper refuses structurally instead of pretending.
+ */
+export const Toolkit = {
+	getMp4Preview: (_input: unknown): never =>
+		fail(
+			'builder-toolkit-deferred',
+			'video frame preview generation is deferred: it depends on an external media tool outside this tree and no shape for it is recorded in the catalog'
+		)
+}
+
+/** The recorded builder namespace: one group object over the four builders plus the toolkit. */
+export const MB = {
+	AIRich: AIRichBuilder,
+	Button: ButtonBuilder,
+	ButtonV2: ButtonV2Builder,
+	Carousel: CarouselBuilder,
+	Toolkit,
+	VERSION: MESSAGE_BUILDER_VERSION
+}

@@ -123,8 +123,13 @@ const writeString = (writer, value) => {
             // server only as a domain-type byte. Use it only when both
             // survive the round trip exactly; otherwise fall through to
             // the raw string form below so the address is never silently
-            // rewritten to another device or server.
-            if (jid.device <= 0xff && (0, jid_js_1.serverForDomainType)(jid.domainType) === jid.server) {
+            // rewritten to another device or server. The device text must
+            // also be the canonical decimal form: parseJid numbers the
+            // device, so a leading-zero text ('007') would come back
+            // rewritten ('7') if the byte form were used for it.
+            const userPart = value.slice(0, value.lastIndexOf('@'));
+            const deviceText = userPart.slice(userPart.lastIndexOf(':') + 1);
+            if (jid.device <= 0xff && String(jid.device) === deviceText && (0, jid_js_1.serverForDomainType)(jid.domainType) === jid.server) {
                 writer.byte(tokens_js_1.TAG.AD_JID);
                 writer.byte(jid.domainType);
                 writer.byte(jid.device);

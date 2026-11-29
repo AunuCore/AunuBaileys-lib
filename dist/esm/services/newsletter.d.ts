@@ -2,6 +2,8 @@ import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
+import { type ContentInput, type ForwardedNewsletterInfo } from './message-proto.js';
+export type { ForwardedNewsletterInfo } from './message-proto.js';
 export interface NewsletterMetadata {
     id: string;
     name: string;
@@ -19,6 +21,49 @@ export interface NewsletterMessageRef {
     id?: string;
     type?: string;
 }
+/** Fully-defaulted channel-forward attribution (D-1501-A): the recorded defaults are applied. */
+export interface NormalizedForwardedNewsletterInfo {
+    newsletterJid: string;
+    newsletterName: string;
+    serverMessageId: number;
+    forwardingScore: number;
+    contentType?: string;
+    accessibilityText?: string;
+}
+/**
+ * The send port a channel forward delegates to (D-1501-A): the host's
+ * own sender, receiving the destination JID and the merged content
+ * object. This mirrors the injected-port pattern the tree uses
+ * wherever a send surface's wire half is the caller's to provide.
+ */
+export interface ForwardChannelSender {
+    send(jid: string, content: ContentInput): Promise<unknown>;
+}
+/**
+ * The invite code of a channel link or bare code (D-1504-A): the
+ * segment after the last '/', shape-guarded. Anything else is a
+ * structured refusal, never a best-effort substring.
+ */
+export declare const extractNewsletterInviteCode: (invite: string) => string;
+/**
+ * Validate and default a channel-forward attribution (D-1501-A):
+ * the JID must classify as a channel address, the name must be a
+ * non-empty string, and the numeric fields are sanitised at the
+ * boundary with their recorded defaults (serverMessageId 1,
+ * forwardingScore 1).
+ */
+export declare const normalizeForwardedNewsletterInfo: (info: ForwardedNewsletterInfo) => NormalizedForwardedNewsletterInfo;
+/**
+ * Merge a channel-forward attribution into a content value's context
+ * (D-1501-A): the returned content is a NEW object whose contextual
+ * inner shape carries the normalised attribution under
+ * `forwardedNewsletter`. Content shapes without a contextual inner
+ * object cannot carry a context and are refused structurally.
+ * The byte encoding of the attribution is PARTIAL (its context field
+ * number is recorded nowhere — see spec/content-catalog.md D-1501-A);
+ * this merge is the object-level surface.
+ */
+export declare const buildForwardChannelContent: (content: ContentInput, info: ForwardedNewsletterInfo) => ContentInput;
 export declare const parseNewsletterMetadata: (raw: unknown) => NewsletterMetadata;
 export declare class NewsletterService implements DomainService {
     private readonly port;
@@ -43,6 +88,22 @@ export declare class NewsletterService implements DomainService {
     unmuteNewsletter(jid: string): Promise<void>;
     reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void>;
     fetchMessages(jid: string, count: number): Promise<NewsletterMessageRef[]>;
+    /**
+     * Resolve a channel invite (a `whatsapp.com/channel/...` link or a
+     * bare code) to the channel's JID (D-1504-A): an invite-keyed Mex
+     * metadata query — the recorded data path with key type INVITE,
+     * under the tree's recorded newsletter-metadata query id (no
+     * invite-specific query id is recorded; see the catalog entry).
+     */
+    newsletterJidFromInvite(invite: string): Promise<string>;
+    /**
+     * Forward content into a channel with its channel attribution
+     * attached (D-1501-A): the attribution is merged into the
+     * content's context here, and the send itself is delegated to the
+     * caller-supplied port — without a port the forward is refused
+     * structurally instead of being silently dropped.
+     */
+    sendForwardChannel(jid: string, content: ContentInput, info: ForwardedNewsletterInfo, sender?: ForwardChannelSender): Promise<unknown>;
     getSubscribers(jid: string): Promise<{
         subscribers: number;
     }>;

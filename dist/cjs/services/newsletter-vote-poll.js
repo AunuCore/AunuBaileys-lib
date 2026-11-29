@@ -1,0 +1,106 @@
+"use strict";
+// Newsletter poll vote (D-1487-H) — LOCAL surface, wire DEFERRED.
+//
+// Recorded facts this module implements (spec fragment
+// spec/catalog-fragments/p2-runtime.md, entry H, written before this
+// code): the surface name `newsletterVotePoll` exists on the
+// newsletter (channel) surface, next to the other channel
+// operations. That is the whole of the recorded fact set.
+//
+// NOT recorded, and therefore NOT invented here: any Mex query id,
+// data path, stanza shape, or ack shape for a newsletter poll vote.
+// This module invents none of them. Following the BanChecker
+// precedent, the local surface validates the vote completely at the
+// boundary (newsletter address, poll message identity, non-empty
+// option selection) and sends only through a caller-injected port;
+// without a port the vote refuses structurally with
+// 'runtime/newsletter-vote-no-transport'. The wire surface stays
+// DEFERRED until its facts are recorded.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.NewsletterVotePoll = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const errors_js_1 = require("../kernel/errors.js");
+const fail = (code, message, context) => {
+    throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
+};
+const MAX_VOTE_OPTIONS = 64;
+/**
+ * Newsletter poll voter with an injectable send port. One instance,
+ * no module-level state. Without a port, votes refuse structurally —
+ * the wire shape is not recorded in this tree.
+ */
+class NewsletterVotePoll {
+    sendVote;
+    now;
+    constructor(sendVote, options = {}) {
+        this.sendVote = sendVote;
+        this.now = options.now ?? Date.now;
+    }
+    /** Validate and cast one vote on a newsletter poll message. */
+    async vote(jid, input) {
+        if (typeof jid !== 'string' || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
+            fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: String(jid) });
+        }
+        if (!input || typeof input !== 'object') {
+            fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object');
+        }
+        const record = input;
+        const serverId = record['serverId'];
+        const id = record['id'];
+        if (serverId !== undefined && (typeof serverId !== 'string' || serverId.length === 0)) {
+            fail('newsletter-vote-invalid-input', 'serverId must be a non-empty string when present');
+        }
+        if (id !== undefined && (typeof id !== 'string' || id.length === 0)) {
+            fail('newsletter-vote-invalid-input', 'id must be a non-empty string when present');
+        }
+        if (serverId === undefined && id === undefined) {
+            fail('newsletter-vote-invalid-input', 'a newsletter poll vote needs the poll message identity (serverId or id)');
+        }
+        const options = record['options'];
+        if (!Array.isArray(options) || options.length === 0 || options.length > MAX_VOTE_OPTIONS) {
+            fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+                count: Array.isArray(options) ? options.length : -1
+            });
+        }
+        for (const option of options) {
+            if (typeof option !== 'string' || option.length === 0) {
+                fail('newsletter-vote-invalid-input', 'every selected option must be a non-empty string');
+            }
+        }
+        if (this.sendVote === undefined) {
+            fail('newsletter-vote-no-transport', 'no newsletter vote transport is configured: the wire shape of a newsletter poll vote is not recorded in this tree, so a send port must be injected');
+        }
+        const vote = {
+            jid,
+            options: [...options]
+        };
+        if (typeof serverId === 'string') {
+            vote.serverId = serverId;
+        }
+        if (typeof id === 'string') {
+            vote.id = id;
+        }
+        let raw;
+        try {
+            raw = await this.sendVote(vote);
+        }
+        catch (error) {
+            return fail('newsletter-vote-failed', 'the newsletter vote port failed', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
+        if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+            fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a malformed result');
+        }
+        const receipt = { jid, options: [...vote.options], sentAt: this.now() };
+        if (vote.serverId !== undefined) {
+            receipt.serverId = vote.serverId;
+        }
+        if (vote.id !== undefined) {
+            receipt.id = vote.id;
+        }
+        return receipt;
+    }
+}
+exports.NewsletterVotePoll = NewsletterVotePoll;
+//# sourceMappingURL=newsletter-vote-poll.js.map

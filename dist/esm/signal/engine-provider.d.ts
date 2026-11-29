@@ -1,5 +1,9 @@
 import type { CiphertextKind, OwnPreKeyBundle, PeerPreKeyBundle, PreKeyRecord, SignalProvider, SignedPreKeyRecord } from './provider.js';
 import type { SignalStore } from './signal-store.js';
+export interface EngineSignalProviderOptions {
+    /** Bound per serialised operation and for identity bootstrap, in ms. Default: 30000. */
+    operationTimeoutMs?: number;
+}
 export declare const parsePeerId: (peerId: unknown) => {
     name: string;
     deviceId: number;
@@ -24,6 +28,18 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private readonly opChains;
     /**
+     * Serialises engine calls that run under a device hint
+     * (HB-612/HB-618). The per-peer chains above key by address, so
+     * operations for DIFFERENT peers may run concurrently — a single
+     * hint field on the storage adapter would be clobbered between a
+     * peer's hint-set and the engine's trust check. Hinted engine
+     * calls therefore also pass through this one chain, which makes
+     * the hint stable for the whole engine operation that reads it.
+     * The tail never rejects, so one failed operation cannot poison
+     * the next caller's hint window.
+     */
+    private hintChain;
+    /**
      * Highest one-time pre-key id this provider has minted or observed
      * in the store (HB-528 addendum facet 2). The engine deletes a
      * one-time pre-key after a successful pkmsg decrypt, so the stored
@@ -32,11 +48,50 @@ export declare class EngineSignalProvider implements SignalProvider {
      * id with different material while the old bundle is still out
      * there, and a peer building a session from the stale bundle
      * encrypts to a private key the store no longer holds. The mark
-     * only ever advances, and it is in-memory per provider instance —
-     * a fresh instance re-seeds it from the store on first use.
+     * only ever advances. It is also persisted through the store's
+     * optional high-water slot whenever a batch is minted (HB-528
+     * facet 3), so a fresh instance over the same store re-seeds it
+     * from the persisted value — including ids that were consumed in
+     * a previous life and are no longer visible in the stored id set.
+     * With a store that omits the slot the mark is in-memory only and
+     * does not survive a restart; the bundled store implements it.
      */
     private oneTimePreKeyHighWater;
-    constructor(store?: SignalStore);
+    /**
+     * Highest one-time pre-key id handed out through a PUBLISHING
+     * entry point — the public generator or a published bundle
+     * (HB-619). The bootstrap seed batch is deliberately not counted:
+     * those ids are unpublished inventory, never placed in a bundle,
+     * so re-minting one cannot strand a peer holding it. Ids from the
+     * publishing paths, by contrast, may already be in a peer's hands;
+     * re-minting one overwrites the private key a live bundle points
+     * at, so the public generator refuses any range that overlaps a
+     * still-stored published id at or below this mark. An id that has
+     * been consumed (removed from the store by a successful decrypt)
+     * may be minted again: no live bundle can still reference it.
+     */
+    private publishedPreKeyHighWater;
+    private readonly operationTimeoutMs;
+    constructor(store?: SignalStore, options?: EngineSignalProviderOptions);
+    /**
+     * Race `operation` against the operation timeout (HB-577). The
+     * underlying operation is NOT cancelled — a store call cannot be
+     * un-called — so the serial chain still waits for its real
+     * settlement before the next operation runs; only the caller's
+     * wait is bounded, with a structured `signal/lock-timeout`. The
+     * timer is cleared on settlement, so no timer outlives its call.
+     */
+    private withOperationTimeout;
+    /**
+     * Run an engine operation with the storage adapter's device hint
+     * set to `deviceId`, restoring the previous hint afterwards
+     * (HB-612/HB-618). The engine asks its trust question with a bare
+     * peer name on the outgoing/cipher paths; the hint is what lets
+     * the adapter key the staged pin by the device this operation
+     * actually addresses, so staging, commit and discard all agree on
+     * `name.<operation device>`.
+     */
+    private withPeerDeviceHint;
     /** Run `operation` after every previously queued operation for `key` settles. */
     private serializeOp;
     /**
@@ -74,6 +129,14 @@ export declare class EngineSignalProvider implements SignalProvider {
     private validateBundle;
     processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>;
     private processPeerBundleLocked;
+    /**
+     * HB-570 recovery surface — see the SignalProvider contract for
+     * the full semantics. Runs on the peer's serial chain so it can
+     * never interleave with an in-flight bundle/decrypt for the same
+     * peer.
+     */
+    resetPeer(peerId: string): Promise<void>;
+    private resetPeerLocked;
     private cipherFor;
     encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{
         kind: CiphertextKind;

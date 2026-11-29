@@ -15,7 +15,7 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js'
+import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, participantIdOf, sanitizeInt, textOf } from './iq.js'
 
 export interface GroupParticipant {
 	id: string
@@ -68,12 +68,12 @@ export const parseGroupNode = (group: BinaryNode | undefined): GroupMetadata => 
 	const descNode = childOf(group, 'description')
 	const participants: GroupParticipant[] = []
 	for (const entry of childrenNamed(group, 'participant').slice(0, MAX_PARTICIPANTS)) {
-		const jid = attrOf(entry, 'jid') ?? attrOf(entry, 'phone_number') ?? attrOf(entry, 'lid')
-		if (!jid) {
+		const participantId = participantIdOf(entry)
+		if (!participantId) {
 			continue
 		}
 
-		const participant: GroupParticipant = { id: jid }
+		const participant: GroupParticipant = { id: participantId }
 		const admin = attrOf(entry, 'type')
 		if (admin !== undefined) {
 			participant.admin = admin
@@ -220,6 +220,10 @@ export class GroupsService implements DomainService {
 	}
 
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
+		if (!Array.isArray(participants) || participants.length === 0) {
+			throw new KernelError('service/invalid-request', 'participantsUpdate requires at least one participant', {})
+		}
+
 		// One stanza carries at most MAX_PARTICIPANTS participants: send
 		// a larger list as successive stanzas, merge the outcomes, and
 		// emit one update per batch that actually reached the server, so
@@ -352,6 +356,7 @@ export class GroupsService implements DomainService {
 		const child: BinaryNode =
 			duration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(duration) } } : { tag: 'not_ephemeral', attrs: {} }
 		await this.groupQuery(jid, 'set', [child])
+		this.bus?.emit('groups.update', { groups: [{ id: jid, ephemeralDuration: duration }] })
 	}
 
 	async joinApprovalMode(jid: string, on: boolean): Promise<void> {
@@ -362,12 +367,14 @@ export class GroupsService implements DomainService {
 				content: [{ tag: 'group_join', attrs: { state: on ? 'on' : 'off' } }]
 			}
 		])
+		this.bus?.emit('groups.update', { groups: [{ id: jid, joinApprovalMode: on }] })
 	}
 
 	async memberAddMode(jid: string, mode: 'admin' | 'all_member'): Promise<void> {
 		await this.groupQuery(jid, 'set', [
 			{ tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
 		])
+		this.bus?.emit('groups.update', { groups: [{ id: jid, memberAddMode: mode }] })
 	}
 
 	async fetchAllParticipating(): Promise<Record<string, GroupMetadata>> {

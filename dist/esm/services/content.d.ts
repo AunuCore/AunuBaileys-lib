@@ -23,7 +23,11 @@ export interface BuildOutgoingResult {
 /**
  * The one shared builder. Biz-required kinds (and any kind under the
  * secure-meta label) always leave with a 32-byte messageSecret stamped;
- * other kinds are stamped only when the caller supplies a secret.
+ * other kinds are stamped only when the caller supplies a secret. The
+ * rich tag card (HB-604) is the one exception: its recorded envelope
+ * carries no <biz> node, so it is not biz-required, but it must never
+ * leave without a stamped secret either — the gap the recorded
+ * implementations of this card are known for.
  */
 export declare const buildOutgoing: (content: ContentInput, options?: BuildOutgoingOptions) => BuildOutgoingResult;
 /**
@@ -33,6 +37,19 @@ export declare const buildOutgoing: (content: ContentInput, options?: BuildOutgo
  * stamp is preserved unless the caller supplies a replacement.
  */
 export declare const relayOutgoing: (existingProtoBytes: Uint8Array, options?: BuildOutgoingOptions) => BuildOutgoingResult;
+/**
+ * Mark a media content value as spoiler (D-1506-A): returns a NEW
+ * content object whose media input carries `spoiler: true` — the
+ * object-level form of the recorded `contextInfo.isSpoiler` flag.
+ * Non-media kinds are refused structurally: the recorded flag lives
+ * on media messages only. The flag's byte encoding is PARTIAL (its
+ * context field number is recorded nowhere), so a marked value that
+ * reaches the byte builder is refused there by name rather than
+ * silently unmarked (see spec/content-catalog.md D-1506-A).
+ */
+export declare const withMediaSpoiler: (content: ContentInput) => ContentInput;
+/** True when a media content value carries the spoiler mark (D-1506-A). */
+export declare const mediaSpoilerOf: (content: ContentInput) => boolean;
 export interface AddressAssertOptions {
     /** The peer's alternate address form, when the caller knows it. */
     alternateAddress?: string;

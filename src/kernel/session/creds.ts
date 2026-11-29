@@ -26,6 +26,11 @@ export interface RawCredentials {
 	advSecretKey?: KeyMaterialInput
 	/** Opaque server-issued account details blob, kept byte-exact. */
 	accountDetails?: Uint8Array
+	/** Provisional pairing-code state (spec/catalog-fragments/p2-pairing.md): present only while a pairing-code request is pending, and always rolled back from a snapshot when that request ends without registration. */
+	pairingCode?: string
+	pairingEphemeralKeyPair?: RawKeyPair
+	pairingCodeRef?: Uint8Array
+	pairingCodeGeneratedAt?: number
 }
 
 export interface Credentials {
@@ -35,6 +40,11 @@ export interface Credentials {
 	me?: { id: string; name?: string }
 	advSecretKey?: Buffer
 	accountDetails?: Uint8Array
+	/** Provisional pairing-code state; see RawCredentials. Never present on registered credentials. */
+	pairingCode?: string
+	pairingEphemeralKeyPair?: KeyPairBytes
+	pairingCodeRef?: Buffer
+	pairingCodeGeneratedAt?: number
 }
 
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -138,6 +148,34 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 		creds.accountDetails = Buffer.from(raw.accountDetails)
 	}
 
+	if (raw.pairingCode !== undefined) {
+		if (typeof raw.pairingCode !== 'string' || raw.pairingCode.length === 0) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string')
+		}
+
+		creds.pairingCode = raw.pairingCode
+	}
+
+	if (raw.pairingEphemeralKeyPair !== undefined) {
+		creds.pairingEphemeralKeyPair = normalizePair(raw.pairingEphemeralKeyPair, 'pairingEphemeralKeyPair')
+	}
+
+	if (raw.pairingCodeRef !== undefined) {
+		if (!(raw.pairingCodeRef instanceof Uint8Array) || raw.pairingCodeRef.length === 0 || raw.pairingCodeRef.length > MAX_ACCOUNT_DETAILS_BYTES) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap')
+		}
+
+		creds.pairingCodeRef = Buffer.from(raw.pairingCodeRef)
+	}
+
+	if (raw.pairingCodeGeneratedAt !== undefined) {
+		if (!Number.isFinite(raw.pairingCodeGeneratedAt) || raw.pairingCodeGeneratedAt < 0) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp')
+		}
+
+		creds.pairingCodeGeneratedAt = raw.pairingCodeGeneratedAt
+	}
+
 	return creds
 }
 
@@ -188,6 +226,38 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 
 	if (creds.accountDetails) {
 		copy.accountDetails = Buffer.from(creds.accountDetails)
+	}
+
+	if (creds.pairingCode !== undefined) {
+		if (typeof creds.pairingCode !== 'string' || creds.pairingCode.length === 0) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string')
+		}
+
+		copy.pairingCode = creds.pairingCode
+	}
+
+	if (creds.pairingEphemeralKeyPair !== undefined) {
+		requirePairShape(creds.pairingEphemeralKeyPair, 'pairingEphemeralKeyPair')
+		copy.pairingEphemeralKeyPair = {
+			publicKey: Buffer.from(creds.pairingEphemeralKeyPair.publicKey),
+			privateKey: Buffer.from(creds.pairingEphemeralKeyPair.privateKey)
+		}
+	}
+
+	if (creds.pairingCodeRef !== undefined) {
+		if (!(creds.pairingCodeRef instanceof Uint8Array)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeRef must be bytes')
+		}
+
+		copy.pairingCodeRef = Buffer.from(creds.pairingCodeRef)
+	}
+
+	if (creds.pairingCodeGeneratedAt !== undefined) {
+		if (!Number.isFinite(creds.pairingCodeGeneratedAt) || creds.pairingCodeGeneratedAt < 0) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp')
+		}
+
+		copy.pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt
 	}
 
 	return copy
@@ -279,7 +349,18 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 			registrationId: creds.registrationId,
 			...(creds.me ? { me: creds.me } : {}),
 			...(creds.advSecretKey ? { advSecretKey: creds.advSecretKey } : {}),
-			...(creds.accountDetails ? { accountDetails: creds.accountDetails } : {})
+			...(creds.accountDetails ? { accountDetails: creds.accountDetails } : {}),
+			...(creds.pairingCode !== undefined ? { pairingCode: creds.pairingCode } : {}),
+			...(creds.pairingEphemeralKeyPair
+				? {
+						pairingEphemeralKeyPair: {
+							public: creds.pairingEphemeralKeyPair.publicKey,
+							private: creds.pairingEphemeralKeyPair.privateKey
+						}
+					}
+				: {}),
+			...(creds.pairingCodeRef ? { pairingCodeRef: creds.pairingCodeRef } : {}),
+			...(creds.pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt: creds.pairingCodeGeneratedAt } : {})
 		}
 		this.stored = snapshotCredentials(normalizeCredentials(rawView))
 	}

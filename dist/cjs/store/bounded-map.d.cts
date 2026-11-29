@@ -32,6 +32,13 @@ export declare class BoundedMap<K, V> {
     has(key: K): boolean;
     delete(key: K): boolean;
     clear(): void;
+    /**
+     * Sanitized clock read: the raw output of the injected clock is
+     * untrusted config data, so a non-finite reading is reported as
+     * undefined instead of flowing into TTL arithmetic, where NaN
+     * comparisons would silently make entries immortal.
+     */
+    private readNow;
     private isExpired;
     private pruneExpired;
 }

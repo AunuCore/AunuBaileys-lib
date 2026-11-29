@@ -15,6 +15,18 @@ const errors_js_1 = require("../errors.js");
 const transport_js_1 = require("./transport.js");
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * Largest single inbound WebSocket message accepted. The session
+ * layer caps one frame at 10 MiB, but that cap only bites AFTER a
+ * whole message has been received and copied; without a transport
+ * cap a peer could force unbounded allocation with a single message
+ * (SCAN-T1). This ceiling sits above the frame cap — one message may
+ * carry a whole maximum frame plus framing, or several smaller
+ * frames — while still bounding one message's memory outright. The
+ * socket library enforces it by failing the connection, which the
+ * reconnect path already treats as a dropped session.
+ */
+const MAX_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024;
 const positiveMsOr = (value, fallback) => {
     // Clamped to the 32-bit timer range (HB-542): an unclamped
     // connectTimeoutMs above MAX_TIMER_MS overflows Node's setTimeout to
@@ -70,7 +82,7 @@ class WsTransport {
         return new Promise((resolve, reject) => {
             let socket;
             try {
-                socket = new ws_1.default(this.options.url, { headers: this.options.headers ?? {} });
+                socket = new ws_1.default(this.options.url, { headers: this.options.headers ?? {}, maxPayload: MAX_INBOUND_MESSAGE_BYTES });
             }
             catch (err) {
                 // The constructor throws raw errors (e.g. SyntaxError for a
@@ -79,6 +91,12 @@ class WsTransport {
                 const error = wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`);
                 this.emitError(error);
                 reject(error);
+                // No socket exists, so no 'close' event will ever fire for
+                // this attempt: run the close notification and reconnect
+                // scheduling the socket close path performs, or onClose
+                // subscribers and the reconnect policy are silently
+                // bypassed for this failure class (HB-572).
+                this.emitClose({ reason: '', unexpected: !this.closeExpected });
                 return;
             }
             this.socket = socket;
@@ -104,7 +122,7 @@ class WsTransport {
                 fail(new errors_js_1.TransportError('connect-timeout', `connection did not open within ${timeoutMs}ms`));
             }, timeoutMs);
             socket.on('open', () => {
-                if (settled) {
+                if (this.socket !== socket || settled) {
                     return;
                 }
                 settled = true;
@@ -116,9 +134,14 @@ class WsTransport {
                 resolve();
             });
             socket.on('pong', () => {
-                this.lastActivityAt = Date.now();
+                if (this.socket === socket) {
+                    this.lastActivityAt = Date.now();
+                }
             });
             socket.on('message', (data) => {
+                if (this.socket !== socket) {
+                    return;
+                }
                 this.lastActivityAt = Date.now();
                 const bytes = toBytes(data);
                 if (bytes) {
@@ -137,17 +160,25 @@ class WsTransport {
                 if (!settled) {
                     fail(wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`));
                 }
-                else {
+                else if (this.socket === socket) {
                     this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.options.url}`));
                 }
             });
             socket.on('close', (code, reason) => {
-                this.stopKeepAlive();
                 if (!settled) {
                     // close()/dispose() or a peer drop before 'open': the pending
-                    // connect() promise must settle, never hang.
+                    // connect() promise must settle, never hang. Settling is
+                    // local to this attempt, so it runs even when this socket
+                    // has already been superseded.
                     fail(new errors_js_1.TransportError('closed-before-open', 'connection closed before it opened'));
                 }
+                if (this.socket !== socket) {
+                    // A superseded socket (force-timed-out close(), dispose()):
+                    // its late close must never touch the current connection's
+                    // state, subscribers or keepalive (HB-571).
+                    return;
+                }
+                this.stopKeepAlive();
                 const wasOpen = this._state === 'open';
                 const failedAttempt = this.lastAttemptFailed;
                 this.lastAttemptFailed = false;
@@ -158,17 +189,7 @@ class WsTransport {
                     reason: reason.toString('utf8'),
                     unexpected: !this.closeExpected && (wasOpen || failedAttempt)
                 };
-                for (const handler of [...this.closeHandlers]) {
-                    try {
-                        handler(info);
-                    }
-                    catch {
-                        // close handlers must not cascade into the socket loop
-                    }
-                }
-                if (info.unexpected && this.reconnectTimer && !this.disposed) {
-                    this.reconnectTimer.schedule();
-                }
+                this.emitClose(info);
             });
         });
     }
@@ -236,6 +257,13 @@ class WsTransport {
             }
             forceTimer = setTimeout(() => {
                 forceTimer = undefined;
+                // The peer never answered the close handshake. Unregister
+                // the socket before terminating it, so its late 'close'
+                // event is recognised as stale and can never run against
+                // a newer connection (HB-571).
+                if (this.socket === socket) {
+                    this.socket = undefined;
+                }
                 try {
                     socket.terminate();
                 }
@@ -246,6 +274,9 @@ class WsTransport {
             }, 2000);
             forceTimer.unref?.();
         });
+        if (this.socket === socket) {
+            this.socket = undefined;
+        }
         this._state = 'closed';
     }
     dispose() {
@@ -344,6 +375,20 @@ class WsTransport {
             catch {
                 // error handlers must not cascade
             }
+        }
+    }
+    /** Notify close subscribers, then engage the reconnect policy for an unexpected close. */
+    emitClose(info) {
+        for (const handler of [...this.closeHandlers]) {
+            try {
+                handler(info);
+            }
+            catch {
+                // close handlers must not cascade into the socket loop
+            }
+        }
+        if (info.unexpected && this.reconnectTimer && !this.disposed) {
+            this.reconnectTimer.schedule();
         }
     }
 }

@@ -12,7 +12,7 @@
 // - an empty or wrongly-shaped response is a structured error, never
 //   an empty result dressed up as success.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.GROUP_SERVER_JID = exports.SERVER_JID = void 0;
+exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.GROUP_SERVER_JID = exports.SERVER_JID = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 /** The server JID most iq namespaces are addressed to (wire fact). */
 exports.SERVER_JID = 's.whatsapp.net';
@@ -51,6 +51,30 @@ const textOf = (node) => {
     return undefined;
 };
 exports.textOf = textOf;
+/**
+ * Resolve the participant id carried by a wire node: the `jid`
+ * attribute wins, then `phone_number` normalised to a phone JID (a
+ * bare digit string is not routable, so it never leaks downstream as
+ * an id), then `lid`. Absent all three, the node names no participant.
+ */
+const participantIdOf = (node) => {
+    const jid = (0, exports.attrOf)(node, 'jid');
+    if (jid) {
+        return jid;
+    }
+    const phoneNumber = (0, exports.attrOf)(node, 'phone_number');
+    if (phoneNumber) {
+        if (phoneNumber.includes('@')) {
+            return phoneNumber;
+        }
+        const digits = phoneNumber.replace(/\D/g, '');
+        if (digits.length > 0) {
+            return `${digits}@s.whatsapp.net`;
+        }
+    }
+    return (0, exports.attrOf)(node, 'lid');
+};
+exports.participantIdOf = participantIdOf;
 /** Text payload of the first child with the given tag. */
 const childText = (node, tag) => {
     return (0, exports.textOf)((0, exports.childOf)(node, tag));
@@ -160,6 +184,20 @@ class IqClient {
      * errors, non-JSON body, missing data path — is a structured error.
      */
     async queryMex(variables, queryId, dataPath) {
+        // Serialise before the stanza is built: a circular structure or
+        // a BigInt leaf makes JSON.stringify throw a raw TypeError, so
+        // that failure is translated into a structured error here at
+        // the boundary instead of escaping to the caller (HB-595).
+        let body;
+        try {
+            body = JSON.stringify({ variables });
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'mex variables are not JSON-serialisable (circular structure or BigInt value)', {
+                dataPath,
+                queryId
+            });
+        }
         const result = await this.port.query({
             tag: 'iq',
             attrs: { type: 'get', to: exports.SERVER_JID, xmlns: 'w:mex' },
@@ -167,7 +205,7 @@ class IqClient {
                 {
                     tag: 'query',
                     attrs: { query_id: queryId },
-                    content: new TextEncoder().encode(JSON.stringify({ variables }))
+                    content: new TextEncoder().encode(body)
                 }
             ]
         });

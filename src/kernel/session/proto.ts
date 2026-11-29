@@ -19,6 +19,16 @@ const MAX_FIELD_NUMBER = 0x1fffffff
 /** Largest unsigned 64-bit varint value (10 bytes on the wire). */
 const MAX_VARINT = (1n << 64n) - 1n
 
+/**
+ * Largest field count readProtoFields will decode from one payload.
+ * Every legitimate handshake message carries well under 10 fields; an
+ * unbounded count lets a peer fill a frame with two-byte varint fields
+ * and stall the event loop for seconds in BigInt parsing before the
+ * certificate is ever verified. 1024 is a loose cap, far above any
+ * real message, that bounds the parse cost of a hostile frame.
+ */
+export const MAX_PROTO_FIELDS = 1024
+
 export class ProtoWriter {
 	private readonly parts: number[] = []
 
@@ -146,6 +156,12 @@ export const readProtoFields = (data: Uint8Array): ProtoField[] => {
 	}
 
 	while (cursor < data.length) {
+		if (fields.length >= MAX_PROTO_FIELDS) {
+			throw new SessionError('bad-protobuf', `protobuf payload carries more than ${MAX_PROTO_FIELDS} fields`, {
+				limit: MAX_PROTO_FIELDS
+			})
+		}
+
 		const tag = readVarint()
 		const fieldBig = tag >> 3n
 		if (fieldBig <= 0n) {

@@ -1,0 +1,267 @@
+// Username surface (D-1488-C) — USync username query + local
+// format validation.
+//
+// Recorded facts this module builds on (spec fragment
+// spec/catalog-fragments/p2-voip.md, written before this code): the
+// USync pattern already implemented in src/services/contacts.ts —
+// an iq 'get' to the server in the 'usync' namespace whose <usync>
+// child carries context="interactive" mode="query" sid last="true"
+// index="0", a <query> holding one element named for the protocol,
+// and a <list> of <user jid> elements; the reply carries
+// <usync><list> of <user> entries; one query holds at most 256
+// users.
+//
+// PARTIAL honesty: the protocol element for this surface follows
+// the recorded naming pattern (<status/>, <contact/> -> <username/>);
+// it is a pattern derivation, not a verified wire capture, and the
+// fragment says so. NOT recorded at all: the stanza that SETS or
+// claims a username, and the server's exact username format rules.
+// setUsername therefore throws a structured
+// 'username/deferred-wire-shape', and validateUsernameFormat is a
+// LOCAL structural guard that claims no server rule.
+//
+// All state lives in class instances (no module singleton). Every
+// malformed input is rejected at the boundary with a structured
+// KernelError whose code starts with 'username/' (or the shared
+// iq/service codes of the tree pattern it rides on).
+
+import { randomBytes } from 'node:crypto'
+
+import type { SessionPort } from '../client/client.js'
+import type { BinaryNode } from '../kernel/codec/index.js'
+import { KernelError } from '../kernel/errors.js'
+import type { DomainService } from './host.js'
+import { SERVER_JID, attrOf, childOf, childrenNamed, requireIqResult, textOf } from './iq.js'
+
+/** Recorded per-query user cap of the tree USync pattern. */
+export const MAX_USERNAME_QUERY_USERS = 256
+/** Local structural length cap for a username (not a recorded server rule). */
+export const USERNAME_MAX_LENGTH = 64
+
+const USERNAME_LOCAL_CHARS = /^[A-Za-z0-9._-]+$/
+
+const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`username/${code}`, message, context)
+}
+
+// ---- local format validation ---------------------------------------------------------
+
+export interface UsernameFormatResult {
+	username: string
+	/** Always 'local': the exact server format rules are not recorded (deferred). */
+	ruleset: 'local'
+}
+
+/**
+ * Validate a username against the LOCAL structural guard: a string
+ * that, once trimmed, is non-empty, at most USERNAME_MAX_LENGTH
+ * characters, and made only of letters, digits, '.', '_' and '-'
+ * (which excludes whitespace, '@' and control characters). This is
+ * a caller-side sanity guard — the server's exact rules (minimum
+ * length, case handling, availability) are not recorded in this
+ * tree and stay DEFERRED.
+ */
+export const validateUsernameFormat = (username: unknown): UsernameFormatResult => {
+	if (typeof username !== 'string') {
+		fail('invalid-format', 'a username must be a string', { reason: 'not-a-string' })
+	}
+
+	const trimmed = (username as string).trim()
+	if (trimmed.length === 0) {
+		fail('invalid-format', 'a username must not be empty', { reason: 'empty' })
+	}
+
+	if (trimmed.length > USERNAME_MAX_LENGTH) {
+		fail('invalid-format', `a username is at most ${USERNAME_MAX_LENGTH} characters under the local guard`, {
+			reason: 'too-long',
+			length: trimmed.length
+		})
+	}
+
+	if (!USERNAME_LOCAL_CHARS.test(trimmed)) {
+		fail('invalid-format', 'a username may only contain letters, digits, ".", "_" and "-" under the local guard', {
+			reason: 'bad-characters'
+		})
+	}
+
+	return { username: trimmed, ruleset: 'local' }
+}
+
+/** True when a value passes the local structural guard; never throws. */
+export const isUsernameFormatValid = (username: unknown): boolean => {
+	try {
+		validateUsernameFormat(username)
+		return true
+	} catch {
+		return false
+	}
+}
+
+// ---- USync username query node (recorded pattern, derived protocol element) -------------
+
+export interface UsernameQueryOptions {
+	/** Fixed sid for golden vectors and tests; a random one is generated when absent (the recorded contacts pattern). */
+	sid?: string
+}
+
+const reqJid = (value: unknown, what: string): string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		fail('invalid-input', `${what} must be a non-empty string`, { what })
+	}
+
+	return value as string
+}
+
+const reqJids = (value: unknown): string[] => {
+	if (!Array.isArray(value) || value.length === 0) {
+		fail('invalid-input', 'a username query needs a non-empty array of user jids')
+	}
+
+	return (value as unknown[]).map((entry, index) => reqJid(entry, `username query jid at index ${index}`))
+}
+
+/**
+ * Build one USync username query iq node for at most
+ * MAX_USERNAME_QUERY_USERS jids, following the recorded contacts
+ * pattern byte-for-byte in structure. The session facade fills the
+ * iq 'id' attribute on send, exactly as with the sibling services.
+ */
+export const buildUsernameQueryNode = (jids: string[], options: UsernameQueryOptions = {}): BinaryNode => {
+	const users = reqJids(jids)
+	if (users.length > MAX_USERNAME_QUERY_USERS) {
+		fail('too-many-users', `one usync username query carries at most ${MAX_USERNAME_QUERY_USERS} users, got ${users.length}`, {
+			count: users.length
+		})
+	}
+
+	const sid = options.sid !== undefined ? reqJid(options.sid, 'username query sid') : randomBytes(8).toString('hex')
+	return {
+		tag: 'iq',
+		attrs: { to: SERVER_JID, type: 'get', xmlns: 'usync' },
+		content: [
+			{
+				tag: 'usync',
+				attrs: { context: 'interactive', mode: 'query', sid, last: 'true', index: '0' },
+				content: [
+					{ tag: 'query', attrs: {}, content: [{ tag: 'username', attrs: {} }] },
+					{ tag: 'list', attrs: {}, content: users.map((jid) => ({ tag: 'user', attrs: { jid } })) }
+				]
+			}
+		]
+	}
+}
+
+// ---- response parse ------------------------------------------------------------------------
+
+export interface UsernameLookupResult {
+	jid: string
+	/** The username the reply carried for this user, or null when its <user> entry carried none. */
+	username: string | null
+}
+
+/**
+ * Parse the <list> of a USync username reply into per-user results,
+ * following the recorded reply pattern: each <user> names its jid
+ * and carries the protocol element as a child whose text is the
+ * value. A user entry without a jid names nobody and is skipped; a
+ * user without a <username> child yields username: null — nothing
+ * is fabricated for it.
+ */
+export const parseUsernameList = (listNode: unknown): UsernameLookupResult[] => {
+	if (!listNode || typeof listNode !== 'object' || (listNode as BinaryNode).tag !== 'list') {
+		fail('invalid-response', 'a usync username response must carry a list node')
+	}
+
+	const results: UsernameLookupResult[] = []
+	for (const user of childrenNamed(listNode as BinaryNode, 'user')) {
+		const jid = attrOf(user, 'jid')
+		if (!jid) {
+			continue
+		}
+
+		const usernameNode = childOf(user, 'username')
+		const text = usernameNode ? textOf(usernameNode) : undefined
+		results.push({ jid, username: text !== undefined && text.length > 0 ? text : null })
+	}
+
+	return results
+}
+
+// ---- the service ------------------------------------------------------------------------------
+
+export interface UsernameServiceOptions {
+	/** Sid generator override, for tests; defaults to random 8-byte hex, as in the recorded pattern. */
+	sidGenerator?: () => string
+}
+
+export class UsernameService implements DomainService {
+	readonly name = 'username'
+	private readonly sidGenerator: (() => string) | undefined
+
+	constructor(
+		private readonly port: SessionPort,
+		options: UsernameServiceOptions = {}
+	) {
+		if (!port || typeof port !== 'object' || typeof port.query !== 'function') {
+			fail('invalid-port', 'UsernameService requires a session port with a query function')
+		}
+
+		this.sidGenerator = options.sidGenerator
+	}
+
+	start(): void {}
+	dispose(): void {}
+
+	/**
+	 * Look up the usernames of one or more users over USync. Lists
+	 * larger than the recorded 256-user query cap are sent as
+	 * successive batches and merged, so no requested user is
+	 * silently left unchecked.
+	 */
+	async queryUsernames(jids: string[]): Promise<UsernameLookupResult[]> {
+		const users = reqJids(jids)
+		const results: UsernameLookupResult[] = []
+		for (let offset = 0; offset < users.length; offset += MAX_USERNAME_QUERY_USERS) {
+			const batch = users.slice(offset, offset + MAX_USERNAME_QUERY_USERS)
+			const node = buildUsernameQueryNode(batch, {
+				...(this.sidGenerator ? { sid: this.sidGenerator() } : {})
+			})
+			// Send the prebuilt node through the port so the golden
+			// node shape is exactly what leaves; validate the reply
+			// with the same guards the IqClient pattern applies.
+			const result = await this.port.query(node)
+			requireIqResult(result, 'usync:username')
+			const usyncNode = childOf(result, 'usync')
+			const listNode = childOf(usyncNode, 'list')
+			if (!listNode) {
+				throw new KernelError('service/invalid-response', 'usync username response carried no list node', {})
+			}
+
+			results.push(...parseUsernameList(listNode))
+		}
+
+		return results
+	}
+
+	/** Look up one user's username; undefined when the reply carried no entry for it. */
+	async queryUsername(jid: string): Promise<UsernameLookupResult | undefined> {
+		const target = reqJid(jid, 'username query jid')
+		const results = await this.queryUsernames([target])
+		return results.find((entry) => entry.jid === target) ?? results[0]
+	}
+
+	/**
+	 * DEFERRED: the stanza that sets or claims a username is not
+	 * recorded in this tree, so nothing is fabricated here. The
+	 * candidate value is still run through the local format guard
+	 * first, so callers get format feedback today.
+	 */
+	async setUsername(username: string): Promise<never> {
+		validateUsernameFormat(username)
+		throw new KernelError(
+			'username/deferred-wire-shape',
+			'the wire shape for setting a username is not recorded in this tree, so no stanza is fabricated for it',
+			{ surface: 'username-set' }
+		)
+	}
+}

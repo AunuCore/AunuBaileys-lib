@@ -24,6 +24,8 @@ export {
 	type RawKeyPair
 } from './creds.js'
 export {
+	MAX_CODE_CHALLENGE_REISSUES,
+	MAX_QR_CHALLENGE_REISSUES,
 	PAIRING_EVENTS,
 	PAIRING_STATES,
 	PAIRING_TRANSITIONS,
@@ -57,6 +59,7 @@ export {
 	encodeClientHello,
 	encodeClientPayload,
 	encodeServerHello,
+	MAX_PROTO_FIELDS,
 	ProtoWriter,
 	readProtoFields,
 	type AppVersionData,
@@ -70,3 +73,6 @@ export {
 	type ServerHello,
 	type UserAgentData
 } from './proto.js'
+
+// Phase 2: validated pairing-code flow + node-error classifier.
+export { DEFAULT_PAIRING_CODE_TIMEOUT_MS, MAX_COMPANION_FINISH_ATTEMPTS, MAX_PAIRING_CODE_TIMEOUT_MS, MIN_PAIRING_CODE_TIMEOUT_MS, PAIRING_CODE_LENGTH, PAIRING_REF_GRACE_MS, PAIRING_REF_TTL_MS, PairingCodeManager, PairingConflictError, PairingRateLimitError, buildCompanionFinishNode, buildPairingCompanionHelloNode, classifyNodeError, extractPairingReference, generatePairingCode, hasProvisionalPairingMarkers, isValidPairingRef, normalizePairingPhone, pairingRefsEqual, sanitizePairingCodeTimeoutMs, validatePairingCustomCode, type PairingCodeCredsHost, type PairingCodeManagerOptions, type PairingCodePort, type PairingRefInput } from './pairing-code.js'

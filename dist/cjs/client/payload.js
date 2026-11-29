@@ -56,6 +56,26 @@ const composeClientPayload = (creds, options = {}) => {
     // A null options object from an untyped caller counts as no options;
     // dereferencing it would leak a raw TypeError across the boundary.
     const opts = options ?? {};
+    // The credentials claim to be normalized, but a hand-assembled
+    // object from a JS host may not be: validate the shape this
+    // composer actually reads — exactly like the store-load boundary
+    // (normalizeLoadedCreds) — so malformed input fails with a
+    // structured SessionError here instead of a raw TypeError from a
+    // dereference or a silently coerced field on the wire.
+    if (!creds || typeof creds !== 'object') {
+        throw new errors_js_1.SessionError('bad-credentials', 'cannot compose a client payload without credentials');
+    }
+    if (creds.me !== undefined && creds.me !== null) {
+        if (typeof creds.me !== 'object' || typeof creds.me.id !== 'string') {
+            throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a string');
+        }
+        if (creds.me.name !== undefined && typeof creds.me.name !== 'string') {
+            throw new errors_js_1.SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof creds.me.name}`);
+        }
+    }
+    if (opts.passive !== undefined && typeof opts.passive !== 'boolean') {
+        throw new errors_js_1.SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof opts.passive}`);
+    }
     const payload = { passive: opts.passive ?? false };
     if (creds.me) {
         const username = numericUsername(creds.me.id);

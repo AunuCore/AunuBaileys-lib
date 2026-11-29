@@ -333,6 +333,14 @@ export class BusinessService implements DomainService {
 		}
 
 		const priceNode = childOf(orderNode, 'price')
+		if (!priceNode) {
+			// An absent price is not a zero total: fabricating one would
+			// present an unreadable price as a free order, where every
+			// sibling read in this service rejects a missing payload
+			// node instead (HB-596).
+			throw new KernelError('service/invalid-response', 'order details response carried no price node', {})
+		}
+
 		const price: { total: number; currency?: string } = { total: sanitizeInt(childText(priceNode, 'total'), 0) }
 		const currency = childText(priceNode, 'currency')
 		if (currency !== undefined) {

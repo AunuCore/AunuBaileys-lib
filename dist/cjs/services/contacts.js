@@ -84,13 +84,34 @@ class ContactsService {
                 return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] };
             });
             const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users);
+            const answered = new Set();
             for (const user of (0, iq_js_1.childrenNamed)(list, 'user')) {
                 const contactNode = (0, iq_js_1.childOf)(user, 'contact');
                 const jid = (0, iq_js_1.attrOf)(user, 'jid');
+                if (jid) {
+                    answered.add(jid);
+                }
+                const contactText = (0, iq_js_1.textOf)(contactNode);
+                if (contactText) {
+                    const digits = contactText.replace(/\D/g, '');
+                    if (digits.length > 0) {
+                        answered.add(`${digits}@s.whatsapp.net`);
+                    }
+                }
                 if (!jid || !contactNode) {
                     continue;
                 }
                 results.push({ jid, exists: (0, iq_js_1.attrOf)(contactNode, 'type') === 'in' });
+            }
+            // A requested number with no entry in the response was not
+            // answered at all: report it explicitly as unverified
+            // instead of dropping it, which would read as "checked".
+            for (const number of batch) {
+                const digits = number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? '';
+                const requestedJid = `${digits}@s.whatsapp.net`;
+                if (digits.length > 0 && !answered.has(requestedJid)) {
+                    results.push({ jid: requestedJid, exists: false, verified: false });
+                }
             }
         }
         return results;

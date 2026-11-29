@@ -227,13 +227,15 @@ test('HB-530 addendum: a download whose arrayBuffer() never resolves times out (
 	assert.ok(Date.now() - started < 2000, 'the stalled body must time out, not hang')
 })
 
-test('HB-530 addendum: an upload whose json() never resolves times out (service/media-timeout)', async () => {
+test('HB-530 addendum: an upload whose body read never resolves times out (service/media-timeout)', async () => {
 	const port = new MediaFakePort()
+	// HB-638 moved the upload body read from response.json() to the
+	// bounded reader, so the stall point is now arrayBuffer() — the
+	// timeout still guards the body phase exactly as before.
 	const neverJsonFetch = async () => ({
 		ok: true,
 		status: 200,
-		json: async () => new Promise(() => {}),
-		arrayBuffer: async () => new ArrayBuffer(0)
+		arrayBuffer: async () => new Promise(() => {})
 	})
 	const media = new MediaService(port, undefined, { fetch: neverJsonFetch, timeoutMs: 100 })
 	const started = Date.now()
@@ -250,11 +252,17 @@ test('HB-530 addendum control: a prompt body still round-trips after the timeout
 	const fakeFetch = async (url, init) => {
 		if (init.method === 'POST') {
 			stored = new Uint8Array(init.body)
+			// HB-638: the upload path reads the body bounded and
+			// JSON.parses it, so the fake must carry the JSON bytes
+			// through arrayBuffer like a real Response.
+			const body = new TextEncoder().encode(
+				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' })
+			)
 			return {
 				ok: true,
 				status: 200,
-				json: async () => ({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' }),
-				arrayBuffer: async () => new ArrayBuffer(0)
+				json: async () => JSON.parse(new TextDecoder().decode(body)),
+				arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
 			}
 		}
 

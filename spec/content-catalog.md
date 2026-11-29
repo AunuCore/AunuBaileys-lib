@@ -691,6 +691,31 @@ Vektor:
 }
 ```
 
+#### Kartu tag kaya AI (rich-tag-card, HB-604)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Kartu tag kaya AI |
+| Kunci konten publik | `richTagCard` |
+| Bentuk proto | Amplop bot-forwarded (field 104: sub-pesan future-proof, message 1) membungkus respons kaya AI (field 97) yang contextInfo-nya (field 4) berisi stempel forward: forwardingScore 21 = 1, isForwarded 22 = true, forwardedAiBotMessageInfo 56 (botJid 2), forwardOrigin 67 = 4 (META_AI). Tag berada di info konteks pesan LUAR (field 35) botMetadata 7: invokerJid 5, modelMetadata 10 (modelNameOverride 3), capabilityMetadata 13 (capabilities 1, varint terpaket) |
+| Aturan generate | `text` tidak kosong atau `submessages` tidak kosong wajib ada; modelNameOverride string tidak kosong; invokerJid string alamat; caps adalah nama enum kapabilitas bot tercatat (nilai 0–90, tabel `BOT_CAPABILITY_TYPES`) atau angka integer ≥ 0 — nama yang tidak dikenal DITOLAK terstruktur, tidak pernah dibuang diam-diam; botJid bawaan `0@bot` |
+| Syarat relay | Node `<biz>`: tidak. Stempel messageSecret: WAJIB — jalur bangun bersama selalu menstempel (dihasilkan bila pemanggil tidak memasok), dan relay mempertahankan stempel serta tag secara utuh (paritas HB-502; implementasi tercatat lain dari kartu ini diketahui tidak menstempel) |
+| Syarat kutipan dan sebutan | Bentuk tercatat tidak membawa contextInfo kutipan/sebutan |
+| Peringatan render | Rendering di chat @lid adalah item uji-live yang TERTUNDA — belum terbukti dan belum terbantahkan |
+| Aturan pengalamatan | Agnostik alamat — BUKAN kind PN-only. Kriteria keanggotaan set PN-only adalah "terbukti rusak di bawah LID" (keluarga native-flow, HB-501); kartu ini keluarga bot-forwarded, bukan native-flow, tidak ada bukti kegagalan LID, dan semua implementasi tercatat memperlakukannya agnostik alamat (keputusan HB-604) |
+| Status vektor | Terverifikasi — vektor `rich-tag-card-basic` |
+
+Vektor:
+
+```json
+{
+  "name": "rich-tag-card-basic",
+  "shape": "Kartu tag kaya AI",
+  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607",
+  "notes": "Kartu teks 'Halo', modelNameOverride 'AunuCore-1', invokerJid '6281@s.whatsapp.net', caps RICH_RESPONSE_TABLE (6) + RICH_RESPONSE_CODE (7). Diturunkan dari encode referensi bentuk tercatat (encoder proto referensi menghasilkan byte yang sama persis dengan urutan field tingkat-atas 35 lalu 104; vektor ini memakai urutan kanonik pohon: konten dulu, info konteks terakhir — kedua urutan ter-parse menjadi kartu yang sama, terbukti di tes)."
+}
+```
+
 #### Pembangun primitif kaya (builder di atas Respons kaya AI)
 
 | Kolom | Isi |
@@ -1117,3 +1142,1707 @@ Pengubah lintas bentuk (bukan bentuk tersendiri, dicatat agar tidak hilang): pem
 - Hex vektor emas untuk ketiga contoh (dan semua entri lain) adalah hutang Fase 1: diisi dari encoder v3 sendiri sesudah kernel codec lulus uji silang terhadap fakta wire di dokumen codec.
 - Peringatan render dan aturan pengalamatan untuk bentuk selain interaktif/a2ui adalah hutang verifikasi Fase 2 per tipe lewat probe perangkat sungguhan.
 - Nasib bentuk balasan warisan (button reply, list reply) pada klien layanan terkini — apakah masih di-render penuh — adalah hutang verifikasi Fase 2.
+
+
+---
+
+# Phase 2 feature-delta entries (fix-all session, post-3.0.1)
+
+Merged by the coordinator from `spec/catalog-fragments/` after the Phase 2 gate. Each fragment was written before its implementation (invariant D); DEFERRED entries record the missing recorded shape instead of a fabricated vector.
+
+<!-- begin fragment p2-auth-proto -->
+# Fragmen katalog Fase 2 — auth-state + proto history-sync (worker p2-auth-proto)
+
+Fragmen ini ditulis SEBELUM implementasi (invarian D) dan digabungkan
+koordinator ke dokumen katalog utama. Worker tidak mengedit
+`spec/content-catalog.md` langsung.
+
+Sumber fakta: `recon-1481.md` bagian D-1481-A dan D-1481-H (nama-nama
+tercatat di sana adalah satu-satunya fakta permukaan yang dipakai di
+bawah; tidak ada bentuk lain yang dikarang).
+
+## Bagian A — D-1481-A: backend auth-state
+
+Auth-state di v3 adalah pasangan kontrak yang sudah ada di pohon:
+`CredsStore` (+ `PairingWindowStore`) dari `src/kernel/session/creds.ts`
+dan `SignalStore` dari `src/signal/signal-store.ts`. Backend baru tidak
+menemukan kontrak baru untuk keduanya; backend menyediakan SATU
+penyimpanan kunci→nilai string (`AuthKeyValueStore`, lihat
+`src/store/auth-state.ts`), dan adapter generik
+`makeAuthStateFromStore(store, options?)` memetakan kedua kontrak di
+atasnya dengan awalan namespace (`<namespace>:`), sehingga:
+
+- creds tersimpan sebagai satu nilai JSON di kunci `creds` (byte
+  ter-encode base64; decode WAJIB lewat `normalizeCredentials` — titik
+  normalisasi tunggal pohon — jadi file/baris korup gagal terstruktur,
+  bukan menjadi material kunci yang salah tafsir);
+- jendela pairing di kunci `pairing-window` (JSON `{attempts,
+  windowStartedAt}`, divalidasi bentuknya di batas);
+- kunci-kunci signal di kunci `identity`, `registration-id`,
+  `pre-key:<id>`, `signed-pre-key:<id>`, `pre-key-high-water`,
+  `session:<address>`, `peer-identity:<identifier>`,
+  `sender-key:<stateKey>` (byte ter-encode base64 di dalam JSON;
+  string sesi engine disimpan apa adanya karena kontrak SignalStore
+  memang string buram).
+
+| Backend (nama tercatat) | Factory v3 | Mekanisme | Driver |
+|---|---|---|---|
+| `use-single-file-auth-state` | `useSingleFileAuthState(path)` | Satu file JSON `{versi, entries}` untuk seluruh namespace; tulis atomik: tulis file sementara di direktori yang sama lalu `rename` (pola atomik kontrak CredsStore pohon); baca ulang dari disk setiap instans baru; file korup / bentuk salah → error terstruktur `auth-state/corrupt-file` | Tidak ada — murni `node:fs` in-tree |
+| `use-sqlite-auth-state` | `useSqliteAuthState(client, options?)` | Tabel `auth_state(k TEXT PRIMARY KEY, v TEXT)`; upsert `ON CONFLICT(k) DO UPDATE` | Host menyuntikkan klien SQL minimal (`SqlAuthClient`: `execute`/`query`); TIDAK ada dependensi keras baru |
+| `use-mysql-auth-state` | `useMysqlAuthState(client, options?)` | Tabel sama; upsert `ON DUPLICATE KEY UPDATE` | Sama seperti sqlite |
+| `use-postgres-auth-state` | `usePostgresAuthState(client, options?)` | Tabel sama; placeholder `$1..$n`; upsert `ON CONFLICT(k) DO UPDATE` | Sama seperti sqlite |
+| `use-mongo-auth-state` | `useMongoAuthState(collection, options?)` | Dokumen `{_id: kunci, value: string}`; upsert `updateOne(..., {upsert:true})` | Host menyuntikkan koleksi minimal (`MongoAuthCollection`: `findOne`/`updateOne`/`deleteOne`/`find`) |
+| `use-redis-auth-state` | `useRedisAuthState(client, options?)` | Satu kunci redis per entri, diawali awalan backend yang dapat dikonfigurasi (`keyPrefix`, bawaan `auth:`); daftar via `keys(<prefix>*)` | Host menyuntikkan klien minimal (`RedisAuthClient`: `get`/`set`/`del`/`keys`) |
+| `auth-store` | `makeAuthStateFromStore(store, options?)` | Adapter generik di atas `AuthKeyValueStore` mana pun (termasuk backend di atas dan `MemoryAuthKeyValueStore` in-tree) | — |
+
+Aturan bersama:
+
+- Opsi `namespace` (bawaan `default`): string 1–64 karakter dari
+  `[A-Za-z0-9._-]`; di luar itu → `ConfigError`. Dua namespace pada
+  penyimpanan yang sama terisolasi penuh (diuji).
+- Opsi `table` untuk backend SQL: identifier sederhana
+  `[A-Za-z_][A-Za-z0-9_]*`, maks 64 (diinterpolasi ke SQL, jadi
+  divalidasi ketat, tidak pernah dari input bebas).
+- Semua kegagalan data (JSON korup, bentuk record salah, angka di luar
+  rentang) → `KernelError` berkode `auth-state/*`; kegagalan driver
+  diteruskan apa adanya dari host (bukan ditelan).
+- Tidak ada state singleton modul, tidak ada timer/listener: backend
+  file menserialkan tulisannya dengan rantai promise internal milik
+  instans; `dispose()` pada hasil factory menandai instans tertutup
+  (operasi berikutnya gagal terstruktur `auth-state/closed`).
+
+### Kebutuhan driver (untuk NOTICE — koordinator menggabungkan)
+
+Pohon punya pola NOTICE (berkas `NOTICE` di akar). Worker tidak
+mengeditnya; entri yang perlu ditambahkan koordinator:
+
+> Backend auth-state eksternal (sqlite/mysql/postgres/mongo/redis)
+> tidak menambah dependensi runtime apa pun: host menyuntikkan klien
+> driver minimal sesuai interface di `src/store/auth-state.ts`, dan
+> lisensi driver pilihan host adalah tanggung jawab host. Backend
+> single-file hanya memakai `node:fs`.
+
+Catatan cakupan: satu factory terekam lain pada D-1481-A (backend
+basis-data tertanam bernama khusus pada catatan recon) TIDAK termasuk
+enam backend yang ditugaskan pada fase ini → DEFERRED (lihat laporan
+worker); tidak diimplementasikan di sini dan namanya tidak ditulis di
+pohon sesuai aturan kebersihan clean-room.
+
+## Bagian H — D-1481-H: proto history-sync — DEFERRED (bentuk wire tak tercatat)
+
+Nama-nama tercatat persis di recon-1481 untuk D-1481-H:
+
+- Tipe pesan: `RecoverableHistoryConversation`
+- Field history-sync: `historyChatId`, `groupHistoryToggleMode`,
+  `omittedConversationsProvided`, `supportOmittedConversationIndex`,
+  `knownEpoch`, `mutationNames`, `refreshSupported`,
+  `isCtwaMessageReceived`, `webviewInteraction`, `transcript`
+
+Status: **DEFERRED untuk seluruh bentuk wire-nya.** Recon hanya
+mencatat NAMA; tidak ada nomor field, tipe wire, pesan induk, maupun
+semantik nilai untuk satu pun nama di atas, dan tidak ada catatan lain
+di pohon (`src/`, `spec/`) yang mengisinya. Mengarang nomor field akan
+membuat vektor emas bohong dan byte yang tidak dikenali server —
+dilarang oleh aturan fase ini. Karena itu:
+
+- TIDAK ada entri bentuk proto baru, TIDAK ada vektor emas untuk
+  D-1481-H pada fragmen ini.
+- Yang diimplementasikan hanya register nama tercatat +
+  penjaga terstruktur di `src/services/history-sync.ts`
+  (`HISTORY_SYNC_RECORDED_MESSAGE_TYPES`,
+  `HISTORY_SYNC_RECORDED_FIELDS`,
+  `assertHistorySyncWireShapeKnown()`): pemanggil yang meminta
+  encode/decode bentuk ini mendapat error terstruktur
+  `content/history-sync-wire-shape-deferred`, bukan byte karangan dan
+  bukan stub senyap.
+- Syarat membuka deferred ini: catatan protokol yang memuat, per nama,
+  pesan induk + nomor field + tipe wire (+ semantik enum untuk
+  `groupHistoryToggleMode`). Setelah itu entri katalog + vektor emas
+  ditulis dulu, baru encoder/decoder ditambahkan mengikuti pola
+  `src/services/message-proto.ts`.
+
+**D-1481-H (lanjutan — permukaan lokal on-demand, 3.0.2 FASE C):**
+Tercatat nama tipe induk `PeerDataOperationRequestType`, nama anggota
+`HISTORY_SYNC_ON_DEMAND`, nama field request
+`historySyncOnDemandRequest`, dan enam nama field: `chatJid`,
+`onDemandMsgCount`, `accountLid`, `oldestMsgId`,
+`oldestMsgTimestampMs`, `oldestMsgFromMe`. Nilai numerik anggota,
+nomor field, dan tipe wire TIDAK tercatat. Permukaan lokal di
+`src/services/history-sync.ts`: registri nama beku
+`HISTORY_SYNC_ON_DEMAND_REGISTRY` + pembangun deskriptor tervalidasi
+`buildHistorySyncOnDemandRequest` (penolakan terstruktur
+`content/invalid-history-sync-on-demand-request`; batas
+`onDemandMsgCount` 1..100 adalah pilihan lokal, bukan fakta wire).
+Langkah byte-encoding `encodeHistorySyncOnDemandRequest` selalu
+menolak dengan `content/history-sync-on-demand-wire-unrecorded`
+sampai nilai anggota/nomor field tercatat. Regresi:
+`test/fix302c-history-sync.test.mjs`.
+
+<!-- end fragment p2-auth-proto -->
+
+<!-- begin fragment p2-scheduled -->
+# Fragmen Katalog Fase 2 — Pesan Terjadwal (D-1481-B) + Status Newsletter (D-1481-C)
+
+Fragmen ini adalah entri katalog untuk delta D-1481-B dan D-1481-C
+sesuai aturan Fase 2: entri + vektor ditulis SEBELUM implementasi, dan
+koordinator menggabungkannya ke `spec/content-catalog.md`. Jangan
+mengedit content-catalog.md dari fragmen ini.
+
+## Kejujuran bentuk (wajib dibaca sebelum memakai entri ini)
+
+Fakta yang tercatat untuk kedua delta ini (dokumen recon run-1481)
+adalah: nama permukaan, algoritma enkripsi kunci pengungkap
+(AES-256-GCM, kunci 32 byte), batas-batas (cap 30/chat, maks 1 media,
+jendela 600 detik–14 hari untuk chat, 600 detik–30 hari untuk
+newsletter, NACK 419), dan nama pembangun node status newsletter.
+Bentuk wire persis stanza terjadwal dan stanza status newsletter
+**tidak tercatat** — tidak ada nomor field, nama atribut, atau tata
+letak node yang terverifikasi untuk keduanya di pohon ini.
+
+Karena itu seluruh bentuk di fragmen ini adalah **bentuk lokal v3**
+yang didefinisikan modulnya sendiri (`src/services/scheduled.ts` dan
+`src/services/newsletter-status.ts`), BUKAN klaim bentuk wire server:
+
+- D-1481-B: envelope lokal adalah protobuf lokal modul (field lokal
+  1–4, lihat entri) yang membawa byte proto konten hasil encoder pohon
+  yang sudah terverifikasi, terenkripsi dengan kunci pengungkap.
+  Pengiriman stanza terjadwal sungguhan ke server = **PARTIAL /
+  DEFERRED** sampai bentuk wire-nya tercatat.
+- D-1481-C: node status adalah node lokal modul; SATU-SATUNYA bagian
+  yang mengikuti bentuk tercatat pohon adalah node reaksi, yang
+  memakai persis pola reaksi newsletter yang sudah ada di
+  `src/services/newsletter.ts` (stanza `<message type="reaction">`
+  dengan anak `<reaction code="…">`, dan `edit="7"` untuk melepas).
+  Bentuk stanza status/revoke server = **PARTIAL / DEFERRED**.
+
+Vektor emas di fragmen ini adalah hex nyata dari encoder pohon sendiri
+atas masukan uji tetap, dan lulus uji round-trip di
+`test/phase2-scheduled.test.mjs`.
+
+---
+
+## D-1481-B — Pesan terjadwal protokol (permukaan lokal)
+
+### Envelope pesan terjadwal terenkripsi
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | scheduled message envelope (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `encodeScheduledMessage` / `decodeScheduledMessage` di `src/services/scheduled.ts` |
+| Bentuk proto | Protobuf LOKAL modul: field 1 = chatId (string), field 2 = sendAtSeconds (varint, detik unix absolut), field 3 = payload terenkripsi kunci pengungkap (bytes; tata letak iv 12 byte ‖ ciphertext ‖ tag GCM 16 byte), field 4 = id terjadwal (string, hanya bila pemanggil memasoknya). Plaintext payload adalah byte proto konten dari `buildMessageProto` pohon |
+| Aturan generate | chatId wajib string tidak kosong dan terklasifikasi chat (user/group) atau newsletter; sendAtSeconds wajib integer aman; jendela divalidasi terhadap nowSeconds pemanggil: selisih 600..1.209.600 detik (14 hari) untuk chat, 600..2.592.000 detik (30 hari) untuk newsletter — di luar itu ditolak `scheduled/invalid-window`; konten wajib lolos `buildMessageProto`; lampiran media maks 1 (lihat aturan hitung pada entri batas di bawah) — lebih dari itu ditolak `scheduled/too-many-media`; reveal key wajib tepat 32 byte |
+| Syarat relay | Node `<biz>`: tidak berlaku (tidak ada stanza yang dibangun). Stempel `messageSecret`: tidak. Pengiriman wire = DEFERRED (bentuk tak tercatat) |
+| Syarat kutipan dan sebutan | Mengikuti konten di dalam payload (contextInfo konten dipertahankan apa adanya oleh encoder pohon) |
+| Peringatan render | Envelope ini tidak pernah dikirim apa adanya ke server pada versi ini; ia adalah permukaan lokal tervalidasi + bukti enkripsi round-trip |
+| Aturan pengalamatan | chatId mengikuti mode chat; newsletter wajib alamat `@newsletter` |
+| Status vektor | Terverifikasi (lokal) — vektor `scheduled-envelope-basic` |
+
+Vektor (diisi dari encoder v3 sendiri; kunci pengungkap uji =
+0x00..0x1f berurutan, IV uji = 0x00..0x0b berurutan, nowSeconds tetap
+1.700.000.000, sendAtSeconds = now + 3600, konten teks tetap):
+
+```json
+{
+  "name": "scheduled-envelope-basic",
+  "shape": "scheduled message envelope (local)",
+  "bytes": "0a1536323831313140732e77686174736170702e6e65741090fecfaa061a27000102030405060708090a0b4d0b827eb78fa37ffa20fb1becfff0a81c091eb12ae0b65b3b9564",
+  "notes": "Envelope lokal atas konten teks 'Terjadwal' untuk chat uji 628111@s.whatsapp.net; decode dengan kunci yang sama mengembalikan chatId, sendAtSeconds, dan konten yang identik; decode dengan kunci lain gagal terstruktur."
+}
+```
+
+### Enkripsi kunci pengungkap (reveal key)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | reveal-key encryption (AES-256-GCM) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `encryptWithRevealKey` / `decryptWithRevealKey`, `generateRevealKey` |
+| Bentuk proto | Bukan proto: byte mentah iv (12) ‖ ciphertext ‖ tag (16). Kunci tepat 32 byte; IV acak 12 byte per enkripsi kecuali pemanggil memasok IV tetap (untuk vektor/uji) |
+| Aturan generate | Plaintext wajib Uint8Array tidak kosong; kunci bukan 32 byte ditolak `scheduled/reveal-key-invalid`; IV yang dipasok bukan 12 byte ditolak `scheduled/reveal-iv-invalid` |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Kegagalan autentikasi GCM (kunci salah / byte diubah) selalu `scheduled/reveal-decrypt-failed`, tidak pernah plaintext parsial |
+| Aturan pengalamatan | Tidak berlaku |
+| Status vektor | Terverifikasi — vektor `reveal-key-basic` |
+
+Vektor (kunci uji 0x00..0x1f, IV uji 0x00..0x0b, plaintext tetap
+'jadwal-terbuka' sebagai byte UTF-8):
+
+```json
+{
+  "name": "reveal-key-basic",
+  "shape": "reveal-key encryption (AES-256-GCM)",
+  "bytes": "000102030405060708090a0b2d63b26ca489ef6fe833f5feda882122a4621e86b89d2bd25c3ca84aaf27",
+  "notes": "Membuktikan tata letak iv‖ciphertext‖tag dan round-trip AES-256-GCM dengan kunci pengungkap 32 byte."
+}
+```
+
+### Batas penjadwalan (aturan, bukan bentuk)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | scheduled limits |
+| Kunci konten publik | (bukan kunci konten) — konstanta `SCHEDULED_PER_CHAT_CAP`, `SCHEDULED_MAX_MEDIA_ATTACHMENTS`, `SCHEDULED_MIN_DELAY_SECONDS`, `SCHEDULED_CHAT_MAX_DELAY_SECONDS`, `SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS`, dan kelas `ScheduledMessageRegistry` |
+| Bentuk proto | Tidak ada |
+| Aturan generate | Cap 30 entri terjadwal per chat ditegakkan registry lokal per instance: entri ke-31 untuk chat yang sama ditolak `scheduled/chat-cap-exceeded` (konteks membawa chatId, cap, count). Hitung media: bentuk media tunggal (image/video/audio/document/sticker/stickerAudio) = 1; album = jumlah itemnya (atau jumlah expected counts bila item tak ada); gambar produk = 1; bentuk lain = 0. Lebih dari 1 ditolak `scheduled/too-many-media` SEBELUM enkripsi/encode |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Cap dan jendela adalah fakta tercatat recon; penegakannya di sini lokal (per instance registry), bukan klaim penegakan server |
+| Aturan pengalamatan | Per chat sesuai chatId tervalidasi |
+| Status vektor | Terverifikasi oleh uji batas di `test/phase2-scheduled.test.mjs` (tanpa vektor byte) |
+
+### Pengungkapan bersyarat (conditional reveal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | conditional reveal message (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildConditionalRevealMessage` |
+| Bentuk proto | Pasangan lokal { envelope, revealKey }: envelope sama dengan entri envelope di atas; revealKey adalah kunci 32 byte yang menahan plaintext — tanpa kunci itu `decodeScheduledMessage` gagal terstruktur, dengan kunci itu konten terbuka utuh |
+| Aturan generate | Sama dengan envelope; kunci dibuat acak bila pemanggil tidak memasoknya, dan kunci yang dipasok divalidasi 32 byte. Kunci TIDAK pernah tertanam di dalam envelope |
+| Syarat relay | Tidak berlaku; distribusi kunci ke penerima adalah urusan pemanggil di luar modul ini |
+| Syarat kutipan dan sebutan | Mengikuti konten |
+| Peringatan render | Inilah seluruh semantik "bersyarat" yang dapat dibuktikan dari fakta tercatat; mekanisme wire pengungkapan server = DEFERRED |
+| Aturan pengalamatan | Sama dengan envelope |
+| Status vektor | Terverifikasi oleh uji round-trip conditional-reveal di `test/phase2-scheduled.test.mjs` (memakai vektor envelope yang sama) |
+
+### Pembatalan jadwal (unschedule) + node meta + NACK 419
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | unschedule descriptor / scheduled meta node / scheduled NACK (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildUnscheduleProtocolMessage`, `buildScheduledMsgMetaNode`, `scheduledErrorFromNack`, `isScheduledNack419`, konstanta `SCHEDULED_NACK_CODE` = 419 |
+| Bentuk proto | Deskriptor lokal tervalidasi { kind: 'unschedule', chatId, scheduledId } dan node meta lokal `<scheduled id to send_at>` — keduanya bentuk modul, BUKAN stanza wire. Tidak ada nomor type protokol yang dikarang untuk pembatalan: type protokol pohon yang tercatat (0/3/11/14/27) tidak memuat pembatalan jadwal |
+| Aturan generate | chatId + scheduledId wajib string tidak kosong. NACK: node/stanza error dibaca lewat penjaga pohon (`stanzaErrorOf`); kode stanza '419' menjadi KernelError `scheduled/nack-419`, kode lain menjadi `scheduled/nack`, tanpa error menjadi `scheduled/invalid-nack` |
+| Syarat relay | Tidak berlaku — pengiriman pembatalan ke server = DEFERRED |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | 419 adalah fakta tercatat recon sebagai kode NACK permukaan terjadwal; pemetaan ini hanya menerjemahkan kode itu ke error terstruktur lokal |
+| Aturan pengalamatan | Mengikuti chatId |
+| Status vektor | Terverifikasi oleh uji NACK/meta di `test/phase2-scheduled.test.mjs` (tanpa vektor byte) |
+
+---
+
+## D-1481-C — Pengirim status newsletter (permukaan lokal)
+
+### Node status newsletter
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter status node (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildNewsletterStatusNode`, `makeNewsletterStatusSender` di `src/services/newsletter-status.ts` |
+| Bentuk proto | Node LOKAL modul: `<message to="<jid newsletter>">` dengan satu anak `<status>` yang isinya byte proto konten dari `buildMessageProto` (konten apa pun yang encoder pohon dukung, termasuk teks). Atribut stanza selain `to` TIDAK dikarang |
+| Aturan generate | jid wajib terklasifikasi newsletter (`@newsletter`); konten wajib ada dan lolos encoder pohon; kegagalan bentuk = error terstruktur `newsletter-status/*` |
+| Syarat relay | Node `<biz>`: tidak. Stempel: tidak. Pengiriman memakai `SessionPort.sendNode` pohon |
+| Syarat kutipan dan sebutan | Mengikuti konten (contextInfo konten) |
+| Peringatan render | Bentuk stanza status server tidak tercatat — node ini adalah permukaan lokal; kesesuaian wire = DEFERRED |
+| Aturan pengalamatan | Wajib alamat newsletter |
+| Status vektor | Terverifikasi (lokal) — vektor `newsletter-status-basic` (hex = enkode codec biner pohon atas node lokal) |
+
+Vektor (jid uji tetap 120363000@newsletter, konten teks tetap
+'Status kanal'):
+
+```json
+{
+  "name": "newsletter-status-basic",
+  "shape": "newsletter status node (local)",
+  "bytes": "00f8041311faff85120363000ffc0a6e6577736c6574746572f801f8020bfc0e0a0c537461747573206b616e616c",
+  "notes": "Hex adalah encodeNode (codec biner pohon) atas node status lokal; membuktikan bentuk node lokal + byte proto konten teks di dalam anak <status>."
+}
+```
+
+### Node reaksi status newsletter
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter status reaction node |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildNewsletterStatusReactionNode` |
+| Bentuk proto | Persis pola reaksi newsletter tercatat pohon (`NewsletterService.reactToMessage`): `<message to type="reaction" server_id="…">` dengan anak `<reaction code="…">`; tanpa code (melepas reaksi) atribut `edit="7"` dan anak `<reaction>` kosong |
+| Aturan generate | jid wajib newsletter; serverId wajib string tidak kosong; reaction (bila ada) wajib string tidak kosong |
+| Syarat relay | Pengiriman lewat `SessionPort.query` seperti pola tercatat, jawaban divalidasi `assertIqOk` pohon |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Satu-satunya entri fragmen ini yang bentuk stanzanya tercatat di pohon |
+| Aturan pengalamatan | Wajib alamat newsletter |
+| Status vektor | Terverifikasi oleh uji bentuk node di `test/phase2-scheduled.test.mjs` (kesetaraan pola dengan reactToMessage) |
+
+### Node cabut status newsletter (revoke)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter status revoke node (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildNewsletterStatusRevokeNode` |
+| Bentuk proto | Node LOKAL modul: `<message to="<jid newsletter>" server_id="…">` dengan satu anak `<revoke>` kosong. Bentuk stanza cabut server TIDAK tercatat = PARTIAL |
+| Aturan generate | jid wajib newsletter; serverId wajib string tidak kosong |
+| Syarat relay | Pengiriman lewat `SessionPort.sendNode` |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Permukaan lokal tervalidasi saja; wire = DEFERRED |
+| Aturan pengalamatan | Wajib alamat newsletter |
+| Status vektor | Terverifikasi (lokal) oleh uji bentuk node di `test/phase2-scheduled.test.mjs` |
+
+### Ack status newsletter
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter status ack parse |
+| Kunci konten publik | (bukan kunci konten) — fungsi `parseNewsletterStatusAck` |
+| Bentuk proto | Bukan bentuk keluar: parser atas node jawaban — membaca atribut `id` dan `server_id`, dan anak `<error>` lewat penjaga pohon (`stanzaErrorOf`): ada error → KernelError `newsletter-status/ack-error` membawa kode/teks stanza; node bukan objek/node tanpa identitas apa pun → `newsletter-status/invalid-ack` |
+| Aturan generate | Tidak berlaku (parser) |
+| Syarat relay | Dipakai pengirim (`makeNewsletterStatusSender`) pada jawaban `query` untuk reaksi, dan tersedia untuk jawaban status/revoke bila jalur wire-nya kelak tercatat |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Bentuk ack server tidak tercatat; parser ini defensif terhadap bentuk umum node pohon (atribut + anak error), bukan klaim tata letak ack |
+| Aturan pengalamatan | Tidak berlaku |
+| Status vektor | Terverifikasi oleh uji ack ok/error/rusak di `test/phase2-scheduled.test.mjs` |
+
+<!-- end fragment p2-scheduled -->
+
+<!-- begin fragment p2-constructors -->
+# Fragmen Katalog Fase 2 — Konstruktor Modern (D-1481-D)
+
+Fragmen ini adalah entri katalog untuk keluarga konstruktor modern
+D-1481-D. Fragmen ini TIDAK menggantikan `spec/content-catalog.md`;
+koordinator menggabungkannya ke katalog utama. Bahasa dokumen:
+Bahasa Indonesia, mengikuti templat entri katalog utama (Bagian 2).
+
+## Fakta tercatat yang menjadi satu-satunya dasar
+
+Recon-1481 (bagian D-1481-D) hanya mencatat NAMA fungsi konstruktor
+pada sisi donor, dalam satu baris alokasi. Recon itu secara eksplisit
+menyatakan rincian sisi donor bersandar pada diseksi worker dan
+verifikasi per-fungsi TIDAK dilakukan — catatan alokasi, bukan
+implementasi terverifikasi. Tidak ada nomor field, tidak ada layout
+sub-pesan, tidak ada batas/kap, tidak ada enum, dan tidak ada vektor
+yang tercatat untuk satu pun konstruktor di bawah. Katalog utama dan
+pohon `src/` juga tidak memuat bentuk-bentuk ini (0 hit, diverifikasi
+induk pada recon-1481).
+
+Konsekuensi (invarian D + aturan kejujuran pohon): setiap konstruktor
+di bawah berstatus **DEFERRED** — bentuk wire tak tercatat di
+recon-1481. Mengarang nomor field atau hex vektor emas untuk bentuk
+ini dilarang. Yang dibangun pada Fase 2 hanyalah permukaan jujur di
+`src/services/modern-constructors.ts`: masukan pemanggil divalidasi
+secara terstruktur (batas koleksi, sanitasi angka, kunci pesan), lalu
+konstruktor menolak dengan error terstruktur
+`content/modern-constructor-deferred` per konstruktor — tidak ada
+byte yang pernah dihasilkan, tidak ada yang dibuang senyap.
+
+Bidang masukan pada kolom "Aturan generate" di bawah adalah bidang
+DESKRIPTIF sisi pemanggil (rancangan API sendiri, bukan fakta wire):
+dipakai hanya untuk validasi sebelum penolakan DEFERRED.
+
+## Entri per konstruktor
+
+#### Konstruktor pertanyaan (question)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | question message / response / reply (keluarga konstruktor pertanyaan) |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `text` string tidak kosong wajib; `options` opsional larik string tidak kosong, maks 64. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481; vektor emas tidak ditulis karena akan menjadi karangan |
+
+#### Konstruktor komentar (comment)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | comment message |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `text` string tidak kosong wajib; `targetId` opsional string tidak kosong. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor tambah opsi poll (poll-add-option)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | poll add option message |
+| Kunci konten publik | (belum ada — DEFERRED). Bentuk ini BUKAN pembuatan poll (field 64, sudah terisi di katalog utama) dan bukan vote poll (field 50) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `pollKey` kunci pesan lengkap (chat + id tidak kosong — bentuk kunci yang sama dengan yang dipakai encoder bersama); `options` larik 1..64 string tidak kosong. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Kunci pembuatan poll adalah referensi; perlakuan contextInfo tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor undangan peristiwa (event-invite)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | event invite message |
+| Kunci konten publik | (belum ada — DEFERRED). Bentuk ini BUKAN peristiwa (field 75) dan bukan undangan grup (field 28), keduanya sudah terisi di katalog utama |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `eventName` string tidak kosong wajib; `invitees` opsional larik string tidak kosong, maks 64. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor panggilan terjadwal (scheduled-call)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | scheduled call creation / edit message |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 (varian buat dan edit sama-sama tidak tercatat) |
+| Aturan generate | Masukan deskriptif tervalidasi: `startTime` angka wajib, disanitasi finite dan positif; `mode` opsional `create`/`edit` (bawaan `create`); mode `edit` wajib `callId` string tidak kosong. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor sebutan status (status-mention)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | status mention message |
+| Kunci konten publik | (belum ada — DEFERRED). Sebutan pada contextInfo pesan biasa (field sebutan baku) adalah mekanisme lain yang sudah tercatat; bentuk status ini terpisah dan tidak tercatat |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `mentions` larik 1..64 string tidak kosong wajib; `text` opsional string tidak kosong. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat untuk bentuk status ini |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor jawaban pertanyaan status (question-answer)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | status question answer message |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `answer` string tidak kosong wajib. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor add-yours status (addYours)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | status add-yours association |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `prompt` string tidak kosong wajib. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor audiens status (audience)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | status audience (faset audiens dari metadata audiens status) |
+| Kunci konten publik | (belum ada — DEFERRED). Recon-1481 mencatat audiens dan metadata sebagai SATU nama fungsi gabungan; pemisahan wire antara faset audiens dan faset metadata TIDAK tercatat |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `participants` larik 1..64 string tidak kosong wajib. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Konstruktor metadata status (metadata)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | status audience metadata (faset metadata dari metadata audiens status) |
+| Kunci konten publik | (belum ada — DEFERRED). Sama seperti faset audiens: satu nama gabungan tercatat di recon-1481, tanpa pemisahan wire yang tercatat |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif tervalidasi: `entries` objek tidak kosong wajib, maks 64 entri, kunci dan nilai string tidak kosong. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+## Syarat pencabutan status DEFERRED (per konstruktor, sendiri-sendiri)
+
+Status satu konstruktor hanya boleh dicabut bila, untuk konstruktor
+itu sendiri, tersedia fakta wire tercatat baru (nomor field pembawa,
+layout sub-pesan, aturan generate/relay) dari sumber protokol yang
+dapat dirujuk — lalu entri ini diperbarui, vektor emas nyata ditulis
+dari encoder v3, dan uji round-trip generate↔parse ditambahkan pada
+perubahan yang sama. Pencabutan satu konstruktor tidak mencabut
+status konstruktor lain.
+
+<!-- end fragment p2-constructors -->
+
+<!-- begin fragment p2-pairing -->
+# Fragmen Katalog Fase 2 — Pairing Code (D-1483-A + D-1484-A)
+
+Status: entri katalog untuk bentuk pairing-code. Ditulis HANYA dari fakta
+protokol tercatat pada recon internal run-1483/run-1484. Bentuk wire di
+luar daftar fakta di bawah ditandai **PARTIAL** — tidak dikarang.
+
+## Fakta tercatat (kontrak)
+
+1. Normalisasi nomor pairing: hasil 6–15 digit, digit pertama bukan `0`.
+2. Permintaan kode berjalan lewat IQ berisi node `link_code_companion_reg`
+   stage `companion_hello`; nonce pairing = tepat SATU byte NUL
+   (bukan karakter ASCII `'0'`).
+3. Referensi pairing (ref): TTL 180.000 ms + grace 30.000 ms; validasi
+   ketat — perbandingan byte-eksak (Buffer.equals) terhadap ref yang
+   disimpan, dan umur ref di dalam TTL+grace.
+4. State pairing pending: kredensial provisional
+   (`me`/`pairingCode`/`pairingEphemeralKeyPair`/`pairingCodeRef`/
+   `pairingCodeGeneratedAt`) di-rollback dari snapshot saat
+   kedaluwarsa/batal/selesai (end).
+5. Konflik terstruktur 409 bila akun sudah terdaftar atau ada request
+   pending.
+6. Kode kustom: tepat 8 karakter alfanumerik.
+7. `cancelPairingCode` membatalkan pending + rollback.
+8. Timeout pairing dapat dikonfigurasi, min 30.000 ms, maks 180.000 ms.
+9. Handler `link_code_companion_reg`: hanya stage `primary_hello` yang
+   memicu `companion_finish`; cap 3 percobaan; dedup saat finish sedang
+   in-flight; finish berjalan di latar (ACK notifikasi tidak tertahan);
+   `registered=true` TIDAK diset di handler (menunggu pair-success);
+   ref yang dikirim adalah ref dari jawaban `companion_hello`, bukan
+   gema notifikasi.
+10. Kode hanya diekspos sesudah server mengembalikan ref — permintaan
+    berjalan lewat jalur query (menunggu jawaban), bukan kirim-but.
+11. Klasifikasi error node (D-1484-A): kode `429` atau teks
+    `rate-overlimit` → error terstruktur 429 dengan `isRateLimited`,
+    `retryable: false`, dan `retryAfterMs` (dari `retry_after_ms`, atau
+    `retry_after` detik → ms). `requestPairingCode` yang kena rate-limit
+    → rollback kredensial provisional + error 429 berisi petunjuk retry,
+    TANPA auto-retry. Error node umum juga lewat classifier yang sama.
+
+## PARTIAL (di luar fakta tercatat — jangan dianggap terverifikasi)
+
+- Tata letak child di bawah node stage (`link_code_pairing_nonce`,
+  `phone`, `pairing_code`, `ephemeral` pada hello; node `ref` pada
+  finish; bungkus `notification` pada finish; atribut `to`/`xmlns` pada
+  IQ hello): record hanya menetapkan nama node stage, stage-nya, dan
+  byte nonce. Layout v3 di `src/kernel/session/pairing-code.ts` adalah
+  pilihan minimal v3 sampai sub-bentuk ini terverifikasi.
+- Cara ref diekstrak dari jawaban hello: v3 menerima child `ref` di
+  bawah node `link_code_companion_reg`, atau konten byte/string node
+  itu sendiri. Bentuk lain → ref dianggap tidak ada → request gagal
+  terstruktur + rollback.
+- Nilai bawaan timeout 120.000 ms adalah pilihan v3 di dalam rentang
+  tercatat 30–180 dtk.
+- Alfabet kode yang di-generate v3 (A–Z0–9) memenuhi aturan tercatat
+  "8 alfanumerik"; record tidak menetapkan alfabet generate.
+
+## Entri katalog
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | pairing code request (companion registration) |
+| Kunci konten publik | `client.requestPairingCode(phone, customCode?) -> Promise<string>`; `client.cancelPairingCode() -> Promise<boolean>` |
+| Bentuk proto | IQ `type=set` berisi node `link_code_companion_reg` stage `companion_hello` dengan nonce 1 byte NUL (lihat PARTIAL untuk layout child); jawaban IQ membawa ref pairing |
+| Aturan generate | Nomor dinormalisasi dulu (6–15 digit, tanpa 0 di depan); kode kustom divalidasi tepat 8 alfanumerik atau di-generate memenuhi bentuk yang sama; kredensial provisional diambil dari snapshot; kode hanya dikembalikan sesudah ref diterima |
+| Syarat relay | Tidak berlaku (bukan bentuk pesan relay) |
+| Syarat kutipan dan sebutan | Tidak ada |
+| Peringatan render | Nonce ASCII `'0'` adalah fakta wire yang SALAH — wajib byte NUL tunggal. Ref gema notifikasi tidak boleh dipakai; ref tersimpan dari hello yang dipakai |
+| Aturan pengalamatan | Nomor bentuk internasional digit-saja hasil normalisasi |
+| Status vektor | Terverifikasi oleh tes v3 sendiri — vektor `pairing-companion-hello-nonce`, `pairing-phone-normalization`, `pairing-ref-validity`, `pairing-rate-limit-classifier` di `test/phase2-pairing-code.test.mjs` |
+
+## Vektor emas
+
+```json
+{
+  "name": "pairing-companion-hello-nonce",
+  "shape": "pairing code request (companion registration)",
+  "bytes": "00",
+  "notes": "Konten node link_code_pairing_nonce pada stanza companion_hello yang ditangkap port palsu: tepat satu byte NUL (hex 00), membuktikan nonce bukan ASCII '0' (hex 30) dan bukan string kosong."
+}
+```
+
+```json
+{
+  "name": "pairing-phone-normalization",
+  "shape": "pairing code request (companion registration)",
+  "bytes": "363238313233343536373839",
+  "notes": "Hex UTF-8 dari hasil normalisasi masukan '+62 812-3456-789' -> '628123456789' (diterima); '08123456789' (0 di depan), '12345' (5 digit), dan 16 digit ditolak terstruktur."
+}
+```
+
+```json
+{
+  "name": "pairing-ref-validity",
+  "shape": "pairing code request (companion registration)",
+  "bytes": "7265662d746573742d3031",
+  "notes": "Hex UTF-8 ref uji 'ref-test-01': valid pada umur 180000 ms dan 210000 ms (TTL+grace), tidak valid pada 210001 ms, dan tidak valid untuk kandidat byte berbeda pada umur berapa pun."
+}
+```
+
+```json
+{
+  "name": "pairing-rate-limit-classifier",
+  "shape": "pairing code request (companion registration)",
+  "bytes": "343239",
+  "notes": "Hex UTF-8 kode '429': attrs {code:'429', retry_after:'2'} terklasifikasi 429 dengan retryAfterMs 2000, isRateLimited true, retryable false; teks 'rate-overlimit' juga terklasifikasi 429; retry_after_ms menang atas retry_after."
+}
+```
+
+<!-- end fragment p2-pairing -->
+
+<!-- begin fragment p2-builder -->
+# Fragmen Katalog Fase 2 — Builder Set (D-1487-A/B/C)
+
+Status: fragmen untuk digabung koordinator ke `spec/content-catalog.md`.
+Sumber deskripsi tercatat: laporan farm MEGA-1486 (irisan npm ekor) —
+tiga nama permukaan dengan deskripsi perilaku, TANPA bentuk wire baru:
+(1) builder pesan terpadu versi 4.7 dengan namespace berisi pembangun
+respons kaya AI, tombol alir asli, tombol klasik, carousel, dan toolkit;
+(2) pemeriksa status ban nomor lewat API eksternal (`checkBan`);
+(3) menu kaya (`sendRich`) dengan gambar header opsional, tombol aksi,
+kartu carousel, dan footer tautan.
+
+ATURAN fragmen ini (invarian D): TIDAK ADA bentuk wire baru. Setiap
+pembangun mengkompilasi ke bentuk yang SUDAH terverifikasi di katalog
+utama (respons kaya AI field 97, kartu interaktif field 45, tombol
+warisan field 42) lewat encoder bersama `message-proto.ts`. Faset yang
+deskripsinya tercatat tetapi bentuk wire-nya TIDAK tercatat di katalog
+utama divalidasi penuh lalu dilaporkan per-faset pada daftar `deferred`
+hasil — pola yang sama dengan pembangun primitif kaya yang sudah ada —
+tidak di-encode dengan field karangan dan tidak dibuang senyap.
+
+## Entri A — Pembangun pesan terpadu (MessageBuilder, D-1487-A)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Pembangun pesan terpadu (bukan kunci konten baru) |
+| Kunci konten publik | (bukan kunci konten baru) — kelas `AIRichBuilder`, `ButtonBuilder`, `ButtonV2Builder`, `CarouselBuilder`, dikelompokkan pada konstanta `MB`; konstanta versi `MESSAGE_BUILDER_VERSION = '4.7'` |
+| Bentuk proto | Sama persis dengan bentuk sasaran kompilasi: AIRich → respons kaya AI (field 97); Button → kartu interaktif native flow (field 45); ButtonV2 → tombol warisan (field 42); Carousel → kartu interaktif dengan field carousel 7 |
+| Aturan generate | Metode tercatat saja: AIRich `setTitle/setFooter/addText/addCode/addTable/addSuggest`; Button `setTitle/setBody/setFooter/setImage/addReply/addUrl/addCopy/toCard`; ButtonV2 `setTitle/setSubtitle/setBody/setFooter/setThumbnail/addButton`; Carousel `setBody/setFooter/addCard`. Semua masukan divalidasi di batas (string tidak kosong, URL http(s) untuk faset URL, koleksi terbatas: tombol ≤32, kartu ≤32, primitif mengikuti batas pembangun kaya). Tombol balas Button dikompilasi persis pola vektor katalog `interactive-card-biz-basic` (nama `cta`, paramsJson `{"id":...}`) |
+| Faset deferred (tercatat, tanpa bentuk wire tercatat) | Button `addUrl`/`addCopy` (paramsJson tombol URL/salin tidak tercatat di katalog); Button `setImage` dan header media kartu carousel (bentuk interaktif v3 tidak membawa field header media); ButtonV2 `setTitle/setSubtitle/setThumbnail` (bentuk tombol warisan hanya membawa contentText/footerText/tombol); AIRich `setTitle/setFooter` serta primitif code/table/suggestions (mengikuti daftar deferred pembangun primitif kaya); Toolkit `getMp4Preview` (bergantung perkakas eksternal di luar pohon, tanpa bentuk tercatat) dan ekspor `bind` (disebut tanpa deskripsi perilaku apa pun) |
+| Syarat relay | Mengikuti bentuk sasaran; keluarga interaktif (Button/Carousel) mewarisi syarat `<biz>` + stempel `messageSecret` dan aturan PN dari entri 4.3 katalog utama |
+| Syarat kutipan dan sebutan | contextInfo baku lewat bentuk sasaran |
+| Peringatan render | Kartu carousel menurut deskripsi tercatat WAJIB ber-header gambar/video; pembangun menegakkan kehadiran URL media di tingkat builder, tetapi faset medianya sendiri deferred (lihat atas) — kartu terkirim tanpa media header pada versi ini |
+| Aturan pengalamatan | Mengikuti bentuk sasaran; interaktif wajib PN |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `builder-button-basic`, `builder-buttonv2-basic`, `builder-carousel-basic`, `builder-airich-basic` (hex nyata dari encoder v3 sendiri, diisi pada perubahan yang sama) |
+
+Vektor:
+
+```json
+{
+  "name": "builder-button-basic",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "ea02590a0d0a0b53656c656374204d656e7512220a2043686f6f7365206f6e65206f6620746865206f7074696f6e732062656c6f772e1a0a0a085069636b206f6e6532180a140a03637461120d7b226964223a2270696e67227d1801",
+  "notes": "Button: title 'Select Menu', body 'Choose one of the options below.', footer 'Pick one', satu tombol balas ('Ping','ping'). Membuktikan kompilasi fluent → bentuk interaktif katalog tanpa pembungkus tambahan."
+}
+```
+
+```json
+{
+  "name": "builder-buttonv2-basic",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "d20244321143686f6f736520616e20616374696f6e2e3a09466f6f7465722056324a100a046d656e7512060a044d656e7518014a100a0470696e6712060a0450696e6718015002",
+  "notes": "ButtonV2: body 'Choose an action.', footer 'Footer V2', dua tombol ('Menu','menu') dan ('Ping','ping'). Membuktikan kompilasi fluent → bentuk tombol warisan katalog."
+}
+```
+
+```json
+{
+  "name": "builder-carousel-basic",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "ea02940112200a1e43686f6f7365206f6e65206f66207468652063617264732062656c6f772e1a110a0f4361726f7573656c20666f6f7465723a5d0a2a120c0a0a46697273742063617264321a0a160a03637461120f7b226964223a22636172645f31227d18010a2b120d0a0b5365636f6e642063617264321a0a160a03637461120f7b226964223a22636172645f32227d180110011801",
+  "notes": "Carousel dua kartu (masing-masing ber-URL gambar + body + satu tombol balas), body 'Choose one of the cards below.', footer 'Carousel footer'. Membuktikan kompilasi fluent → bentuk carousel katalog; faset gambar kedua kartu ada pada daftar deferred."
+}
+```
+
+```json
+{
+  "name": "builder-airich-basic",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "8a06200801121c08021a1852696e676b6173616e20686173696c20756e74756b6d752e",
+  "notes": "AIRich satu addText('Ringkasan hasil untukmu.') — byte identik dengan vektor ai-rich-basic katalog: namespace builder tidak menambah bentuk apa pun di atas pembangun primitif kaya."
+}
+```
+
+## Entri B — Pemeriksa status ban (Ban Checker, D-1487-B)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Pemeriksa status ban nomor (bukan bentuk pesan — permukaan layanan) |
+| Kunci konten publik | (bukan kunci konten) — kelas `BanChecker`, fungsi `checkBan`, normalisasi `normalizeBanCheckNumber` di lapisan layanan |
+| Bentuk proto | Tidak ada. Deskripsi tercatat: query status ban sebuah nomor telepon LEWAT API EKSTERNAL; hasil bukan konfirmasi resmi status akun. Endpoint, format permintaan, dan format respons API eksternal itu TIDAK tercatat di mana pun di pohon/spec |
+| Aturan generate | Nomor dinormalisasi di batas (digit saja, 7..15 digit sesudah membuang `+`, spasi, tanda pisah, dan sufiks JID/perangkat) dan ditolak terstruktur bila di luar itu. Pemeriksaan berjalan LEWAT PORT yang disuntik pemanggil (`BanCheckProvider`, kontrak v3 sendiri: nomor ternormalisasi → `{ banned: boolean, detail?: string }`); respons provider divalidasi bentuknya dan penolakan provider dibungkus error terstruktur `service/ban-check-*` |
+| Status | PARTIAL secara desain: tanpa provider yang disuntik, `check` menolak terstruktur `service/ban-check-no-provider`. Mengarang endpoint/respons API eksternal dilarang; permukaan ini DEFERRED sampai fakta API-nya tercatat |
+
+Tidak ada vektor emas: tidak ada byte wire.
+
+## Entri C — Menu kaya (Rich Menu, D-1487-C)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Menu kaya (bukan kunci konten baru) |
+| Kunci konten publik | (bukan kunci konten baru) — fungsi `buildRichMenu` / kelas `RichMenuBuilder`, menghasilkan kunci `interactive` yang sudah ada |
+| Bentuk proto | Kartu interaktif (field 45): header.title → headerTitle, body.title → bodyText, body.buttons (daftar string) → tombol balas pola katalog (nama `cta`, paramsJson `{"id":"<string tombol itu sendiri>"}` — pilihan desain v3 yang tertulis di sini, bukan fakta donor), footer.text → footerText |
+| Aturan generate | Spesifikasi tercatat: `header { disclaimer?, disclaimerText?, title? }`, `body { title, buttons: string[] }` (wajib, tombol 1..32 string tidak kosong), `footer { text, url }` (keduanya wajib bila footer ada; url wajib http(s)). Semua divalidasi di batas dengan error terstruktur `content/rich-menu-*` |
+| Faset deferred (tercatat, tanpa bentuk wire tercatat) | `header.disclaimer`/`header.disclaimerText` (tidak ada field tercatat); `footer.url` sebagai footer buka-URL (paramsJson tombol URL tidak tercatat — sama dengan faset Button.addUrl); gambar header opsional (disebut di deskripsi tanpa nama field masukan maupun bentuk wire); kartu carousel di dalam menu kaya (disebut di deskripsi tanpa bentuk masukan tercatat) |
+| Syarat relay | Mewarisi keluarga interaktif: node `<biz>` wajib, stempel `messageSecret` wajib, wajib PN (entri 4.3 katalog utama) |
+| Syarat kutipan dan sebutan | contextInfo baku |
+| Peringatan render | Faset pada daftar deferred tidak terkirim sama sekali pada versi ini — eksplisit pada hasil, bukan senyap |
+| Aturan pengalamatan | Wajib bentuk PN penerima (keluarga interaktif) |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `rich-menu-basic` (hex nyata dari encoder v3 sendiri) |
+
+Vektor:
+
+```json
+{
+  "name": "rich-menu-basic",
+  "shape": "Menu kaya",
+  "bytes": "ea025f0a0b0a094d656e75204b617961120f0a0d53656c656374204f7074696f6e1a0b0a09436f6d6d756e69747932320a160a03637461120f7b226964223a224d656e752031227d0a160a03637461120f7b226964223a224d656e752032227d1801",
+  "notes": "Spesifikasi berbentuk contoh tercatat, dengan nilai uji netral: header title 'Menu Kaya', body title 'Select Option' dengan tombol ['Menu 1','Menu 2'], footer text 'Community'. Membuktikan pemetaan spesifikasi → bentuk interaktif katalog; disclaimer dan footer.url contoh ada pada daftar deferred."
+}
+```
+
+<!-- end fragment p2-builder -->
+
+<!-- begin fragment p2-nativeflow -->
+# Fragmen Katalog Fase 2 — Native Flow `review_and_pay` + Validator Relay + Pratinjau Tautan (D-1481-I, D-1483-B, D-1481-J)
+
+Status: fragmen untuk digabung koordinator ke `spec/content-catalog.md`.
+Sumber fakta tercatat: recon-1481 (D-1481-I: varian bernama
+`review_and_pay` — `buildReviewAndPayMessage()` + `sendReviewAndPay()`,
+`buttonParamsJson` string/objek dengan guard 64 KB; payload UI
+permintaan pembayaran saja, TIDAK menagih/menyelesaikan pembayaran;
+D-1481-J: field `videoEndCard` pratinjau tautan + helper
+`buildSocialPreview`, sub-fitur minor dari pratinjau tautan yang sudah
+ada) dan recon-1483 (D-1483-B: validator relay native-flow — daftar
+validasi lengkap di bawah). Bentuk generik native flow SUDAH ada di
+katalog utama (entri 4.3); fragmen ini menambah varian tombol +
+validator relay + faset pratinjau, bukan bentuk proto baru.
+
+ATURAN fragmen ini (invarian D): builder mengkompilasi HANYA ke bentuk
+interaktif (field 45) dan teks diperluas (field 6) yang sudah
+terverifikasi di katalog utama lewat encoder bersama
+`message-proto.ts`. Faset yang namanya tercatat tetapi bentuk wire-nya
+TIDAK tercatat dilaporkan `deferred`/PARTIAL — tidak di-encode dengan
+field karangan.
+
+## Entri A — Varian tombol `review_and_pay` (D-1481-I) + validator relay (D-1483-B)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Native Flow varian `review_and_pay` (varian tombol dari kartu interaktif native flow) |
+| Kunci konten publik | (bukan kunci konten baru) — menghasilkan kunci `interactive` yang sudah ada dengan tepat satu tombol bernama `review_and_pay`; fungsi layanan `buildReviewAndPayMessage` / `sendReviewAndPay` / `prepareNativeFlowMessageForRelay` / `validateReviewAndPayParams` di `src/services/native-flow.ts` |
+| Bentuk proto | Kartu interaktif field 45 katalog utama: aliran (field 6 bentuk interaktif) membawa tombol-tombol (field 1: name 1, buttonParamsJson 2), `messageParamsJson` (field 2), `messageVersion` (field 3, bawaan 1 pada encoder v3). Muatan `review_and_pay` adalah JSON di dalam `buttonParamsJson` tombol tunggal itu |
+| Aturan generate (builder) | Masukan camelCase v3 divalidasi di batas lalu dipetakan ke muatan snake_case tercatat: `currency` (3 huruf, dinormalisasi huruf besar oleh builder), `reference_id` (wajib, string tidak kosong), `type` (`physical` \| `digital-goods`), `order.items` (tidak kosong; setiap item `{ name?, amount: { value, offset } }`), `order.subtotal` / `order.total_amount` DIHITUNG builder dari item + `tax_amount` + `shipping_amount` − `discount_amount` dengan aritmetika BigInt (pemanggil tidak memasok subtotal/total), `payment_settings` (objek tunggal atau larik; setiap entri `identifier` wajib dan bukan placeholder). Tombol yang dibangun selalu tunggal; `buttonParamsJson` hasil serialisasi wajib lolos guard 64 KB yang sama dengan validator relay (satu fungsi validasi bersama) |
+| Aturan validator relay (tercatat recon-1483-B) | `prepareNativeFlowMessageForRelay` menerima pesan bentuk wire/terurai tak dikenal lalu: (1) membuka bungkus `ephemeralMessage` / `viewOnceMessage` / `viewOnceMessageV2` / `viewOnceMessageV2Extension` / `documentWithCaptionMessage` dengan guard sirkular (kunjungan objek + batas kedalaman 16, sejalan classifier media pohon ini); (2) `buttons` wajib tidak kosong; (3) `messageParamsJson` wajib JSON valid, bawaan `'{}'`; (4) `messageVersion` bawaan 1; (5) per tombol: `name` wajib, `buttonParamsJson` string JSON atau objek, guard 64 KB (byte UTF-8), dan hasil urainya wajib objek (bukan larik/null/skalar); (6) khusus tombol `review_and_pay`: wajib tombol TUNGGAL, `currency` 3 huruf, `reference_id` wajib, `type` `physical`/`digital-goods`, `order.items` tidak kosong dengan `amount.value`/`amount.offset` safe-integer dan offset SERAGAM, `subtotal` == jumlah item, `total_amount` == subtotal + pajak + pengiriman − diskon (aritmetika BigInt), `payment_settings` ber-`identifier` wajib dan bukan placeholder |
+| Keputusan desain v3 (tertulis di sini, bukan fakta donor) | Nama field pajak/pengiriman/diskon di dalam `order` adalah `tax_amount` / `shipping_amount` / `discount_amount`, masing-masing objek jumlah `{ value, offset }` yang sama bentuknya dengan jumlah item; ketiganya opsional pada muatan relay (bawaan 0) dan offsetnya wajib seragam dengan offset item agar aritmetika sebanding. `total_amount` dibaca dari `order.total_amount`, dengan cadangan `total_amount` tingkat atas muatan. Penjaga placeholder: identifier yang — sesudah trim dan tanpa memandang kapital — termasuk himpunan {`placeholder`, `example`, `test`, `changeme`, `your-identifier`, `your_identifier`, `merchant-id`, `xxx`} atau mengandung kata `placeholder` ditolak. Bentuk terurai v3 (`{ interactive: { buttons: [{ name, paramsJson }], messageParamsJson } }`) diterima validator sebagai adaptasi lokal: `paramsJson` diperlakukan sebagai `buttonParamsJson` |
+| Syarat relay | Node `<biz>`: **wajib** dan stempel `messageSecret`: **wajib** — mewarisi entri 4.3 katalog utama (jalur relay pohon ini sudah memasang keduanya; validator di sini adalah gerbang validasi SEBELUM relay, ia tidak mengubah byte pesan). Pesan yang gagal validasi ditolak dengan error terstruktur `content/native-flow-*` / `content/review-pay-*`, tidak direlay setengah-valid |
+| Syarat kutipan dan sebutan | contextInfo baku lewat bentuk interaktif |
+| Peringatan render | UI-only: varian ini adalah payload UI permintaan pembayaran — library TIDAK menagih, tidak menyelesaikan pembayaran, dan tidak memanggil gerbang pembayaran apa pun. Identifier placeholder yang lolos akan tampil sebagai tujuan pembayaran rusak di penerima; karena itu ditolak di batas |
+| Aturan pengalamatan | **Wajib bentuk PN penerima** (mewarisi 4.3) |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `review-and-pay-basic` (generate: builder → byte; byte yang sama dalam bentuk wire terurai lolos validator relay pada tes yang sama) |
+
+Vektor:
+
+```json
+{
+  "name": "review-and-pay-basic",
+  "shape": "Native Flow varian review_and_pay",
+  "bytes": "ea02a004121c0a1a52657669657720796f7572206f7264657220616e64207061792e32ff030af6030a0e7265766965775f616e645f70617912e3037b2263757272656e6379223a22494452222c227265666572656e63655f6964223a224f524445522d323032362d303031222c2274797065223a22706879736963616c222c226f72646572223a7b226974656d73223a5b7b226e616d65223a224b6f706920427562756b222c22616d6f756e74223a7b2276616c7565223a32353030302c226f6666736574223a313030307d7d2c7b226e616d65223a2247756c61204172656e222c22616d6f756e74223a7b2276616c7565223a31353030302c226f6666736574223a313030307d7d5d2c22737562746f74616c223a7b2276616c7565223a34303030302c226f6666736574223a313030307d2c227461785f616d6f756e74223a7b2276616c7565223a343030302c226f6666736574223a313030307d2c227368697070696e675f616d6f756e74223a7b2276616c7565223a31303030302c226f6666736574223a313030307d2c22646973636f756e745f616d6f756e74223a7b2276616c7565223a353030302c226f6666736574223a313030307d2c22746f74616c5f616d6f756e74223a7b2276616c7565223a34393030302c226f6666736574223a313030307d7d2c227061796d656e745f73657474696e6773223a5b7b226964656e746966696572223a226d65726368616e742d303031227d5d7d12027b7d1801",
+  "notes": "Hex nyata dari encoder v3 sendiri atas muatan: currency IDR, reference_id ORDER-2026-001, type physical, item Kopi Bubuk 25000/1000 + Gula Aren 15000/1000 (subtotal 40000), pajak 4000, pengiriman 10000, diskon 5000, total 49000, payment_settings identifier merchant-001, body 'Review your order and pay.', messageParamsJson '{}'. Membuktikan builder menghasilkan byte katalog interaktif dan muatan yang sama lolos validator relay."
+}
+```
+
+## Entri B — Pratinjau tautan sosial + `videoEndCard` (D-1481-J) — PARTIAL
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Pratinjau tautan (sub-fitur teks diperluas) + faset `videoEndCard` |
+| Kunci konten publik | (bukan kunci konten baru) — helper layanan `buildSocialPreview` di `src/services/link-preview.ts`, menghasilkan kunci `extendedText` yang sudah ada |
+| Bentuk proto | Teks diperluas field 6 katalog utama: teks 1, matchedText 2 (= URL pratinjau), description 5, title 6, jpegThumbnail 16. Bentuk wire field `videoEndCard` pada bentuk pratinjau TIDAK tercatat di mana pun di pohon/spec — nomor field dan sub-bentuknya tidak dikarang |
+| Aturan generate | `buildSocialPreview({ text, url, title?, description?, jpegThumbnail?, videoEndCard? })`: text wajib tidak kosong; url wajib http(s) dan menjadi `matchedText`; title/description/thumbnail mengikuti validasi bentuk teks diperluas yang sudah ada |
+| Status PARTIAL (tertulis) | `videoEndCard` divalidasi kehadirannya (nilai tak-null) lalu dilaporkan pada daftar `deferred` hasil dengan kind `videoEndCard` — TIDAK di-encode, karena bentuk wire-nya tidak tercatat. Helper ini PARTIAL sampai fakta bentuk `videoEndCard` tercatat; faset pratinjau lain (text/url/title/description/thumbnail) penuh |
+| Syarat relay | Node `<biz>`: tidak. Stempel: tidak (mewarisi teks diperluas) |
+| Syarat kutipan dan sebutan | contextInfo baku lewat bentuk teks diperluas |
+| Peringatan render | Tanpa `videoEndCard` terkirim, pratinjau tampil sebagai pratinjau tautan biasa di penerima — degradasi eksplisit pada hasil, bukan senyap |
+| Aturan pengalamatan | Mengikuti mode chat |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `social-preview-basic` (faset ter-encode saja; `videoEndCard` dibuktikan deferred pada tes, bukan pada byte) |
+
+Vektor:
+
+```json
+{
+  "name": "social-preview-basic",
+  "shape": "Pratinjau tautan sosial",
+  "bytes": "326b0a244c6968617420696e692068747470733a2f2f6578616d706c652e636f6d2f70726f64756b121a68747470733a2f2f6578616d706c652e636f6d2f70726f64756b2a184465736b72697073692070726f64756b20636f6e746f682e320d50726f64756b20436f6e746f68",
+  "notes": "Teks 'Lihat ini https://example.com/produk', matchedText URL yang sama, title 'Produk Contoh', description 'Deskripsi produk contoh.'. Membuktikan pemetaan helper → bentuk teks diperluas katalog tanpa field tambahan."
+}
+```
+
+<!-- end fragment p2-nativeflow -->
+
+<!-- begin fragment p2-stickers -->
+# Fragmen Katalog Fase 2 — Stiker Status/Musik, Wake-Phrase Suara, HTML-App (D-1481-E/F/G)
+
+Fragmen ini adalah entri katalog untuk D-1481-E, D-1481-F, dan
+D-1481-G. Fragmen ini TIDAK menggantikan `spec/content-catalog.md`;
+koordinator menggabungkannya ke katalog utama. Bahasa dokumen:
+Bahasa Indonesia, mengikuti templat entri katalog utama (Bagian 2).
+
+## Fakta tercatat yang menjadi satu-satunya dasar
+
+Recon-1481 mencatat, per delta, hanya hal berikut:
+
+- **D-1481-E:** nama-nama `buildMusicMessage`, `musicSticker`,
+  `channelSticker`, `link/location/messageSticker`, dan
+  `isMusicHostAllowed` (allowlist host). Katalog utama memuat vektor
+  stiker basic/audio/pack saja. TIDAK tercatat: nomor field, layout
+  sub-pesan, daftar host allowlist, batas/kap, atau vektor apa pun.
+- **D-1481-F:** nama-nama `bindVoiceRecognition`,
+  `matchVoiceWakePhrase`, `get/removeVoiceWakePhrase`. TIDAK
+  tercatat: mesin pengenalan suara, format audio, atau bentuk wire
+  apa pun. Pencocokan frasa adalah logika lokal murni (bukan fakta
+  wire), jadi permukaan lokalnya dibangun nyata; mesin pengenalan
+  sungguhan hanya lewat port suntikan pemanggil.
+- **D-1481-G:** validasi HTML-app dengan **budget 960 KB** dan
+  **ceiling 1 MB**, penyebutan "visibility/storage guards" (tanpa
+  rincian aturan), dan prelude multiplayer (`html-multiplayer.js`,
+  room/seat lewat wss, reconnect backoff — tanpa angka backoff,
+  tanpa layout node/pesan, tanpa kap seat yang tercatat).
+
+Recon-1481 sendiri menyatakan rincian sisi donor TIDAK diverifikasi
+per-fungsi — catatan alokasi, bukan implementasi terverifikasi.
+
+Konsekuensi (invarian D + aturan kejujuran pohon):
+
+- Tidak ada vektor emas di fragmen ini: hex untuk bentuk yang tak
+  tercatat akan menjadi karangan. Vektor ditulis hanya bila bentuk
+  wire-nya kelak tercatat dan encoder v3 menghasilkannya.
+- Satuan ukuran pada D-1481-G dibaca sebagai biner (1 KB = 1024 byte):
+  budget = 983040 byte, ceiling = 1048576 byte. Ini pembacaan yang
+  dinyatakan eksplisit di sini, bukan fakta tambahan dari recon.
+
+## D-1481-E — Stiker status/musik + allowlist host
+
+#### Konstruktor pesan musik (music-message)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | music message (konstruktor `buildMusicMessage`) |
+| Kunci konten publik | (belum ada — DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 |
+| Aturan generate | Masukan deskriptif (rancangan API sendiri, bukan fakta wire) tervalidasi di `src/services/status-stickers.ts`: `title` string tidak kosong wajib; `artist` opsional string tidak kosong; `url` wajib dan diparse sebagai URL dulu (https saja, tanpa kredensial) sebelum host-nya dicek; `durationSeconds` opsional disanitasi integer aman non-negatif. Bila pemanggil memasok allowlist, host URL yang di luar allowlist ditolak terstruktur `content/music-host-not-allowed`. Sesudah validasi: ditolak DEFERRED |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat |
+| Syarat kutipan dan sebutan | Tidak tercatat |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+
+#### Pemeriksa allowlist host musik (music-host-allowlist)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | music host allowlist check (`isMusicHostAllowed`) — bukan bentuk konten, pemeriksa batas |
+| Kunci konten publik | (bukan kunci konten) |
+| Bentuk proto | — (tidak ada bentuk wire) |
+| Aturan generate | Fungsi murni di `src/services/status-stickers.ts`. URL diparse DULU (`new URL`), skema wajib https, kredensial pada URL ditolak; yang dibandingkan dengan allowlist adalah `hostname` hasil parse, bukan string mentah (pola yang sama dengan `parseMediaHost` di `src/services/media.ts`: string yang "berakhiran host sah" tetapi parse-nya menuju host lain tidak lolos). Entri allowlist adalah hostname polos: entri bermetacharacter URL ditolak saat allowlist dibangun. Kecocokan = hostname sama persis atau subdomain dari entri. **Isi allowlist bawaan TIDAK tercatat di recon-1481**, jadi tanpa allowlist yang dipasok pemanggil tidak ada host yang lolos (fail-closed), dan faset "daftar host bawaan" berstatus DEFERRED |
+| Syarat relay | — |
+| Syarat kutipan dan sebutan | — |
+| Peringatan render | — |
+| Aturan pengalamatan | — |
+| Status vektor | Tidak berlaku (bukan bentuk ter-encode); perilaku dibuktikan uji unit pada `test/phase2-stickers.test.mjs` |
+
+#### Konstruktor stiker musik / kanal / tautan / lokasi / pesan (stickers)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | music sticker / channel sticker / link sticker / location sticker / message sticker |
+| Kunci konten publik | (belum ada — kelimanya DEFERRED) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481 (kelimanya). Bentuk ini BUKAN stiker basic (field 26), stiker bersuara, atau paket stiker — ketiganya sudah terisi di katalog utama |
+| Aturan generate | Masukan deskriptif tervalidasi per konstruktor di `src/services/status-stickers.ts`: setiap konstruktor wajib `stickerRef` string tidak kosong (referensi stiker sisi pemanggil); music sticker membawa blok musik yang divalidasi sama seperti music-message (termasuk cek allowlist bila dipasok); channel sticker wajib `channelId` string tidak kosong; link sticker wajib `url` terparse https; location sticker wajib koordinat finite dalam rentang bumi (aturan yang sama dengan entri Lokasi katalog utama); message sticker wajib kunci pesan lengkap (chat + id tidak kosong). Sesudah validasi: masing-masing ditolak DEFERRED dengan `content/sticker-constructor-deferred` yang menyebut konstruktornya sendiri |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat |
+| Syarat kutipan dan sebutan | Tidak tercatat (message sticker: kunci pesan adalah referensi; perlakuan contextInfo tidak tercatat) |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | Tidak tercatat |
+| Status vektor | Belum ada — DEFERRED per konstruktor: bentuk wire tak tercatat di recon-1481 |
+
+## D-1481-F — Voice wake-phrase
+
+#### Pencocokan frasa bangun suara (voice-wake)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | voice wake-phrase — permukaan LOKAL, bukan bentuk konten wire |
+| Kunci konten publik | (bukan kunci konten) |
+| Bentuk proto | — (tidak ada; tidak ada bentuk wire yang tercatat atau diklaim) |
+| Aturan generate | Di `src/services/voice-wake.ts`: `matchVoiceWakePhrase(transcript, phrase)` adalah fungsi murni — kedua sisi dinormalisasi (huruf kecil, tanda baca dibuang, spasi dirapikan) lalu transkrip cocok bila sama dengan frasa atau diawali frasa + batas kata; hasil cocok membawa sisa transkrip sesudah frasa. Frasa per cakupan disimpan pada instance `VoiceWakePhraseStore` (tanpa singleton modul; maks 1000 cakupan, frasa maks 128 karakter) dengan `set/get/removeVoiceWakePhrase`. `bindVoiceRecognition(port, { scope, onWake })` mengikat port pengenalan suntikan pemanggil (kontrak port: `subscribe(handler) → unsubscribe`): setiap transkrip dari port dicocokkan terhadap frasa cakupan itu, dan `onWake` hanya dipanggil saat cocok; `dispose()` pada ikatan melepas langganan dan idempoten. Mesin pengenalan suara sungguhan (audio, model, jaringan) TIDAK tercatat di recon-1481 dan TIDAK dibangun — faset itu DEFERRED, port adalah satu-satunya jalurnya |
+| Syarat relay | — |
+| Syarat kutipan dan sebutan | — |
+| Peringatan render | — |
+| Aturan pengalamatan | — |
+| Status vektor | Tidak berlaku (bukan bentuk ter-encode); perilaku dibuktikan uji unit pada `test/phase2-stickers.test.mjs` |
+
+## D-1481-G — Validasi HTML-app + prelude multiplayer
+
+#### Validasi HTML-app (html-app-validation)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | HTML-app validation — validasi batas lokal, bukan bentuk konten wire |
+| Kunci konten publik | (bukan kunci konten) |
+| Bentuk proto | — (tidak ada bentuk wire yang tercatat untuk app itu sendiri) |
+| Aturan generate | Di `src/services/html-app.ts`: `validateHtmlApp` menerima sumber HTML (string atau bytes) dan mengukur ukuran byte UTF-8-nya. **Ceiling 1 MB (1048576 byte) ditegakkan terstruktur**: sumber di atas ceiling ditolak `htmlapp/size-ceiling-exceeded`. **Budget 960 KB (983040 byte)**: sumber di atas budget tetapi di bawah ceiling diterima dengan laporan `withinBudget: false` (peringatan eksplisit pada hasil, bukan penolakan, bukan lolos senyap). Hasil validasi melaporkan ukuran, budget, ceiling, dan daftar faset guard yang DEFERRED. Aturan rincian "visibility/storage guards" TIDAK tercatat di recon-1481: deklarasi `visibility` / `storage` dari pemanggil hanya divalidasi bentuknya (visibility salah satu string terdaftar pada API lokal ini; kuota storage disanitasi integer aman non-negatif dan tidak boleh melampaui ceiling) dan penegakan semantiknya dilaporkan DEFERRED — tidak dikarang, tidak dibuang senyap |
+| Syarat relay | — |
+| Syarat kutipan dan sebutan | — |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | — |
+| Status vektor | Tidak berlaku (bukan bentuk ter-encode); ambang dibuktikan uji unit pada `test/phase2-stickers.test.mjs` |
+
+#### Prelude multiplayer HTML-app (html-multiplayer-prelude)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | HTML-app multiplayer prelude — deskriptor lokal pembuka sesi |
+| Kunci konten publik | (bukan kunci konten) |
+| Bentuk proto | TIDAK TERCATAT di recon-1481: tidak ada layout node/pesan wss, tidak ada format room/seat di wire |
+| Aturan generate | Di `src/services/html-app.ts`: `buildMultiplayerPrelude` memvalidasi `roomId` string tidak kosong (maks 128), `seat` opsional integer aman 0..1023 (kap API lokal, bukan fakta wire), dan `url` yang diparse DULU dengan skema wajib `wss:` dan tanpa kredensial. Hasilnya deskriptor lokal `{ kind, roomId, seat, url, reconnect }`. Jadwal reconnect backoff adalah rancangan API lokal (bukan fakta tercatat): `multiplayerReconnectDelayMs(attempt)` = min(30000, 500 × 2^attempt), attempt disanitasi 0..20. Transport wss sungguhan (jabat tangan room/seat di wire, pesan sesi) TIDAK tercatat dan berstatus DEFERRED — prelude ini tidak membuka soket apa pun |
+| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat |
+| Syarat kutipan dan sebutan | — |
+| Peringatan render | Tidak tercatat |
+| Aturan pengalamatan | — |
+| Status vektor | Belum ada — DEFERRED untuk faset transport: bentuk wire tak tercatat di recon-1481 |
+
+## Syarat pencabutan status DEFERRED (per faset, sendiri-sendiri)
+
+Satu faset hanya boleh dicabut bila untuk faset itu sendiri tersedia
+fakta tercatat baru dari sumber protokol yang dapat dirujuk (nomor
+field/layout untuk konstruktor stiker; daftar host untuk allowlist
+bawaan; aturan guard untuk HTML-app; layout wss untuk multiplayer;
+mesin pengenalan untuk wake-phrase), lalu entri ini diperbarui,
+vektor emas nyata ditulis dari encoder v3 bila fasetnya berbentuk
+konten, dan uji ditambahkan pada perubahan yang sama. Pencabutan
+satu faset tidak mencabut faset lain.
+
+<!-- end fragment p2-stickers -->
+
+<!-- begin fragment p2-relay -->
+# Fragmen Katalog Fase 2 — Relay Set (D-1487-L..Q + 2 minor)
+
+Status: fragmen untuk digabung koordinator ke `spec/content-catalog.md`.
+Sumber deskripsi tercatat: laporan farm MEGA-1486 — untuk keenam kelas
+ini yang tercatat HANYA nama permukaan + deskripsi perilaku satu baris:
+(L) `broadcastJidList` — relay ke daftar JID broadcast;
+(M) `normalizeAudio` — normalisasi loudness audio;
+(N) keep/unkeep — keep-in-chat;
+(O) `sendLocationButtonCard` — kartu tombol lokasi;
+(P) `sendViewOnceText` — teks sekali lihat;
+(Q) sticker reaction (minor) — reaksi stiker.
+Minor tanpa huruf: `footerAudio` dan product-header — keduanya oleh
+pencatatnya sendiri ditandai tidak dirender klien saat ini / butuh
+katalog bisnis asli, nilai delta rendah.
+
+ATURAN fragmen ini (invarian D): TIDAK ADA bentuk wire baru yang
+dikarang. Setiap kelas dibangun HANYA di atas bentuk yang SUDAH
+terverifikasi di katalog utama (teks, lokasi field 5, interaktif
+field 45, reaksi field 46, pengubah view-once Bagian 4.5) lewat encoder
+bersama `message-proto.ts` / `content.ts`, ATAU berjalan lewat PORT yang
+disuntik pemanggil bila mesin/bentuknya tidak tercatat (pola yang sama
+dengan pemeriksa ban fragmen p2-builder entri B). Faset yang bentuknya
+tidak tercatat dinyatakan PARTIAL/DEFERRED tertulis per kelas — tidak
+di-encode dengan field karangan dan tidak dibuang senyap.
+
+Modul implementasi: `src/services/relay-extras.ts`.
+Tes: `test/phase2-relay.test.mjs`.
+
+## Entri L — Relay daftar broadcast (D-1487-L)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Relay daftar broadcast (bukan kunci konten baru) |
+| Kunci konten publik | (bukan kunci konten) — kelas `BroadcastRelay`, fungsi `broadcastJidList`, validator `validateBroadcastJidList` di lapisan layanan |
+| Bentuk proto | Tidak ada bentuk baru: konten apa pun dari gabungan konten yang sudah terverifikasi, dibangun SATU KALI lewat `buildOutgoing` (paritas generate↔relay invarian D), lalu diserahkan per-JID lewat port pengirim yang disuntik pemanggil (`BroadcastRelaySender`, kontrak yang sama dengan `BuilderSender`) |
+| Aturan generate | Daftar JID wajib larik 1..256 entri (`MAX_BROADCAST_JIDS`, batas lokal v3); setiap entri wajib string yang terklasifikasi `broadcast` oleh `classifyAddress` (domain `broadcast` tercatat di audit string protokol); entri duplikat diruntuhkan menjaga urutan (keputusan lokal v3, tertulis di sini); daftar kosong / entri non-broadcast / konten yang gagal dibangun ditolak terstruktur `service/broadcast-*` / error encoder apa adanya SEBELUM pengiriman apa pun |
+| Syarat relay | Mengikuti bentuk konten: keluarga interaktif mewarisi node `<biz>` + stempel `messageSecret` dari `buildOutgoing`. Kegagalan per-JID TIDAK menghentikan JID lain: hasil melaporkan `delivered` dan `failures` (jid + kode + pesan) secara eksplisit; tanpa port pengirim, relay menolak terstruktur `service/broadcast-no-sender` |
+| Syarat kutipan dan sebutan | contextInfo baku lewat bentuk konten |
+| Peringatan render | Stanza siaran khusus (mis. daftar siaran sebagai satu stanza) TIDAK tercatat — permukaan ini adalah relay per-JID lewat pipa kirim biasa, dan itu dinyatakan apa adanya |
+| Aturan pengalamatan | Setiap sasaran wajib alamat broadcast; bentuk lain ditolak, bukan diteruskan senyap |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `broadcast-relay-text-basic` (byte konten yang direlay, dari encoder v3 sendiri) |
+
+Vektor:
+
+```json
+{
+  "name": "broadcast-relay-text-basic",
+  "shape": "Relay daftar broadcast",
+  "bytes": "0a0a48616c6f2064756e6961",
+  "notes": "Konten teks tetap 'Halo dunia' dibangun satu kali lewat buildOutgoing untuk direlay ke daftar broadcast uji — byte identik dengan vektor text-conversation-basic katalog utama: relay tidak menambah pembungkus apa pun."
+}
+```
+
+## Entri M — Normalisasi loudness audio (D-1487-M)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Normalisasi loudness audio (bukan bentuk pesan — permukaan layanan) |
+| Kunci konten publik | (bukan kunci konten) — kelas `AudioNormalizer`, fungsi `normalizeAudioWith`, validator `validateAudioNormalizeParams` di lapisan layanan |
+| Bentuk proto | Tidak ada. Deskripsi tercatat hanya: normalisasi loudness audio. Mesin pemroses (algoritma pengukuran/gain, perkakas eksternal) TIDAK tercatat di mana pun di pohon/spec |
+| Aturan generate | Parameter adalah kontrak lokal v3 (tertulis di sini, bukan fakta donor): `targetLufs` bawaan -16, wajib finite pada rentang -60..0 LUFS; `truePeakDbtp` bawaan -1, wajib finite pada -20..0 dBTP; `loudnessRangeLu` opsional, wajib finite pada 1..50 LU bila ada. Audio masukan wajib `Uint8Array` tidak kosong. Pemrosesan berjalan LEWAT PORT yang disuntik pemanggil (`AudioNormalizeProcessor`: byte audio + parameter tervalidasi → byte audio); keluaran port divalidasi (wajib `Uint8Array` tidak kosong) dan kegagalan port dibungkus `service/audio-normalize-*` |
+| Status | PARTIAL secara desain: tanpa prosesor yang disuntik, normalisasi menolak terstruktur `service/audio-normalize-no-processor`. Mengarang mesin loudness dilarang; permukaan pemroses DEFERRED sampai fakta mesinnya tercatat. Parameter tervalidasi di atas ditegakkan sekarang juga |
+
+Tidak ada vektor emas: tidak ada byte wire.
+
+## Entri N — Keep / unkeep keep-in-chat (D-1487-N)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Keep-in-chat (bukan bentuk pesan pada permukaan ini) |
+| Kunci konten publik | (bukan kunci konten) — kelas `KeepInChat`, fungsi `keepInChat` / `unkeepInChat` di lapisan layanan |
+| Bentuk proto | TIDAK TERCATAT di pohon ini: tidak ada field aksi app-state untuk keep pada tabel `SYNC_ACTION_FIELD`, tidak ada tipe pesan protokol keep pada encoder, dan tidak ada tata letak stanza keep yang terverifikasi. Karena itu TIDAK ada byte yang dibangun modul ini |
+| Aturan generate | Kunci pesan sasaran divalidasi penuh di batas (chat + id wajib string tidak kosong; participant/fromMe divalidasi bentuknya bila ada) dengan error terstruktur `service/keep-in-chat-*`. Operasi berjalan LEWAT PORT yang disuntik pemanggil (`KeepInChatPort.setKept({ key, keep })`, kontrak lokal v3); kegagalan port dibungkus terstruktur |
+| Status | PARTIAL secara desain: tanpa port, `keepMessage`/`unkeepMessage` menolak terstruktur `service/keep-in-chat-no-port`. Bentuk wire keep-in-chat = DEFERRED sampai tercatat; mengarang field app-state / tipe protokol dilarang |
+
+Tidak ada vektor emas: tidak ada byte wire yang dibangun.
+
+## Entri O — Kartu tombol lokasi (D-1487-O)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Kartu tombol lokasi (komposit dua bentuk terverifikasi) |
+| Kunci konten publik | (bukan kunci konten baru) — fungsi `buildLocationButtonCard` / `sendLocationButtonCard`, menghasilkan kunci `location` lalu `interactive` yang sudah ada |
+| Bentuk proto | Pesan lokasi (field 5, entri Lokasi katalog utama) diikuti kartu interaktif (field 45): headerTitle = nama lokasi, bodyText = bodyText pemanggil atau alamat atau nama, footerText opsional, satu tombol balas pola katalog (nama `cta`, paramsJson `{"id":"<buttonId>"}` — pola yang sama dengan fragmen p2-builder) |
+| Aturan generate | Koordinat divalidasi oleh encoder lokasi bersama (finite + rentang bumi); `buttonId` bawaan `open-location`, wajib string tidak kosong bila ada; kartu tanpa teks apa pun ditolak oleh validasi interaktif bersama. Masukan rusak ditolak terstruktur sebelum encode |
+| Faset deferred (tercatat sebagai gagasan, tanpa bentuk wire tercatat) | Lokasi sebagai HEADER satu pesan interaktif tunggal (header lokasi pada bentuk native flow) — bentuknya tidak tercatat di katalog utama, jadi TIDAK di-encode; permukaan ini mengirim lokasi + kartu sebagai dua pesan berurutan dan menyatakannya pada daftar `deferred` hasil |
+| Syarat relay | Lokasi: tidak ada syarat khusus. Kartu: mewarisi keluarga interaktif — node `<biz>` wajib, stempel `messageSecret` wajib, wajib PN |
+| Syarat kutipan dan sebutan | contextInfo baku lewat kedua bentuk |
+| Peringatan render | Faset deferred tidak terkirim sama sekali pada versi ini — eksplisit pada hasil, bukan senyap |
+| Aturan pengalamatan | Lokasi mengikuti mode chat; kartu wajib bentuk PN penerima (keluarga interaktif) |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `location-card-location-basic` dan `location-card-card-basic` (hex nyata dari encoder v3 sendiri) |
+
+Vektor:
+
+```json
+{
+  "name": "location-card-location-basic",
+  "shape": "Kartu tombol lokasi",
+  "bytes": "2a2209cdcccccccccc18c0115470784144b45a401a054d6f6e617322074a616b61727461",
+  "notes": "Pesan lokasi Monas (-6.2, 106.816666, nama 'Monas', alamat 'Jakarta') — byte identik dengan vektor location-basic katalog utama."
+}
+```
+
+```json
+{
+  "name": "location-card-card-basic",
+  "shape": "Kartu tombol lokasi",
+  "bytes": "ea02410a070a054d6f6e617312090a074a616b617274611a080a064c6f6b61736932210a1d0a0363746112167b226964223a226f70656e2d6c6f636174696f6e227d1801",
+  "notes": "Kartu pendamping: headerTitle 'Monas', bodyText 'Jakarta', footerText 'Lokasi', satu tombol cta {\"id\":\"open-location\"}. Membuktikan kompilasi spesifikasi → bentuk interaktif katalog tanpa field header lokasi karangan."
+}
+```
+
+## Entri P — Teks sekali lihat (D-1487-P)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Teks sekali lihat (pengubah view-once atas teks percakapan) |
+| Kunci konten publik | (bukan kunci konten baru) — fungsi `buildViewOnceText` / `sendViewOnceText`, menghasilkan byte bentuk teks dengan pengubah view-once Bagian 4.5 katalog utama |
+| Bentuk proto | Persis pengubah sekali lihat katalog utama: pesan dalam (teks percakapan field 1) pada field 1 pembungkus; varian V1 field pesan 37, V2 field 55, ekstensi V2 field 59. Bawaan permukaan ini: V2 |
+| Aturan generate | Teks wajib string tidak kosong (ditolak terstruktur oleh encoder bersama); versi wajib salah satu `v1`/`v2`/`v2ext` bila ada, selain itu ditolak `content/view-once-text-invalid-version` |
+| Syarat relay | Node `<biz>`: tidak. Stempel: tidak. Paritas: byte dibangun oleh `buildMessageProto` yang sama dengan jalur relay |
+| Syarat kutipan dan sebutan | Tidak ada pada bentuk teks dasar ini |
+| Peringatan render | Mengikuti pengubah view-once katalog utama |
+| Aturan pengalamatan | Mengikuti mode chat |
+| Status vektor | Terverifikasi — vektor `viewonce-text-v2-basic` (byte identik dengan vektor `viewonce-v2-basic` katalog utama) |
+
+Vektor:
+
+```json
+{
+  "name": "viewonce-text-v2-basic",
+  "shape": "Teks sekali lihat",
+  "bytes": "ba03100a0e0a0c53656b616c69206c69686174",
+  "notes": "Teks tetap 'Sekali lihat' dengan pengubah view-once V2 — byte identik dengan vektor viewonce-v2-basic katalog utama; parse membuka pembungkus dan mengembalikan teks yang sama."
+}
+```
+
+## Entri Q — Reaksi stiker (D-1487-Q, minor)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Reaksi stiker (reaksi atas pesan stiker) |
+| Kunci konten publik | (bukan kunci konten baru) — fungsi `buildStickerReaction` / `sendStickerReaction`, menghasilkan kunci `reaction` yang sudah ada |
+| Bentuk proto | Persis bentuk Reaksi katalog utama (field 46): key 1 (kunci pesan — pada permukaan ini kunci pesan STIKER sasaran), text 2, senderTimestampMs 4. TIDAK ada bentuk reaksi-stiker terpisah yang tercatat di mana pun, jadi tidak ada field tambahan yang dikarang |
+| Aturan generate | Kunci sasaran wajib lengkap dan tervalidasi oleh encoder reaksi bersama (chat + id); text (emoji) wajib string tidak kosong. Validasi tambahan permukaan ini: kunci wajib membawa id pesan stiker sasaran — library tidak dapat memverifikasi tipe pesan sasaran dari kunci saja, dan itu dinyatakan apa adanya |
+| Syarat relay | Node `<biz>`: tidak. Stempel: tidak. Bukan pesan store penuh (mengikuti entri Reaksi) |
+| Syarat kutipan dan sebutan | Kunci sasaran adalah referensi penuh, divalidasi bentuknya |
+| Peringatan render | — |
+| Aturan pengalamatan | Mengikuti mode chat |
+| Status vektor | Terverifikasi — vektor `sticker-reaction-basic` (byte identik dengan vektor `reaction-basic` katalog utama atas kunci uji yang sama) |
+
+Vektor:
+
+```json
+{
+  "name": "sticker-reaction-basic",
+  "shape": "Reaksi stiker",
+  "bytes": "f202480a390a1536323831313140732e77686174736170702e6e657410001a074d53474b455931221536323832323240732e77686174736170702e6e65741204f09f918d2080d095ffbc31",
+  "notes": "Reaksi emoji atas kunci uji tetap katalog (chat 628111@s.whatsapp.net, id MSGKEY1, participant 628222@s.whatsapp.net, cap waktu 1700000000000) — byte identik dengan vektor reaction-basic: reaksi stiker tidak menambah bentuk apa pun di atas bentuk reaksi."
+}
+```
+
+## Minor tanpa huruf 1 — footerAudio (DEFERRED)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Audio kaki pesan (footer audio) |
+| Status | **DEFERRED penuh.** Yang tercatat hanya nama + catatan pencatatnya sendiri bahwa bentuk ini tidak dirender klien saat ini. Tidak ada field footer-audio pada bentuk audio (field 8) maupun bentuk lain di katalog utama, dan tidak ada tata letak tercatat. Fungsi `buildFooterAudio` pada modul menolak terstruktur `content/footer-audio-unrecorded` — penolakan eksplisit, bukan stub senyap dan bukan field karangan |
+
+Tidak ada vektor emas: tidak ada byte yang dibangun.
+
+## Minor tanpa huruf 2 — product-header (DEFERRED)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Produk sebagai header pesan (product header) |
+| Status | **DEFERRED penuh.** Yang tercatat hanya nama + catatan pencatatnya bahwa bentuk ini butuh katalog bisnis asli. Bentuk Produk katalog utama (field 30) adalah pesan produk utuh, BUKAN header pada pesan lain; tidak ada field header-produk tercatat pada bentuk interaktif maupun bentuk lain. Fungsi `buildProductHeader` pada modul menolak terstruktur `content/product-header-unrecorded` — penolakan eksplisit, bukan stub senyap. (Mengirim pesan produk utuh tetap bisa lewat kunci `product` yang sudah terverifikasi.) |
+
+Tidak ada vektor emas: tidak ada byte yang dibangun.
+
+<!-- end fragment p2-relay -->
+
+<!-- begin fragment p2-runtime -->
+# Fragmen Katalog Fase 2 — Set Runtime (D-1487-D..K)
+
+Fragmen ini adalah entri katalog untuk delta D-1487-D sampai D-1487-K
+sesuai aturan Fase 2: entri + vektor ditulis SEBELUM implementasi, dan
+koordinator menggabungkannya ke `spec/content-catalog.md`. Jangan
+mengedit content-catalog.md dari fragmen ini.
+
+## Kejujuran bentuk (wajib dibaca sebelum memakai entri ini)
+
+Fakta tercatat untuk kedelapan delta ini hanyalah deskripsi permukaan
+di dokumen recon farm (notes farm-npm-tail, bersumber readme paket
+yang di-screen): nama fungsi/kelas, opsi dan bawaan angkanya, dan
+semantik perilaku tingkat permukaan. Bentuk wire persis untuk
+permukaan-permukaan BARU (field kuis pada proto poll, stanza vote
+newsletter, stanza reaksi stiker, unduhan view-once) **tidak tercatat**
+di pohon ini — tidak ada nomor field, nama atribut, atau tata letak
+node yang terverifikasi untuk hal-hal itu.
+
+Karena itu, mengikuti preseden fragmen p2-scheduled.md:
+
+- Setiap modul membangun **permukaan lokal tervalidasi** di atas port
+  yang pohon ini sudah punya (bus client, `MessagesService.send`,
+  `PollManager`, `MediaService.downloadMedia`, pola port provider
+  seperti `BanChecker`).
+- Bagian yang bentuk wire-nya tidak tercatat ditandai **PARTIAL /
+  DEFERRED** per kelas, jujur per item — bukan dikarang.
+- Vektor emas di fragmen ini adalah hex nyata dari encoder pohon
+  sendiri atas masukan uji tetap, atau fixture byte lokal modul.
+
+---
+
+## D-1487-D — Manajer reconnect (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | reconnect manager (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `createReconnectManager` di `src/services/reconnect-manager.ts` |
+| Bentuk proto | Tidak ada. Manajer hidup di atas port soket lokal modul: `{ events.on('close' \| 'connection'), connect(), end?() }` — bentuk port ini kontrak pohon sendiri, dipenuhi oleh `Client` pohon maupun soket uji |
+| Aturan generate | Opsi tercatat: `connect({ version })` pabrik soket, `onSocket(sock)` kait per soket baru, `versionProvider()` pemasok versi opsional, `onGiveUp(code)` kait berhenti. Backoff tercatat: 1 dtk, 2 dtk, 4 dtk, … plafon 30 dtk (dihitung dengan `backoffDelay` pohon: basis 1000, faktor 2, cap 30000). Sesi logged-out TIDAK pernah di-reconnect: predikat `isLoggedOutClose` adalah port pemanggil karena kode logout tidak tercatat di pohon; tanpa predikat, setiap close tak terduga di-reconnect. Tidak pernah dua soket sekaligus: `start()` saat sudah berjalan ditolak `runtime/reconnect-already-started`; percobaan tumpang tindih selama satu siklus connect sedang berjalan digabung ke siklus yang sama |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | `dispose()` melepas semua langganan dan membatalkan timer backoff yang menunggu; sesudah dispose tidak ada reconnect lagi. Kegagalan `connect` dihitung sebagai percobaan dan jadwal backoff berlanjut; `maxAttempts` (opsi lokal, tersanitasi) bila terpasang dan terlampaui menghentikan manajer dan memanggil `onGiveUp` dengan kode kegagalan terakhir |
+| Aturan pengalamatan | Tidak berlaku |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1487-E — Anti-delete (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | anti-delete watcher (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `AntiDeleteWatcher` di `src/services/anti-delete.ts` |
+| Bentuk proto | Tidak ada bentuk keluar. Watcher menahan salinan pesan yang terlihat lewat `MessagesService.onContent` (pipa pohon) dan membaca penghapusan dari konten `delete` ter-parse yang sama (kunci target pada `DeleteInput`) |
+| Aturan generate | Bawaan tercatat: tahan maks 2.000 pesan, umur maks 6 jam. Keduanya opsi tersanitasi (`maxMessages`, `ttlMs`); koleksi `BoundedMap` per instance dengan TTL — eviksi/ kedaluwarsa senyap menurut kebijakan BoundedMap pohon. Hanya pesan yang terlihat saat watcher berjalan yang dapat dipulihkan — pesan sebelum `start()` tidak ada di store lokal. Handler pemanggil menerima `{ chat, deletedBy, message }`: `message` adalah salinan tertahan atau `undefined` bila tak tertahan (tak dikenal / sudah kedaluwarsa / ter-evict) — handler tetap dipanggil agar penghapusan teramati. `stop()` melepas hook (mengembalikan `onContent` sebelumnya) dan mengosongkan store |
+| Syarat relay | Tidak berlaku — meneruskan ulang pesan tertahan adalah keputusan pemanggil lewat handler-nya |
+| Syarat kutipan dan sebutan | Salinan tertahan mempertahankan konten apa adanya termasuk contextInfo |
+| Peringatan render | Penghapusan pesan sendiri (fromMe) tetap dilaporkan; penyaringan adalah urusan handler |
+| Aturan pengalamatan | Kunci store adalah chat + id pesan, mengikuti kunci commit pipa pohon |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1487-F — Reaksi foto / stiker (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | photo / sticker reactions (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `PhotoReactions` + fungsi `isAnimatedWebp` di `src/services/photo-reactions.ts` |
+| Bentuk proto | Reaksi dikirim sebagai pesan stiker biasa pohon (`{ sticker: … }` lewat port kirim pemanggil); bentuk stanza "reaksi stiker" khusus TIDAK tercatat = DEFERRED. Deteksi webp animasi adalah pemeriksaan format berkas lokal: header RIFF/WEBP + bendera animasi pada chunk VP8X (bit 0x02) atau kehadiran chunk `ANIM` |
+| Aturan generate | Tercatat: maks 30 reaksi berbeda pada satu pesan; setiap stiker berbeda diunggah sekali dan dipakai ulang 6 jam (cache `BoundedMap` per instance, TTL 6 jam, kunci = SHA-256 byte stiker); opsi `{ count, delayMs }` — count tersanitasi 1..30, delayMs tersanitasi 0..60.000. Konversi foto/GIF/video menjadi webp memerlukan konverter eksternal yang tidak tercatat di pohon: tanpa port `convertToSticker` yang diinjeksi, masukan non-webp ditolak `runtime/photo-reaction-conversion-unavailable` (DEFERRED); webp siap pakai tidak butuh konverter |
+| Syarat relay | Mengikuti jalur stiker pohon lewat port kirim |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Jeda antar reaksi ditegakkan lewat port `sleep` terinjeksi (bawaan timer nyata); `dispose()` mengosongkan cache unggahan |
+| Aturan pengalamatan | Target adalah kunci pesan (chat + id + participant) yang divalidasi bentuknya |
+| Status vektor | Terverifikasi (lokal) — vektor `webp-animated-basic` dan `webp-static-basic` untuk deteksi animasi |
+
+Vektor (fixture byte lokal: header RIFF/WEBP minimal):
+
+```json
+{
+  "name": "webp-animated-basic",
+  "shape": "webp animation detection (local)",
+  "bytes": "524946461000000057454250565038580a00000002000000000000000000",
+  "notes": "RIFF/WEBP + chunk VP8X dengan bendera animasi 0x02 terpasang: isAnimatedWebp mengembalikan true."
+}
+```
+
+```json
+{
+  "name": "webp-static-basic",
+  "shape": "webp animation detection (local)",
+  "bytes": "524946461000000057454250565038580a00000000000000000000000000",
+  "notes": "Fixture sama dengan bendera animasi 0x00: isAnimatedWebp mengembalikan false. Byte bukan RIFF/WEBP ditolak sebagai bukan webp (false, tanpa lempar)."
+}
+```
+
+### Pemicu ketuk emoji (reaction tap, lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | reaction tap watcher (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `ReactionTapWatcher` di `src/services/photo-reactions.ts` |
+| Bentuk proto | Tidak ada; watcher membaca peristiwa reaksi lewat port sumber terinjeksi `{ onReaction(handler) }` |
+| Aturan generate | Tercatat: reaksi yang dicabut diabaikan; reaksi berumur lebih dari 60 detik diabaikan; ketukan di dalam cooldown diabaikan (cooldown per reaktor+pesan, opsi `cooldownMs` tersanitasi); bawaan hanya emoji akun sendiri yang memicu — ditegakkan predikat `allow` port pemanggil (tanpa predikat, semua ditolak: fail-closed, karena "milik sendiri" adalah fakta identitas pemanggil). `stop()` melepas langganan dan mengosongkan peta cooldown (terbatas 1.000 entri) |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Umur dihitung terhadap jam terinjeksi (`now`) agar dapat diuji |
+| Aturan pengalamatan | Tidak berlaku |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1487-G — Poll kuis + pemilih tersembunyi (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | quiz poll descriptor / hidden-voter results (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildQuizPoll` + kelas `QuizPollTracker` di `src/services/quiz-poll.ts` |
+| Bentuk proto | Bagian yang terverifikasi pohon: proto `pollCreation` dari encoder pohon (nama + opsi + selectableCount) — lihat vektor di bawah. Field wire untuk jawaban benar / sembunyi-pemilih / tambah-opsi TIDAK tercatat (tidak ada nomor field di pohon) = **DEFERRED**: ketiga fakta itu hidup sebagai metadata deskriptor lokal modul, tidak pernah di-encode ke wire |
+| Aturan generate | Masukan tercatat: `{ name, values, correctAnswer?, hideVoter?, canAddOption? }`. `values` wajib 2..opsi maks pohon; `correctAnswer` bila ada wajib salah satu dari `values` (ditolak `runtime/quiz-answer-not-an-option`); deskriptor membawa `pollCreation` siap kirim (selectableCount 1 untuk kuis berjawaban benar), indeks jawaban benar, dan bendera lokal. `QuizPollTracker` membungkus `PollManager`: hasil untuk poll `hideVoter` tidak pernah memuat identitas pemilih (hanya hitungan), hasil poll biasa memuat daftar pemilih; `grade(pollId, voter)` menilai pilihan terakhir pemilih terhadap jawaban benar deskriptor (benar / salah / belum memilih) |
+| Syarat relay | Mengikuti pollCreation pohon |
+| Syarat kutipan dan sebutan | Mengikuti konten poll pohon |
+| Peringatan render | Deskripsi tercatat memperingatkan tipe-tipe baru ini mungkin tidak tampil di aplikasi lama — dicatat, bukan ditegakkan |
+| Aturan pengalamatan | Mengikuti mode chat poll pohon |
+| Status vektor | Terverifikasi (lokal) — vektor `quiz-poll-creation-basic` (hanya bagian pollCreation pohon) |
+
+Vektor (nama tetap 'Capital of India?', opsi tetap Delhi/Mumbai,
+selectableCount 1, dari `buildMessageProto` pohon):
+
+```json
+{
+  "name": "quiz-poll-creation-basic",
+  "shape": "quiz poll creation (pollCreation part)",
+  "bytes": "8204ac0112114361706974616c206f6620496e6469613f1a490a0544656c68691240376431353530623834346666353836613630323332313663303632363331303565656430613834396132613166363962623838363261623238386438636461621a4a0a064d756d6261691240396632626136393831653336656130666361366331366634326536343133643738386432613734393962386237663431386335643736663132643139316630322001",
+  "notes": "Hex adalah buildMessageProto pohon atas pollCreation yang dibawa deskriptor kuis; membuktikan bagian poll yang terverifikasi round-trip (parse mengembalikan nama/opsi/selectableCount yang sama). Jawaban benar TIDAK ada di byte ini — ia metadata lokal deskriptor."
+}
+```
+
+## D-1487-H — Vote poll newsletter (permukaan lokal, wire DEFERRED)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter poll vote (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `NewsletterVotePoll` di `src/services/newsletter-vote-poll.ts` |
+| Bentuk proto | TIDAK tercatat sama sekali: tidak ada query id Mex, data path, atau bentuk stanza vote poll newsletter di pohon. Modul ini TIDAK mengarang satu pun |
+| Aturan generate | Permukaan lokal memvalidasi: alamat wajib terklasifikasi newsletter; referensi pesan poll wajib membawa identitas (serverId atau id); pilihan wajib larik nama opsi tidak kosong, tersanitasi. Pengiriman berjalan lewat port `sendVote` terinjeksi pemanggil (kontrak pohon sendiri); tanpa port, vote ditolak `runtime/newsletter-vote-no-transport` — permukaan wire = **DEFERRED** sampai faktanya tercatat. Jawaban port yang bentuknya rusak ditolak `runtime/newsletter-vote-invalid-response`; kegagalan port dibungkus `runtime/newsletter-vote-failed` |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Hasil lokal `{ jid, serverId?, id?, options, sentAt }` adalah catatan lokal modul, bukan ack server |
+| Aturan pengalamatan | Wajib alamat `@newsletter` |
+| Status vektor | Terverifikasi oleh uji validasi + port di `test/phase2-runtime.test.mjs` (tanpa vektor byte; wire DEFERRED) |
+
+## D-1487-I — Antrean kirim (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | send queue (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `SendQueue` di `src/services/send-queue.ts` |
+| Bentuk proto | Tidak ada; antrean memanggil port kirim terinjeksi `(chatId, content) => Promise<unknown>` (pemanggil mewiring `MessagesService.send`) |
+| Aturan generate | Opsi tercatat: `minDelayMs` (jeda global antar kirim), `perChatDelayMs` (jeda per chat), `maxPerMinute` (plafon kirim per jendela 60 detik bergulir). Contoh tercatat: 1500 / 3000 / 20. Semua angka tersanitasi (finite, ≥ 0; maxPerMinute ≥ 1). Kirim serial: satu pengiriman berjalan pada satu waktu, urutan FIFO per antrean; jeda ditegakkan dari cap waktu mulai kirim terakhir (global dan per chat) lewat jam + `sleep` terinjeksi. `send()` mengembalikan promise yang settle dengan hasil port kirim entri itu; kegagalan satu entri tidak membunuh antrean. `idle()` menunggu antrean kosong + tak ada kirim berjalan. `dispose()` menolak entri menunggu dengan `runtime/send-queue-disposed` dan melepas semua state; peta cap waktu per chat terbatas 1.000 entri |
+| Syarat relay | Mengikuti jalur kirim port |
+| Syarat kutipan dan sebutan | Mengikuti konten |
+| Peringatan render | Plafon per menit adalah jendela bergulir atas cap waktu mulai, bukan jendela kalender |
+| Aturan pengalamatan | chatId wajib string tidak kosong per entri |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1487-J — Memori versi WA Web (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | wa web version store (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `createVersionStore` + `compareVersions` di `src/services/version-store.ts` |
+| Bentuk proto | Bukan proto: berkas JSON lokal `{ "version": [n, n, n] }` ditulis atomik (tulis berkas sementara + rename). Endpoint dan bentuk jawaban pengambil versi terbaru TIDAK tercatat di pohon — pengambilan berjalan lewat port `fetchLatest` terinjeksi |
+| Aturan generate | Semantik tercatat: versi terbaru yang pernah diketahui diingat di disk; restart atau kegagalan pengambilan tidak pernah jatuh kembali ke revisi yang lebih tua. `resolve()`: baca tersimpan → tanya `fetchLatest` (bila ada) → kembalikan yang lebih baru; yang lebih baru dari pengambilan dipersist sebelum dikembalikan; kegagalan pengambilan dengan tersimpan yang ada mengembalikan tersimpan; tanpa keduanya ditolak `runtime/version-unavailable`. Versi wajib larik 1..8 bilangan bulat aman ≥ 0 (tersanitasi di setiap batas: berkas, port, argumen); perbandingan leksikografik per komponen, komponen hilang dianggap 0. Port penyimpanan mentah (`read`/`write`) dapat diinjeksi menggantikan berkas |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Berkas rusak / bentuk salah di disk diperlakukan sebagai "tidak ada tersimpan", bukan crash — tetapi versi dari port yang rusak ditolak terstruktur |
+| Aturan pengalamatan | Tidak berlaku |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1487-K — Unduh media view-once (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | view-once download (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `downloadViewOnce` + kelas `ViewOnceDownloader` di `src/services/view-once-download.ts` |
+| Bentuk proto | Tidak ada bentuk keluar baru: unduhan memakai permukaan media pohon yang ada (`MediaService.downloadMedia` lewat port terinjeksi `(request) => Promise<Uint8Array>`) |
+| Aturan generate | Tercatat: bekerja pada pesan view-once itu sendiri atau pada balasan kepadanya (pesan yang mengutipnya), dan memberi error jelas bila kunci media sudah hilang. Masukan: pesan tersimpan pohon (`StoredMessage`) + pesan dikutip opsional. Ekstraksi: konten media (image/video) pesan; penanda view-once dari amplop tersimpan (`viewOnce`) atau bendera `viewOnce` pada konten media; pesan tanpa penanda view-once ditolak `runtime/not-view-once`; media tanpa `mediaKey` ditolak `runtime/view-once-key-missing` (error jelas yang tercatat); media tanpa url/directPath ditolak `runtime/view-once-no-locator`. Hasil tercatat: `{ type: 'image' \| 'video', data, caption? }` |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Jalur balasan: kutipan pada konten (`quoted`) hanya penunjuk — byte media selalu dari pesan dikutip yang diserahkan pemanggil (resolusi kutipan adalah urusan pemanggil lewat store pohon) |
+| Peringatan render | Kegagalan port unduh diteruskan apa adanya (error terstruktur permukaan media) |
+| Aturan pengalamatan | Mengikuti chat pesan |
+| Status vektor | Terverifikasi oleh uji ekstraksi + port di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+<!-- end fragment p2-runtime -->
+
+<!-- begin fragment p2-voip -->
+# Fragmen Katalog Fase 2 — VoIP (D-1488-A) + Voice Recognition (D-1488-B) + Username (D-1488-C)
+
+Fragmen ini adalah entri katalog untuk delta D-1488-A/B/C sesuai aturan
+Fase 2: entri + vektor ditulis SEBELUM implementasi, dan koordinator
+menggabungkannya ke `spec/content-catalog.md`. Jangan mengedit
+content-catalog.md dari fragmen ini.
+
+## Kejujuran bentuk (wajib dibaca sebelum memakai entri ini)
+
+Fakta tercatat untuk ketiga delta ini sangat tipis. Dokumen recon
+run-1487 (bagian D-1488) hanya mencatat:
+
+- D-1488-A: ada permukaan VoIP dengan komponen bernama wasm-engine,
+  relay-transport, signaling, dan audio/video feeder, plus ekspor
+  subpath `./voip`. Di pohon ini, satu-satunya fakta wire panggilan
+  yang tercatat adalah yang sudah terimplementasi di
+  `src/services/calls.ts`: stanza `<call>` dengan anak per-transisi
+  (offer, accept, reject, terminate, …) yang masing-masing membawa
+  atribut `call-id`, kehadiran anak `<video>` menandai panggilan
+  video, dan stanza reject persis
+  `<call from="<diri>" to="<pemanggil>"><reject call-id call-creator count="0"/></call>`
+  yang dikirim lewat `query` dan divalidasi `assertIqOk`.
+- D-1488-B: hanya NAMA "voice-recognition". Tidak ada bentuk wire,
+  nama stanza, nama field, atau batas apa pun yang tercatat.
+  (Tumpang tindih yang mungkin dengan D-1481-F tidak tercatat
+  bentuknya di recon-1487; fragmen ini hanya memakai fakta
+  recon-1487.)
+- D-1488-C: ada protokol username berbasis USync + utils. Pola USync
+  yang tercatat di pohon adalah pola `src/services/contacts.ts`:
+  iq `get` ke server, xmlns `usync`, anak `<usync>` dengan atribut
+  `context="interactive" mode="query" sid last="true" index="0"`,
+  berisi `<query>` dengan satu elemen bernama protokol dan `<list>`
+  berisi elemen `<user jid="…">`; jawaban membawa `<usync><list>`
+  berisi `<user>` per pengguna; satu query memuat maks 256 pengguna.
+  Elemen protokol untuk username mengikuti pola penamaan yang sama
+  (`<status/>`, `<contact/>` → `<username/>`) — ini penurunan pola
+  tercatat, BUKAN tangkapan wire username yang terverifikasi.
+
+Karena itu:
+
+- D-1488-A: yang DIBANGUN adalah lapisan signaling di atas fakta
+  tercatat calls.ts (parse transisi + reject yang persis tercatat +
+  registry panggilan lokal berbatas) dan KONTRAK PORT LOKAL untuk
+  relay transport, feeder audio/video, dan mesin media — port adalah
+  antarmuka suntikan yang didefinisikan modul ini, BUKAN klaim
+  protokol relay atau format paket media. Konstruksi stanza
+  offer/accept/terminate keluar, protokol wire relay, format frame
+  media, dan implementasi mesin media (wasm atau lainnya) =
+  **DEFERRED** (bentuk wire tidak tercatat); permukaan keluar yang
+  belum tercatat melempar error terstruktur `voip/deferred-wire-shape`
+  alih-alih mengarang stanza.
+- D-1488-B: yang DIBANGUN hanya permukaan port mesin suntikan lokal
+  (validasi masukan audio + validasi hasil mesin). Segala bentuk
+  wire/protokol voice recognition = **DEFERRED** total.
+- D-1488-C: query username dibangun mengikuti pola USync tercatat
+  (PARTIAL — elemen `<username/>` adalah penurunan pola, lihat di
+  atas). Validasi format nama pengguna di sini adalah penjaga
+  struktural LOKAL (aturan persis server tidak tercatat = DEFERRED).
+  Menetapkan/mengklaim username (set/claim) = **DEFERRED** — tidak
+  ada bentuk stanza set yang tercatat.
+
+Vektor emas di fragmen ini adalah hex nyata dari encoder codec pohon
+sendiri atas masukan uji tetap, dihitung SEBELUM modul ditulis, dan
+lulus uji di `test/phase2-voip.test.mjs`.
+
+---
+
+## D-1488-A — VoIP calling stack
+
+### Stanza reject panggilan (tercatat, sudah ada di calls.ts)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | call reject stanza (recorded) |
+| Kunci konten publik | (bukan kunci konten) — `CallsService.buildRejectNode` / `rejectCall` di `src/services/calls.ts`; lapisan signaling baru `VoipSignalingService.rejectCall` di `src/services/voip.ts` mendelegasikan ke bentuk yang sama persis |
+| Bentuk proto | Node biner: `<call from="<jid diri>" to="<jid pemanggil>">` dengan satu anak `<reject call-id="…" call-creator="<jid pemanggil>" count="0"/>` |
+| Aturan generate | jid diri wajib diketahui dari creds sesi (tanpa itu `service/not-authenticated` dari calls.ts); call-id dan pemanggil wajib string tidak kosong di lapisan signaling |
+| Syarat relay | Pengiriman lewat `SessionPort.query`; jawaban divalidasi `assertIqOk` (pola tercatat calls.ts) |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Ini SATU-SATUNYA stanza keluar panggilan yang bentuknya tercatat; offer/accept/terminate keluar TIDAK dibangun (DEFERRED) |
+| Aturan pengalamatan | `to` = jid pemanggil; `call-creator` = jid pemanggil |
+| Status vektor | Terverifikasi — vektor `call-reject-basic` |
+
+Vektor (jid diri tetap 111@s.whatsapp.net, pemanggil tetap
+628111@s.whatsapp.net, call-id tetap 'call-1'; hex = encodeNode codec
+pohon):
+
+```json
+{
+  "name": "call-reject-basic",
+  "shape": "call reject stanza (recorded)",
+  "bytes": "00f8066406faec430311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d",
+  "notes": "Membuktikan bentuk reject tercatat tidak berubah oleh lapisan signaling baru: node yang dibangun VoipSignalingService/CallsService untuk masukan ini mengenkode ke byte yang identik."
+}
+```
+
+### Transisi panggilan masuk (parse, tercatat di calls.ts)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | inbound call transition parse (recorded pattern) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `parseCallTransitions` di `src/services/voip.ts` |
+| Bentuk proto | Bukan bentuk keluar: parser atas stanza `<call from="…">` — setiap anak elemen adalah satu transisi: `status` = tag anak, `callId` = atribut `call-id` anak, `video` = true bila transisi punya anak `<video>`. Anak tanpa `call-id` dan stanza tanpa `from` bukan transisi (pola persis `CallsService.handleCallNode`) |
+| Aturan generate | Tidak berlaku (parser); input bukan node / tanpa from menghasilkan daftar kosong, tidak pernah melempar pada data peer |
+| Syarat relay | Tidak berlaku |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Tag transisi diteruskan apa adanya (offer/accept/reject/terminate adalah contoh tercatat; tag lain tidak ditolak dan tidak dikarang artinya) |
+| Aturan pengalamatan | `from` stanza adalah pihak lawan |
+| Status vektor | Terverifikasi — vektor `call-offer-parse` (hex node offer tetap di-decode codec pohon lalu di-parse) |
+
+Vektor (stanza `<call from="628111@s.whatsapp.net">` dengan anak
+`<offer call-id="call-9" call-creator="628111@s.whatsapp.net">` yang
+membawa anak `<video/>`):
+
+```json
+{
+  "name": "call-offer-parse",
+  "shape": "inbound call transition parse (recorded pattern)",
+  "bytes": "00f8046406faff0362811103f801f806ec1c68fc0663616c6c2d3947faff0362811103f801f80159",
+  "notes": "Decode hex ini dengan codec pohon menghasilkan stanza offer; parseCallTransitions atasnya menghasilkan tepat satu transisi { from: '628111@s.whatsapp.net', callId: 'call-9', status: 'offer', video: true }."
+}
+```
+
+### Registry panggilan + kontrak port relay/feeder/mesin media (LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | voip local ports + call registry (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `VoipSignalingService`, `MediaFeeder`, antarmuka `VoipRelayTransportPort`, `VoipMediaEnginePort`, `VoipFrameSourcePort`, konstanta `MAX_TRACKED_CALLS`, `MAX_CALL_FRAME_BYTES`, `VOIP_DEFERRED_WIRE_SURFACES` di `src/services/voip.ts` |
+| Bentuk proto | Tidak ada. Frame media adalah `Uint8Array` buram (opaque) yang diteruskan apa adanya dari sumber suntikan ke relay suntikan; TIDAK ada tata letak byte, header, atau codec yang didefinisikan modul ini |
+| Aturan generate | Registry per instance berbatas `MAX_TRACKED_CALLS` = 1000 (BoundedMap pohon, eviksi LRU). Feeder: frame wajib Uint8Array tidak kosong dan ≤ `MAX_CALL_FRAME_BYTES` = 1.048.576 byte (batas LOKAL); frame di luar itu ditolak `voip/frame-too-large` / `voip/invalid-frame` SEBELUM menyentuh relay; jumlah frame per sesi pump dibatasi pemanggil (batas keras lokal 10.000, disanitasi). Mesin media hanya dipanggil lewat port (`startCall`/`stopCall`) — modul ini tidak memuat mesin apa pun |
+| Syarat relay | Relay adalah port suntikan pemanggil; kegagalan relay diteruskan sebagai error terstruktur `voip/relay-failed` |
+| Syarat kutipan dan sebutan | Tidak berlaku |
+| Peringatan render | Kontrak port ini adalah desain lokal v3 untuk memungkinkan implementasi wire kelak dipasang tanpa mengubah permukaan signaling; ia BUKAN protokol relay tercatat |
+| Aturan pengalamatan | Per callId + peer dari registry signaling |
+| Status vektor | Terverifikasi oleh uji kontrak port/feeder/registry di `test/phase2-voip.test.mjs` (tanpa vektor byte — tidak ada bentuk byte lokal yang didefinisikan) |
+
+### Permukaan VoIP DEFERRED (bentuk wire tidak tercatat)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | voip deferred wire surfaces |
+| Kunci konten publik | (bukan kunci konten) — konstanta `VOIP_DEFERRED_WIRE_SURFACES` + method `offerCall` / `acceptCall` / `terminateCall` pada `VoipSignalingService` yang melempar `voip/deferred-wire-shape` |
+| Bentuk proto | TIDAK ADA — tidak tercatat: (1) konstruksi stanza offer/accept/terminate keluar; (2) protokol wire relay transport (alamat, handshake, format paket); (3) format frame audio/video dan negosiasi codec; (4) implementasi mesin media (wasm-engine yang dinamai recon adalah nama komponen donor, bukan fakta wire) |
+| Aturan generate | Method keluar yang belum tercatat selalu melempar error terstruktur; tidak ada stanza yang dikarang |
+| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+
+---
+
+## D-1488-B — Voice recognition (permukaan port LOKAL; wire DEFERRED total)
+
+### Kontrak port mesin pengenal suara (LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | voice recognition engine port (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `VoiceRecognitionService`, antarmuka `SpeechRecognitionEnginePort`, tipe `VoiceRecognitionInput` / `VoiceRecognitionResult` di `src/services/voice-recognition.ts` |
+| Bentuk proto | Tidak ada bentuk wire apa pun (tidak tercatat). Masukan lokal: byte audio buram + sample rate + bahasa opsional; hasil lokal: teks + confidence opsional |
+| Aturan generate | Audio wajib Uint8Array tidak kosong, ≤ 16 MiB (batas LOKAL `MAX_VOICE_AUDIO_BYTES`); sampleRate wajib integer 8.000–48.000 (rentang sanitasi lokal); bahasa, bila ada, wajib string 2–8 karakter alfanumerik/`-`. Tanpa mesin suntikan, `recognize` melempar `voice-recognition/engine-not-configured`. Keluaran mesin divalidasi bentuknya: teks wajib string; confidence, bila ada, disanitasi ke rentang 0..1; keluaran rusak = `voice-recognition/invalid-engine-result`; mesin melempar = `voice-recognition/engine-failed` (KernelError mesin diteruskan apa adanya) |
+| Syarat relay | Tidak berlaku — tidak ada pengiriman stanza |
+| Peringatan render | Permukaan ini memungkinkan mesin pengenal apa pun dipasang pemanggil; ia tidak mengklaim fitur transkripsi server apa pun. Kemungkinan tumpang tindih dengan D-1481-F tidak dapat diputuskan dari fakta recon-1487 |
+| Status vektor | Terverifikasi oleh uji port/validasi di `test/phase2-voip.test.mjs` (tanpa vektor byte) |
+
+---
+
+## D-1488-C — Username surface
+
+### Query username USync (PARTIAL — pola tercatat, elemen diturunkan)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | usync username query (pattern-derived) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildUsernameQueryNode`, kelas `UsernameService` di `src/services/username.ts` |
+| Bentuk proto | Persis pola USync tercatat contacts.ts: `<iq to="s.whatsapp.net" type="get" xmlns="usync">` → `<usync context="interactive" mode="query" sid last="true" index="0">` → `<query><username/></query>` + `<list><user jid="…"/>…</list>`. Atribut `id` iq diisi facade sesi seperti pola pohon. Elemen `<username/>` adalah penurunan pola penamaan protokol (`<status/>`, `<contact/>`), BUKAN tangkapan wire terverifikasi — karena itu entri ini PARTIAL |
+| Aturan generate | jid wajib string tidak kosong; maks 256 pengguna per query (batas tercatat pola USync pohon), daftar lebih besar di-batch seperti `onWhatsApp`; sid dari generator suntikan (bawaan acak 8 byte hex, sama seperti pola contacts.ts) |
+| Syarat relay | Pengiriman lewat `SessionPort.query` pohon (node yang dibangun builder dikirim apa adanya); jawaban wajib iq sah (`requireIqResult`) dan membawa `<usync><list>` — selain itu `service/invalid-response` |
+| Peringatan render | Parse jawaban mengikuti pola tercatat: per `<user>` di `<list>`, username dibaca dari teks anak `<username>`; pengguna tanpa anak itu menghasilkan `username: null` (tidak dikarang), pengguna yang tidak dijawab sama sekali tidak ditambah diam-diam |
+| Aturan pengalamatan | Per jid pengguna di `<list>` |
+| Status vektor | Terverifikasi (pola) — vektor `usync-username-query` |
+
+Vektor (sid tetap '0123456789abcdef', satu pengguna tetap
+628111@s.whatsapp.net; hex = encodeNode codec pohon atas node iq
+sebelum facade mengisi atribut `id`):
+
+```json
+{
+  "name": "usync-username-query",
+  "shape": "usync username query (pattern-derived)",
+  "bytes": "00f80819110304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103",
+  "notes": "Membuktikan node query yang dibangun buildUsernameQueryNode untuk masukan ini identik byte-demi-byte dengan pola USync tercatat pohon."
+}
+```
+
+### Validasi format nama pengguna (penjaga struktural LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | username format validation (local) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `validateUsernameFormat`, konstanta `USERNAME_MAX_LENGTH` di `src/services/username.ts` |
+| Bentuk proto | Tidak ada |
+| Aturan generate | Penjaga LOKAL: wajib string; sesudah trim wajib tidak kosong; panjang ≤ 64 (`USERNAME_MAX_LENGTH`); hanya karakter `[a-zA-Z0-9._-]`; tanpa spasi, tanpa `@`, tanpa karakter kontrol. Pelanggaran = `username/invalid-format` dengan konteks alasan. Aturan persis server (panjang minimum, karakter khusus, huruf besar/kecil, ketersediaan) TIDAK tercatat = DEFERRED; penjaga ini tidak mengklaim menerimanya |
+| Status vektor | Terverifikasi oleh uji validasi di `test/phase2-voip.test.mjs` (tanpa vektor byte) |
+
+### Menetapkan username (DEFERRED)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | username set/claim (deferred) |
+| Kunci konten publik | (bukan kunci konten) — method `setUsername` pada `UsernameService` melempar `username/deferred-wire-shape` |
+| Bentuk proto | TIDAK ADA — bentuk stanza set/claim username tidak tercatat di pohon; tidak ada stanza yang dikarang |
+| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+
+<!-- end fragment p2-voip -->
+
+<!-- fragment fixr2-ditems: adopsi D-1501-A / D-1504-A / D-1505-A / D-1506-A / D-1506-B + cek ulang D-1475-A -->
+
+## Batch Fix R2 — adopsi delta D-1501/D-1504/D-1505/D-1506 (sumber: ledger run-1501/1504/1505/1506 + recon-1501/1504/1505/1506)
+
+Aturan umum batch ini: hanya fakta yang TERCATAT yang diimplementasikan.
+Nama field dan penempatannya tercatat untuk beberapa faset, tetapi NOMOR
+field proto-nya tidak tercatat di ledger, recon, maupun katalog — untuk
+faset itu permukaan lokal diimplementasikan penuh (validasi + bentuk
+objek) dan enkode byte-nya dinyatakan **PARTIAL / wire-unrecorded**:
+pembangun proto MENOLAK faset tersebut dengan error terstruktur bernama,
+bukan membuangnya diam-diam (kelas cacat buang-diam-diam dilarang pohon
+ini). Begitu nomor field tercatat, penolakan itu diganti enkode.
+
+### D-1501-A — Terusan kanal (`sendForwardChannel`) — permukaan lokal, enkode PARTIAL
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | forwarded newsletter context (local) |
+| Kunci konten publik | (bukan kunci konten) — `buildForwardChannelContent`, `NewsletterService.sendForwardChannel`, tipe `ForwardedNewsletterInfo` di `src/services/newsletter.ts` + slot `forwardedNewsletter` pada input kontekstual di `src/services/message-proto.ts` |
+| Bentuk proto | Tercatat (ledger run-1501): info terusan kanal menempel pada `contextInfo` pesan terkirim sebagai sub-pesan berisi `newsletterJid`, `newsletterName`, `serverMessageId` (bawaan 1), `contentType`, `accessibilityText`, `forwardingScore` (bawaan 1), digabung ke contextInfo konten oleh pemanggil. NOMOR field contextInfo untuk sub-pesan ini dan nomor sub-field-nya TIDAK tercatat di mana pun (ledger/recon/katalog) — enkode byte = **PARTIAL / wire-unrecorded**; `buildMessageProto` atas konten yang membawa slot ini menolak `content/forwarded-newsletter-wire-unrecorded` |
+| Aturan generate | info wajib objek; `newsletterJid` wajib string tidak kosong terklasifikasi newsletter; `newsletterName` wajib string tidak kosong; `serverMessageId`/`forwardingScore` disanitasi integer (bawaan 1); `contentType`/`accessibilityText` string opsional. Konten wajib berbentuk kontekstual (punya objek isi) — bentuk tanpa slot konteks ditolak `service/invalid-request`. `sendForwardChannel` mendelegasikan pengiriman ke port pengirim suntikan pemanggil (kontrak pohon sendiri, pola vote-poll); tanpa port ditolak `service/send-forward-no-transport`; kegagalan port dibungkus `service/send-forward-failed` |
+| Aturan pengalamatan | JID tujuan wajib terklasifikasi newsletter |
+| Status vektor | Terverifikasi (lokal) — vektor `forward-channel-merge` (objek konten hasil gabungan, tanpa byte) |
+
+Vektor (konten teks diperluas tetap + info tetap; hasil = objek konten
+dengan slot `forwardedNewsletter` ternormalisasi pada isi kontekstual):
+
+```json
+{
+  "name": "forward-channel-merge",
+  "shape": "forwarded newsletter context (local)",
+  "input": { "extendedText": { "text": "halo" }, "info": { "newsletterJid": "120363000@newsletter", "newsletterName": "Kanal Uji" } },
+  "merged": { "extendedText": { "text": "halo", "forwardedNewsletter": { "newsletterJid": "120363000@newsletter", "newsletterName": "Kanal Uji", "serverMessageId": 1, "forwardingScore": 1 } } },
+  "notes": "Bawaan serverMessageId=1 dan forwardingScore=1 sesuai fakta tercatat run-1501; enkode byte sub-pesan TIDAK diklaim (nomor field tidak tercatat)."
+}
+```
+
+### D-1504-A — Resolusi undangan kanal (`newsletterJidFromInvite`)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter invite resolve (Mex) |
+| Kunci konten publik | (bukan kunci konten) — `NewsletterService.newsletterJidFromInvite`, `extractNewsletterInviteCode` di `src/services/newsletter.ts` |
+| Bentuk proto | Tercatat (ledger run-1504): tautan kanal `whatsapp.com/channel/<kode>` diresolusi ke JID newsletter lewat Mex dengan data path `xwa2_newsletter_metadata` dan input kunci bertipe `INVITE`. Query id yang dipakai adalah query id metadata newsletter yang sudah tercatat di pohon (`6563316087068696`) — query id khusus-undangan TIDAK tercatat terpisah; penyimpangan ini dicatat di sini dengan sadar. Jawaban dinormalisasi parser metadata yang sama (`parseNewsletterMetadata`), JID = field `id` hasil |
+| Aturan generate | masukan boleh tautan penuh atau kode telanjang; kode = segmen sesudah `/` terakhir, wajib cocok `[A-Za-z0-9_-]+` tidak kosong — selain itu `service/invalid-request`. Variabel Mex persis `{ "input": { "key": "<kode>", "type": "INVITE" } }` |
+| Status vektor | Terverifikasi — vektor `newsletter-invite-resolve` (variabel JSON + JID hasil untuk jawaban tetap) |
+
+```json
+{
+  "name": "newsletter-invite-resolve",
+  "shape": "newsletter invite resolve (Mex)",
+  "variables": { "input": { "key": "AbC123xYz", "type": "INVITE" } },
+  "resolvedJid": "120363000@newsletter",
+  "notes": "Kode diekstrak dari tautan whatsapp.com/channel/AbC123xYz; jawaban Mex tetap membawa id 120363000@newsletter."
+}
+```
+
+### D-1505-A — Event terima view-once tak tersedia + `viewOnceResend` opt-in
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | view-once unavailable notice (receive) |
+| Kunci konten publik | (bukan kunci konten) — event `messages.view-once-unavailable` pada `MessagesEventMap` + opsi `viewOnceResend` pada `MessagesServiceOptions` di `src/services/messages.ts` |
+| Bentuk proto | Tercatat (ledger run-1505): perangkat tertaut menerima stanza `<notification type="view_once_unavailable_fanout">`; permukaan lokal meng-emit event berisi kunci pesan (chat/id/participant dari atribut stanza, terjaga bentuk), `timestamp` (atribut `t` tersanitasi, bila ada), dan `pushName` (bila atribut itu ada). Bentuk anak stanza pemberitahuan TIDAK tercatat — tidak ada anak yang dikarang; hanya atribut yang benar-benar hadir yang dilaporkan |
+| Aturan resend | `viewOnceResend` OPT-IN, bawaan MATI: mati = tidak ada stanza apa pun. Hidup = satu `<receipt type="retry">` ke chat asal dengan id pesan itu (bentuk receipt retry yang SUDAH tercatat di pohon untuk meminta kirim-ulang; bentuk khusus view-once tidak tercatat — penurunan ini dicatat dengan sadar). Kegagalan kirim dilaporkan pada event `messages.receipt-failed` yang sudah ada |
+| Status vektor | Terverifikasi — vektor `view-once-unavailable-notice` (stanza tetap → payload event tetap) |
+
+```json
+{
+  "name": "view-once-unavailable-notice",
+  "shape": "view-once unavailable notice (receive)",
+  "stanza": { "tag": "notification", "attrs": { "type": "view_once_unavailable_fanout", "from": "628111@s.whatsapp.net", "id": "MSG1", "t": "1730000000" } },
+  "event": { "key": { "chatId": "628111@s.whatsapp.net", "id": "MSG1" }, "timestamp": 1730000000 },
+  "notes": "Dengan viewOnceResend mati tidak ada stanza balasan; hidup, satu receipt type=retry ke from dengan id yang sama."
+}
+```
+
+### D-1506-A — Spoiler media lewat `contextInfo.isSpoiler` — permukaan lokal, enkode PARTIAL
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | media spoiler flag (local) |
+| Kunci konten publik | (bukan kunci konten) — flag `spoiler` pada `MediaInput` (`src/services/message-proto.ts`), helper `withMediaSpoiler` / `mediaSpoilerOf` (`src/services/content.ts`), laporan `spoiler` pada hasil `inspectMediaDownload` (`src/services/media-inspect.ts`) |
+| Bentuk proto | Tercatat (ledger run-1506, dari fakta protokol saja — donor TRAP, tidak ada kode/strukturnya yang di-port): untuk media (image/video/audio/document/sticker/ptv) flag disetel sebagai `contextInfo.isSpoiler` pada pesan medianya, BUKAN dibungkus pesan spoiler field 118; teks non-media tetap jalur pembungkus. NOMOR field contextInfo untuk `isSpoiler` TIDAK tercatat di mana pun — enkode byte = **PARTIAL / wire-unrecorded**; `buildMessageProto` atas media ber-flag menolak `content/spoiler-wire-unrecorded`. Sisi terima/objek penuh: record mentah yang membawa `contextInfo.isSpoiler === true` (pada node media atau pembungkusnya) dilaporkan `spoiler: true` oleh inspeksi media |
+| Aturan generate | `spoiler` bila hadir wajib boolean — selain itu penolakan terstruktur di batas konteks. `withMediaSpoiler` hanya menerima bentuk media (image/video/audio/document/sticker) — bentuk lain ditolak `content/not-media` |
+| Status vektor | Terverifikasi (lokal) — vektor `media-spoiler-flag` |
+
+```json
+{
+  "name": "media-spoiler-flag",
+  "shape": "media spoiler flag (local)",
+  "rawRecord": { "imageMessage": { "mediaKey": "<32 byte>", "directPath": "/x", "contextInfo": { "isSpoiler": true } } },
+  "inspectionSpoiler": true,
+  "notes": "Klasifikasi objek saja; byte contextInfo tidak diklaim (nomor field tidak tercatat)."
+}
+```
+
+### D-1506-B — Klasifikasi media `instantImageMessage` / `instantVideoMessage`
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | instant media classification |
+| Kunci konten publik | (bukan kunci konten) — fungsi `getMediaType` + pengenalan kunci instant pada `inspectMediaDownload` di `src/services/media-inspect.ts` |
+| Bentuk proto | Tercatat (ledger run-1506 + run-0521/run-1328): kunci pesan `instantImageMessage` dan `instantVideoMessage` adalah kelas pesan media tercatat (field Message 135 untuk instant image tercatat; nomor field instant video tidak tercatat konsisten — klasifikasi di sini bekerja pada KUNCI OBJEK, bukan nomor field, jadi tidak ada nomor yang dikarang). Aturan klasifikasi tercatat: `instantImageMessage` → `image`; `instantVideoMessage` → `gif` bila `gifPlayback` benar, selain itu `video` |
+| Aturan generate | Klasifikasi murni, terjaga bentuk, tanpa I/O: record bukan objek / kunci bukan objek → tidak terklasifikasi (`undefined` dari `getMediaType`; inspeksi melanjutkan seperti sebelumnya) |
+| Status vektor | Terverifikasi — vektor `instant-media-classify` |
+
+```json
+{
+  "name": "instant-media-classify",
+  "shape": "instant media classification",
+  "cases": [
+    { "record": { "instantImageMessage": {} }, "mediaType": "image" },
+    { "record": { "instantVideoMessage": {} }, "mediaType": "video" },
+    { "record": { "instantVideoMessage": { "gifPlayback": true } }, "mediaType": "gif" }
+  ],
+  "notes": "Sesuai aturan tercatat run-1506: gif hanya bila gifPlayback benar."
+}
+```
+
+### D-1475-A — cek ulang nomor field add-on edit terenkripsi (tetap PARTIAL)
+
+Pencarian ulang batch ini (pohon `src/` + `spec/`, ledger penuh, recon
+run-1475, laporan Fix-All pasca-3.0.1): TIDAK ada nomor field proto untuk
+add-on pesan terenkripsi-rahasia yang tercatat di sumber mana pun — hanya
+nama bentuk objeknya. Putusan: tetap **PARTIAL**; hook terima di
+`MessagesService.processEncryptedEdit` dan catatan utang eksplisitnya
+TIDAK diubah (kata-katanya sudah tepat: parser tidak mencatat field untuk
+add-on itu, mengarang nomor wire dilarang). Faset ini menutup hanya bila
+sebuah sumber tercatat di masa depan memberi nomor field-nya.

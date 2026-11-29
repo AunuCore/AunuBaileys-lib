@@ -4,14 +4,14 @@
 // domain services (L5) will build on.
 //
 // Pairing wire debt (recorded in spec/pairing-state-machine.md, "Hutang
-// verifikasi"): the exact server stanzas that carry pairing challenges
-// and the pairing result are NOT yet verified, so this facade does not
+// verifikasi"): the exact server stanzas that carry QR challenges and
+// the pairing result are NOT yet verified, so this facade does not
 // invent them. Instead it exposes an honest internal port —
 // supplyChallenge() / completePairing() — which a future verified wire
-// adapter (or a test rig) drives. The mapping from real pairing stanzas
-// to this port is verification debt; the port below is its internal
-// shape, and everything above it (state machine, atomic creds save,
-// event ordering) is already the real semantics.
+// adapter (or a test rig) drives. The pairing-CODE channel is separate:
+// it is implemented from recorded protocol facts in
+// spec/catalog-fragments/p2-pairing.md (see PairingCodeManager), with
+// the sub-shapes the record does not cover marked PARTIAL there.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createClient = void 0;
 const bus_js_1 = require("../bus/bus.js");
@@ -22,6 +22,7 @@ const creds_js_1 = require("../kernel/session/creds.js");
 const crypto_js_1 = require("../kernel/session/crypto.js");
 const noise_js_1 = require("../kernel/session/noise.js");
 const pairing_js_1 = require("../kernel/session/pairing.js");
+const pairing_code_js_1 = require("../kernel/session/pairing-code.js");
 const transport_js_1 = require("../kernel/transport/transport.js");
 const ws_transport_js_1 = require("../kernel/transport/ws-transport.js");
 const index_js_2 = require("../signal/index.js");
@@ -45,11 +46,21 @@ const normalizeLoadedCreds = (stored) => {
         typeof stored.noiseKey !== 'object') {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials loaded from the store are missing the identityKey or noiseKey pair');
     }
+    // HB-611 addendum: a stored creds set carrying provisional
+    // pairing-code markers was mid-request when the process stopped.
+    // The pending state itself is in-memory only, so the pairing
+    // cannot resume after a restart — and its provisional `me` was
+    // never acknowledged by the server. Drop that `me` together with
+    // the markers (the allowlist below never carried them) so the
+    // honest loaded state is unregistered and a fresh code can be
+    // requested; a marker-free `me` is a real registration and loads
+    // as one.
+    const provisionalPairing = (0, pairing_code_js_1.hasProvisionalPairingMarkers)(stored);
     return (0, creds_js_1.normalizeCredentials)({
         identityKey: { public: stored.identityKey.publicKey, private: stored.identityKey.privateKey },
         noiseKey: { public: stored.noiseKey.publicKey, private: stored.noiseKey.privateKey },
         registrationId: stored.registrationId,
-        ...(stored.me ? { me: stored.me } : {}),
+        ...(stored.me && !provisionalPairing ? { me: stored.me } : {}),
         ...(stored.advSecretKey !== undefined ? { advSecretKey: stored.advSecretKey } : {}),
         ...(stored.accountDetails !== undefined ? { accountDetails: stored.accountDetails } : {})
     });
@@ -144,6 +155,8 @@ class ClientFacade {
     signedPreKeyRotationMs;
     prewarmDelayMs;
     flushTimeoutMs;
+    pairingCodeTimeoutMs;
+    pairingCodeManager;
     reconnectEnabled;
     certRootPublicKey;
     certRootSerial;
@@ -238,6 +251,39 @@ class ClientFacade {
         this.certRootPublicKey = options.certRootPublicKey;
         this.certRootSerial = options.certRootSerial;
         this.certNowSeconds = options.certNowSeconds;
+        this.pairingCodeTimeoutMs = (0, pairing_code_js_1.sanitizePairingCodeTimeoutMs)(options.pairingCodeTimeoutMs);
+        this.pairingCodeManager = new pairing_code_js_1.PairingCodeManager({
+            port: {
+                query: (node, timeoutMs) => this.query(node, timeoutMs),
+                sendNode: (node) => this.sendNode(node)
+            },
+            host: {
+                getCreds: () => (this.currentCreds ? (0, creds_js_1.snapshotCredentials)(this.currentCreds) : undefined),
+                setCreds: (creds) => {
+                    this.currentCreds = creds ? (0, creds_js_1.snapshotCredentials)(creds) : undefined;
+                },
+                saveCreds: async (creds) => {
+                    await this.credsStore.save((0, creds_js_1.snapshotCredentials)(creds));
+                },
+                // Registered means the machine reached `registered`, or
+                // loaded credentials already carry an acknowledged `me`.
+                // A `me` carrying provisional pairing-code markers is a
+                // placeholder the server never acknowledged (HB-611) and
+                // never counts, however it got here.
+                isRegistered: () => this.machine.state === 'registered' ||
+                    (this.currentCreds !== undefined && this.currentCreds.me !== undefined && !(0, pairing_code_js_1.hasProvisionalPairingMarkers)(this.currentCreds))
+            },
+            timeoutMs: this.pairingCodeTimeoutMs
+        });
+        // The companion handler lives on the stanza route: notifications
+        // carrying a link_code_companion_reg node (and bare such nodes)
+        // feed it; every other stanza passes through untouched.
+        this.onNode('notification', (node) => {
+            this.pairingCodeManager.handleLinkCodeNotification(node);
+        });
+        this.onNode('link_code_companion_reg', (node) => {
+            this.pairingCodeManager.handleLinkCodeNotification(node);
+        });
         this.reconnectTimer = new transport_js_1.ReconnectTimer(options.reconnect?.backoff ?? {}, () => {
             void this.runConnect(true).catch(() => {
                 // Timer-driven attempts report through events; nothing may
@@ -453,6 +499,10 @@ class ClientFacade {
             return;
         }
         this.ended = true;
+        // A still-pending pairing-code request is cancelled with
+        // snapshot rollback as part of shutdown (recorded semantics:
+        // rollback on expiry, cancel, and end).
+        await this.pairingCodeManager.dispose();
         this.reconnectTimer.stop();
         this.cancelScheduledPrewarm('client-ended');
         this.stopSignedPreKeyRotation();
@@ -593,8 +643,18 @@ class ClientFacade {
             throw new errors_js_1.SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
         }
         this.events.emit('creds', { creds: publicCredsView(normalized) });
+        // A pending pairing-code request ends here, on the pair-success
+        // path — without rollback: the credentials just saved are the
+        // registered ones (the companion handler itself never registers).
+        this.pairingCodeManager.markPairingCompleted();
         this.transition('validation-ok');
         this.onRegistered();
+    }
+    requestPairingCode(phoneNumber, customCode) {
+        return this.pairingCodeManager.requestPairingCode(phoneNumber, customCode);
+    }
+    cancelPairingCode() {
+        return this.pairingCodeManager.cancelPairingCode();
     }
     resetPairing() {
         if (this.machine.state !== 'failed') {
@@ -824,10 +884,16 @@ class ClientFacade {
         return attempt;
     }
     async doConnect(fromTimer) {
+        // True until the machine has been walked to `connecting`: a
+        // failure while this holds came from loadCredsOnce() — the store
+        // load, the creds normalization boundary, or the pairing-window
+        // restore — before any attempt started (HB-567).
+        let preAttempt = true;
         try {
             await this.loadCredsOnce();
             this.events.emit('connection', { state: fromTimer ? 'reconnecting' : 'connecting' });
             this.moveToConnecting();
+            preAttempt = false;
             const transport = this.transportFactory(this.url);
             this.transport = transport;
             this.failureClose = false;
@@ -857,9 +923,14 @@ class ClientFacade {
             this.isOpen = true;
             this.reconnectTimer.reset();
             if (this.machine.state === 'handshake') {
-                if (this.currentCreds?.me) {
+                if (this.currentCreds?.me && !(0, pairing_code_js_1.hasProvisionalPairingMarkers)(this.currentCreds)) {
                     // Spec Bagian 5: handshake finished, prior session
-                    // acknowledged — straight to registered.
+                    // acknowledged — straight to registered. A `me`
+                    // carrying provisional pairing-code markers is NOT
+                    // an acknowledged session (HB-611): it falls through
+                    // to the awaiting branch below, so a reconnect
+                    // mid-wait returns to the pending pairing instead of
+                    // promoting an unregistered identity to registered.
                     this.transition('validation-ok');
                 }
                 else if (this.pairingMode === 'code') {
@@ -887,6 +958,25 @@ class ClientFacade {
                     // The machine may already have been moved by the close
                     // path; a failed attempt must not mask the real error.
                 }
+            }
+            else if (preAttempt && !this.ended && (this.machine.state === 'idle' || this.machine.state === 'recovering')) {
+                // HB-567: the failure happened before the attempt started,
+                // so the connecting/handshake branch above can never fire
+                // for it — yet the reconnect branch below would happily
+                // reschedule forever (a persistently broken store looped
+                // load() unbounded, state stuck in idle, never failed).
+                // A pre-attempt cycle IS a pairing attempt for budget
+                // purposes (spec Bagian 10): walk the machine to
+                // connecting along its legal edges and dispatch
+                // attempt-failed, so five consecutive load failures spend
+                // the budget, land in `failed`, and stop the loop — the
+                // same endpoint the normal transport-failure path reaches.
+                exhausted = this.consumePreAttemptFailure();
+            }
+            else if (preAttempt && this.machine.state === 'failed') {
+                // The budget was already spent before this cycle (e.g. a
+                // restored window): nothing may be scheduled from here.
+                exhausted = true;
             }
             else if (err instanceof errors_js_1.SessionError && err.code === 'session/attempts-exhausted') {
                 // The retry itself was refused: the budget was already
@@ -927,10 +1017,15 @@ class ClientFacade {
         // on each success path below: a store failure must leave the
         // next connect() free to retry the load instead of running the
         // whole session on credentials that were never read (HB-532).
+        // "Succeeded" includes the pairing-window restore: setting the
+        // flag before restorePairingWindow() would let a throwing
+        // window read latch the flag, so every later cycle skipped the
+        // restore and ran on a silently fresh attempt budget (HB-558
+        // facet). The flag is therefore the LAST step of each path.
         if (this.initialCreds) {
             this.currentCreds = (0, creds_js_1.normalizeCredentials)(this.initialCreds);
-            this.credsLoaded = true;
             await this.restorePairingWindow();
+            this.credsLoaded = true;
             return;
         }
         const stored = await this.credsStore.load();
@@ -940,8 +1035,8 @@ class ClientFacade {
             // structured validation failure here, not a raw TypeError or
             // a misattributed handshake failure later.
             this.currentCreds = normalizeLoadedCreds(stored);
-            this.credsLoaded = true;
             await this.restorePairingWindow();
+            this.credsLoaded = true;
             return;
         }
         // Fresh identity material for a first pairing. Nothing is saved
@@ -951,8 +1046,8 @@ class ClientFacade {
             noiseKey: pairOf((0, crypto_js_1.generateX25519KeyPair)()),
             registrationId: Math.floor(Math.random() * 16384)
         });
-        this.credsLoaded = true;
         await this.restorePairingWindow();
+        this.credsLoaded = true;
     }
     /**
      * Restore the persisted pairing attempt window (spec Bagian 9/10),
@@ -986,6 +1081,41 @@ class ClientFacade {
             // A store that cannot persist the window degrades the budget
             // to in-memory for this process; the transition stands.
         });
+    }
+    /**
+     * Count one pre-attempt connect cycle (a loadCredsOnce failure —
+     * HB-567) against the pairing attempt budget: walk the machine to
+     * `connecting` along its legal edges, then dispatch attempt-failed.
+     * Returns true when the budget is spent, including the case where
+     * the walk itself is refused because the budget was already spent.
+     */
+    consumePreAttemptFailure() {
+        try {
+            this.moveToConnecting();
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SessionError && err.code === 'session/attempts-exhausted') {
+                if (this.machine.can('attempts-exhausted')) {
+                    try {
+                        this.transition('attempts-exhausted');
+                    }
+                    catch {
+                        // Already failed or closed; the exhausted state stands.
+                    }
+                }
+                return true;
+            }
+            // The machine was moved by the close path; a failed load
+            // must not mask the real error or invent a budget charge.
+            return false;
+        }
+        try {
+            return this.transition('attempt-failed').attemptsExhausted;
+        }
+        catch {
+            // The machine may already have been moved by the close path.
+            return false;
+        }
     }
     moveToConnecting() {
         // Walk the machine to `connecting` along legal edges only:

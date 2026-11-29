@@ -9,10 +9,14 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
+import { classifyAddress } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, assertIqOk, attrOf, childOf, childrenNamed, sanitizeInt, sanitizeLimit } from './iq.js'
+import { contentKindOf, type ContentInput, type ForwardedNewsletterInfo } from './message-proto.js'
+
+export type { ForwardedNewsletterInfo } from './message-proto.js'
 
 /** Recorded Mex query ids for the channel operations (wire facts). */
 const QUERY_IDS = {
@@ -37,7 +41,9 @@ const DATA_PATHS = {
 	unfollow: 'xwa2_newsletter_leave_v2',
 	mute: 'xwa2_newsletter_mute_v2',
 	unmute: 'xwa2_newsletter_unmute_v2',
-	delete: 'xwa2_newsletter_delete_v2'
+	delete: 'xwa2_newsletter_delete_v2',
+	/** Invite-keyed metadata answers live under their own data path (recorded fact, D-1504-A). */
+	metadataByInvite: 'xwa2_newsletter_metadata'
 } as const
 
 export interface NewsletterMetadata {
@@ -57,6 +63,115 @@ export interface NewsletterMessageRef {
 	serverId?: string
 	id?: string
 	type?: string
+}
+
+/** Fully-defaulted channel-forward attribution (D-1501-A): the recorded defaults are applied. */
+export interface NormalizedForwardedNewsletterInfo {
+	newsletterJid: string
+	newsletterName: string
+	serverMessageId: number
+	forwardingScore: number
+	contentType?: string
+	accessibilityText?: string
+}
+
+/**
+ * The send port a channel forward delegates to (D-1501-A): the host's
+ * own sender, receiving the destination JID and the merged content
+ * object. This mirrors the injected-port pattern the tree uses
+ * wherever a send surface's wire half is the caller's to provide.
+ */
+export interface ForwardChannelSender {
+	send(jid: string, content: ContentInput): Promise<unknown>
+}
+
+const INVITE_CODE_PATTERN = /^[A-Za-z0-9_-]+$/
+
+/**
+ * The invite code of a channel link or bare code (D-1504-A): the
+ * segment after the last '/', shape-guarded. Anything else is a
+ * structured refusal, never a best-effort substring.
+ */
+export const extractNewsletterInviteCode = (invite: string): string => {
+	if (typeof invite !== 'string') {
+		throw new KernelError('service/invalid-request', 'a newsletter invite must be a string', {})
+	}
+
+	const trimmed = invite.trim()
+	const code = trimmed.slice(trimmed.lastIndexOf('/') + 1)
+	if (code.length === 0 || !INVITE_CODE_PATTERN.test(code)) {
+		throw new KernelError('service/invalid-request', 'a newsletter invite carried no usable invite code', {})
+	}
+
+	return code
+}
+
+/**
+ * Validate and default a channel-forward attribution (D-1501-A):
+ * the JID must classify as a channel address, the name must be a
+ * non-empty string, and the numeric fields are sanitised at the
+ * boundary with their recorded defaults (serverMessageId 1,
+ * forwardingScore 1).
+ */
+export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo): NormalizedForwardedNewsletterInfo => {
+	if (typeof info !== 'object' || info === null || Array.isArray(info)) {
+		throw new KernelError('service/invalid-request', 'forwarded newsletter info must be an object', {})
+	}
+
+	if (typeof info.newsletterJid !== 'string' || classifyAddress(info.newsletterJid) !== 'newsletter') {
+		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a channel JID', {})
+	}
+
+	if (typeof info.newsletterName !== 'string' || info.newsletterName.length === 0) {
+		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a non-empty channel name', {})
+	}
+
+	const normalized: NormalizedForwardedNewsletterInfo = {
+		newsletterJid: info.newsletterJid,
+		newsletterName: info.newsletterName,
+		serverMessageId: sanitizeInt(info.serverMessageId, 1),
+		forwardingScore: sanitizeInt(info.forwardingScore, 1)
+	}
+	if (info.contentType !== undefined) {
+		if (typeof info.contentType !== 'string') {
+			throw new KernelError('service/invalid-request', 'forwarded newsletter contentType must be a string', {})
+		}
+
+		normalized.contentType = info.contentType
+	}
+
+	if (info.accessibilityText !== undefined) {
+		if (typeof info.accessibilityText !== 'string') {
+			throw new KernelError('service/invalid-request', 'forwarded newsletter accessibilityText must be a string', {})
+		}
+
+		normalized.accessibilityText = info.accessibilityText
+	}
+
+	return normalized
+}
+
+/**
+ * Merge a channel-forward attribution into a content value's context
+ * (D-1501-A): the returned content is a NEW object whose contextual
+ * inner shape carries the normalised attribution under
+ * `forwardedNewsletter`. Content shapes without a contextual inner
+ * object cannot carry a context and are refused structurally.
+ * The byte encoding of the attribution is PARTIAL (its context field
+ * number is recorded nowhere — see spec/content-catalog.md D-1501-A);
+ * this merge is the object-level surface.
+ */
+export const buildForwardChannelContent = (content: ContentInput, info: ForwardedNewsletterInfo): ContentInput => {
+	const normalized = normalizeForwardedNewsletterInfo(info)
+	const kind = contentKindOf(content)
+	const inner = (content as Record<string, unknown>)[kind]
+	if (typeof inner !== 'object' || inner === null || Array.isArray(inner)) {
+		throw new KernelError('service/invalid-request', `content kind "${kind}" carries no contextual object to forward with`, {
+			kind
+		})
+	}
+
+	return { [kind]: { ...(inner as Record<string, unknown>), forwardedNewsletter: normalized } } as ContentInput
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
@@ -89,19 +204,22 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		throw new KernelError('service/invalid-response', 'newsletter metadata payload carried no id', {})
 	}
 
-	const picture = thread && isRecord(thread.picture) ? thread.picture : isRecord(raw.picture) ? raw.picture : undefined
-	const subscribersRaw = thread ? thread.subscribers_count : raw.subscribers
-	const creationRaw = thread ? thread.creation_time : raw.creation_time
+	// Each field resolves independently: a thread field that is present
+	// wins, and one that is absent falls back to the flat field, so a
+	// partial thread_metadata never discards flat data wholesale.
+	const picture = (thread && isRecord(thread.picture) ? thread.picture : undefined) ?? (isRecord(raw.picture) ? raw.picture : undefined)
+	const subscribersRaw = (thread ? thread.subscribers_count : undefined) ?? raw.subscribers
+	const creationRaw = (thread ? thread.creation_time : undefined) ?? raw.creation_time
 	const metadata: NewsletterMetadata = {
 		id,
-		name: (thread ? nestedText(thread, 'name') : stringField(raw, 'name')) ?? ''
+		name: (thread ? nestedText(thread, 'name') : undefined) ?? stringField(raw, 'name') ?? ''
 	}
-	const description = thread ? nestedText(thread, 'description') : stringField(raw, 'description')
+	const description = (thread ? nestedText(thread, 'description') : undefined) ?? stringField(raw, 'description')
 	if (description !== undefined) {
 		metadata.description = description
 	}
 
-	const invite = thread ? stringField(thread, 'invite') : stringField(raw, 'invite')
+	const invite = (thread ? stringField(thread, 'invite') : undefined) ?? stringField(raw, 'invite')
 	if (invite !== undefined) {
 		metadata.invite = invite
 	}
@@ -126,7 +244,7 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		}
 	}
 
-	const verification = thread ? stringField(thread, 'verification') : stringField(raw, 'verification')
+	const verification = (thread ? stringField(thread, 'verification') : undefined) ?? stringField(raw, 'verification')
 	if (verification !== undefined) {
 		metadata.verification = verification
 	}
@@ -294,6 +412,54 @@ export class NewsletterService implements DomainService {
 		})
 		this.bus?.emit('newsletter.view', { jid, count: refs.length })
 		return refs
+	}
+
+	/**
+	 * Resolve a channel invite (a `whatsapp.com/channel/...` link or a
+	 * bare code) to the channel's JID (D-1504-A): an invite-keyed Mex
+	 * metadata query — the recorded data path with key type INVITE,
+	 * under the tree's recorded newsletter-metadata query id (no
+	 * invite-specific query id is recorded; see the catalog entry).
+	 */
+	async newsletterJidFromInvite(invite: string): Promise<string> {
+		const code = extractNewsletterInviteCode(invite)
+		const raw = await this.iq.queryMex<unknown>(
+			{ input: { key: code, type: 'INVITE' } },
+			QUERY_IDS.metadata,
+			DATA_PATHS.metadataByInvite
+		)
+		return parseNewsletterMetadata(raw).id
+	}
+
+	/**
+	 * Forward content into a channel with its channel attribution
+	 * attached (D-1501-A): the attribution is merged into the
+	 * content's context here, and the send itself is delegated to the
+	 * caller-supplied port — without a port the forward is refused
+	 * structurally instead of being silently dropped.
+	 */
+	async sendForwardChannel(
+		jid: string,
+		content: ContentInput,
+		info: ForwardedNewsletterInfo,
+		sender?: ForwardChannelSender
+	): Promise<unknown> {
+		if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
+			throw new KernelError('service/invalid-request', 'sendForwardChannel requires a channel JID', {})
+		}
+
+		const merged = buildForwardChannelContent(content, info)
+		if (sender === undefined || typeof sender.send !== 'function') {
+			throw new KernelError('service/send-forward-no-transport', 'sendForwardChannel requires a send port', {})
+		}
+
+		try {
+			return await sender.send(jid, merged)
+		} catch (err) {
+			throw new KernelError('service/send-forward-failed', 'the channel forward send port failed', {
+				code: err instanceof KernelError ? err.code : 'unknown'
+			})
+		}
 	}
 
 	async getSubscribers(jid: string): Promise<{ subscribers: number }> {

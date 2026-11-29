@@ -11,6 +11,13 @@ export interface ContactStatus {
 export interface OnWhatsAppResult {
     jid: string;
     exists: boolean;
+    /**
+     * Present and false only for a number the server returned no entry
+     * for: such a number was never verified either way, which must stay
+     * distinguishable from a server-confirmed `exists: false`. Entries
+     * the server did answer carry no `verified` field.
+     */
+    verified?: boolean;
 }
 export declare class ContactsService implements DomainService {
     private readonly port;

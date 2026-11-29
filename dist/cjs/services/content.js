@@ -5,7 +5,7 @@
 // <biz> requirement and the messageSecret stamp can never diverge between
 // a freshly built message and a relayed one (the HB-502 class).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.assertAddressable = exports.relayOutgoing = exports.buildOutgoing = exports.BIZ_REQUIRED_KINDS = void 0;
+exports.assertAddressable = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.BIZ_REQUIRED_KINDS = void 0;
 const node_crypto_1 = require("node:crypto");
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -27,7 +27,11 @@ const validateSecret = (secret) => {
 /**
  * The one shared builder. Biz-required kinds (and any kind under the
  * secure-meta label) always leave with a 32-byte messageSecret stamped;
- * other kinds are stamped only when the caller supplies a secret.
+ * other kinds are stamped only when the caller supplies a secret. The
+ * rich tag card (HB-604) is the one exception: its recorded envelope
+ * carries no <biz> node, so it is not biz-required, but it must never
+ * leave without a stamped secret either — the gap the recorded
+ * implementations of this card are known for.
  */
 const buildOutgoing = (content, options = {}) => {
     const kind = (0, message_proto_js_1.contentKindOf)(content);
@@ -36,7 +40,7 @@ const buildOutgoing = (content, options = {}) => {
     if (secret !== undefined) {
         secret = validateSecret(secret);
     }
-    else if (requiresBiz) {
+    else if (requiresBiz || kind === 'richTagCard') {
         secret = new Uint8Array((0, node_crypto_1.randomBytes)(32));
     }
     const protoBytes = (0, message_proto_js_1.buildMessageProto)(content, {
@@ -78,6 +82,37 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
     return (0, exports.buildOutgoing)(parsed.content, merged);
 };
 exports.relayOutgoing = relayOutgoing;
+/** Content kinds that carry a media message (the recorded D-1506-A spoiler scope: image/video/audio/document/sticker, ptv rides the video kind). */
+const MEDIA_CONTENT_KINDS = new Set(['image', 'video', 'audio', 'document', 'sticker']);
+/**
+ * Mark a media content value as spoiler (D-1506-A): returns a NEW
+ * content object whose media input carries `spoiler: true` — the
+ * object-level form of the recorded `contextInfo.isSpoiler` flag.
+ * Non-media kinds are refused structurally: the recorded flag lives
+ * on media messages only. The flag's byte encoding is PARTIAL (its
+ * context field number is recorded nowhere), so a marked value that
+ * reaches the byte builder is refused there by name rather than
+ * silently unmarked (see spec/content-catalog.md D-1506-A).
+ */
+const withMediaSpoiler = (content) => {
+    const kind = (0, message_proto_js_1.contentKindOf)(content);
+    if (!MEDIA_CONTENT_KINDS.has(kind)) {
+        throw new errors_js_1.KernelError('content/not-media', `the spoiler flag applies to media content only, not "${kind}"`, { kind });
+    }
+    const inner = content[kind];
+    return { [kind]: { ...inner, spoiler: true } };
+};
+exports.withMediaSpoiler = withMediaSpoiler;
+/** True when a media content value carries the spoiler mark (D-1506-A). */
+const mediaSpoilerOf = (content) => {
+    const kind = (0, message_proto_js_1.contentKindOf)(content);
+    if (!MEDIA_CONTENT_KINDS.has(kind)) {
+        return false;
+    }
+    const inner = content[kind];
+    return inner['spoiler'] === true;
+};
+exports.mediaSpoilerOf = mediaSpoilerOf;
 /**
  * Addressing gate (pipeline spec Bagian 9): resolves the outbound address
  * for a content kind and throws 'content/address-held' when the decision

@@ -114,7 +114,10 @@ export class BoundedMap<K, V> {
 		this.pruneExpired()
 		const entry: Entry<V> = { value }
 		if (this.ttlMs !== undefined) {
-			entry.expiresAt = this.now() + this.ttlMs
+			const now = this.readNow()
+			// Fail closed on a broken clock: an entry written against a
+			// non-finite reading is already expired, never immortal.
+			entry.expiresAt = now === undefined ? 0 : now + this.ttlMs
 		}
 
 		this.entries.delete(key)
@@ -168,8 +171,25 @@ export class BoundedMap<K, V> {
 		this.entries.clear()
 	}
 
+	/**
+	 * Sanitized clock read: the raw output of the injected clock is
+	 * untrusted config data, so a non-finite reading is reported as
+	 * undefined instead of flowing into TTL arithmetic, where NaN
+	 * comparisons would silently make entries immortal.
+	 */
+	private readNow(): number | undefined {
+		const raw = this.now()
+		return Number.isFinite(raw) ? raw : undefined
+	}
+
 	private isExpired(entry: Entry<V>): boolean {
-		return entry.expiresAt !== undefined && this.now() >= entry.expiresAt
+		if (entry.expiresAt === undefined) {
+			return false
+		}
+
+		const now = this.readNow()
+		// A non-finite clock reading can never prove an entry is fresh.
+		return now === undefined || now >= entry.expiresAt
 	}
 
 	private pruneExpired(): void {

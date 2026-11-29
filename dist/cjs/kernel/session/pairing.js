@@ -8,7 +8,7 @@
 // This module defines the machine and its guards only — the QR scan and
 // pairing-code channels plug into the awaiting states later.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PairingMachine = exports.PAIRING_ATTEMPT_WINDOW_MS = exports.PAIRING_TRANSITIONS = exports.PAIRING_EVENTS = exports.PAIRING_STATES = void 0;
+exports.PairingMachine = exports.MAX_CODE_CHALLENGE_REISSUES = exports.MAX_QR_CHALLENGE_REISSUES = exports.PAIRING_ATTEMPT_WINDOW_MS = exports.PAIRING_TRANSITIONS = exports.PAIRING_EVENTS = exports.PAIRING_STATES = void 0;
 const errors_js_1 = require("../errors.js");
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
@@ -92,6 +92,10 @@ exports.PAIRING_TRANSITIONS = [
 const HISTORY_LIMIT = 64;
 /** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
 exports.PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+/** Spec Bagian 10: a QR challenge may be re-issued at most 6 times within one attempt. */
+exports.MAX_QR_CHALLENGE_REISSUES = 6;
+/** Spec Bagian 10: a pairing code may be re-issued at most 3 times within one attempt. */
+exports.MAX_CODE_CHALLENGE_REISSUES = 3;
 /**
  * The pairing state machine. Pure and synchronous: transport and UI layers
  * feed it events; it owns the state, the attempt counter, and a bounded
@@ -101,6 +105,8 @@ class PairingMachine {
     _state = 'idle';
     _attempts = 0;
     _windowStartedAt;
+    _qrReissues = 0;
+    _codeReissues = 0;
     history = [];
     maxAttempts;
     attemptWindowMs;
@@ -125,6 +131,14 @@ class PairingMachine {
     get attempts() {
         this.pruneWindow();
         return this._attempts;
+    }
+    /** QR challenges re-issued so far within the current attempt (spec Bagian 10 cap: MAX_QR_CHALLENGE_REISSUES). */
+    get qrReissues() {
+        return this._qrReissues;
+    }
+    /** Pairing codes re-issued so far within the current attempt (spec Bagian 10 cap: MAX_CODE_CHALLENGE_REISSUES). */
+    get codeReissues() {
+        return this._codeReissues;
     }
     /** Snapshot the running attempt window for persistence across restarts (spec Bagian 9). */
     snapshotAttemptWindow() {
@@ -161,7 +175,19 @@ class PairingMachine {
      * is needed to shift the window.
      */
     pruneWindow() {
-        if (this._windowStartedAt !== undefined && this.now() - this._windowStartedAt >= this.attemptWindowMs) {
+        if (this._windowStartedAt === undefined) {
+            return;
+        }
+        // A window start in the future is a corrupt or clock-skewed
+        // store: left alone, `now - start` stays negative for years and
+        // the window never shifts, latching `failed` permanently — the
+        // exact latch spec Bagian 10 forbids. Clamp the start to now:
+        // the spent budget still applies, but only for one real window
+        // measured from the clamp.
+        if (this._windowStartedAt > this.now()) {
+            this._windowStartedAt = this.now();
+        }
+        if (this.now() - this._windowStartedAt >= this.attemptWindowMs) {
             this._attempts = 0;
             this._windowStartedAt = undefined;
         }
@@ -170,8 +196,15 @@ class PairingMachine {
         this._attempts = 0;
         this._windowStartedAt = undefined;
     }
+    clearReissues() {
+        this._qrReissues = 0;
+        this._codeReissues = 0;
+    }
     get transitions() {
-        return this.history;
+        // A defensive copy, entries included: the internal history is
+        // capped at HISTORY_LIMIT by dispatch, and a live reference
+        // would let a host clear it or push it past that cap (HB-629).
+        return this.history.map((entry) => ({ ...entry }));
     }
     can(event) {
         return exports.PAIRING_TRANSITIONS.some((t) => t.from === this._state && t.event === event);
@@ -190,6 +223,37 @@ class PairingMachine {
                 state: this._state,
                 event
             });
+        }
+        // Spec Bagian 10: challenge re-issues are capped per attempt —
+        // at most 6 QR challenges and at most 3 pairing codes. The cap
+        // is enforced here, in the machine, so no caller can re-issue
+        // forever: past the cap the dispatch is refused with a
+        // structured error and the machine stays in its awaiting state
+        // (the attempt itself can still complete, fail, or be closed).
+        // Counters are per kind and survive a channel switch (`begin`
+        // between awaiting states), so switching channels cannot
+        // launder a spent reissue budget; they re-arm when a fresh
+        // attempt issues its first challenge (the handshake-done edges
+        // below) and clear with the attempt window on reset/validation.
+        if (event === 'challenge-reissued') {
+            const isQr = transition.from === 'awaiting-scan';
+            const reissues = isQr ? this._qrReissues : this._codeReissues;
+            const limit = isQr ? exports.MAX_QR_CHALLENGE_REISSUES : exports.MAX_CODE_CHALLENGE_REISSUES;
+            if (reissues >= limit) {
+                throw new errors_js_1.SessionError('challenge-reissue-exhausted', `${isQr ? 'QR challenge' : 'pairing code'} reissue budget (${limit} per attempt) is spent for this pairing attempt`, { kind: isQr ? 'qr' : 'code', limit, reissues, state: this._state });
+            }
+            if (isQr) {
+                this._qrReissues += 1;
+            }
+            else {
+                this._codeReissues += 1;
+            }
+        }
+        if (event === 'handshake-done') {
+            this._qrReissues = 0;
+        }
+        if (event === 'handshake-done-code') {
+            this._codeReissues = 0;
         }
         // A transport lost after the session opened but before
         // registration (from an awaiting or validating state) consumes
@@ -214,9 +278,11 @@ class PairingMachine {
         }
         if (event === 'reset') {
             this.clearWindow();
+            this.clearReissues();
         }
         if (event === 'validation-ok') {
             this.clearWindow();
+            this.clearReissues();
         }
         const from = this._state;
         this._state = transition.to;

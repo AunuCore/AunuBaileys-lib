@@ -3,7 +3,7 @@
     "libsignal": "^6.0.0",
     "ws": "^8.18.0"
   },
-  "description": "AunuCore WhatsApp Web protocol library (generation 3): written independently from a behavioural protocol specification, with a layered kernel \u2014 transport, stanza codec, session/pairing, the Signal protocol behind a provider interface, LID-first identities, and typed domain services on top of a typed event bus.",
+  "description": "AunuCore WhatsApp Web protocol library (generation 3): written independently from a behavioural protocol specification, with a layered kernel — transport, stanza codec, session/pairing, the Signal protocol behind a provider interface, LID-first identities, and typed domain services on top of a typed event bus.",
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/ws": "^8.5.13",
@@ -93,6 +93,16 @@
         "default": "./dist/cjs/kernel/transport/index.js",
         "types": "./dist/cjs/kernel/transport/index.d.cts"
       }
+    },
+    "./voip": {
+      "import": {
+        "default": "./dist/esm/services/voip.js",
+        "types": "./dist/esm/services/voip.d.ts"
+      },
+      "require": {
+        "default": "./dist/cjs/services/voip.js",
+        "types": "./dist/cjs/services/voip.d.cts"
+      }
     }
   },
   "files": [
@@ -113,5 +123,5 @@
   },
   "type": "module",
   "types": "./dist/esm/index.d.ts",
-  "version": "3.0.1"
+  "version": "3.0.2"
 }

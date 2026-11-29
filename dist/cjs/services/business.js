@@ -259,6 +259,13 @@ class BusinessService {
             throw new errors_js_1.KernelError('service/invalid-response', 'order details response carried no order node', {});
         }
         const priceNode = (0, iq_js_1.childOf)(orderNode, 'price');
+        if (!priceNode) {
+            // An absent price is not a zero total: fabricating one would
+            // present an unreadable price as a free order, where every
+            // sibling read in this service rejects a missing payload
+            // node instead (HB-596).
+            throw new errors_js_1.KernelError('service/invalid-response', 'order details response carried no price node', {});
+        }
         const price = { total: (0, iq_js_1.sanitizeInt)((0, iq_js_1.childText)(priceNode, 'total'), 0) };
         const currency = (0, iq_js_1.childText)(priceNode, 'currency');
         if (currency !== undefined) {

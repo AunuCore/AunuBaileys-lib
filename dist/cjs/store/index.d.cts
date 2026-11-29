@@ -1,2 +1,3 @@
 export { BoundedMap, type BoundedMapOptions } from './bounded-map.js';
+export { MemoryAuthKeyValueStore, MongoKeyValueStore, RedisKeyValueStore, SingleFileKeyValueStore, SqlKeyValueStore, makeAuthStateFromStore, useMongoAuthState, useMysqlAuthState, usePostgresAuthState, useRedisAuthState, useSingleFileAuthState, useSqliteAuthState, type AuthKeyValueStore, type AuthState, type AuthStateOptions, type MongoAuthCollection, type MongoAuthDocument, type RedisAuthClient, type RedisAuthStateOptions, type SqlAuthClient, type SqlAuthStateOptions } from './auth-state.js';
 //# sourceMappingURL=index.d.ts.map

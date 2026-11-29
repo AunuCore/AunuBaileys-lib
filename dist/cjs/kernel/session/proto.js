@@ -7,7 +7,7 @@
 // layout (spec/noise-session.md) instead of pulling in a generated schema
 // for the whole protocol — the message schema is maintained separately.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.decodeClientPayload = exports.encodeClientPayload = exports.decodeCertificateDetails = exports.encodeCertificateDetails = exports.decodeCertChain = exports.encodeCertChain = exports.decodeHandshakeMessage = exports.encodeClientFinish = exports.encodeServerHello = exports.encodeClientHello = exports.readProtoFields = exports.ProtoWriter = void 0;
+exports.decodeClientPayload = exports.encodeClientPayload = exports.decodeCertificateDetails = exports.encodeCertificateDetails = exports.decodeCertChain = exports.encodeCertChain = exports.decodeHandshakeMessage = exports.encodeClientFinish = exports.encodeServerHello = exports.encodeClientHello = exports.readProtoFields = exports.ProtoWriter = exports.MAX_PROTO_FIELDS = void 0;
 const errors_js_1 = require("../errors.js");
 // ---- generic writer -------------------------------------------------------
 /** Largest single length-delimited field the writer emits — aligned with the session frame cap. */
@@ -16,6 +16,15 @@ const MAX_BYTES_FIELD_LENGTH = 10 * 1024 * 1024;
 const MAX_FIELD_NUMBER = 0x1fffffff;
 /** Largest unsigned 64-bit varint value (10 bytes on the wire). */
 const MAX_VARINT = (1n << 64n) - 1n;
+/**
+ * Largest field count readProtoFields will decode from one payload.
+ * Every legitimate handshake message carries well under 10 fields; an
+ * unbounded count lets a peer fill a frame with two-byte varint fields
+ * and stall the event loop for seconds in BigInt parsing before the
+ * certificate is ever verified. 1024 is a loose cap, far above any
+ * real message, that bounds the parse cost of a hostile frame.
+ */
+exports.MAX_PROTO_FIELDS = 1024;
 class ProtoWriter {
     parts = [];
     varint(value) {
@@ -106,6 +115,11 @@ const readProtoFields = (data) => {
         throw new errors_js_1.SessionError('bad-protobuf', 'varint longer than 10 bytes in protobuf payload');
     };
     while (cursor < data.length) {
+        if (fields.length >= exports.MAX_PROTO_FIELDS) {
+            throw new errors_js_1.SessionError('bad-protobuf', `protobuf payload carries more than ${exports.MAX_PROTO_FIELDS} fields`, {
+                limit: exports.MAX_PROTO_FIELDS
+            });
+        }
         const tag = readVarint();
         const fieldBig = tag >> 3n;
         if (fieldBig <= 0n) {

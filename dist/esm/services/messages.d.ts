@@ -59,11 +59,15 @@ export type MessagesEventMap = {
     };
     /**
      * Consecutive decrypt failures from one peer reached the escalation
-     * threshold (O-1470-A): at this point the host should rebuild the
-     * session with that peer — the signal provider contract exposes
-     * no session-rebuild primitive, so the rebuild itself is the
-     * host's move, surfaced here instead of silently retrying message
-     * by message (spec Bagian 7).
+     * threshold (O-1470-A). For a 1:1 chat the service acts on the
+     * escalation itself at the same crossing: it rebuilds the peer
+     * session via resetPeer and then publishes a retry receipt for the
+     * crossing message (facet a). Recovery re-arms at every multiple
+     * of the threshold, so a run that outlives one recovery attempt
+     * gets another (HB-609 addendum 1). Group runs surface here only —
+     * resetPeer preserves group sender-key state by contract, so it
+     * cannot rebuild what a group failure lost, and the rebuild stays
+     * the host's move there (spec Bagian 7).
      */
     'messages.decrypt-failure-escalation': {
         chatId: string;
@@ -71,7 +75,27 @@ export type MessagesEventMap = {
         failures: number;
         code: string;
     };
+    /**
+     * The threshold-triggered session recovery of O-1470-A facet (a)
+     * failed — the reset itself failed (for example
+     * 'signal/reset-unsupported' on a store with no removal surface),
+     * or the recovery bundle could not be built
+     * ('messages/recovery-bundle-unavailable'): no retry receipt was
+     * sent for that attempt, because a redelivery cannot be accepted
+     * under a session that was not rebuilt, and a bundle failure must
+     * never destroy the session that is still there. The failure is
+     * reported here, never swallowed.
+     */
+    'messages.session-reset-failed': {
+        chatId: string;
+        peerId: string;
+        code: string;
+    };
     'messages.dead-letter': {
+        entry: DeadLetterEntry;
+    };
+    /** The oldest dead-letter entry was evicted because the list is at its cap (HB-605): eviction is observable, never silent (resource-budget Bagian 4). */
+    'messages.dead-letter-evicted': {
         entry: DeadLetterEntry;
     };
     'messages.receipt-failed': {
@@ -82,6 +106,20 @@ export type MessagesEventMap = {
     'messages.lock-watchdog': {
         chatId: string;
         waitedMs: number;
+    };
+    /**
+     * A per-chat lock whose holder outlived the abandon bound
+     * (LOCK_ABANDON_MULTIPLE × the lock bound) without settling was
+     * released so the chat is not wedged forever (observation K5,
+     * run-1520). The abandoned send itself is not cancelled: if it
+     * ever settles, its commit or dead-letter still lands exactly as
+     * the HB-562 late-settle semantics promise — but it no longer
+     * holds the chat hostage, and this event makes the release
+     * observable instead of silent.
+     */
+    'messages.lock-abandoned': {
+        chatId: string;
+        heldMs: number;
     };
     /** A retry-receipt re-send of the sender-key distribution failed (inbound path; outbound failures throw to the send caller instead). */
     'messages.distribution-failed': {
@@ -94,6 +132,35 @@ export type MessagesEventMap = {
         chatId: string;
         messageId: string;
         reason: 'not-in-store' | 'retry-limit';
+    };
+    /**
+     * A 1:1 retry receipt could not be answered because we hold no
+     * session for the peer and the receipt carried no usable session
+     * bundle (HB-614): the re-send was NOT attempted, the retry cap
+     * was NOT charged, no dead-letter was recorded, and the stored
+     * message stays resendable — a later receipt carrying a bundle
+     * (or a session rebuilt any other way) can still answer it.
+     */
+    'messages.retry-unresolvable': {
+        chatId: string;
+        messageId: string;
+        peerId: string;
+    };
+    /**
+     * A linked-device notice reported a view-once message as
+     * unavailable on the phone (D-1505-A): the notice's message key,
+     * its sanitised timestamp when the stanza carried one, and the
+     * sender's push name when the stanza carried one. Emitted for
+     * every such notice, whether or not the opt-in resend is enabled.
+     */
+    'messages.view-once-unavailable': {
+        key: {
+            chatId: string;
+            id: string;
+            participant?: string;
+        };
+        timestamp?: number;
+        pushName?: string;
     };
 };
 export interface SendOptions {
@@ -143,6 +210,14 @@ export interface MessagesServiceOptions {
         id: string;
         sender: string;
     }) => Uint8Array | undefined;
+    /**
+     * Opt-in resend for unavailable view-once messages (D-1505-A).
+     * Default: false — view-once-unavailable notices are surfaced as
+     * the 'messages.view-once-unavailable' event only. When true, each
+     * such notice additionally asks the phone to send the message
+     * again via the tree's recorded retry-receipt shape.
+     */
+    viewOnceResend?: boolean;
 }
 /** Generate one message id: 16 random bytes as upper-case hex (this layer's own generator). */
 export declare const generateMessageId: () => string;
@@ -165,6 +240,7 @@ export declare class MessagesService implements DomainService {
     private readonly store;
     private readonly sleep;
     private readonly lockTimeoutMs;
+    private readonly lockAbandonMs;
     private readonly now;
     private readonly dedup;
     private readonly deadLetterList;
@@ -188,6 +264,14 @@ export declare class MessagesService implements DomainService {
      * skipped, members that failed are retried on the next send, and a
      * rotated chain (a new key id) invalidates the record so everyone
      * is re-supplied.
+     * `previousMembers` (HB-541 addendum 1) are members of the
+     * previous chain who have not yet received the new one: after a
+     * rotation they stay answerable to retry receipts, and each one
+     * joins `members` only once its own re-send resolves. They are
+     * never counted as holders of the new chain — claiming them in
+     * `members` would make the next group send skip them, the
+     * HB-541-main failure. A group send drops the field when it
+     * re-supplies everyone (it rewrites the whole record).
      */
     private readonly distributionDelivered;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
@@ -199,12 +283,22 @@ export declare class MessagesService implements DomainService {
      * swallowed by the dedup early-return. Same bound as the dedup map.
      */
     private readonly receipted;
-    /** Consecutive decrypt-failure counts per canonical peer JID (O-1470-A); reset by the next successful decrypt from that peer. */
+    /**
+     * Consecutive decrypt-failure counts per (chat, canonical peer)
+     * pair (O-1470-A; keying per channel since HB-630 — a sender's
+     * 1:1 ratchet session and its group sender-key chain are
+     * independent sessions, so failures on one must neither arm nor
+     * consume the other's recovery); reset by the next successful
+     * decrypt on the same (chat, peer) pair.
+     */
     private readonly decryptFailures;
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     private readReceiptsPrivacy;
     /** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
     private readonly botMessageSecret;
+    /** Opt-in view-once resend (D-1505-A); see MessagesServiceOptions. */
+    private readonly viewOnceResend;
+    private notificationUnsubscribe;
     private unsubscribe;
     private receiptUnsubscribe;
     private settingsUnsubscribe;
@@ -276,37 +370,173 @@ export declare class MessagesService implements DomainService {
      */
     private enqueueReceive;
     private handleIncoming;
+    /**
+     * View-once-unavailable notices (D-1505-A): a `<notification>` of
+     * the recorded fanout type reports that a view-once message is no
+     * longer available on the phone. The notice is surfaced as
+     * 'messages.view-once-unavailable' with whatever key material the
+     * stanza actually carries — every attribute is shape-guarded and
+     * nothing is fabricated for a stanza that lacks it. Only when the
+     * host opted in (`viewOnceResend`) does the service also ask the
+     * phone to send the message again, using the tree's recorded
+     * retry-receipt shape; a failed ask is reported on
+     * 'messages.receipt-failed', never thrown into the stanza route.
+     */
+    private handleViewOnceUnavailableNotice;
+    /** The decrypt-failure counter key for one channel: chat + canonical sender (HB-630). */
+    private failureKeyOf;
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     private canonicalJid;
     private buildReceiptNode;
     /**
-     * Decrypt one bot msmsg payload (D-1457-A) and surface it as the
-     * 'messages.meta-ai' service event. Returns false when the host
-     * supplied no secret for this stanza — the payload is then not
-     * this service's to open and the stanza flows on untouched. A
-     * decryption failure is reported on 'messages.decrypt-failure'
-     * with the structured 'meta-ai/...' code and still counts as
-     * handled: the payload was addressed to this path, not to the
-     * signal pipeline. The candidate message ids are the id forms the
-     * stanza itself names, plus the stanza id; the candidate targets
-     * are the account's own ids (its phone-number form and, when the
-     * identity map links one, its LID form).
+     * Every dedup key form of one incoming message (Bagian 5 +
+     * MS-002): the canonical sender form, the raw form the stanza
+     * arrived in, and the other address form whenever the identity
+     * map links one. A first delivery recorded before the PN/LID
+     * link was known sits under the raw form; a later redelivery
+     * under the other form canonicalises differently, so dedup must
+     * consult — and commit — all of the forms, or the same message
+     * is processed twice. For a 1:1 chat the chat itself is the
+     * sender in both forms, so the chat component varies with the
+     * sender form; for a group the chat is fixed and only the
+     * participant component varies.
      */
-    private handleBotMsmsg;
+    private dedupKeysFor;
+    /**
+     * Send the delivery receipt for a committed message and record
+     * the success against every dedup key form (HB-561): a failure
+     * leaves the keys unmarked, so a redelivery re-sends the receipt
+     * from the dedup branch instead of acknowledging nothing.
+     */
+    private sendReceipt;
+    /**
+     * Encrypted message-edit wiring (D-1475-A): when the decoded
+     * message carries a secret-encrypted edit add-on in the object
+     * shape message-edit.ts records, decrypt it with the ORIGINAL
+     * message's secret (from its store record) and surface the
+     * decrypted replacement as a 'messages.update' — the treatment
+     * the report prescribes, equivalent to a plaintext edit.
+     * Failures surface on 'messages.decrypt-failure' with the
+     * module's structured code and never break the pipeline.
+     *
+     * PARTIAL by design: this tree's proto parser records no field
+     * for the add-on, so no stanza the current parser accepts can
+     * carry one in its content — the hook recognises the recorded
+     * object shape the moment a parser revision (or a host-side
+     * decoder feeding this service) surfaces it. Inventing the
+     * missing wire field here would violate the no-invented-wire
+     * rule, so the wire half stays outstanding, recorded in the
+     * batch report.
+     */
+    private processEncryptedEdit;
+    /**
+     * Decrypt one bot msmsg payload (D-1457-A) WITHOUT announcing it:
+     * the announcement is a separate step (announceBotMsmsg) so the
+     * caller can hold it until after dedup, commit and receipt
+     * (HB-580, Bagian 3). Returns undefined when the host supplied no
+     * secret for this stanza — the payload is then not this
+     * service's to open and the stanza flows on untouched — and
+     * 'failed' when decryption was attempted and failed, which is
+     * reported on 'messages.decrypt-failure' with the structured
+     * 'meta-ai/...' code: the payload was addressed to this path,
+     * not to the signal pipeline. The candidate message ids are the
+     * id forms the stanza itself names, plus the stanza id; the
+     * candidate targets are the account's own ids (its phone-number
+     * form and, when the identity map links one, its LID form).
+     */
+    private decryptBotMsmsg;
+    /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */
+    private announceBotMsmsg;
     /**
      * One decrypt failure (O-1470-A): the failure event fires and the
      * peer's consecutive-failure counter advances; at the threshold
-     * the escalation event fires. Spec Bagian 7 wants a session
-     * rebuild on a run of failures, and the provider contract has no
-     * rebuild primitive, so the rebuild is surfaced to the host
-     * through that event instead of being faked here. Answering the
-     * failure with a retry receipt was considered and deliberately
-     * NOT done: the pinned pipeline tests require a decrypt failure
-     * to produce no receipt of any kind (a receipt may only follow a
-     * commit, Bagian 3), so the re-send request stays the peer's and
-     * the server's business, driven by the missing receipt.
+     * the escalation event fires (and keeps firing on later failures
+     * of the same run, as before). Facet (a) — answering the failure
+     * run with a retry receipt — was deferred in the 3.0.1 batch: the
+     * pinned pipeline tests required a decrypt failure to produce no
+     * receipt of any kind, and the provider contract then had no
+     * session-rebuild primitive. The owner reversed that call on
+     * 2026-11-29 and authorised changing the pinned test and spec
+     * Bagian 3, and the contract now exposes resetPeer — so at the
+     * threshold crossing of a 1:1 run the service recovers in place
+     * (recoverPeerSession): bundle first, reset second, retry receipt
+     * last. Recovery re-arms at every multiple of the threshold
+     * (HB-609 addendum 1): a run whose first recovery attempt could
+     * not complete — above all a bundle that could not be built —
+     * gets a fresh attempt at the next multiple instead of wedging
+     * the conversation for good.
+     * Below the threshold nothing is sent, exactly as the pinned
+     * tests demand, and failures that never enter this counter (a
+     * bot-only stanza, a missing enc node, a rejected plaintext
+     * distribution) still produce no receipt of any kind. The retry
+     * receipt is not a delivery receipt: it acknowledges nothing —
+     * the message was never committed — it only asks the peer to
+     * re-send that one message under the rebuilt session. Group runs
+     * stop at the escalation: resetPeer preserves group sender-key
+     * state by contract, so it cannot rebuild what a group failure
+     * lost, and dropping the sender's healthy 1:1 session over a
+     * sender-key failure would destroy unrelated state.
+     *
+     * Awaited by the receive path: the per-sender queue serialises
+     * this peer's stanzas, so no later stanza from the peer is
+     * decrypted against a half-reset session.
      */
     private noteDecryptFailure;
+    /**
+     * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
+     * the recovery bundle FIRST, drop the stale session and identity
+     * pin via resetPeer SECOND, and publish the retry receipt for the
+     * crossing message LAST. The receipt carries the fresh session
+     * material (HB-609): a `<retry>` child, our `<registration>` id,
+     * and a `<keys>` bundle built from our own current pre-key
+     * bundle — so a conforming peer builds a NEW session from that
+     * material and re-sends as a pre-key message. A BARE receipt
+     * could never do that: with no bundle and no registration
+     * mismatch, the peer re-sends under its existing session
+     * (msg-type), and the only session that could decrypt that is
+     * the one resetPeer just deleted.
+     *
+     * The bundle-first order is the HB-609 addendum 1 fix: the bundle
+     * is built from OUR OWN key material and does not depend on the
+     * peer session, so building it before the reset costs nothing —
+     * and if it cannot be built (our own signed pre-key is corrupt,
+     * say — exactly the state in which recovery matters most), the
+     * reset must NOT happen: the surviving session is the only one
+     * that can still decrypt the peer's re-sends, and destroying it
+     * in exchange for a bare receipt wedged the conversation
+     * permanently. A bundle failure therefore aborts the attempt —
+     * no reset, no receipt — and surfaces on
+     * 'messages.session-reset-failed' with code
+     * 'messages/recovery-bundle-unavailable', never as a throw out
+     * of the receive path. If the reset itself fails, no receipt is
+     * sent either — asking for a redelivery we cannot yet accept
+     * would only burn the peer's re-send — and the failure surfaces
+     * on the same event. Either way the attempt is not the last
+     * chance: noteDecryptFailure re-arms recovery at every multiple
+     * of the threshold, so a later failure in the same run retries
+     * the whole sequence. A retry receipt whose send itself fails
+     * surfaces on 'messages.receipt-failed', like every other
+     * receipt send.
+     */
+    private recoverPeerSession;
+    /**
+     * Build the session material a recovery retry receipt carries
+     * (HB-609): our registration id, one fresh one-time pre-key, our
+     * signed pre-key and our identity key, in the recorded retry
+     * receipt shape — a `<retry>` child (count = the failure count
+     * that triggered recovery), a `<registration>` child holding the
+     * registration id as 4 big-endian bytes, and a `<keys>` child
+     * with `type` / `identity` / `prekey` / `skey` elements (key ids
+     * as 3 big-endian bytes, public keys in their raw 32-byte form).
+     * A `<device-identity>` element is stamped only when the creds
+     * carry the account's opaque device-identity blob
+     * (accountDetails); this service has no other source for it.
+     * Every value is shape-guarded before it is stamped; any failure
+     * or malformed value answers undefined and the caller aborts the
+     * recovery attempt without touching the session (HB-609
+     * addendum 1) — this never throws.
+     */
+    private buildRecoveryReceiptContent;
     /**
      * Answer a retry receipt: the peer reports it could not decrypt a
      * message and asks for it again.
@@ -331,6 +561,14 @@ export declare class MessagesService implements DomainService {
      * the same message, not a plain one (HB-533 addendum). Re-sends per message are capped; a message that is
      * not in the store, or a request beyond the cap, is answered with a
      * structured 'messages.retry-not-found' event, never silence.
+     *
+     * A 1:1 receipt may also carry the peer's fresh session bundle
+     * (`<registration>` + `<keys>` children, the shape the recovery
+     * receipt of HB-609 stamps in the opposite direction): the bundle
+     * is injected via processPeerBundle before the re-send, so the
+     * re-send leaves as a pre-key message under the fresh session
+     * (HB-614). A receipt of type 'mediaretry' is not answered here
+     * at all — it is surfaced as 'messages.media-update' (HB-623).
      */
     /** The shared service bus viewed with the service event map (see start()). */
     private serviceBus;
@@ -341,7 +579,35 @@ export declare class MessagesService implements DomainService {
      * an addressable chat is not an event.
      */
     private emitReceiptUpdate;
+    /**
+     * Surface a `mediaretry` receipt as 'messages.media-update'
+     * (HB-623): the peer could not decrypt our media and the server
+     * is asking for a re-upload. The declared event was never
+     * emitted — the receipt fell through to the generic
+     * 'message-receipt.update' and the `<rmr>` child was never read,
+     * so the host got no actionable signal. The parsed update
+     * carries the message id, the chat, the participant when
+     * present, and the `<rmr>` child's string attributes plus its
+     * raw content bytes when present, all shape-guarded. No
+     * re-upload API is built here: re-uploading is a later design
+     * decision; this only restores the observable signal.
+     */
+    private emitMediaRetryUpdate;
     private handleRetryReceipt;
+    /**
+     * Parse the session bundle a 1:1 retry receipt may carry
+     * (HB-614): a `<registration>` child (the peer's registration id
+     * as big-endian bytes) and a `<keys>` child holding `identity`,
+     * `skey` (id + value + signature) and a one-time pre-key under a
+     * `prekey` (or `key`) element, each key id as big-endian bytes
+     * and each public key in raw 32-byte (or 0x05-prefixed 33-byte)
+     * form. Every field is shape-guarded — plausible byte lengths
+     * only — and any malformation answers undefined (ignore the
+     * bundle, fall through to the existing path); this never throws.
+     */
+    private parseRetryReceiptBundle;
+    /** Remove the most recent dead-letter record matching a chat, content reference and error code (HB-614 rollback). */
+    private dropDeadLetter;
     /** Group branch of handleRetryReceipt: re-send the sender-key distribution to a recorded member. */
     private handleGroupRetryReceipt;
     /**

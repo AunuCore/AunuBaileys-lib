@@ -91,7 +91,13 @@ export declare class MediaService implements DomainService {
      * an orphaned rejection.
      */
     private bodyWithTimeout;
-    /** Upload hosts in attempt order: caller-supplied hosts first, then the server-advertised ones, deduplicated. */
+    /**
+     * Upload hosts in attempt order: caller-supplied hosts first, then
+     * the server-advertised ones, deduplicated. Every candidate must
+     * survive the plain-hostname parse (SCAN-X2): the upload URL
+     * carries the connection auth, so a hostname with URL
+     * metacharacters would leak it to an unintended host.
+     */
     private uploadHostnames;
     refreshMediaConn(force?: boolean): Promise<MediaConnInfo>;
     /**
@@ -123,19 +129,24 @@ export declare class MediaService implements DomainService {
      * Resolve the fetch URL for a download request. Both inputs are
      * peer-controlled, so neither is trusted verbatim: the url path
      * must be https on an allowlisted host, and a caller-supplied
-     * mediaHost that fails the allowlist falls back to the default
-     * host instead of being fetched. The cached connection host comes
-     * from the server, so it is trusted as-is.
+     * mediaHost is parsed as a bare hostname first (metacharacters are
+     * a structured rejection); a plain host that fails the allowlist
+     * falls back to the default host instead of being fetched. The
+     * cached connection host comes from the server too, so it goes
+     * through the same plain-hostname parse and falls back to the
+     * default host when it carries metacharacters (SCAN-X2).
      */
     private resolveDownloadUrl;
     /** The download cap: the configured bound, tightened by the server-advertised per-host limit when present. */
     private downloadLimitBytes;
     /**
-     * Read a download body without letting it grow past the cap. A
+     * Read a response body without letting it grow past the cap. A
      * streaming body is consumed chunk by chunk and aborted the moment
      * the cap is crossed; without a stream the whole buffer is checked
      * after the fact (the fallback only serves fetch implementations
-     * that cannot stream).
+     * that cannot stream). Defaults serve downloads; callers with a
+     * smaller body (the upload response, HB-638) pass their own limit
+     * and label.
      */
     private readBoundedBody;
 }

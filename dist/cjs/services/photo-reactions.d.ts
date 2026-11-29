@@ -1,0 +1,106 @@
+import type { ContentInput, MessageKeyInput, StickerInput } from './message-proto.js';
+/** Recorded cap: at most 30 distinct reactions on one message. */
+export declare const MAX_PHOTO_REACTIONS = 30;
+/** Recorded upload reuse window: 6 hours. */
+export declare const PHOTO_REACTION_CACHE_TTL_MS: number;
+/** Recorded tap freshness window: reactions older than 60 seconds are ignored. */
+export declare const REACTION_TAP_MAX_AGE_MS = 60000;
+/**
+ * Whether the bytes are a webp image at all: the RIFF container with
+ * the WEBP form type. A pure format check — never throws.
+ */
+export declare const isWebp: (bytes: unknown) => boolean;
+/**
+ * Whether a webp is animated, detected from the file itself: the
+ * VP8X extended header carries an animation flag (bit 0x02 of its
+ * flags byte), and animated files carry an ANIM chunk. Non-webp
+ * input is simply not an animated webp (false, never a throw).
+ */
+export declare const isAnimatedWebp: (bytes: unknown) => boolean;
+/** Upload port: turns sticker bytes into a sendable sticker input (the caller wires the tree's media upload). */
+export type StickerUploadPort = (bytes: Uint8Array) => Promise<StickerInput>;
+/** Send port: sends one content to a chat (the caller wires MessagesService.send). */
+export type ReactionSendPort = (chatId: string, content: ContentInput) => Promise<unknown>;
+/** Converter port: turns a photo/GIF/video buffer into sticker webp bytes. Not recorded in this tree; injected by hosts that have one. */
+export type StickerConvertPort = (bytes: Uint8Array) => Promise<Uint8Array>;
+export interface PhotoReactionsOptions {
+    upload: StickerUploadPort;
+    send: ReactionSendPort;
+    convertToSticker?: StickerConvertPort;
+    /** Injectable wait between reactions; tests pass an instant one. */
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+}
+export interface StickerReactionOptions {
+    /** How many reactions to place in total (they cycle through the distinct stickers). Sanitised to 1..30. Default: the number of distinct stickers. */
+    count?: number;
+    /** Gap between reactions in milliseconds. Sanitised to 0..60000. Default 300 in the recorded example; this module defaults to 0 when absent — the caller picks the pace. */
+    delayMs?: number;
+}
+/**
+ * Sends sticker/photo reactions onto a message through injected
+ * upload/send ports. Distinct stickers are uploaded once and the
+ * upload is reused for the recorded 6 hours (per instance).
+ */
+export declare class PhotoReactions {
+    private readonly uploadCache;
+    private readonly options;
+    private disposed;
+    constructor(options: PhotoReactionsOptions);
+    /** Number of distinct sticker uploads currently cached. */
+    get cachedUploads(): number;
+    /**
+     * Place sticker reactions on the message named by `key`. Accepts
+     * one buffer or an array of buffers (recorded surface). Returns
+     * how many reactions were sent.
+     */
+    sendStickerReaction(key: MessageKeyInput, stickers: Uint8Array | Uint8Array[], opts?: StickerReactionOptions): Promise<number>;
+    /** Clear the upload cache and refuse further sends. */
+    dispose(): void;
+    private prepare;
+}
+export interface ReactionTapEvent {
+    key: MessageKeyInput;
+    emoji: string;
+    /** JID of the user who reacted. */
+    reactor: string;
+    /** True when the reaction was removed rather than placed. */
+    removed?: boolean;
+    /** Epoch milliseconds of the reaction; stale taps (> 60 s) are ignored. */
+    timestampMs: number;
+}
+/** Event source port: the caller wires the tree's reaction events into this shape. */
+export interface ReactionTapSource {
+    onReaction(handler: (event: ReactionTapEvent) => void): () => void;
+}
+export interface ReactionTapOptions {
+    /**
+     * Admission predicate. Recorded default: only the linked
+     * account's own emoji triggers — "own" is an identity fact of the
+     * caller, so without a predicate the watcher fails closed and
+     * admits nothing.
+     */
+    allow?: (event: ReactionTapEvent) => boolean;
+    /** Cooldown per reactor+message in milliseconds; sanitised. Default 0 (no cooldown). */
+    cooldownMs?: number;
+    now?: () => number;
+}
+/**
+ * Watches reaction taps and runs a handler for the admitted ones,
+ * applying the recorded filters: removed reactions ignored, taps
+ * older than 60 seconds ignored, taps inside the cooldown ignored.
+ */
+export declare class ReactionTapWatcher {
+    /** Handler failures observed (isolated and counted). */
+    handlerErrorCount: number;
+    private readonly lastTapAt;
+    private readonly unsubscribe;
+    private readonly options;
+    private readonly now;
+    private stopped;
+    constructor(source: ReactionTapSource, handler: (event: ReactionTapEvent) => void | Promise<void>, options?: ReactionTapOptions);
+    stop(): void;
+    private handle;
+    private safeAllow;
+}
+//# sourceMappingURL=photo-reactions.d.ts.map

@@ -1,0 +1,182 @@
+import type { BinaryNode } from '../codec/node.js';
+import { SessionError } from '../errors.js';
+import { type Credentials } from './creds.js';
+/** Recorded fact: a pairing reference stays valid for 180 s after issue. */
+export declare const PAIRING_REF_TTL_MS = 180000;
+/** Recorded fact: validation keeps a 30 s grace window past the TTL. */
+export declare const PAIRING_REF_GRACE_MS = 30000;
+/** Recorded fact: a custom pairing code is exactly 8 alphanumeric characters. */
+export declare const PAIRING_CODE_LENGTH = 8;
+/** Recorded fact: the companion-finish handler tries at most 3 times per pending pairing. */
+export declare const MAX_COMPANION_FINISH_ATTEMPTS = 3;
+/** Recorded fact: the configurable pairing timeout is bounded to 30–180 s. */
+export declare const MIN_PAIRING_CODE_TIMEOUT_MS = 30000;
+export declare const MAX_PAIRING_CODE_TIMEOUT_MS = 180000;
+/** Local default inside the recorded range, used when the host configures none. */
+export declare const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120000;
+/** Clamp a host-supplied pairing timeout into the recorded 30–180 s range; non-finite input degrades to the default. */
+export declare const sanitizePairingCodeTimeoutMs: (value: number | undefined) => number;
+/** Structured 409: the account is already registered, or a pairing-code request is already pending. */
+export declare class PairingConflictError extends SessionError {
+    readonly status = 409;
+    constructor(message: string, context?: Record<string, unknown>);
+}
+/** Structured 429 from the node-error classifier: never auto-retried by this layer. */
+export declare class PairingRateLimitError extends SessionError {
+    readonly status = 429;
+    readonly isRateLimited = true;
+    readonly retryable = false;
+    readonly retryAfterMs: number | undefined;
+    constructor(retryAfterMs: number | undefined, message?: string);
+}
+/**
+ * The single phone normalization point for the pairing-code channel
+ * (recorded fact): the result is 6–15 digits and never starts with 0.
+ * Formatting characters (spaces, dashes, parentheses, one leading '+')
+ * are stripped before the shape check; anything else is a structured
+ * rejection, never a silent coercion.
+ */
+export declare const normalizePairingPhone: (input: unknown) => string;
+/** Recorded fact: a caller-supplied custom code is exactly 8 alphanumeric characters. */
+export declare const validatePairingCustomCode: (input: unknown) => string;
+/** Mint a code satisfying the same recorded shape as a validated custom code. */
+export declare const generatePairingCode: () => string;
+export type PairingRefInput = Uint8Array | string;
+/** Byte-exact ref comparison; different lengths or shapes never compare equal. */
+export declare const pairingRefsEqual: (a: PairingRefInput | undefined, b: PairingRefInput | undefined) => boolean;
+/**
+ * Recorded-fact ref validation: the candidate must be byte-identical to
+ * the expected ref (compared with Buffer equality) and the ref must
+ * still be inside its 180 s TTL plus the 30 s grace window, measured
+ * from `generatedAt`. A ref from the future is not valid either.
+ */
+export declare const isValidPairingRef: (candidate: PairingRefInput | undefined, expected: PairingRefInput | undefined, generatedAt: number, nowMs: number) => boolean;
+/**
+ * The recorded companion-hello stanza: an iq carrying a
+ * `link_code_companion_reg` node at stage `companion_hello`, whose
+ * pairing nonce is exactly ONE NUL byte — not the ASCII character '0'.
+ * The child layout below the stage node (nonce/phone/code/ephemeral
+ * carriers) is PARTIAL: the record fixes the stage node and the nonce
+ * bytes, not the sibling carriers, so they are kept minimal and named
+ * plainly.
+ */
+export declare const buildPairingCompanionHelloNode: (input: {
+    phone: string;
+    code: string;
+    ephemeralPublicKey: Uint8Array;
+}) => BinaryNode;
+/**
+ * Pull the pairing reference out of a companion-reg response: the bytes
+ * of a `ref` child under the `link_code_companion_reg` node, or that
+ * node's own byte/string content when it carries the ref directly.
+ * Any other shape yields undefined — the caller treats a missing ref
+ * as a failed request, never as an empty-but-usable ref.
+ */
+export declare const extractPairingReference: (node: BinaryNode | undefined) => Buffer | undefined;
+/**
+ * The companion-finish stanza (PARTIAL sub-shape: the record fixes the
+ * stage name and that the ref sent is the one returned by the
+ * companion-hello query, not the notification echo). Carries exactly
+ * that stored ref at stage `companion_finish`.
+ */
+export declare const buildCompanionFinishNode: (ref: PairingRefInput) => BinaryNode;
+/**
+ * The single classifier for server node errors on the pairing path —
+ * and for error nodes generally. Recorded facts: a stanza code of 429
+ * or the text `rate-overlimit` classifies as a structured 429 carrying
+ * isRateLimited, retryable:false, and retryAfterMs (from
+ * `retry_after_ms`, or `retry_after` seconds converted to ms). Any
+ * other coded/text error becomes a structured 'session/node-error'
+ * carrying the stanza's own code and text. No error shape → undefined.
+ */
+export declare const classifyNodeError: (input: unknown) => SessionError | undefined;
+/**
+ * True when credentials carry ANY provisional pairing-code marker.
+ * The provisional `me` written by a pairing-code request is a
+ * placeholder the server has never acknowledged, so creds carrying a
+ * marker must never be read as a registration (HB-611): registration
+ * is proven only by a `me` with no marker beside it — the pair-success
+ * completion path replaces the whole creds object, markers included,
+ * and QR-flow registrations never carry markers at all.
+ */
+export declare const hasProvisionalPairingMarkers: (creds: Credentials) => boolean;
+/** The slice of the session port the pairing-code channel needs. */
+export interface PairingCodePort {
+    query(node: BinaryNode, timeoutMs?: number): Promise<BinaryNode>;
+    sendNode(node: BinaryNode): void;
+}
+/** How the manager reads and rolls back the client's credential state. */
+export interface PairingCodeCredsHost {
+    getCreds(): Credentials | undefined;
+    setCreds(creds: Credentials | undefined): void;
+    saveCreds(creds: Credentials): Promise<void>;
+    isRegistered(): boolean;
+}
+export interface PairingCodeManagerOptions {
+    port: PairingCodePort;
+    host: PairingCodeCredsHost;
+    /** Already sanitized by the caller into the recorded 30–180 s range. */
+    timeoutMs?: number;
+    now?: () => number;
+    /** Timer injection for tests; defaults to the platform timers. The manager owns every timer it arms and clears it on settle/dispose. */
+    setTimer?: (fn: () => void, ms: number) => unknown;
+    clearTimer?: (handle: unknown) => void;
+}
+export declare class PairingCodeManager {
+    private readonly port;
+    private readonly host;
+    private readonly timeoutMs;
+    private readonly now;
+    private readonly setTimer;
+    private readonly clearTimer;
+    private pending;
+    /** Set synchronously at request entry, cleared when the request settles: the pending state only exists after the server answers, so without this flag two concurrent requests both pass the pending check (HB-628). */
+    private requestInFlight;
+    constructor(options: PairingCodeManagerOptions);
+    get hasPendingPairing(): boolean;
+    /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
+    get pendingCode(): string | undefined;
+    get companionFinishAttempts(): number;
+    get lastCompanionFinishError(): string | undefined;
+    /**
+     * Request a pairing code for `phoneInput`. The code is returned —
+     * and the pending state created — only after the server answers the
+     * companion-hello query with a pairing reference; every failure
+     * before that point rolls the provisional credentials back from the
+     * pre-request snapshot and leaves no pending state behind.
+     */
+    requestPairingCode(phoneInput: unknown, customCode?: unknown): Promise<string>;
+    private performRequestPairingCode;
+    /** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
+    cancelPairingCode(): Promise<boolean>;
+    /** Pairing completed through the normal completion path: the pending state ends without rollback. */
+    markPairingCompleted(): void;
+    /** Client shutdown: a still-pending pairing is cancelled with rollback, and its timer is cleared. */
+    dispose(): Promise<void>;
+    /**
+     * Route one incoming stanza through the companion handler. Recorded
+     * facts: only stage `primary_hello` triggers a `companion_finish`;
+     * the ref is validated and the ref actually sent is the one stored
+     * from the companion-hello response — never the notification echo;
+     * at most 3 finish attempts; concurrent triggers are deduplicated
+     * while a finish is in flight; the finish runs in the background so
+     * the caller (the notification route, and its ACK) is never blocked
+     * by it; and `registered` is NOT set here — registration waits for
+     * the pair-success completion path.
+     *
+     * Returns true when a finish was started.
+     */
+    handleLinkCodeNotification(node: BinaryNode): boolean;
+    private expirePending;
+    private clearPending;
+    /**
+     * Rollback is always a whole-snapshot restore (invariant B): the
+     * in-memory creds are replaced by the snapshot and the snapshot is
+     * persisted again. A persistence failure during rollback is
+     * swallowed — rollback runs from expiry/cancel/shutdown paths that
+     * must not throw into timers or close handling; the in-memory
+     * restore has already happened.
+     */
+    private rollbackTo;
+}
+//# sourceMappingURL=pairing-code.d.ts.map

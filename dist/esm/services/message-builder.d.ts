@@ -1,0 +1,125 @@
+import { type ContentInput, type InteractiveInput } from './message-proto.js';
+import { type RichDeferred } from './rich-message.js';
+/** The recorded builder version, surfaced so callers can pin behaviour. */
+export declare const MESSAGE_BUILDER_VERSION = "4.7";
+/** Bounded collections (invariant A): every caller-built list in this module has an explicit cap. */
+export declare const MAX_BUILDER_BUTTONS = 32;
+export declare const MAX_CAROUSEL_CARDS = 32;
+/**
+ * Minimal send port a builder needs: anything that can deliver one
+ * content value to one chat. The messages service satisfies this
+ * structurally; tests inject a recording fake.
+ */
+export interface BuilderSender {
+    send: (chatJid: string, content: ContentInput) => Promise<unknown>;
+}
+export interface BuiltBuilderMessage {
+    content: ContentInput;
+    protoBytes: Uint8Array;
+    deferred: RichDeferred[];
+}
+/**
+ * Fluent rich-response builder. Text primitives compile through the
+ * rich primitive compiler; title/footer and the code/table/suggestion
+ * primitives follow that compiler's deferred rule.
+ */
+export declare class AIRichBuilder {
+    private readonly sender?;
+    private readonly state;
+    constructor(sender?: BuilderSender | undefined);
+    setTitle(title: string): this;
+    setFooter(footer: string): this;
+    addText(text: string): this;
+    addCode(language: string, code: string): this;
+    addTable(rows: string[][]): this;
+    addSuggest(suggestions: string[]): this;
+    build(): BuiltBuilderMessage;
+    send(jid: string): Promise<unknown>;
+}
+/** A carousel-ready card: the compiled interactive input plus the facets deferred while compiling it. */
+export interface BuilderCard {
+    content: InteractiveInput;
+    deferred: RichDeferred[];
+    /** Recorded carousel rule: every card carries an image or video header. The URL is validated and reported here; the media facet itself is deferred on the wire (see the fragment). */
+    imageUrl?: string;
+}
+/**
+ * Fluent native-flow button builder, compiling to the interactive
+ * card shape. Reply buttons follow the catalog vector pattern exactly
+ * (name `cta`, paramsJson `{"id":...}`); URL and copy buttons have no
+ * recorded params shape and are deferred per action.
+ */
+export declare class ButtonBuilder {
+    private readonly sender?;
+    private readonly state;
+    constructor(sender?: BuilderSender | undefined);
+    setTitle(title: string): this;
+    setBody(body: string): this;
+    setFooter(footer: string): this;
+    setImage(url: string): this;
+    addReply(label: string, id: string): this;
+    addUrl(label: string, url: string): this;
+    addCopy(label: string, code: string): this;
+    private pushAction;
+    private compile;
+    build(): BuiltBuilderMessage;
+    /** Compiles this builder into one carousel card (see BuilderCard for the media rule). */
+    toCard(): BuilderCard;
+    send(jid: string): Promise<unknown>;
+}
+/**
+ * Fluent classic button builder, compiling to the legacy buttons
+ * shape. That shape carries only body/footer/buttons, so the recorded
+ * title, subtitle and thumbnail facets are deferred per facet.
+ */
+export declare class ButtonV2Builder {
+    private readonly sender?;
+    private readonly state;
+    constructor(sender?: BuilderSender | undefined);
+    setTitle(title: string): this;
+    setSubtitle(subtitle: string): this;
+    setBody(body: string): this;
+    setFooter(footer: string): this;
+    setThumbnail(url: string): this;
+    addButton(label: string, id: string): this;
+    build(): BuiltBuilderMessage;
+    send(jid: string): Promise<unknown>;
+}
+/**
+ * Fluent carousel builder, compiling to the interactive shape's
+ * carousel field. Cards come from ButtonBuilder.toCard(); per the
+ * recorded rule every card must carry an image (or video) header —
+ * enforced here at builder level even though the media facet itself
+ * is deferred on the wire.
+ */
+export declare class CarouselBuilder {
+    private readonly sender?;
+    private readonly state;
+    constructor(sender?: BuilderSender | undefined);
+    setBody(body: string): this;
+    setFooter(footer: string): this;
+    addCard(cards: readonly BuilderCard[]): this;
+    build(): BuiltBuilderMessage;
+    send(jid: string): Promise<unknown>;
+}
+/**
+ * Recorded toolkit surface. Its one recorded helper generates a video
+ * frame preview with an external media tool that is not part of this
+ * tree and whose input/output shape is not recorded in the catalog —
+ * DEFERRED: the helper refuses structurally instead of pretending.
+ */
+export declare const Toolkit: {
+    getMp4Preview: (_input: unknown) => never;
+};
+/** The recorded builder namespace: one group object over the four builders plus the toolkit. */
+export declare const MB: {
+    AIRich: typeof AIRichBuilder;
+    Button: typeof ButtonBuilder;
+    ButtonV2: typeof ButtonV2Builder;
+    Carousel: typeof CarouselBuilder;
+    Toolkit: {
+        getMp4Preview: (_input: unknown) => never;
+    };
+    VERSION: string;
+};
+//# sourceMappingURL=message-builder.d.ts.map

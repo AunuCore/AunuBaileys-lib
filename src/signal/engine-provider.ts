@@ -39,6 +39,21 @@ const INITIAL_PRE_KEY_COUNT = 30
 const MAX_GROUP_ID_LENGTH = 256
 const MAX_SKIPPED_MESSAGE_KEYS = 200
 const MAX_CHAIN_JUMP = 1_000
+/**
+ * Bound on one serialised signal operation and on the identity
+ * bootstrap (HB-577): the same 30s default the per-chat locks and
+ * the handshake use elsewhere in this tree. A host store call that
+ * never settles must surface as `signal/lock-timeout`, not wedge a
+ * chain (or the whole provider, via the bootstrap memo) forever.
+ */
+const DEFAULT_OPERATION_TIMEOUT_MS = 30_000
+/** Largest delay a platform timer accepts without overflowing to ~1ms. */
+const MAX_TIMER_MS = 2_147_483_647
+
+export interface EngineSignalProviderOptions {
+	/** Bound per serialised operation and for identity bootstrap, in ms. Default: 30000. */
+	operationTimeoutMs?: number
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -99,18 +114,32 @@ export const parsePeerId = (peerId: unknown): { name: string; deviceId: number; 
  * pre-key path, so keying pins by the verbatim identifier would pin
  * one peer twice and enforce trust inconsistently per direction
  * (HB-550). Every identifier is normalised to the canonical
- * `name.device` form (device default 1, as in parsePeerId) before a
- * pin is read or written. Identifiers that are not protocol
- * addresses at all keep their verbatim form — the engine never
- * produces those, and rejecting them here would break its flow
+ * `name.device` form before a pin is read or written.
+ *
+ * An identifier that already carries a device suffix is used as-is.
+ * A bare name is ambiguous on its own — it belongs to whichever
+ * device the current operation addresses — so it is completed with
+ * the adapter's per-operation device hint (HB-612/HB-618): assuming
+ * device 1 unconditionally would pin a companion device's key under
+ * device 1's key, check device 1's pin against device 2's key, and
+ * stage pins the commit sites (which key by the operation's full
+ * `name.device` address) never find. With no hint set, a bare name
+ * defaults to device 1, as in parsePeerId. Identifiers that are not
+ * protocol addresses at all keep their verbatim form — the engine
+ * never produces those, and rejecting them here would break its flow
  * instead of the caller's.
  */
-const canonicalPeerIdentifier = (identifier: string): string => {
-	try {
-		return parsePeerId(identifier).address
-	} catch {
-		return identifier
+const canonicalPeerIdentifier = (identifier: string, deviceHint?: number): string => {
+	const match = PEER_ID_PATTERN.exec(identifier)
+	if (!match) return identifier
+	if (match[2] !== undefined) {
+		try {
+			return parsePeerId(identifier).address
+		} catch {
+			return identifier
+		}
 	}
+	return `${match[1] as string}.${deviceHint ?? 1}`
 }
 
 const validateGroupId = (groupId: unknown): string => {
@@ -138,10 +167,44 @@ const validateCiphertextBody = (value: unknown, operation: string): Uint8Array =
 	return value
 }
 
+const MAX_PENDING_PEER_IDENTITIES = 10_000
+
 /** Adapter from our pluggable SignalStore to the engine's storage shape. */
 class EngineStorageAdapter implements EngineStorage {
 	private readonly store: SignalStore
 	private readonly ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>
+	/**
+	 * TOFU pins staged by isTrustedIdentity but not yet committed
+	 * (HB-550 facet). The engine asks the trust question in the
+	 * middle of building or opening a session; committing the pin at
+	 * that moment would let a FAILED init permanently pin an identity
+	 * no session was ever built with. A staged pin is visible to
+	 * later trust checks in the same operation, and the provider
+	 * commits it to the store only after the operation that asked
+	 * succeeds — on failure it is discarded, so a transient failure
+	 * never locks a peer out of a later legitimate reinstall.
+	 * Bounded like every other collection (invariant A); entries are
+	 * short-lived (one operation), so the cap is never approached in
+	 * practice.
+	 */
+	private readonly pendingPeerIdentities = new Map<string, Uint8Array>()
+	/**
+	 * Device of the peer the provider is currently running an engine
+	 * operation for (HB-612/HB-618). The engine's trust check receives
+	 * only a bare peer name on the outgoing/cipher paths, so the
+	 * provider sets this hint around each engine call and restores it
+	 * afterwards; the provider serialises hinted engine calls through
+	 * a single chain, so one hint field can never be observed by a
+	 * different peer's operation.
+	 */
+	private deviceHint: number | undefined
+
+	/** Set the current operation's device hint; returns the previous one. */
+	setDeviceHint(deviceId: number | undefined): number | undefined {
+		const previous = this.deviceHint
+		this.deviceHint = deviceId
+		return previous
+	}
 
 	constructor(
 		store: SignalStore,
@@ -149,6 +212,19 @@ class EngineStorageAdapter implements EngineStorage {
 	) {
 		this.store = store
 		this.ensureIdentity = ensureIdentity
+	}
+
+	/** Persist a staged pin after the operation that asked for it succeeded. */
+	async commitPendingPeerIdentity(canonical: string): Promise<void> {
+		const pending = this.pendingPeerIdentities.get(canonical)
+		if (pending === undefined) return
+		await this.store.savePeerIdentity(canonical, new Uint8Array(pending))
+		this.pendingPeerIdentities.delete(canonical)
+	}
+
+	/** Drop a staged pin without persisting it (failed operation, or resetPeer). */
+	discardPendingPeerIdentity(canonical: string): void {
+		this.pendingPeerIdentities.delete(canonical)
 	}
 
 	async loadSession(id: string) {
@@ -163,7 +239,29 @@ class EngineStorageAdapter implements EngineStorage {
 				cause: describe(err)
 			})
 		}
-		return engine.SessionRecord.deserialize(parsed)
+		// JSON-valid is not record-valid (HB-636): a structurally
+		// malformed record makes the engine's deserialiser dereference
+		// unchecked fields and throw a raw TypeError, which the caller
+		// then misreports as a generic decrypt/encrypt failure and —
+		// because the throw precedes any session rebuild — can never
+		// self-heal. Any failure here, or a result that is not a usable
+		// record, is the same corruption the parse guard above reports.
+		let record: ReturnType<typeof engine.SessionRecord.deserialize>
+		try {
+			record = engine.SessionRecord.deserialize(parsed)
+		} catch (err) {
+			throw new SignalError('corrupt-session', `stored session for ${id} is not a usable session record`, {
+				address: id,
+				cause: describe(err)
+			})
+		}
+		if (!record || typeof record !== 'object' || typeof record.serialize !== 'function') {
+			throw new SignalError('corrupt-session', `stored session for ${id} is not a usable session record`, {
+				address: id,
+				cause: 'deserialised session record has no serialize method'
+			})
+		}
+		return record
 	}
 
 	async storeSession(id: string, session: { serialize(): unknown }): Promise<void> {
@@ -174,15 +272,23 @@ class EngineStorageAdapter implements EngineStorage {
 		// Trust on first use: the first key seen for a peer is pinned;
 		// a different key later is rejected by the engine. The pin is
 		// keyed by the canonical identifier so both engine call forms
-		// (bare name, name.device) share the one pin (HB-550).
-		const canonical = canonicalPeerIdentifier(identifier)
+		// (bare name, name.device) share the one pin (HB-550). A first
+		// key is only STAGED here — the provider commits it once the
+		// session operation succeeds (HB-550 facet) — while a staged
+		// pin already answers later checks within the same operation.
+		const canonical = canonicalPeerIdentifier(identifier, this.deviceHint)
 		const stored = await this.store.loadPeerIdentity(canonical)
-		if (stored === undefined) {
-			await this.store.savePeerIdentity(canonical, new Uint8Array(identityKey))
+		const known = stored ?? this.pendingPeerIdentities.get(canonical)
+		if (known === undefined) {
+			if (this.pendingPeerIdentities.size >= MAX_PENDING_PEER_IDENTITIES) {
+				const oldest = this.pendingPeerIdentities.keys().next()
+				if (!oldest.done) this.pendingPeerIdentities.delete(oldest.value)
+			}
+			this.pendingPeerIdentities.set(canonical, new Uint8Array(identityKey))
 			return true
 		}
-		if (stored.byteLength !== identityKey.byteLength) return false
-		return stored.every((byte, index) => byte === identityKey[index])
+		if (known.byteLength !== identityKey.byteLength) return false
+		return known.every((byte, index) => byte === identityKey[index])
 	}
 
 	async loadPreKey(id: number | string) {
@@ -339,6 +445,27 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	return out
 }
 
+/**
+ * Copies of key records handed back to callers (HB-559 facet): the
+ * SignalStore contract allows a store to keep a saved record by
+ * reference, so returning the very object that was saved would let a
+ * caller mutate stored key material by mutating its result. Every
+ * provider return value carrying key material or a snapshot is a
+ * fresh copy — the same pattern createSignedPreKeyRaw already used.
+ */
+const copyPreKeyRecord = (record: PreKeyRecord): PreKeyRecord => ({
+	keyId: record.keyId,
+	keyPair: {
+		publicKey: new Uint8Array(record.keyPair.publicKey),
+		privateKey: new Uint8Array(record.keyPair.privateKey)
+	}
+})
+
+const copySignedPreKeyRecord = (record: SignedPreKeyRecord): SignedPreKeyRecord => ({
+	...copyPreKeyRecord(record),
+	signature: new Uint8Array(record.signature)
+})
+
 interface GroupMessageEnvelope {
 	keyId: number
 	iteration: number
@@ -366,6 +493,18 @@ export class EngineSignalProvider implements SignalProvider {
 	 */
 	private readonly opChains = new Map<string, Promise<void>>()
 	/**
+	 * Serialises engine calls that run under a device hint
+	 * (HB-612/HB-618). The per-peer chains above key by address, so
+	 * operations for DIFFERENT peers may run concurrently — a single
+	 * hint field on the storage adapter would be clobbered between a
+	 * peer's hint-set and the engine's trust check. Hinted engine
+	 * calls therefore also pass through this one chain, which makes
+	 * the hint stable for the whole engine operation that reads it.
+	 * The tail never rejects, so one failed operation cannot poison
+	 * the next caller's hint window.
+	 */
+	private hintChain: Promise<void> = Promise.resolve()
+	/**
 	 * Highest one-time pre-key id this provider has minted or observed
 	 * in the store (HB-528 addendum facet 2). The engine deletes a
 	 * one-time pre-key after a successful pkmsg decrypt, so the stored
@@ -374,10 +513,30 @@ export class EngineSignalProvider implements SignalProvider {
 	 * id with different material while the old bundle is still out
 	 * there, and a peer building a session from the stale bundle
 	 * encrypts to a private key the store no longer holds. The mark
-	 * only ever advances, and it is in-memory per provider instance —
-	 * a fresh instance re-seeds it from the store on first use.
+	 * only ever advances. It is also persisted through the store's
+	 * optional high-water slot whenever a batch is minted (HB-528
+	 * facet 3), so a fresh instance over the same store re-seeds it
+	 * from the persisted value — including ids that were consumed in
+	 * a previous life and are no longer visible in the stored id set.
+	 * With a store that omits the slot the mark is in-memory only and
+	 * does not survive a restart; the bundled store implements it.
 	 */
 	private oneTimePreKeyHighWater = INITIAL_PRE_KEY_START_ID - 1
+	/**
+	 * Highest one-time pre-key id handed out through a PUBLISHING
+	 * entry point — the public generator or a published bundle
+	 * (HB-619). The bootstrap seed batch is deliberately not counted:
+	 * those ids are unpublished inventory, never placed in a bundle,
+	 * so re-minting one cannot strand a peer holding it. Ids from the
+	 * publishing paths, by contrast, may already be in a peer's hands;
+	 * re-minting one overwrites the private key a live bundle points
+	 * at, so the public generator refuses any range that overlaps a
+	 * still-stored published id at or below this mark. An id that has
+	 * been consumed (removed from the store by a successful decrypt)
+	 * may be minted again: no live bundle can still reference it.
+	 */
+	private publishedPreKeyHighWater = INITIAL_PRE_KEY_START_ID - 1
+	private readonly operationTimeoutMs: number
 
 	// The default store carries no onEvict hook by design: eviction
 	// observability is a host seam, not a provider default. A host
@@ -387,9 +546,64 @@ export class EngineSignalProvider implements SignalProvider {
 	// client invents no default sink for it (no fitting client event
 	// exists, and BlackBox is host-attached). The default path still
 	// counts every eviction, readable via evictionCounts().
-	constructor(store: SignalStore = new InMemorySignalStore()) {
+	constructor(store: SignalStore = new InMemorySignalStore(), options: EngineSignalProviderOptions = {}) {
 		this.store = store
 		this.storage = new EngineStorageAdapter(store, () => this.ensureIdentity())
+		const configured = options.operationTimeoutMs
+		this.operationTimeoutMs =
+			configured !== undefined && Number.isFinite(configured) && configured > 0
+				? Math.min(Math.round(configured), MAX_TIMER_MS)
+				: DEFAULT_OPERATION_TIMEOUT_MS
+	}
+
+	/**
+	 * Race `operation` against the operation timeout (HB-577). The
+	 * underlying operation is NOT cancelled — a store call cannot be
+	 * un-called — so the serial chain still waits for its real
+	 * settlement before the next operation runs; only the caller's
+	 * wait is bounded, with a structured `signal/lock-timeout`. The
+	 * timer is cleared on settlement, so no timer outlives its call.
+	 */
+	private withOperationTimeout<T>(operation: Promise<T>, label: string): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const timeout = new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(() => {
+				reject(
+					new SignalError('lock-timeout', `signal operation "${label}" did not settle within ${this.operationTimeoutMs}ms`, {
+						operation: label,
+						timeoutMs: this.operationTimeoutMs
+					})
+				)
+			}, this.operationTimeoutMs)
+		})
+		return Promise.race([operation, timeout]).finally(() => {
+			if (timer !== undefined) clearTimeout(timer)
+		})
+	}
+
+	/**
+	 * Run an engine operation with the storage adapter's device hint
+	 * set to `deviceId`, restoring the previous hint afterwards
+	 * (HB-612/HB-618). The engine asks its trust question with a bare
+	 * peer name on the outgoing/cipher paths; the hint is what lets
+	 * the adapter key the staged pin by the device this operation
+	 * actually addresses, so staging, commit and discard all agree on
+	 * `name.<operation device>`.
+	 */
+	private withPeerDeviceHint<T>(deviceId: number, operation: () => Promise<T>): Promise<T> {
+		const run = this.hintChain.then(async () => {
+			const previous = this.storage.setDeviceHint(deviceId)
+			try {
+				return await operation()
+			} finally {
+				this.storage.setDeviceHint(previous)
+			}
+		})
+		this.hintChain = run.then(
+			() => undefined,
+			() => undefined
+		)
+		return run
 	}
 
 	/** Run `operation` after every previously queued operation for `key` settles. */
@@ -409,7 +623,7 @@ export class EngineSignalProvider implements SignalProvider {
 				this.opChains.delete(key)
 			}
 		})
-		return result
+		return this.withOperationTimeout(result, `chain:${key}`)
 	}
 
 	/**
@@ -465,7 +679,10 @@ export class EngineSignalProvider implements SignalProvider {
 					}
 				}
 				await this.store.savePreKey(record)
-				records.push(record)
+				// The caller gets a copy, never the saved object itself
+				// (HB-559 facet): with a live-reference store the two
+				// would otherwise be the same record.
+				records.push(copyPreKeyRecord(record))
 			}
 		} catch (err) {
 			if (err instanceof SignalError) throw err
@@ -473,9 +690,15 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		// Every minted id counts as published, whichever entry point
 		// asked for it — the high-water mark advances past the whole
-		// batch so no later bundle can re-mint any of these ids.
+		// batch so no later bundle can re-mint any of these ids. The
+		// advanced mark is persisted through the store's optional slot
+		// (HB-528 facet 3) so it survives a provider restart; a store
+		// without the slot keeps the in-memory behaviour only.
 		if (count > 0 && startId + count - 1 > this.oneTimePreKeyHighWater) {
 			this.oneTimePreKeyHighWater = startId + count - 1
+			if (typeof this.store.savePreKeyHighWater === 'function') {
+				await this.store.savePreKeyHighWater(this.oneTimePreKeyHighWater)
+			}
 		}
 		return records
 	}
@@ -483,7 +706,7 @@ export class EngineSignalProvider implements SignalProvider {
 	/** Identity material is generated once, through the store, then reused. */
 	private ensureIdentity(): Promise<{ identity: StoredIdentityKeyPair; registrationId: number }> {
 		if (!this.identityReady) {
-			this.identityReady = (async () => {
+			const attempt = (async () => {
 				let identity = await this.store.loadIdentity()
 				if (!identity) {
 					const generated = engine.keyhelper.generateIdentityKeyPair()
@@ -519,13 +742,34 @@ export class EngineSignalProvider implements SignalProvider {
 				}
 				return { identity, registrationId }
 			})().catch((err: unknown) => {
-				this.identityReady = undefined
 				throw err instanceof SignalError
 					? err
 					: new SignalError('identity-failed', `failed to initialise signal identity: ${describe(err)}`)
 			})
+			this.identityReady = attempt
+			// A bootstrap that FAILS frees the memo so the next call
+			// starts a fresh attempt — but only once the attempt has
+			// actually settled, so a retry can never interleave its
+			// writes with a still-running attempt.
+			void attempt.then(undefined, () => {
+				if (this.identityReady === attempt) {
+					this.identityReady = undefined
+				}
+			})
 		}
-		return this.identityReady
+		// The caller's wait is bounded by the same operation timeout
+		// (HB-577): a store call that never settles must not freeze a
+		// caller behind a promise that can neither resolve nor reject,
+		// so a slow attempt surfaces as `signal/lock-timeout`. The
+		// timeout bounds the WAIT, not the attempt's life (HB-577
+		// addendum): the attempt keeps running, the memo keeps pointing
+		// at it, and a later call joins the SAME attempt instead of
+		// starting a second bootstrap. The earlier claim that the
+		// writes are "idempotent" was wrong — identity generation is
+		// random, so a concurrent second bootstrap followed by the
+		// first attempt's late saveIdentity landing left the store
+		// holding identity A with a signed pre-key signed by B.
+		return this.withOperationTimeout(this.identityReady, 'identity-bootstrap')
 	}
 
 	async identityKeyPair(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }> {
@@ -565,7 +809,31 @@ export class EngineSignalProvider implements SignalProvider {
 
 	private async generatePreKeysLocked(startId: number, count: number): Promise<PreKeyRecord[]> {
 		await this.ensureIdentity()
-		return this.createPreKeysRaw(startId, count)
+		// Never re-mint an already-published id whose private key is
+		// still in the store (HB-619): a peer holding the earlier
+		// bundle would encrypt to material this call just overwrote,
+		// and its pre-key messages would fail to decrypt with no hint
+		// that the cause was a local re-mint. The internal raw path
+		// stays unguarded for bootstrap and bundle assembly, which
+		// allocate strictly above the total high-water mark.
+		if (startId <= this.publishedPreKeyHighWater) {
+			const storedIds = new Set(await this.store.preKeyIds())
+			const overlapEnd = Math.min(startId + count - 1, this.publishedPreKeyHighWater)
+			for (let id = startId; id <= overlapEnd; id += 1) {
+				if (storedIds.has(id)) {
+					throw new SignalError(
+						'invalid-argument',
+						`generatePreKeys: startId ${startId} overlaps one-time pre-key id ${id}, which was already issued and is still stored; start above the highest issued id (${this.publishedPreKeyHighWater})`,
+						{ startId, count, highWater: this.publishedPreKeyHighWater }
+					)
+				}
+			}
+		}
+		const records = await this.createPreKeysRaw(startId, count)
+		if (count > 0 && startId + count - 1 > this.publishedPreKeyHighWater) {
+			this.publishedPreKeyHighWater = startId + count - 1
+		}
+		return records
 	}
 
 	async generateSignedPreKey(keyId: number): Promise<SignedPreKeyRecord> {
@@ -632,6 +900,29 @@ export class EngineSignalProvider implements SignalProvider {
 				keyId: isRecord(current) ? (current.keyId as number) : null
 			})
 		}
+		// Shape is not consistency (HB-577 addendum): a stored signed
+		// pre-key whose signature does not verify against the stored
+		// identity key means the two halves of the bootstrap landed
+		// from different attempts, and publishing the pair would hand
+		// peers a bundle every one of them rejects. Fail loudly here
+		// instead of shipping the corrupt pair.
+		let storedSignatureValid = false
+		try {
+			storedSignatureValid = engine.curve.verifySignature(
+				Buffer.from(identity.publicKey),
+				Buffer.from(current.keyPair.publicKey),
+				Buffer.from(current.signature)
+			)
+		} catch {
+			storedSignatureValid = false
+		}
+		if (!storedSignatureValid) {
+			throw new SignalError(
+				'corrupt-signed-pre-key',
+				'stored signed pre-key signature does not verify against the stored identity key',
+				{ keyId: current.keyId }
+			)
+		}
 		let signedPreKeyChanged = false
 		if (options.rotateSignedPreKey) {
 			const nextKeyId = current.keyId + 1
@@ -654,11 +945,22 @@ export class EngineSignalProvider implements SignalProvider {
 			// deletes a consumed one-time key, so the stored max can
 			// sit below an id already published (HB-528 addendum
 			// facet 2). The mark also absorbs ids minted by other
-			// entry points — or by an earlier life of this store —
-			// that this instance has observed, so a fresh instance
-			// over a restored store cannot re-mint them either.
+			// entry points that this instance has observed. Ids from
+			// an earlier life of this store are covered ONLY through
+			// the persisted mark (HB-528 facet 3): a consumed id is
+			// absent from the stored id set, so re-seeding from
+			// storeMax alone cannot see it — the persisted slot is
+			// what stops a fresh instance over a restored store from
+			// re-minting it. With a store that omits the slot, ids
+			// consumed before a restart can still be re-minted.
 			if (storeMax > this.oneTimePreKeyHighWater) {
 				this.oneTimePreKeyHighWater = storeMax
+			}
+			if (typeof this.store.loadPreKeyHighWater === 'function') {
+				const persisted = await this.store.loadPreKeyHighWater()
+				if (persisted !== undefined && persisted > this.oneTimePreKeyHighWater) {
+					this.oneTimePreKeyHighWater = persisted
+				}
 			}
 			const startId = this.oneTimePreKeyHighWater + 1
 			// Same range guard as the public generator: minting past
@@ -674,8 +976,16 @@ export class EngineSignalProvider implements SignalProvider {
 			// runs inside the 'prekeys' chain, and re-entering the
 			// chain for the same key would wait on itself forever.
 			preKeys = await this.createPreKeysRaw(startId, oneTimeCount)
+			// These ids are about to be published in the returned
+			// bundle, so they join the issued set the public generator
+			// must never re-mint while they are live (HB-619).
+			if (startId + oneTimeCount - 1 > this.publishedPreKeyHighWater) {
+				this.publishedPreKeyHighWater = startId + oneTimeCount - 1
+			}
 		}
-		return { signedPreKey: current, preKeys, signedPreKeyChanged }
+		// The signed pre-key is copied on the way out (HB-559 facet):
+		// `current` may be a live reference into a host store.
+		return { signedPreKey: copySignedPreKeyRecord(current), preKeys, signedPreKeyChanged }
 	}
 
 	/** Full structural validation of a peer bundle before the engine sees it. */
@@ -726,7 +1036,7 @@ export class EngineSignalProvider implements SignalProvider {
 	}
 
 	private async processPeerBundleLocked(peerId: string, bundle: PeerPreKeyBundle): Promise<void> {
-		const { name, deviceId } = parsePeerId(peerId)
+		const { name, deviceId, address } = parsePeerId(peerId)
 		const validated = this.validateBundle(bundle)
 		// The signed pre-key signature binds the bundle's identity key
 		// to its signed pre-key, and it must be verified HERE: the
@@ -768,12 +1078,47 @@ export class EngineSignalProvider implements SignalProvider {
 					publicKey: Buffer.from(validated.oneTimePreKey.publicKey)
 				}
 			}
-			await builder.initOutgoing(engineBundle)
+			await this.withPeerDeviceHint(deviceId, () => builder.initOutgoing(engineBundle))
+			// The session exists now: only now may the staged TOFU pin
+			// become durable (HB-550 facet).
+			await this.storage.commitPendingPeerIdentity(address)
 		} catch (err) {
+			// A failed init commits nothing: drop the staged pin so a
+			// later legitimate reinstall is not locked out by it.
+			this.storage.discardPendingPeerIdentity(address)
 			if (err instanceof SignalError) throw err
 			throw new SignalError('session-init-failed', `failed to build a session from the peer bundle: ${describe(err)}`, {
 				peerId
 			})
+		}
+	}
+
+	/**
+	 * HB-570 recovery surface — see the SignalProvider contract for
+	 * the full semantics. Runs on the peer's serial chain so it can
+	 * never interleave with an in-flight bundle/decrypt for the same
+	 * peer.
+	 */
+	async resetPeer(peerId: string): Promise<void> {
+		const { address } = parsePeerId(peerId)
+		return this.serializeOp(`peer:${address}`, () => this.resetPeerLocked(address))
+	}
+
+	private async resetPeerLocked(address: string): Promise<void> {
+		if (typeof this.store.removeSession !== 'function' || typeof this.store.removePeerIdentity !== 'function') {
+			throw new SignalError(
+				'reset-unsupported',
+				'resetPeer: the configured signal store does not implement removeSession/removePeerIdentity, so peer recovery is unavailable',
+				{ peerId: address }
+			)
+		}
+		try {
+			this.storage.discardPendingPeerIdentity(address)
+			await this.store.removeSession(address)
+			await this.store.removePeerIdentity(address)
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('reset-failed', `failed to reset peer state: ${describe(err)}`, { peerId: address })
 		}
 	}
 
@@ -796,10 +1141,13 @@ export class EngineSignalProvider implements SignalProvider {
 	): Promise<{ kind: CiphertextKind; body: Uint8Array }> {
 		const data = validatePlaintext(plaintext, 'encryptForPeer')
 		await this.ensureIdentity()
+		const { address, deviceId } = parsePeerId(peerId)
 		let result: { type: number; body: Buffer }
 		try {
-			result = await this.cipherFor(peerId).encrypt(Buffer.from(data))
+			result = await this.withPeerDeviceHint(deviceId, () => this.cipherFor(peerId).encrypt(Buffer.from(data)))
+			await this.storage.commitPendingPeerIdentity(address)
 		} catch (err) {
+			this.storage.discardPendingPeerIdentity(address)
 			if (err instanceof SignalError) throw err
 			throw new SignalError('encrypt-failed', `failed to encrypt for peer: ${describe(err)}`, { peerId })
 		}
@@ -836,14 +1184,21 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		const data = validateCiphertextBody(body, 'decryptFromPeer')
 		await this.ensureIdentity()
+		const { address, deviceId } = parsePeerId(peerId)
 		try {
 			const cipher = this.cipherFor(peerId)
-			const plaintext =
+			const plaintext = await this.withPeerDeviceHint(deviceId, () =>
 				kind === 'pkmsg'
-					? await cipher.decryptPreKeyWhisperMessage(Buffer.from(data))
-					: await cipher.decryptWhisperMessage(Buffer.from(data))
+					? cipher.decryptPreKeyWhisperMessage(Buffer.from(data))
+					: cipher.decryptWhisperMessage(Buffer.from(data))
+			)
+			// A first-contact pkmsg stages the sender's pin during
+			// the engine's incoming-session build; it becomes durable
+			// only now that the decrypt succeeded (HB-550 facet).
+			await this.storage.commitPendingPeerIdentity(address)
 			return new Uint8Array(plaintext)
 		} catch (err) {
+			this.storage.discardPendingPeerIdentity(address)
 			if (err instanceof SignalError) throw err
 			throw new SignalError('decrypt-failed', `failed to decrypt message from peer: ${describe(err)}`, { peerId })
 		}
@@ -923,7 +1278,8 @@ export class EngineSignalProvider implements SignalProvider {
 			// to them. States predating the snapshot field fall back
 			// to an encoding of the loaded state.
 			return {
-				distributionMessage: existing.distributionMessage ?? this.encodeDistribution(existing),
+				// A copy, never the stored snapshot itself (HB-559 facet).
+				distributionMessage: new Uint8Array(existing.distributionMessage ?? this.encodeDistribution(existing)),
 				keyId: existing.keyId
 			}
 		}
@@ -938,7 +1294,8 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		state.distributionMessage = this.encodeDistribution(state)
 		await this.store.saveSenderKeyState(stateKey, state)
-		return { distributionMessage: state.distributionMessage, keyId: state.keyId }
+		// A copy, never the saved snapshot object itself (HB-559 facet).
+		return { distributionMessage: new Uint8Array(state.distributionMessage), keyId: state.keyId }
 	}
 
 	async processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void> {

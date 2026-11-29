@@ -11,11 +11,39 @@ export interface MessageKeyInput {
     fromMe?: boolean;
     participant?: string;
 }
+/**
+ * Channel-forward attribution carried on a content's context
+ * (D-1501-A, recorded fact): the channel JID and name, the channel
+ * message's server id and the forwarding score (both defaulting to 1
+ * at the surface that normalises this shape), plus the optional
+ * content-type and accessibility labels. The field NAMES and their
+ * context placement are recorded; the context field number for the
+ * sub-message is recorded nowhere, so the byte encoder refuses this
+ * facet by name instead of inventing a number (see buildContextInfo).
+ */
+export interface ForwardedNewsletterInfo {
+    newsletterJid: string;
+    newsletterName: string;
+    serverMessageId?: number;
+    contentType?: string;
+    accessibilityText?: string;
+    forwardingScore?: number;
+}
 interface Contextual {
     mentions?: string[];
     quoted?: QuotedRef;
+    forwardedNewsletter?: ForwardedNewsletterInfo;
 }
 export interface MediaInput extends Contextual {
+    /**
+     * Media spoiler mark (D-1506-A, recorded fact): on the wire this
+     * travels as the context flag `isSpoiler` of the media message,
+     * not as a wrapper message. The context field number for that
+     * flag is recorded nowhere, so the byte encoder refuses the facet
+     * by name instead of inventing a number (see buildContextInfo);
+     * the object-level surface lives in content.ts / media-inspect.ts.
+     */
+    spoiler?: boolean;
     url: string;
     mimetype: string;
     fileSha256: Uint8Array;
@@ -164,6 +192,39 @@ export interface AiRichInput extends Contextual {
     /** Further text sub-messages, in order, after the primary text sub-message. The rich shape carries repeated sub-messages; the surface keeps the first one as `text` so single-text values stay unchanged. */
     additionalTexts?: string[];
 }
+/**
+ * Bot capability names and their recorded wire values, offered on the
+ * rich tag card's bot metadata. A caller may use a name or the raw
+ * number; an unknown NAME is rejected at build, never silently
+ * dropped. Wire fact — the recorded capability enum.
+ */
+export declare const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>>;
+export interface RichTagCardSubmessage {
+    /** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */
+    messageType?: number;
+    messageText?: string;
+}
+/**
+ * Rich tag card (HB-604): a rich response tagged as coming from a
+ * named AI model. The envelope is a bot-forwarded wrapper (message
+ * field 104) around a rich response (field 97) whose context info
+ * carries the forward stamp (score 1, forwarded, the bot JID, forward
+ * origin META_AI), while the tag itself — model name override,
+ * invoker, capabilities — rides in the message context info's bot
+ * metadata (field 35 / 7) of the OUTER message. The kind is
+ * address-agnostic by recorded evidence: it is NOT a PN-only kind.
+ */
+export interface RichTagCardInput {
+    /** Convenience primary text; becomes the single text sub-message when `submessages` is absent. */
+    text?: string;
+    submessages?: RichTagCardSubmessage[];
+    modelNameOverride?: string;
+    invokerJid?: string;
+    /** Capability names from BOT_CAPABILITY_TYPES or their recorded numbers; normalized to numbers at build and on parse. */
+    caps?: (string | number)[];
+    /** Bot JID stamped into the inner forward info; defaults to the recorded bot address. */
+    botJid?: string;
+}
 export interface ForwardInput {
     content: ContentInput;
     score?: number;
@@ -286,6 +347,8 @@ export type ContentInput = {
     product: ProductInput;
 } | {
     aiRichResponse: AiRichInput;
+} | {
+    richTagCard: RichTagCardInput;
 } | {
     sharePhoneNumber: true;
 } | {

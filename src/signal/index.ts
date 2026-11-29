@@ -7,7 +7,7 @@ export {
 	type SignalProvider,
 	type SignedPreKeyRecord
 } from './provider.js'
-export { EngineSignalProvider, parsePeerId } from './engine-provider.js'
+export { EngineSignalProvider, parsePeerId, type EngineSignalProviderOptions } from './engine-provider.js'
 export {
 	InMemorySignalStore,
 	type InMemorySignalStoreOptions,

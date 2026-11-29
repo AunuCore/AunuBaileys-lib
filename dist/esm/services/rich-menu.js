@@ -1,0 +1,181 @@
+// Rich menu constructor (spec/catalog-fragments/p2-builder.md,
+// entry C). Recorded surface: a rich response built from a spec with
+// a header (disclaimer flag + disclaimer text + title), a body (title
+// plus a list of action button strings) and a link footer (text +
+// URL), with an optional header image and carousel cards named in the
+// description but given no input shape there.
+//
+// The menu compiles into the ONE interactive card shape already
+// verified in the catalog, through the shared encoder — never a new
+// wire shape. Mapping (written in the fragment, as a v3 design
+// choice): header.title → headerTitle, body.title → bodyText, each
+// body button string → one reply button following the catalog pattern
+// (name `cta`, paramsJson {"id": "<the button string itself>"}),
+// footer.text → footerText. Facets with no recorded wire home —
+// disclaimer flag/text, the footer's open-URL behaviour, the header
+// image, in-menu carousel cards — are validated, then reported in the
+// result's `deferred` list, never encoded with invented fields and
+// never dropped silently.
+import { KernelError } from '../kernel/errors.js';
+import { buildMessageProto } from './message-proto.js';
+const fail = (code, message, context) => {
+    throw new KernelError(`content/${code}`, message, context);
+};
+/** Bounded collections (invariant A). */
+export const MAX_RICH_MENU_BUTTONS = 32;
+export const MAX_RICH_MENU_CARDS = 32;
+const MAX_RICH_MENU_TEXT_LENGTH = 65536;
+const DEFERRED_REASON = 'this facet is recorded in the rich menu description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
+// ---- input guards -----------------------------------------------------------------
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const reqRecord = (value, what) => {
+    if (!isRecord(value)) {
+        fail('rich-menu-invalid-spec', `${what} must be an object`, { what });
+    }
+    return value;
+};
+const reqText = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_RICH_MENU_TEXT_LENGTH) {
+        fail('rich-menu-invalid-spec', `${what} must be a non-empty string`, { what });
+    }
+    return value;
+};
+const optText = (value, what) => value === undefined ? undefined : reqText(value, what);
+const reqUrl = (value, what) => {
+    const url = reqText(value, what);
+    let parsed;
+    try {
+        parsed = new URL(url);
+    }
+    catch {
+        return fail('rich-menu-invalid-spec', `${what} must be a valid http(s) URL`, { what });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        fail('rich-menu-invalid-spec', `${what} must be a valid http(s) URL`, { what });
+    }
+    return url;
+};
+// ---- compile -------------------------------------------------------------------------
+/** Validates the whole spec and compiles it into the interactive card shape. */
+export const buildRichMenu = (specInput) => {
+    const spec = reqRecord(specInput, 'spec');
+    const deferred = [];
+    const interactive = {};
+    const headerRaw = spec['header'];
+    if (headerRaw !== undefined) {
+        const header = reqRecord(headerRaw, 'header');
+        if (header['disclaimer'] !== undefined && typeof header['disclaimer'] !== 'boolean') {
+            fail('rich-menu-invalid-spec', 'header.disclaimer must be a boolean when present', { what: 'header.disclaimer' });
+        }
+        const disclaimerText = optText(header['disclaimerText'], 'header.disclaimerText');
+        if (header['disclaimer'] !== undefined || disclaimerText !== undefined) {
+            deferred.push({ index: -1, kind: 'headerDisclaimer', reason: DEFERRED_REASON });
+        }
+        const title = optText(header['title'], 'header.title');
+        if (title !== undefined) {
+            interactive.headerTitle = title;
+        }
+        if (header['imageUrl'] !== undefined) {
+            reqUrl(header['imageUrl'], 'header.imageUrl');
+            deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON });
+        }
+    }
+    const body = reqRecord(spec['body'], 'body');
+    interactive.bodyText = reqText(body['title'], 'body.title');
+    const buttonsRaw = body['buttons'];
+    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0 || buttonsRaw.length > MAX_RICH_MENU_BUTTONS) {
+        fail('rich-menu-invalid-spec', `body.buttons must be an array of 1..${MAX_RICH_MENU_BUTTONS} strings`, { what: 'body.buttons' });
+    }
+    interactive.buttons = buttonsRaw.map((entry) => {
+        const label = reqText(entry, 'body.buttons[]');
+        return { name: 'cta', paramsJson: JSON.stringify({ id: label }) };
+    });
+    const footerRaw = spec['footer'];
+    if (footerRaw !== undefined) {
+        const footer = reqRecord(footerRaw, 'footer');
+        interactive.footerText = reqText(footer['text'], 'footer.text');
+        reqUrl(footer['url'], 'footer.url');
+        // The footer text rides the card footer; the open-URL behaviour
+        // has no recorded wire shape and is reported, not invented.
+        deferred.push({ index: -1, kind: 'footerUrl', reason: DEFERRED_REASON });
+    }
+    const cardsRaw = spec['cards'];
+    if (cardsRaw !== undefined) {
+        if (!Array.isArray(cardsRaw) || cardsRaw.length > MAX_RICH_MENU_CARDS) {
+            fail('rich-menu-invalid-spec', `cards must be an array of at most ${MAX_RICH_MENU_CARDS} card records`, { what: 'cards' });
+        }
+        // In-menu carousel cards are recorded by name only: each entry
+        // is validated as a record and reported deferred with its
+        // index — accepted-then-ignored would be a silent drop.
+        ;
+        cardsRaw.forEach((entry, index) => {
+            reqRecord(entry, `cards[${index}]`);
+            deferred.push({ index, kind: 'carouselCard', reason: DEFERRED_REASON });
+        });
+    }
+    const content = { interactive };
+    return { content, protoBytes: buildMessageProto(content), deferred };
+};
+/** Fluent constructor over buildRichMenu, for callers that prefer assembling the spec step by step. */
+export class RichMenuBuilder {
+    sender;
+    header;
+    body;
+    footer;
+    cards;
+    constructor(sender) {
+        this.sender = sender;
+    }
+    setHeader(header) {
+        this.header = header;
+        return this;
+    }
+    setBody(body) {
+        this.body = body;
+        return this;
+    }
+    setFooter(footer) {
+        this.footer = footer;
+        return this;
+    }
+    setCards(cards) {
+        this.cards = cards;
+        return this;
+    }
+    build() {
+        if (this.body === undefined) {
+            fail('rich-menu-invalid-spec', 'a rich menu needs a body (setBody) before it can be built', { what: 'body' });
+        }
+        const spec = { body: this.body };
+        if (this.header !== undefined) {
+            spec.header = this.header;
+        }
+        if (this.footer !== undefined) {
+            spec.footer = this.footer;
+        }
+        if (this.cards !== undefined) {
+            spec.cards = this.cards;
+        }
+        return buildRichMenu(spec);
+    }
+    async send(jid) {
+        if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
+            fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
+        }
+        if (this.sender === undefined) {
+            return fail('rich-menu-no-sender', 'this rich menu builder was created without a sender port; call build() and deliver the content yourself');
+        }
+        const built = this.build();
+        return this.sender.send(jid, built.content);
+    }
+}
+/** One-call recorded surface shape: build a rich menu from a spec and deliver it through a sender port. */
+export const sendRichMenu = async (sender, jid, spec) => {
+    const built = buildRichMenu(spec);
+    if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
+        fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
+    }
+    await sender.send(jid, built.content);
+    return built;
+};
+//# sourceMappingURL=rich-menu.js.map

@@ -85,10 +85,14 @@ class CallsService {
     }
     async rejectCall(fromJid, callId) {
         const result = await this.port.query(this.buildRejectNode(fromJid, callId));
-        // The reject is a <call> stanza, not an iq, so the iq shape
-        // check does not apply — but a server error reply must not be
-        // mistaken for a delivered rejection. assertIqOk is the same
-        // error validation without demanding an iq tag.
+        // The outgoing reject is a <call> stanza, but its response is
+        // held to the same shape standard as the sibling services: a
+        // missing response or a non-iq node is a structured failure,
+        // never a delivered rejection (HB-520 facet). assertIqOk then
+        // applies the shared error-stanza validation to the iq reply.
+        if (!result || typeof result !== 'object' || result.tag !== 'iq') {
+            throw new errors_js_1.KernelError('service/invalid-response', 'call rejection received no usable iq response', { callId });
+        }
         (0, iq_js_1.assertIqOk)(result, 'calls:reject');
         this.bus?.emit('call', { from: fromJid, callId, status: 'reject' });
     }

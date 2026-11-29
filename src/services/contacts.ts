@@ -27,6 +27,13 @@ export interface ContactStatus {
 export interface OnWhatsAppResult {
 	jid: string
 	exists: boolean
+	/**
+	 * Present and false only for a number the server returned no entry
+	 * for: such a number was never verified either way, which must stay
+	 * distinguishable from a server-confirmed `exists: false`. Entries
+	 * the server did answer carry no `verified` field.
+	 */
+	verified?: boolean
 }
 
 const MAX_USYNC_USERS = 256
@@ -108,14 +115,38 @@ export class ContactsService implements DomainService {
 				return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] }
 			})
 			const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users)
+			const answered = new Set<string>()
 			for (const user of childrenNamed(list, 'user')) {
 				const contactNode = childOf(user, 'contact')
 				const jid = attrOf(user, 'jid')
+				if (jid) {
+					answered.add(jid)
+				}
+
+				const contactText = textOf(contactNode)
+				if (contactText) {
+					const digits = contactText.replace(/\D/g, '')
+					if (digits.length > 0) {
+						answered.add(`${digits}@s.whatsapp.net`)
+					}
+				}
+
 				if (!jid || !contactNode) {
 					continue
 				}
 
 				results.push({ jid, exists: attrOf(contactNode, 'type') === 'in' })
+			}
+
+			// A requested number with no entry in the response was not
+			// answered at all: report it explicitly as unverified
+			// instead of dropping it, which would read as "checked".
+			for (const number of batch) {
+				const digits = number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? ''
+				const requestedJid = `${digits}@s.whatsapp.net`
+				if (digits.length > 0 && !answered.has(requestedJid)) {
+					results.push({ jid: requestedJid, exists: false, verified: false })
+				}
 			}
 		}
 

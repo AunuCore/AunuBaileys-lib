@@ -30,11 +30,27 @@ class TypedBus {
             set = new Set();
             this.handlers.set(event, set);
         }
-        set.add(handler);
-        return () => this.off(event, handler);
+        const registration = { handler: handler };
+        set.add(registration);
+        let active = true;
+        return () => {
+            if (!active) {
+                return;
+            }
+            active = false;
+            set.delete(registration);
+        };
     }
     off(event, handler) {
-        this.handlers.get(event)?.delete(handler);
+        const set = this.handlers.get(event);
+        if (!set) {
+            return;
+        }
+        for (const registration of [...set]) {
+            if (registration.handler === handler) {
+                set.delete(registration);
+            }
+        }
     }
     /**
      * Emit to a snapshot of the current handlers; listener failures are
@@ -50,15 +66,22 @@ class TypedBus {
         if (!set || set.size === 0) {
             return;
         }
-        for (const handler of [...set]) {
+        for (const registration of [...set]) {
             if (this.disposed) {
                 return;
             }
             try {
-                const result = handler(payload);
+                const result = registration.handler(payload);
                 if (result && typeof result.catch === 'function') {
                     ;
-                    result.catch((err) => this.reportError(err, event));
+                    result.catch((err) => {
+                        // dispose() is terminal for the async path too: a
+                        // failure that settles after teardown is dropped,
+                        // never reported to a hook whose owner is gone.
+                        if (!this.disposed) {
+                            this.reportError(err, event);
+                        }
+                    });
                 }
             }
             catch (err) {

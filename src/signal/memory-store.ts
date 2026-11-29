@@ -4,7 +4,7 @@
 // the oldest entry is evicted. Key material is copied on the way in
 // and out so callers can never mutate stored bytes by aliasing.
 
-import { ConfigError } from '../kernel/errors.js'
+import { ConfigError, SignalError } from '../kernel/errors.js'
 import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js'
 import type { SenderKeyState, SignalStore, StoredIdentityKeyPair } from './signal-store.js'
 
@@ -18,32 +18,96 @@ const MAX_SENDER_KEY_STATES = 1_000
 
 const copy = (bytes: Uint8Array): Uint8Array => new Uint8Array(bytes)
 
-const copyPreKey = (record: PreKeyRecord): PreKeyRecord => ({
-	keyId: record.keyId,
-	keyPair: { publicKey: copy(record.keyPair.publicKey), privateKey: copy(record.keyPair.privateKey) }
-})
+/**
+ * Save-boundary shape guard (HB-625): every key-material field must
+ * be a Uint8Array. Anything else — a missing field, a base64 string,
+ * a plain array — is rejected with the structured
+ * `signal/invalid-record` error instead of dereferencing into a raw
+ * TypeError or silently re-encoding a string's UTF-8 bytes as if
+ * they were key material. Strings are REJECTED, not base64-decoded:
+ * the same decision the auth-state adapter's identity save makes.
+ * (This store's only other structured throw is a ConfigError for a
+ * bad constructor option, which does not fit a record failure.)
+ */
+const reqBytes = (value: unknown, what: string): Uint8Array => {
+	if (!(value instanceof Uint8Array)) {
+		throw new SignalError('invalid-record', `${what} must be a byte array`, { what })
+	}
+
+	return value
+}
+
+/**
+ * Same guard for numeric ids (HB-625 addendum 1, extended by
+ * addendum 2 to every id-bearing save): an id must be a non-negative
+ * safe integer — the adapter's `reqId` domain. NaN, a fraction, or a
+ * numeric string stored verbatim would only surface much later as a
+ * misleading failure at load — or, for the pre-key high-water mark,
+ * as a string-concatenated startId when the engine re-seeds and
+ * mints (`ownPreKeyBundle` throws `signal/prekey-failed` for the
+ * resulting keyId) — so the save boundary rejects it here. (The
+ * engine's narrower 14-bit range is still enforced when the identity
+ * is loaded for use.)
+ */
+const reqId = (value: unknown, what: string): number => {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+		throw new SignalError('invalid-record', `${what} must be a non-negative safe integer, got ${String(value)}`)
+	}
+
+	return value
+}
+
+const reqRegistrationId = (value: unknown): number => reqId(value, 'a registration id')
+
+const copyPreKey = (record: PreKeyRecord): PreKeyRecord => {
+	if (!record || typeof record !== 'object' || !record.keyPair || typeof record.keyPair !== 'object') {
+		throw new SignalError('invalid-record', 'a pre-key record needs a keyPair object')
+	}
+
+	return {
+		keyId: reqId(record.keyId, 'pre-key id'),
+		keyPair: {
+			publicKey: copy(reqBytes(record.keyPair.publicKey, 'pre-key public key')),
+			privateKey: copy(reqBytes(record.keyPair.privateKey, 'pre-key private key'))
+		}
+	}
+}
 
 const copySignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecord => ({
 	...copyPreKey(record),
-	signature: copy(record.signature)
+	signature: copy(reqBytes(record?.signature, 'signed pre-key signature'))
 })
 
 const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
+	if (!state || typeof state !== 'object') {
+		throw new SignalError('invalid-record', 'a sender-key state must be an object')
+	}
+
+	if (!Array.isArray(state.skippedMessageKeys)) {
+		throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
+	}
+
 	const out: SenderKeyState = {
-		keyId: state.keyId,
-		iteration: state.iteration,
-		chainKey: copy(state.chainKey),
-		signingPublicKey: copy(state.signingPublicKey),
-		skippedMessageKeys: state.skippedMessageKeys.map((entry) => ({
-			iteration: entry.iteration,
-			messageKey: copy(entry.messageKey)
-		}))
+		keyId: reqId(state.keyId, 'sender-key id'),
+		iteration: reqId(state.iteration, 'sender-key iteration'),
+		chainKey: copy(reqBytes(state.chainKey, 'sender-key chain key')),
+		signingPublicKey: copy(reqBytes(state.signingPublicKey, 'sender-key signing public key')),
+		skippedMessageKeys: state.skippedMessageKeys.map((entry) => {
+			if (!entry || typeof entry !== 'object') {
+				throw new SignalError('invalid-record', 'a skipped message key entry must be an object')
+			}
+
+			return {
+				iteration: reqId(entry.iteration, 'skipped message-key iteration'),
+				messageKey: copy(reqBytes(entry.messageKey, 'skipped message key'))
+			}
+		})
 	}
-	if (state.signingPrivateKey) {
-		out.signingPrivateKey = copy(state.signingPrivateKey)
+	if (state.signingPrivateKey !== undefined) {
+		out.signingPrivateKey = copy(reqBytes(state.signingPrivateKey, 'sender-key signing private key'))
 	}
-	if (state.distributionMessage) {
-		out.distributionMessage = copy(state.distributionMessage)
+	if (state.distributionMessage !== undefined) {
+		out.distributionMessage = copy(reqBytes(state.distributionMessage, 'sender-key distribution message'))
 	}
 	return out
 }
@@ -97,6 +161,7 @@ export class InMemorySignalStore implements SignalStore {
 	private readonly evictionCountsByKind = new Map<SignalStoreEvictionKind, number>()
 	private identity: StoredIdentityKeyPair | undefined
 	private registration: number | undefined
+	private preKeyHighWater: number | undefined
 	private readonly preKeys = new Map<number, PreKeyRecord>()
 	private readonly signedPreKeys = new Map<number, SignedPreKeyRecord>()
 	private readonly sessions = new Map<string, string>()
@@ -145,7 +210,18 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async saveIdentity(identity: StoredIdentityKeyPair): Promise<void> {
-		this.identity = { publicKey: copy(identity.publicKey), privateKey: copy(identity.privateKey) }
+		// HB-625 addendum 1: guard before copying — `new Uint8Array(x)`
+		// on a string silently yields a zero-length array, so an
+		// unguarded copy would overwrite a valid stored identity with
+		// empty bytes instead of failing.
+		if (!identity || typeof identity !== 'object') {
+			throw new SignalError('invalid-record', 'an identity key pair must be an object')
+		}
+
+		this.identity = {
+			publicKey: copy(reqBytes(identity.publicKey, 'identity public key')),
+			privateKey: copy(reqBytes(identity.privateKey, 'identity private key'))
+		}
 	}
 
 	async loadRegistrationId(): Promise<number | undefined> {
@@ -153,7 +229,7 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async saveRegistrationId(registrationId: number): Promise<void> {
-		this.registration = registrationId
+		this.registration = reqRegistrationId(registrationId)
 	}
 
 	async loadPreKey(keyId: number): Promise<PreKeyRecord | undefined> {
@@ -162,7 +238,10 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async savePreKey(record: PreKeyRecord): Promise<void> {
-		setBounded(this.preKeys, MAX_PRE_KEYS, record.keyId, copyPreKey(record), (key) => this.noteEviction('preKey', key))
+		// Validate/copy first: a malformed record must fail with the
+		// structured error before anything dereferences its fields.
+		const copied = copyPreKey(record)
+		setBounded(this.preKeys, MAX_PRE_KEYS, copied.keyId, copied, (key) => this.noteEviction('preKey', key))
 	}
 
 	async removePreKey(keyId: number): Promise<void> {
@@ -178,23 +257,66 @@ export class InMemorySignalStore implements SignalStore {
 			const record = this.signedPreKeys.get(keyId)
 			return record ? copySignedPreKey(record) : undefined
 		}
-		// Map preserves insertion order: the last value is the newest.
+		// "Current" is the record with the highest keyId, per the
+		// SignalStore contract (HB-620/HB-624): ids are minted
+		// monotonically, so the highest id is the latest generation,
+		// and a deliberate re-save of an older id must not silently
+		// un-rotate it. This matches the key/value adapter exactly.
 		let newest: SignedPreKeyRecord | undefined
-		for (const record of this.signedPreKeys.values()) newest = record
+		for (const record of this.signedPreKeys.values()) {
+			if (newest === undefined || record.keyId > newest.keyId) newest = record
+		}
 		return newest ? copySignedPreKey(newest) : undefined
 	}
 
 	async saveSignedPreKey(record: SignedPreKeyRecord): Promise<void> {
-		setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, record.keyId, copySignedPreKey(record), (key) =>
-			this.noteEviction('signedPreKey', key)
-		)
+		const copied = copySignedPreKey(record)
+		setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied, (key) => this.noteEviction('signedPreKey', key))
+	}
+
+	async loadPreKeyHighWater(): Promise<number | undefined> {
+		return this.preKeyHighWater
+	}
+
+	async savePreKeyHighWater(mark: number): Promise<void> {
+		// HB-625 addendum 2: validate before comparing — a string
+		// mark passes the `>` check against a number and is then
+		// stored, so the engine later re-seeds from it and mints
+		// with a string-concatenated startId.
+		const value = reqId(mark, 'pre-key high-water mark')
+		// Monotonic: a stale writer must never move the mark backwards.
+		if (this.preKeyHighWater === undefined || value > this.preKeyHighWater) {
+			this.preKeyHighWater = value
+		}
 	}
 
 	async loadSession(address: string): Promise<string | undefined> {
 		return this.sessions.get(address)
 	}
 
+	async removeSession(address: string): Promise<void> {
+		this.sessions.delete(address)
+	}
+
+	async removePeerIdentity(identifier: string): Promise<void> {
+		this.peerIdentities.delete(identifier)
+	}
+
 	async saveSession(address: string, serialized: string): Promise<void> {
+		// HB-625 addendum 2: an empty address would key the session
+		// under '' and never match a real peer address at load.
+		if (typeof address !== 'string' || address.length === 0) {
+			throw new SignalError('invalid-record', 'a session address must be a non-empty string')
+		}
+
+		// HB-625 addendum 1: a non-string record stored verbatim would
+		// only fail later, inside the engine adapter's JSON.parse, as
+		// a misleading corrupt-session error — reject it at the save
+		// boundary instead, like the auth-state adapter does.
+		if (typeof serialized !== 'string') {
+			throw new SignalError('invalid-record', 'a session record must be a serialized string')
+		}
+
 		setBounded(this.sessions, MAX_SESSIONS, address, serialized, (key) => this.noteEviction('session', key))
 	}
 
@@ -204,7 +326,16 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void> {
-		setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, identifier, copy(identityKey), (key) =>
+		// HB-625 addendum 2: an empty identifier would pin the key
+		// under '' and never match a real peer at trust-check time.
+		if (typeof identifier !== 'string' || identifier.length === 0) {
+			throw new SignalError('invalid-record', 'a peer identifier must be a non-empty string')
+		}
+
+		// HB-625 addendum 1: same zero-length trap as saveIdentity —
+		// a string key would be stored as a 0-byte pin and every trust
+		// check for that peer would then fail without naming the cause.
+		setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, identifier, copy(reqBytes(identityKey, 'peer identity key')), (key) =>
 			this.noteEviction('peerIdentity', key)
 		)
 	}

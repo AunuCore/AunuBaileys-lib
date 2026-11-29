@@ -17,7 +17,7 @@
 // visited set stops wrapper cycles, so hostile or corrupt message
 // graphs terminate with an 'unavailable' verdict instead of hanging.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.inspectMediaDownload = void 0;
+exports.inspectMediaDownload = exports.getMediaType = void 0;
 const MAX_UNWRAP_DEPTH = 16;
 const WRAPPER_KEYS = [
     'deviceSentMessage',
@@ -65,7 +65,23 @@ const stubReason = (node) => {
     }
     return undefined;
 };
+/** The recorded context spoiler flag of one node (D-1506-A), shape-guarded. */
+const spoilerOf = (node) => {
+    const context = node['contextInfo'];
+    return isRecord(context) && context['isSpoiler'] === true;
+};
 const findMedia = (node) => {
+    // Instant media keys (D-1506-B, recorded classification): an
+    // instant image classifies as image; an instant video classifies
+    // as gif when its gifPlayback flag is set, as video otherwise.
+    const instantImage = node['instantImageMessage'];
+    if (isRecord(instantImage)) {
+        return { mediaType: 'image', record: instantImage };
+    }
+    const instantVideo = node['instantVideoMessage'];
+    if (isRecord(instantVideo)) {
+        return { mediaType: instantVideo['gifPlayback'] === true ? 'gif' : 'video', record: instantVideo };
+    }
     for (const [key, mediaType] of MEDIA_KEYS) {
         const value = node[key];
         if (isRecord(value)) {
@@ -74,6 +90,49 @@ const findMedia = (node) => {
     }
     return undefined;
 };
+/**
+ * The media type of a message-shaped value (D-1506-B): the same
+ * wrapper descent and key classification the download inspection
+ * uses, reporting only the type. Unclassifiable or malformed input
+ * yields undefined; the walk is bounded and cycle-guarded exactly
+ * like the inspection's.
+ */
+const getMediaType = (input) => {
+    const visited = new Set();
+    let current = input;
+    for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
+        if (!isRecord(current) || visited.has(current)) {
+            return undefined;
+        }
+        visited.add(current);
+        const found = findMedia(current);
+        if (found !== undefined) {
+            return found.mediaType;
+        }
+        let next;
+        for (const key of WRAPPER_KEYS) {
+            const value = current[key];
+            if (isRecord(value)) {
+                next = isRecord(value['message']) ? value['message'] : value;
+                break;
+            }
+        }
+        if (next === undefined) {
+            if (isRecord(current['content'])) {
+                next = current['content'];
+            }
+            else if (isRecord(current['message'])) {
+                next = current['message'];
+            }
+            else {
+                return undefined;
+            }
+        }
+        current = next;
+    }
+    return undefined;
+};
+exports.getMediaType = getMediaType;
 const findLocation = (node) => {
     for (const key of LOCATION_KEYS) {
         const value = node[key];
@@ -91,7 +150,12 @@ const findLocation = (node) => {
 const extractMedia = (record) => {
     const media = {};
     const key = record['mediaKey'];
-    const hasKey = (key instanceof Uint8Array && key.byteLength > 0) || nonEmptyString(key) !== undefined;
+    // Only a non-empty byte key is usable by a download: a string key
+    // cannot be handed to the downloader as-is, so counting it as
+    // present would report a 'ready' verdict whose media carries no
+    // key at all (HB-633). A string key classifies as missing, like
+    // the empty string already did.
+    const hasKey = key instanceof Uint8Array && key.byteLength > 0;
     if (key instanceof Uint8Array && key.byteLength > 0) {
         media.mediaKey = key;
     }
@@ -122,10 +186,11 @@ const extractMedia = (record) => {
 const inspectMediaDownload = (input) => {
     const wrappers = [];
     let viewOnce = false;
+    let spoiler = false;
     const visited = new Set();
     let current = input;
     const unavailable = (reason, mediaType) => {
-        const result = { status: 'unavailable', reason, viewOnce, wrappers: [...wrappers] };
+        const result = { status: 'unavailable', reason, viewOnce, spoiler, wrappers: [...wrappers] };
         if (mediaType !== undefined) {
             result.mediaType = mediaType;
         }
@@ -142,6 +207,9 @@ const inspectMediaDownload = (input) => {
         if (current['viewOnce'] !== undefined && current['viewOnce'] !== false) {
             viewOnce = true;
         }
+        if (spoilerOf(current)) {
+            spoiler = true;
+        }
         const stub = stubReason(current);
         if (stub !== undefined) {
             return unavailable(stub);
@@ -151,6 +219,9 @@ const inspectMediaDownload = (input) => {
             if (found.record['viewOnce'] === true) {
                 viewOnce = true;
             }
+            if (spoilerOf(found.record)) {
+                spoiler = true;
+            }
             const { media, hasKey, hasLocation } = extractMedia(found.record);
             if (!hasKey) {
                 return unavailable('missing-media-key', found.mediaType);
@@ -158,11 +229,11 @@ const inspectMediaDownload = (input) => {
             if (!hasLocation) {
                 return unavailable('missing-media-location', found.mediaType);
             }
-            return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], mediaType: found.mediaType, media };
+            return { status: 'ready', reason: 'ready', viewOnce, spoiler, wrappers: [...wrappers], mediaType: found.mediaType, media };
         }
         const location = findLocation(current);
         if (location !== undefined) {
-            return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], location };
+            return { status: 'ready', reason: 'ready', viewOnce, spoiler, wrappers: [...wrappers], location };
         }
         // Descend one layer: a wrapper field, the parsed `content`
         // entry, or a bare `message` envelope, in that order.

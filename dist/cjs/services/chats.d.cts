@@ -25,7 +25,7 @@ export declare class ChatsService implements DomainService {
     start(): void;
     dispose(): void;
     private apply;
-    /** Apply one chat modification as a single app-state patch. */
+    /** Apply one chat modification: every key present is applied, in the order below. */
     chatModify(jid: string, mod: ChatModification): Promise<void>;
     archiveChat(jid: string, archived: boolean): Promise<void>;
     pinChat(jid: string, pinned: boolean): Promise<void>;

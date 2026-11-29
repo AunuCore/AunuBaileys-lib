@@ -29,11 +29,16 @@ export class ChatsService {
     async apply(spec) {
         await this.patcher.applyPatch(spec);
     }
-    /** Apply one chat modification as a single app-state patch. */
+    /** Apply one chat modification: every key present is applied, in the order below. */
     async chatModify(jid, mod) {
         if (!mod || typeof mod !== 'object') {
             throw new KernelError('service/invalid-request', 'chatModify requires a modification object', {});
         }
+        // A modification object may carry several keys at once; each one
+        // is its own app-state patch and its own event, applied in a
+        // fixed order. Returning after the first key would silently drop
+        // the rest while the call resolves as a full success.
+        let applied = false;
         if ('archive' in mod) {
             await this.apply({
                 collection: 'regular_low',
@@ -44,7 +49,7 @@ export class ChatsService {
                 actionInner: boolAction(!!mod.archive)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid, archived: !!mod.archive }] });
-            return;
+            applied = true;
         }
         if ('pin' in mod) {
             await this.apply({
@@ -56,7 +61,7 @@ export class ChatsService {
                 actionInner: boolAction(!!mod.pin)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: !!mod.pin }] });
-            return;
+            applied = true;
         }
         if ('mute' in mod) {
             const writer = new ProtoWriter().boolField(1, mod.mute !== null && mod.mute !== undefined);
@@ -72,7 +77,7 @@ export class ChatsService {
                 actionInner: writer.finish()
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mod.mute ?? null }] });
-            return;
+            applied = true;
         }
         if ('markRead' in mod) {
             await this.apply({
@@ -84,7 +89,7 @@ export class ChatsService {
                 actionInner: boolAction(!!mod.markRead)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid, markRead: !!mod.markRead }] });
-            return;
+            applied = true;
         }
         if ('delete' in mod && mod.delete) {
             await this.apply({
@@ -98,7 +103,7 @@ export class ChatsService {
             // The deleteChat patch is the recorded wire path for a chat
             // leaving the list: announce it as a deletion, not an update.
             this.bus?.emit('chats.delete', { ids: [jid] });
-            return;
+            applied = true;
         }
         if ('clear' in mod && mod.clear) {
             await this.apply({
@@ -110,7 +115,7 @@ export class ChatsService {
                 actionInner: new Uint8Array(0)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid, cleared: true }] });
-            return;
+            applied = true;
         }
         if ('star' in mod && mod.star) {
             await this.apply({
@@ -122,9 +127,11 @@ export class ChatsService {
                 actionInner: boolAction(mod.star.starred)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid }] });
-            return;
+            applied = true;
         }
-        throw new KernelError('service/invalid-request', 'chatModify received no recognised modification', {});
+        if (!applied) {
+            throw new KernelError('service/invalid-request', 'chatModify received no recognised modification', {});
+        }
     }
     async archiveChat(jid, archived) {
         return this.chatModify(jid, { archive: archived });

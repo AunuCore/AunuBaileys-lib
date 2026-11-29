@@ -13,11 +13,12 @@
 // nothing in the parse path may throw out of the handler.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.NotificationsService = void 0;
+const groups_js_1 = require("./groups.js");
 const iq_js_1 = require("./iq.js");
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024;
 const MAX_PARTICIPANTS = 1024;
-const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote'];
+const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'];
 const isParticipantAction = (tag) => PARTICIPANT_ACTIONS.includes(tag);
 class NotificationsService {
     port;
@@ -112,12 +113,50 @@ class NotificationsService {
             if (isParticipantAction(child.tag)) {
                 const participants = [];
                 for (const entry of (0, iq_js_1.childrenNamed)(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
-                    const jid = (0, iq_js_1.attrOf)(entry, 'jid');
-                    if (jid) {
-                        participants.push(jid);
+                    const participantId = (0, iq_js_1.participantIdOf)(entry);
+                    if (participantId) {
+                        participants.push(participantId);
                     }
                 }
                 this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag });
+            }
+            else if (child.tag === 'modify') {
+                // A participant changed number: same payload shape as the
+                // participant-action branch, with 'modify' as the action.
+                const participants = [];
+                for (const entry of (0, iq_js_1.childrenNamed)(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
+                    const participantId = (0, iq_js_1.participantIdOf)(entry);
+                    if (participantId) {
+                        participants.push(participantId);
+                    }
+                }
+                this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify' });
+            }
+            else if (child.tag === 'create') {
+                // The <group> child carries the new group's metadata in
+                // the same shape the group metadata parser reads. A
+                // malformed node skips only this child — the stanza is
+                // still acked and later children still parse.
+                const groupNode = (0, iq_js_1.childOf)(child, 'group');
+                if (groupNode) {
+                    try {
+                        const metadata = (0, groups_js_1.parseGroupNode)(groupNode);
+                        this.bus?.emit('groups.upsert', { groups: [metadata] });
+                        this.bus?.emit('chats.upsert', {
+                            chats: [
+                                {
+                                    id: metadata.id,
+                                    name: metadata.subject,
+                                    ...(metadata.creation !== undefined ? { conversationTimestamp: metadata.creation } : {})
+                                }
+                            ]
+                        });
+                    }
+                    catch {
+                        // parseGroupNode rejects a malformed node with a
+                        // structured error; the notification path never throws.
+                    }
+                }
             }
             else if (child.tag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
@@ -131,8 +170,11 @@ class NotificationsService {
                     groups: [{ id: from, ...(description !== undefined ? { description } : {}) }]
                 });
             }
-            else if (child.tag === 'request' || child.tag === 'membership_approval_request') {
-                const participant = (0, iq_js_1.attrOf)(child, 'jid') ?? (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(child, 'participant'), 'jid');
+            else if (child.tag === 'request' ||
+                child.tag === 'membership_approval_request' ||
+                child.tag === 'created_membership_requests' ||
+                child.tag === 'revoked_membership_requests') {
+                const participant = (0, iq_js_1.participantIdOf)(child) ?? (0, iq_js_1.participantIdOf)((0, iq_js_1.childOf)(child, 'participant'));
                 this.bus?.emit('group.join-request', {
                     id: from,
                     ...(participant ? { participant } : {}),
@@ -146,8 +188,12 @@ class NotificationsService {
                 this.bus?.emit('groups.update', { groups: [{ id: from, restrict: child.tag === 'locked' }] });
             }
             else if (child.tag === 'ephemeral') {
-                const ephemeralDuration = (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(child, 'expiration'), 0);
-                this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration }] });
+                // Without an expiration attribute the stanza states no
+                // duration; reporting 0 would fabricate "ephemeral off".
+                const expiration = (0, iq_js_1.attrOf)(child, 'expiration');
+                if (expiration !== undefined) {
+                    this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: (0, iq_js_1.sanitizeInt)(expiration, 0) }] });
+                }
             }
             else if (child.tag === 'not_ephemeral') {
                 this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0 }] });
@@ -161,19 +207,21 @@ class NotificationsService {
                 }
             }
             else if (child.tag === 'membership_approval_mode') {
+                // Without a group_join state the stanza states no mode;
+                // defaulting to true would fabricate a setting change.
                 const state = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(child, 'group_join'), 'state');
-                this.bus?.emit('groups.update', {
-                    groups: [{ id: from, joinApprovalMode: state !== undefined ? state === 'on' : true }]
-                });
+                if (state !== undefined) {
+                    this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on' }] });
+                }
             }
             else if (child.tag === 'member_tag') {
-                const participant = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(child, 'participant'), 'jid') ?? (0, iq_js_1.attrOf)(child, 'jid');
+                const participant = (0, iq_js_1.participantIdOf)((0, iq_js_1.childOf)(child, 'participant')) ?? (0, iq_js_1.participantIdOf)(child);
                 this.bus?.emit('group.member-tag.update', {
                     id: from,
                     ...(participant ? { participant } : {})
                 });
             }
-            // Any other child (including invite/create, which carry no
+            // Any other child (including invite, which carries no
             // field in the existing group update shape) is ignored; the
             // stanza is still acked.
         }

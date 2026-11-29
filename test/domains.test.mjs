@@ -510,11 +510,17 @@ test('media: upload then download round-trips through a fake fetch; a corrupted 
 	const fakeFetch = async (url, init) => {
 		if (init.method === 'POST') {
 			stored = new Uint8Array(init.body)
+			// HB-638: the upload path reads the body bounded and
+			// JSON.parses it, so the fake must carry the JSON bytes
+			// through arrayBuffer like a real Response.
+			const body = new TextEncoder().encode(
+				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' })
+			)
 			return {
 				ok: true,
 				status: 200,
-				json: async () => ({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' }),
-				arrayBuffer: async () => new ArrayBuffer(0)
+				json: async () => JSON.parse(new TextDecoder().decode(body)),
+				arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
 			}
 		}
 
@@ -579,11 +585,17 @@ test('fix: downloadMedia refuses non-https urls and foreign hosts before fetchin
 		requestedUrls.push(url)
 		if (init.method === 'POST') {
 			stored = new Uint8Array(init.body)
+			// HB-638: the upload path reads the body bounded and
+			// JSON.parses it, so the fake must carry the JSON bytes
+			// through arrayBuffer like a real Response.
+			const body = new TextEncoder().encode(
+				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc' })
+			)
 			return {
 				ok: true,
 				status: 200,
-				json: async () => ({ direct_path: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc' }),
-				arrayBuffer: async () => new ArrayBuffer(0)
+				json: async () => JSON.parse(new TextDecoder().decode(body)),
+				arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
 			}
 		}
 

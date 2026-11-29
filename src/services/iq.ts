@@ -59,6 +59,33 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
 	return undefined
 }
 
+/**
+ * Resolve the participant id carried by a wire node: the `jid`
+ * attribute wins, then `phone_number` normalised to a phone JID (a
+ * bare digit string is not routable, so it never leaks downstream as
+ * an id), then `lid`. Absent all three, the node names no participant.
+ */
+export const participantIdOf = (node: BinaryNode | undefined): string | undefined => {
+	const jid = attrOf(node, 'jid')
+	if (jid) {
+		return jid
+	}
+
+	const phoneNumber = attrOf(node, 'phone_number')
+	if (phoneNumber) {
+		if (phoneNumber.includes('@')) {
+			return phoneNumber
+		}
+
+		const digits = phoneNumber.replace(/\D/g, '')
+		if (digits.length > 0) {
+			return `${digits}@s.whatsapp.net`
+		}
+	}
+
+	return attrOf(node, 'lid')
+}
+
 /** Text payload of the first child with the given tag. */
 export const childText = (node: BinaryNode | undefined, tag: string): string | undefined => {
 	return textOf(childOf(node, tag))
@@ -193,6 +220,20 @@ export class IqClient {
 	 * errors, non-JSON body, missing data path — is a structured error.
 	 */
 	async queryMex<T>(variables: Record<string, unknown>, queryId: string, dataPath: string): Promise<T> {
+		// Serialise before the stanza is built: a circular structure or
+		// a BigInt leaf makes JSON.stringify throw a raw TypeError, so
+		// that failure is translated into a structured error here at
+		// the boundary instead of escaping to the caller (HB-595).
+		let body: string
+		try {
+			body = JSON.stringify({ variables })
+		} catch {
+			throw new KernelError('service/invalid-request', 'mex variables are not JSON-serialisable (circular structure or BigInt value)', {
+				dataPath,
+				queryId
+			})
+		}
+
 		const result = await this.port.query({
 			tag: 'iq',
 			attrs: { type: 'get', to: SERVER_JID, xmlns: 'w:mex' },
@@ -200,7 +241,7 @@ export class IqClient {
 				{
 					tag: 'query',
 					attrs: { query_id: queryId },
-					content: new TextEncoder().encode(JSON.stringify({ variables }))
+					content: new TextEncoder().encode(body)
 				}
 			]
 		})

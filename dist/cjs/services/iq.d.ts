@@ -13,6 +13,13 @@ export declare const childOf: (node: BinaryNode | undefined, tag: string) => Bin
 export declare const childrenNamed: (node: BinaryNode | undefined, tag: string) => BinaryNode[];
 /** Text payload of a node: string content, or UTF-8 decoded bytes. */
 export declare const textOf: (node: BinaryNode | undefined) => string | undefined;
+/**
+ * Resolve the participant id carried by a wire node: the `jid`
+ * attribute wins, then `phone_number` normalised to a phone JID (a
+ * bare digit string is not routable, so it never leaks downstream as
+ * an id), then `lid`. Absent all three, the node names no participant.
+ */
+export declare const participantIdOf: (node: BinaryNode | undefined) => string | undefined;
 /** Text payload of the first child with the given tag. */
 export declare const childText: (node: BinaryNode | undefined, tag: string) => string | undefined;
 /** A string attribute, or undefined when absent/not a string. */

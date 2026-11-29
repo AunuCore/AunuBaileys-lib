@@ -42,3 +42,10 @@ spec/wire-codec.md, spec/noise-session.md and
 spec/protocol-strings-audit.md. Facts are not code and carry no
 third-party copyright; the audit document lists every retained
 wire string with its protocol justification.
+
+Auth-state backends (src/store/auth-state.ts): the external-database
+backends (sqlite, mysql, postgres, mongo, redis) add no runtime
+dependency. The host injects a minimal driver client matching the
+interfaces declared in that module; the license of the host's chosen
+driver is the host's responsibility. The single-file backend uses
+only the Node.js standard library.

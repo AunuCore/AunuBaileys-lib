@@ -1,0 +1,341 @@
+// Modern message constructors (catalog fragment
+// spec/catalog-fragments/p2-constructors.md, family D-1481-D).
+//
+// Honesty rule, same as the rich primitive builder: the recon record
+// for this family records constructor NAMES only — no carrier field
+// number, no sub-message layout, no caps, no enum, no vector for any
+// of them, and the catalog plus this tree contain none of these
+// shapes. Encoding any of them would require inventing wire fields,
+// so none of them is encoded here.
+//
+// What this module does provide, per constructor, individually:
+//   1. a caller-facing descriptive input shape (this layer's own API
+//      design, NOT a wire claim), validated at the boundary with
+//      structured errors — bounded collections, sanitized numbers,
+//      complete message keys, exactly like the rest of the tree; and
+//   2. after validation passes, a structured DEFERRED refusal
+//      (code 'content/modern-constructor-deferred') naming that one
+//      constructor, so a caller can branch per constructor instead of
+//      hitting a silent stub or a fabricated message.
+// The registry below lets callers enumerate the deferred set without
+// calling a builder. A constructor leaves this module only when its
+// own wire shape becomes recorded (see the fragment's un-deferral
+// conditions); un-deferring one never un-defers another.
+
+import { KernelError } from '../kernel/errors.js'
+import type { MessageKeyInput } from './message-proto.js'
+
+// ---- errors and bounds ------------------------------------------------------
+
+const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`content/${code}`, message, context)
+}
+
+/** The one reason shared by every constructor in this family: recorded verbatim in the catalog fragment. */
+export const MODERN_CONSTRUCTOR_DEFERRED_REASON =
+	'wire shape not recorded in recon-1481 (family D-1481-D); encoding would require inventing wire fields'
+
+/** Bounded collections (invariant A): every caller-built list in this module carries the same explicit cap as the other content builders. */
+export const MAX_MODERN_LIST_ENTRIES = 64
+
+const MAX_MODERN_TEXT_LENGTH = 65536
+
+// ---- deferred registry --------------------------------------------------------
+
+export type ModernConstructorKind =
+	| 'question'
+	| 'comment'
+	| 'poll-add-option'
+	| 'event-invite'
+	| 'scheduled-call'
+	| 'status-mention'
+	| 'question-answer'
+	| 'addYours'
+	| 'audience'
+	| 'metadata'
+
+export interface DeferredModernConstructor {
+	kind: ModernConstructorKind
+	status: 'deferred'
+	reason: string
+}
+
+const MODERN_CONSTRUCTOR_KINDS: readonly ModernConstructorKind[] = [
+	'question',
+	'comment',
+	'poll-add-option',
+	'event-invite',
+	'scheduled-call',
+	'status-mention',
+	'question-answer',
+	'addYours',
+	'audience',
+	'metadata'
+]
+
+/** Every deferred constructor in this family, one entry per constructor — never lumped into a single family-wide entry. */
+export const listDeferredModernConstructors = (): DeferredModernConstructor[] =>
+	MODERN_CONSTRUCTOR_KINDS.map((kind) => ({ kind, status: 'deferred', reason: MODERN_CONSTRUCTOR_DEFERRED_REASON }))
+
+export const isDeferredModernConstructor = (kind: string): boolean =>
+	(MODERN_CONSTRUCTOR_KINDS as readonly string[]).includes(kind)
+
+const deferred = (kind: ModernConstructorKind): never => {
+	return fail(
+		'modern-constructor-deferred',
+		`the "${kind}" constructor is deferred: ${MODERN_CONSTRUCTOR_DEFERRED_REASON}`,
+		{ constructor: kind, reason: MODERN_CONSTRUCTOR_DEFERRED_REASON }
+	)
+}
+
+// ---- input guards ---------------------------------------------------------------
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const reqRecord = (value: unknown, kind: ModernConstructorKind, what: string): Record<string, unknown> => {
+	if (!isRecord(value)) {
+		fail('modern-invalid-input', `${what} must be an object`, { constructor: kind, what })
+	}
+
+	return value as Record<string, unknown>
+}
+
+const reqText = (value: unknown, kind: ModernConstructorKind, what: string): string => {
+	if (typeof value !== 'string' || (value as string).length === 0) {
+		fail('modern-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what })
+	}
+
+	if ((value as string).length > MAX_MODERN_TEXT_LENGTH) {
+		fail('modern-invalid-input', `${what} exceeds the ${MAX_MODERN_TEXT_LENGTH}-character cap`, {
+			constructor: kind,
+			what,
+			length: (value as string).length
+		})
+	}
+
+	return value as string
+}
+
+const optText = (value: unknown, kind: ModernConstructorKind, what: string): void => {
+	if (value === undefined) {
+		return
+	}
+
+	reqText(value, kind, what)
+}
+
+const reqStringList = (value: unknown, kind: ModernConstructorKind, what: string): string[] => {
+	if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MODERN_LIST_ENTRIES) {
+		fail('modern-invalid-input', `${what} must be an array of 1..${MAX_MODERN_LIST_ENTRIES} entries`, { constructor: kind, what })
+	}
+
+	for (const entry of value as unknown[]) {
+		if (typeof entry !== 'string' || (entry as string).length === 0) {
+			fail('modern-invalid-input', `${what} entries must be non-empty strings`, { constructor: kind, what })
+		}
+	}
+
+	return [...(value as string[])]
+}
+
+const optStringList = (value: unknown, kind: ModernConstructorKind, what: string): void => {
+	if (value === undefined) {
+		return
+	}
+
+	reqStringList(value, kind, what)
+}
+
+/** Wire-adjacent numbers are sanitized at the boundary: finite and inside an explicit range, never a bare typeof check. */
+const reqPositiveTime = (value: unknown, kind: ModernConstructorKind, what: string): number => {
+	if (typeof value !== 'number' || !Number.isFinite(value) || (value as number) <= 0) {
+		fail('modern-invalid-input', `${what} must be a finite positive number`, { constructor: kind, what })
+	}
+
+	return Math.trunc(value as number)
+}
+
+/** Message keys are validated with the same completeness rule the shared encoder applies (non-empty chat and id). */
+const reqMessageKey = (value: unknown, kind: ModernConstructorKind, what: string): MessageKeyInput => {
+	const record = reqRecord(value, kind, what)
+	const chat = record['chat']
+	const id = record['id']
+	if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
+		fail('modern-invalid-input', `${what} needs a complete key: non-empty chat and id strings`, { constructor: kind, what })
+	}
+
+	const key: MessageKeyInput = { chat: chat as string, id: id as string }
+	if (record['fromMe'] !== undefined) {
+		if (typeof record['fromMe'] !== 'boolean') {
+			fail('modern-invalid-input', `${what}.fromMe must be a boolean when present`, { constructor: kind, what })
+		}
+
+		key.fromMe = record['fromMe'] as boolean
+	}
+
+	if (record['participant'] !== undefined) {
+		if (typeof record['participant'] !== 'string') {
+			fail('modern-invalid-input', `${what}.participant must be a string when present`, { constructor: kind, what })
+		}
+
+		key.participant = record['participant'] as string
+	}
+
+	return key
+}
+
+// ---- per-constructor descriptive inputs -----------------------------------------
+// These shapes describe what a caller would supply; they are this
+// layer's own API design for validation purposes and claim nothing
+// about any wire layout.
+
+export interface QuestionInput {
+	text: string
+	options?: string[]
+}
+
+export interface CommentInput {
+	text: string
+	targetId?: string
+}
+
+export interface PollAddOptionInput {
+	pollKey: MessageKeyInput
+	options: string[]
+}
+
+export interface EventInviteInput {
+	eventName: string
+	invitees?: string[]
+}
+
+export interface ScheduledCallInput {
+	startTime: number
+	mode?: 'create' | 'edit'
+	callId?: string
+	title?: string
+}
+
+export interface StatusMentionInput {
+	mentions: string[]
+	text?: string
+}
+
+export interface QuestionAnswerInput {
+	answer: string
+}
+
+export interface StatusAddYoursInput {
+	prompt: string
+}
+
+export interface StatusAudienceInput {
+	participants: string[]
+}
+
+export interface StatusMetadataInput {
+	entries: Record<string, string>
+}
+
+// ---- builders: validate, then deferred refusal, per constructor -----------------
+
+export const buildQuestionMessage = (input: QuestionInput): never => {
+	const kind: ModernConstructorKind = 'question'
+	const record = reqRecord(input, kind, 'question')
+	reqText(record['text'], kind, 'question.text')
+	optStringList(record['options'], kind, 'question.options')
+	return deferred(kind)
+}
+
+export const buildCommentMessage = (input: CommentInput): never => {
+	const kind: ModernConstructorKind = 'comment'
+	const record = reqRecord(input, kind, 'comment')
+	reqText(record['text'], kind, 'comment.text')
+	optText(record['targetId'], kind, 'comment.targetId')
+	return deferred(kind)
+}
+
+export const buildPollAddOptionMessage = (input: PollAddOptionInput): never => {
+	const kind: ModernConstructorKind = 'poll-add-option'
+	const record = reqRecord(input, kind, 'pollAddOption')
+	reqMessageKey(record['pollKey'], kind, 'pollAddOption.pollKey')
+	reqStringList(record['options'], kind, 'pollAddOption.options')
+	return deferred(kind)
+}
+
+export const buildEventInviteMessage = (input: EventInviteInput): never => {
+	const kind: ModernConstructorKind = 'event-invite'
+	const record = reqRecord(input, kind, 'eventInvite')
+	reqText(record['eventName'], kind, 'eventInvite.eventName')
+	optStringList(record['invitees'], kind, 'eventInvite.invitees')
+	return deferred(kind)
+}
+
+export const buildScheduledCallMessage = (input: ScheduledCallInput): never => {
+	const kind: ModernConstructorKind = 'scheduled-call'
+	const record = reqRecord(input, kind, 'scheduledCall')
+	reqPositiveTime(record['startTime'], kind, 'scheduledCall.startTime')
+	const mode = record['mode']
+	if (mode !== undefined && mode !== 'create' && mode !== 'edit') {
+		fail('modern-invalid-input', 'scheduledCall.mode must be "create" or "edit" when present', { constructor: kind, what: 'scheduledCall.mode' })
+	}
+
+	if (mode === 'edit') {
+		reqText(record['callId'], kind, 'scheduledCall.callId')
+	} else {
+		optText(record['callId'], kind, 'scheduledCall.callId')
+	}
+
+	optText(record['title'], kind, 'scheduledCall.title')
+	return deferred(kind)
+}
+
+export const buildStatusMentionMessage = (input: StatusMentionInput): never => {
+	const kind: ModernConstructorKind = 'status-mention'
+	const record = reqRecord(input, kind, 'statusMention')
+	reqStringList(record['mentions'], kind, 'statusMention.mentions')
+	optText(record['text'], kind, 'statusMention.text')
+	return deferred(kind)
+}
+
+export const buildStatusQuestionAnswerMessage = (input: QuestionAnswerInput): never => {
+	const kind: ModernConstructorKind = 'question-answer'
+	const record = reqRecord(input, kind, 'questionAnswer')
+	reqText(record['answer'], kind, 'questionAnswer.answer')
+	return deferred(kind)
+}
+
+export const buildStatusAddYoursMessage = (input: StatusAddYoursInput): never => {
+	const kind: ModernConstructorKind = 'addYours'
+	const record = reqRecord(input, kind, 'addYours')
+	reqText(record['prompt'], kind, 'addYours.prompt')
+	return deferred(kind)
+}
+
+export const buildStatusAudienceMetadata = (input: StatusAudienceInput): never => {
+	const kind: ModernConstructorKind = 'audience'
+	const record = reqRecord(input, kind, 'audience')
+	reqStringList(record['participants'], kind, 'audience.participants')
+	return deferred(kind)
+}
+
+export const buildStatusMetadata = (input: StatusMetadataInput): never => {
+	const kind: ModernConstructorKind = 'metadata'
+	const record = reqRecord(input, kind, 'metadata')
+	const entries = reqRecord(record['entries'], kind, 'metadata.entries')
+	const keys = Object.keys(entries)
+	if (keys.length === 0 || keys.length > MAX_MODERN_LIST_ENTRIES) {
+		fail('modern-invalid-input', `metadata.entries must carry 1..${MAX_MODERN_LIST_ENTRIES} entries`, { constructor: kind, what: 'metadata.entries' })
+	}
+
+	for (const key of keys) {
+		if (key.length === 0) {
+			fail('modern-invalid-input', 'metadata.entries keys must be non-empty strings', { constructor: kind, what: 'metadata.entries' })
+		}
+
+		reqText(entries[key], kind, `metadata.entries.${key}`)
+	}
+
+	return deferred(kind)
+}

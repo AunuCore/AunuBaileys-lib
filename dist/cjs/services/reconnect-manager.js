@@ -1,0 +1,346 @@
+"use strict";
+// Reconnect manager (D-1487-D) — LOCAL surface.
+//
+// Recorded facts this module implements (spec fragment
+// spec/catalog-fragments/p2-runtime.md, entry D, written before this
+// code; sourced from the recorded surface description):
+// - the factory shape is createReconnectManager({ connect, onSocket,
+//   versionProvider, onGiveUp });
+// - connect is called with { version } when a version is known;
+// - the wait between attempts is 1 s, 2 s, 4 s, ... capped at 30 s;
+// - a logged-out session is never reconnected;
+// - two sockets never run at once.
+//
+// NOT recorded, and therefore NOT invented here: the close code or
+// reason string that marks a logged-out session (this tree records
+// none). The manager therefore takes the logout signal through a
+// caller predicate port (`isLoggedOutClose`); without the predicate,
+// every unexpected close is reconnected and the recorded "never
+// reconnect a logged-out session" rule is the caller's to wire.
+//
+// The socket is a port (this tree's own contract): anything with an
+// event subscription for 'close' / 'connection', a connect() and an
+// optional end(). The tree's Client satisfies it structurally.
+//
+// All state lives in the manager instance (no module singleton).
+// Every timer is owned by the instance and cancelled by dispose();
+// dispose() returns the manager to zero subscriptions and zero
+// pending waits. Malformed options fail with structured KernelErrors
+// whose code starts with 'runtime/'.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.createReconnectManager = exports.RECONNECT_MAX_DELAY_MS = exports.RECONNECT_BASE_DELAY_MS = void 0;
+const index_js_1 = require("../kernel/transport/index.js");
+const errors_js_1 = require("../kernel/errors.js");
+const fail = (code, message, context) => {
+    throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
+};
+/** Recorded backoff shape: 1 s base, doubling, 30 s cap. */
+exports.RECONNECT_BASE_DELAY_MS = 1_000;
+exports.RECONNECT_MAX_DELAY_MS = 30_000;
+const MAX_TIMER_MS = 2_147_483_647;
+const sanitizeAttempts = (value) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+        fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: String(value) });
+    }
+    return value;
+};
+const sanitizeVersion = (value) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+        return undefined;
+    }
+    for (const part of value) {
+        if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 0) {
+            return undefined;
+        }
+    }
+    return [...value];
+};
+class ReconnectManagerImpl {
+    options;
+    maxAttempts;
+    socket;
+    unsubscribes = [];
+    started = false;
+    disposed = false;
+    gaveUp = false;
+    attemptCount = 0;
+    generation = 0;
+    cancelWait;
+    /** Resolved by dispose(); wakes a loop parked on a connected socket so the loop promise settles instead of outliving the manager. */
+    disposedSignal;
+    resolveDisposed = () => { };
+    /** Settles the promise start() awaits: the first successful connect, or the loop ending before one. */
+    settleFirst;
+    constructor(options) {
+        if (!options || typeof options !== 'object' || typeof options.connect !== 'function') {
+            fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function');
+        }
+        this.options = options;
+        this.maxAttempts = sanitizeAttempts(options.maxAttempts);
+        this.disposedSignal = new Promise((resolve) => {
+            this.resolveDisposed = resolve;
+        });
+    }
+    get attempts() {
+        return this.attemptCount;
+    }
+    get running() {
+        return this.started && !this.disposed && !this.gaveUp;
+    }
+    async start() {
+        if (this.disposed) {
+            fail('reconnect-disposed', 'a disposed reconnect manager cannot be started');
+        }
+        if (this.started) {
+            fail('reconnect-already-started', 'this reconnect manager is already started; two sockets never run at once');
+        }
+        this.started = true;
+        const first = new Promise((resolve) => {
+            this.settleFirst = resolve;
+        });
+        // The loop is the single owner of the retry chain and never
+        // rejects (runLoop guards its own body); start() settles when
+        // the first attempt connects or the loop ends before one.
+        void this.runLoop();
+        await first;
+    }
+    async dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.generation += 1;
+        this.resolveDisposed();
+        this.cancelWait?.();
+        this.cancelWait = undefined;
+        this.teardownSocket();
+    }
+    /**
+     * The one retry driver: an iterative loop, not a recursive chain
+     * of awaits (HB-635 — a recursive scheduleRetry retained one async
+     * frame plus the torn-down socket per failed cycle, growing
+     * without bound). Each iteration runs one connect cycle, decides
+     * its single outcome, waits the recorded backoff once, and
+     * iterates. Nothing outside this loop ever schedules an attempt,
+     * so parallel chains cannot exist (HB-617).
+     */
+    async runLoop() {
+        try {
+            while (this.running) {
+                const outcome = await this.attemptOnce();
+                if (outcome.kind === 'stopped' || !this.running) {
+                    return;
+                }
+                if (outcome.kind === 'connected') {
+                    const info = outcome.closeInfo;
+                    if (info?.unexpected === false) {
+                        // A deliberate close is not a reconnect trigger:
+                        // the loop ends, the manager stays started.
+                        return;
+                    }
+                    if (this.options.isLoggedOutClose !== undefined && this.safeIsLoggedOut(info)) {
+                        this.giveUp(info?.code);
+                        return;
+                    }
+                    if (!(await this.backoffOrGiveUp(info?.code))) {
+                        return;
+                    }
+                }
+                else {
+                    // A close that accompanied the failed attempt may
+                    // still carry the logout signal: a logged-out
+                    // session is never reconnected, whichever surface
+                    // reported the failure first.
+                    if (outcome.closeInfo !== undefined &&
+                        this.options.isLoggedOutClose !== undefined &&
+                        this.safeIsLoggedOut(outcome.closeInfo)) {
+                        this.giveUp(outcome.closeInfo?.code);
+                        return;
+                    }
+                    if (!(await this.backoffOrGiveUp(undefined))) {
+                        return;
+                    }
+                }
+            }
+        }
+        catch {
+            // The loop owns the chain: an unexpected failure inside a
+            // cycle (e.g. a rejecting injected sleep) ends the loop
+            // instead of escaping as an orphan rejection — start() may
+            // already have settled, and dispose() stays a clean no-op.
+        }
+        finally {
+            this.settleFirst?.();
+            this.settleFirst = undefined;
+        }
+    }
+    /** One connect cycle: build, wire, connect, then (on success) wait out the socket's close as part of the same cycle. */
+    async attemptOnce() {
+        const generation = this.generation;
+        this.attemptCount += 1;
+        let version;
+        if (this.options.versionProvider !== undefined) {
+            try {
+                version = sanitizeVersion(await this.options.versionProvider());
+            }
+            catch {
+                // A failed version fetch never blocks a connect attempt
+                // (the version-memory surface exists precisely so a
+                // failed fetch falls back to the remembered version,
+                // which the provider itself resolves).
+                version = undefined;
+            }
+        }
+        if (!this.running || generation !== this.generation) {
+            return { kind: 'stopped' };
+        }
+        let socket;
+        try {
+            socket = await this.options.connect(version !== undefined ? { version } : {});
+        }
+        catch {
+            return { kind: 'failed', closeInfo: undefined };
+        }
+        if (!this.running || generation !== this.generation) {
+            // Disposed or superseded while the factory was in flight:
+            // the fresh socket is ended, never left running alongside.
+            await this.endQuietly(socket);
+            return { kind: 'stopped' };
+        }
+        this.socket = socket;
+        // The close handler only RECORDS the first close of this cycle;
+        // it never schedules anything itself. The loop reads the record
+        // once the cycle settles, so a close racing a connect()
+        // rejection is folded into that cycle's single outcome.
+        let closeInfo;
+        let resolveClose = () => { };
+        const closed = new Promise((resolve) => {
+            resolveClose = resolve;
+        });
+        this.unsubscribes.push(socket.events.on('close', (info) => {
+            if (closeInfo === undefined) {
+                closeInfo = info;
+                resolveClose(info);
+            }
+        }));
+        try {
+            this.options.onSocket?.(socket);
+        }
+        catch {
+            // A host hook failure must not kill the connect cycle.
+        }
+        try {
+            await socket.connect();
+        }
+        catch {
+            if (this.socket === socket) {
+                this.teardownSocket();
+            }
+            return { kind: 'failed', closeInfo };
+        }
+        // The first successful connect settles start().
+        this.settleFirst?.();
+        if (closeInfo !== undefined) {
+            // The close landed before connect() resolved: it is this
+            // cycle's close, handled by the loop like any other.
+            this.teardownSocket();
+            return { kind: 'connected', closeInfo };
+        }
+        if (!this.running || generation !== this.generation) {
+            return { kind: 'stopped' };
+        }
+        const info = await Promise.race([closed, this.disposedSignal.then(() => undefined)]);
+        if (info === undefined || !this.running || generation !== this.generation) {
+            return { kind: 'stopped' };
+        }
+        this.teardownSocket();
+        return { kind: 'connected', closeInfo: info };
+    }
+    safeIsLoggedOut(info) {
+        try {
+            return this.options.isLoggedOutClose?.(info) === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * The single backoff decision after a finished cycle: give up when
+     * the attempt budget is spent (carrying the close code when the
+     * cycle ended in a close), otherwise wait the recorded backoff
+     * once. Returns false when the loop must stop — gave up, disposed,
+     * or superseded during the wait.
+     */
+    async backoffOrGiveUp(closeCode) {
+        if (!this.running) {
+            return false;
+        }
+        if (this.maxAttempts !== undefined && this.attemptCount >= this.maxAttempts) {
+            this.giveUp(closeCode);
+            return false;
+        }
+        const generation = this.generation;
+        const delay = Math.min((0, index_js_1.backoffDelay)(this.attemptCount - 1, { baseMs: exports.RECONNECT_BASE_DELAY_MS, factor: 2, maxMs: exports.RECONNECT_MAX_DELAY_MS }), MAX_TIMER_MS);
+        await this.wait(delay);
+        return this.running && generation === this.generation;
+    }
+    giveUp(code) {
+        if (this.gaveUp) {
+            return;
+        }
+        this.gaveUp = true;
+        this.teardownSocket();
+        try {
+            this.options.onGiveUp?.(code);
+        }
+        catch {
+            // Host hook failures are isolated.
+        }
+    }
+    wait(ms) {
+        if (this.options.sleep !== undefined) {
+            return this.options.sleep(ms);
+        }
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                this.cancelWait = undefined;
+                resolve();
+            }, ms);
+            this.cancelWait = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+        });
+    }
+    teardownSocket() {
+        const unsubscribes = this.unsubscribes;
+        this.unsubscribes = [];
+        for (const unsubscribe of unsubscribes) {
+            try {
+                unsubscribe();
+            }
+            catch {
+                // Unsubscribe failures are isolated.
+            }
+        }
+        this.socket = undefined;
+    }
+    async endQuietly(socket) {
+        try {
+            await socket.end?.();
+        }
+        catch {
+            // Ending a superseded socket is best-effort.
+        }
+    }
+}
+/** Create a reconnect manager over a caller-supplied socket factory (recorded surface, entry D). */
+const createReconnectManager = (options) => new ReconnectManagerImpl(options);
+exports.createReconnectManager = createReconnectManager;
+//# sourceMappingURL=reconnect-manager.js.map

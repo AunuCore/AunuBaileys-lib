@@ -24,7 +24,11 @@ const validateSecret = (secret) => {
 /**
  * The one shared builder. Biz-required kinds (and any kind under the
  * secure-meta label) always leave with a 32-byte messageSecret stamped;
- * other kinds are stamped only when the caller supplies a secret.
+ * other kinds are stamped only when the caller supplies a secret. The
+ * rich tag card (HB-604) is the one exception: its recorded envelope
+ * carries no <biz> node, so it is not biz-required, but it must never
+ * leave without a stamped secret either — the gap the recorded
+ * implementations of this card are known for.
  */
 export const buildOutgoing = (content, options = {}) => {
     const kind = contentKindOf(content);
@@ -33,7 +37,7 @@ export const buildOutgoing = (content, options = {}) => {
     if (secret !== undefined) {
         secret = validateSecret(secret);
     }
-    else if (requiresBiz) {
+    else if (requiresBiz || kind === 'richTagCard') {
         secret = new Uint8Array(randomBytes(32));
     }
     const protoBytes = buildMessageProto(content, {
@@ -72,6 +76,35 @@ export const relayOutgoing = (existingProtoBytes, options = {}) => {
         merged.secureMetaServiceLabel = options.secureMetaServiceLabel;
     }
     return buildOutgoing(parsed.content, merged);
+};
+/** Content kinds that carry a media message (the recorded D-1506-A spoiler scope: image/video/audio/document/sticker, ptv rides the video kind). */
+const MEDIA_CONTENT_KINDS = new Set(['image', 'video', 'audio', 'document', 'sticker']);
+/**
+ * Mark a media content value as spoiler (D-1506-A): returns a NEW
+ * content object whose media input carries `spoiler: true` — the
+ * object-level form of the recorded `contextInfo.isSpoiler` flag.
+ * Non-media kinds are refused structurally: the recorded flag lives
+ * on media messages only. The flag's byte encoding is PARTIAL (its
+ * context field number is recorded nowhere), so a marked value that
+ * reaches the byte builder is refused there by name rather than
+ * silently unmarked (see spec/content-catalog.md D-1506-A).
+ */
+export const withMediaSpoiler = (content) => {
+    const kind = contentKindOf(content);
+    if (!MEDIA_CONTENT_KINDS.has(kind)) {
+        throw new KernelError('content/not-media', `the spoiler flag applies to media content only, not "${kind}"`, { kind });
+    }
+    const inner = content[kind];
+    return { [kind]: { ...inner, spoiler: true } };
+};
+/** True when a media content value carries the spoiler mark (D-1506-A). */
+export const mediaSpoilerOf = (content) => {
+    const kind = contentKindOf(content);
+    if (!MEDIA_CONTENT_KINDS.has(kind)) {
+        return false;
+    }
+    const inner = content[kind];
+    return inner['spoiler'] === true;
 };
 /**
  * Addressing gate (pipeline spec Bagian 9): resolves the outbound address

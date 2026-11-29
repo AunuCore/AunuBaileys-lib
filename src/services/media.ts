@@ -72,6 +72,79 @@ const isAllowedMediaHost = (hostname: string): boolean => {
 	)
 }
 
+/**
+ * Parse a caller-supplied mediaHost into the hostname a fetch would
+ * actually reach. The raw value must be exactly one hostname: any URL
+ * metacharacter in it ('#', '?', '/', '\\', '@', a port, whitespace)
+ * makes the parsed hostname diverge from the input or leaves extra
+ * URL structure behind, and such a value is rejected instead of being
+ * suffix-checked as a string and then interpolated verbatim — the
+ * string 'evil.example.test#@mmg.whatsapp.net' ends in an allowlisted
+ * suffix, but a fetch would reach 'evil.example.test' (HB-522
+ * addendum). Callers check the returned hostname against the
+ * allowlist, never the raw input.
+ */
+const parseMediaHost = (raw: unknown): string => {
+	if (typeof raw !== 'string' || raw.length === 0) {
+		throw new KernelError('service/invalid-request', 'downloadMedia requires a media host that is a plain hostname', {})
+	}
+
+	let parsed: URL
+	try {
+		parsed = new URL(`https://${raw}`)
+	} catch {
+		throw new KernelError('service/invalid-request', 'downloadMedia requires a media host that is a plain hostname', {
+			host: raw
+		})
+	}
+
+	if (
+		parsed.hostname !== raw.toLowerCase() ||
+		parsed.username.length > 0 ||
+		parsed.password.length > 0 ||
+		parsed.port.length > 0 ||
+		parsed.search.length > 0 ||
+		parsed.hash.length > 0 ||
+		parsed.pathname !== '/'
+	) {
+		throw new KernelError('service/invalid-request', 'downloadMedia refuses a media host carrying URL metacharacters', {
+			host: raw
+		})
+	}
+
+	return parsed.hostname
+}
+
+/** A hostname that survives the plain-hostname parse, else undefined. */
+const plainHostnameOrUndefined = (raw: unknown): string | undefined => {
+	try {
+		return parseMediaHost(raw)
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * The upload media key: a caller-supplied key is used only when it is
+ * really 32 BYTES. A length-32 non-byte value (a string from an
+ * untyped host) must not pass this gate: `new Uint8Array(<string>)`
+ * builds a ZERO-length array, so the upload would be encrypted under
+ * an empty, publicly derivable key and the returned key could never
+ * decrypt it (SCAN-G1). A malformed supplied key is rejected with the
+ * same error downloadMedia uses, never silently replaced.
+ */
+const resolveUploadMediaKey = (provided: Uint8Array | undefined): Uint8Array => {
+	if (provided === undefined) {
+		return new Uint8Array(randomBytes(32))
+	}
+
+	if (!(provided instanceof Uint8Array) || provided.length !== 32) {
+		throw new KernelError('service/invalid-request', 'uploadMedia requires a 32-byte media key', {})
+	}
+
+	return new Uint8Array(provided)
+}
+
 export interface MediaFetchResponse {
 	ok: boolean
 	status: number
@@ -103,6 +176,15 @@ const DEFAULT_MEDIA_TIMEOUT_MS = 120_000
  * bounding the total work — and the tried set — per call.
  */
 const MAX_UPLOAD_ATTEMPTS = 8
+/**
+ * Cap for an upload response body (HB-638). The reply is a small JSON
+ * document carrying direct_path / url — never media — so 1 MiB is
+ * generous. Without it the response was parsed with response.json(),
+ * which reads the whole body unbounded: a compromised upload host (or
+ * a malicious customUploadHosts entry) could grow the heap at will
+ * while the download side of this same file already enforced a cap.
+ */
+const MAX_UPLOAD_RESPONSE_BYTES = 1 * 1024 * 1024
 /** Download failover shares the upload attempt budget (HB-538 / HB-552): the same handful-of-hosts reasoning applies in both directions. */
 const MAX_DOWNLOAD_ATTEMPTS = 8
 /** Largest delay a 32-bit timer accepts; larger values overflow and fire immediately. */
@@ -137,14 +219,24 @@ const sanitizeCustomUploadHosts = (value: string[] | undefined): string[] => {
 	return hosts
 }
 
-/** Hostnames of a media connection in advertised order, deduplicated, empties dropped. */
+/**
+ * Hostnames of a media connection in advertised order, deduplicated.
+ * Connection hostnames arrive over the wire, so each one must survive
+ * the plain-hostname parse before it may be interpolated into a fetch
+ * URL: a value carrying URL metacharacters (`@`, `#`, `:port/path`)
+ * would steer the fetch — and the connection auth sent with an
+ * upload — to a different host than the one advertised (SCAN-X2, the
+ * rule HB-522's addendum set for caller-supplied hosts). Entries that
+ * fail the parse are dropped, never fetched.
+ */
 const dedupHostnames = (conn: MediaConnInfo | undefined): string[] => {
 	const seen = new Set<string>()
 	const hostnames: string[] = []
 	for (const entry of conn?.hosts ?? []) {
-		if (entry.hostname.length > 0 && !seen.has(entry.hostname)) {
-			seen.add(entry.hostname)
-			hostnames.push(entry.hostname)
+		const hostname = plainHostnameOrUndefined(entry.hostname)
+		if (hostname !== undefined && !seen.has(hostname)) {
+			seen.add(hostname)
+			hostnames.push(hostname)
 		}
 	}
 
@@ -416,12 +508,19 @@ export class MediaService implements DomainService {
 		})
 	}
 
-	/** Upload hosts in attempt order: caller-supplied hosts first, then the server-advertised ones, deduplicated. */
+	/**
+	 * Upload hosts in attempt order: caller-supplied hosts first, then
+	 * the server-advertised ones, deduplicated. Every candidate must
+	 * survive the plain-hostname parse (SCAN-X2): the upload URL
+	 * carries the connection auth, so a hostname with URL
+	 * metacharacters would leak it to an unintended host.
+	 */
 	private uploadHostnames(conn: MediaConnInfo): string[] {
 		const seen = new Set<string>()
 		const hostnames: string[] = []
-		for (const hostname of [...this.customUploadHosts, ...conn.hosts.map((entry) => entry.hostname)]) {
-			if (!seen.has(hostname)) {
+		for (const raw of [...this.customUploadHosts, ...conn.hosts.map((entry) => entry.hostname)]) {
+			const hostname = plainHostnameOrUndefined(raw)
+			if (hostname !== undefined && !seen.has(hostname)) {
 				seen.add(hostname)
 				hostnames.push(hostname)
 			}
@@ -476,7 +575,7 @@ export class MediaService implements DomainService {
 	 * advertised limit and are never size-skipped.
 	 */
 	private uploadLimitFor(conn: MediaConnInfo, hostname: string): number | undefined {
-		const advertised = conn.hosts.find((entry) => entry.hostname === hostname)?.maxContentLengthBytes
+		const advertised = conn.hosts.find((entry) => plainHostnameOrUndefined(entry.hostname) === hostname)?.maxContentLengthBytes
 		return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined
 	}
 
@@ -489,14 +588,20 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {})
 		}
 
-		const path = MEDIA_PATH[options.mediaType]
+		// Own-key lookup only, matching the download path's HKDF_INFO
+		// guard: a plain record lookup would resolve prototype-inherited
+		// names ('toString', 'constructor', '__proto__', ...) to truthy
+		// values and bypass the unsupported rejection below (HB-592).
+		const path = Object.prototype.hasOwnProperty.call(MEDIA_PATH, options.mediaType)
+			? MEDIA_PATH[options.mediaType]
+			: undefined
 		if (!path) {
 			throw new KernelError('service/unsupported', `media type "${options.mediaType}" has no recorded upload path`, {
 				mediaType: options.mediaType
 			})
 		}
 
-		const mediaKey = options.mediaKey && options.mediaKey.length === 32 ? new Uint8Array(options.mediaKey) : new Uint8Array(randomBytes(32))
+		const mediaKey = resolveUploadMediaKey(options.mediaKey)
 		const keys = deriveMediaKeys(mediaKey, options.mediaType)
 		const encBytes = encryptMedia(bytes, keys)
 		const fileSha256 = new Uint8Array(createHash('sha256').update(bytes).digest())
@@ -560,12 +665,21 @@ export class MediaService implements DomainService {
 
 					let payload: unknown
 					try {
-						payload = await this.bodyWithTimeout(timed.signal, () => response.json())
+						// The response body is read through the same
+						// bounded reader as downloads (HB-638): a
+						// small cap, then JSON.parse — never an
+						// unbounded response.json().
+						const bodyBytes = await this.readBoundedBody(response, timed.signal, MAX_UPLOAD_RESPONSE_BYTES, 'media upload response')
+						payload = JSON.parse(new TextDecoder().decode(bodyBytes))
 					} catch (error) {
-						// A body-phase timeout keeps its own code; only
-						// a genuinely malformed body becomes
+						// A body-phase timeout and an oversize body
+						// keep their own codes; only a genuinely
+						// malformed body becomes
 						// 'service/invalid-response'.
-						if (error instanceof KernelError && error.code === 'service/media-timeout') {
+						if (
+							error instanceof KernelError &&
+							(error.code === 'service/media-timeout' || error.code === 'service/media-too-large')
+						) {
 							throw error
 						}
 
@@ -592,6 +706,16 @@ export class MediaService implements DomainService {
 					timed.finish()
 				}
 			} catch (error) {
+				// An oversize upload response is a property of the
+				// response, not a transient host failure — it
+				// propagates immediately, the same discipline the
+				// download side applies to an oversize blob (HB-552),
+				// instead of being retried and finally masked as
+				// 'service/upload-failed'.
+				if (error instanceof KernelError && error.code === 'service/media-too-large') {
+					throw error
+				}
+
 				lastError = error
 				// No refresh once the attempt budget is spent: no further
 				// attempt would consume the fresh connection.
@@ -627,7 +751,7 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {})
 		}
 
-		if (!request.mediaKey || request.mediaKey.length !== 32) {
+		if (!(request.mediaKey instanceof Uint8Array) || request.mediaKey.length !== 32) {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {})
 		}
 
@@ -751,9 +875,12 @@ export class MediaService implements DomainService {
 	 * Resolve the fetch URL for a download request. Both inputs are
 	 * peer-controlled, so neither is trusted verbatim: the url path
 	 * must be https on an allowlisted host, and a caller-supplied
-	 * mediaHost that fails the allowlist falls back to the default
-	 * host instead of being fetched. The cached connection host comes
-	 * from the server, so it is trusted as-is.
+	 * mediaHost is parsed as a bare hostname first (metacharacters are
+	 * a structured rejection); a plain host that fails the allowlist
+	 * falls back to the default host instead of being fetched. The
+	 * cached connection host comes from the server too, so it goes
+	 * through the same plain-hostname parse and falls back to the
+	 * default host when it carries metacharacters (SCAN-X2).
 	 */
 	private resolveDownloadUrl(request: DownloadRequest): string {
 		if (request.directPath) {
@@ -765,12 +892,13 @@ export class MediaService implements DomainService {
 				)
 			}
 
-			const host =
-				request.mediaHost !== undefined
-					? isAllowedMediaHost(request.mediaHost)
-						? request.mediaHost
-						: DEFAULT_MEDIA_HOST
-					: (this.cachedConn?.hosts[0]?.hostname ?? DEFAULT_MEDIA_HOST)
+			let host: string
+			if (request.mediaHost !== undefined) {
+				const parsedHost = parseMediaHost(request.mediaHost)
+				host = isAllowedMediaHost(parsedHost) ? parsedHost : DEFAULT_MEDIA_HOST
+			} else {
+				host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? DEFAULT_MEDIA_HOST
+			}
 			return `https://${host}${request.directPath}`
 		}
 
@@ -811,14 +939,20 @@ export class MediaService implements DomainService {
 	}
 
 	/**
-	 * Read a download body without letting it grow past the cap. A
+	 * Read a response body without letting it grow past the cap. A
 	 * streaming body is consumed chunk by chunk and aborted the moment
 	 * the cap is crossed; without a stream the whole buffer is checked
 	 * after the fact (the fallback only serves fetch implementations
-	 * that cannot stream).
+	 * that cannot stream). Defaults serve downloads; callers with a
+	 * smaller body (the upload response, HB-638) pass their own limit
+	 * and label.
 	 */
-	private async readBoundedBody(response: MediaFetchResponse, signal: AbortSignal): Promise<Uint8Array> {
-		const limit = this.downloadLimitBytes()
+	private async readBoundedBody(
+		response: MediaFetchResponse,
+		signal: AbortSignal,
+		limit = this.downloadLimitBytes(),
+		label = 'media download'
+	): Promise<Uint8Array> {
 		const body = response.body
 		if (body && typeof body.getReader === 'function') {
 			const reader = body.getReader()
@@ -837,7 +971,7 @@ export class MediaService implements DomainService {
 					if (value) {
 						total += value.byteLength
 						if (total > limit) {
-							throw new KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit })
+							throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit })
 						}
 
 						chunks.push(new Uint8Array(value))
@@ -863,7 +997,7 @@ export class MediaService implements DomainService {
 
 		const buffered = new Uint8Array(await this.bodyWithTimeout(signal, () => response.arrayBuffer()))
 		if (buffered.byteLength > limit) {
-			throw new KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit })
+			throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit })
 		}
 
 		return buffered

@@ -3,9 +3,22 @@
 //
 // Locked invariants implemented here:
 // - Receive order (Bagian 3): decrypt -> identity normalisation -> dedup
-//   -> store commit -> receipt -> announce. A receipt is never sent for a
-//   message that was not committed; a decrypt failure produces a
-//   structured event and stops, with no receipt and no store write.
+//   -> store commit -> receipt -> announce. A DELIVERY receipt is never
+//   sent for a message that was not committed; a decrypt failure
+//   produces a structured event and stops, with no store write. One
+//   bounded pre-check runs before decryption (HB-621 + HB-627): when
+//   the stanza's id is already committed under any linked address
+//   form, decryption is skipped entirely and the stanza takes the
+//   dedup branch (delivery receipt re-sent, no failure counting) —
+//   the signal layer consumes one-time key material on the first
+//   decrypt, so re-decrypting a redelivery can only fail and would
+//   strike the failure counter against a healthy session. The locked
+//   order above still governs every genuinely new message. One
+//   bounded exception, and it is not a delivery receipt: when a 1:1
+//   peer's consecutive decrypt failures reach the escalation threshold,
+//   the service rebuilds that peer's session (resetPeer) and then sends
+//   a retry receipt for the crossing message — a re-send REQUEST that
+//   acknowledges nothing (O-1470-A facet a; spec Bagian 3 + Bagian 7).
 // - Dedup keys are namespaced `chat|sender|direction|id` (Bagian 5).
 // - Sends are serialised per chat by a lock with a 30 s bound (Bagian 6);
 //   the bound applies to the WAIT and to the HOLD: a waiter that
@@ -18,14 +31,16 @@
 //   tracked send, that means after its promise resolves (the frame is
 //   flushed); a failed send commits nothing and flows into the bounded
 //   retry / dead-letter path instead of being recorded as sent.
-// - Retries are bounded (3 attempts, exponential backoff through an
-//   injectable sleep) and exhausted/permanent failures land in an
+// - Retries are bounded (5 attempts, exponential backoff from 1 s
+//   with factor 2 capped at 30 s, through an injectable sleep — the
+//   spec Bagian 7 budget) and exhausted/permanent failures land in an
 //   observable bounded dead-letter list (Bagian 7).
 import { randomBytes } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError, SessionError, SignalError, TransportError } from '../kernel/errors.js';
 import { BoundedMap } from '../store/bounded-map.js';
-import { assertAddressable, buildOutgoing } from './content.js';
+import { assertAddressable, BIZ_REQUIRED_KINDS, buildOutgoing } from './content.js';
+import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js';
 import { parseMsmsgBotMessage } from './meta-ai.js';
 import { buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
 const MAX_CHATS_IN_STORE = 1_000;
@@ -53,12 +68,27 @@ export class MemoryMessageStore {
 }
 const DEDUP_LIMIT = 10_000;
 const DEAD_LETTER_LIMIT = 500;
-const MAX_SEND_ATTEMPTS = 3;
+/** Send retry budget (spec Bagian 7): 5 attempts, exponential backoff from 1 s, factor 2, capped at 30 s. */
+const MAX_SEND_ATTEMPTS = 5;
+const SEND_BACKOFF_BASE_MS = 1_000;
+const SEND_BACKOFF_CAP_MS = 30_000;
 const LOCK_DEFAULT_TIMEOUT_MS = 30_000;
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
 /** Consecutive decrypt failures from one peer that trigger the session-recovery escalation event (O-1470-A). */
 const DECRYPT_FAILURE_ESCALATION_THRESHOLD = 3;
+/**
+ * Abandon bound for a per-chat lock whose holder never settles
+ * (observation K5, run-1520): a multiple of the lock bound. The
+ * caller-facing bound (lockTimeoutMs) rejects the caller and keeps
+ * the lock held for the in-flight send (HB-562); the abandon bound
+ * is the far larger horizon past which a send that still has not
+ * settled is treated as abandoned — the lock is released and the
+ * chat unwedges, observably. Ten times the caller bound keeps the
+ * two horizons far apart: no send that settles within ten lock
+ * bounds ever loses its exclusivity.
+ */
+const LOCK_ABANDON_MULTIPLE = 10;
 /** Separate retry budget for sender-key distribution (HB-518): it is not charged against the message-send budget. */
 const MAX_DISTRIBUTION_ATTEMPTS = 3;
 /** Delivery records are an optimisation (re-sending a distribution is always safe), so the map is capped and evicts oldest-first. */
@@ -88,6 +118,74 @@ const isPermanent = (err) => {
     return false;
 };
 const isTransient = (err) => err instanceof TransportError || err instanceof SessionError || err instanceof SignalError;
+/** Encode a non-negative integer as `bytes` big-endian bytes (retry-receipt key ids and registration ids travel in this form). */
+const uintBytesBE = (value, bytes) => {
+    const out = new Uint8Array(bytes);
+    let remaining = value;
+    for (let i = bytes - 1; i >= 0; i--) {
+        out[i] = remaining & 0xff;
+        remaining = Math.floor(remaining / 256);
+    }
+    return out;
+};
+/** Read a big-endian byte array back into a number; undefined when it is not a byte array of 1..6 bytes. */
+const uintFromBytesBE = (value) => {
+    if (!(value instanceof Uint8Array) || value.byteLength === 0 || value.byteLength > 6) {
+        return undefined;
+    }
+    let result = 0;
+    for (const byte of value) {
+        result = result * 256 + byte;
+    }
+    return result;
+};
+/**
+ * The raw 32-byte form of a curve public key for the retry-receipt
+ * bundle shape: provider keys arrive 33-byte 0x05-prefixed and are
+ * stripped; an already-raw 32-byte key passes through. Anything
+ * else is not a key this shape can carry (undefined).
+ */
+const rawKeyBytes = (value) => {
+    if (!(value instanceof Uint8Array)) {
+        return undefined;
+    }
+    if (value.byteLength === 32) {
+        return new Uint8Array(value);
+    }
+    if (value.byteLength === 33 && value[0] === 5) {
+        return new Uint8Array(value.subarray(1));
+    }
+    return undefined;
+};
+/**
+ * The provider form of a curve public key carried by a retry
+ * receipt: the raw 32-byte form gains its 0x05 prefix back; a
+ * 33-byte prefixed key passes through. Anything else is malformed.
+ */
+const prefixedKeyBytes = (value) => {
+    if (!(value instanceof Uint8Array)) {
+        return undefined;
+    }
+    if (value.byteLength === 33 && value[0] === 5) {
+        return new Uint8Array(value);
+    }
+    if (value.byteLength === 32) {
+        const out = new Uint8Array(33);
+        out[0] = 5;
+        out.set(value, 1);
+        return out;
+    }
+    return undefined;
+};
+/** A key id that fits the retry-receipt 3-byte id form. */
+const isKeyId = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xff_ff_ff;
+/** The node children of a stanza node, shape-guarded: malformed (null / non-object) entries are dropped, never dereferenced. */
+const nodeChildrenOf = (node) => {
+    if (!Array.isArray(node.content)) {
+        return [];
+    }
+    return node.content.filter((child) => child !== null && typeof child === 'object');
+};
 /** The signal peer id for a JID: its user part, device-stripped. */
 export const peerIdFromJid = (jid) => {
     const at = jid.lastIndexOf('@');
@@ -132,6 +230,7 @@ export class MessagesService {
     store;
     sleep;
     lockTimeoutMs;
+    lockAbandonMs;
     now;
     dedup = new BoundedMap({ maxEntries: DEDUP_LIMIT });
     deadLetterList = [];
@@ -155,6 +254,14 @@ export class MessagesService {
      * skipped, members that failed are retried on the next send, and a
      * rotated chain (a new key id) invalidates the record so everyone
      * is re-supplied.
+     * `previousMembers` (HB-541 addendum 1) are members of the
+     * previous chain who have not yet received the new one: after a
+     * rotation they stay answerable to retry receipts, and each one
+     * joins `members` only once its own re-send resolves. They are
+     * never counted as holders of the new chain — claiming them in
+     * `members` would make the next group send skip them, the
+     * HB-541-main failure. A group send drops the field when it
+     * re-supplies everyone (it rewrites the whole record).
      */
     distributionDelivered = new Map();
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
@@ -166,12 +273,22 @@ export class MessagesService {
      * swallowed by the dedup early-return. Same bound as the dedup map.
      */
     receipted = new BoundedMap({ maxEntries: DEDUP_LIMIT });
-    /** Consecutive decrypt-failure counts per canonical peer JID (O-1470-A); reset by the next successful decrypt from that peer. */
+    /**
+     * Consecutive decrypt-failure counts per (chat, canonical peer)
+     * pair (O-1470-A; keying per channel since HB-630 — a sender's
+     * 1:1 ratchet session and its group sender-key chain are
+     * independent sessions, so failures on one must neither arm nor
+     * consume the other's recovery); reset by the next successful
+     * decrypt on the same (chat, peer) pair.
+     */
     decryptFailures = new BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     readReceiptsPrivacy;
     /** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
     botMessageSecret;
+    /** Opt-in view-once resend (D-1505-A); see MessagesServiceOptions. */
+    viewOnceResend;
+    notificationUnsubscribe;
     unsubscribe;
     receiptUnsubscribe;
     settingsUnsubscribe;
@@ -189,12 +306,14 @@ export class MessagesService {
                     // would time out almost immediately.
                     Math.min(Math.round(options.lockTimeoutMs), MAX_TIMER_MS)
                 : LOCK_DEFAULT_TIMEOUT_MS;
+        this.lockAbandonMs = Math.min(this.lockTimeoutMs * LOCK_ABANDON_MULTIPLE, MAX_TIMER_MS);
         this.now = options.now ?? Date.now;
         this.readReceiptsPrivacy =
             typeof options.readReceiptsPrivacy === 'string' && options.readReceiptsPrivacy.length > 0
                 ? options.readReceiptsPrivacy
                 : undefined;
         this.botMessageSecret = options.botMessageSecret;
+        this.viewOnceResend = options.viewOnceResend === true;
     }
     get messageStore() {
         return this.store;
@@ -212,6 +331,16 @@ export class MessagesService {
         }
         this.unsubscribe = this.port.onNode('message', (node) => {
             this.enqueueReceive(node);
+        });
+        this.notificationUnsubscribe = this.port.onNode('notification', (node) => {
+            try {
+                this.handleViewOnceUnavailableNotice(node);
+            }
+            catch {
+                // The notice handler guards every field it reads; this
+                // catch is the last line so a malformed notice can
+                // never escape into the stanza route.
+            }
         });
         this.receiptUnsubscribe = this.port.onNode('receipt', (node) => {
             void this.handleRetryReceipt(node).catch(() => {
@@ -234,6 +363,8 @@ export class MessagesService {
         this.disposed = true;
         this.unsubscribe?.();
         this.unsubscribe = undefined;
+        this.notificationUnsubscribe?.();
+        this.notificationUnsubscribe = undefined;
         this.receiptUnsubscribe?.();
         this.receiptUnsubscribe = undefined;
         this.settingsUnsubscribe?.();
@@ -269,13 +400,90 @@ export class MessagesService {
         // the id the first attempt used — regenerating per attempt
         // would deliver duplicates under different ids and defeat the
         // receiver's dedup. A caller-supplied id is honoured as-is.
-        const pinnedOpts = opts.messageId !== undefined ? opts : { ...opts, messageId: generateMessageId() };
+        const pinnedOpts = { ...opts };
+        if (pinnedOpts.messageId === undefined) {
+            pinnedOpts.messageId = generateMessageId();
+        }
+        // The message secret is pinned the same way (HB-634): a
+        // biz-required kind (or any kind under the secure-meta label)
+        // would otherwise be rebuilt per attempt with a FRESH random
+        // secret while the id stays pinned, so an early attempt that
+        // reached the peer before its send failed transiently leaves
+        // the peer holding a secret the committed record — taken from
+        // the successful later attempt — never names. Generating the
+        // secret once here, under exactly the conditions buildOutgoing
+        // would generate one, makes every attempt stamp the same
+        // secret. A caller-supplied secret passes through unchanged;
+        // kinds that need no secret stay secretless.
+        if (pinnedOpts.messageSecret === undefined) {
+            let kind;
+            try {
+                kind = contentKindOf(content);
+            }
+            catch {
+                kind = undefined;
+            }
+            if (kind !== undefined && (BIZ_REQUIRED_KINDS.has(kind) || pinnedOpts.secureMetaServiceLabel === true)) {
+                pinnedOpts.messageSecret = new Uint8Array(randomBytes(32));
+            }
+        }
         const lock = await this.acquireLock(lockKey);
+        const lockAcquiredAt = this.now();
+        const operation = this.sendWithRetry(chatJid, content, pinnedOpts);
+        let settled = false;
+        const tracked = operation.then((result) => {
+            settled = true;
+            return result;
+        }, (err) => {
+            settled = true;
+            throw err;
+        });
         try {
-            return await Promise.race([this.sendWithRetry(chatJid, content, pinnedOpts), lock.expired]);
+            return await Promise.race([tracked, lock.expired]);
         }
         finally {
-            lock.release();
+            if (settled) {
+                lock.release();
+            }
+            else {
+                // HB-562 facet (run-1485): the caller is rejected with
+                // 'messages/lock-timeout' now, but the in-flight send is
+                // NOT abandoned and the lock is NOT freed early — freeing
+                // it here let the next send to this chat start while this
+                // one was still in flight, breaking per-chat
+                // serialisation (invariant C), and the timed-out send
+                // then committed as an orphan the caller could not see.
+                // Instead the lock stays held until the send settles:
+                // a late success commits under the pinned id (visible in
+                // the store), a late failure lands in the dead-letter
+                // list inside sendWithRetry, and the release below runs
+                // exactly once, from this continuation.
+                //
+                // Observation K5 (run-1520): "until the send settles"
+                // has a hole — a send whose tracked promise NEVER
+                // settles (a transport that hangs without ever closing)
+                // held the lock forever and every later send to the
+                // chat timed out at acquisition, permanently. The
+                // abandon watchdog bounds that horizon: if the send
+                // still has not settled LOCK_ABANDON_MULTIPLE lock
+                // bounds after acquisition, the lock is released and
+                // 'messages.lock-abandoned' fires. The send itself is
+                // not cancelled — a settle after the abandon still
+                // commits or dead-letters exactly as above, and its
+                // release() call is a no-op by then — but a chat whose
+                // transport died silently unwedges instead of staying
+                // locked for the life of the process. Serialisation is
+                // unaffected for any send that settles within the
+                // abandon horizon, which is ten lock bounds wide.
+                const abandonTimer = setTimeout(() => {
+                    this.bus.emit('messages.lock-abandoned', { chatId: lockKey, heldMs: this.now() - lockAcquiredAt });
+                    lock.release();
+                }, this.lockAbandonMs);
+                void tracked.catch(() => undefined).then(() => {
+                    clearTimeout(abandonTimer);
+                    lock.release();
+                });
+            }
         }
     }
     /**
@@ -309,7 +517,7 @@ export class MessagesService {
             catch (err) {
                 const retryable = !isPermanent(err) && isTransient(err) && attempts < MAX_SEND_ATTEMPTS;
                 if (retryable) {
-                    await this.sleep(100 * 2 ** (attempts - 1));
+                    await this.sleep(Math.min(SEND_BACKOFF_BASE_MS * 2 ** (attempts - 1), SEND_BACKOFF_CAP_MS));
                     continue;
                 }
                 this.recordDeadLetter(chatJid, content, err, attempts);
@@ -646,15 +854,45 @@ export class MessagesService {
         // the ordinary enc flow below is untouched when one is present.
         const botNode = children.find((child) => isNodeChild(child) && child.tag === 'msmsg') ??
             children.find((child) => isNodeChild(child) && child.tag === 'enc' && child.attrs?.['type'] === 'msmsg');
-        let botHandled = false;
-        if (botNode !== undefined && botNode.content instanceof Uint8Array) {
-            botHandled = this.handleBotMsmsg(botNode, chatId, id, sender);
-        }
         const encNode = children.find((child) => isNodeChild(child) && child.tag === 'enc' && child !== botNode);
         if (encNode === undefined || !(encNode.content instanceof Uint8Array)) {
-            if (botHandled) {
-                // A bot-only stanza: the msmsg payload was the message.
-                return;
+            // Bot-only stanza (HB-580): the msmsg payload IS the
+            // message, so it goes through the same locked order as any
+            // other stanza (Bagian 3) — decrypt, dedup, commit,
+            // receipt, announce — instead of being announced on
+            // arrival with no dedup, no commit and no receipt, which
+            // made the server redeliver it forever and re-announced
+            // the payload on every redelivery. The payload is
+            // decrypted FIRST: a payload that fails to decrypt is an
+            // uncommitted message and gets no receipt, exactly like a
+            // signal decrypt failure.
+            if (botNode !== undefined && botNode.content instanceof Uint8Array) {
+                const botOutcome = this.decryptBotMsmsg(botNode, chatId, id, sender);
+                if (botOutcome === 'failed') {
+                    return;
+                }
+                if (botOutcome !== undefined) {
+                    const canonicalSender = this.port.identity.pnFor(sender) ?? sender;
+                    const dedupKeys = this.dedupKeysFor(chatId, sender, canonicalSender, id);
+                    if (dedupKeys.some((key) => this.dedup.has(key))) {
+                        // Already committed once: no re-announce, but a
+                        // receipt that never left is still owed (HB-561).
+                        if (!dedupKeys.some((key) => this.receipted.has(key))) {
+                            this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
+                        }
+                        return;
+                    }
+                    // A bot-only stanza carries no store content, so the
+                    // dedup record is its commit point (Bagian 3 step 4);
+                    // only after it may the receipt leave and the payload
+                    // be announced.
+                    for (const key of dedupKeys) {
+                        this.dedup.set(key, true);
+                    }
+                    this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
+                    this.announceBotMsmsg(botOutcome, chatId, id, sender);
+                    return;
+                }
             }
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/no-enc-node' });
             return;
@@ -669,6 +907,25 @@ export class MessagesService {
         // below still runs after decryption, in spec order.
         const canonicalSenderJid = this.canonicalJid(sender);
         const senderPeerId = peerIdFromJid(canonicalSenderJid);
+        // Dedup BEFORE decrypt (HB-621 + HB-627): a redelivery of an
+        // already-committed message can never survive a second
+        // decrypt — the first decrypt consumed the one-time pre-key
+        // (1:1 pkmsg), the ratchet message key (1:1 msg), or the
+        // sender-key iteration (group) — so decrypting first makes
+        // every legitimate redelivery a decrypt failure that strikes
+        // the failure counter and, at the threshold, resets a healthy
+        // session. When the id is already committed under any linked
+        // address form, skip decryption entirely: the delivery
+        // receipt is re-sent (the server redelivers precisely because
+        // it never saw one), nothing is counted, nothing is
+        // reprocessed. Genuinely new messages fall through to the
+        // locked decrypt -> commit -> receipt order below unchanged.
+        const earlyCanonicalSender = this.port.identity.pnFor(sender) ?? sender;
+        const earlyDedupKeys = this.dedupKeysFor(chatId, sender, earlyCanonicalSender, id);
+        if (earlyDedupKeys.some((key) => this.dedup.has(key))) {
+            this.sendReceipt(chatId, id, sender, isGroup, earlyDedupKeys);
+            return;
+        }
         const encType = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : 'msg';
         // A sender-key distribution in the clear: the chain key inside
         // would be visible to anyone routing the stanza, including the
@@ -698,19 +955,19 @@ export class MessagesService {
                     : await this.port.signal.decryptFromPeer(senderPeerId, encType, encNode.content);
             }
             catch (err) {
-                this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
+                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
                 return;
             }
             try {
                 parsed = parseMessageProto(plaintext);
             }
             catch (err) {
-                this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
+                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
                 return;
             }
             // A successful decrypt breaks the consecutive-failure run
-            // for this peer (O-1470-A).
-            this.decryptFailures.delete(canonicalSenderJid);
+            // for this (chat, peer) channel (O-1470-A, HB-630).
+            this.decryptFailures.delete(this.failureKeyOf(chatId, canonicalSenderJid));
         }
         // Identity normalisation (Bagian 3 step 2): when the stanza carries
         // both address forms of the sender, link them so later dedup and
@@ -732,21 +989,20 @@ export class MessagesService {
             }
         }
         const canonicalSender = this.port.identity.pnFor(sender) ?? sender;
-        const dedupKey = `${chatId}|${canonicalSender}|in|${id}`;
-        if (this.dedup.has(dedupKey)) {
+        // Dedup is checked under every address form of the sender the
+        // identity map NOW links (MS-002 / HB-549 facet): a first
+        // delivery that arrived before the PN/LID link was known was
+        // recorded under the raw form, so checking only the canonical
+        // key would let a cross-form redelivery process twice.
+        const dedupKeys = this.dedupKeysFor(chatId, sender, canonicalSender, id);
+        if (dedupKeys.some((key) => this.dedup.has(key))) {
             // Already committed once: no reprocessing. But a committed
             // message whose receipt failed to leave is owed that
             // receipt (HB-561): the redelivery that dedup just caught
             // is the retry opportunity, so re-send the receipt before
             // returning instead of acknowledging nothing, forever.
-            if (!this.receipted.has(dedupKey)) {
-                try {
-                    this.port.sendNode(this.buildReceiptNode(chatId, id, sender, isGroup));
-                    this.receipted.set(dedupKey, true);
-                }
-                catch (err) {
-                    this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
-                }
+            if (!dedupKeys.some((key) => this.receipted.has(key))) {
+                this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
             }
             return;
         }
@@ -788,19 +1044,26 @@ export class MessagesService {
             ...(parsed.aiLabel !== undefined ? { aiLabel: parsed.aiLabel } : {})
         };
         this.store.upsert(chatId, stored);
-        this.dedup.set(dedupKey, true);
+        for (const key of dedupKeys) {
+            this.dedup.set(key, true);
+        }
         // Receipt strictly after commit (Bagian 3 step 5). Success is
-        // recorded against the dedup key (HB-561): a failure leaves
-        // the key unmarked, so a redelivery re-sends the receipt from
+        // recorded against the dedup keys (HB-561): a failure leaves
+        // them unmarked, so a redelivery re-sends the receipt from
         // the dedup branch above.
-        try {
-            this.port.sendNode(this.buildReceiptNode(chatId, id, sender, isGroup));
-            this.receipted.set(dedupKey, true);
-        }
-        catch (err) {
-            this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
-        }
+        this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
         this.bus.emit('messages.upsert', { message: stored });
+        // A bot msmsg payload riding beside the ciphertext (HB-580)
+        // is decrypted and announced only now — after dedup, commit
+        // and receipt — so a redelivery that dedup catches never
+        // announces the payload a second time, and the announcement
+        // never precedes the commit (Bagian 3 step 6).
+        if (botNode !== undefined && botNode.content instanceof Uint8Array) {
+            const botOutcome = this.decryptBotMsmsg(botNode, chatId, id, sender);
+            if (botOutcome !== undefined && botOutcome !== 'failed') {
+                this.announceBotMsmsg(botOutcome, chatId, id, sender);
+            }
+        }
         // Reaction and delete-for-everyone arrive as ordinary protocol
         // messages whose parsed content carries the target key; surface
         // them on their dedicated events as well, after the commit.
@@ -812,6 +1075,7 @@ export class MessagesService {
             const deletion = parsed.content.delete;
             this.serviceBus().emit('messages.delete', { keys: [deletion.key] });
         }
+        this.processEncryptedEdit(parsed, stored, sender);
         if (this.onContent !== undefined) {
             try {
                 this.onContent({ message: stored, parsed });
@@ -820,6 +1084,59 @@ export class MessagesService {
                 // Hook failures are isolated from the pipeline by design.
             }
         }
+    }
+    /**
+     * View-once-unavailable notices (D-1505-A): a `<notification>` of
+     * the recorded fanout type reports that a view-once message is no
+     * longer available on the phone. The notice is surfaced as
+     * 'messages.view-once-unavailable' with whatever key material the
+     * stanza actually carries — every attribute is shape-guarded and
+     * nothing is fabricated for a stanza that lacks it. Only when the
+     * host opted in (`viewOnceResend`) does the service also ask the
+     * phone to send the message again, using the tree's recorded
+     * retry-receipt shape; a failed ask is reported on
+     * 'messages.receipt-failed', never thrown into the stanza route.
+     */
+    handleViewOnceUnavailableNotice(node) {
+        if (node.attrs?.['type'] !== 'view_once_unavailable_fanout') {
+            return;
+        }
+        const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
+        const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
+        if (chatId.length === 0 || id.length === 0) {
+            return;
+        }
+        const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
+        const key = { chatId, id };
+        if (participant !== undefined && participant.length > 0) {
+            key.participant = participant;
+        }
+        const payload = { key };
+        const rawTimestamp = typeof node.attrs?.['t'] === 'string' ? Number(node.attrs['t']) : Number.NaN;
+        if (Number.isFinite(rawTimestamp) && rawTimestamp > 0) {
+            payload.timestamp = Math.trunc(rawTimestamp);
+        }
+        const pushName = typeof node.attrs?.['pushName'] === 'string' ? node.attrs['pushName'] : undefined;
+        if (pushName !== undefined && pushName.length > 0) {
+            payload.pushName = pushName;
+        }
+        this.bus.emit('messages.view-once-unavailable', payload);
+        if (!this.viewOnceResend) {
+            return;
+        }
+        try {
+            this.port.sendNode({
+                tag: 'receipt',
+                attrs: { id, to: chatId, type: 'retry', ...(key.participant !== undefined ? { participant: key.participant } : {}) }
+            });
+        }
+        catch (err) {
+            this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+        }
+    }
+    /** The decrypt-failure counter key for one channel: chat + canonical sender (HB-630). */
+    failureKeyOf(chatId, canonicalSenderJid) {
+        return `${chatId}\n${canonicalSenderJid}`;
     }
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     canonicalJid(jid) {
@@ -838,21 +1155,127 @@ export class MessagesService {
         return { tag: 'receipt', attrs };
     }
     /**
-     * Decrypt one bot msmsg payload (D-1457-A) and surface it as the
-     * 'messages.meta-ai' service event. Returns false when the host
-     * supplied no secret for this stanza — the payload is then not
-     * this service's to open and the stanza flows on untouched. A
-     * decryption failure is reported on 'messages.decrypt-failure'
-     * with the structured 'meta-ai/...' code and still counts as
-     * handled: the payload was addressed to this path, not to the
-     * signal pipeline. The candidate message ids are the id forms the
-     * stanza itself names, plus the stanza id; the candidate targets
-     * are the account's own ids (its phone-number form and, when the
-     * identity map links one, its LID form).
+     * Every dedup key form of one incoming message (Bagian 5 +
+     * MS-002): the canonical sender form, the raw form the stanza
+     * arrived in, and the other address form whenever the identity
+     * map links one. A first delivery recorded before the PN/LID
+     * link was known sits under the raw form; a later redelivery
+     * under the other form canonicalises differently, so dedup must
+     * consult — and commit — all of the forms, or the same message
+     * is processed twice. For a 1:1 chat the chat itself is the
+     * sender in both forms, so the chat component varies with the
+     * sender form; for a group the chat is fixed and only the
+     * participant component varies.
      */
-    handleBotMsmsg(node, chatId, id, sender) {
+    dedupKeysFor(chatId, sender, canonicalSender, id) {
+        const forms = new Set([canonicalSender, sender]);
+        try {
+            const lid = this.port.identity.lidFor(canonicalSender);
+            if (lid !== undefined) {
+                forms.add(lid);
+            }
+        }
+        catch {
+            // A malformed form never blocks dedup on the known forms.
+        }
+        try {
+            const pn = this.port.identity.pnFor(sender);
+            if (pn !== undefined) {
+                forms.add(pn);
+            }
+        }
+        catch {
+            // Same as above.
+        }
+        if (chatId === sender || chatId === canonicalSender) {
+            return [...forms].map((form) => `${form}|${form}|in|${id}`);
+        }
+        return [...forms].map((form) => `${chatId}|${form}|in|${id}`);
+    }
+    /**
+     * Send the delivery receipt for a committed message and record
+     * the success against every dedup key form (HB-561): a failure
+     * leaves the keys unmarked, so a redelivery re-sends the receipt
+     * from the dedup branch instead of acknowledging nothing.
+     */
+    sendReceipt(chatId, id, sender, isGroup, dedupKeys) {
+        try {
+            this.port.sendNode(this.buildReceiptNode(chatId, id, sender, isGroup));
+            for (const key of dedupKeys) {
+                this.receipted.set(key, true);
+            }
+        }
+        catch (err) {
+            this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+        }
+    }
+    /**
+     * Encrypted message-edit wiring (D-1475-A): when the decoded
+     * message carries a secret-encrypted edit add-on in the object
+     * shape message-edit.ts records, decrypt it with the ORIGINAL
+     * message's secret (from its store record) and surface the
+     * decrypted replacement as a 'messages.update' — the treatment
+     * the report prescribes, equivalent to a plaintext edit.
+     * Failures surface on 'messages.decrypt-failure' with the
+     * module's structured code and never break the pipeline.
+     *
+     * PARTIAL by design: this tree's proto parser records no field
+     * for the add-on, so no stanza the current parser accepts can
+     * carry one in its content — the hook recognises the recorded
+     * object shape the moment a parser revision (or a host-side
+     * decoder feeding this service) surfaces it. Inventing the
+     * missing wire field here would violate the no-invented-wire
+     * rule, so the wire half stays outstanding, recorded in the
+     * batch report.
+     */
+    processEncryptedEdit(parsed, stored, editor) {
+        const fromContent = isEncryptedMessageEdit(parsed.content);
+        if (!fromContent && !isEncryptedMessageEdit(parsed)) {
+            return;
+        }
+        const candidate = fromContent ? parsed.content : parsed;
+        const record = candidate;
+        const wrapped = record['secretEncryptedMessage'];
+        const node = typeof wrapped === 'object' && wrapped !== null ? wrapped : record;
+        const keyRecord = node['targetMessageKey'];
+        const originalMsgId = typeof keyRecord === 'object' && keyRecord !== null ? keyRecord['id'] : undefined;
+        const original = typeof originalMsgId === 'string' && originalMsgId.length > 0 ? this.store.get(stored.chatId, originalMsgId) : undefined;
+        try {
+            const decrypted = decryptMessageEdit({
+                message: candidate,
+                // An original with no recorded secret cannot decrypt the
+                // add-on: the empty secret makes the module answer with
+                // its structured secret-invalid code instead of guessing.
+                messageSecret: original?.messageSecret ?? new Uint8Array(0),
+                senderJid: original?.from ?? stored.from,
+                editorJid: editor
+            });
+            this.serviceBus().emit('messages.update', {
+                updates: [{ key: { chatId: stored.chatId, id: decrypted.originalMsgId }, message: decrypted.message.content }]
+            });
+        }
+        catch (err) {
+            this.bus.emit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: errorCodeOf(err) });
+        }
+    }
+    /**
+     * Decrypt one bot msmsg payload (D-1457-A) WITHOUT announcing it:
+     * the announcement is a separate step (announceBotMsmsg) so the
+     * caller can hold it until after dedup, commit and receipt
+     * (HB-580, Bagian 3). Returns undefined when the host supplied no
+     * secret for this stanza — the payload is then not this
+     * service's to open and the stanza flows on untouched — and
+     * 'failed' when decryption was attempted and failed, which is
+     * reported on 'messages.decrypt-failure' with the structured
+     * 'meta-ai/...' code: the payload was addressed to this path,
+     * not to the signal pipeline. The candidate message ids are the
+     * id forms the stanza itself names, plus the stanza id; the
+     * candidate targets are the account's own ids (its phone-number
+     * form and, when the identity map links one, its LID form).
+     */
+    decryptBotMsmsg(node, chatId, id, sender) {
         if (this.botMessageSecret === undefined || !(node.content instanceof Uint8Array)) {
-            return false;
+            return undefined;
         }
         let secret;
         try {
@@ -862,7 +1285,7 @@ export class MessagesService {
             secret = undefined;
         }
         if (secret === undefined) {
-            return false;
+            return undefined;
         }
         const attr = (name) => {
             const value = node.attrs?.[name];
@@ -885,53 +1308,228 @@ export class MessagesService {
             // with the bare (id-only) combinations.
         }
         try {
-            const outcome = parseMsmsgBotMessage({
+            return parseMsmsgBotMessage({
                 encrypted: node.content,
                 secret,
                 messageIdCandidates,
                 targetJidCandidates
             });
-            this.serviceBus().emit('messages.meta-ai', {
-                payload: {
-                    chatId,
-                    id,
-                    from: sender,
-                    text: outcome.text,
-                    response: outcome.response,
-                    ...(outcome.messageId !== undefined ? { messageId: outcome.messageId } : {})
-                }
-            });
-            return true;
         }
         catch (err) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
-            return true;
+            return 'failed';
         }
+    }
+    /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */
+    announceBotMsmsg(outcome, chatId, id, sender) {
+        this.serviceBus().emit('messages.meta-ai', {
+            payload: {
+                chatId,
+                id,
+                from: sender,
+                text: outcome.text,
+                response: outcome.response,
+                ...(outcome.messageId !== undefined ? { messageId: outcome.messageId } : {})
+            }
+        });
     }
     /**
      * One decrypt failure (O-1470-A): the failure event fires and the
      * peer's consecutive-failure counter advances; at the threshold
-     * the escalation event fires. Spec Bagian 7 wants a session
-     * rebuild on a run of failures, and the provider contract has no
-     * rebuild primitive, so the rebuild is surfaced to the host
-     * through that event instead of being faked here. Answering the
-     * failure with a retry receipt was considered and deliberately
-     * NOT done: the pinned pipeline tests require a decrypt failure
-     * to produce no receipt of any kind (a receipt may only follow a
-     * commit, Bagian 3), so the re-send request stays the peer's and
-     * the server's business, driven by the missing receipt.
+     * the escalation event fires (and keeps firing on later failures
+     * of the same run, as before). Facet (a) — answering the failure
+     * run with a retry receipt — was deferred in the 3.0.1 batch: the
+     * pinned pipeline tests required a decrypt failure to produce no
+     * receipt of any kind, and the provider contract then had no
+     * session-rebuild primitive. The owner reversed that call on
+     * 2026-11-29 and authorised changing the pinned test and spec
+     * Bagian 3, and the contract now exposes resetPeer — so at the
+     * threshold crossing of a 1:1 run the service recovers in place
+     * (recoverPeerSession): bundle first, reset second, retry receipt
+     * last. Recovery re-arms at every multiple of the threshold
+     * (HB-609 addendum 1): a run whose first recovery attempt could
+     * not complete — above all a bundle that could not be built —
+     * gets a fresh attempt at the next multiple instead of wedging
+     * the conversation for good.
+     * Below the threshold nothing is sent, exactly as the pinned
+     * tests demand, and failures that never enter this counter (a
+     * bot-only stanza, a missing enc node, a rejected plaintext
+     * distribution) still produce no receipt of any kind. The retry
+     * receipt is not a delivery receipt: it acknowledges nothing —
+     * the message was never committed — it only asks the peer to
+     * re-send that one message under the rebuilt session. Group runs
+     * stop at the escalation: resetPeer preserves group sender-key
+     * state by contract, so it cannot rebuild what a group failure
+     * lost, and dropping the sender's healthy 1:1 session over a
+     * sender-key failure would destroy unrelated state.
+     *
+     * Awaited by the receive path: the per-sender queue serialises
+     * this peer's stanzas, so no later stanza from the peer is
+     * decrypted against a half-reset session.
      */
-    noteDecryptFailure(chatId, id, canonicalSenderJid, code) {
+    async noteDecryptFailure(chatId, id, canonicalSenderJid, code) {
         this.bus.emit('messages.decrypt-failure', { chatId, id, code });
-        const failures = (this.decryptFailures.get(canonicalSenderJid) ?? 0) + 1;
-        this.decryptFailures.set(canonicalSenderJid, failures);
-        if (failures >= DECRYPT_FAILURE_ESCALATION_THRESHOLD) {
-            this.bus.emit('messages.decrypt-failure-escalation', {
-                chatId,
-                peerId: peerIdFromJid(canonicalSenderJid),
-                failures,
-                code
+        // The counter is keyed per (chat, sender) channel (HB-630):
+        // the 1:1 ratchet session and a group sender-key chain are
+        // independent sessions, so a group failure run must neither
+        // consume the 1:1 recovery arming nor trigger a premature 1:1
+        // reset — keying by sender alone mixed the two channels into
+        // one count and did both.
+        const failureKey = this.failureKeyOf(chatId, canonicalSenderJid);
+        const failures = (this.decryptFailures.get(failureKey) ?? 0) + 1;
+        this.decryptFailures.set(failureKey, failures);
+        if (failures < DECRYPT_FAILURE_ESCALATION_THRESHOLD) {
+            return;
+        }
+        this.bus.emit('messages.decrypt-failure-escalation', {
+            chatId,
+            peerId: peerIdFromJid(canonicalSenderJid),
+            failures,
+            code
+        });
+        if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0 && classifyAddress(chatId) !== 'group') {
+            await this.recoverPeerSession(chatId, id, canonicalSenderJid, failures);
+        }
+    }
+    /**
+     * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
+     * the recovery bundle FIRST, drop the stale session and identity
+     * pin via resetPeer SECOND, and publish the retry receipt for the
+     * crossing message LAST. The receipt carries the fresh session
+     * material (HB-609): a `<retry>` child, our `<registration>` id,
+     * and a `<keys>` bundle built from our own current pre-key
+     * bundle — so a conforming peer builds a NEW session from that
+     * material and re-sends as a pre-key message. A BARE receipt
+     * could never do that: with no bundle and no registration
+     * mismatch, the peer re-sends under its existing session
+     * (msg-type), and the only session that could decrypt that is
+     * the one resetPeer just deleted.
+     *
+     * The bundle-first order is the HB-609 addendum 1 fix: the bundle
+     * is built from OUR OWN key material and does not depend on the
+     * peer session, so building it before the reset costs nothing —
+     * and if it cannot be built (our own signed pre-key is corrupt,
+     * say — exactly the state in which recovery matters most), the
+     * reset must NOT happen: the surviving session is the only one
+     * that can still decrypt the peer's re-sends, and destroying it
+     * in exchange for a bare receipt wedged the conversation
+     * permanently. A bundle failure therefore aborts the attempt —
+     * no reset, no receipt — and surfaces on
+     * 'messages.session-reset-failed' with code
+     * 'messages/recovery-bundle-unavailable', never as a throw out
+     * of the receive path. If the reset itself fails, no receipt is
+     * sent either — asking for a redelivery we cannot yet accept
+     * would only burn the peer's re-send — and the failure surfaces
+     * on the same event. Either way the attempt is not the last
+     * chance: noteDecryptFailure re-arms recovery at every multiple
+     * of the threshold, so a later failure in the same run retries
+     * the whole sequence. A retry receipt whose send itself fails
+     * surfaces on 'messages.receipt-failed', like every other
+     * receipt send.
+     */
+    async recoverPeerSession(chatId, id, canonicalSenderJid, failures) {
+        const peerId = peerIdFromJid(canonicalSenderJid);
+        const content = await this.buildRecoveryReceiptContent(id, failures);
+        if (content === undefined) {
+            this.bus.emit('messages.session-reset-failed', { chatId, peerId, code: 'messages/recovery-bundle-unavailable' });
+            return;
+        }
+        try {
+            await this.port.signal.resetPeer(peerId);
+        }
+        catch (err) {
+            this.bus.emit('messages.session-reset-failed', { chatId, peerId, code: errorCodeOf(err) });
+            return;
+        }
+        try {
+            this.port.sendNode({
+                tag: 'receipt',
+                attrs: { id, to: chatId, type: 'retry' },
+                content
             });
+        }
+        catch (err) {
+            this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+        }
+    }
+    /**
+     * Build the session material a recovery retry receipt carries
+     * (HB-609): our registration id, one fresh one-time pre-key, our
+     * signed pre-key and our identity key, in the recorded retry
+     * receipt shape — a `<retry>` child (count = the failure count
+     * that triggered recovery), a `<registration>` child holding the
+     * registration id as 4 big-endian bytes, and a `<keys>` child
+     * with `type` / `identity` / `prekey` / `skey` elements (key ids
+     * as 3 big-endian bytes, public keys in their raw 32-byte form).
+     * A `<device-identity>` element is stamped only when the creds
+     * carry the account's opaque device-identity blob
+     * (accountDetails); this service has no other source for it.
+     * Every value is shape-guarded before it is stamped; any failure
+     * or malformed value answers undefined and the caller aborts the
+     * recovery attempt without touching the session (HB-609
+     * addendum 1) — this never throws.
+     */
+    async buildRecoveryReceiptContent(id, failures) {
+        try {
+            const bundle = await this.port.signal.ownPreKeyBundle({ oneTimeCount: 1 });
+            const identity = await this.port.signal.identityKeyPair();
+            const registrationId = await this.port.signal.registrationId();
+            if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 0xff_ff_ff_ff) {
+                return undefined;
+            }
+            const identityRaw = rawKeyBytes(identity?.publicKey);
+            const signed = bundle?.signedPreKey;
+            const signedRaw = rawKeyBytes(signed?.keyPair?.publicKey);
+            const signature = signed?.signature;
+            const oneTime = Array.isArray(bundle?.preKeys) ? bundle.preKeys[0] : undefined;
+            const oneTimeRaw = rawKeyBytes(oneTime?.keyPair?.publicKey);
+            if (identityRaw === undefined ||
+                signed === undefined ||
+                !isKeyId(signed.keyId) ||
+                signedRaw === undefined ||
+                !(signature instanceof Uint8Array) ||
+                signature.byteLength !== 64 ||
+                oneTime === undefined ||
+                !isKeyId(oneTime.keyId) ||
+                oneTimeRaw === undefined) {
+                return undefined;
+            }
+            const keysChildren = [
+                { tag: 'type', attrs: {}, content: new Uint8Array([5]) },
+                { tag: 'identity', attrs: {}, content: identityRaw },
+                {
+                    tag: 'prekey',
+                    attrs: {},
+                    content: [
+                        { tag: 'id', attrs: {}, content: uintBytesBE(oneTime.keyId, 3) },
+                        { tag: 'value', attrs: {}, content: oneTimeRaw }
+                    ]
+                },
+                {
+                    tag: 'skey',
+                    attrs: {},
+                    content: [
+                        { tag: 'id', attrs: {}, content: uintBytesBE(signed.keyId, 3) },
+                        { tag: 'value', attrs: {}, content: signedRaw },
+                        { tag: 'signature', attrs: {}, content: new Uint8Array(signature) }
+                    ]
+                }
+            ];
+            const accountDetails = this.port.creds()?.accountDetails;
+            if (accountDetails instanceof Uint8Array && accountDetails.byteLength > 0) {
+                keysChildren.push({ tag: 'device-identity', attrs: {}, content: new Uint8Array(accountDetails) });
+            }
+            return [
+                {
+                    tag: 'retry',
+                    attrs: { count: `${failures}`, id, t: `${Math.floor(this.now() / 1000)}`, v: '1' }
+                },
+                { tag: 'registration', attrs: {}, content: uintBytesBE(registrationId, 4) },
+                { tag: 'keys', attrs: {}, content: keysChildren }
+            ];
+        }
+        catch {
+            return undefined;
         }
     }
     // ---- retry receipts -----------------------------------------------------------
@@ -959,6 +1557,14 @@ export class MessagesService {
      * the same message, not a plain one (HB-533 addendum). Re-sends per message are capped; a message that is
      * not in the store, or a request beyond the cap, is answered with a
      * structured 'messages.retry-not-found' event, never silence.
+     *
+     * A 1:1 receipt may also carry the peer's fresh session bundle
+     * (`<registration>` + `<keys>` children, the shape the recovery
+     * receipt of HB-609 stamps in the opposite direction): the bundle
+     * is injected via processPeerBundle before the re-send, so the
+     * re-send leaves as a pre-key message under the fresh session
+     * (HB-614). A receipt of type 'mediaretry' is not answered here
+     * at all — it is surfaced as 'messages.media-update' (HB-623).
      */
     /** The shared service bus viewed with the service event map (see start()). */
     serviceBus() {
@@ -991,7 +1597,53 @@ export class MessagesService {
         }
         this.serviceBus().emit('message-receipt.update', { receipts: [receipt] });
     }
+    /**
+     * Surface a `mediaretry` receipt as 'messages.media-update'
+     * (HB-623): the peer could not decrypt our media and the server
+     * is asking for a re-upload. The declared event was never
+     * emitted — the receipt fell through to the generic
+     * 'message-receipt.update' and the `<rmr>` child was never read,
+     * so the host got no actionable signal. The parsed update
+     * carries the message id, the chat, the participant when
+     * present, and the `<rmr>` child's string attributes plus its
+     * raw content bytes when present, all shape-guarded. No
+     * re-upload API is built here: re-uploading is a later design
+     * decision; this only restores the observable signal.
+     */
+    emitMediaRetryUpdate(node) {
+        const attr = (name) => {
+            const value = node.attrs?.[name];
+            return typeof value === 'string' && value.length > 0 ? value : undefined;
+        };
+        const messageId = attr('id');
+        const chatId = attr('from') ?? attr('to');
+        if (messageId === undefined || chatId === undefined) {
+            return;
+        }
+        const update = { id: messageId, chatId };
+        const participant = attr('participant');
+        if (participant !== undefined) {
+            update['participant'] = participant;
+        }
+        const rmr = nodeChildrenOf(node).find((child) => child.tag === 'rmr');
+        if (rmr !== undefined) {
+            const rmrAttrs = rmr.attrs ?? {};
+            for (const [key, value] of Object.entries(rmrAttrs)) {
+                if (typeof value === 'string' && value.length > 0 && !(key in update)) {
+                    update[key] = value;
+                }
+            }
+            if (rmr.content instanceof Uint8Array && rmr.content.byteLength > 0) {
+                update['rmrData'] = new Uint8Array(rmr.content);
+            }
+        }
+        this.serviceBus().emit('messages.media-update', { updates: [update] });
+    }
     async handleRetryReceipt(node) {
+        if (node.attrs?.['type'] === 'mediaretry') {
+            this.emitMediaRetryUpdate(node);
+            return;
+        }
         if (node.attrs?.['type'] !== 'retry') {
             this.emitReceiptUpdate(node);
             return;
@@ -1022,16 +1674,45 @@ export class MessagesService {
             return;
         }
         const retryKey = `${peerChat}:${messageId}`;
-        const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1;
+        const retryCountBefore = this.retryCounts.get(retryKey) ?? 0;
+        const retryCount = retryCountBefore + 1;
         this.retryCounts.set(retryKey, retryCount);
         if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
             this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
             return;
         }
         const stored = this.store.get(peerChat, messageId);
-        if (stored === undefined) {
+        if (stored === undefined || !stored.fromMe) {
+            // The store holds inbound and outbound messages in one
+            // per-chat namespace, but a retry receipt may only be
+            // answered for a message WE sent (MS-001 / HB-533 facet):
+            // an id that names an INBOUND message is treated exactly
+            // like an unknown id, never reflected back to the peer as
+            // our own outbound message under the same id.
             this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'not-in-store' });
             return;
+        }
+        // The receipt may carry the peer's fresh session bundle
+        // (HB-614): a `<keys>` + `<registration>` the peer stamped
+        // because ITS session is gone. Injecting it BEFORE the
+        // re-send builds a fresh session, so the re-send leaves as a
+        // pre-key message the peer can actually decrypt — answering
+        // under the stale existing session produced copies the peer
+        // could never read, and answering with no session at all
+        // dead-lettered a message the peer explicitly asked for. A
+        // malformed or engine-rejected bundle is ignored and the
+        // existing path runs; parsing and injection never throw out
+        // of this handler.
+        const bundle = this.parseRetryReceiptBundle(node);
+        let bundleInjected = false;
+        if (bundle !== undefined) {
+            try {
+                await this.port.signal.processPeerBundle(peerIdFromJid(peerChat), bundle);
+                bundleInjected = true;
+            }
+            catch {
+                bundleInjected = false;
+            }
         }
         // The re-send goes through send(), not sendWithRetry directly:
         // send() owns the per-chat lock, so a retry re-send is serialised
@@ -1049,8 +1730,110 @@ export class MessagesService {
             ...(stored.aiLabel !== undefined ? { aiLabel: stored.aiLabel } : {}),
             ...(stored.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: stored.secureMetaServiceLabel } : {})
         }).catch((err) => {
-            this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code: errorCodeOf(err) });
+            const code = errorCodeOf(err);
+            if (code === 'messages/no-session' && !bundleInjected) {
+                // No session and no usable bundle (HB-614): the
+                // re-send could never have worked, so it must not
+                // burn the retry cap or stand as a dead letter — the
+                // peer asked explicitly, and a later receipt carrying
+                // a bundle can still be answered. Roll the cap charge
+                // back, drop the dead-letter record this attempt just
+                // made, and surface the unresolvable state instead of
+                // a send failure.
+                if (retryCountBefore > 0) {
+                    this.retryCounts.set(retryKey, retryCountBefore);
+                }
+                else {
+                    this.retryCounts.delete(retryKey);
+                }
+                this.dropDeadLetter(peerChat, stored.content, code);
+                this.bus.emit('messages.retry-unresolvable', { chatId: peerChat, messageId, peerId: peerIdFromJid(peerChat) });
+                return;
+            }
+            this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
         });
+    }
+    /**
+     * Parse the session bundle a 1:1 retry receipt may carry
+     * (HB-614): a `<registration>` child (the peer's registration id
+     * as big-endian bytes) and a `<keys>` child holding `identity`,
+     * `skey` (id + value + signature) and a one-time pre-key under a
+     * `prekey` (or `key`) element, each key id as big-endian bytes
+     * and each public key in raw 32-byte (or 0x05-prefixed 33-byte)
+     * form. Every field is shape-guarded — plausible byte lengths
+     * only — and any malformation answers undefined (ignore the
+     * bundle, fall through to the existing path); this never throws.
+     */
+    parseRetryReceiptBundle(node) {
+        try {
+            const children = nodeChildrenOf(node);
+            const keysNode = children.find((child) => child.tag === 'keys');
+            const registrationNode = children.find((child) => child.tag === 'registration');
+            if (keysNode === undefined || registrationNode === undefined) {
+                return undefined;
+            }
+            const registrationId = uintFromBytesBE(registrationNode.content);
+            if (registrationId === undefined) {
+                return undefined;
+            }
+            const keysChildren = nodeChildrenOf(keysNode);
+            const typeNode = keysChildren.find((child) => child.tag === 'type');
+            if (typeNode !== undefined &&
+                typeNode.content instanceof Uint8Array &&
+                typeNode.content.byteLength > 0 &&
+                typeNode.content[0] !== 5) {
+                return undefined;
+            }
+            const identityNode = keysChildren.find((child) => child.tag === 'identity');
+            const identityKey = prefixedKeyBytes(identityNode?.content);
+            if (identityKey === undefined) {
+                return undefined;
+            }
+            const skeyNode = keysChildren.find((child) => child.tag === 'skey');
+            if (skeyNode === undefined) {
+                return undefined;
+            }
+            const skeyChildren = nodeChildrenOf(skeyNode);
+            const skeyId = uintFromBytesBE(skeyChildren.find((child) => child.tag === 'id')?.content);
+            const skeyPublic = prefixedKeyBytes(skeyChildren.find((child) => child.tag === 'value')?.content);
+            const skeySignature = skeyChildren.find((child) => child.tag === 'signature')?.content;
+            if (skeyId === undefined ||
+                !isKeyId(skeyId) ||
+                skeyPublic === undefined ||
+                !(skeySignature instanceof Uint8Array) ||
+                skeySignature.byteLength !== 64) {
+                return undefined;
+            }
+            const bundle = {
+                registrationId,
+                identityKey,
+                signedPreKey: { keyId: skeyId, publicKey: skeyPublic, signature: new Uint8Array(skeySignature) }
+            };
+            const prekeyNode = keysChildren.find((child) => child.tag === 'prekey') ?? keysChildren.find((child) => child.tag === 'key');
+            if (prekeyNode !== undefined) {
+                const prekeyChildren = nodeChildrenOf(prekeyNode);
+                const prekeyId = uintFromBytesBE(prekeyChildren.find((child) => child.tag === 'id')?.content);
+                const prekeyPublic = prefixedKeyBytes(prekeyChildren.find((child) => child.tag === 'value')?.content);
+                if (prekeyId === undefined || !isKeyId(prekeyId) || prekeyPublic === undefined) {
+                    return undefined;
+                }
+                bundle.oneTimePreKey = { keyId: prekeyId, publicKey: prekeyPublic };
+            }
+            return bundle;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /** Remove the most recent dead-letter record matching a chat, content reference and error code (HB-614 rollback). */
+    dropDeadLetter(chatId, content, errorCode) {
+        for (let i = this.deadLetterList.length - 1; i >= 0; i--) {
+            const entry = this.deadLetterList[i];
+            if (entry !== undefined && entry.chatId === chatId && entry.content === content && entry.errorCode === errorCode) {
+                this.deadLetterList.splice(i, 1);
+                return;
+            }
+        }
     }
     /** Group branch of handleRetryReceipt: re-send the sender-key distribution to a recorded member. */
     async handleGroupRetryReceipt(node, groupId) {
@@ -1063,36 +1846,70 @@ export class MessagesService {
             return;
         }
         const record = this.distributionDelivered.get(groupId);
-        if (!record || !record.members.has(peerIdFromJid(requester))) {
+        const requesterId = peerIdFromJid(requester);
+        // A member is answerable if they hold the current chain
+        // (`members`) or held the previous one and are still owed the
+        // new chain (`previousMembers`, HB-541 addendum 1): after a
+        // rotation the record no longer lists them in `members`, but
+        // their retry receipt is the legitimate way to supply them.
+        if (!record || (!record.members.has(requesterId) && !record.previousMembers?.has(requesterId))) {
             return;
         }
-        // The group branch is capped exactly like the 1:1 branch
-        // (HB-555): without a cap, a member (or a forged receipt
-        // naming one) could make this service re-send the sender-key
-        // distribution without limit. Past the cap the answer is the
-        // same structured 'retry-limit' event the 1:1 branch emits.
+        // The group branch is capped like the 1:1 branch (HB-555),
+        // but the counter is keyed on (group, requester) ONLY — not
+        // on the receipt's message id (MS-004 / HB-555 facet): the id
+        // is chosen by the requester, so keying the cap on it let a
+        // member rotate ids and reset the counter on every request,
+        // and a receipt WITHOUT an id skipped the cap entirely. The
+        // id is semantically irrelevant for a distribution re-send —
+        // what is being rationed is re-sends to one requester in one
+        // group. Past the cap the answer is the same structured
+        // 'retry-limit' event the 1:1 branch emits (with an empty id
+        // when the receipt carried none).
         const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].length > 0 ? node.attrs['id'] : undefined;
-        if (messageId !== undefined) {
-            const retryKey = `${groupId}:${peerIdFromJid(requester)}:${messageId}`;
-            const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1;
-            this.retryCounts.set(retryKey, retryCount);
-            if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
-                this.bus.emit('messages.retry-not-found', { chatId: groupId, messageId, reason: 'retry-limit' });
-                return;
-            }
+        const retryKey = `${groupId}:${peerIdFromJid(requester)}`;
+        const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1;
+        this.retryCounts.set(retryKey, retryCount);
+        if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
+            this.bus.emit('messages.retry-not-found', { chatId: groupId, messageId: messageId ?? '', reason: 'retry-limit' });
+            return;
         }
         try {
             const { distributionMessage, keyId } = await this.port.signal.createGroupSession(groupId);
             await this.sendDistributionToMember(groupId, requester, distributionMessage, undefined);
             if (record.keyId !== keyId) {
                 // The sender key rotated since the record was made: the
-                // re-send carried the new chain, and the other members
-                // are re-supplied on the next group send. The record is
-                // written only AFTER the send resolves (HB-541): writing
-                // it before a failing send would falsely claim the
-                // requester holds the new chain, and the next group send
-                // would skip them yet resolve — silent non-delivery.
-                this.distributionDelivered.set(groupId, { keyId, members: new Set([peerIdFromJid(requester)]) });
+                // re-send carried the new chain to the requester, and
+                // the other members of the old chain are still owed it
+                // (HB-541 addendum 1). They are carried forward as
+                // `previousMembers` — members of the old chain who have
+                // not yet received the new one — so their retry
+                // receipts keep being answered, and each one joins
+                // `members` only once its own re-send resolves.
+                // Claiming them in `members` here would be the
+                // HB-541-main failure again: the next group send would
+                // skip them, yet they hold only the old chain. The
+                // record is written only AFTER the send resolves
+                // (HB-541): writing it before a failing send would
+                // falsely claim the requester holds the new chain, and
+                // the next group send would skip them yet resolve —
+                // silent non-delivery.
+                const previousMembers = new Set([...record.members, ...(record.previousMembers ?? [])]);
+                previousMembers.delete(requesterId);
+                this.distributionDelivered.set(groupId, { keyId, members: new Set([requesterId]), previousMembers });
+            }
+            else if (record.previousMembers?.has(requesterId)) {
+                // A member owed the new chain from an earlier rotation
+                // has now received it via this retry: promote them into
+                // the current holders, so the next group send does not
+                // re-supply them. The stored record is re-read first:
+                // it may have been replaced while the send was in
+                // flight, and mutating a detached copy would be lost.
+                const current = this.distributionDelivered.get(groupId);
+                if (current && current.keyId === keyId) {
+                    current.previousMembers?.delete(requesterId);
+                    current.members.add(requesterId);
+                }
             }
         }
         catch (err) {
@@ -1137,7 +1954,15 @@ export class MessagesService {
         };
         this.deadLetterList.push(entry);
         while (this.deadLetterList.length > DEAD_LETTER_LIMIT) {
-            this.deadLetterList.shift();
+            // Eviction past the cap is observable, never silent
+            // (HB-605; resource-budget Bagian 4: the oldest entry may
+            // be evicted only after being recorded — it was recorded
+            // by its own 'messages.dead-letter' event when it landed,
+            // and its eviction is recorded here).
+            const evicted = this.deadLetterList.shift();
+            if (evicted !== undefined) {
+                this.bus.emit('messages.dead-letter-evicted', { entry: evicted });
+            }
         }
         this.bus.emit('messages.dead-letter', { entry });
     }

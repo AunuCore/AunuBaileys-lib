@@ -118,7 +118,15 @@ const readListSize = (reader, tag) => {
             throw new errors_js_1.CodecError('invalid-list-tag', `tag ${tag} cannot declare a list size`);
     }
 };
-const readString = (reader, tag) => {
+/** How many server-less retries one frame gets before its first error stands. */
+const MAX_INTEROP_RETRIES = 32;
+const readString = (reader, tag, depth, state) => {
+    // The JID forms nest strings inside strings; without a cap here a
+    // hostile frame recurses until the engine throws a raw RangeError,
+    // bypassing the node-depth cap that only guards child nodes.
+    if (depth > exports.MAX_NODE_DEPTH) {
+        throw new errors_js_1.CodecError('depth-exceeded', `nested JID string depth exceeds the ${exports.MAX_NODE_DEPTH}-level safety cap`);
+    }
     if (tag >= 1 && tag < tokens_js_1.SINGLE_TOKENS.length) {
         return tokens_js_1.SINGLE_TOKENS[tag];
     }
@@ -144,30 +152,37 @@ const readString = (reader, tag) => {
         case tokens_js_1.TAG.BINARY_32:
             return reader.utf8(reader.int(4));
         case tokens_js_1.TAG.JID_PAIR: {
-            const user = readString(reader, reader.byte());
-            const server = readString(reader, reader.byte());
+            const user = readString(reader, reader.byte(), depth + 1, state);
+            const server = readString(reader, reader.byte(), depth + 1, state);
             if (!server) {
                 throw new errors_js_1.CodecError('invalid-jid-pair', 'JID pair without a server part');
             }
             return (0, jid_js_1.formatJid)(user, server);
         }
         case tokens_js_1.TAG.FB_JID: {
-            const user = readString(reader, reader.byte());
+            const user = readString(reader, reader.byte(), depth + 1, state);
             const device = reader.int(2);
-            const server = readString(reader, reader.byte());
+            const server = readString(reader, reader.byte(), depth + 1, state);
             if (!server) {
                 throw new errors_js_1.CodecError('invalid-fb-jid', 'FB JID without a server part');
             }
             return (0, jid_js_1.formatJid)(user, server, device);
         }
         case tokens_js_1.TAG.INTEROP_JID: {
-            const user = readString(reader, reader.byte());
+            // The tag byte was just consumed by the caller, so this
+            // value's identity for server-less retries is its offset.
+            const tagOffset = reader.position - 1;
+            const user = readString(reader, reader.byte(), depth + 1, state);
             const device = reader.int(2);
             const integrator = reader.int(2);
             let server = 'interop';
+            if (state.serverlessInterop.has(tagOffset)) {
+                return `${integrator}-${(0, jid_js_1.formatJid)(user, server, device)}`;
+            }
+            state.interopCandidates.push(tagOffset);
             const before = reader.position;
             try {
-                server = readString(reader, reader.byte());
+                server = readString(reader, reader.byte(), depth + 1, state);
             }
             catch {
                 reader.position = before;
@@ -180,7 +195,7 @@ const readString = (reader, tag) => {
         case tokens_js_1.TAG.AD_JID: {
             const domainType = reader.byte();
             const device = reader.byte();
-            const user = readString(reader, reader.byte());
+            const user = readString(reader, reader.byte(), depth + 1, state);
             // Only the four mapped domain types are legal here (spec
             // section 9.2); anything else is a structured decode error,
             // not a silent fallback to the default server.
@@ -200,21 +215,25 @@ const readString = (reader, tag) => {
             throw new errors_js_1.CodecError('invalid-string-tag', `tag ${tag} cannot start a string`);
     }
 };
-const readNode = (reader, depth) => {
+const readNode = (reader, depth, state) => {
     if (depth > exports.MAX_NODE_DEPTH) {
         throw new errors_js_1.CodecError('depth-exceeded', `binary node nesting exceeds the ${exports.MAX_NODE_DEPTH}-level safety cap`);
     }
     const listSize = readListSize(reader, reader.byte());
-    const header = readString(reader, reader.byte());
+    const header = readString(reader, reader.byte(), 0, state);
     if (listSize < 1 || header.length === 0) {
         throw new errors_js_1.CodecError('invalid-node', 'a node requires a list size of at least 1 and a non-empty tag');
     }
     const attrs = {};
     const attrCount = (listSize - 1) >> 1;
     for (let i = 0; i < attrCount; i++) {
-        const key = readString(reader, reader.byte());
-        const value = readString(reader, reader.byte());
-        attrs[key] = value;
+        const key = readString(reader, reader.byte(), 0, state);
+        const value = readString(reader, reader.byte(), 0, state);
+        // defineProperty, not assignment: on a plain record, assigning
+        // the key '__proto__' is silently dropped by the prototype
+        // setter, losing a peer attribute. Defining it stores it as an
+        // ordinary own data key without touching the prototype.
+        Object.defineProperty(attrs, key, { value, enumerable: true, writable: true, configurable: true });
     }
     let content;
     if (listSize % 2 === 0) {
@@ -223,7 +242,7 @@ const readNode = (reader, depth) => {
             const count = readListSize(reader, tag);
             const children = [];
             for (let i = 0; i < count; i++) {
-                children.push(readNode(reader, depth + 1));
+                children.push(readNode(reader, depth + 1, state));
             }
             content = children;
         }
@@ -237,7 +256,7 @@ const readNode = (reader, depth) => {
             content = reader.bytes(reader.int(4));
         }
         else {
-            content = readString(reader, tag);
+            content = readString(reader, tag, 0, state);
         }
     }
     const node = { tag: header, attrs };
@@ -270,16 +289,44 @@ const decodeNode = (frame) => {
             });
         }
     }
-    const reader = new ByteReader(payload);
-    const node = readNode(reader, 0);
-    // One frame carries exactly one node (spec section 2); leftover bytes
-    // mean the frame was corrupt or mis-framed upstream.
-    if (reader.remaining !== 0) {
-        throw new errors_js_1.CodecError('trailing-bytes', `${reader.remaining} unconsumed byte(s) after the decoded node`, {
-            remaining: reader.remaining
-        });
+    // Greedy interop parsing first (spec section 9.4: the server is read
+    // when present). Only when the whole frame then fails do we retry,
+    // forcing the interop candidate nearest the failure to be read as
+    // server-less: its "server" bytes were really the following strings.
+    const serverlessInterop = new Set();
+    for (let attempt = 0;; attempt++) {
+        const state = { serverlessInterop, interopCandidates: [] };
+        const reader = new ByteReader(payload);
+        try {
+            const node = readNode(reader, 0, state);
+            // One frame carries exactly one node (spec section 2);
+            // leftover bytes mean the frame was corrupt or mis-framed
+            // upstream.
+            if (reader.remaining !== 0) {
+                throw new errors_js_1.CodecError('trailing-bytes', `${reader.remaining} unconsumed byte(s) after the decoded node`, {
+                    remaining: reader.remaining
+                });
+            }
+            return node;
+        }
+        catch (err) {
+            if (!(err instanceof errors_js_1.CodecError) || attempt >= MAX_INTEROP_RETRIES) {
+                throw err;
+            }
+            let candidate;
+            for (let i = state.interopCandidates.length - 1; i >= 0; i--) {
+                const offset = state.interopCandidates[i];
+                if (!serverlessInterop.has(offset)) {
+                    candidate = offset;
+                    break;
+                }
+            }
+            if (candidate === undefined) {
+                throw err;
+            }
+            serverlessInterop.add(candidate);
+        }
     }
-    return node;
 };
 exports.decodeNode = decodeNode;
 //# sourceMappingURL=decode.js.map

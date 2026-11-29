@@ -27,11 +27,11 @@ const parseGroupNode = (group) => {
     const descNode = (0, iq_js_1.childOf)(group, 'description');
     const participants = [];
     for (const entry of (0, iq_js_1.childrenNamed)(group, 'participant').slice(0, MAX_PARTICIPANTS)) {
-        const jid = (0, iq_js_1.attrOf)(entry, 'jid') ?? (0, iq_js_1.attrOf)(entry, 'phone_number') ?? (0, iq_js_1.attrOf)(entry, 'lid');
-        if (!jid) {
+        const participantId = (0, iq_js_1.participantIdOf)(entry);
+        if (!participantId) {
             continue;
         }
-        const participant = { id: jid };
+        const participant = { id: participantId };
         const admin = (0, iq_js_1.attrOf)(entry, 'type');
         if (admin !== undefined) {
             participant.admin = admin;
@@ -154,6 +154,9 @@ class GroupsService {
         this.bus?.emit('groups.update', { groups: [{ id: jid, ...(description !== undefined ? { description } : {}) }] });
     }
     async participantsUpdate(jid, participants, action) {
+        if (!Array.isArray(participants) || participants.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'participantsUpdate requires at least one participant', {});
+        }
         // One stanza carries at most MAX_PARTICIPANTS participants: send
         // a larger list as successive stanzas, merge the outcomes, and
         // emit one update per batch that actually reached the server, so
@@ -265,6 +268,7 @@ class GroupsService {
         const duration = (0, iq_js_1.sanitizeInt)(durationSeconds, 0);
         const child = duration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(duration) } } : { tag: 'not_ephemeral', attrs: {} };
         await this.groupQuery(jid, 'set', [child]);
+        this.bus?.emit('groups.update', { groups: [{ id: jid, ephemeralDuration: duration }] });
     }
     async joinApprovalMode(jid, on) {
         await this.groupQuery(jid, 'set', [
@@ -274,11 +278,13 @@ class GroupsService {
                 content: [{ tag: 'group_join', attrs: { state: on ? 'on' : 'off' } }]
             }
         ]);
+        this.bus?.emit('groups.update', { groups: [{ id: jid, joinApprovalMode: on }] });
     }
     async memberAddMode(jid, mode) {
         await this.groupQuery(jid, 'set', [
             { tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
         ]);
+        this.bus?.emit('groups.update', { groups: [{ id: jid, memberAddMode: mode }] });
     }
     async fetchAllParticipating() {
         const result = await this.iq.queryIq({

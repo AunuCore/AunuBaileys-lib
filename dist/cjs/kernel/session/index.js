@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.readProtoFields = exports.ProtoWriter = exports.encodeServerHello = exports.encodeClientPayload = exports.encodeClientHello = exports.encodeClientFinish = exports.encodeCertificateDetails = exports.encodeCertChain = exports.decodeHandshakeMessage = exports.decodeClientPayload = exports.decodeCertificateDetails = exports.decodeCertChain = exports.x25519SharedSecret = exports.sha256 = exports.hkdfSha256 = exports.generateX25519KeyPair = exports.generateEd25519KeyPair = exports.ed25519Verify = exports.ed25519Sign = exports.counterIv = exports.aesGcmEncrypt = exports.aesGcmDecrypt = exports.PairingMachine = exports.PAIRING_TRANSITIONS = exports.PAIRING_STATES = exports.PAIRING_EVENTS = exports.snapshotCredentials = exports.normalizeKeyMaterial = exports.normalizeCredentials = exports.MemoryCredsStore = exports.verifyCertChain = exports.frameMessage = exports.TransportCipher = exports.STREAM_HEADER = exports.PINNED_CERT_ROOT = exports.NoiseResponder = exports.NoiseInitiator = exports.MAX_FRAME_SIZE = exports.FrameReassembler = exports.buildStreamIntro = void 0;
+exports.PAIRING_REF_TTL_MS = exports.PAIRING_REF_GRACE_MS = exports.PAIRING_CODE_LENGTH = exports.MIN_PAIRING_CODE_TIMEOUT_MS = exports.MAX_PAIRING_CODE_TIMEOUT_MS = exports.MAX_COMPANION_FINISH_ATTEMPTS = exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS = exports.readProtoFields = exports.ProtoWriter = exports.MAX_PROTO_FIELDS = exports.encodeServerHello = exports.encodeClientPayload = exports.encodeClientHello = exports.encodeClientFinish = exports.encodeCertificateDetails = exports.encodeCertChain = exports.decodeHandshakeMessage = exports.decodeClientPayload = exports.decodeCertificateDetails = exports.decodeCertChain = exports.x25519SharedSecret = exports.sha256 = exports.hkdfSha256 = exports.generateX25519KeyPair = exports.generateEd25519KeyPair = exports.ed25519Verify = exports.ed25519Sign = exports.counterIv = exports.aesGcmEncrypt = exports.aesGcmDecrypt = exports.PairingMachine = exports.PAIRING_TRANSITIONS = exports.PAIRING_STATES = exports.PAIRING_EVENTS = exports.MAX_QR_CHALLENGE_REISSUES = exports.MAX_CODE_CHALLENGE_REISSUES = exports.snapshotCredentials = exports.normalizeKeyMaterial = exports.normalizeCredentials = exports.MemoryCredsStore = exports.verifyCertChain = exports.frameMessage = exports.TransportCipher = exports.STREAM_HEADER = exports.PINNED_CERT_ROOT = exports.NoiseResponder = exports.NoiseInitiator = exports.MAX_FRAME_SIZE = exports.FrameReassembler = exports.buildStreamIntro = void 0;
+exports.validatePairingCustomCode = exports.sanitizePairingCodeTimeoutMs = exports.pairingRefsEqual = exports.normalizePairingPhone = exports.isValidPairingRef = exports.hasProvisionalPairingMarkers = exports.generatePairingCode = exports.extractPairingReference = exports.classifyNodeError = exports.buildPairingCompanionHelloNode = exports.buildCompanionFinishNode = exports.PairingRateLimitError = exports.PairingConflictError = exports.PairingCodeManager = void 0;
 var noise_js_1 = require("./noise.js");
 Object.defineProperty(exports, "buildStreamIntro", { enumerable: true, get: function () { return noise_js_1.buildStreamIntro; } });
 Object.defineProperty(exports, "FrameReassembler", { enumerable: true, get: function () { return noise_js_1.FrameReassembler; } });
@@ -18,6 +19,8 @@ Object.defineProperty(exports, "normalizeCredentials", { enumerable: true, get: 
 Object.defineProperty(exports, "normalizeKeyMaterial", { enumerable: true, get: function () { return creds_js_1.normalizeKeyMaterial; } });
 Object.defineProperty(exports, "snapshotCredentials", { enumerable: true, get: function () { return creds_js_1.snapshotCredentials; } });
 var pairing_js_1 = require("./pairing.js");
+Object.defineProperty(exports, "MAX_CODE_CHALLENGE_REISSUES", { enumerable: true, get: function () { return pairing_js_1.MAX_CODE_CHALLENGE_REISSUES; } });
+Object.defineProperty(exports, "MAX_QR_CHALLENGE_REISSUES", { enumerable: true, get: function () { return pairing_js_1.MAX_QR_CHALLENGE_REISSUES; } });
 Object.defineProperty(exports, "PAIRING_EVENTS", { enumerable: true, get: function () { return pairing_js_1.PAIRING_EVENTS; } });
 Object.defineProperty(exports, "PAIRING_STATES", { enumerable: true, get: function () { return pairing_js_1.PAIRING_STATES; } });
 Object.defineProperty(exports, "PAIRING_TRANSITIONS", { enumerable: true, get: function () { return pairing_js_1.PAIRING_TRANSITIONS; } });
@@ -44,6 +47,30 @@ Object.defineProperty(exports, "encodeClientFinish", { enumerable: true, get: fu
 Object.defineProperty(exports, "encodeClientHello", { enumerable: true, get: function () { return proto_js_1.encodeClientHello; } });
 Object.defineProperty(exports, "encodeClientPayload", { enumerable: true, get: function () { return proto_js_1.encodeClientPayload; } });
 Object.defineProperty(exports, "encodeServerHello", { enumerable: true, get: function () { return proto_js_1.encodeServerHello; } });
+Object.defineProperty(exports, "MAX_PROTO_FIELDS", { enumerable: true, get: function () { return proto_js_1.MAX_PROTO_FIELDS; } });
 Object.defineProperty(exports, "ProtoWriter", { enumerable: true, get: function () { return proto_js_1.ProtoWriter; } });
 Object.defineProperty(exports, "readProtoFields", { enumerable: true, get: function () { return proto_js_1.readProtoFields; } });
+// Phase 2: validated pairing-code flow + node-error classifier.
+var pairing_code_js_1 = require("./pairing-code.js");
+Object.defineProperty(exports, "DEFAULT_PAIRING_CODE_TIMEOUT_MS", { enumerable: true, get: function () { return pairing_code_js_1.DEFAULT_PAIRING_CODE_TIMEOUT_MS; } });
+Object.defineProperty(exports, "MAX_COMPANION_FINISH_ATTEMPTS", { enumerable: true, get: function () { return pairing_code_js_1.MAX_COMPANION_FINISH_ATTEMPTS; } });
+Object.defineProperty(exports, "MAX_PAIRING_CODE_TIMEOUT_MS", { enumerable: true, get: function () { return pairing_code_js_1.MAX_PAIRING_CODE_TIMEOUT_MS; } });
+Object.defineProperty(exports, "MIN_PAIRING_CODE_TIMEOUT_MS", { enumerable: true, get: function () { return pairing_code_js_1.MIN_PAIRING_CODE_TIMEOUT_MS; } });
+Object.defineProperty(exports, "PAIRING_CODE_LENGTH", { enumerable: true, get: function () { return pairing_code_js_1.PAIRING_CODE_LENGTH; } });
+Object.defineProperty(exports, "PAIRING_REF_GRACE_MS", { enumerable: true, get: function () { return pairing_code_js_1.PAIRING_REF_GRACE_MS; } });
+Object.defineProperty(exports, "PAIRING_REF_TTL_MS", { enumerable: true, get: function () { return pairing_code_js_1.PAIRING_REF_TTL_MS; } });
+Object.defineProperty(exports, "PairingCodeManager", { enumerable: true, get: function () { return pairing_code_js_1.PairingCodeManager; } });
+Object.defineProperty(exports, "PairingConflictError", { enumerable: true, get: function () { return pairing_code_js_1.PairingConflictError; } });
+Object.defineProperty(exports, "PairingRateLimitError", { enumerable: true, get: function () { return pairing_code_js_1.PairingRateLimitError; } });
+Object.defineProperty(exports, "buildCompanionFinishNode", { enumerable: true, get: function () { return pairing_code_js_1.buildCompanionFinishNode; } });
+Object.defineProperty(exports, "buildPairingCompanionHelloNode", { enumerable: true, get: function () { return pairing_code_js_1.buildPairingCompanionHelloNode; } });
+Object.defineProperty(exports, "classifyNodeError", { enumerable: true, get: function () { return pairing_code_js_1.classifyNodeError; } });
+Object.defineProperty(exports, "extractPairingReference", { enumerable: true, get: function () { return pairing_code_js_1.extractPairingReference; } });
+Object.defineProperty(exports, "generatePairingCode", { enumerable: true, get: function () { return pairing_code_js_1.generatePairingCode; } });
+Object.defineProperty(exports, "hasProvisionalPairingMarkers", { enumerable: true, get: function () { return pairing_code_js_1.hasProvisionalPairingMarkers; } });
+Object.defineProperty(exports, "isValidPairingRef", { enumerable: true, get: function () { return pairing_code_js_1.isValidPairingRef; } });
+Object.defineProperty(exports, "normalizePairingPhone", { enumerable: true, get: function () { return pairing_code_js_1.normalizePairingPhone; } });
+Object.defineProperty(exports, "pairingRefsEqual", { enumerable: true, get: function () { return pairing_code_js_1.pairingRefsEqual; } });
+Object.defineProperty(exports, "sanitizePairingCodeTimeoutMs", { enumerable: true, get: function () { return pairing_code_js_1.sanitizePairingCodeTimeoutMs; } });
+Object.defineProperty(exports, "validatePairingCustomCode", { enumerable: true, get: function () { return pairing_code_js_1.validatePairingCustomCode; } });
 //# sourceMappingURL=index.js.map

@@ -43,6 +43,8 @@ export declare class WsTransport implements Transport {
     private stopKeepAlive;
     private clearConnectTimer;
     private emitError;
+    /** Notify close subscribers, then engage the reconnect policy for an unexpected close. */
+    private emitClose;
 }
 export {};
 //# sourceMappingURL=ws-transport.d.ts.map

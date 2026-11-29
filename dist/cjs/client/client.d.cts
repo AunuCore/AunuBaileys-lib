@@ -116,6 +116,8 @@ export interface ClientOptions {
     payloadOptions?: ClientPayloadOptions;
     /** Which challenge channel to enter after the handshake when unregistered. Default 'scan'. */
     pairingMode?: 'scan' | 'code';
+    /** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
+    pairingCodeTimeoutMs?: number;
     connectTimeoutMs?: number;
     /** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
     keepAliveIntervalMs?: number;
@@ -177,6 +179,22 @@ export interface Client {
      * 'creds' event fires and before the machine enters registered.
      */
     completePairing(rawCreds: RawCredentials): Promise<void>;
+    /**
+     * Request a pairing code for a phone number through the validated
+     * companion-hello query (spec/catalog-fragments/p2-pairing.md). The
+     * returned code is exposed only after the server returns a pairing
+     * reference. Throws a structured 409 when the client is already
+     * registered or a request is already pending, and a structured 429
+     * (never auto-retried, provisional credentials rolled back) when
+     * the server rate-limits the request.
+     */
+    requestPairingCode(phoneNumber: string, customCode?: string): Promise<string>;
+    /**
+     * Cancel a pending pairing-code request, rolling the provisional
+     * credentials back from the pre-request snapshot. Resolves false
+     * when no request was pending.
+     */
+    cancelPairingCode(): Promise<boolean>;
     /**
      * Explicit reset out of `failed` (spec pairing Bagian 5/10): clears
      * the attempt budget and the reconnect timer so a fresh connect()

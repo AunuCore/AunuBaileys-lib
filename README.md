@@ -6,9 +6,29 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.1.** The design
+**Status: released as `@aunucore/baileys` 3.0.2.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.2
+
+A maintenance release fixing verified defects across the Signal store,
+session recovery, media upload, group retry receipts and the transport
+layer: save boundaries in the in-memory Signal store now reject
+malformed identity, session, pre-key and sender-key records at the
+boundary instead of failing later at load; a session reset after a
+decrypt failure now builds its recovery bundle before resetting, so a
+failed bundle build aborts without a destructive reset; media upload
+responses are size-bounded (1 MiB); group retry receipts after a
+sender-key rotation no longer silently drop non-requesting members;
+and a deep scan hardened media-key derivation, custom upload-host
+handling, provisional pairing markers across restarts, sender-key
+migration ranges, the WebSocket inbound size cap (16 MiB) and frame
+reassembly.
+
+New surfaces: the AI rich tag card (`richTagCard` content kind) with
+a golden-vector test, and history-sync on-demand requests that reject
+unrecorded wire shapes by name instead of silently dropping them.
 
 ## What's new in 3.0.1
 

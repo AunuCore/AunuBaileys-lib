@@ -49,9 +49,14 @@ export { ContactsService, type ContactStatus, type OnWhatsAppResult } from './co
 export { PresenceService, type PresenceType } from './presence.js'
 export {
 	NewsletterService,
+	buildForwardChannelContent,
+	extractNewsletterInviteCode,
+	normalizeForwardedNewsletterInfo,
 	parseNewsletterMetadata,
+	type ForwardChannelSender,
 	type NewsletterMessageRef,
-	type NewsletterMetadata
+	type NewsletterMetadata,
+	type NormalizedForwardedNewsletterInfo
 } from './newsletter.js'
 export {
 	MediaService,
@@ -105,6 +110,7 @@ export {
 	type ServiceEventName
 } from './events-config.js'
 export {
+	BOT_CAPABILITY_TYPES,
 	buildMessageProto,
 	buildSenderKeyDistributionProto,
 	contentKindOf,
@@ -123,6 +129,7 @@ export {
 	type EventInput,
 	type ExtendedTextInput,
 	type ForwardInput,
+	type ForwardedNewsletterInfo,
 	type GroupInviteInput,
 	type ImageInput,
 	type InteractiveButtonInput,
@@ -142,6 +149,8 @@ export {
 	type ProductInput as ProductMessageInput,
 	type QuotedRef,
 	type ReactionInput,
+	type RichTagCardInput,
+	type RichTagCardSubmessage,
 	type SenderKeyDistributionInput,
 	type StickerAudioInput,
 	type StickerInput,
@@ -154,7 +163,9 @@ export {
 	BIZ_REQUIRED_KINDS,
 	assertAddressable,
 	buildOutgoing,
+	mediaSpoilerOf,
 	relayOutgoing,
+	withMediaSpoiler,
 	type AddressAssertOptions,
 	type BuildOutgoingOptions,
 	type BuildOutgoingResult
@@ -173,6 +184,7 @@ export {
 } from './messages.js'
 export { PollManager, sha256HexOf, type PollResults, type StoredPoll } from './poll.js'
 export {
+	getMediaType,
 	inspectMediaDownload,
 	type InspectedLocation,
 	type InspectedMedia,
@@ -261,3 +273,29 @@ export {
 	type RichTextPrimitive,
 	type RichTipPrimitive
 } from './rich-message.js'
+
+// Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
+export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow, type ConditionalRevealMessage, type DecodedScheduledMessage, type EncryptWithRevealKeyOptions, type ScheduleMessageInput, type ScheduleWindow, type ScheduledEntry, type ScheduledEnvelope, type ScheduledMeta, type ScheduledTargetKind, type UnscheduleDescriptor } from './scheduled.js'
+export { buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, makeNewsletterStatusSender, parseNewsletterStatusAck, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
+export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
+export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest, type HistorySyncOnDemandField, type HistorySyncOnDemandRequestDescriptor, type HistorySyncOnDemandRequestInput, type HistorySyncRecordedField, type HistorySyncRecordedMessageType } from './history-sync.js'
+export { AIRichBuilder, ButtonBuilder, ButtonV2Builder, CarouselBuilder, MAX_BUILDER_BUTTONS, MAX_CAROUSEL_CARDS, MB, MESSAGE_BUILDER_VERSION, Toolkit, type BuilderCard, type BuilderSender, type BuiltBuilderMessage } from './message-builder.js'
+export { BanChecker, MAX_BAN_CHECK_DIGITS, MIN_BAN_CHECK_DIGITS, checkBan, normalizeBanCheckNumber, type BanCheckProvider, type BanCheckProviderResult, type BanCheckResult } from './ban-check.js'
+export { MAX_RICH_MENU_BUTTONS, MAX_RICH_MENU_CARDS, RichMenuBuilder, buildRichMenu, sendRichMenu, type BuiltRichMenu, type RichMenuBody, type RichMenuCardSpec, type RichMenuFooter, type RichMenuHeader, type RichMenuSpec } from './rich-menu.js'
+export { MAX_NATIVE_FLOW_PARAMS_BYTES, buildReviewAndPayMessage, prepareNativeFlowMessageForRelay, sendReviewAndPay, validateReviewAndPayParams, type NativeFlowAmount, type NativeFlowSender, type ReviewAndPayBuildResult, type ReviewAndPayInput, type ReviewAndPayItem, type ReviewAndPayOrder, type ReviewAndPayPayload, type ReviewAndPayType, type ValidatedNativeFlow, type ValidatedNativeFlowButton } from './native-flow.js'
+export { buildSocialPreview, type SocialPreviewDeferred, type SocialPreviewInput, type SocialPreviewResult } from './link-preview.js'
+export { MAX_MUSIC_ALLOWED_HOSTS, MUSIC_ALLOWLIST_DEFERRED_REASON, STICKER_CONSTRUCTOR_DEFERRED_REASON, buildChannelSticker, buildLinkSticker, buildLocationSticker, buildMessageSticker, buildMusicAllowlist, buildMusicMessage, buildMusicSticker, isDeferredStickerConstructor, isMusicHostAllowed, listDeferredStickerConstructors, parseMusicUrlHost, type ChannelStickerInput, type DeferredStickerConstructor, type LinkStickerInput, type LocationStickerInput, type MessageStickerInput, type MusicMessageOptions, type MusicStickerInput, type MusicTrackInput, type StickerConstructorKind } from './status-stickers.js'
+export { MAX_VOICE_WAKE_PHRASE_LENGTH, MAX_VOICE_WAKE_SCOPES, VOICE_RECOGNITION_DEFERRED_REASON, VoiceWakePhraseStore, bindVoiceRecognition, matchVoiceWakePhrase, normalizeWakeText, type BindVoiceRecognitionOptions, type VoiceRecognitionPort, type VoiceWakeBinding, type VoiceWakeMatch } from './voice-wake.js'
+export { HTML_APP_BUDGET_BYTES, HTML_APP_CEILING_BYTES, HTML_APP_GUARD_DEFERRED_REASON, MAX_MULTIPLAYER_SEAT, MULTIPLAYER_RECONNECT_INITIAL_MS, MULTIPLAYER_RECONNECT_MAX_MS, MULTIPLAYER_TRANSPORT_DEFERRED_REASON, buildMultiplayerPrelude, multiplayerReconnectDelayMs, validateHtmlApp, type HtmlAppInput, type HtmlAppStorageDeclaration, type HtmlAppValidation, type HtmlAppVisibility, type MultiplayerPrelude, type MultiplayerPreludeInput } from './html-app.js'
+export { AudioNormalizer, BroadcastRelay, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, KeepInChat, LOCATION_CARD_DEFERRED, MAX_BROADCAST_JIDS, broadcastJidList, buildFooterAudio, buildLocationButtonCard, buildProductHeader, buildStickerReaction, buildViewOnceText, keepInChat, normalizeAudioWith, sendLocationButtonCard, sendStickerReaction, sendViewOnceText, unkeepInChat, validateAudioNormalizeParams, validateBroadcastJidList, validateKeepMessageKey, type AudioNormalizeParams, type AudioNormalizeProcessor, type AudioNormalizeResult, type BroadcastRelayFailure, type BroadcastRelayResult, type BroadcastRelaySender, type BuiltLocationButtonCard, type BuiltStickerReaction, type BuiltViewOnceText, type KeepInChatPort, type LocationButtonCardSpec, type RelayProtoSender, type ResolvedAudioNormalizeParams } from './relay-extras.js'
+export { MAX_CALL_FRAME_BYTES, MAX_FRAMES_PER_PUMP, MAX_TRACKED_CALLS, MediaFeeder, VOIP_DEFERRED_WIRE_SURFACES, VoipSignalingService, parseCallTransitions, type CallTransition, type TrackedCall, type VoipFrameSourcePort, type VoipMediaEnginePort, type VoipMediaKind, type VoipRelayTransportPort, type VoipSignalingOptions } from './voip.js'
+export { MAX_VOICE_AUDIO_BYTES, MAX_VOICE_SAMPLE_RATE, MIN_VOICE_SAMPLE_RATE, VoiceRecognitionService, type SpeechRecognitionEnginePort, type VoiceRecognitionInput, type VoiceRecognitionResult } from './voice-recognition.js'
+export { MAX_USERNAME_QUERY_USERS, USERNAME_MAX_LENGTH, UsernameService, buildUsernameQueryNode, isUsernameFormatValid, parseUsernameList, validateUsernameFormat, type UsernameFormatResult, type UsernameLookupResult, type UsernameQueryOptions, type UsernameServiceOptions } from './username.js'
+export { RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS, createReconnectManager, type ReconnectCloseInfo, type ReconnectConnectionInfo, type ReconnectManager, type ReconnectManagerOptions, type ReconnectSocket } from './reconnect-manager.js'
+export { ANTI_DELETE_DEFAULT_MAX_MESSAGES, ANTI_DELETE_DEFAULT_TTL_MS, AntiDeleteWatcher, onMessageDeleted, type AntiDeleteHandler, type AntiDeleteOptions, type DeletedMessageInfo } from './anti-delete.js'
+export { MAX_PHOTO_REACTIONS, PHOTO_REACTION_CACHE_TTL_MS, PhotoReactions, REACTION_TAP_MAX_AGE_MS, ReactionTapWatcher, isAnimatedWebp, isWebp, type PhotoReactionsOptions, type ReactionSendPort, type ReactionTapEvent, type ReactionTapOptions, type ReactionTapSource, type StickerConvertPort, type StickerReactionOptions, type StickerUploadPort } from './photo-reactions.js'
+export { QuizPollTracker, buildQuizPoll, type QuizGrade, type QuizPollDescriptor, type QuizPollInput, type QuizPollResults } from './quiz-poll.js'
+export { NewsletterVotePoll, type NewsletterPollVote, type NewsletterPollVoteInput, type NewsletterVotePort, type NewsletterVotePortResult, type NewsletterVoteReceipt } from './newsletter-vote-poll.js'
+export { SendQueue, createSendQueue, type SendQueueOptions, type SendQueuePort } from './send-queue.js'
+export { compareVersions, createVersionStore, newerVersion, type FetchLatestVersion, type VersionStorage, type VersionStore, type VersionStoreOptions } from './version-store.js'
+export { ViewOnceDownloader, downloadViewOnce, type ViewOnceDownloadPort, type ViewOnceDownloadResult } from './view-once-download.js'

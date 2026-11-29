@@ -1,0 +1,259 @@
+// Voice wake-phrase surface (D-1481-F) — LOCAL surface.
+//
+// Recorded facts (spec fragment spec/catalog-fragments/p2-stickers.md,
+// written before this code): the names bindVoiceRecognition,
+// matchVoiceWakePhrase, and get/removeVoiceWakePhrase exist on the
+// recorded surface. NOT recorded: any speech-recognition engine,
+// audio format, or wire shape.
+//
+// Wake-phrase matching is pure local string logic, so it is built for
+// real here: phrases are stored per scope on an explicit store
+// instance (no module singleton), matching normalises both sides and
+// requires a word boundary after the phrase. Actual speech
+// recognition is DEFERRED as an engine — the only path to it is the
+// caller-injected recognition port that bindVoiceRecognition binds:
+// the port owns audio and models, this module owns phrases and
+// matching, and a binding disposes to exactly zero subscriptions.
+
+import { KernelError } from '../kernel/errors.js'
+
+// ---- errors and bounds -----------------------------------------------------------
+
+const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`voice/${code}`, message, context)
+}
+
+export const VOICE_RECOGNITION_DEFERRED_REASON =
+	'no speech-recognition engine is recorded in recon-1481 (family D-1481-F); recognition runs only through a caller-injected port'
+
+/** Registry bound on distinct scopes (invariant A: every collection is capped). */
+export const MAX_VOICE_WAKE_SCOPES = 1000
+/** A wake phrase is a short spoken trigger, not a paragraph. */
+export const MAX_VOICE_WAKE_PHRASE_LENGTH = 128
+const MAX_TRANSCRIPT_LENGTH = 65536
+
+// ---- guards -------------------------------------------------------------------------
+
+const reqScope = (value: unknown): string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		fail('invalid-input', 'a voice wake scope must be a non-empty string', { scope: String(value) })
+	}
+
+	return value as string
+}
+
+const reqText = (value: unknown, what: string, maxLength: number): string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		fail('invalid-input', `${what} must be a non-empty string`, { what })
+	}
+
+	if ((value as string).length > maxLength) {
+		fail('invalid-input', `${what} exceeds the ${maxLength}-character cap`, { what, length: (value as string).length })
+	}
+
+	return value as string
+}
+
+// ---- matching -------------------------------------------------------------------------
+
+/**
+ * Normalise one side of a wake-phrase comparison: lowercase, drop
+ * punctuation, collapse every whitespace run to one space, trim. Both
+ * the stored phrase and each transcript pass through this same
+ * function, so capitalisation and punctuation never decide a match.
+ */
+export const normalizeWakeText = (value: unknown, what = 'text'): string => {
+	const text = reqText(value, what, MAX_TRANSCRIPT_LENGTH)
+	return text
+		.toLowerCase()
+		.replace(/[^\p{L}\p{N}\s]/gu, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+}
+
+export interface VoiceWakeMatch {
+	/** The stored phrase, as supplied when it was set (not normalised). */
+	phrase: string
+	/** The transcript remainder after the wake phrase, normalised; empty when the transcript was exactly the phrase. */
+	remainder: string
+	/** The normalised transcript that matched. */
+	transcript: string
+}
+
+/**
+ * The recorded phrase matcher, as a pure function: the transcript
+ * matches when, after normalisation, it equals the phrase or begins
+ * with the phrase followed by a word boundary — a phrase that merely
+ * prefixes a longer word ('halo' inside 'halogen') does not match.
+ * Returns the match (with the remainder a caller would hand to a
+ * command parser) or null. An empty-after-normalisation phrase or
+ * transcript is a structured rejection, never a silent non-match.
+ */
+export const matchVoiceWakePhrase = (transcript: unknown, phrase: unknown): VoiceWakeMatch | null => {
+	const normalizedPhrase = normalizeWakeText(phrase, 'wake phrase')
+	if (normalizedPhrase.length === 0) {
+		fail('invalid-input', 'a wake phrase must contain at least one letter or digit', { what: 'wake phrase' })
+	}
+
+	const normalizedTranscript = normalizeWakeText(transcript, 'transcript')
+	if (normalizedTranscript.length === 0) {
+		return null
+	}
+
+	if (normalizedTranscript === normalizedPhrase) {
+		return { phrase: phrase as string, remainder: '', transcript: normalizedTranscript }
+	}
+
+	if (normalizedTranscript.startsWith(`${normalizedPhrase} `)) {
+		return { phrase: phrase as string, remainder: normalizedTranscript.slice(normalizedPhrase.length + 1), transcript: normalizedTranscript }
+	}
+
+	return null
+}
+
+// ---- per-scope phrase store --------------------------------------------------------------
+
+/**
+ * Wake phrases by scope (a chat, a device, a session — the caller
+ * chooses what a scope names). All state lives on the instance;
+ * dispose() empties it. Setting a phrase for a new scope past the
+ * scope cap is a structured rejection, never a silent eviction of
+ * someone else's phrase.
+ */
+export class VoiceWakePhraseStore {
+	private readonly phrases = new Map<string, string>()
+
+	setVoiceWakePhrase(scope: unknown, phrase: unknown): string {
+		const id = reqScope(scope)
+		const text = reqText(phrase, 'wake phrase', MAX_VOICE_WAKE_PHRASE_LENGTH)
+		if (normalizeWakeText(text, 'wake phrase').length === 0) {
+			fail('invalid-input', 'a wake phrase must contain at least one letter or digit', { scope: id })
+		}
+
+		if (!this.phrases.has(id) && this.phrases.size >= MAX_VOICE_WAKE_SCOPES) {
+			fail('too-many-scopes', `voice wake phrases are capped at ${MAX_VOICE_WAKE_SCOPES} scopes`, { scope: id })
+		}
+
+		this.phrases.set(id, text)
+		return text
+	}
+
+	getVoiceWakePhrase(scope: unknown): string | undefined {
+		return this.phrases.get(reqScope(scope))
+	}
+
+	removeVoiceWakePhrase(scope: unknown): boolean {
+		return this.phrases.delete(reqScope(scope))
+	}
+
+	/** Match a transcript against the phrase stored for one scope; no phrase stored means no match. */
+	match(scope: unknown, transcript: unknown): VoiceWakeMatch | null {
+		const phrase = this.getVoiceWakePhrase(scope)
+		if (phrase === undefined) {
+			return null
+		}
+
+		return matchVoiceWakePhrase(transcript, phrase)
+	}
+
+	get size(): number {
+		return this.phrases.size
+	}
+
+	dispose(): void {
+		this.phrases.clear()
+	}
+}
+
+// ---- recognition port binding --------------------------------------------------------------
+
+/**
+ * The injected recognition port: the caller's engine owns audio
+ * capture and speech-to-text; it pushes finished transcripts to the
+ * handler and returns an unsubscribe function. This module never
+ * opens a microphone or a socket itself.
+ */
+export interface VoiceRecognitionPort {
+	subscribe(handler: (transcript: string) => void): () => void
+}
+
+export interface VoiceWakeBinding {
+	readonly scope: string
+	/** True until dispose() runs. */
+	readonly active: boolean
+	dispose(): void
+}
+
+export interface BindVoiceRecognitionOptions {
+	scope: string
+	store: VoiceWakePhraseStore
+	onWake: (match: VoiceWakeMatch) => void
+	/** Receives transcripts the port pushed that were malformed (non-string / empty); without it they are dropped by the port contract check below. */
+	onInvalidTranscript?: (value: unknown) => void
+}
+
+/**
+ * Bind an injected recognition port to one scope of a phrase store:
+ * every transcript the port pushes is matched against the scope's
+ * current phrase (a phrase changed or removed after binding takes
+ * effect on the next transcript) and onWake fires only on a match.
+ * dispose() unsubscribes exactly once and is idempotent, leaving zero
+ * subscriptions behind (invariant A).
+ */
+export const bindVoiceRecognition = (port: unknown, options: BindVoiceRecognitionOptions): VoiceWakeBinding => {
+	if (!port || typeof port !== 'object' || typeof (port as VoiceRecognitionPort).subscribe !== 'function') {
+		fail('invalid-port', `bindVoiceRecognition needs a recognition port with subscribe(): ${VOICE_RECOGNITION_DEFERRED_REASON}`, {})
+	}
+
+	if (!options || typeof options !== 'object') {
+		fail('invalid-input', 'bindVoiceRecognition requires binding options', {})
+	}
+
+	const scope = reqScope(options.scope)
+	if (!(options.store instanceof VoiceWakePhraseStore)) {
+		fail('invalid-input', 'bindVoiceRecognition requires a VoiceWakePhraseStore', { scope })
+	}
+
+	if (typeof options.onWake !== 'function') {
+		fail('invalid-input', 'bindVoiceRecognition requires an onWake callback', { scope })
+	}
+
+	const store = options.store
+	const onWake = options.onWake
+	const onInvalid = options.onInvalidTranscript
+	let active = true
+	const unsubscribe = (port as VoiceRecognitionPort).subscribe((transcript: string) => {
+		if (!active) {
+			return
+		}
+
+		if (typeof transcript !== 'string' || transcript.length === 0) {
+			onInvalid?.(transcript)
+			return
+		}
+
+		const match = store.match(scope, transcript)
+		if (match) {
+			onWake(match)
+		}
+	})
+	if (typeof unsubscribe !== 'function') {
+		active = false
+		fail('invalid-port', 'a recognition port subscribe() must return an unsubscribe function', { scope })
+	}
+
+	return {
+		scope,
+		get active(): boolean {
+			return active
+		},
+		dispose(): void {
+			if (!active) {
+				return
+			}
+
+			active = false
+			;(unsubscribe as () => void)()
+		}
+	}
+}

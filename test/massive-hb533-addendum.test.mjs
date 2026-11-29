@@ -209,8 +209,15 @@ test('HB-533 addendum: a 1:1 retry re-send preserves viewOnce v2 + message secre
 	}
 })
 
-test('HB-533 addendum: a 1:1 retry re-send preserves the envelope from the inbound store', async () => {
-	const { a, b, portA, serviceA, portB, serviceB, upsertsB } = await pairedServices()
+test('HB-533 addendum + MS-001: the inbound store keeps the envelope, but a retry receipt naming an inbound message is answered not-in-store', async () => {
+	// CHANGED by the MS-001 fix (HB-533 facet): this test used to
+	// assert that B answers A's retry receipt by re-sending the
+	// message from its INBOUND store. That behaviour is exactly the
+	// reflection MS-001 files as a bug — a retry receipt may only be
+	// answered for a message the answerer itself sent (fromMe);
+	// an inbound id is treated like an unknown id. The envelope
+	// assertions on the inbound commit itself are unchanged.
+	const { portA, busB, serviceA, portB, serviceB, upsertsB } = await pairedServices()
 	try {
 		const secret = new Uint8Array(randomBytes(32))
 		await serviceA.send(
@@ -225,16 +232,15 @@ test('HB-533 addendum: a 1:1 retry re-send preserves the envelope from the inbou
 		assert.equal(stored?.viewOnce, 'v2', 'the inbound commit must keep the view-once version')
 		assert.deepEqual(stored?.messageSecret, secret, 'the inbound commit must keep the stamped secret')
 		assert.equal(stored?.aiLabel, true, 'the inbound commit must keep the AI label')
+		assert.equal(stored?.fromMe, false, 'the record is inbound: B did not send this message')
 
-		// A asks B for the message again; B answers from its inbound store.
+		const notFound = []
+		busB.on('messages.retry-not-found', (event) => notFound.push(event))
 		portB.inject({ tag: 'receipt', attrs: { from: A_JID, id: 'VO-2', type: 'retry' } })
-		await waitFor(() => portB.messagesTo(A_JID).length === 1, 'B answers the retry receipt with a re-send')
-		const resent = portB.messagesTo(A_JID)[0]
-		const parsed = await decryptParsed(a, B_ID, resent)
-		assert.equal(parsed.viewOnce, 'v2', 'the re-sent stanza must still carry the v2 view-once wrapper')
-		assert.deepEqual(parsed.messageSecret, secret, 'the re-sent stanza must carry the same message secret')
-		assert.equal(parsed.aiLabel, true, 'the re-sent stanza must still carry the AI label')
-		assert.deepEqual(parsed.content, { text: 'sekali-lihat' })
+		await waitFor(() => notFound.length === 1, 'B answers the retry receipt with retry-not-found')
+		assert.equal(notFound[0].reason, 'not-in-store', 'an inbound id is treated exactly like an unknown id (MS-001)')
+		await new Promise((resolve) => setTimeout(resolve, 50))
+		assert.equal(portB.messagesTo(A_JID).length, 0, 'nothing is re-sent for an inbound message id')
 	} finally {
 		serviceA.dispose()
 		serviceB.dispose()
@@ -467,8 +473,8 @@ test('HB-526 addendum: a dropped distribution fails loudly and is re-supplied on
 		)
 		assert.equal(
 			portA.droppedTracked,
-			9,
-			'nine tracked distribution attempts must have failed: 3 distribution attempts x 3 send attempts'
+			15,
+			'fifteen tracked distribution attempts must have failed: 3 distribution attempts x 5 send attempts (spec Bagian 7 budget, HB-603)'
 		)
 		assert.equal(deadLettersA.length, 1, 'the failed group send must land in the dead-letter list')
 		assert.equal(

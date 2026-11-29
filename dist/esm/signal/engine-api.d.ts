@@ -59,6 +59,8 @@ interface EngineModuleShape {
     };
     SessionRecord: {
         deserialize(serialized: unknown): EngineSessionRecord;
+        createEntry(): object;
+        prototype: object;
     };
     keyhelper: {
         generateIdentityKeyPair(): EngineKeyPair;

@@ -1,3 +1,12 @@
+/**
+ * Largest field count readProtoFields will decode from one payload.
+ * Every legitimate handshake message carries well under 10 fields; an
+ * unbounded count lets a peer fill a frame with two-byte varint fields
+ * and stall the event loop for seconds in BigInt parsing before the
+ * certificate is ever verified. 1024 is a loose cap, far above any
+ * real message, that bounds the parse cost of a hostile frame.
+ */
+export declare const MAX_PROTO_FIELDS = 1024;
 export declare class ProtoWriter {
     private readonly parts;
     varint(value: number | bigint): this;

@@ -115,6 +115,7 @@ class StubSignal {
 		this.decryptPeerIds = []
 		this.decryptGroupSenderIds = []
 		this.distributionSenderIds = []
+		this.resetPeerIds = []
 		this.encryptGate = undefined
 		this.activeEncrypts = 0
 		this.maxActiveEncrypts = 0
@@ -143,6 +144,41 @@ class StubSignal {
 	}
 
 	async processPeerBundle() {}
+
+	// The recovery-bundle surface (HB-609): the service builds the
+	// recovery bundle from these before it resets. This stub predates
+	// that surface and silently relied on the old reset-first order
+	// plus the never-throws bare fallback; with the HB-609 addendum 1
+	// order (bundle first, abort on failure) the double must implement
+	// the contract or every recovery attempt aborts as
+	// recovery-bundle-unavailable.
+	async ownPreKeyBundle() {
+		const pub = (fill) => {
+			const out = new Uint8Array(33)
+			out[0] = 5
+			out.fill(fill, 1)
+			return out
+		}
+		return {
+			signedPreKey: { keyId: 1, keyPair: { publicKey: pub(7), privateKey: new Uint8Array(32).fill(8) }, signature: new Uint8Array(64).fill(9) },
+			preKeys: [{ keyId: 2, keyPair: { publicKey: pub(10), privateKey: new Uint8Array(32).fill(11) } }]
+		}
+	}
+
+	async identityKeyPair() {
+		const out = new Uint8Array(33)
+		out[0] = 5
+		out.fill(12, 1)
+		return { publicKey: out, privateKey: new Uint8Array(32).fill(13) }
+	}
+
+	async registrationId() {
+		return 4242
+	}
+
+	async resetPeer(peerId) {
+		this.resetPeerIds.push(peerId)
+	}
 
 	async decryptFromGroup(_groupId, senderId, _body) {
 		this.decryptGroupSenderIds.push(senderId)
@@ -394,13 +430,26 @@ test('O-1470-A: consecutive decrypt failures escalate at the threshold and the c
 	}
 
 	await waitFor(() => events.decryptFailures.length === 3, 'three decrypt-failure events')
-	// Facet (a) of O-1470-A (a retry receipt per decrypt failure) is
-	// DEFERRED: the pinned pipeline tests require a decrypt failure to
-	// produce no receipt of any kind. Only the counter + escalation
-	// facet is asserted here.
-	assert.equal(port.receipts().length, 0, 'no receipt of any kind for an uncommitted message')
+	// Facet (a) of O-1470-A was DEFERRED in the 3.0.1 batch (a decrypt
+	// failure had to produce no receipt of any kind); the owner
+	// authorised it on 2026-11-29, changing this pinned expectation:
+	// at the threshold crossing the service resets the peer session
+	// and publishes ONE retry receipt — a re-send request for the
+	// crossing message, not a delivery receipt. No delivery receipt
+	// (type-less or read) is ever sent for an uncommitted message,
+	// and the first two failures of the run sent nothing.
 	await waitFor(() => events.escalations.length >= 1, 'escalation event after consecutive failures')
 	assert.equal(events.escalations[0].failures, 3)
+	await waitFor(() => port.receipts().length === 1, 'retry receipt after the session reset')
+	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the stale session is reset at the crossing')
+	const retryReceipts = port.receipts().filter((node) => node.attrs?.type === 'retry')
+	assert.equal(retryReceipts.length, 1, 'exactly one retry receipt for the whole run')
+	assert.equal(retryReceipts[0].attrs.id, 'FAIL-3', 'the retry receipt names the crossing message')
+	assert.equal(
+		port.receipts().filter((node) => node.attrs?.type !== 'retry').length,
+		0,
+		'no delivery receipt for an uncommitted message'
+	)
 
 	// A successful decrypt resets the consecutive counter: the next
 	// single failure must not escalate.

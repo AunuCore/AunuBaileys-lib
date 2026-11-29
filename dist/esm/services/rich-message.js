@@ -83,6 +83,12 @@ const validateCitations = (value, textLength, what) => {
     if (value === undefined) {
         return;
     }
+    // An empty list is a valid no-op (HB-581): the compiler itself
+    // treats a present-but-empty citations/entities list as absent,
+    // so the validator must not reject what compilation accepts.
+    if (Array.isArray(value) && value.length === 0) {
+        return;
+    }
     for (const entry of reqList(value, what, MAX_CITATIONS)) {
         const citation = reqRecord(entry, `${what} entry`);
         const start = reqIndex(citation['startIndex'], `${what}.startIndex`);
@@ -101,6 +107,10 @@ const validateCitations = (value, textLength, what) => {
 };
 const validateEntities = (value, textLength, what) => {
     if (value === undefined) {
+        return;
+    }
+    // Empty list: valid no-op, exactly as for citations (HB-581).
+    if (Array.isArray(value) && value.length === 0) {
         return;
     }
     for (const entry of reqList(value, what, MAX_ENTITIES)) {
@@ -336,6 +346,16 @@ export const parseRichEdit = (bytes) => {
     if (editedBytes === undefined) {
         fail('rich-edit-invalid', 'the edit protocol message carries no edited message');
     }
-    return { key: parseKeyBytes(keyBytes), content: parseMessageProto(editedBytes).content };
+    // Parse validates exactly what buildRichEdit validates (HB-582,
+    // invariant D): the target key must be a real key — the builder
+    // rejects an empty chat/id with 'rich-invalid-key', so the parser
+    // must not hand one back — and the embedded message must be the
+    // rich shape the builder only ever wraps, not arbitrary content.
+    const key = validateKey(parseKeyBytes(keyBytes));
+    const content = parseMessageProto(editedBytes).content;
+    if (!('aiRichResponse' in content)) {
+        fail('rich-edit-invalid', 'the edited message is not a rich message');
+    }
+    return { key, content };
 };
 //# sourceMappingURL=rich-message.js.map

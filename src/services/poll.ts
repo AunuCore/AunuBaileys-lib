@@ -308,6 +308,17 @@ export class PollManager {
 			return
 		}
 
+		// A vote only counts for the chat the poll belongs to
+		// (HB-606): the vote's own poll key names the chat it votes
+		// in, and it must be the poll's chat. A vote whose key names
+		// a different chat (e.g. a DM chat carrying a group poll's
+		// id) is ignored exactly like a vote for an unknown poll —
+		// without this check, anyone holding the poll's encKey could
+		// vote into the poll from outside its chat.
+		if (vote.pollKey.chat !== poll.chatId) {
+			return
+		}
+
 		try {
 			const hashes = this.decryptVote({ encPayload: vote.encPayload, encIv: vote.encIv }, pollId, info.message.from, poll.creatorJid)
 			this.ingestDecodedVote({ pollId, voter: info.message.from, selectedHashes: hashes })

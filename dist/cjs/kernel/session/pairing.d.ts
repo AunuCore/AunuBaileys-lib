@@ -12,6 +12,10 @@ export interface PairingTransition {
 export declare const PAIRING_TRANSITIONS: readonly PairingTransition[];
 /** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
 export declare const PAIRING_ATTEMPT_WINDOW_MS: number;
+/** Spec Bagian 10: a QR challenge may be re-issued at most 6 times within one attempt. */
+export declare const MAX_QR_CHALLENGE_REISSUES = 6;
+/** Spec Bagian 10: a pairing code may be re-issued at most 3 times within one attempt. */
+export declare const MAX_CODE_CHALLENGE_REISSUES = 3;
 export interface PairingMachineOptions {
     /** Maximum consecutive failed attempts before attempts-exhausted applies. Default 5. */
     maxAttempts?: number;
@@ -40,6 +44,8 @@ export declare class PairingMachine {
     private _state;
     private _attempts;
     private _windowStartedAt;
+    private _qrReissues;
+    private _codeReissues;
     private readonly history;
     private readonly maxAttempts;
     private readonly attemptWindowMs;
@@ -47,6 +53,10 @@ export declare class PairingMachine {
     constructor(options?: PairingMachineOptions);
     get state(): PairingState;
     get attempts(): number;
+    /** QR challenges re-issued so far within the current attempt (spec Bagian 10 cap: MAX_QR_CHALLENGE_REISSUES). */
+    get qrReissues(): number;
+    /** Pairing codes re-issued so far within the current attempt (spec Bagian 10 cap: MAX_CODE_CHALLENGE_REISSUES). */
+    get codeReissues(): number;
     /** Snapshot the running attempt window for persistence across restarts (spec Bagian 9). */
     snapshotAttemptWindow(): PairingAttemptWindow;
     /**
@@ -65,6 +75,7 @@ export declare class PairingMachine {
      */
     private pruneWindow;
     private clearWindow;
+    private clearReissues;
     get transitions(): readonly {
         from: PairingState;
         event: PairingEvent;

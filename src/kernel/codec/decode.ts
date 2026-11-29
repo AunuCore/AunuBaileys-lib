@@ -146,7 +146,30 @@ const readListSize = (reader: ByteReader, tag: number): number => {
 	}
 }
 
-const readString = (reader: ByteReader, tag: number): string => {
+/**
+ * Per-decode bookkeeping for the optional INTEROP_JID server. That server
+ * has no length or terminator, so a server-less value followed by more
+ * strings is indistinguishable from a value with a server until the rest
+ * of the frame is parsed. Candidates record the tag offset of every
+ * interop value read greedily; when the frame then fails, decodeNode
+ * retries with the candidate nearest the failure forced server-less.
+ */
+interface DecodeState {
+	serverlessInterop: Set<number>
+	interopCandidates: number[]
+}
+
+/** How many server-less retries one frame gets before its first error stands. */
+const MAX_INTEROP_RETRIES = 32
+
+const readString = (reader: ByteReader, tag: number, depth: number, state: DecodeState): string => {
+	// The JID forms nest strings inside strings; without a cap here a
+	// hostile frame recurses until the engine throws a raw RangeError,
+	// bypassing the node-depth cap that only guards child nodes.
+	if (depth > MAX_NODE_DEPTH) {
+		throw new CodecError('depth-exceeded', `nested JID string depth exceeds the ${MAX_NODE_DEPTH}-level safety cap`)
+	}
+
 	if (tag >= 1 && tag < SINGLE_TOKENS.length) {
 		return SINGLE_TOKENS[tag]!
 	}
@@ -174,8 +197,8 @@ const readString = (reader: ByteReader, tag: number): string => {
 		case TAG.BINARY_32:
 			return reader.utf8(reader.int(4))
 		case TAG.JID_PAIR: {
-			const user = readString(reader, reader.byte())
-			const server = readString(reader, reader.byte())
+			const user = readString(reader, reader.byte(), depth + 1, state)
+			const server = readString(reader, reader.byte(), depth + 1, state)
 			if (!server) {
 				throw new CodecError('invalid-jid-pair', 'JID pair without a server part')
 			}
@@ -183,9 +206,9 @@ const readString = (reader: ByteReader, tag: number): string => {
 			return formatJid(user, server)
 		}
 		case TAG.FB_JID: {
-			const user = readString(reader, reader.byte())
+			const user = readString(reader, reader.byte(), depth + 1, state)
 			const device = reader.int(2)
-			const server = readString(reader, reader.byte())
+			const server = readString(reader, reader.byte(), depth + 1, state)
 			if (!server) {
 				throw new CodecError('invalid-fb-jid', 'FB JID without a server part')
 			}
@@ -193,13 +216,21 @@ const readString = (reader: ByteReader, tag: number): string => {
 			return formatJid(user, server, device)
 		}
 		case TAG.INTEROP_JID: {
-			const user = readString(reader, reader.byte())
+			// The tag byte was just consumed by the caller, so this
+			// value's identity for server-less retries is its offset.
+			const tagOffset = reader.position - 1
+			const user = readString(reader, reader.byte(), depth + 1, state)
 			const device = reader.int(2)
 			const integrator = reader.int(2)
 			let server = 'interop'
+			if (state.serverlessInterop.has(tagOffset)) {
+				return `${integrator}-${formatJid(user, server, device)}`
+			}
+
+			state.interopCandidates.push(tagOffset)
 			const before = reader.position
 			try {
-				server = readString(reader, reader.byte())
+				server = readString(reader, reader.byte(), depth + 1, state)
 			} catch {
 				reader.position = before
 			}
@@ -213,7 +244,7 @@ const readString = (reader: ByteReader, tag: number): string => {
 		case TAG.AD_JID: {
 			const domainType = reader.byte()
 			const device = reader.byte()
-			const user = readString(reader, reader.byte())
+			const user = readString(reader, reader.byte(), depth + 1, state)
 			// Only the four mapped domain types are legal here (spec
 			// section 9.2); anything else is a structured decode error,
 			// not a silent fallback to the default server.
@@ -237,13 +268,13 @@ const readString = (reader: ByteReader, tag: number): string => {
 	}
 }
 
-const readNode = (reader: ByteReader, depth: number): BinaryNode => {
+const readNode = (reader: ByteReader, depth: number, state: DecodeState): BinaryNode => {
 	if (depth > MAX_NODE_DEPTH) {
 		throw new CodecError('depth-exceeded', `binary node nesting exceeds the ${MAX_NODE_DEPTH}-level safety cap`)
 	}
 
 	const listSize = readListSize(reader, reader.byte())
-	const header = readString(reader, reader.byte())
+	const header = readString(reader, reader.byte(), 0, state)
 	if (listSize < 1 || header.length === 0) {
 		throw new CodecError('invalid-node', 'a node requires a list size of at least 1 and a non-empty tag')
 	}
@@ -251,9 +282,13 @@ const readNode = (reader: ByteReader, depth: number): BinaryNode => {
 	const attrs: Record<string, string> = {}
 	const attrCount = (listSize - 1) >> 1
 	for (let i = 0; i < attrCount; i++) {
-		const key = readString(reader, reader.byte())
-		const value = readString(reader, reader.byte())
-		attrs[key] = value
+		const key = readString(reader, reader.byte(), 0, state)
+		const value = readString(reader, reader.byte(), 0, state)
+		// defineProperty, not assignment: on a plain record, assigning
+		// the key '__proto__' is silently dropped by the prototype
+		// setter, losing a peer attribute. Defining it stores it as an
+		// ordinary own data key without touching the prototype.
+		Object.defineProperty(attrs, key, { value, enumerable: true, writable: true, configurable: true })
 	}
 
 	let content: BinaryNode['content']
@@ -263,7 +298,7 @@ const readNode = (reader: ByteReader, depth: number): BinaryNode => {
 			const count = readListSize(reader, tag)
 			const children: BinaryNode[] = []
 			for (let i = 0; i < count; i++) {
-				children.push(readNode(reader, depth + 1))
+				children.push(readNode(reader, depth + 1, state))
 			}
 
 			content = children
@@ -274,7 +309,7 @@ const readNode = (reader: ByteReader, depth: number): BinaryNode => {
 		} else if (tag === TAG.BINARY_32) {
 			content = reader.bytes(reader.int(4))
 		} else {
-			content = readString(reader, tag)
+			content = readString(reader, tag, 0, state)
 		}
 	}
 
@@ -312,15 +347,45 @@ export const decodeNode = (frame: Uint8Array): BinaryNode => {
 		}
 	}
 
-	const reader = new ByteReader(payload)
-	const node = readNode(reader, 0)
-	// One frame carries exactly one node (spec section 2); leftover bytes
-	// mean the frame was corrupt or mis-framed upstream.
-	if (reader.remaining !== 0) {
-		throw new CodecError('trailing-bytes', `${reader.remaining} unconsumed byte(s) after the decoded node`, {
-			remaining: reader.remaining
-		})
-	}
+	// Greedy interop parsing first (spec section 9.4: the server is read
+	// when present). Only when the whole frame then fails do we retry,
+	// forcing the interop candidate nearest the failure to be read as
+	// server-less: its "server" bytes were really the following strings.
+	const serverlessInterop = new Set<number>()
+	for (let attempt = 0; ; attempt++) {
+		const state: DecodeState = { serverlessInterop, interopCandidates: [] }
+		const reader = new ByteReader(payload)
+		try {
+			const node = readNode(reader, 0, state)
+			// One frame carries exactly one node (spec section 2);
+			// leftover bytes mean the frame was corrupt or mis-framed
+			// upstream.
+			if (reader.remaining !== 0) {
+				throw new CodecError('trailing-bytes', `${reader.remaining} unconsumed byte(s) after the decoded node`, {
+					remaining: reader.remaining
+				})
+			}
 
-	return node
+			return node
+		} catch (err) {
+			if (!(err instanceof CodecError) || attempt >= MAX_INTEROP_RETRIES) {
+				throw err
+			}
+
+			let candidate: number | undefined
+			for (let i = state.interopCandidates.length - 1; i >= 0; i--) {
+				const offset = state.interopCandidates[i]!
+				if (!serverlessInterop.has(offset)) {
+					candidate = offset
+					break
+				}
+			}
+
+			if (candidate === undefined) {
+				throw err
+			}
+
+			serverlessInterop.add(candidate)
+		}
+	}
 }

@@ -26,6 +26,7 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly evictionCountsByKind;
     private identity;
     private registration;
+    private preKeyHighWater;
     private readonly preKeys;
     private readonly signedPreKeys;
     private readonly sessions;
@@ -48,7 +49,11 @@ export declare class InMemorySignalStore implements SignalStore {
     preKeyIds(): Promise<number[]>;
     loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>;
     saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>;
+    loadPreKeyHighWater(): Promise<number | undefined>;
+    savePreKeyHighWater(mark: number): Promise<void>;
     loadSession(address: string): Promise<string | undefined>;
+    removeSession(address: string): Promise<void>;
+    removePeerIdentity(identifier: string): Promise<void>;
     saveSession(address: string, serialized: string): Promise<void>;
     loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>;
     savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>;

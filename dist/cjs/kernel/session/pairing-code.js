@@ -1,0 +1,560 @@
+"use strict";
+// Pairing-code channel: validated request flow, pending-state rollback,
+// the companion-hello/finish handler, and node-error classification.
+// Written from the recorded protocol facts in
+// spec/catalog-fragments/p2-pairing.md — no other source. Sub-shapes the
+// record does not cover are marked PARTIAL there and kept minimal here.
+//
+// All state lives on the PairingCodeManager instance (no module-level
+// singleton): the dual ESM/CJS build may load two copies of this module
+// in one process, and a pending pairing must belong to exactly one
+// client.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.PairingCodeManager = exports.hasProvisionalPairingMarkers = exports.classifyNodeError = exports.buildCompanionFinishNode = exports.extractPairingReference = exports.buildPairingCompanionHelloNode = exports.isValidPairingRef = exports.pairingRefsEqual = exports.generatePairingCode = exports.validatePairingCustomCode = exports.normalizePairingPhone = exports.PairingRateLimitError = exports.PairingConflictError = exports.sanitizePairingCodeTimeoutMs = exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS = exports.MAX_PAIRING_CODE_TIMEOUT_MS = exports.MIN_PAIRING_CODE_TIMEOUT_MS = exports.MAX_COMPANION_FINISH_ATTEMPTS = exports.PAIRING_CODE_LENGTH = exports.PAIRING_REF_GRACE_MS = exports.PAIRING_REF_TTL_MS = void 0;
+const node_crypto_1 = require("node:crypto");
+const errors_js_1 = require("../errors.js");
+const creds_js_1 = require("./creds.js");
+const crypto_js_1 = require("./crypto.js");
+/** Recorded fact: a pairing reference stays valid for 180 s after issue. */
+exports.PAIRING_REF_TTL_MS = 180_000;
+/** Recorded fact: validation keeps a 30 s grace window past the TTL. */
+exports.PAIRING_REF_GRACE_MS = 30_000;
+/** Recorded fact: a custom pairing code is exactly 8 alphanumeric characters. */
+exports.PAIRING_CODE_LENGTH = 8;
+/** Recorded fact: the companion-finish handler tries at most 3 times per pending pairing. */
+exports.MAX_COMPANION_FINISH_ATTEMPTS = 3;
+/** Recorded fact: the configurable pairing timeout is bounded to 30–180 s. */
+exports.MIN_PAIRING_CODE_TIMEOUT_MS = 30_000;
+exports.MAX_PAIRING_CODE_TIMEOUT_MS = 180_000;
+/** Local default inside the recorded range, used when the host configures none. */
+exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000;
+const MAX_PAIRING_REF_BYTES = 4096;
+const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+/** Clamp a host-supplied pairing timeout into the recorded 30–180 s range; non-finite input degrades to the default. */
+const sanitizePairingCodeTimeoutMs = (value) => {
+    if (value === undefined || !Number.isFinite(value)) {
+        return exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS;
+    }
+    return Math.min(exports.MAX_PAIRING_CODE_TIMEOUT_MS, Math.max(exports.MIN_PAIRING_CODE_TIMEOUT_MS, Math.round(value)));
+};
+exports.sanitizePairingCodeTimeoutMs = sanitizePairingCodeTimeoutMs;
+/** Structured 409: the account is already registered, or a pairing-code request is already pending. */
+class PairingConflictError extends errors_js_1.SessionError {
+    status = 409;
+    constructor(message, context) {
+        super('pairing-conflict', message, { ...context, status: 409 });
+    }
+}
+exports.PairingConflictError = PairingConflictError;
+/** Structured 429 from the node-error classifier: never auto-retried by this layer. */
+class PairingRateLimitError extends errors_js_1.SessionError {
+    status = 429;
+    isRateLimited = true;
+    retryable = false;
+    retryAfterMs;
+    constructor(retryAfterMs, message) {
+        super('rate-limited', message ??
+            'pairing-code request was rate-limited by the server; retry manually after the indicated delay — this request is not retried automatically', {
+            status: 429,
+            isRateLimited: true,
+            retryable: false,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {})
+        });
+        this.retryAfterMs = retryAfterMs;
+    }
+}
+exports.PairingRateLimitError = PairingRateLimitError;
+// ---- phone + code validation -------------------------------------------------
+/**
+ * The single phone normalization point for the pairing-code channel
+ * (recorded fact): the result is 6–15 digits and never starts with 0.
+ * Formatting characters (spaces, dashes, parentheses, one leading '+')
+ * are stripped before the shape check; anything else is a structured
+ * rejection, never a silent coercion.
+ */
+const normalizePairingPhone = (input) => {
+    if (typeof input !== 'string') {
+        throw new errors_js_1.SessionError('bad-pairing-phone', `a pairing phone number must be a string, got ${typeof input}`);
+    }
+    const digits = input.replace(/[\s()\-]/g, '').replace(/^\+/, '');
+    if (!/^[0-9]{6,15}$/.test(digits)) {
+        throw new errors_js_1.SessionError('bad-pairing-phone', 'a pairing phone number must normalize to 6–15 digits', { digits: digits.length });
+    }
+    if (digits.startsWith('0')) {
+        throw new errors_js_1.SessionError('bad-pairing-phone', 'a pairing phone number must not start with 0 (use the full international form)');
+    }
+    return digits;
+};
+exports.normalizePairingPhone = normalizePairingPhone;
+/** Recorded fact: a caller-supplied custom code is exactly 8 alphanumeric characters. */
+const validatePairingCustomCode = (input) => {
+    if (typeof input !== 'string' || !/^[A-Za-z0-9]{8}$/.test(input)) {
+        throw new errors_js_1.SessionError('bad-pairing-code', 'a custom pairing code must be exactly 8 alphanumeric characters');
+    }
+    return input;
+};
+exports.validatePairingCustomCode = validatePairingCustomCode;
+/** Mint a code satisfying the same recorded shape as a validated custom code. */
+const generatePairingCode = () => {
+    let code = '';
+    while (code.length < exports.PAIRING_CODE_LENGTH) {
+        const byte = (0, node_crypto_1.randomBytes)(1)[0];
+        // Rejection sampling: 216 is the largest multiple of the alphabet
+        // size below 256, so accepted bytes map onto the alphabet evenly.
+        if (byte < 216) {
+            code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
+        }
+    }
+    return code;
+};
+exports.generatePairingCode = generatePairingCode;
+const refToBuffer = (ref) => {
+    if (ref === undefined) {
+        return undefined;
+    }
+    const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(ref);
+    return bytes.length > 0 && bytes.length <= MAX_PAIRING_REF_BYTES ? bytes : undefined;
+};
+/** Byte-exact ref comparison; different lengths or shapes never compare equal. */
+const pairingRefsEqual = (a, b) => {
+    const left = refToBuffer(a);
+    const right = refToBuffer(b);
+    return left !== undefined && right !== undefined && left.equals(right);
+};
+exports.pairingRefsEqual = pairingRefsEqual;
+/**
+ * Recorded-fact ref validation: the candidate must be byte-identical to
+ * the expected ref (compared with Buffer equality) and the ref must
+ * still be inside its 180 s TTL plus the 30 s grace window, measured
+ * from `generatedAt`. A ref from the future is not valid either.
+ */
+const isValidPairingRef = (candidate, expected, generatedAt, nowMs) => {
+    if (!(0, exports.pairingRefsEqual)(candidate, expected)) {
+        return false;
+    }
+    if (!Number.isFinite(generatedAt) || generatedAt < 0 || !Number.isFinite(nowMs)) {
+        return false;
+    }
+    const age = nowMs - generatedAt;
+    return age >= 0 && age <= exports.PAIRING_REF_TTL_MS + exports.PAIRING_REF_GRACE_MS;
+};
+exports.isValidPairingRef = isValidPairingRef;
+// ---- node construction / extraction ---------------------------------------------
+/**
+ * The recorded companion-hello stanza: an iq carrying a
+ * `link_code_companion_reg` node at stage `companion_hello`, whose
+ * pairing nonce is exactly ONE NUL byte — not the ASCII character '0'.
+ * The child layout below the stage node (nonce/phone/code/ephemeral
+ * carriers) is PARTIAL: the record fixes the stage node and the nonce
+ * bytes, not the sibling carriers, so they are kept minimal and named
+ * plainly.
+ */
+const buildPairingCompanionHelloNode = (input) => {
+    return {
+        tag: 'iq',
+        attrs: { type: 'set' },
+        content: [
+            {
+                tag: 'link_code_companion_reg',
+                attrs: { stage: 'companion_hello' },
+                content: [
+                    { tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
+                    { tag: 'phone', attrs: {}, content: input.phone },
+                    { tag: 'pairing_code', attrs: {}, content: input.code },
+                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(input.ephemeralPublicKey) }
+                ]
+            }
+        ]
+    };
+};
+exports.buildPairingCompanionHelloNode = buildPairingCompanionHelloNode;
+const childrenOf = (node) => {
+    if (!node || !Array.isArray(node.content)) {
+        return [];
+    }
+    return node.content.filter((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
+};
+const findDescendant = (node, tag) => {
+    if (!node || typeof node !== 'object') {
+        return undefined;
+    }
+    if (node.tag === tag) {
+        return node;
+    }
+    for (const child of childrenOf(node)) {
+        const found = findDescendant(child, tag);
+        if (found) {
+            return found;
+        }
+    }
+    return undefined;
+};
+const bytesOf = (node) => {
+    if (!node) {
+        return undefined;
+    }
+    if (node.content instanceof Uint8Array) {
+        return refToBuffer(node.content);
+    }
+    if (typeof node.content === 'string' && node.content.length > 0) {
+        return refToBuffer(node.content);
+    }
+    return undefined;
+};
+/**
+ * Pull the pairing reference out of a companion-reg response: the bytes
+ * of a `ref` child under the `link_code_companion_reg` node, or that
+ * node's own byte/string content when it carries the ref directly.
+ * Any other shape yields undefined — the caller treats a missing ref
+ * as a failed request, never as an empty-but-usable ref.
+ */
+const extractPairingReference = (node) => {
+    const linkNode = findDescendant(node, 'link_code_companion_reg');
+    if (!linkNode) {
+        return undefined;
+    }
+    return bytesOf(childrenOf(linkNode).find((entry) => entry.tag === 'ref')) ?? bytesOf(linkNode);
+};
+exports.extractPairingReference = extractPairingReference;
+/**
+ * The companion-finish stanza (PARTIAL sub-shape: the record fixes the
+ * stage name and that the ref sent is the one returned by the
+ * companion-hello query, not the notification echo). Carries exactly
+ * that stored ref at stage `companion_finish`.
+ */
+const buildCompanionFinishNode = (ref) => {
+    return {
+        tag: 'notification',
+        attrs: { type: 'link_code_companion_reg' },
+        content: [
+            {
+                tag: 'link_code_companion_reg',
+                attrs: { stage: 'companion_finish' },
+                content: [{ tag: 'ref', attrs: {}, content: Buffer.from(refToBuffer(ref) ?? Buffer.alloc(0)) }]
+            }
+        ]
+    };
+};
+exports.buildCompanionFinishNode = buildCompanionFinishNode;
+// ---- node-error classification (D-1484-A) ----------------------------------------
+const parseNonNegativeInt = (value) => {
+    if (value === undefined || !/^[0-9]+$/.test(value.trim())) {
+        return undefined;
+    }
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
+};
+const attrsOfErrorSource = (input) => {
+    if (!input || typeof input !== 'object') {
+        return undefined;
+    }
+    // A thrown Error is not an attrs record: only stanza attrs it
+    // explicitly carries count — its own `code` property is a library
+    // error code, never a stanza code, and must not be reclassified.
+    if (input instanceof Error) {
+        const carried = input.attrs;
+        return carried && typeof carried === 'object' ? carried : undefined;
+    }
+    const candidate = input;
+    if (typeof candidate.tag === 'string') {
+        // A stanza: the <error> child wins, then the stanza's own attrs.
+        const errorChild = childrenOf(candidate).find((entry) => entry.tag === 'error');
+        return errorChild?.attrs ?? candidate.attrs;
+    }
+    if (candidate.attrs && typeof candidate.attrs === 'object') {
+        return candidate.attrs;
+    }
+    // A plain attrs record (the classifier's documented input shape).
+    const record = input;
+    if (typeof record['code'] === 'string' || typeof record['text'] === 'string') {
+        return record;
+    }
+    return undefined;
+};
+/**
+ * The single classifier for server node errors on the pairing path —
+ * and for error nodes generally. Recorded facts: a stanza code of 429
+ * or the text `rate-overlimit` classifies as a structured 429 carrying
+ * isRateLimited, retryable:false, and retryAfterMs (from
+ * `retry_after_ms`, or `retry_after` seconds converted to ms). Any
+ * other coded/text error becomes a structured 'session/node-error'
+ * carrying the stanza's own code and text. No error shape → undefined.
+ */
+const classifyNodeError = (input) => {
+    const attrs = attrsOfErrorSource(input);
+    if (!attrs) {
+        return undefined;
+    }
+    const code = typeof attrs['code'] === 'string' && attrs['code'].length > 0 ? attrs['code'] : undefined;
+    const text = typeof attrs['text'] === 'string' && attrs['text'].length > 0 ? attrs['text'] : undefined;
+    if (code === undefined && text === undefined) {
+        return undefined;
+    }
+    if (code === '429' || text === 'rate-overlimit') {
+        const retryAfterMs = parseNonNegativeInt(attrs['retry_after_ms']) ?? (() => {
+            const seconds = parseNonNegativeInt(attrs['retry_after']);
+            return seconds !== undefined ? seconds * 1000 : undefined;
+        })();
+        return new PairingRateLimitError(retryAfterMs);
+    }
+    return new errors_js_1.SessionError('node-error', `server node error${text ? `: ${text}` : ''}${code ? ` (code ${code})` : ''}`, {
+        ...(code !== undefined ? { stanzaCode: code } : {}),
+        ...(text !== undefined ? { stanzaText: text } : {})
+    });
+};
+exports.classifyNodeError = classifyNodeError;
+/**
+ * True when credentials carry ANY provisional pairing-code marker.
+ * The provisional `me` written by a pairing-code request is a
+ * placeholder the server has never acknowledged, so creds carrying a
+ * marker must never be read as a registration (HB-611): registration
+ * is proven only by a `me` with no marker beside it — the pair-success
+ * completion path replaces the whole creds object, markers included,
+ * and QR-flow registrations never carry markers at all.
+ */
+const hasProvisionalPairingMarkers = (creds) => creds.pairingCode !== undefined ||
+    creds.pairingEphemeralKeyPair !== undefined ||
+    creds.pairingCodeRef !== undefined ||
+    creds.pairingCodeGeneratedAt !== undefined;
+exports.hasProvisionalPairingMarkers = hasProvisionalPairingMarkers;
+class PairingCodeManager {
+    port;
+    host;
+    timeoutMs;
+    now;
+    setTimer;
+    clearTimer;
+    pending;
+    /** Set synchronously at request entry, cleared when the request settles: the pending state only exists after the server answers, so without this flag two concurrent requests both pass the pending check (HB-628). */
+    requestInFlight = false;
+    constructor(options) {
+        this.port = options.port;
+        this.host = options.host;
+        this.timeoutMs = options.timeoutMs ?? exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS;
+        this.now = options.now ?? (() => Date.now());
+        this.setTimer =
+            options.setTimer ??
+                ((fn, ms) => {
+                    const handle = setTimeout(fn, ms);
+                    handle.unref?.();
+                    return handle;
+                });
+        this.clearTimer =
+            options.clearTimer ??
+                ((handle) => {
+                    clearTimeout(handle);
+                });
+    }
+    get hasPendingPairing() {
+        return this.pending !== undefined;
+    }
+    /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
+    get pendingCode() {
+        return this.pending?.code;
+    }
+    get companionFinishAttempts() {
+        return this.pending?.finishAttempts ?? 0;
+    }
+    get lastCompanionFinishError() {
+        return this.pending?.lastFinishError;
+    }
+    /**
+     * Request a pairing code for `phoneInput`. The code is returned —
+     * and the pending state created — only after the server answers the
+     * companion-hello query with a pairing reference; every failure
+     * before that point rolls the provisional credentials back from the
+     * pre-request snapshot and leaves no pending state behind.
+     */
+    async requestPairingCode(phoneInput, customCode) {
+        if (this.requestInFlight) {
+            throw new errors_js_1.SessionError('pairing-in-progress', 'a pairing-code request is already in flight for this client', { reason: 'in-flight' });
+        }
+        this.requestInFlight = true;
+        try {
+            return await this.performRequestPairingCode(phoneInput, customCode);
+        }
+        finally {
+            this.requestInFlight = false;
+        }
+    }
+    async performRequestPairingCode(phoneInput, customCode) {
+        if (this.pending) {
+            throw new PairingConflictError('a pairing-code request is already pending for this client', { reason: 'pending' });
+        }
+        if (this.host.isRegistered()) {
+            throw new PairingConflictError('this client is already registered; a pairing code cannot be requested', { reason: 'registered' });
+        }
+        const phone = (0, exports.normalizePairingPhone)(phoneInput);
+        const code = customCode !== undefined ? (0, exports.validatePairingCustomCode)(customCode) : (0, exports.generatePairingCode)();
+        const base = this.host.getCreds();
+        if (!base) {
+            throw new errors_js_1.SessionError('no-credentials', 'credentials were not loaded before requesting a pairing code');
+        }
+        const snapshot = (0, creds_js_1.snapshotCredentials)(base);
+        const ephemeral = (0, crypto_js_1.generateX25519KeyPair)();
+        const provisional = (0, creds_js_1.snapshotCredentials)(base);
+        provisional.me = { id: `${phone}@s.whatsapp.net` };
+        provisional.pairingCode = code;
+        provisional.pairingEphemeralKeyPair = ephemeral;
+        this.host.setCreds(provisional);
+        let response;
+        try {
+            response = await this.port.query((0, exports.buildPairingCompanionHelloNode)({ phone, code, ephemeralPublicKey: ephemeral.publicKey }), this.timeoutMs);
+        }
+        catch (err) {
+            await this.rollbackTo(snapshot);
+            // A thrown error carrying stanza attrs goes through the same
+            // classifier as a returned error node (D-1484-A).
+            const classified = (0, exports.classifyNodeError)(err);
+            if (classified) {
+                throw classified;
+            }
+            throw err;
+        }
+        const classified = (0, exports.classifyNodeError)(response);
+        if (classified) {
+            // Rate-limited or otherwise refused: provisional credentials
+            // are rolled back and the error surfaces as-is — this layer
+            // never auto-retries a pairing-code request.
+            await this.rollbackTo(snapshot);
+            throw classified;
+        }
+        const ref = (0, exports.extractPairingReference)(response);
+        if (!ref) {
+            await this.rollbackTo(snapshot);
+            throw new errors_js_1.SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference');
+        }
+        const generatedAt = this.now();
+        const withRef = (0, creds_js_1.snapshotCredentials)(provisional);
+        withRef.pairingCodeRef = Buffer.from(ref);
+        withRef.pairingCodeGeneratedAt = generatedAt;
+        this.host.setCreds(withRef);
+        try {
+            await this.host.saveCreds((0, creds_js_1.snapshotCredentials)(withRef));
+        }
+        catch (err) {
+            await this.rollbackTo(snapshot);
+            throw new errors_js_1.SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const pending = {
+            phone,
+            code,
+            ref: Buffer.from(ref),
+            generatedAt,
+            snapshot,
+            timer: undefined,
+            finishAttempts: 0,
+            finishInFlight: undefined,
+            lastFinishError: undefined
+        };
+        pending.timer = this.setTimer(() => {
+            void this.expirePending(pending);
+        }, this.timeoutMs);
+        this.pending = pending;
+        return code;
+    }
+    /** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
+    async cancelPairingCode() {
+        const pending = this.pending;
+        if (!pending) {
+            return false;
+        }
+        this.clearPending(pending);
+        await this.rollbackTo(pending.snapshot);
+        return true;
+    }
+    /** Pairing completed through the normal completion path: the pending state ends without rollback. */
+    markPairingCompleted() {
+        if (this.pending) {
+            this.clearPending(this.pending);
+        }
+    }
+    /** Client shutdown: a still-pending pairing is cancelled with rollback, and its timer is cleared. */
+    async dispose() {
+        await this.cancelPairingCode();
+    }
+    /**
+     * Route one incoming stanza through the companion handler. Recorded
+     * facts: only stage `primary_hello` triggers a `companion_finish`;
+     * the ref is validated and the ref actually sent is the one stored
+     * from the companion-hello response — never the notification echo;
+     * at most 3 finish attempts; concurrent triggers are deduplicated
+     * while a finish is in flight; the finish runs in the background so
+     * the caller (the notification route, and its ACK) is never blocked
+     * by it; and `registered` is NOT set here — registration waits for
+     * the pair-success completion path.
+     *
+     * Returns true when a finish was started.
+     */
+    handleLinkCodeNotification(node) {
+        const linkNode = findDescendant(node, 'link_code_companion_reg');
+        if (!linkNode || linkNode.attrs?.['stage'] !== 'primary_hello') {
+            return false;
+        }
+        const pending = this.pending;
+        if (!pending || pending.finishInFlight || pending.finishAttempts >= exports.MAX_COMPANION_FINISH_ATTEMPTS) {
+            return false;
+        }
+        const echoedRef = (0, exports.extractPairingReference)(linkNode);
+        const candidate = echoedRef ?? pending.ref;
+        if (!(0, exports.isValidPairingRef)(candidate, pending.ref, pending.generatedAt, this.now())) {
+            return false;
+        }
+        pending.finishAttempts += 1;
+        const finishNode = (0, exports.buildCompanionFinishNode)(pending.ref);
+        const flight = Promise.resolve()
+            .then(() => {
+            this.port.sendNode(finishNode);
+        })
+            .catch((err) => {
+            // Background by design: a failed finish is recorded on
+            // the pending state, never thrown into the receive loop
+            // and never left as an orphan rejection.
+            pending.lastFinishError = err instanceof Error ? err.message : String(err);
+        })
+            .finally(() => {
+            if (pending.finishInFlight === flight) {
+                pending.finishInFlight = undefined;
+            }
+        });
+        pending.finishInFlight = flight;
+        return true;
+    }
+    async expirePending(pending) {
+        if (this.pending !== pending) {
+            return;
+        }
+        this.clearPending(pending);
+        await this.rollbackTo(pending.snapshot);
+    }
+    clearPending(pending) {
+        if (pending.timer !== undefined) {
+            this.clearTimer(pending.timer);
+            pending.timer = undefined;
+        }
+        if (this.pending === pending) {
+            this.pending = undefined;
+        }
+    }
+    /**
+     * Rollback is always a whole-snapshot restore (invariant B): the
+     * in-memory creds are replaced by the snapshot and the snapshot is
+     * persisted again. A persistence failure during rollback is
+     * swallowed — rollback runs from expiry/cancel/shutdown paths that
+     * must not throw into timers or close handling; the in-memory
+     * restore has already happened.
+     */
+    async rollbackTo(snapshot) {
+        this.host.setCreds(snapshot ? (0, creds_js_1.snapshotCredentials)(snapshot) : undefined);
+        if (snapshot) {
+            try {
+                await this.host.saveCreds((0, creds_js_1.snapshotCredentials)(snapshot));
+            }
+            catch {
+                // See the note above: in-memory state is already restored.
+            }
+        }
+    }
+}
+exports.PairingCodeManager = PairingCodeManager;
+//# sourceMappingURL=pairing-code.js.map

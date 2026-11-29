@@ -17,6 +17,15 @@
 // replaced by the REDACTED marker, and message-bearing fields are
 // recorded only as a coarse type (with an element count for arrays) —
 // their inner fields are never walked.
+//
+// Shape paths are built from schema field names only. A payload value
+// that is a plain object may be a schema record (its keys are field
+// names) or a data map (its keys are identifiers or secrets, e.g. a
+// presence map keyed by participant id). A key is stored verbatim only
+// when it is shaped like a field name; any other key is a payload
+// value in disguise, so the entry below it is recorded under the
+// synthetic '$entry' segment and the key itself never reaches a
+// snapshot.
 import { ConfigError, KernelError } from '../kernel/errors.js';
 import { SERVICE_EVENT_NAMES } from '../services/events-config.js';
 /** Hard caps from the resource budget; host options may only lower them. */
@@ -45,7 +54,11 @@ const SENSITIVE_FRAGMENTS = [
     'qr',
     'cert',
     'pin',
-    'otp'
+    'otp',
+    'passphrase',
+    'mnemonic',
+    'bearer',
+    'cookie'
 ];
 // Field-name fragments whose values carry message content. These are
 // recorded as a coarse type only; the walker never descends into them,
@@ -69,7 +82,7 @@ const isSensitiveField = (field, event) => {
         return true;
     }
     const extras = EVENT_SENSITIVE_FIELDS[event];
-    return extras !== undefined && extras.includes(field);
+    return extras !== undefined && extras.some((extra) => normalizeFieldName(extra) === normalized);
 };
 const isContentField = (field) => {
     const normalized = normalizeFieldName(field);
@@ -103,6 +116,19 @@ const describeType = (value) => {
     }
     return typeof value;
 };
+// Field-name shape gate for shape paths: identifier characters with a
+// letter, '_' or '$' first and a bounded length. Real schema field
+// names fit this; data keys (participant ids, phone numbers, session
+// tokens, credential ids) do not, because they start with a digit or
+// carry '@', '-', '.' or similar separators, or run far longer than
+// any field name.
+const SCHEMA_FIELD_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const MAX_FIELD_NAME_LENGTH = 40;
+/** Path segment recorded in place of a data key that must never be stored. */
+const MAP_ENTRY_SEGMENT = '$entry';
+const shapeSegment = (field) => {
+    return field.length <= MAX_FIELD_NAME_LENGTH && SCHEMA_FIELD_PATTERN.test(field) ? field : MAP_ENTRY_SEGMENT;
+};
 const buildShape = (payload, event) => {
     const shape = {};
     const redactedFields = [];
@@ -119,7 +145,8 @@ const buildShape = (payload, event) => {
         if (isPlainObject(value) && depth < MAX_SHAPE_DEPTH) {
             shape[path] = describeType(value);
             for (const [childField, childValue] of Object.entries(value)) {
-                visit(`${path}.${childField}`, childField, childValue, depth + 1);
+                const segment = shapeSegment(childField);
+                visit(`${path}.${segment}`, segment, childValue, depth + 1);
             }
             return;
         }
@@ -127,7 +154,8 @@ const buildShape = (payload, event) => {
     };
     if (isPlainObject(payload)) {
         for (const [field, value] of Object.entries(payload)) {
-            visit(field, field, value, 1);
+            const segment = shapeSegment(field);
+            visit(segment, segment, value, 1);
         }
     }
     else if (payload !== undefined) {
@@ -242,15 +270,39 @@ export class BlackBoxRecorder {
             throw new ConfigError('invalid-events', 'BlackBoxRecorder.attach requires a non-empty events list');
         }
         const category = options.category ?? 'generic';
-        const offs = [];
+        // Validate and dedupe every name before subscribing to anything:
+        // attach is atomic, so a bad or repeated name late in the list
+        // must neither strand the subscriptions already made for the
+        // earlier ones nor record one emit twice.
+        const eventNames = [];
         for (const event of options.events) {
             if (typeof event !== 'string' || event.length === 0) {
                 throw new ConfigError('invalid-events', 'BlackBoxRecorder.attach event names must be non-empty strings');
             }
-            const eventName = event;
-            offs.push(bus.on(event, (payload) => {
-                this.record(category, eventName, payload);
-            }));
+            if (!eventNames.includes(event)) {
+                eventNames.push(event);
+            }
+        }
+        const offs = [];
+        try {
+            for (const eventName of eventNames) {
+                offs.push(bus.on(eventName, (payload) => {
+                    this.record(category, eventName, payload);
+                }));
+            }
+        }
+        catch (err) {
+            // Roll back every subscription this call already made; a
+            // half-attached recorder would keep recording past dispose().
+            for (const off of offs) {
+                try {
+                    off();
+                }
+                catch {
+                    // Rollback must still reach the remaining subscriptions.
+                }
+            }
+            throw err;
         }
         let detached = false;
         const detach = () => {

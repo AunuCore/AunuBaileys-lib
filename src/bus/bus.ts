@@ -10,8 +10,17 @@ import { KernelError } from '../kernel/errors.js'
 export type BusHandler<T> = (payload: T) => void | Promise<void>
 export type BusErrorHook<Events> = (error: unknown, event: keyof Events) => void
 
+/**
+ * One subscription. The unsubscribe handle returned by `on()` removes
+ * exactly this record, so a stale handle can never delete a newer
+ * registration of the same handler function.
+ */
+interface BusRegistration {
+	handler: BusHandler<never>
+}
+
 export class TypedBus<Events extends Record<string, unknown>> {
-	private readonly handlers = new Map<keyof Events, Set<BusHandler<never>>>()
+	private readonly handlers = new Map<keyof Events, Set<BusRegistration>>()
 	private disposed = false
 	/** Number of listener failures swallowed because no error hook was set. */
 	listenerErrorCount = 0
@@ -34,12 +43,30 @@ export class TypedBus<Events extends Record<string, unknown>> {
 			this.handlers.set(event, set)
 		}
 
-		set.add(handler as BusHandler<never>)
-		return () => this.off(event, handler)
+		const registration: BusRegistration = { handler: handler as BusHandler<never> }
+		set.add(registration)
+		let active = true
+		return () => {
+			if (!active) {
+				return
+			}
+
+			active = false
+			set.delete(registration)
+		}
 	}
 
 	off<K extends keyof Events>(event: K, handler: BusHandler<Events[K]>): void {
-		this.handlers.get(event)?.delete(handler as BusHandler<never>)
+		const set = this.handlers.get(event)
+		if (!set) {
+			return
+		}
+
+		for (const registration of [...set]) {
+			if (registration.handler === (handler as BusHandler<never>)) {
+				set.delete(registration)
+			}
+		}
 	}
 
 	/**
@@ -58,14 +85,21 @@ export class TypedBus<Events extends Record<string, unknown>> {
 			return
 		}
 
-		for (const handler of [...set]) {
+		for (const registration of [...set]) {
 			if (this.disposed) {
 				return
 			}
 			try {
-				const result = handler(payload as never)
+				const result = registration.handler(payload as never)
 				if (result && typeof (result as Promise<void>).catch === 'function') {
-					;(result as Promise<void>).catch((err: unknown) => this.reportError(err, event))
+					;(result as Promise<void>).catch((err: unknown) => {
+						// dispose() is terminal for the async path too: a
+						// failure that settles after teardown is dropped,
+						// never reported to a hook whose owner is gone.
+						if (!this.disposed) {
+							this.reportError(err, event)
+						}
+					})
 				}
 			} catch (err) {
 				this.reportError(err, event)

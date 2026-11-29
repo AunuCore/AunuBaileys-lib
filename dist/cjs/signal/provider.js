@@ -37,6 +37,9 @@ class UnconnectedSignalProvider {
     async processPeerBundle() {
         return this.fail('processPeerBundle');
     }
+    async resetPeer() {
+        return this.fail('resetPeer');
+    }
     async encryptForPeer() {
         return this.fail('encryptForPeer');
     }

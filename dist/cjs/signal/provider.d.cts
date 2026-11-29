@@ -44,6 +44,14 @@ export interface SignalProvider {
         privateKey: Uint8Array;
     }>;
     registrationId(): Promise<number>;
+    /**
+     * Mint one-time pre-keys with explicit ids. Ids already handed
+     * out through this method or a published bundle must not be
+     * re-minted while their private keys are still stored — a peer
+     * may hold a bundle pointing at them — so an overlapping range
+     * fails with `signal/invalid-argument`; callers replenishing
+     * should start above the highest id they have issued.
+     */
     generatePreKeys(startId: number, count: number): Promise<PreKeyRecord[]>;
     generateSignedPreKey(keyId: number): Promise<SignedPreKeyRecord>;
     ownPreKeyBundle(options: {
@@ -51,6 +59,29 @@ export interface SignalProvider {
         rotateSignedPreKey?: boolean;
     }): Promise<OwnPreKeyBundle>;
     processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>;
+    /**
+     * Explicit recovery for a peer whose identity legitimately
+     * changed (for example after a reinstall) — HB-570. The TOFU pin
+     * is fail-closed (HB-410): a different identity key for a known
+     * peer is rejected, and this method is the ONLY way past that
+     * rejection. It is an explicit host action, never automatic.
+     *
+     * Semantics: removes exactly (a) the stored 1:1 session record
+     * for the peer's canonical address and (b) the peer's pinned
+     * identity record, including any not-yet-committed pin staged by
+     * an in-flight operation. It preserves everything else: our own
+     * identity and registration id, all pre-keys and signed
+     * pre-keys, every group sender-key state (including this peer's
+     * — group membership is a separate trust surface and must be
+     * re-established by a fresh distribution if the host wants it
+     * gone), and all other peers' sessions and pins. Resetting an
+     * unknown peer is an idempotent no-op. After a reset, the next
+     * bundle or pre-key message from the peer runs trust-on-first-use
+     * again and pins the new identity on success. Stores that do not
+     * implement the removal surface make this fail with
+     * `signal/reset-unsupported`.
+     */
+    resetPeer(peerId: string): Promise<void>;
     encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{
         kind: CiphertextKind;
         body: Uint8Array;
@@ -81,6 +112,7 @@ export declare class UnconnectedSignalProvider implements SignalProvider {
     generateSignedPreKey(): Promise<SignedPreKeyRecord>;
     ownPreKeyBundle(): Promise<OwnPreKeyBundle>;
     processPeerBundle(): Promise<void>;
+    resetPeer(): Promise<void>;
     encryptForPeer(): Promise<{
         kind: CiphertextKind;
         body: Uint8Array;

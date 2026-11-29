@@ -176,7 +176,7 @@ test('(a) receive order is decrypt -> commit -> receipt: the receipt leaves only
 	service.dispose()
 })
 
-test('(b) dedup: the same node twice yields one upsert, one store entry, one receipt', async () => {
+test('(b) dedup: the same node twice yields one upsert, one store entry, and a delivery receipt per delivery (HB-621/627: a redelivery of a committed id is re-receipted, never re-decrypted)', async () => {
 	const { a, b } = await pairedProviders()
 	const portB = new FakePort(b, B_JID)
 	const bus = new TypedBus()
@@ -192,7 +192,9 @@ test('(b) dedup: the same node twice yields one upsert, one store entry, one rec
 	await new Promise((resolve) => setTimeout(resolve, 30))
 	assert.equal(upserts.length, 1)
 	assert.ok(service.messageStore.get(A_JID, 'IN-DUP'))
-	assert.equal(portB.receipts().length, 1)
+	// R2 change (HB-621/627): the second delivery hits the dedup branch and
+	// re-sends the delivery receipt instead of decrypting again — 2 receipts.
+	assert.equal(portB.receipts().length, 2)
 	service.dispose()
 })
 

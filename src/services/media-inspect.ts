@@ -47,6 +47,14 @@ export interface MediaDownloadInspection {
 	reason: 'ready' | MediaDownloadUnavailableReason
 	/** True when any layer of the wrapper chain marks the message view-once. */
 	viewOnce: boolean
+	/**
+	 * True when the media node (or a wrapper layer) carries the
+	 * recorded context spoiler flag (D-1506-A: `contextInfo.isSpoiler`
+	 * on the media message, an object-level fact — its context field
+	 * number is recorded nowhere, so this is reported, not decoded
+	 * from bytes).
+	 */
+	spoiler: boolean
 	/** Wrapper field names traversed, outermost first. */
 	wrappers: string[]
 	mediaType?: MediaType
@@ -117,12 +125,77 @@ const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefine
 	return undefined
 }
 
+/** The recorded context spoiler flag of one node (D-1506-A), shape-guarded. */
+const spoilerOf = (node: RecordLike): boolean => {
+	const context = node['contextInfo']
+	return isRecord(context) && context['isSpoiler'] === true
+}
+
 const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike } | undefined => {
+	// Instant media keys (D-1506-B, recorded classification): an
+	// instant image classifies as image; an instant video classifies
+	// as gif when its gifPlayback flag is set, as video otherwise.
+	const instantImage = node['instantImageMessage']
+	if (isRecord(instantImage)) {
+		return { mediaType: 'image', record: instantImage }
+	}
+
+	const instantVideo = node['instantVideoMessage']
+	if (isRecord(instantVideo)) {
+		return { mediaType: instantVideo['gifPlayback'] === true ? 'gif' : 'video', record: instantVideo }
+	}
+
 	for (const [key, mediaType] of MEDIA_KEYS) {
 		const value = node[key]
 		if (isRecord(value)) {
 			return { mediaType, record: value }
 		}
+	}
+
+	return undefined
+}
+
+/**
+ * The media type of a message-shaped value (D-1506-B): the same
+ * wrapper descent and key classification the download inspection
+ * uses, reporting only the type. Unclassifiable or malformed input
+ * yields undefined; the walk is bounded and cycle-guarded exactly
+ * like the inspection's.
+ */
+export const getMediaType = (input: unknown): MediaType | undefined => {
+	const visited = new Set<object>()
+	let current: unknown = input
+	for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
+		if (!isRecord(current) || visited.has(current)) {
+			return undefined
+		}
+
+		visited.add(current)
+		const found = findMedia(current)
+		if (found !== undefined) {
+			return found.mediaType
+		}
+
+		let next: unknown
+		for (const key of WRAPPER_KEYS) {
+			const value = current[key]
+			if (isRecord(value)) {
+				next = isRecord(value['message']) ? value['message'] : value
+				break
+			}
+		}
+
+		if (next === undefined) {
+			if (isRecord(current['content'])) {
+				next = current['content']
+			} else if (isRecord(current['message'])) {
+				next = current['message']
+			} else {
+				return undefined
+			}
+		}
+
+		current = next
 	}
 
 	return undefined
@@ -148,7 +221,12 @@ const findLocation = (node: RecordLike): InspectedLocation | undefined => {
 const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: boolean; hasLocation: boolean } => {
 	const media: InspectedMedia = {}
 	const key = record['mediaKey']
-	const hasKey = (key instanceof Uint8Array && key.byteLength > 0) || nonEmptyString(key) !== undefined
+	// Only a non-empty byte key is usable by a download: a string key
+	// cannot be handed to the downloader as-is, so counting it as
+	// present would report a 'ready' verdict whose media carries no
+	// key at all (HB-633). A string key classifies as missing, like
+	// the empty string already did.
+	const hasKey = key instanceof Uint8Array && key.byteLength > 0
 	if (key instanceof Uint8Array && key.byteLength > 0) {
 		media.mediaKey = key
 	}
@@ -187,11 +265,12 @@ const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: bool
 export const inspectMediaDownload = (input: unknown): MediaDownloadInspection => {
 	const wrappers: string[] = []
 	let viewOnce = false
+	let spoiler = false
 	const visited = new Set<object>()
 	let current: unknown = input
 
 	const unavailable = (reason: MediaDownloadUnavailableReason, mediaType?: MediaType): MediaDownloadInspection => {
-		const result: MediaDownloadInspection = { status: 'unavailable', reason, viewOnce, wrappers: [...wrappers] }
+		const result: MediaDownloadInspection = { status: 'unavailable', reason, viewOnce, spoiler, wrappers: [...wrappers] }
 		if (mediaType !== undefined) {
 			result.mediaType = mediaType
 		}
@@ -213,6 +292,10 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 			viewOnce = true
 		}
 
+		if (spoilerOf(current)) {
+			spoiler = true
+		}
+
 		const stub = stubReason(current)
 		if (stub !== undefined) {
 			return unavailable(stub)
@@ -224,6 +307,10 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 				viewOnce = true
 			}
 
+			if (spoilerOf(found.record)) {
+				spoiler = true
+			}
+
 			const { media, hasKey, hasLocation } = extractMedia(found.record)
 			if (!hasKey) {
 				return unavailable('missing-media-key', found.mediaType)
@@ -233,12 +320,12 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 				return unavailable('missing-media-location', found.mediaType)
 			}
 
-			return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], mediaType: found.mediaType, media }
+			return { status: 'ready', reason: 'ready', viewOnce, spoiler, wrappers: [...wrappers], mediaType: found.mediaType, media }
 		}
 
 		const location = findLocation(current)
 		if (location !== undefined) {
-			return { status: 'ready', reason: 'ready', viewOnce, wrappers: [...wrappers], location }
+			return { status: 'ready', reason: 'ready', viewOnce, spoiler, wrappers: [...wrappers], location }
 		}
 
 		// Descend one layer: a wrapper field, the parsed `content`

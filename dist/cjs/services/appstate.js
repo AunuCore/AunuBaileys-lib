@@ -92,6 +92,25 @@ const mixHash = (hash, expanded, sign) => {
 const freshState = () => {
     return { version: 0, hash: new Uint8Array(HASH_WIDTH), indexValueMap: new Map() };
 };
+/**
+ * The one shape check every adopted collection state must pass,
+ * whichever path it arrives by (a resync snapshot or the keys
+ * provider): an integer non-negative version, a hash of exactly the
+ * LT width, and a real index map. A state that fails is rejected with
+ * a structured error — never silently normalised, because folding a
+ * patch over a substituted zero hash while keeping the version would
+ * poison the collection's LT-hash without any signal (HB-593).
+ */
+const assertValidCollectionState = (collection, state) => {
+    if (!state ||
+        !Number.isInteger(state.version) ||
+        state.version < 0 ||
+        !(state.hash instanceof Uint8Array) ||
+        state.hash.length !== HASH_WIDTH ||
+        !(state.indexValueMap instanceof Map)) {
+        throw new errors_js_1.KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
+    }
+};
 class AppStatePatcher {
     port;
     keysProvider;
@@ -144,10 +163,13 @@ class AppStatePatcher {
             throw new errors_js_1.KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection });
         }
         const provided = this.keysProvider?.state?.(collection);
+        if (provided) {
+            assertValidCollectionState(collection, provided);
+        }
         const state = provided
             ? {
                 version: provided.version,
-                hash: provided.hash.length === HASH_WIDTH ? new Uint8Array(provided.hash) : new Uint8Array(HASH_WIDTH),
+                hash: new Uint8Array(provided.hash),
                 indexValueMap: new Map(provided.indexValueMap)
             }
             : freshState();
@@ -186,13 +208,13 @@ class AppStatePatcher {
         if (typeof collection !== 'string' || collection.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'resync needs a non-empty collection name', {});
         }
-        if (!snapshot ||
-            !Number.isInteger(snapshot.version) ||
-            snapshot.version < 0 ||
-            !(snapshot.hash instanceof Uint8Array) ||
-            snapshot.hash.length !== HASH_WIDTH ||
-            !(snapshot.indexValueMap instanceof Map)) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'resync needs a valid collection snapshot (integer version, 128-byte hash, index map)', { collection });
+        assertValidCollectionState(collection, snapshot);
+        // The collection budget binds every path that stores a state,
+        // not just the patch path: a resync of a NEW collection past
+        // the cap is rejected, while replacing an already-tracked
+        // collection stays allowed (HB-593).
+        if (!this.states.has(collection) && this.states.size >= MAX_COLLECTIONS) {
+            throw new errors_js_1.KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection });
         }
         this.states.set(collection, {
             version: snapshot.version,
@@ -210,6 +232,15 @@ class AppStatePatcher {
         const keys = this.requireKeys();
         if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0 || !Array.isArray(spec.index) || spec.index.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
+        }
+        // The operation drives two record lookups (value and MAC byte);
+        // an unrecorded one would resolve to undefined and surface as a
+        // raw TypeError deep in the protobuf writer, so it is rejected
+        // here at the boundary (HB-594).
+        if (!Object.prototype.hasOwnProperty.call(OPERATION_VALUE, spec.operation)) {
+            throw new errors_js_1.KernelError('service/invalid-request', `a patch operation must be SET or REMOVE, got "${String(spec.operation)}"`, {
+                operation: String(spec.operation)
+            });
         }
         const base = this.stateFor(spec.collection);
         let version = base.version;
@@ -279,7 +310,8 @@ class AppStatePatcher {
                     }
                 ]
             },
-            nextState: { version, hash, indexValueMap }
+            nextState: { version, hash, indexValueMap },
+            base
         };
     }
     /**
@@ -307,22 +339,45 @@ class AppStatePatcher {
         return run;
     }
     async applyPatchOnce(spec) {
-        const { node, nextState } = this.computePatch(spec);
+        const { node, nextState, base } = this.computePatch(spec);
         const result = await this.port.query(node);
         if (!result || result.tag !== 'iq') {
             throw new errors_js_1.KernelError('service/invalid-response', 'app-state patch received no usable iq response', { collection: spec.collection });
         }
-        if (result.attrs?.type === 'error') {
-            throw new errors_js_1.KernelError('iq/error', 'app-state patch was rejected by the server', { collection: spec.collection });
+        // The shared stanza-error rule (iq.ts): a stanza of type
+        // "error" OR carrying an <error> child is a rejection. Checking
+        // only the type attribute would let a result stanza with an
+        // <error> child commit the patch and advance the local state
+        // past a patch the server never accepted (HB-520 facet).
+        const stanzaError = (0, iq_js_1.stanzaErrorOf)(result);
+        if (stanzaError) {
+            throw new errors_js_1.KernelError('iq/error', 'app-state patch was rejected by the server', {
+                collection: spec.collection,
+                ...(stanzaError.code !== undefined ? { stanzaCode: stanzaError.code } : {}),
+                ...(stanzaError.text !== undefined ? { stanzaText: stanzaError.text } : {})
+            });
         }
         // Commit only now that the server accepted the patch: a failed
         // send leaves the local version, hash and index map exactly as
         // they were, so the next patch reuses the same base version
         // instead of desyncing permanently.
-        const state = this.stateFor(spec.collection);
-        state.version = nextState.version;
-        state.hash = nextState.hash;
-        state.indexValueMap = nextState.indexValueMap;
+        //
+        // The commit is also conditional on the base still being the
+        // collection's live state (HB-631): resyncCollection replaces
+        // the state object outright and dispose() drops it, both
+        // bypassing this collection's apply queue, so either can land
+        // while this patch is in flight. If the live entry is no longer
+        // the exact object the patch was computed from, the commit is
+        // dropped — the patch WAS accepted by the server, but folding
+        // its stale nextState over the resynced snapshot (or
+        // resurrecting state after dispose) would desync the
+        // collection again; the next patch recomputes from the
+        // resynced state, which is the correct base.
+        if (this.states.get(spec.collection) === base) {
+            base.version = nextState.version;
+            base.hash = nextState.hash;
+            base.indexValueMap = nextState.indexValueMap;
+        }
     }
     generateMac(operation, data, keys) {
         const keyData = concatBytes([new Uint8Array([OPERATION_MAC_BYTE[operation]]), keys.keyId]);

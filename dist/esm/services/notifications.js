@@ -10,11 +10,12 @@
 // Notifications are peer input: every attribute and child is guarded
 // before use, malformed shapes skip only the part they corrupt, and
 // nothing in the parse path may throw out of the handler.
-import { attrOf, childOf, childrenNamed, childrenOf, sanitizeInt, textOf } from './iq.js';
+import { parseGroupNode } from './groups.js';
+import { attrOf, childOf, childrenNamed, childrenOf, participantIdOf, sanitizeInt, textOf } from './iq.js';
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024;
 const MAX_PARTICIPANTS = 1024;
-const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote'];
+const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'];
 const isParticipantAction = (tag) => PARTICIPANT_ACTIONS.includes(tag);
 export class NotificationsService {
     port;
@@ -109,12 +110,50 @@ export class NotificationsService {
             if (isParticipantAction(child.tag)) {
                 const participants = [];
                 for (const entry of childrenNamed(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
-                    const jid = attrOf(entry, 'jid');
-                    if (jid) {
-                        participants.push(jid);
+                    const participantId = participantIdOf(entry);
+                    if (participantId) {
+                        participants.push(participantId);
                     }
                 }
                 this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag });
+            }
+            else if (child.tag === 'modify') {
+                // A participant changed number: same payload shape as the
+                // participant-action branch, with 'modify' as the action.
+                const participants = [];
+                for (const entry of childrenNamed(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
+                    const participantId = participantIdOf(entry);
+                    if (participantId) {
+                        participants.push(participantId);
+                    }
+                }
+                this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify' });
+            }
+            else if (child.tag === 'create') {
+                // The <group> child carries the new group's metadata in
+                // the same shape the group metadata parser reads. A
+                // malformed node skips only this child — the stanza is
+                // still acked and later children still parse.
+                const groupNode = childOf(child, 'group');
+                if (groupNode) {
+                    try {
+                        const metadata = parseGroupNode(groupNode);
+                        this.bus?.emit('groups.upsert', { groups: [metadata] });
+                        this.bus?.emit('chats.upsert', {
+                            chats: [
+                                {
+                                    id: metadata.id,
+                                    name: metadata.subject,
+                                    ...(metadata.creation !== undefined ? { conversationTimestamp: metadata.creation } : {})
+                                }
+                            ]
+                        });
+                    }
+                    catch {
+                        // parseGroupNode rejects a malformed node with a
+                        // structured error; the notification path never throws.
+                    }
+                }
             }
             else if (child.tag === 'subject') {
                 const subject = attrOf(child, 'subject');
@@ -128,8 +167,11 @@ export class NotificationsService {
                     groups: [{ id: from, ...(description !== undefined ? { description } : {}) }]
                 });
             }
-            else if (child.tag === 'request' || child.tag === 'membership_approval_request') {
-                const participant = attrOf(child, 'jid') ?? attrOf(childOf(child, 'participant'), 'jid');
+            else if (child.tag === 'request' ||
+                child.tag === 'membership_approval_request' ||
+                child.tag === 'created_membership_requests' ||
+                child.tag === 'revoked_membership_requests') {
+                const participant = participantIdOf(child) ?? participantIdOf(childOf(child, 'participant'));
                 this.bus?.emit('group.join-request', {
                     id: from,
                     ...(participant ? { participant } : {}),
@@ -143,8 +185,12 @@ export class NotificationsService {
                 this.bus?.emit('groups.update', { groups: [{ id: from, restrict: child.tag === 'locked' }] });
             }
             else if (child.tag === 'ephemeral') {
-                const ephemeralDuration = sanitizeInt(attrOf(child, 'expiration'), 0);
-                this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration }] });
+                // Without an expiration attribute the stanza states no
+                // duration; reporting 0 would fabricate "ephemeral off".
+                const expiration = attrOf(child, 'expiration');
+                if (expiration !== undefined) {
+                    this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: sanitizeInt(expiration, 0) }] });
+                }
             }
             else if (child.tag === 'not_ephemeral') {
                 this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0 }] });
@@ -158,19 +204,21 @@ export class NotificationsService {
                 }
             }
             else if (child.tag === 'membership_approval_mode') {
+                // Without a group_join state the stanza states no mode;
+                // defaulting to true would fabricate a setting change.
                 const state = attrOf(childOf(child, 'group_join'), 'state');
-                this.bus?.emit('groups.update', {
-                    groups: [{ id: from, joinApprovalMode: state !== undefined ? state === 'on' : true }]
-                });
+                if (state !== undefined) {
+                    this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on' }] });
+                }
             }
             else if (child.tag === 'member_tag') {
-                const participant = attrOf(childOf(child, 'participant'), 'jid') ?? attrOf(child, 'jid');
+                const participant = participantIdOf(childOf(child, 'participant')) ?? participantIdOf(child);
                 this.bus?.emit('group.member-tag.update', {
                     id: from,
                     ...(participant ? { participant } : {})
                 });
             }
-            // Any other child (including invite/create, which carry no
+            // Any other child (including invite, which carries no
             // field in the existing group update shape) is ignored; the
             // stanza is still acked.
         }

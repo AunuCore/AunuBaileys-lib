@@ -19,12 +19,38 @@ export declare const frameMessage: (payload: Uint8Array) => Uint8Array;
  * A zero length header is skipped (it can never be a real frame, and
  * leaving it in place would wedge the stream); an oversize header is a
  * fatal session error.
+ *
+ * Storage is a segment list plus one scratch accumulator, never a
+ * re-copied pending buffer: the previous design merged the whole
+ * pending buffer into every push, so a peer that segmented one frame
+ * into many small chunks imposed quadratic copying (SCAN-T2). Here
+ * every received byte is copied O(1) times — small arrivals land in
+ * the scratch, large arrivals are kept as their own segment, and a
+ * completed frame is copied out exactly once, into an array it owns
+ * outright (a frame never retains a larger stream buffer, SCAN-T3).
  */
 export declare class FrameReassembler {
-    private pending;
+    private segments;
+    private headOffset;
+    private scratch;
+    private scratchStart;
+    private scratchLength;
+    private buffered;
     push(chunk: Uint8Array): Uint8Array[];
     get bufferedBytes(): number;
     reset(): void;
+    /** Append one arrival, preserving byte order across the segment list and the scratch tail. */
+    private absorb;
+    /** Move the scratch's live bytes into the segment list (ownership transfer, no copy). */
+    private sealScratch;
+    /** Compact/grow the scratch so `needed` live bytes fit; live bytes are copied at most once per doubling. */
+    private growScratch;
+    /** Read the 3-byte length prefix across segment boundaries. Callers guarantee at least 3 buffered bytes. */
+    private peekLength;
+    /** Drop `count` bytes from the front of the stream. */
+    private drop;
+    /** Take `count` bytes from the front as one freshly-owned array. */
+    private take;
 }
 /** Post-handshake frame cipher: per-direction keys and counters, no AAD. */
 export declare class TransportCipher {

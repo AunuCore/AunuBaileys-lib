@@ -62,13 +62,49 @@ export interface SignalStore {
 	removePreKey(keyId: number): Promise<void>
 	/** Ids of every one-time pre-key currently stored, in storage order. */
 	preKeyIds(): Promise<number[]>
-	/** With no keyId, returns the most recently saved signed pre-key. */
+	/**
+	 * With no keyId, returns the "current" signed pre-key, defined as
+	 * the stored record with the HIGHEST keyId (HB-620/HB-624). Signed
+	 * pre-key ids are minted monotonically, so the highest id is the
+	 * latest generation; a deliberate re-save of an older id must not
+	 * silently un-rotate the current key. Every implementation uses
+	 * this one definition — which signed pre-key gets published must
+	 * not depend on which backend a host picked.
+	 */
 	loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>
 	saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>
 	loadSession(address: string): Promise<string | undefined>
 	saveSession(address: string, serialized: string): Promise<void>
 	loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>
 	savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>
+	/**
+	 * Optional removal surface (HB-570): deletes the stored 1:1
+	 * session record for `address` (the canonical `name.device`
+	 * form). A store that omits this cannot support the provider's
+	 * `resetPeer` recovery operation, which then fails loudly with
+	 * `signal/reset-unsupported` instead of pretending to recover.
+	 */
+	removeSession?(address: string): Promise<void>
+	/**
+	 * Optional removal surface (HB-570): deletes the pinned peer
+	 * identity (TOFU record) for the canonical identifier. Same
+	 * support rule as `removeSession`.
+	 */
+	removePeerIdentity?(identifier: string): Promise<void>
+	/**
+	 * Optional durable slot for the one-time pre-key high-water mark
+	 * (HB-528 facet 3): the highest one-time pre-key id ever minted
+	 * against this store. The engine deletes a one-time pre-key when
+	 * it is consumed, so the mark cannot be reconstructed from the
+	 * stored ids — a store that persists it lets a restarted provider
+	 * continue past every previously published id instead of
+	 * re-minting a consumed one with different material. A store that
+	 * omits this slot gets the in-memory mark only, which does not
+	 * survive a provider restart. Saves are monotonic: a lower value
+	 * never moves the stored mark backwards.
+	 */
+	loadPreKeyHighWater?(): Promise<number | undefined>
+	savePreKeyHighWater?(mark: number): Promise<void>
 	loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>
 	saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>
 }

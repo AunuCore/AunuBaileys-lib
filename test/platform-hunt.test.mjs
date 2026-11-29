@@ -301,8 +301,11 @@ test('fix: PN-only content with an unknown PN form is held, not sent to the LID 
 })
 
 test('fix: the Bagian 9 exception is only via the explicit recorded opt-in', () => {
+	// HB-604 removed 'album' from the PN-only set (the catalog gives album
+	// chat-mode addressing, so it is never held); this test now exercises
+	// the opt-in with 'buttons', a kind that remains PN-only per catalog.
 	const decision = resolveOutboundAddress({
-		contentKind: 'album',
+		contentKind: 'buttons',
 		address: '555@lid',
 		allowLidWhenPnUnknown: true
 	})

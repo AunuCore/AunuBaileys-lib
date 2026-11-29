@@ -125,6 +125,13 @@ const MAX_PEER_IDENTITIES = 10_000
 const MAX_APP_STATE_KEYS = 256
 const MAX_APP_STATE_VERSIONS = 256
 const MAX_LID_MAPPINGS = 10_000
+// Numeric ranges of the v3 provider contract, enforced at this
+// boundary so a converted entry never lands under a key the provider
+// cannot query: peer devices are 0-255 and pre-key ids are plain
+// decimals within the provider key id range.
+const MAX_DEVICE_ID = 255
+const MAX_PRE_KEY_ID = 0x7fffffff
+const PEER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const MAX_ENTITY_FILE_BYTES = 1024 * 1024
 const MAX_APP_STATE_KEY_DATA_BYTES = 4096
 const MAX_REPORT_ENTRIES = 2_000
@@ -177,6 +184,82 @@ const keyMaterialInput = (value: unknown): KeyMaterialInput | undefined => {
 
 const migrationError = (code: string, message: string, context?: Record<string, unknown>): KernelError =>
 	new KernelError(`migration/${code}`, message, context)
+
+/** Parse a decimal device suffix into the provider range 0-255; undefined when out of range or not exactly representable. */
+const deviceFromDigits = (digits: string): number | undefined => {
+	const device = Number.parseInt(digits, 10)
+	return Number.isSafeInteger(device) && device >= 0 && device <= MAX_DEVICE_ID ? device : undefined
+}
+
+/**
+ * Destination keys already produced during one conversion run. Two
+ * distinct source files can decode to the same store key (a default
+ * device vs the same device written explicitly, a zero-padded id, a
+ * colon vs dot device separator); the first entry wins and every
+ * later collision is reported as a rejection instead of silently
+ * overwriting the earlier record at apply time.
+ */
+interface DestinationKeys {
+	preKeyIds: Set<number>
+	sessionAddresses: Set<string>
+	senderKeyStates: Set<string>
+	lidPns: Set<string>
+	lidLids: Set<string>
+}
+
+const createDestinationKeys = (): DestinationKeys => ({
+	preKeyIds: new Set(),
+	sessionAddresses: new Set(),
+	senderKeyStates: new Set(),
+	lidPns: new Set(),
+	lidLids: new Set()
+})
+
+/**
+ * Normalise one legacy peer-identity identifier to the provider
+ * `name.device` form — the same normalisation HB-560 applied to
+ * sessions and sender keys, which this creds path had missed. Accepts
+ * a bare name, a `name:device` / `name.device` string, or a name still
+ * carrying its server suffix; an explicit deviceId field wins over a
+ * device embedded in the name. Returns undefined when the name is not
+ * a provider peer name or the device is outside 0-255, so the caller
+ * rejects the entry instead of storing a pin under a key no provider
+ * lookup will ever use.
+ */
+const normalizePeerIdentityIdentifier = (rawName: string, explicitDevice: unknown): string | undefined => {
+	const userPart = rawName.split('@')[0] ?? ''
+	const name = userPart.split(/[:.]/)[0] ?? ''
+	if (!PEER_NAME_PATTERN.test(name)) {
+		return undefined
+	}
+
+	let device: number | undefined
+	if (explicitDevice !== undefined) {
+		if (
+			typeof explicitDevice !== 'number' ||
+			!Number.isInteger(explicitDevice) ||
+			explicitDevice < 0 ||
+			explicitDevice > MAX_DEVICE_ID
+		) {
+			return undefined
+		}
+
+		device = explicitDevice
+	} else {
+		const embedded = /[:.](\d+)$/.exec(userPart)
+		if (embedded) {
+			device = deviceFromDigits(embedded[1] as string)
+			if (device === undefined) {
+				return undefined
+			}
+		}
+	}
+
+	// Device 0 and a missing device keep the bare name: the provider
+	// canonicalises bare identifiers itself (HB-550), while an explicit
+	// device above 0 renders in the `name.device` form it queries.
+	return device !== undefined && device > 0 ? `${name}.${device}` : name
+}
 
 /** Decode + length-check key bytes through the shared normalization utility; undefined when invalid. */
 const checkedKeyBytes = (value: unknown, expectedLength: number, label: string): Buffer | undefined => {
@@ -402,6 +485,8 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 		} else {
 			let moved = 0
 			let rejected = 0
+			let duplicates = 0
+			const seenIdentifiers = new Set<string>()
 			for (const entry of identitiesRaw) {
 				if (peerIdentities.length >= MAX_PEER_IDENTITIES) {
 					rejected += 1
@@ -416,13 +501,9 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 				const identifierRaw = entry['identifier']
 				let identifier: string | undefined
 				if (typeof identifierRaw === 'string' && identifierRaw.length > 0) {
-					identifier = identifierRaw
+					identifier = normalizePeerIdentityIdentifier(identifierRaw, undefined)
 				} else if (isRecord(identifierRaw) && typeof identifierRaw['name'] === 'string' && identifierRaw['name'].length > 0) {
-					const device = identifierRaw['deviceId']
-					identifier =
-						typeof device === 'number' && Number.isInteger(device) && device > 0
-							? `${identifierRaw['name']}.${device}`
-							: identifierRaw['name']
+					identifier = normalizePeerIdentityIdentifier(identifierRaw['name'], identifierRaw['deviceId'])
 				}
 
 				const keyBytes = checkedKeyBytes(entry['identityKey'] ?? entry['identifierKey'], 33, 'signalIdentity')
@@ -431,6 +512,15 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 					continue
 				}
 
+				// A second pin for the same peer must not silently
+				// replace the first: the migrated trust record is the
+				// first one, and the duplicate is reported as such.
+				if (seenIdentifiers.has(identifier)) {
+					duplicates += 1
+					continue
+				}
+
+				seenIdentifiers.add(identifier)
 				peerIdentities.push({ identifier, identityKey: keyBytes })
 				moved += 1
 			}
@@ -441,6 +531,14 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 
 			if (rejected > 0) {
 				report.add('creds/signal-identities', 'rejected', `${rejected} pinned peer identit${rejected === 1 ? 'y' : 'ies'} had an unusable shape or key`)
+			}
+
+			if (duplicates > 0) {
+				report.add(
+					'creds/signal-identities-duplicates',
+					'rejected',
+					`${duplicates} pinned peer identit${duplicates === 1 ? 'y' : 'ies'} duplicated an earlier entry for the same peer; the first pin is kept and the duplicate did not overwrite it`
+				)
 			}
 		}
 	}
@@ -507,7 +605,19 @@ const sessionAddressFromIdentifier = (identifier: string): string | undefined =>
 	}
 
 	const deviceMatch = /[:.-](\d+)$/.exec(userPart)
-	const device = deviceMatch ? Number.parseInt(deviceMatch[1] as string, 10) : 1
+	let device = 1
+	if (deviceMatch) {
+		// The device is range-sanitised at this boundary: an
+		// out-of-range device would render an address the provider
+		// rejects, leaving the session under an unreachable key.
+		const parsed = deviceFromDigits(deviceMatch[1] as string)
+		if (parsed === undefined) {
+			return undefined
+		}
+
+		device = parsed
+	}
+
 	return `${name}.${device}`
 }
 
@@ -516,11 +626,30 @@ const convertPreKeyFile = async (
 	name: string,
 	idText: string,
 	result: MigrationResult,
-	report: ReportSink
+	report: ReportSink,
+	seen: DestinationKeys
 ): Promise<void> => {
+	// The id must be a plain decimal in the filename: a loose parse
+	// would collapse spellings like `1e20` or a 20-digit id into a
+	// fabricated key id the provider never hands out.
+	if (!/^\d+$/.test(idText)) {
+		report.add(`pre-key/${idText}`, 'rejected', 'pre-key file name does not carry a plain decimal numeric id', name)
+		return
+	}
+
 	const keyId = Number.parseInt(idText, 10)
-	if (!Number.isInteger(keyId) || keyId < 0) {
-		report.add(`pre-key/${idText}`, 'rejected', 'pre-key file name does not carry a valid numeric id', name)
+	if (!Number.isSafeInteger(keyId) || keyId > MAX_PRE_KEY_ID) {
+		report.add(`pre-key/${idText}`, 'rejected', `pre-key id is outside the provider key id range (0-${MAX_PRE_KEY_ID})`, name)
+		return
+	}
+
+	if (seen.preKeyIds.has(keyId)) {
+		report.add(
+			`pre-key/${keyId}`,
+			'rejected',
+			'another pre-key file already produced this key id; the first record is kept and this file does not overwrite it',
+			name
+		)
 		return
 	}
 
@@ -542,6 +671,7 @@ const convertPreKeyFile = async (
 		return
 	}
 
+	seen.preKeyIds.add(keyId)
 	result.preKeys.push({ keyId, keyPair: { publicKey: pair.publicKey, privateKey: pair.privateKey } })
 	report.add(`pre-key/${keyId}`, 'moved', 'one-time pre-key carried over', name)
 }
@@ -551,11 +681,27 @@ const convertSessionFile = async (
 	name: string,
 	identifier: string,
 	result: MigrationResult,
-	report: ReportSink
+	report: ReportSink,
+	seen: DestinationKeys
 ): Promise<void> => {
 	const address = sessionAddressFromIdentifier(identifier)
 	if (address === undefined) {
-		report.add(`session/${identifier}`, 'rejected', 'session file identifier does not decode to a peer address', name)
+		report.add(
+			`session/${identifier}`,
+			'rejected',
+			'session file identifier does not decode to a peer address with a device in the provider range (0-255)',
+			name
+		)
+		return
+	}
+
+	if (seen.sessionAddresses.has(address)) {
+		report.add(
+			`session/${address}`,
+			'rejected',
+			'another session file already produced this peer address; the first record is kept and this file does not overwrite it',
+			name
+		)
 		return
 	}
 
@@ -570,16 +716,45 @@ const convertSessionFile = async (
 		return
 	}
 
-	if (!isRecord(read.value) && !Array.isArray(read.value)) {
+	if (!isRecord(read.value)) {
 		report.add(`session/${address}`, 'rejected', 'session record is not a JSON object', name)
+		return
+	}
+
+	// The engine's session container carries its per-peer entries in
+	// `_sessions` as a plain dictionary object, which it iterates
+	// unguarded at load time; a present value of any other shape (a
+	// string, an array, a number) is one the engine dereferences
+	// into a raw failure, so it is rejected at this migration
+	// boundary instead of being carried verbatim into the v3 store
+	// (HB-636, migration facet). Malformations deeper inside the
+	// dictionary remain the provider's load-time concern and surface
+	// there as `signal/corrupt-session`.
+	if (read.value['_sessions'] !== undefined && !isRecord(read.value['_sessions'])) {
+		report.add(`session/${address}`, 'rejected', 'session record carries a "_sessions" field that is not an object', name)
 		return
 	}
 
 	// Session records are opaque serialized data to the v3 store: the
 	// parsed record is re-serialized verbatim as the stored string.
+	seen.sessionAddresses.add(address)
 	result.sessions.push({ address, serialized: JSON.stringify(read.value) })
 	report.add(`session/${address}`, 'moved', 'peer session record carried over verbatim as serialized store data', name)
 }
+
+/**
+ * The provider's load-time sender-key ranges (its state assertion):
+ * a migrated state outside them is rejected by the provider on EVERY
+ * load and can never self-heal, so the converter must never emit one
+ * (SCAN-X1, the HB-636 pattern). keyId / chain iteration define the
+ * chain position and cannot be clamped honestly — out-of-range means
+ * the record does not map. Skipped keys are different: the
+ * predecessor legitimately accumulated up to its own larger cap, so
+ * the newest entries within the provider cap are kept.
+ */
+const MAX_PROVIDER_KEY_ID = 0xffffffff
+const MAX_PROVIDER_CHAIN_ITERATION = 0x7fffffff
+const MAX_PROVIDER_SKIPPED_MESSAGE_KEYS = 200
 
 /** Extract a v3 SenderKeyState from the predecessor serialized sender-key record shape; undefined when the shape does not map. */
 const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined => {
@@ -594,7 +769,7 @@ const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined =>
 	}
 
 	const keyIdRaw = firstState['senderKeyId'] ?? firstState['keyId']
-	if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 0) {
+	if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 0 || keyIdRaw > MAX_PROVIDER_KEY_ID) {
 		return undefined
 	}
 
@@ -605,7 +780,7 @@ const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined =>
 
 	const iterationRaw = chainRaw['iteration']
 	const chainKey = checkedKeyBytes(chainRaw['seed'], 32, 'senderChainKey.seed')
-	if (typeof iterationRaw !== 'number' || !Number.isInteger(iterationRaw) || iterationRaw < 0 || !chainKey) {
+	if (typeof iterationRaw !== 'number' || !Number.isInteger(iterationRaw) || iterationRaw < 0 || iterationRaw > MAX_PROVIDER_CHAIN_ITERATION || !chainKey) {
 		return undefined
 	}
 
@@ -641,9 +816,23 @@ const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined =>
 
 			const entryIteration = entry['iteration']
 			const messageKey = checkedKeyBytes(entry['seed'], 32, 'senderMessageKey.seed')
-			if (typeof entryIteration === 'number' && Number.isInteger(entryIteration) && entryIteration >= 0 && messageKey) {
+			if (
+				typeof entryIteration === 'number' &&
+				Number.isInteger(entryIteration) &&
+				entryIteration >= 0 &&
+				entryIteration <= MAX_PROVIDER_CHAIN_ITERATION &&
+				messageKey
+			) {
 				state.skippedMessageKeys.push({ iteration: entryIteration, messageKey })
 			}
+		}
+
+		if (state.skippedMessageKeys.length > MAX_PROVIDER_SKIPPED_MESSAGE_KEYS) {
+			// Keep the newest skipped keys (highest iterations): they
+			// cover the most recent out-of-order deliveries, and the
+			// provider cap makes the oldest ones unreachable anyway.
+			state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration)
+			state.skippedMessageKeys = state.skippedMessageKeys.slice(-MAX_PROVIDER_SKIPPED_MESSAGE_KEYS)
 		}
 	}
 
@@ -656,7 +845,8 @@ const convertSenderKeyFile = async (
 	rest: string,
 	meUser: string | undefined,
 	result: MigrationResult,
-	report: ReportSink
+	report: ReportSink,
+	seen: DestinationKeys
 ): Promise<void> => {
 	const separator = rest.indexOf('__')
 	if (separator <= 0) {
@@ -691,10 +881,39 @@ const convertSenderKeyFile = async (
 	const senderUser = sender.split('@')[0] ?? sender
 	const senderName = senderUser.split(':')[0]?.split('.')[0] ?? senderUser
 	const deviceMatch = /[:.](\d+)$/.exec(senderUser)
-	const device = deviceMatch ? Number.parseInt(deviceMatch[1] as string, 10) : 1
+	let device = 1
+	if (deviceMatch) {
+		// Range-sanitised like every other device at this boundary: an
+		// out-of-range device would build a state key the provider
+		// (device 0-255) never constructs.
+		const parsed = deviceFromDigits(deviceMatch[1] as string)
+		if (parsed === undefined) {
+			report.add(
+				`sender-key/${groupId}`,
+				'rejected',
+				'sender device is outside the provider range (0-255); the state would land under a key the provider never queries',
+				name
+			)
+			return
+		}
+
+		device = parsed
+	}
+
 	// The peer form always carries the device explicitly (`name.device`,
 	// defaulting to device 1), matching the key the provider queries.
 	const stateKey = meUser !== undefined && senderName === meUser ? `own:${groupId}` : `peer:${groupId}:${senderName}.${device}`
+	if (seen.senderKeyStates.has(stateKey)) {
+		report.add(
+			`sender-key/${groupId}`,
+			'rejected',
+			`another sender-key file already produced the store key "${stateKey}"; the first state is kept and this file does not overwrite it`,
+			name
+		)
+		return
+	}
+
+	seen.senderKeyStates.add(stateKey)
 	result.senderKeys.push({ stateKey, state })
 	report.add(`sender-key/${groupId}`, 'moved', `group sender-key state carried over under store key "${stateKey}"`, name)
 }
@@ -778,7 +997,8 @@ const convertLidMappingFile = async (
 	name: string,
 	pn: string,
 	result: MigrationResult,
-	report: ReportSink
+	report: ReportSink,
+	seen: DestinationKeys
 ): Promise<void> => {
 	// The predecessor writes a `<lid>_reverse` bookkeeping file beside
 	// every forward mapping (its content is the forward pair read
@@ -829,6 +1049,22 @@ const convertLidMappingFile = async (
 		return
 	}
 
+	// A pair sharing either side with an earlier mapping would displace
+	// that mapping when linked (the identity map cleans up the stale
+	// reverse entry), so the collision is rejected here instead of
+	// silently dropping the first pair at apply time.
+	if (seen.lidPns.has(pnJid) || seen.lidLids.has(lidJid)) {
+		report.add(
+			`lid-mapping/${pn}`,
+			'rejected',
+			'LID mapping shares a phone-number or LID side with an earlier mapping; the first pair is kept and this one does not displace it',
+			name
+		)
+		return
+	}
+
+	seen.lidPns.add(pnJid)
+	seen.lidLids.add(lidJid)
 	result.lidMappings.push({ pnJid, lidJid })
 	report.add(
 		`lid-mapping/${pn}`,
@@ -884,6 +1120,7 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
 		throw migrationError('source-not-found', `legacy auth-state source directory cannot be listed: ${err instanceof Error ? err.message : String(err)}`)
 	}
 
+	const seen = createDestinationKeys()
 	for (const name of names) {
 		if (name === 'creds.json' || !name.endsWith('.json')) {
 			if (name !== 'creds.json') {
@@ -895,17 +1132,17 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
 
 		const stem = name.slice(0, -'.json'.length)
 		if (stem.startsWith('pre-key-')) {
-			await convertPreKeyFile(sourceDir, name, stem.slice('pre-key-'.length), result, report)
+			await convertPreKeyFile(sourceDir, name, stem.slice('pre-key-'.length), result, report, seen)
 		} else if (stem.startsWith('session-')) {
-			await convertSessionFile(sourceDir, name, stem.slice('session-'.length), result, report)
+			await convertSessionFile(sourceDir, name, stem.slice('session-'.length), result, report, seen)
 		} else if (stem.startsWith('sender-key-')) {
-			await convertSenderKeyFile(sourceDir, name, stem.slice('sender-key-'.length), credsOutcome.meUser, result, report)
+			await convertSenderKeyFile(sourceDir, name, stem.slice('sender-key-'.length), credsOutcome.meUser, result, report, seen)
 		} else if (stem.startsWith('app-state-sync-key-')) {
 			await convertAppStateKeyFile(sourceDir, name, stem.slice('app-state-sync-key-'.length), result, report)
 		} else if (stem.startsWith('app-state-sync-version-')) {
 			await convertAppStateVersionFile(sourceDir, name, stem.slice('app-state-sync-version-'.length), result, report)
 		} else if (stem.startsWith('lid-mapping-')) {
-			await convertLidMappingFile(sourceDir, name, stem.slice('lid-mapping-'.length), result, report)
+			await convertLidMappingFile(sourceDir, name, stem.slice('lid-mapping-'.length), result, report, seen)
 		} else {
 			report.add(`file/${name}`, 'lost-accepted', 'unrecognized auth-state file; process caches are rebuilt at runtime and nothing account-bearing is lost')
 		}
@@ -945,40 +1182,125 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		privateKey: new Uint8Array(result.creds.identityKey.privateKey)
 	})
 	await store.saveRegistrationId(result.creds.registrationId)
+	// The summary counts distinct destination keys actually applied:
+	// a result carrying two records for one key (only possible for a
+	// hand-built result — the converter rejects collisions) applies
+	// the first and does not count the phantom duplicate.
+	const appliedPreKeyIds = new Set<number>()
+	let preKeys = 0
 	for (const record of result.preKeys) {
+		if (appliedPreKeyIds.has(record.keyId)) {
+			continue
+		}
+
+		appliedPreKeyIds.add(record.keyId)
 		await store.savePreKey(record)
+		preKeys += 1
+	}
+
+	// Seed the one-time pre-key high-water mark (O-1490-A): the
+	// provider re-seeds its in-memory mark from the stored ids plus
+	// this persisted slot, but a migrated id that gets consumed (and
+	// therefore deleted) before the provider ever mints would vanish
+	// from the stored id set, and a later provider could re-mint it
+	// with different material while the migrated bundle is still
+	// circulating. Persisting the highest migrated id at this
+	// boundary closes that window; the slot is monotonic, so seeding
+	// can never move an existing mark backwards.
+	if (preKeys > 0 && typeof store.savePreKeyHighWater === 'function') {
+		let maxMigratedId = 0
+		for (const id of appliedPreKeyIds) {
+			if (id > maxMigratedId) {
+				maxMigratedId = id
+			}
+		}
+
+		await store.savePreKeyHighWater(maxMigratedId)
 	}
 
 	if (result.signedPreKey) {
-		await store.saveSignedPreKey(result.signedPreKey)
+		// Same representation translation as the identity key above
+		// (HB-608): the converter carries the signed pre-key public
+		// key as 32 raw bytes, while the provider requires the
+		// 33-byte prefixed form and rejects anything else with
+		// `signal/corrupt-signed-pre-key`, which permanently blocked
+		// bundle upload and rotation for migrated clients. Prefix a
+		// 32-byte key here; a record that already carries the
+		// prefixed form crosses unchanged.
+		const spk = result.signedPreKey
+		let publicKey: Uint8Array = spk.keyPair.publicKey
+		if (publicKey.length === 32) {
+			const prefixed = new Uint8Array(33)
+			prefixed[0] = 0x05
+			prefixed.set(publicKey, 1)
+			publicKey = prefixed
+		}
+
+		await store.saveSignedPreKey({
+			keyId: spk.keyId,
+			keyPair: { publicKey, privateKey: spk.keyPair.privateKey },
+			signature: spk.signature
+		})
 	}
 
+	const appliedSessionAddresses = new Set<string>()
+	let sessions = 0
 	for (const session of result.sessions) {
+		if (appliedSessionAddresses.has(session.address)) {
+			continue
+		}
+
+		appliedSessionAddresses.add(session.address)
 		await store.saveSession(session.address, session.serialized)
+		sessions += 1
 	}
 
+	const appliedPeerIdentifiers = new Set<string>()
+	let peerIdentities = 0
 	for (const identity of result.peerIdentities) {
+		if (appliedPeerIdentifiers.has(identity.identifier)) {
+			continue
+		}
+
+		appliedPeerIdentifiers.add(identity.identifier)
 		await store.savePeerIdentity(identity.identifier, identity.identityKey)
+		peerIdentities += 1
 	}
 
+	const appliedSenderKeyStates = new Set<string>()
+	let senderKeys = 0
 	for (const senderKey of result.senderKeys) {
+		if (appliedSenderKeyStates.has(senderKey.stateKey)) {
+			continue
+		}
+
+		appliedSenderKeyStates.add(senderKey.stateKey)
 		await store.saveSenderKeyState(senderKey.stateKey, senderKey.state)
+		senderKeys += 1
 	}
 
 	let lidMappings = 0
 	if (targets.identityMap) {
+		const appliedLidPns = new Set<string>()
+		const appliedLidLids = new Set<string>()
 		for (const mapping of result.lidMappings) {
+			if (appliedLidPns.has(mapping.pnJid) || appliedLidLids.has(mapping.lidJid)) {
+				continue
+			}
+
+			appliedLidPns.add(mapping.pnJid)
+			appliedLidLids.add(mapping.lidJid)
 			targets.identityMap.link(mapping.pnJid, mapping.lidJid)
 			lidMappings += 1
 		}
 	}
 
 	return {
-		preKeys: result.preKeys.length,
+		preKeys,
 		signedPreKey: result.signedPreKey !== undefined,
-		sessions: result.sessions.length,
-		peerIdentities: result.peerIdentities.length,
-		senderKeys: result.senderKeys.length,
+		sessions,
+		peerIdentities,
+		senderKeys,
 		lidMappings
 	}
 }

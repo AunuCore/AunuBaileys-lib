@@ -237,7 +237,7 @@ test('HB-526: a rejected tracked send commits nothing and lands in dead-letter a
 		service.send(B_JID, { text: 'never flushed' }, { messageId: 'TRK-REJECT' }),
 		(err) => err instanceof TransportError && err.code === 'transport/send-failed'
 	)
-	assert.equal(port.trackedCalls.length, 3, 'the tracked send is retried within the bounded send budget')
+	assert.equal(port.trackedCalls.length, 5, 'the tracked send is retried within the bounded send budget (spec Bagian 7: 5 attempts, HB-603)')
 	assert.equal(service.messageStore.get(B_JID, 'TRK-REJECT'), undefined, 'a failed send is never committed')
 	assert.equal(deadLetters.length, 1, 'exactly one dead-letter event')
 	assert.equal(deadLetters[0].errorCode, 'transport/send-failed')

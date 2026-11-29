@@ -16,6 +16,11 @@ export interface RawCredentials {
     advSecretKey?: KeyMaterialInput;
     /** Opaque server-issued account details blob, kept byte-exact. */
     accountDetails?: Uint8Array;
+    /** Provisional pairing-code state (spec/catalog-fragments/p2-pairing.md): present only while a pairing-code request is pending, and always rolled back from a snapshot when that request ends without registration. */
+    pairingCode?: string;
+    pairingEphemeralKeyPair?: RawKeyPair;
+    pairingCodeRef?: Uint8Array;
+    pairingCodeGeneratedAt?: number;
 }
 export interface Credentials {
     identityKey: KeyPairBytes;
@@ -27,6 +32,11 @@ export interface Credentials {
     };
     advSecretKey?: Buffer;
     accountDetails?: Uint8Array;
+    /** Provisional pairing-code state; see RawCredentials. Never present on registered credentials. */
+    pairingCode?: string;
+    pairingEphemeralKeyPair?: KeyPairBytes;
+    pairingCodeRef?: Buffer;
+    pairingCodeGeneratedAt?: number;
 }
 /**
  * Normalize one piece of key material to a Buffer of exactly

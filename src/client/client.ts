@@ -3,14 +3,14 @@
 // domain services (L5) will build on.
 //
 // Pairing wire debt (recorded in spec/pairing-state-machine.md, "Hutang
-// verifikasi"): the exact server stanzas that carry pairing challenges
-// and the pairing result are NOT yet verified, so this facade does not
+// verifikasi"): the exact server stanzas that carry QR challenges and
+// the pairing result are NOT yet verified, so this facade does not
 // invent them. Instead it exposes an honest internal port —
 // supplyChallenge() / completePairing() — which a future verified wire
-// adapter (or a test rig) drives. The mapping from real pairing stanzas
-// to this port is verification debt; the port below is its internal
-// shape, and everything above it (state machine, atomic creds save,
-// event ordering) is already the real semantics.
+// adapter (or a test rig) drives. The pairing-CODE channel is separate:
+// it is implemented from recorded protocol facts in
+// spec/catalog-fragments/p2-pairing.md (see PairingCodeManager), with
+// the sub-shapes the record does not cover marked PARTIAL there.
 
 import { TypedBus } from '../bus/bus.js'
 import { IdentityMap } from '../identity/identity.js'
@@ -34,6 +34,7 @@ import {
 	type TransportCipher
 } from '../kernel/session/noise.js'
 import { PairingMachine, type PairingEvent, type PairingState } from '../kernel/session/pairing.js'
+import { PairingCodeManager, hasProvisionalPairingMarkers, sanitizePairingCodeTimeoutMs } from '../kernel/session/pairing-code.js'
 import {
 	ReconnectTimer,
 	type BackoffOptions,
@@ -104,11 +105,21 @@ const normalizeLoadedCreds = (stored: Credentials): Credentials => {
 		throw new SessionError('bad-credentials', 'credentials loaded from the store are missing the identityKey or noiseKey pair')
 	}
 
+	// HB-611 addendum: a stored creds set carrying provisional
+	// pairing-code markers was mid-request when the process stopped.
+	// The pending state itself is in-memory only, so the pairing
+	// cannot resume after a restart — and its provisional `me` was
+	// never acknowledged by the server. Drop that `me` together with
+	// the markers (the allowlist below never carried them) so the
+	// honest loaded state is unregistered and a fresh code can be
+	// requested; a marker-free `me` is a real registration and loads
+	// as one.
+	const provisionalPairing = hasProvisionalPairingMarkers(stored)
 	return normalizeCredentials({
 		identityKey: { public: stored.identityKey.publicKey, private: stored.identityKey.privateKey },
 		noiseKey: { public: stored.noiseKey.publicKey, private: stored.noiseKey.privateKey },
 		registrationId: stored.registrationId,
-		...(stored.me ? { me: stored.me } : {}),
+		...(stored.me && !provisionalPairing ? { me: stored.me } : {}),
 		...(stored.advSecretKey !== undefined ? { advSecretKey: stored.advSecretKey } : {}),
 		...(stored.accountDetails !== undefined ? { accountDetails: stored.accountDetails } : {})
 	})
@@ -174,6 +185,8 @@ export interface ClientOptions {
 	payloadOptions?: ClientPayloadOptions
 	/** Which challenge channel to enter after the handshake when unregistered. Default 'scan'. */
 	pairingMode?: 'scan' | 'code'
+	/** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
+	pairingCodeTimeoutMs?: number
 	connectTimeoutMs?: number
 	/** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
 	keepAliveIntervalMs?: number
@@ -236,6 +249,22 @@ export interface Client {
 	 * 'creds' event fires and before the machine enters registered.
 	 */
 	completePairing(rawCreds: RawCredentials): Promise<void>
+	/**
+	 * Request a pairing code for a phone number through the validated
+	 * companion-hello query (spec/catalog-fragments/p2-pairing.md). The
+	 * returned code is exposed only after the server returns a pairing
+	 * reference. Throws a structured 409 when the client is already
+	 * registered or a request is already pending, and a structured 429
+	 * (never auto-retried, provisional credentials rolled back) when
+	 * the server rate-limits the request.
+	 */
+	requestPairingCode(phoneNumber: string, customCode?: string): Promise<string>
+	/**
+	 * Cancel a pending pairing-code request, rolling the provisional
+	 * credentials back from the pre-request snapshot. Resolves false
+	 * when no request was pending.
+	 */
+	cancelPairingCode(): Promise<boolean>
 	/**
 	 * Explicit reset out of `failed` (spec pairing Bagian 5/10): clears
 	 * the attempt budget and the reconnect timer so a fresh connect()
@@ -362,6 +391,8 @@ class ClientFacade implements Client, SessionPort {
 	private readonly signedPreKeyRotationMs: number
 	private readonly prewarmDelayMs: number
 	private readonly flushTimeoutMs: number
+	private readonly pairingCodeTimeoutMs: number
+	private readonly pairingCodeManager: PairingCodeManager
 	private readonly reconnectEnabled: boolean
 	private readonly certRootPublicKey: Uint8Array | undefined
 	private readonly certRootSerial: number | undefined
@@ -463,6 +494,40 @@ class ClientFacade implements Client, SessionPort {
 		this.certRootPublicKey = options.certRootPublicKey
 		this.certRootSerial = options.certRootSerial
 		this.certNowSeconds = options.certNowSeconds
+		this.pairingCodeTimeoutMs = sanitizePairingCodeTimeoutMs(options.pairingCodeTimeoutMs)
+		this.pairingCodeManager = new PairingCodeManager({
+			port: {
+				query: (node, timeoutMs) => this.query(node, timeoutMs),
+				sendNode: (node) => this.sendNode(node)
+			},
+			host: {
+				getCreds: () => (this.currentCreds ? snapshotCredentials(this.currentCreds) : undefined),
+				setCreds: (creds) => {
+					this.currentCreds = creds ? snapshotCredentials(creds) : undefined
+				},
+				saveCreds: async (creds) => {
+					await this.credsStore.save(snapshotCredentials(creds))
+				},
+				// Registered means the machine reached `registered`, or
+				// loaded credentials already carry an acknowledged `me`.
+				// A `me` carrying provisional pairing-code markers is a
+				// placeholder the server never acknowledged (HB-611) and
+				// never counts, however it got here.
+				isRegistered: () =>
+					this.machine.state === 'registered' ||
+					(this.currentCreds !== undefined && this.currentCreds.me !== undefined && !hasProvisionalPairingMarkers(this.currentCreds))
+			},
+			timeoutMs: this.pairingCodeTimeoutMs
+		})
+		// The companion handler lives on the stanza route: notifications
+		// carrying a link_code_companion_reg node (and bare such nodes)
+		// feed it; every other stanza passes through untouched.
+		this.onNode('notification', (node) => {
+			this.pairingCodeManager.handleLinkCodeNotification(node)
+		})
+		this.onNode('link_code_companion_reg', (node) => {
+			this.pairingCodeManager.handleLinkCodeNotification(node)
+		})
 		this.reconnectTimer = new ReconnectTimer(options.reconnect?.backoff ?? {}, () => {
 			void this.runConnect(true).catch(() => {
 				// Timer-driven attempts report through events; nothing may
@@ -718,6 +783,10 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.ended = true
+		// A still-pending pairing-code request is cancelled with
+		// snapshot rollback as part of shutdown (recorded semantics:
+		// rollback on expiry, cancel, and end).
+		await this.pairingCodeManager.dispose()
 		this.reconnectTimer.stop()
 		this.cancelScheduledPrewarm('client-ended')
 		this.stopSignedPreKeyRotation()
@@ -872,8 +941,20 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.events.emit('creds', { creds: publicCredsView(normalized) })
+		// A pending pairing-code request ends here, on the pair-success
+		// path — without rollback: the credentials just saved are the
+		// registered ones (the companion handler itself never registers).
+		this.pairingCodeManager.markPairingCompleted()
 		this.transition('validation-ok')
 		this.onRegistered()
+	}
+
+	requestPairingCode(phoneNumber: string, customCode?: string): Promise<string> {
+		return this.pairingCodeManager.requestPairingCode(phoneNumber, customCode)
+	}
+
+	cancelPairingCode(): Promise<boolean> {
+		return this.pairingCodeManager.cancelPairingCode()
 	}
 
 	resetPairing(): void {
@@ -1134,10 +1215,16 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	private async doConnect(fromTimer: boolean): Promise<void> {
+		// True until the machine has been walked to `connecting`: a
+		// failure while this holds came from loadCredsOnce() — the store
+		// load, the creds normalization boundary, or the pairing-window
+		// restore — before any attempt started (HB-567).
+		let preAttempt = true
 		try {
 			await this.loadCredsOnce()
 			this.events.emit('connection', { state: fromTimer ? 'reconnecting' : 'connecting' })
 			this.moveToConnecting()
+			preAttempt = false
 
 			const transport = this.transportFactory(this.url)
 			this.transport = transport
@@ -1172,9 +1259,14 @@ class ClientFacade implements Client, SessionPort {
 			this.reconnectTimer.reset()
 
 			if (this.machine.state === 'handshake') {
-				if (this.currentCreds?.me) {
+				if (this.currentCreds?.me && !hasProvisionalPairingMarkers(this.currentCreds)) {
 					// Spec Bagian 5: handshake finished, prior session
-					// acknowledged — straight to registered.
+					// acknowledged — straight to registered. A `me`
+					// carrying provisional pairing-code markers is NOT
+					// an acknowledged session (HB-611): it falls through
+					// to the awaiting branch below, so a reconnect
+					// mid-wait returns to the pending pairing instead of
+					// promoting an unregistered identity to registered.
 					this.transition('validation-ok')
 				} else if (this.pairingMode === 'code') {
 					this.transition('handshake-done-code')
@@ -1199,6 +1291,23 @@ class ClientFacade implements Client, SessionPort {
 					// The machine may already have been moved by the close
 					// path; a failed attempt must not mask the real error.
 				}
+			} else if (preAttempt && !this.ended && (this.machine.state === 'idle' || this.machine.state === 'recovering')) {
+				// HB-567: the failure happened before the attempt started,
+				// so the connecting/handshake branch above can never fire
+				// for it — yet the reconnect branch below would happily
+				// reschedule forever (a persistently broken store looped
+				// load() unbounded, state stuck in idle, never failed).
+				// A pre-attempt cycle IS a pairing attempt for budget
+				// purposes (spec Bagian 10): walk the machine to
+				// connecting along its legal edges and dispatch
+				// attempt-failed, so five consecutive load failures spend
+				// the budget, land in `failed`, and stop the loop — the
+				// same endpoint the normal transport-failure path reaches.
+				exhausted = this.consumePreAttemptFailure()
+			} else if (preAttempt && this.machine.state === 'failed') {
+				// The budget was already spent before this cycle (e.g. a
+				// restored window): nothing may be scheduled from here.
+				exhausted = true
 			} else if (err instanceof SessionError && err.code === 'session/attempts-exhausted') {
 				// The retry itself was refused: the budget was already
 				// spent before this attempt started.
@@ -1241,10 +1350,15 @@ class ClientFacade implements Client, SessionPort {
 		// on each success path below: a store failure must leave the
 		// next connect() free to retry the load instead of running the
 		// whole session on credentials that were never read (HB-532).
+		// "Succeeded" includes the pairing-window restore: setting the
+		// flag before restorePairingWindow() would let a throwing
+		// window read latch the flag, so every later cycle skipped the
+		// restore and ran on a silently fresh attempt budget (HB-558
+		// facet). The flag is therefore the LAST step of each path.
 		if (this.initialCreds) {
 			this.currentCreds = normalizeCredentials(this.initialCreds)
-			this.credsLoaded = true
 			await this.restorePairingWindow()
+			this.credsLoaded = true
 			return
 		}
 
@@ -1255,8 +1369,8 @@ class ClientFacade implements Client, SessionPort {
 			// structured validation failure here, not a raw TypeError or
 			// a misattributed handshake failure later.
 			this.currentCreds = normalizeLoadedCreds(stored)
-			this.credsLoaded = true
 			await this.restorePairingWindow()
+			this.credsLoaded = true
 			return
 		}
 
@@ -1267,8 +1381,8 @@ class ClientFacade implements Client, SessionPort {
 			noiseKey: pairOf(generateX25519KeyPair()),
 			registrationId: Math.floor(Math.random() * 16384)
 		})
-		this.credsLoaded = true
 		await this.restorePairingWindow()
+		this.credsLoaded = true
 	}
 
 	/**
@@ -1306,6 +1420,42 @@ class ClientFacade implements Client, SessionPort {
 			// A store that cannot persist the window degrades the budget
 			// to in-memory for this process; the transition stands.
 		})
+	}
+
+	/**
+	 * Count one pre-attempt connect cycle (a loadCredsOnce failure —
+	 * HB-567) against the pairing attempt budget: walk the machine to
+	 * `connecting` along its legal edges, then dispatch attempt-failed.
+	 * Returns true when the budget is spent, including the case where
+	 * the walk itself is refused because the budget was already spent.
+	 */
+	private consumePreAttemptFailure(): boolean {
+		try {
+			this.moveToConnecting()
+		} catch (err) {
+			if (err instanceof SessionError && err.code === 'session/attempts-exhausted') {
+				if (this.machine.can('attempts-exhausted')) {
+					try {
+						this.transition('attempts-exhausted')
+					} catch {
+						// Already failed or closed; the exhausted state stands.
+					}
+				}
+
+				return true
+			}
+
+			// The machine was moved by the close path; a failed load
+			// must not mask the real error or invent a budget charge.
+			return false
+		}
+
+		try {
+			return this.transition('attempt-failed').attemptsExhausted
+		} catch {
+			// The machine may already have been moved by the close path.
+			return false
+		}
 	}
 
 	private moveToConnecting(): void {

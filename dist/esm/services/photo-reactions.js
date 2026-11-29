@@ -1,0 +1,309 @@
+// Photo / sticker reactions (D-1487-F) — LOCAL surface.
+//
+// Recorded facts this module implements (spec fragment
+// spec/catalog-fragments/p2-runtime.md, entry F, written before this
+// code; sourced from the recorded surface description):
+// - sendStickerReaction(key, stickers, { count, delayMs }) puts up to
+//   30 sticker or photo reactions on one message;
+// - every distinct sticker is uploaded once and reused for 6 hours;
+// - an animated webp is detected on its own;
+// - the emoji tap shortcut: an emoji on a message triggers the photo
+//   reactions for that message; removed reactions, reactions older
+//   than 60 seconds and taps inside the cooldown are ignored; by
+//   default only the linked account's own emoji triggers it.
+//
+// NOT recorded, and therefore NOT invented here: a dedicated
+// sticker-reaction stanza shape (reactions are sent as ordinary
+// sticker messages through the caller's send port), and the
+// photo/GIF/video-to-webp conversion pipeline (it needs external
+// converters this tree does not record). Conversion runs only
+// through a caller-injected converter port; without one, non-webp
+// input is refused with
+// 'runtime/photo-reaction-conversion-unavailable'.
+//
+// All state lives in class instances (no module singleton). The
+// upload cache is a BoundedMap with the recorded 6-hour TTL.
+import { createHash } from 'node:crypto';
+import { KernelError } from '../kernel/errors.js';
+import { BoundedMap } from '../store/bounded-map.js';
+const fail = (code, message, context) => {
+    throw new KernelError(`runtime/${code}`, message, context);
+};
+/** Recorded cap: at most 30 distinct reactions on one message. */
+export const MAX_PHOTO_REACTIONS = 30;
+/** Recorded upload reuse window: 6 hours. */
+export const PHOTO_REACTION_CACHE_TTL_MS = 6 * 60 * 60 * 1_000;
+/** Recorded tap freshness window: reactions older than 60 seconds are ignored. */
+export const REACTION_TAP_MAX_AGE_MS = 60_000;
+const MAX_UPLOAD_CACHE_ENTRIES = 500;
+const MAX_COOLDOWN_ENTRIES = 1_000;
+const MAX_DELAY_MS = 60_000;
+// ---- webp inspection ---------------------------------------------------------
+/**
+ * Whether the bytes are a webp image at all: the RIFF container with
+ * the WEBP form type. A pure format check — never throws.
+ */
+export const isWebp = (bytes) => {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 12) {
+        return false;
+    }
+    return (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50);
+};
+/**
+ * Whether a webp is animated, detected from the file itself: the
+ * VP8X extended header carries an animation flag (bit 0x02 of its
+ * flags byte), and animated files carry an ANIM chunk. Non-webp
+ * input is simply not an animated webp (false, never a throw).
+ */
+export const isAnimatedWebp = (bytes) => {
+    if (!isWebp(bytes)) {
+        return false;
+    }
+    const data = bytes;
+    // Walk the RIFF chunks: FourCC + little-endian size, padded to even.
+    let offset = 12;
+    while (offset + 8 <= data.length) {
+        const fourCc = String.fromCharCode(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
+        const size = data[offset + 4] | (data[offset + 5] << 8) | (data[offset + 6] << 16) | (data[offset + 7] << 24);
+        if (fourCc === 'ANIM') {
+            return true;
+        }
+        if (fourCc === 'VP8X' && size >= 1) {
+            const flags = data[offset + 8];
+            if ((flags & 0x02) !== 0) {
+                return true;
+            }
+        }
+        if (size < 0) {
+            return false;
+        }
+        offset += 8 + size + (size % 2);
+    }
+    return false;
+};
+const sanitizeCount = (value, fallback) => {
+    if (value === undefined) {
+        return fallback;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
+        fail('photo-reaction-invalid-options', 'count must be a finite number of at least 1', { count: String(value) });
+    }
+    return Math.min(MAX_PHOTO_REACTIONS, Math.floor(value));
+};
+const sanitizeDelay = (value) => {
+    if (value === undefined) {
+        return 0;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        fail('photo-reaction-invalid-options', 'delayMs must be a finite non-negative number', { delayMs: String(value) });
+    }
+    return Math.min(MAX_DELAY_MS, Math.floor(value));
+};
+const requireKey = (key) => {
+    if (!key || typeof key !== 'object') {
+        fail('photo-reaction-invalid-key', 'a sticker reaction needs the target message key object');
+    }
+    const record = key;
+    if (typeof record['chat'] !== 'string' || record['chat'].length === 0 || typeof record['id'] !== 'string' || record['id'].length === 0) {
+        fail('photo-reaction-invalid-key', 'the target message key needs a non-empty chat and id');
+    }
+    return key;
+};
+const defaultSleep = (ms) => new Promise((resolve) => {
+    setTimeout(resolve, ms);
+});
+/**
+ * Sends sticker/photo reactions onto a message through injected
+ * upload/send ports. Distinct stickers are uploaded once and the
+ * upload is reused for the recorded 6 hours (per instance).
+ */
+export class PhotoReactions {
+    uploadCache;
+    options;
+    disposed = false;
+    constructor(options) {
+        if (!options || typeof options !== 'object' || typeof options.upload !== 'function' || typeof options.send !== 'function') {
+            fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports');
+        }
+        this.options = options;
+        this.uploadCache = new BoundedMap({
+            maxEntries: MAX_UPLOAD_CACHE_ENTRIES,
+            ttlMs: PHOTO_REACTION_CACHE_TTL_MS,
+            ...(options.now !== undefined ? { now: options.now } : {})
+        });
+    }
+    /** Number of distinct sticker uploads currently cached. */
+    get cachedUploads() {
+        return this.uploadCache.size;
+    }
+    /**
+     * Place sticker reactions on the message named by `key`. Accepts
+     * one buffer or an array of buffers (recorded surface). Returns
+     * how many reactions were sent.
+     */
+    async sendStickerReaction(key, stickers, opts = {}) {
+        if (this.disposed) {
+            fail('photo-reaction-disposed', 'this PhotoReactions instance has been disposed');
+        }
+        const target = requireKey(key);
+        const list = Array.isArray(stickers) ? stickers : [stickers];
+        if (list.length === 0) {
+            fail('photo-reaction-invalid-input', 'sendStickerReaction needs at least one sticker buffer');
+        }
+        // Distinct stickers only, in first-seen order, capped at the
+        // recorded 30.
+        const distinct = [];
+        const seen = new Set();
+        for (const item of list) {
+            if (!(item instanceof Uint8Array) || item.length === 0) {
+                fail('photo-reaction-invalid-input', 'every sticker must be a non-empty Uint8Array');
+            }
+            const hash = createHash('sha256').update(item).digest('hex');
+            if (!seen.has(hash)) {
+                seen.add(hash);
+                distinct.push(item);
+            }
+        }
+        if (distinct.length > MAX_PHOTO_REACTIONS) {
+            // The recorded cap is a boundary, not a silent truncation:
+            // dropping caller-supplied stickers without a signal would
+            // hide exactly which reactions never happened.
+            fail('photo-reaction-too-many-stickers', `at most ${MAX_PHOTO_REACTIONS} distinct stickers may react to one message, got ${distinct.length}`, {
+                count: distinct.length,
+                max: MAX_PHOTO_REACTIONS
+            });
+        }
+        const capped = distinct;
+        const count = sanitizeCount(opts.count, capped.length);
+        const delayMs = sanitizeDelay(opts.delayMs);
+        const sleep = this.options.sleep ?? defaultSleep;
+        const prepared = [];
+        for (const bytes of capped) {
+            prepared.push(await this.prepare(bytes));
+        }
+        let sent = 0;
+        for (let index = 0; index < count; index += 1) {
+            if (index > 0 && delayMs > 0) {
+                await sleep(delayMs);
+            }
+            const sticker = prepared[index % prepared.length];
+            await this.options.send(target.chat, { sticker });
+            sent += 1;
+        }
+        return sent;
+    }
+    /** Clear the upload cache and refuse further sends. */
+    dispose() {
+        this.disposed = true;
+        this.uploadCache.clear();
+    }
+    async prepare(bytes) {
+        const hash = createHash('sha256').update(bytes).digest('hex');
+        const cached = this.uploadCache.get(hash);
+        if (cached !== undefined) {
+            return cached;
+        }
+        let webp = bytes;
+        if (!isWebp(bytes)) {
+            if (this.options.convertToSticker === undefined) {
+                fail('photo-reaction-conversion-unavailable', 'the supplied buffer is not a webp sticker and no converter port is configured: photo/GIF/video conversion is not recorded in this tree and stays deferred');
+            }
+            webp = await this.options.convertToSticker(bytes);
+            if (!isWebp(webp)) {
+                fail('photo-reaction-conversion-failed', 'the converter port did not return webp bytes');
+            }
+        }
+        const uploaded = await this.options.upload(webp);
+        if (!uploaded || typeof uploaded !== 'object' || typeof uploaded.url !== 'string') {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input');
+        }
+        this.uploadCache.set(hash, uploaded);
+        return uploaded;
+    }
+}
+/**
+ * Watches reaction taps and runs a handler for the admitted ones,
+ * applying the recorded filters: removed reactions ignored, taps
+ * older than 60 seconds ignored, taps inside the cooldown ignored.
+ */
+export class ReactionTapWatcher {
+    /** Handler failures observed (isolated and counted). */
+    handlerErrorCount = 0;
+    lastTapAt = new BoundedMap({ maxEntries: MAX_COOLDOWN_ENTRIES });
+    unsubscribe;
+    options;
+    now;
+    stopped = false;
+    constructor(source, handler, options = {}) {
+        if (!source || typeof source.onReaction !== 'function' || typeof handler !== 'function') {
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler');
+        }
+        this.options = options;
+        this.now = options.now ?? Date.now;
+        this.unsubscribe = source.onReaction((event) => {
+            this.handle(event, handler);
+        });
+    }
+    stop() {
+        if (this.stopped) {
+            return;
+        }
+        this.stopped = true;
+        try {
+            this.unsubscribe();
+        }
+        catch {
+            // Unsubscribe failures are isolated.
+        }
+        this.lastTapAt.clear();
+    }
+    handle(event, handler) {
+        if (this.stopped || !event || typeof event !== 'object') {
+            return;
+        }
+        if (event.removed === true) {
+            return;
+        }
+        if (typeof event.timestampMs !== 'number' || !Number.isFinite(event.timestampMs)) {
+            return;
+        }
+        if (this.now() - event.timestampMs > REACTION_TAP_MAX_AGE_MS) {
+            return;
+        }
+        if (this.options.allow === undefined || !this.safeAllow(event)) {
+            return;
+        }
+        const cooldownMs = sanitizeDelay(this.options.cooldownMs);
+        if (cooldownMs > 0) {
+            const tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`;
+            const last = this.lastTapAt.get(tapKey);
+            const now = this.now();
+            if (last !== undefined && now - last < cooldownMs) {
+                return;
+            }
+            this.lastTapAt.set(tapKey, now);
+        }
+        try {
+            const result = handler(event);
+            if (result && typeof result.catch === 'function') {
+                ;
+                result.catch(() => {
+                    this.handlerErrorCount += 1;
+                });
+            }
+        }
+        catch {
+            this.handlerErrorCount += 1;
+        }
+    }
+    safeAllow(event) {
+        try {
+            return this.options.allow?.(event) === true;
+        }
+        catch {
+            return false;
+        }
+    }
+}
+//# sourceMappingURL=photo-reactions.js.map

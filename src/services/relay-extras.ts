@@ -1,0 +1,655 @@
+// Relay set (spec/catalog-fragments/p2-relay.md, D-1487-L..Q plus the
+// two unlettered minors footerAudio and product-header).
+//
+// The recorded facts for this set are surface names plus one-line
+// behaviour descriptions only — no new wire shapes. This module
+// therefore builds ONLY on catalog-verified shapes through the shared
+// encoder / outgoing builder (broadcast relay of ordinary content,
+// location + interactive card, view-once text, the reaction shape), or
+// runs through a caller-injected port where the engine or wire shape
+// is not recorded (audio loudness processing, keep-in-chat), or refuses
+// structurally where nothing at all is recorded (footerAudio,
+// product-header). Nothing here invents a field, and no facet is
+// dropped silently: unrecorded facets are named in `deferred` lists or
+// in the structured refusal itself.
+
+import { classifyAddress } from '../identity/identity.js'
+import { KernelError } from '../kernel/errors.js'
+import { buildOutgoing } from './content.js'
+import type { BuilderSender } from './message-builder.js'
+import {
+	buildMessageProto,
+	type ContentInput,
+	type LocationInput,
+	type MessageKeyInput,
+	type ViewOnceVersion
+} from './message-proto.js'
+
+const serviceFail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`service/${code}`, message, context)
+}
+
+const contentFail = (code: string, message: string, context?: Record<string, unknown>): never => {
+	throw new KernelError(`content/${code}`, message, context)
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const reqJid = (value: unknown, what: string): string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		return serviceFail('invalid-request', `${what} must be a non-empty string`, { what })
+	}
+
+	return value as string
+}
+
+const reqFiniteInRange = (value: unknown, what: string, min: number, max: number, code: string): number => {
+	if (typeof value !== 'number' || !Number.isFinite(value) || (value as number) < min || (value as number) > max) {
+		return serviceFail(code, `${what} must be a finite number in ${min}..${max}`, { what })
+	}
+
+	return value as number
+}
+
+/** Sender port for surfaces whose payload is finished proto bytes rather than a content value. */
+export type RelayProtoSender = (chatJid: string, protoBytes: Uint8Array) => Promise<unknown>
+
+// ---- L: broadcast-list relay ------------------------------------------------------
+
+/** Local v3 bound on one broadcast relay fan-out (see the fragment entry). */
+export const MAX_BROADCAST_JIDS = 256
+
+/**
+ * Options a relay sender port accepts on one send: the message
+ * secret the single shared build stamped, forwarded so the sender
+ * rebuilds the IDENTICAL proto instead of stamping a fresh random
+ * secret per send (HB-616). This extends the builder sender
+ * contract inside this module's own types: `MessagesService.send`
+ * already accepts a caller secret through its send options, so the
+ * messages service satisfies this port as-is; a host wrapper typed
+ * strictly as BuilderSender must forward the third argument for the
+ * parity to hold through it.
+ */
+export interface RelaySendOptions {
+	messageSecret?: Uint8Array
+}
+
+export interface BroadcastRelaySender {
+	send: (chatJid: string, content: ContentInput, opts?: RelaySendOptions) => Promise<unknown>
+}
+
+export interface BroadcastRelayFailure {
+	jid: string
+	code: string
+	message: string
+}
+
+export interface BroadcastRelayResult {
+	/** The deduplicated broadcast JIDs the relay was attempted against, in caller order. */
+	jids: string[]
+	/** The single shared build of the content (generate/relay parity: built once, relayed as-is). */
+	protoBytes: Uint8Array
+	requiresBiz: boolean
+	messageSecret?: Uint8Array
+	delivered: string[]
+	failures: BroadcastRelayFailure[]
+}
+
+/**
+ * Validates a caller-supplied broadcast JID list: an array of
+ * 1..MAX_BROADCAST_JIDS entries, every entry an address classified
+ * `broadcast`; duplicates collapse keeping first-seen order (the local
+ * v3 decision recorded in the fragment). Anything else is rejected
+ * structurally before any send happens.
+ */
+export const validateBroadcastJidList = (input: unknown): string[] => {
+	if (!Array.isArray(input) || input.length === 0) {
+		return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs')
+	}
+
+	if (input.length > MAX_BROADCAST_JIDS) {
+		return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${MAX_BROADCAST_JIDS} JIDs`, {
+			count: input.length
+		})
+	}
+
+	const seen = new Set<string>()
+	const jids: string[] = []
+	for (const entry of input as unknown[]) {
+		if (typeof entry !== 'string' || entry.length === 0) {
+			return serviceFail('broadcast-invalid-list', 'every broadcast JID must be a non-empty string')
+		}
+
+		if (classifyAddress(entry) !== 'broadcast') {
+			return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast address', { jid: entry })
+		}
+
+		if (!seen.has(entry)) {
+			seen.add(entry)
+			jids.push(entry)
+		}
+	}
+
+	return jids
+}
+
+/** Broadcast-list relay over an injected sender port. One instance, no module-level state. */
+export class BroadcastRelay {
+	constructor(private readonly sender?: BroadcastRelaySender) {}
+
+	async relay(jidListInput: unknown, content: ContentInput): Promise<BroadcastRelayResult> {
+		const jids = validateBroadcastJidList(jidListInput)
+		// Built once through the shared outgoing builder: an unencodable
+		// content fails here, before any per-JID send is attempted.
+		const built = buildOutgoing(content)
+		if (this.sender === undefined) {
+			return serviceFail(
+				'broadcast-no-sender',
+				'this broadcast relay was created without a sender port; build the content yourself and deliver it per JID'
+			)
+		}
+
+		const sender = this.sender as BroadcastRelaySender
+		const delivered: string[] = []
+		const failures: BroadcastRelayFailure[] = []
+		for (const jid of jids) {
+			try {
+				// The validation build's secret rides along on every
+				// per-JID send (HB-616): without it each send rebuilt
+				// the content with a FRESH random secret, so the
+				// returned protoBytes / messageSecret matched nothing
+				// that was ever sent. With it, every send stamps the
+				// one shared secret and the returned build IS the build
+				// each recipient received.
+				await sender.send(jid, content, built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+				delivered.push(jid)
+			} catch (error) {
+				failures.push({
+					jid,
+					code: error instanceof KernelError ? error.code : 'service/broadcast-send-failed',
+					message: error instanceof Error ? error.message : String(error)
+				})
+			}
+		}
+
+		const result: BroadcastRelayResult = {
+			jids,
+			protoBytes: built.protoBytes,
+			requiresBiz: built.requiresBiz,
+			delivered,
+			failures
+		}
+		if (built.messageSecret !== undefined) {
+			result.messageSecret = built.messageSecret
+		}
+
+		return result
+	}
+}
+
+/** Convenience: relay one content value to a broadcast JID list through a sender port. */
+export const broadcastJidList = async (
+	sender: BroadcastRelaySender,
+	jidList: unknown,
+	content: ContentInput
+): Promise<BroadcastRelayResult> => {
+	return new BroadcastRelay(sender).relay(jidList, content)
+}
+
+// ---- M: audio loudness normalisation (port-based, PARTIAL) -------------------------
+
+export interface AudioNormalizeParams {
+	/** Integrated loudness target in LUFS. Local v3 contract: default -16, range -60..0. */
+	targetLufs?: number
+	/** True-peak ceiling in dBTP. Local v3 contract: default -1, range -20..0. */
+	truePeakDbtp?: number
+	/** Optional loudness-range cap in LU. Local v3 contract: range 1..50 when present. */
+	loudnessRangeLu?: number
+}
+
+export interface ResolvedAudioNormalizeParams {
+	targetLufs: number
+	truePeakDbtp: number
+	loudnessRangeLu?: number
+}
+
+export const DEFAULT_TARGET_LUFS = -16
+export const DEFAULT_TRUE_PEAK_DBTP = -1
+
+/** Validates and resolves loudness parameters at the boundary; every number is sanitised here. */
+export const validateAudioNormalizeParams = (input?: AudioNormalizeParams): ResolvedAudioNormalizeParams => {
+	if (input !== undefined && !isRecord(input)) {
+		return serviceFail('audio-normalize-invalid-params', 'audio normalisation parameters must be an object when present')
+	}
+
+	const record = (input ?? {}) as Record<string, unknown>
+	const resolved: ResolvedAudioNormalizeParams = {
+		targetLufs:
+			record['targetLufs'] === undefined
+				? DEFAULT_TARGET_LUFS
+				: reqFiniteInRange(record['targetLufs'], 'targetLufs', -60, 0, 'audio-normalize-invalid-params'),
+		truePeakDbtp:
+			record['truePeakDbtp'] === undefined
+				? DEFAULT_TRUE_PEAK_DBTP
+				: reqFiniteInRange(record['truePeakDbtp'], 'truePeakDbtp', -20, 0, 'audio-normalize-invalid-params')
+	}
+	if (record['loudnessRangeLu'] !== undefined) {
+		resolved.loudnessRangeLu = reqFiniteInRange(record['loudnessRangeLu'], 'loudnessRangeLu', 1, 50, 'audio-normalize-invalid-params')
+	}
+
+	return resolved
+}
+
+/**
+ * Processor port: given raw audio bytes and the validated parameters,
+ * return normalised audio bytes. The processing engine behind this
+ * port is NOT recorded in this tree; implementations belong to the
+ * host.
+ */
+export type AudioNormalizeProcessor = (input: {
+	audio: Uint8Array
+	params: ResolvedAudioNormalizeParams
+}) => Promise<Uint8Array>
+
+export interface AudioNormalizeResult {
+	audio: Uint8Array
+	params: ResolvedAudioNormalizeParams
+}
+
+const reqAudioBytes = (value: unknown): Uint8Array => {
+	if (!(value instanceof Uint8Array) || value.length === 0) {
+		return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes')
+	}
+
+	return value as Uint8Array
+}
+
+/** Loudness normaliser with an injectable processor port. One instance, no module-level state. */
+export class AudioNormalizer {
+	constructor(private readonly processor?: AudioNormalizeProcessor) {}
+
+	async normalizeAudio(audioInput: unknown, paramsInput?: AudioNormalizeParams): Promise<AudioNormalizeResult> {
+		const audio = reqAudioBytes(audioInput)
+		const params = validateAudioNormalizeParams(paramsInput)
+		if (this.processor === undefined) {
+			return serviceFail(
+				'audio-normalize-no-processor',
+				'no audio normalisation processor is configured: the recorded surface is loudness normalisation, but no processing engine is recorded in this tree, so a processor port must be injected'
+			)
+		}
+
+		let raw: unknown
+		try {
+			raw = await (this.processor as AudioNormalizeProcessor)({ audio, params })
+		} catch (error) {
+			return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+
+		if (!(raw instanceof Uint8Array) || raw.length === 0) {
+			return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array')
+		}
+
+		return { audio: raw as Uint8Array, params }
+	}
+}
+
+/** Convenience matching the recorded surface name: normalise audio through an injected processor. */
+export const normalizeAudioWith = async (
+	processor: AudioNormalizeProcessor,
+	audio: unknown,
+	params?: AudioNormalizeParams
+): Promise<AudioNormalizeResult> => {
+	return new AudioNormalizer(processor).normalizeAudio(audio, params)
+}
+
+// ---- N: keep / unkeep keep-in-chat (port-based, PARTIAL) ----------------------------
+
+/**
+ * Validates a message key at the boundary for keep operations: chat
+ * and id are required non-empty strings; participant and fromMe are
+ * shape-checked when present.
+ */
+export const validateKeepMessageKey = (input: unknown): MessageKeyInput => {
+	if (!isRecord(input)) {
+		return serviceFail('keep-in-chat-invalid-key', 'a keep operation needs a message key object')
+	}
+
+	const record = input as Record<string, unknown>
+	const reqKeyString = (value: unknown, what: string): string => {
+		if (typeof value !== 'string' || value.length === 0) {
+			return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string`, { what })
+		}
+
+		return value as string
+	}
+
+	const key: MessageKeyInput = {
+		chat: reqKeyString(record['chat'], 'key.chat'),
+		id: reqKeyString(record['id'], 'key.id')
+	}
+	if (record['fromMe'] !== undefined) {
+		if (typeof record['fromMe'] !== 'boolean') {
+			return serviceFail('keep-in-chat-invalid-key', 'key.fromMe must be a boolean when present')
+		}
+
+		key.fromMe = record['fromMe'] as boolean
+	}
+
+	if (record['participant'] !== undefined) {
+		key.participant = reqKeyString(record['participant'], 'key.participant')
+	}
+
+	return key
+}
+
+/**
+ * Keep-in-chat port (local v3 contract): apply or remove the kept
+ * state for one message key. The wire shape that carries this on the
+ * server side is NOT recorded in this tree — see the fragment entry —
+ * so the port is where a host with recorded facts plugs in.
+ */
+export interface KeepInChatPort {
+	setKept: (input: { key: MessageKeyInput; keep: boolean }) => Promise<void>
+}
+
+/** Keep / unkeep surface over an injected port. One instance, no module-level state. */
+export class KeepInChat {
+	constructor(private readonly port?: KeepInChatPort) {}
+
+	async keepMessage(keyInput: unknown): Promise<{ key: MessageKeyInput; keep: true }> {
+		const applied = await this.apply(keyInput, true)
+		return { key: applied.key, keep: true }
+	}
+
+	async unkeepMessage(keyInput: unknown): Promise<{ key: MessageKeyInput; keep: false }> {
+		const applied = await this.apply(keyInput, false)
+		return { key: applied.key, keep: false }
+	}
+
+	private async apply(keyInput: unknown, keep: boolean): Promise<{ key: MessageKeyInput; keep: boolean }> {
+		const key = validateKeepMessageKey(keyInput)
+		if (this.port === undefined) {
+			return serviceFail(
+				'keep-in-chat-no-port',
+				'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'
+			)
+		}
+
+		try {
+			await (this.port as KeepInChatPort).setKept({ key, keep })
+		} catch (error) {
+			return serviceFail('keep-in-chat-port-failed', 'the keep-in-chat port failed', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+
+		return { key, keep }
+	}
+}
+
+/** Convenience matching the recorded surface names. */
+export const keepInChat = async (port: KeepInChatPort, key: unknown): Promise<{ key: MessageKeyInput; keep: true }> => {
+	return new KeepInChat(port).keepMessage(key)
+}
+
+export const unkeepInChat = async (port: KeepInChatPort, key: unknown): Promise<{ key: MessageKeyInput; keep: false }> => {
+	return new KeepInChat(port).unkeepMessage(key)
+}
+
+// ---- O: location button card ---------------------------------------------------------
+
+export interface LocationButtonCardSpec {
+	latitude: number
+	longitude: number
+	name?: string
+	address?: string
+	/** Card body override; defaults to the address, then the name. */
+	bodyText?: string
+	footerText?: string
+	/** Reply-button id carried in the cta params; defaults to 'open-location'. */
+	buttonId?: string
+}
+
+export interface BuiltLocationButtonCard {
+	location: ContentInput
+	card: ContentInput
+	locationBytes: Uint8Array
+	cardBytes: Uint8Array
+	/**
+	 * The message secret stamped into the card build, present on the
+	 * result of sendLocationButtonCard (whose cardBytes are the bytes
+	 * actually sent). The pure builder below stamps no secret — its
+	 * cardBytes are the secretless golden shape — so this stays
+	 * absent there.
+	 */
+	messageSecret?: Uint8Array
+	/** Recorded-but-unshaped facets that this surface does NOT send (see the fragment entry). */
+	deferred: string[]
+}
+
+export const LOCATION_CARD_DEFERRED: readonly string[] = ['location-header-single-message']
+
+/**
+ * Builds a location button card as the two catalog-verified messages
+ * that carry it: a location message, then an interactive card with one
+ * cta reply button. A single-message location header is not a recorded
+ * shape, so it is reported in `deferred`, never invented.
+ */
+export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): BuiltLocationButtonCard => {
+	if (!isRecord(specInput)) {
+		return contentFail('location-card-invalid-spec', 'a location button card needs a specification object')
+	}
+
+	const record = specInput as unknown as Record<string, unknown>
+	const location: LocationInput = {
+		latitude: record['latitude'] as number,
+		longitude: record['longitude'] as number
+	}
+	const name = record['name']
+	if (name !== undefined) {
+		if (typeof name !== 'string' || name.length === 0) {
+			return contentFail('location-card-invalid-spec', 'location card name must be a non-empty string when present')
+		}
+
+		location.name = name as string
+	}
+
+	const address = record['address']
+	if (address !== undefined) {
+		if (typeof address !== 'string' || address.length === 0) {
+			return contentFail('location-card-invalid-spec', 'location card address must be a non-empty string when present')
+		}
+
+		location.address = address as string
+	}
+
+	const bodyText = record['bodyText'] ?? address ?? name
+	if (typeof bodyText !== 'string' || bodyText.length === 0) {
+		return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text')
+	}
+
+	const buttonId = record['buttonId'] === undefined ? 'open-location' : record['buttonId']
+	if (typeof buttonId !== 'string' || buttonId.length === 0) {
+		return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present')
+	}
+
+	const footerText = record['footerText']
+	if (footerText !== undefined && (typeof footerText !== 'string' || footerText.length === 0)) {
+		return contentFail('location-card-invalid-spec', 'location card footerText must be a non-empty string when present')
+	}
+
+	const card: ContentInput = {
+		interactive: {
+			...(location.name !== undefined ? { headerTitle: location.name } : {}),
+			bodyText: bodyText as string,
+			...(footerText !== undefined ? { footerText: footerText as string } : {}),
+			buttons: [{ name: 'cta', paramsJson: JSON.stringify({ id: buttonId as string }) }]
+		}
+	}
+	const locationContent: ContentInput = { location }
+	// Both shapes go through the shared encoder now, so malformed
+	// coordinates or card fields fail structurally before any send.
+	const locationBytes = buildMessageProto(locationContent)
+	const cardBytes = buildMessageProto(card)
+	return { location: locationContent, card, locationBytes, cardBytes, deferred: [...LOCATION_CARD_DEFERRED] }
+}
+
+/**
+ * Sends the location message first, then its button card, through a
+ * sender port. The returned bytes are the bytes actually sent
+ * (HB-616 addendum 1): both messages are rebuilt here through the
+ * shared outgoing builder — the same path the sender's own build
+ * takes — and the card's stamped secret is passed on the card send,
+ * so the returned cardBytes byte-equal the sent card proto instead
+ * of naming a secretless build nobody received. The location is not
+ * a biz-required kind, so its bytes are unchanged by the rebuild.
+ */
+export const sendLocationButtonCard = async (
+	sender: BroadcastRelaySender,
+	jidInput: unknown,
+	spec: LocationButtonCardSpec
+): Promise<BuiltLocationButtonCard> => {
+	const jid = reqJid(jidInput, 'jid')
+	const built = buildLocationButtonCard(spec)
+	const locationBuild = buildOutgoing(built.location)
+	const cardBuild = buildOutgoing(built.card)
+	await sender.send(jid, built.location)
+	await sender.send(jid, built.card, cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+	const sent: BuiltLocationButtonCard = {
+		...built,
+		locationBytes: locationBuild.protoBytes,
+		cardBytes: cardBuild.protoBytes
+	}
+	if (cardBuild.messageSecret !== undefined) {
+		sent.messageSecret = cardBuild.messageSecret
+	}
+
+	return sent
+}
+
+// ---- P: view-once text -----------------------------------------------------------------
+
+export interface BuiltViewOnceText {
+	content: ContentInput
+	viewOnce: ViewOnceVersion
+	protoBytes: Uint8Array
+}
+
+const VIEW_ONCE_VERSIONS: ReadonlySet<string> = new Set(['v1', 'v2', 'v2ext'])
+
+/** Builds a view-once text: plain conversation text under the catalogued view-once modifier (default v2). */
+export const buildViewOnceText = (textInput: unknown, versionInput?: unknown): BuiltViewOnceText => {
+	if (typeof textInput !== 'string' || textInput.length === 0) {
+		return contentFail('view-once-text-invalid-text', 'a view-once text needs a non-empty string')
+	}
+
+	const version = versionInput === undefined ? 'v2' : versionInput
+	if (typeof version !== 'string' || !VIEW_ONCE_VERSIONS.has(version)) {
+		return contentFail('view-once-text-invalid-version', 'a view-once text version must be one of v1, v2, v2ext', {
+			version: String(version)
+		})
+	}
+
+	const content: ContentInput = { text: textInput as string }
+	const protoBytes = buildMessageProto(content, { viewOnce: version as ViewOnceVersion })
+	return { content, viewOnce: version as ViewOnceVersion, protoBytes }
+}
+
+/** Delivers a view-once text's finished proto bytes through a proto sender port. */
+export const sendViewOnceText = async (
+	sender: RelayProtoSender,
+	jidInput: unknown,
+	text: unknown,
+	version?: unknown
+): Promise<BuiltViewOnceText> => {
+	const jid = reqJid(jidInput, 'jid')
+	const built = buildViewOnceText(text, version)
+	await sender(jid, built.protoBytes)
+	return built
+}
+
+// ---- Q: sticker reaction -----------------------------------------------------------------
+
+export interface BuiltStickerReaction {
+	content: ContentInput
+	protoBytes: Uint8Array
+}
+
+/**
+ * Builds a sticker reaction: the catalogued reaction shape aimed at a
+ * sticker message's key. No distinct sticker-reaction wire shape is
+ * recorded, so nothing is added over the reaction shape.
+ */
+export const buildStickerReaction = (keyInput: unknown, textInput: unknown, senderTimestampMsInput?: unknown): BuiltStickerReaction => {
+	if (!isRecord(keyInput)) {
+		return contentFail('sticker-reaction-invalid-key', 'a sticker reaction needs the target sticker message key')
+	}
+
+	if (typeof textInput !== 'string' || textInput.length === 0) {
+		return contentFail('sticker-reaction-invalid-text', 'a sticker reaction needs a non-empty reaction text (emoji)')
+	}
+
+	const reaction: { key: MessageKeyInput; text: string; senderTimestampMs?: number } = {
+		key: keyInput as unknown as MessageKeyInput,
+		text: textInput as string
+	}
+	if (senderTimestampMsInput !== undefined) {
+		if (typeof senderTimestampMsInput !== 'number' || !Number.isFinite(senderTimestampMsInput) || senderTimestampMsInput < 0) {
+			return contentFail('sticker-reaction-invalid-timestamp', 'a sticker reaction timestamp must be a finite non-negative number when present')
+		}
+
+		reaction.senderTimestampMs = Math.floor(senderTimestampMsInput as number)
+	}
+
+	const content: ContentInput = { reaction }
+	// The shared encoder validates the key fully (chat + id required).
+	const protoBytes = buildMessageProto(content)
+	return { content, protoBytes }
+}
+
+/** Sends a sticker reaction through a sender port. */
+export const sendStickerReaction = async (
+	sender: BuilderSender,
+	jidInput: unknown,
+	key: unknown,
+	text: unknown,
+	senderTimestampMs?: unknown
+): Promise<BuiltStickerReaction> => {
+	const jid = reqJid(jidInput, 'jid')
+	const built = buildStickerReaction(key, text, senderTimestampMs)
+	await sender.send(jid, built.content)
+	return built
+}
+
+// ---- minors: footerAudio and product-header (DEFERRED, explicit refusal) ------------------
+
+/**
+ * footerAudio is DEFERRED: only its name and the recorder's own note
+ * that clients do not render it are recorded; no footer-audio field
+ * exists on any catalogued shape. This refuses structurally instead of
+ * inventing a field or silently dropping the facet.
+ */
+export const buildFooterAudio = (input: unknown): never => {
+	void input
+	return contentFail(
+		'footer-audio-unrecorded',
+		'footerAudio is deferred: no footer-audio wire shape is recorded in this tree and the recorded note says clients do not render it'
+	)
+}
+
+/**
+ * product-header is DEFERRED: only its name and the recorder's note
+ * that it needs a real business catalog are recorded; the catalogued
+ * product shape is a whole product message, not a header on another
+ * message, and no product-header field is recorded anywhere.
+ */
+export const buildProductHeader = (input: unknown): never => {
+	void input
+	return contentFail(
+		'product-header-unrecorded',
+		'product-header is deferred: no product-header wire shape is recorded in this tree; send a whole product message via the verified product content key instead'
+	)
+}

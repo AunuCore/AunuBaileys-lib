@@ -1,0 +1,443 @@
+// Native Flow review_and_pay variant + relay validator
+// (spec/catalog-fragments/p2-nativeflow.md, entry A; D-1481-I +
+// D-1483-B).
+//
+// The generic native-flow shape already lives in the catalog as the
+// interactive card (message field 45) and is encoded by the ONE shared
+// encoder in message-proto.ts. This module adds, from recorded facts
+// only:
+// - a builder for the named `review_and_pay` button variant — a
+//   payment-request UI payload only; nothing here charges, settles or
+//   contacts a payment gateway, and
+// - the relay-side validator: unwrap the recorded wrapper shapes with
+//   a circular guard, then enforce the recorded button / params /
+//   review_and_pay arithmetic rules before a native-flow message may
+//   be relayed. Generate and relay share the same validation
+//   functions, so the two paths cannot diverge (invariant D).
+//
+// Money arithmetic is BigInt throughout; amounts crossing the
+// boundary must be safe integers, so a sum can never silently lose
+// precision. Every malformed input is rejected with a structured
+// KernelError whose code starts with 'content/'. No module state.
+import { KernelError } from '../kernel/errors.js';
+import { buildMessageProto } from './message-proto.js';
+// ---- errors, bounds -------------------------------------------------------------
+const fail = (code, message, context) => {
+    throw new KernelError(`content/${code}`, message, context);
+};
+/** Recorded guard: one button's params JSON carries at most 64 KB (UTF-8 bytes). */
+export const MAX_NATIVE_FLOW_PARAMS_BYTES = 65536;
+/** Wrapper unwrapping bound, aligned with the tree's media classifier. */
+const MAX_UNWRAP_DEPTH = 16;
+const REVIEW_AND_PAY = 'review_and_pay';
+const WRAPPER_KEYS = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage'
+];
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const reqRecord = (value, code, what) => {
+    if (!isRecord(value)) {
+        fail(code, `${what} must be an object`, { what });
+    }
+    return value;
+};
+const reqText = (value, code, what) => {
+    if (typeof value !== 'string' || value.length === 0) {
+        fail(code, `${what} must be a non-empty string`, { what });
+    }
+    return value;
+};
+const byteLength = (text) => new TextEncoder().encode(text).length;
+const readAmount = (value, what) => {
+    const record = reqRecord(value, 'review-pay-invalid-amount', what);
+    const rawValue = record['value'];
+    const rawOffset = record['offset'];
+    if (typeof rawValue !== 'number' || !Number.isSafeInteger(rawValue)) {
+        fail('review-pay-invalid-amount', `${what}.value must be a safe integer`, { what });
+    }
+    if (typeof rawOffset !== 'number' || !Number.isSafeInteger(rawOffset)) {
+        fail('review-pay-invalid-amount', `${what}.offset must be a safe integer`, { what });
+    }
+    return { amount: { value: rawValue, offset: rawOffset }, big: BigInt(rawValue) };
+};
+const amountFromBig = (big, offset, what) => {
+    if (big > BigInt(Number.MAX_SAFE_INTEGER) || big < BigInt(Number.MIN_SAFE_INTEGER)) {
+        fail('review-pay-invalid-amount', `${what} exceeds the safe-integer range`, { what });
+    }
+    return { value: Number(big), offset };
+};
+/** Placeholder identifiers recorded as forbidden in the fragment's v3 guard set. */
+const PLACEHOLDER_IDENTIFIERS = new Set([
+    'placeholder',
+    'example',
+    'test',
+    'changeme',
+    'your-identifier',
+    'your_identifier',
+    'merchant-id',
+    'xxx'
+]);
+const checkIdentifier = (value, what) => {
+    const identifier = reqText(value, 'review-pay-invalid-payment-settings', what);
+    const normalized = identifier.trim().toLowerCase();
+    if (PLACEHOLDER_IDENTIFIERS.has(normalized) || normalized.includes('placeholder')) {
+        fail('review-pay-placeholder-identifier', `${what} must be a real payment identifier, not a placeholder`, { what });
+    }
+    return identifier;
+};
+const readPaymentSettings = (value) => {
+    if (isRecord(value)) {
+        return [{ identifier: checkIdentifier(value['identifier'], 'payment_settings.identifier') }];
+    }
+    if (Array.isArray(value) && value.length > 0) {
+        return value.map((entry, index) => {
+            const record = reqRecord(entry, 'review-pay-invalid-payment-settings', `payment_settings[${index}]`);
+            return { identifier: checkIdentifier(record['identifier'], `payment_settings[${index}].identifier`) };
+        });
+    }
+    return fail('review-pay-invalid-payment-settings', 'payment_settings must be an object or a non-empty array of objects with an identifier');
+};
+/**
+ * Validate one parsed review_and_pay params object against every
+ * recorded arithmetic rule. Returns the normalized payload (defaults
+ * for the optional order amounts filled in). All sums are BigInt.
+ */
+export const validateReviewAndPayParams = (value) => {
+    const record = reqRecord(value, 'review-pay-invalid-payload', 'review_and_pay params');
+    const currency = record['currency'];
+    if (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency)) {
+        fail('review-pay-invalid-currency', 'review_and_pay currency must be a three-letter code', { currency: String(currency) });
+    }
+    const referenceId = reqText(record['reference_id'], 'review-pay-missing-reference', 'review_and_pay reference_id');
+    const type = record['type'];
+    if (type !== 'physical' && type !== 'digital-goods') {
+        fail('review-pay-invalid-type', 'review_and_pay type must be "physical" or "digital-goods"', { type: String(type) });
+    }
+    const order = reqRecord(record['order'], 'review-pay-invalid-order', 'review_and_pay order');
+    const itemsRaw = order['items'];
+    if (!Array.isArray(itemsRaw) || itemsRaw.length === 0) {
+        fail('review-pay-invalid-order', 'review_and_pay order.items must be a non-empty array');
+    }
+    let uniformOffset;
+    const checkOffset = (offset, what) => {
+        if (uniformOffset === undefined) {
+            uniformOffset = offset;
+            return;
+        }
+        if (offset !== uniformOffset) {
+            fail('review-pay-offset-mismatch', `every review_and_pay amount must share one offset; ${what} has ${offset}, expected ${uniformOffset}`, {
+                what
+            });
+        }
+    };
+    let itemSum = 0n;
+    const items = itemsRaw.map((entry, index) => {
+        const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `order.items[${index}]`);
+        const { amount, big } = readAmount(itemRecord['amount'], `order.items[${index}].amount`);
+        checkOffset(amount.offset, `order.items[${index}].amount`);
+        itemSum += big;
+        const name = itemRecord['name'];
+        if (name !== undefined) {
+            return { name: reqText(name, 'review-pay-invalid-order', `order.items[${index}].name`), amount };
+        }
+        return { amount };
+    });
+    const offset = uniformOffset;
+    const subtotal = readAmount(order['subtotal'], 'order.subtotal');
+    checkOffset(subtotal.amount.offset, 'order.subtotal');
+    if (subtotal.big !== itemSum) {
+        fail('review-pay-subtotal-mismatch', `review_and_pay subtotal ${subtotal.big} must equal the item sum ${itemSum}`, {
+            subtotal: String(subtotal.big),
+            itemSum: String(itemSum)
+        });
+    }
+    const optionalAmount = (key) => {
+        if (order[key] === undefined) {
+            return { amount: { value: 0, offset }, big: 0n };
+        }
+        const parsed = readAmount(order[key], `order.${key}`);
+        checkOffset(parsed.amount.offset, `order.${key}`);
+        return parsed;
+    };
+    const tax = optionalAmount('tax_amount');
+    const shipping = optionalAmount('shipping_amount');
+    const discount = optionalAmount('discount_amount');
+    const totalRaw = order['total_amount'] ?? record['total_amount'];
+    if (totalRaw === undefined) {
+        fail('review-pay-invalid-order', 'review_and_pay total_amount is required (order.total_amount)');
+    }
+    const total = readAmount(totalRaw, 'order.total_amount');
+    checkOffset(total.amount.offset, 'order.total_amount');
+    const expectedTotal = subtotal.big + tax.big + shipping.big - discount.big;
+    if (total.big !== expectedTotal) {
+        fail('review-pay-total-mismatch', `review_and_pay total_amount ${total.big} must equal subtotal + tax + shipping - discount (${expectedTotal})`, { total: String(total.big), expected: String(expectedTotal) });
+    }
+    return {
+        currency: currency,
+        reference_id: referenceId,
+        type: type,
+        order: {
+            items,
+            subtotal: subtotal.amount,
+            tax_amount: tax.amount,
+            shipping_amount: shipping.amount,
+            discount_amount: discount.amount,
+            total_amount: total.amount
+        },
+        payment_settings: readPaymentSettings(record['payment_settings'])
+    };
+};
+const parseJsonObjectParam = (value, what) => {
+    let json;
+    if (typeof value === 'string') {
+        json = value;
+    }
+    else if (isRecord(value)) {
+        json = JSON.stringify(value);
+    }
+    else {
+        return fail('native-flow-invalid-button-params', `${what} must be a JSON string or an object`, { what });
+    }
+    if (byteLength(json) > MAX_NATIVE_FLOW_PARAMS_BYTES) {
+        fail('native-flow-params-too-large', `${what} exceeds the 64 KB params guard`, { what, bytes: byteLength(json) });
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(json);
+    }
+    catch {
+        return fail('native-flow-invalid-button-params', `${what} is not valid JSON`, { what });
+    }
+    if (!isRecord(parsed)) {
+        return fail('native-flow-invalid-button-params', `${what} must encode a JSON object`, { what });
+    }
+    return { json: json, parsed: parsed };
+};
+const validateFlow = (flow, wrappers) => {
+    const buttonsRaw = flow['buttons'];
+    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+        fail('native-flow-buttons-empty', 'a native-flow message must carry a non-empty buttons array');
+    }
+    let messageParamsJson = '{}';
+    let messageParams = {};
+    const rawParams = flow['messageParamsJson'];
+    if (typeof rawParams === 'string') {
+        try {
+            messageParams = JSON.parse(rawParams);
+        }
+        catch {
+            fail('native-flow-invalid-message-params', 'messageParamsJson must be valid JSON');
+        }
+        messageParamsJson = rawParams;
+    }
+    else if (isRecord(rawParams)) {
+        messageParams = rawParams;
+        messageParamsJson = JSON.stringify(rawParams);
+    }
+    else if (rawParams !== undefined) {
+        fail('native-flow-invalid-message-params', 'messageParamsJson must be a JSON string when present');
+    }
+    let messageVersion = 1;
+    const rawVersion = flow['messageVersion'];
+    if (rawVersion !== undefined) {
+        if (typeof rawVersion !== 'number' || !Number.isSafeInteger(rawVersion) || rawVersion < 1) {
+            fail('native-flow-invalid-version', 'messageVersion must be a positive safe integer when present');
+        }
+        messageVersion = rawVersion;
+    }
+    const buttons = buttonsRaw.map((entry, index) => {
+        const button = reqRecord(entry, 'native-flow-invalid-button', `buttons[${index}]`);
+        const name = reqText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`);
+        const rawButtonParams = button['buttonParamsJson'] ?? button['paramsJson'];
+        if (rawButtonParams === undefined) {
+            fail('native-flow-invalid-button-params', `buttons[${index}].buttonParamsJson is required`, { index });
+        }
+        const { json, parsed } = parseJsonObjectParam(rawButtonParams, `buttons[${index}].buttonParamsJson`);
+        return { name, buttonParamsJson: json, params: parsed };
+    });
+    const result = { buttons, messageParamsJson, messageParams, messageVersion, wrappers };
+    const reviewButton = buttons.find((button) => button.name === REVIEW_AND_PAY);
+    if (reviewButton !== undefined) {
+        if (buttons.length !== 1) {
+            fail('review-pay-not-sole-button', 'review_and_pay must be the sole button of its native-flow message', {
+                buttons: buttons.length
+            });
+        }
+        result.reviewAndPay = validateReviewAndPayParams(reviewButton.params);
+    }
+    return result;
+};
+const flowOf = (node) => {
+    if (isRecord(node['nativeFlowMessage'])) {
+        return node['nativeFlowMessage'];
+    }
+    if (isRecord(node['interactiveMessage'])) {
+        const interactive = node['interactiveMessage'];
+        return isRecord(interactive['nativeFlowMessage']) ? interactive['nativeFlowMessage'] : interactive;
+    }
+    if (isRecord(node['interactive'])) {
+        return node['interactive'];
+    }
+    if (node['buttons'] !== undefined) {
+        return node;
+    }
+    return undefined;
+};
+/**
+ * Relay gate for native-flow messages (D-1483-B): unwrap the recorded
+ * ephemeral / view-once / document-with-caption wrappers with a
+ * circular guard, locate the flow, and run the full validation list.
+ * Returns the validated, normalized flow; anything malformed is a
+ * structured rejection — a half-valid message is never relayed.
+ */
+export const prepareNativeFlowMessageForRelay = (input) => {
+    const wrappers = [];
+    const visited = new Set();
+    let current = input;
+    for (;;) {
+        if (!isRecord(current)) {
+            return fail('native-flow-not-found', 'the relayed value carries no native-flow message');
+        }
+        if (visited.has(current)) {
+            return fail('native-flow-wrapper-cycle', 'the wrapper chain is circular');
+        }
+        visited.add(current);
+        const node = current;
+        const flow = flowOf(node);
+        if (flow !== undefined) {
+            return validateFlow(flow, wrappers);
+        }
+        let next;
+        let wrapper;
+        for (const key of WRAPPER_KEYS) {
+            const value = node[key];
+            if (isRecord(value)) {
+                wrapper = key;
+                next = isRecord(value['message']) ? value['message'] : value;
+                break;
+            }
+        }
+        if (wrapper === undefined) {
+            if (isRecord(node['message'])) {
+                next = node['message'];
+            }
+            else if (isRecord(node['content'])) {
+                next = node['content'];
+            }
+            else {
+                return fail('native-flow-not-found', 'the relayed value carries no native-flow message');
+            }
+        }
+        else {
+            if (wrappers.length >= MAX_UNWRAP_DEPTH) {
+                return fail('native-flow-wrapper-too-deep', `the wrapper chain exceeds ${MAX_UNWRAP_DEPTH} layers`);
+            }
+            wrappers.push(wrapper);
+        }
+        current = next;
+    }
+};
+const builderAmount = (value, what) => readAmount(value, what);
+/**
+ * Build a review_and_pay native-flow message (D-1481-I). Subtotal and
+ * total are computed here with BigInt arithmetic, so a built message
+ * satisfies the relay arithmetic by construction; the built flow is
+ * then run through the same relay validator the receive path uses.
+ * UI-only: the result is a payment-request payload, never a charge.
+ */
+export const buildReviewAndPayMessage = (input) => {
+    const record = reqRecord(input, 'review-pay-invalid-input', 'reviewAndPay');
+    const currencyRaw = reqText(record['currency'], 'review-pay-invalid-currency', 'reviewAndPay.currency');
+    if (!/^[A-Za-z]{3}$/.test(currencyRaw)) {
+        fail('review-pay-invalid-currency', 'reviewAndPay currency must be a three-letter code');
+    }
+    const itemsRaw = record['items'];
+    if (!Array.isArray(itemsRaw) || itemsRaw.length === 0) {
+        fail('review-pay-invalid-order', 'reviewAndPay.items must be a non-empty array');
+    }
+    let uniformOffset;
+    const takeOffset = (offset, what) => {
+        if (uniformOffset === undefined) {
+            uniformOffset = offset;
+            return;
+        }
+        if (offset !== uniformOffset) {
+            fail('review-pay-offset-mismatch', `every reviewAndPay amount must share one offset; ${what} differs`, { what });
+        }
+    };
+    let itemSum = 0n;
+    const items = itemsRaw.map((entry, index) => {
+        const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `reviewAndPay.items[${index}]`);
+        const { amount, big } = builderAmount(itemRecord['amount'], `reviewAndPay.items[${index}].amount`);
+        takeOffset(amount.offset, `reviewAndPay.items[${index}].amount`);
+        itemSum += big;
+        if (itemRecord['name'] !== undefined) {
+            return { name: reqText(itemRecord['name'], 'review-pay-invalid-order', `reviewAndPay.items[${index}].name`), amount };
+        }
+        return { amount };
+    });
+    const offset = uniformOffset;
+    const optional = (value, what) => {
+        if (value === undefined) {
+            return { amount: { value: 0, offset }, big: 0n };
+        }
+        const parsed = builderAmount(value, what);
+        takeOffset(parsed.amount.offset, what);
+        return parsed;
+    };
+    const tax = optional(record['taxAmount'], 'reviewAndPay.taxAmount');
+    const shipping = optional(record['shippingAmount'], 'reviewAndPay.shippingAmount');
+    const discount = optional(record['discountAmount'], 'reviewAndPay.discountAmount');
+    const totalBig = itemSum + tax.big + shipping.big - discount.big;
+    // Canonical payload in the recorded key order; the validator below
+    // re-checks every rule (currency, reference, settings, arithmetic).
+    const payloadCandidate = {
+        currency: currencyRaw.toUpperCase(),
+        reference_id: record['referenceId'],
+        type: record['type'],
+        order: {
+            items,
+            subtotal: amountFromBig(itemSum, offset, 'subtotal'),
+            tax_amount: tax.amount,
+            shipping_amount: shipping.amount,
+            discount_amount: discount.amount,
+            total_amount: amountFromBig(totalBig, offset, 'total_amount')
+        },
+        payment_settings: record['paymentSettings']
+    };
+    const payload = validateReviewAndPayParams(payloadCandidate);
+    const paramsJson = JSON.stringify(payload);
+    const interactive = {
+        buttons: [{ name: REVIEW_AND_PAY, paramsJson }],
+        messageParamsJson: record['messageParamsJson'] ?? '{}'
+    };
+    if (record['title'] !== undefined) {
+        interactive['headerTitle'] = reqText(record['title'], 'review-pay-invalid-input', 'reviewAndPay.title');
+    }
+    if (record['bodyText'] !== undefined) {
+        interactive['bodyText'] = reqText(record['bodyText'], 'review-pay-invalid-input', 'reviewAndPay.bodyText');
+    }
+    if (record['footerText'] !== undefined) {
+        interactive['footerText'] = reqText(record['footerText'], 'review-pay-invalid-input', 'reviewAndPay.footerText');
+    }
+    const content = { interactive };
+    // One validation path for generate and relay: the built flow must
+    // pass the relay gate (64 KB guard included) before it may ship.
+    prepareNativeFlowMessageForRelay({ content });
+    return { payload, paramsJson, content, protoBytes: buildMessageProto(content) };
+};
+/** Build and deliver a review_and_pay message through an injected sender port. */
+export const sendReviewAndPay = async (sender, chatJid, input) => {
+    if (!isRecord(sender) || typeof sender.send !== 'function') {
+        return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
+    }
+    if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@')) {
+        return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a non-empty JID string');
+    }
+    const built = buildReviewAndPayMessage(input);
+    return sender.send(chatJid, built.content);
+};
+//# sourceMappingURL=native-flow.js.map

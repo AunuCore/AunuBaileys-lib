@@ -59,14 +59,32 @@ export const frameMessage = (payload) => {
     framed.set(payload, 3);
     return framed;
 };
+/** Arrivals at least this large are kept as their own segment instead of being copied into the scratch buffer. */
+const REASSEMBLER_DIRECT_SEGMENT_BYTES = 8192;
+/** First scratch capacity; doubles as needed up to the frame cap. */
+const REASSEMBLER_INITIAL_SCRATCH_BYTES = 8192;
 /**
  * Reassembles length-prefixed frames from arbitrary transport chunks.
  * A zero length header is skipped (it can never be a real frame, and
  * leaving it in place would wedge the stream); an oversize header is a
  * fatal session error.
+ *
+ * Storage is a segment list plus one scratch accumulator, never a
+ * re-copied pending buffer: the previous design merged the whole
+ * pending buffer into every push, so a peer that segmented one frame
+ * into many small chunks imposed quadratic copying (SCAN-T2). Here
+ * every received byte is copied O(1) times — small arrivals land in
+ * the scratch, large arrivals are kept as their own segment, and a
+ * completed frame is copied out exactly once, into an array it owns
+ * outright (a frame never retains a larger stream buffer, SCAN-T3).
  */
 export class FrameReassembler {
-    pending = new Uint8Array(0);
+    segments = [];
+    headOffset = 0;
+    scratch = new Uint8Array(0);
+    scratchStart = 0;
+    scratchLength = 0;
+    buffered = 0;
     push(chunk) {
         // A non-byte chunk from a JS host must fail structured: reading
         // `.length` off null throws a raw TypeError, and a string would be
@@ -76,18 +94,18 @@ export class FrameReassembler {
                 received: chunk === null ? 'null' : typeof chunk
             });
         }
-        const merged = new Uint8Array(this.pending.length + chunk.length);
-        merged.set(this.pending);
-        merged.set(chunk, this.pending.length);
-        this.pending = merged;
+        if (chunk.length > 0) {
+            this.absorb(chunk);
+            this.buffered += chunk.length;
+        }
         const frames = [];
         for (;;) {
-            if (this.pending.length < 3) {
+            if (this.buffered < 3) {
                 break;
             }
-            const size = (this.pending[0] << 16) | (this.pending[1] << 8) | this.pending[2];
+            const size = this.peekLength();
             if (size === 0) {
-                this.pending = this.pending.subarray(3);
+                this.drop(3);
                 continue;
             }
             if (size > MAX_FRAME_SIZE) {
@@ -95,24 +113,130 @@ export class FrameReassembler {
                 // Retaining it would make every later push throw again
                 // against the same bytes and let pending grow without
                 // bound on a session that is already dead.
-                this.pending = new Uint8Array(0);
+                this.reset();
                 throw new SessionError('frame-too-large', `incoming frame declares ${size} bytes, above the ${MAX_FRAME_SIZE}-byte cap`, {
                     fatal: true
                 });
             }
-            if (this.pending.length < size + 3) {
+            if (this.buffered < size + 3) {
                 break;
             }
-            frames.push(this.pending.subarray(3, size + 3));
-            this.pending = this.pending.subarray(size + 3);
+            this.drop(3);
+            frames.push(this.take(size));
         }
         return frames;
     }
     get bufferedBytes() {
-        return this.pending.length;
+        return this.buffered;
     }
     reset() {
-        this.pending = new Uint8Array(0);
+        this.segments = [];
+        this.headOffset = 0;
+        this.scratchStart = 0;
+        this.scratchLength = 0;
+        this.buffered = 0;
+    }
+    /** Append one arrival, preserving byte order across the segment list and the scratch tail. */
+    absorb(chunk) {
+        if (chunk.length >= REASSEMBLER_DIRECT_SEGMENT_BYTES) {
+            // A large arrival is kept whole; pending scratch bytes came
+            // first, so the scratch is sealed into the list ahead of it.
+            this.sealScratch();
+            this.segments.push(chunk);
+            return;
+        }
+        if (this.scratchLength + chunk.length > this.scratch.length) {
+            this.growScratch(this.scratchLength - this.scratchStart + chunk.length);
+        }
+        this.scratch.set(chunk, this.scratchLength);
+        this.scratchLength += chunk.length;
+    }
+    /** Move the scratch's live bytes into the segment list (ownership transfer, no copy). */
+    sealScratch() {
+        if (this.scratchLength > this.scratchStart) {
+            this.segments.push(this.scratch.subarray(this.scratchStart, this.scratchLength));
+        }
+        this.scratch = new Uint8Array(0);
+        this.scratchStart = 0;
+        this.scratchLength = 0;
+    }
+    /** Compact/grow the scratch so `needed` live bytes fit; live bytes are copied at most once per doubling. */
+    growScratch(needed) {
+        const live = this.scratchLength - this.scratchStart;
+        let capacity = Math.max(this.scratch.length * 2, REASSEMBLER_INITIAL_SCRATCH_BYTES);
+        while (capacity < needed) {
+            capacity *= 2;
+        }
+        const next = new Uint8Array(capacity);
+        next.set(this.scratch.subarray(this.scratchStart, this.scratchLength));
+        this.scratch = next;
+        this.scratchStart = 0;
+        this.scratchLength = live;
+    }
+    /** Read the 3-byte length prefix across segment boundaries. Callers guarantee at least 3 buffered bytes. */
+    peekLength() {
+        let size = 0;
+        let needed = 3;
+        for (let i = 0; i < this.segments.length && needed > 0; i += 1) {
+            const segment = this.segments[i];
+            const start = i === 0 ? this.headOffset : 0;
+            const available = Math.min(segment.length - start, needed);
+            for (let j = 0; j < available; j += 1) {
+                size = (size << 8) | segment[start + j];
+            }
+            needed -= available;
+        }
+        if (needed > 0) {
+            const available = Math.min(this.scratchLength - this.scratchStart, needed);
+            for (let j = 0; j < available; j += 1) {
+                size = (size << 8) | this.scratch[this.scratchStart + j];
+            }
+        }
+        return size;
+    }
+    /** Drop `count` bytes from the front of the stream. */
+    drop(count) {
+        this.buffered -= count;
+        let remaining = count;
+        while (remaining > 0 && this.segments.length > 0) {
+            const head = this.segments[0];
+            const available = head.length - this.headOffset;
+            if (available <= remaining) {
+                remaining -= available;
+                this.segments.shift();
+                this.headOffset = 0;
+            }
+            else {
+                this.headOffset += remaining;
+                remaining = 0;
+            }
+        }
+        if (remaining > 0) {
+            this.scratchStart += remaining;
+            if (this.scratchStart === this.scratchLength) {
+                this.scratchStart = 0;
+                this.scratchLength = 0;
+            }
+        }
+    }
+    /** Take `count` bytes from the front as one freshly-owned array. */
+    take(count) {
+        const frame = new Uint8Array(count);
+        let written = 0;
+        while (written < count && this.segments.length > 0) {
+            const head = this.segments[0];
+            const available = Math.min(head.length - this.headOffset, count - written);
+            frame.set(head.subarray(this.headOffset, this.headOffset + available), written);
+            written += available;
+            this.drop(available);
+        }
+        if (written < count) {
+            const available = Math.min(this.scratchLength - this.scratchStart, count - written);
+            frame.set(this.scratch.subarray(this.scratchStart, this.scratchStart + available), written);
+            written += available;
+            this.drop(available);
+        }
+        return frame;
     }
 }
 const MAX_FRAME_COUNTER = 0xffffffff;

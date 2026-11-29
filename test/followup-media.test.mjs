@@ -79,12 +79,17 @@ class FakePort {
 
 // ---- fake fetches -----------------------------------------------------------
 
-const okUploadResponse = (host) => ({
-	ok: true,
-	status: 200,
-	json: async () => ({ direct_path: '/mms/image/abc', url: `https://${host}/mms/image/abc` }),
-	arrayBuffer: async () => new ArrayBuffer(0)
-})
+const okUploadResponse = (host) => {
+	// HB-638: the upload path reads the body bounded and JSON.parses
+	// it, so the fake must carry the JSON bytes through arrayBuffer.
+	const body = new TextEncoder().encode(JSON.stringify({ direct_path: '/mms/image/abc', url: `https://${host}/mms/image/abc` }))
+	return {
+		ok: true,
+		status: 200,
+		json: async () => JSON.parse(new TextDecoder().decode(body)),
+		arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+	}
+}
 
 /** A fetch that never settles on its own; it only rejects when its AbortSignal fires. */
 const blackHoleFetch = (url, init) =>

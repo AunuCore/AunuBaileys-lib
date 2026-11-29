@@ -74,7 +74,15 @@ class PresenceService {
         if (from === undefined) {
             return;
         }
-        const type = node.attrs?.type;
+        const rawType = node.attrs?.type;
+        const type = typeof rawType === 'string' && rawType.length > 0 ? rawType : undefined;
+        // A stanza without a type attribute is the wire's default shape
+        // and means the peer is available; the type attribute is only
+        // written for the other states and the handshakes.
+        if (type === undefined) {
+            this.emitPresence(from, 'available');
+            return;
+        }
         // Subscription handshakes (subscribe/subscribed/unsubscribe and
         // friends) carry no presence state of their own; only the
         // server's availability answer is surfaced.
@@ -88,10 +96,16 @@ class PresenceService {
         if (from === undefined || !Array.isArray(node.content)) {
             return;
         }
+        // A group chatstate is addressed from the group JID, but the
+        // peer actually typing is named by the participant attribute;
+        // without it the typing state would be attributed to the group
+        // itself and the typer lost.
+        const participant = node.attrs?.participant;
+        const actor = typeof participant === 'string' && participant.length > 0 ? participant : from;
         for (const child of node.content) {
             const mapped = chatstatePresence(child);
             if (mapped !== undefined) {
-                this.emitPresence(from, mapped);
+                this.emitPresence(actor, mapped);
                 return;
             }
         }
