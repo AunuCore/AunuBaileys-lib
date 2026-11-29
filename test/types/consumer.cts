@@ -1,8 +1,8 @@
 // Type-resolution consumer (CommonJS flavour, moduleResolution node16):
 // the .d.cts declarations must resolve and type-check for CJS consumers.
 
-import lib = require('aunucore-v3')
-import codec = require('aunucore-v3/codec')
+import lib = require('@aunucore/baileys')
+import codec = require('@aunucore/baileys/codec')
 
 const node: lib.BinaryNode = { tag: 'a', attrs: {} }
 const bytes: Uint8Array = lib.encodeNode(node)

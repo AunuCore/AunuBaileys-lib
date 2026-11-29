@@ -4,8 +4,8 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 
-const lib = require('aunucore-v3')
-const codec = require('aunucore-v3/codec')
+const lib = require('@aunucore/baileys')
+const codec = require('@aunucore/baileys/codec')
 
 test('cjs consumer: main entry exposes the kernel surface', () => {
 	const node = { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } }
