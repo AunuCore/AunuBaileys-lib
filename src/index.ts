@@ -53,17 +53,32 @@ export { decodeNode, encodeNode, type BinaryNode } from './kernel/codec/index.js
 
 // Client facade (L2/L3 composition): createClient plus its public types.
 export {
+	BUNDLED_WA_VERSION,
+	WA_VERSION_SOURCE_URL,
+	WA_WEB_SW_URL,
 	composeClientPayload,
 	createClient,
+	createConnectVersionResolver,
+	fetchLatestBaileysVersion,
+	fetchLatestWaVersion,
+	fetchLatestWaWebVersion,
 	type Client,
 	type ClientEventMap,
 	type ClientOptions,
 	type ClientPayloadOptions,
 	type ClientReconnectOptions,
+	type ConnectVersionResolver,
+	type ConnectVersionResolverOptions,
 	type ConnectionState,
+	type FetchLatestWaVersionOptions,
+	type LatestWaVersion,
 	type PairingChallenge,
 	type PublicCredentialsView,
-	type SessionPort
+	type RegistrationMaterial,
+	type SessionPort,
+	type WaVersionFetchImpl,
+	type WaVersionFetchInit,
+	type WaVersionFetchResponse
 } from './client/index.js'
 
 // Diagnostics (flight recorder): bounded, redacted session diagnostics.

@@ -7,13 +7,21 @@
 // instead of wrapping negative. Recursion is depth-capped and zlib output
 // is size-capped so hostile frames cannot exhaust the process.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.decodeNode = exports.MAX_DECOMPRESSED_SIZE = exports.MAX_NODE_DEPTH = void 0;
+exports.decodeNode = exports.MAX_DECOMPRESSED_SIZE = exports.MAX_TOTAL_NODES = exports.MAX_NODE_DEPTH = void 0;
 const node_zlib_1 = require("node:zlib");
 const errors_js_1 = require("../errors.js");
 const jid_js_1 = require("./jid.js");
 const tokens_js_1 = require("./tokens.js");
 /** Deepest node nesting accepted from the wire. Legitimate stanzas nest far shallower. */
 exports.MAX_NODE_DEPTH = 512;
+/**
+ * Largest total node count accepted in one decoded frame (HB-645).
+ * The depth cap alone does not bound breadth: a flat frame can carry
+ * millions of sibling nodes and exhaust memory while staying shallow.
+ * Legitimate stanzas — including full participant lists and history
+ * batches — stay orders of magnitude below this.
+ */
+exports.MAX_TOTAL_NODES = 100_000;
 /** Largest accepted decompressed stanza size (128 MiB). */
 exports.MAX_DECOMPRESSED_SIZE = 128 * 1024 * 1024;
 const COMPRESSION_FLAG = 0x02;
@@ -219,6 +227,12 @@ const readNode = (reader, depth, state) => {
     if (depth > exports.MAX_NODE_DEPTH) {
         throw new errors_js_1.CodecError('depth-exceeded', `binary node nesting exceeds the ${exports.MAX_NODE_DEPTH}-level safety cap`);
     }
+    state.nodeCount += 1;
+    if (state.nodeCount > exports.MAX_TOTAL_NODES) {
+        throw new errors_js_1.CodecError('node-count-exceeded', `frame carries more than the ${exports.MAX_TOTAL_NODES}-node safety cap`, {
+            maxNodes: exports.MAX_TOTAL_NODES
+        });
+    }
     const listSize = readListSize(reader, reader.byte());
     const header = readString(reader, reader.byte(), 0, state);
     if (listSize < 1 || header.length === 0) {
@@ -295,7 +309,7 @@ const decodeNode = (frame) => {
     // server-less: its "server" bytes were really the following strings.
     const serverlessInterop = new Set();
     for (let attempt = 0;; attempt++) {
-        const state = { serverlessInterop, interopCandidates: [] };
+        const state = { serverlessInterop, interopCandidates: [], nodeCount: 0 };
         const reader = new ByteReader(payload);
         try {
             const node = readNode(reader, 0, state);

@@ -1091,6 +1091,37 @@ Pengubah bukan bentuk tersendiri; ketiganya diterapkan oleh fungsi pembangunan b
 }
 ```
 
+**Rekonsiliasi sebutan PN↔LID saat kirim (FIX303-EXT F1).** Pengubah lintas bentuk yang diterapkan fungsi pembangunan bersama sebelum encode, bila pemanggil memasok `MentionReconciler` (pilihan `mentionReconciler` pada `buildOutgoing`): daftar sebutan dan `@digit` pada teks bentuk yang membawanya ditulis ulang ke satu bentuk yang dipilih — `pn` (baku), `lid`, atau `keep` (tidak disentuh). Pemetaan berasal dari `IdentityMap` yang sudah ada; orang yang bentuk alternya tidak dikenal dipertahankan apa adanya (fail-open, kirim tetap jalan). `@digit` tanpa daftar eksplisit menjadi sebutan otomatis dengan tebakan berdasarkan panjang digit (≥14 digit → LID, kurang → PN); bila daftar eksplisit ada, `@digit` orang tak dikenal dibiarkan. Bila pemetaan belum lengkap untuk chat grup dan pemanggil memasok penyegar partisipan, grup disegar paling banyak sekali per 10 menit lalu penulisan diulang. Teks biasa `{ text }` tidak membawa daftar sebutan sehingga tidak disentuh. Relay mempertahankan sebutan apa adanya.
+
+```json
+{
+  "name": "mention-reconciled-pn",
+  "shape": "mention reconciliation modifier",
+  "bytes": "32280a0c48616c6f20403632383333338a01177a1536323833333340732e77686174736170702e6e6574",
+  "notes": "Hasil rekonsiliasi: sebutan LID 111222333@lid dan teks @111222333 ditulis ulang ke bentuk PN 628333@s.whatsapp.net / @628333; membuktikan daftar sebutan dan teks selaras ke satu bentuk."
+}
+```
+
+**Konversi warisan→native-flow saat kirim (FIX303-EXT F2).** Pengubah lintas bentuk yang diterapkan fungsi pembangunan bersama sebelum encode, bila pemanggil meminta konversi (`legacyInteractive: false` pada `buildOutgoing`): bentuk tombol warisan menjadi kartu interaktif dengan tombol `quick_reply` (`paramsJson` `{"display_text":...,"id":...}` per tombol), bentuk daftar warisan menjadi kartu interaktif dengan satu tombol `single_select` (`paramsJson` `{"title":<buttonText>,"sections":[{"title":...,"highlight_label":"","rows":[{"header":"","title":...,"description":...,"id":<rowId>}]}]}`); judul, isi, kaki, dan sebutan/kutipan dibawa serta. `legacyInteractive: true` mempertahankan bentuk warisan; relay selalu mempertahankan bentuk warisan kecuali diminta lain; pembangun (`ButtonV2Builder`) tetap membangun bentuk warisan yang didokumentasikannya dan konversi terjadi di jalur kirim. Bentuk template tidak punya bentuk masukan v3 sehingga tidak ada yang dikonversi untuknya.
+
+```json
+{
+  "name": "legacy-buttons-native",
+  "shape": "legacy to native-flow conversion modifier",
+  "bytes": "ea028401120f0a0d50696c6968206a61776162616e1a0a0a08436570617420796132650a300a0b717569636b5f7265706c7912217b22646973706c61795f74657874223a2253617475222c226964223a226231227d0a2f0a0b717569636b5f7265706c7912207b22646973706c61795f74657874223a22447561222c226964223a226232227d1801",
+  "notes": "Hasil konversi tombol warisan buttons-basic: dua tombol balasan menjadi dua tombol quick_reply natif; isi dan kaki dibawa serta."
+}
+```
+
+```json
+{
+  "name": "legacy-list-native",
+  "shape": "legacy to native-flow conversion modifier",
+  "bytes": "ea02f8010a0d0a0b446166746172204d656e75120c0a0a50696c6968206d656e7532d8010ad3010a0d73696e676c655f73656c65637412c1017b227469746c65223a2242756b61222c2273656374696f6e73223a5b7b227469746c65223a225574616d61222c22686967686c696768745f6c6162656c223a22222c22726f7773223a5b7b22686561646572223a22222c227469746c65223a224e617369222c226465736372697074696f6e223a22222c226964223a227231227d2c7b22686561646572223a22222c227469746c65223a224d6965222c226465736372697074696f6e223a225065646173222c226964223a227232227d5d7d5d7d1801",
+  "notes": "Hasil konversi daftar warisan list-basic: satu section dua baris menjadi satu tombol single_select natif; judul dan isi dibawa serta."
+}
+```
+
 ## 5. Tabel status seluruh bentuk
 
 Sumber hitungan: inventaris permukaan 2.x mencatat ±31 bentuk konten. Nama di bawah adalah nama bentuk protokol generik dalam Bahasa Inggris; identifier lama yang mengandung kata terlarang tidak ditulis di pohon ini (lihat dokumen peta migrasi).
@@ -1820,12 +1851,12 @@ tidak di-encode dengan field karangan dan tidak dibuang senyap.
 | Kunci konten publik | (bukan kunci konten baru) — kelas `AIRichBuilder`, `ButtonBuilder`, `ButtonV2Builder`, `CarouselBuilder`, dikelompokkan pada konstanta `MB`; konstanta versi `MESSAGE_BUILDER_VERSION = '4.7'` |
 | Bentuk proto | Sama persis dengan bentuk sasaran kompilasi: AIRich → respons kaya AI (field 97); Button → kartu interaktif native flow (field 45); ButtonV2 → tombol warisan (field 42); Carousel → kartu interaktif dengan field carousel 7 |
 | Aturan generate | Metode tercatat saja: AIRich `setTitle/setFooter/addText/addCode/addTable/addSuggest`; Button `setTitle/setBody/setFooter/setImage/addReply/addUrl/addCopy/toCard`; ButtonV2 `setTitle/setSubtitle/setBody/setFooter/setThumbnail/addButton`; Carousel `setBody/setFooter/addCard`. Semua masukan divalidasi di batas (string tidak kosong, URL http(s) untuk faset URL, koleksi terbatas: tombol ≤32, kartu ≤32, primitif mengikuti batas pembangun kaya). Tombol balas Button dikompilasi persis pola vektor katalog `interactive-card-biz-basic` (nama `cta`, paramsJson `{"id":...}`) |
-| Faset deferred (tercatat, tanpa bentuk wire tercatat) | Button `addUrl`/`addCopy` (paramsJson tombol URL/salin tidak tercatat di katalog); Button `setImage` dan header media kartu carousel (bentuk interaktif v3 tidak membawa field header media); ButtonV2 `setTitle/setSubtitle/setThumbnail` (bentuk tombol warisan hanya membawa contentText/footerText/tombol); AIRich `setTitle/setFooter` serta primitif code/table/suggestions (mengikuti daftar deferred pembangun primitif kaya); Toolkit `getMp4Preview` (bergantung perkakas eksternal di luar pohon, tanpa bentuk tercatat) dan ekspor `bind` (disebut tanpa deskripsi perilaku apa pun) |
+| Faset deferred (tercatat, tanpa bentuk wire tercatat) | Button `setImage` dan header media kartu carousel (bentuk interaktif v3 tidak membawa field header media); ButtonV2 `setTitle/setSubtitle/setThumbnail` (bentuk tombol warisan hanya membawa contentText/footerText/tombol); AIRich `setTitle/setFooter` serta primitif code/table/suggestions (mengikuti daftar deferred pembangun primitif kaya); Toolkit `getMp4Preview` (bergantung perkakas eksternal di luar pohon, tanpa bentuk tercatat) dan ekspor `bind` (disebut tanpa deskripsi perilaku apa pun) |
 | Syarat relay | Mengikuti bentuk sasaran; keluarga interaktif (Button/Carousel) mewarisi syarat `<biz>` + stempel `messageSecret` dan aturan PN dari entri 4.3 katalog utama |
 | Syarat kutipan dan sebutan | contextInfo baku lewat bentuk sasaran |
 | Peringatan render | Kartu carousel menurut deskripsi tercatat WAJIB ber-header gambar/video; pembangun menegakkan kehadiran URL media di tingkat builder, tetapi faset medianya sendiri deferred (lihat atas) — kartu terkirim tanpa media header pada versi ini |
 | Aturan pengalamatan | Mengikuti bentuk sasaran; interaktif wajib PN |
-| Status vektor | Terverifikasi pada perubahan yang sama — vektor `builder-button-basic`, `builder-buttonv2-basic`, `builder-carousel-basic`, `builder-airich-basic` (hex nyata dari encoder v3 sendiri, diisi pada perubahan yang sama) |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `builder-button-basic`, `builder-button-url-copy`, `builder-buttonv2-basic`, `builder-carousel-basic`, `builder-airich-basic` (hex nyata dari encoder v3 sendiri, diisi pada perubahan yang sama) |
 
 Vektor:
 
@@ -1835,6 +1866,15 @@ Vektor:
   "shape": "Pembangun pesan terpadu",
   "bytes": "ea02590a0d0a0b53656c656374204d656e7512220a2043686f6f7365206f6e65206f6620746865206f7074696f6e732062656c6f772e1a0a0a085069636b206f6e6532180a140a03637461120d7b226964223a2270696e67227d1801",
   "notes": "Button: title 'Select Menu', body 'Choose one of the options below.', footer 'Pick one', satu tombol balas ('Ping','ping'). Membuktikan kompilasi fluent → bentuk interaktif katalog tanpa pembungkus tambahan."
+}
+```
+
+```json
+{
+  "name": "builder-button-url-copy",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "ea02d20112110a0f5069636b20616e20616374696f6e2e32bc010a6b0a076374615f75726c12607b22646973706c61795f74657874223a224f70656e2057656273697465222c2275726c223a2268747470733a2f2f6578616d706c652e636f6d222c226d65726368616e745f75726c223a2268747470733a2f2f6578616d706c652e636f6d227d0a4b0a086374615f636f7079123f7b22646973706c61795f74657874223a22436f707920436f6465222c226964223a224b4f44452d31222c22636f70795f636f6465223a224b4f44452d31227d1801",
+  "notes": "Button: body 'Pick an action.', satu tombol URL ('Open Website','https://example.com') dan satu tombol salin ('Copy Code','KODE-1'). Membuktikan kompilasi fluent ke bentuk interaktif katalog dengan paramsJson tercatat D-1697-A: cta_url {display_text,url,merchant_url=url} dan cta_copy {display_text,id=copy_code,copy_code}."
 }
 ```
 
@@ -2846,3 +2886,70 @@ nama bentuk objeknya. Putusan: tetap **PARTIAL**; hook terima di
 TIDAK diubah (kata-katanya sudah tepat: parser tidak mencatat field untuk
 add-on itu, mengarang nomor wire dilarang). Faset ini menutup hanya bila
 sebuah sumber tercatat di masa depan memberi nomor field-nya.
+
+<!-- fragment fix303ext: F1 envelope terima + D-0671-D1 permukaan newsletter -->
+
+## Batch FIX303-EXT — envelope F1 (jalur terima/klasifikasi) + D-0671-D1
+
+### F1 — Envelope `lottieStickerMessage` / `audioStickerMessage` / `groupMentionedMessage` / `spoilerMessage`
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | sticker / mention / spoiler envelope (receive) |
+| Kunci konten publik | (bukan kunci konten baru) — kunci envelope pada record pesan ter-decode; klasifikasi di `inspectMediaDownload` / `getMediaType` (`src/services/media-inspect.ts`) dan unwrap record `unwrapMessageRecord` + konstanta `MESSAGE_ENVELOPE_KEYS` (`src/services/message-proto.ts`) |
+| Bentuk proto | Keempatnya adalah pesan pembungkus (future-proof) yang membawa pesan dalam pada slot `message`-nya — pola yang sama dengan pembungkus yang sudah ditangani pohon (`viewOnceMessage`, `ephemeralMessage`, `documentWithCaptionMessage`, …). `lottieStickerMessage` membungkus pesan stiker; `audioStickerMessage` membungkus bentuk stiker-bersuara; `groupMentionedMessage` membungkus pesan yang konteksnya membawa sebutan grup; `spoilerMessage` membungkus pesan yang isinya ditandai spoiler. NOMOR field byte keempatnya TIDAK tercatat di sumber pohon mana pun — karena itu perlakuan di sini adalah tingkat record/klasifikasi saja (PARTIAL untuk enkode/dekode byte; tidak ada nomor yang dikarang, mengikuti preseden D-1506-A) |
+| Aturan generate | Tidak ada jalur generate pada batch ini; keempatnya adalah bentuk terima. Klasifikasi murni, terjaga bentuk, tanpa I/O: record bukan objek / nilai envelope bukan objek → tidak diturunkan; penurunan dibatasi 16 lapis + penjaga siklus (inspeksi) dan batas kedalaman konten (unwrap record) |
+| Syarat relay | Relay atas record yang ter-unwrap mengikuti bentuk dalamnya persis seperti pembungkus lain yang sudah ditangani |
+| Syarat kutipan dan sebutan | `groupMentionedMessage`: sebutan grup hidup pada contextInfo pesan dalam — unwrap tidak mengubahnya. `spoilerMessage`: kehadiran pembungkus menandai hasil inspeksi `spoiler: true` (sejajar flag konteks D-1506-A) |
+| Peringatan render | Sebelum entri ini, pesan dalam keempat pembungkus terklasifikasi unknown / `missing-media` dan dibuang jalur terima — itulah cacat yang diperbaiki |
+| Aturan pengalamatan | Mengikuti mode chat |
+| Status vektor | Terverifikasi (lokal, tingkat record) — vektor `envelope-f1-unwrap` di bawah; vektor byte BELUM ADA (nomor field tidak tercatat) — status jujur: PARTIAL |
+
+Vektor (record tetap → hasil unwrap/klasifikasi tetap):
+
+```json
+{
+  "name": "envelope-f1-unwrap",
+  "shape": "sticker / mention / spoiler envelope (receive)",
+  "cases": [
+    { "record": { "lottieStickerMessage": { "message": { "stickerMessage": { "mediaKey": "<32 byte>", "directPath": "/x" } } } }, "mediaType": "sticker", "wrappers": ["lottieStickerMessage"] },
+    { "record": { "audioStickerMessage": { "message": { "stickerMessage": { "mediaKey": "<32 byte>", "directPath": "/x" } } } }, "mediaType": "sticker", "wrappers": ["audioStickerMessage"] },
+    { "record": { "groupMentionedMessage": { "message": { "extendedTextMessage": { "text": "halo" } } } }, "envelopes": ["groupMentionedMessage"] },
+    { "record": { "spoilerMessage": { "message": { "imageMessage": { "mediaKey": "<32 byte>", "directPath": "/x" } } } }, "mediaType": "image", "spoiler": true, "wrappers": ["spoilerMessage"] }
+  ],
+  "notes": "Klasifikasi tingkat record saja; byte proto tidak diklaim (nomor field keempat envelope tidak tercatat di pohon)."
+}
+```
+
+### D-0671-D1 — Wawasan kanal (`fetchInsights`) + undangan admin tertunda (`fetchPendingInvites`)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | newsletter insights / pending admin invites (Mex) |
+| Kunci konten publik | (bukan kunci konten) — method `NewsletterService.fetchInsights` / `NewsletterService.fetchPendingInvites`, parser `parseNewsletterInsights` / `parseNewsletterPendingInvites`, tipe `NewsletterInsight` / `NewsletterPendingInvite` di `src/services/newsletter.ts` |
+| Bentuk proto | Mex `w:mex` persis pola layanan yang ada. `fetchInsights`: variabel `{ newsletter_id, metric_ids }` — id metrik dikirim sebagai STRING (bentuk wire terkini tercatat, pengayaan F3): angka di-stringify di batas, bukan dikirim sebagai number. `fetchPendingInvites`: variabel `{ user_id, country, limit }` — membawa user id + parameter `country` + `limit` (limit disanitasi 1..100, bawaan 25). Data path undangan tertunda `xwa2_newsletter_admin` tercatat (ledger run-0671); data path wawasan mengikuti keluarga penamaan tercatat yang sama. Query id khusus kedua operasi TIDAK tercatat terpisah — dipakai query id metadata newsletter tercatat (`6563316087068696`), penyimpangan yang sama dan dicatat sadar seperti D-1504-A. Status keseluruhan: PARTIAL pada faset query id |
+| Aturan generate | `fetchInsights`: JID wajib string tidak kosong; daftar metrik wajib tidak kosong; setiap metrik wajib number finite (di-trunc lalu di-stringify) atau string tidak kosong — selain itu `service/invalid-request`. `fetchPendingInvites`: user id dan country wajib string tidak kosong |
+| Syarat relay | — |
+| Peringatan render | Jawaban dinormalisasi defensif: payload bukan list (atau entri bukan objek / tanpa metrik/nilai numerik untuk wawasan) ditolak `service/invalid-response`, tidak pernah hasil kosong karangan. Koleksi dibatasi (wawasan 256, undangan 1024) |
+| Aturan pengalamatan | JID kanal untuk wawasan; user id untuk undangan |
+| Status vektor | Terverifikasi (lokal) — vektor `newsletter-insights-request` + `newsletter-pending-invites-request` (variabel JSON tetap → hasil parse tetap) di `test/fix303ext-features.test.mjs`; byte/stanza server tidak diklaim |
+
+```json
+{
+  "name": "newsletter-insights-request",
+  "shape": "newsletter insights (Mex)",
+  "variables": { "newsletter_id": "120363000@newsletter", "metric_ids": ["7", "reach"] },
+  "parsed": [{ "metric": "7", "value": 42 }],
+  "notes": "Metrik angka 7 terkirim sebagai string \"7\" sesuai bentuk wire F3; jawaban tetap satu entri terparse."
+}
+```
+
+```json
+{
+  "name": "newsletter-pending-invites-request",
+  "shape": "newsletter pending admin invites (Mex)",
+  "variables": { "user_id": "628111@s.whatsapp.net", "country": "ID", "limit": 25 },
+  "parsed": [{ "jid": "120363000@newsletter", "userId": "628222@s.whatsapp.net", "state": "pending" }],
+  "notes": "Permintaan membawa user id + country + limit persis; jawaban tetap satu entri terparse."
+}
+```

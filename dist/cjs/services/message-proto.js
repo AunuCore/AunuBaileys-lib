@@ -9,7 +9,7 @@
 // structured KernelError whose code starts with 'content/'. Nothing is
 // silently coerced, truncated or stubbed.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.parseMessageProto = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.contentKindOf = exports.BOT_CAPABILITY_TYPES = void 0;
+exports.parseMessageProto = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.unwrapMessageRecord = exports.MESSAGE_ENVELOPE_KEYS = exports.contentKindOf = exports.BOT_CAPABILITY_TYPES = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
 const proto_js_1 = require("../kernel/session/proto.js");
@@ -1673,6 +1673,67 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     return inner.finish();
 };
 const VIEW_ONCE_FIELD = { v1: 37, v2: 55, v2ext: 59 };
+/** Schema field of the ephemeral wrapper message; its field 1 carries the wrapped message (HB-697). */
+const EPHEMERAL_FIELD = 40;
+/**
+ * Envelope keys of a decoded message RECORD (the object shape a
+ * generic proto decode produces), outermost first in traversal
+ * order. The first eight mirror the byte-level wrappers this layer
+ * already unwraps; the last four are recorded envelope shapes whose
+ * byte field numbers are recorded nowhere in this tree's sources
+ * (F1) — they are therefore unwrapped at the record level only,
+ * exactly like the object-level spoiler facet (D-1506-A), and no
+ * field number is invented for them.
+ */
+exports.MESSAGE_ENVELOPE_KEYS = [
+    'deviceSentMessage',
+    'ephemeralMessage',
+    'documentWithCaptionMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'editedMessage',
+    'associatedChildMessage',
+    'lottieStickerMessage',
+    'audioStickerMessage',
+    'groupMentionedMessage',
+    'spoilerMessage'
+];
+/**
+ * Unwrap the envelope chain of a decoded message record (F1): each
+ * envelope carries its inner message either under its `message`
+ * slot or as the envelope value itself — the same two shapes the
+ * media classifier descends. The walk is depth-bounded and
+ * cycle-guarded; a malformed envelope value stops the descent and
+ * the record reached so far is returned, never a throw on wire
+ * data. Before this helper existed, a record wrapped in
+ * `lottieStickerMessage` / `audioStickerMessage` /
+ * `groupMentionedMessage` / `spoilerMessage` classified as unknown
+ * and was dropped by object-level consumers.
+ */
+const unwrapMessageRecord = (input) => {
+    const envelopes = [];
+    const visited = new Set();
+    let current = input;
+    while (isRecord(current) && !visited.has(current) && envelopes.length <= MAX_CONTENT_DEPTH) {
+        visited.add(current);
+        let descended = false;
+        for (const envelopeKey of exports.MESSAGE_ENVELOPE_KEYS) {
+            const value = current[envelopeKey];
+            if (isRecord(value)) {
+                envelopes.push(envelopeKey);
+                current = isRecord(value['message']) ? value['message'] : value;
+                descended = true;
+                break;
+            }
+        }
+        if (!descended) {
+            break;
+        }
+    }
+    return { record: isRecord(current) ? current : {}, envelopes };
+};
+exports.unwrapMessageRecord = unwrapMessageRecord;
 const buildMessageProto = (content, options = {}, depth = 0) => {
     checkDepth(depth);
     let bytes = encodeShape(content, undefined, depth);
@@ -1701,6 +1762,12 @@ const buildMessageProto = (content, options = {}, depth = 0) => {
         const field = VIEW_ONCE_FIELD[options.viewOnce];
         const wrapped = new proto_js_1.ProtoWriter().bytesField(1, bytes).finish();
         bytes = new proto_js_1.ProtoWriter().bytesField(field, wrapped).finish();
+    }
+    if (options.ephemeral === true) {
+        // The ephemeral wrapper is the outermost one: a disappearing
+        // view-once message arrives as ephemeral(viewOnce(content)).
+        const wrapped = new proto_js_1.ProtoWriter().bytesField(1, bytes).finish();
+        bytes = new proto_js_1.ProtoWriter().bytesField(EPHEMERAL_FIELD, wrapped).finish();
     }
     return bytes;
 };
@@ -1772,6 +1839,23 @@ const parseCore = (fields, depth = 0) => {
     checkDepth(depth);
     const result = { content: { text: '' } };
     const present = (field) => fBytes(fields, field);
+    // Every context application in this parser also surfaces the
+    // forwarding context on the ParsedMessage (HB-653 / SCAN-M1):
+    // before, only the extended-text branch did, so a forwarded
+    // image/video/document parsed with its forwarding context
+    // silently dropped — and relay, which rebuilds from the parsed
+    // message, dropped it for every shape. The content value itself
+    // stays clean; the flags live on the wrapper, where the
+    // extended-text branch always put them.
+    const applyCtx = (target, patch) => {
+        applyContext(target, patch);
+        if (patch.isForwarded === true) {
+            result.forwarded = true;
+        }
+        if (patch.forwardingScore !== undefined) {
+            result.forwardingScore = patch.forwardingScore;
+        }
+    };
     const conversation = fString(fields, 1);
     if (conversation !== undefined) {
         result.content = { text: conversation };
@@ -1805,7 +1889,7 @@ const parseCore = (fields, depth = 0) => {
         if (fBool(inner, 25) === true) {
             parsed.viewOnce = true;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { image: parsed };
         return result;
     }
@@ -1814,7 +1898,7 @@ const parseCore = (fields, depth = 0) => {
         const inner = (0, proto_js_1.readProtoFields)(contact);
         const card = { displayName: fString(inner, 1) ?? '', vcard: fString(inner, 16) ?? '' };
         const parsed = { list: [card] };
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { contacts: parsed };
         return result;
     }
@@ -1837,7 +1921,7 @@ const parseCore = (fields, depth = 0) => {
         if (accuracy !== undefined) {
             parsed.accuracyInMeters = accuracy;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { location: parsed };
         return result;
     }
@@ -1862,7 +1946,7 @@ const parseCore = (fields, depth = 0) => {
             parsed.jpegThumbnail = jpegThumbnail;
         }
         const context = parseContextInfo(fBytes(inner, 17), depth);
-        applyContext(parsed, context);
+        applyCtx(parsed, context);
         result.content = { extendedText: parsed };
         if (context.isForwarded === true) {
             result.forwarded = true;
@@ -1887,7 +1971,7 @@ const parseCore = (fields, depth = 0) => {
         if (pageCount !== undefined) {
             parsed.pageCount = pageCount;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { document: parsed };
         return result;
     }
@@ -1909,7 +1993,7 @@ const parseCore = (fields, depth = 0) => {
         if (waveform !== undefined) {
             parsed.waveform = waveform;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { audio: parsed };
         return result;
     }
@@ -1940,7 +2024,7 @@ const parseCore = (fields, depth = 0) => {
         if (present(66) !== undefined) {
             parsed.ptv = true;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { video: parsed };
         return result;
     }
@@ -1998,7 +2082,7 @@ const parseCore = (fields, depth = 0) => {
         if (displayName !== undefined) {
             parsed.displayName = displayName;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { contacts: parsed };
         return result;
     }
@@ -2018,7 +2102,7 @@ const parseCore = (fields, depth = 0) => {
         if (caption !== undefined) {
             parsed.caption = caption;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { location: parsed };
         return result;
     }
@@ -2065,7 +2149,7 @@ const parseCore = (fields, depth = 0) => {
         if (emojis !== undefined) {
             parsed.emojis = emojis;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { sticker: parsed };
         return result;
     }
@@ -2088,7 +2172,7 @@ const parseCore = (fields, depth = 0) => {
         if (caption !== undefined) {
             parsed.caption = caption;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 7), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 7), depth));
         result.content = { groupInvite: parsed };
         return result;
     }
@@ -2100,7 +2184,7 @@ const parseCore = (fields, depth = 0) => {
         if (displayText !== undefined) {
             parsed.displayText = displayText;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { buttonReply: parsed };
         return result;
     }
@@ -2150,7 +2234,7 @@ const parseCore = (fields, depth = 0) => {
         if (footer !== undefined) {
             parsed.footer = footer;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { product: parsed };
         return result;
     }
@@ -2191,7 +2275,7 @@ const parseCore = (fields, depth = 0) => {
         if (footerText !== undefined) {
             parsed.footerText = footerText;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
         result.content = { list: parsed };
         return result;
     }
@@ -2211,7 +2295,7 @@ const parseCore = (fields, depth = 0) => {
         if (description !== undefined) {
             parsed.description = description;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth));
         result.content = { listReply: parsed };
         return result;
     }
@@ -2233,7 +2317,7 @@ const parseCore = (fields, depth = 0) => {
         if (footerText !== undefined) {
             parsed.footerText = footerText;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
         result.content = { buttons: parsed };
         return result;
     }
@@ -2241,7 +2325,7 @@ const parseCore = (fields, depth = 0) => {
     if (buttonsResponse !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(buttonsResponse);
         const parsed = { selectedButtonId: fString(inner, 1) ?? '' };
-        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { buttonReply: parsed };
         return result;
     }
@@ -2271,11 +2355,21 @@ const parseCore = (fields, depth = 0) => {
                     parsed.text = text;
                 }
             }
-            applyContext(parsed, parseContextInfo(fBytes(inner, 15), depth));
+            applyCtx(parsed, parseContextInfo(fBytes(inner, 15), depth));
             result.content = { a2ui: parsed };
             return result;
         }
         result.content = { interactive: parseInteractive(interactive, depth) };
+        // parseInteractive applies the context (field 15) to the
+        // content value itself; surface its forwarding context on
+        // the wrapper like every other shape (HB-653).
+        const interactivePatch = parseContextInfo(fBytes((0, proto_js_1.readProtoFields)(interactive), 15), depth);
+        if (interactivePatch.isForwarded === true) {
+            result.forwarded = true;
+        }
+        if (interactivePatch.forwardingScore !== undefined) {
+            result.forwardingScore = interactivePatch.forwardingScore;
+        }
         return result;
     }
     const reaction = present(46);
@@ -2302,13 +2396,22 @@ const parseCore = (fields, depth = 0) => {
         };
         const encKey = fBytes(inner, 1);
         if (encKey !== undefined) {
+            // Same parse-boundary length rule as the message secret
+            // (HB-655 / SCAN-M3): the creation encoder stamps exactly
+            // 32 bytes (optBytes with exact length), so any other
+            // length is malformed wire data, not a usable key.
+            if (encKey.byteLength !== 32) {
+                fail('invalid-poll-enc-key', `a parsed poll encKey must be exactly 32 bytes, got ${encKey.byteLength}`, {
+                    length: encKey.byteLength
+                });
+            }
             parsed.encKey = encKey;
         }
         const selectableCount = fNum(inner, 4);
         if (selectableCount !== undefined) {
             parsed.selectableCount = selectableCount;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 5), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 5), depth));
         result.content = { pollCreation: parsed };
         return result;
     }
@@ -2388,7 +2491,7 @@ const parseCore = (fields, depth = 0) => {
             }
             parsed.location = location;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 1), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 1), depth));
         result.content = { event: parsed };
         return result;
     }
@@ -2404,7 +2507,7 @@ const parseCore = (fields, depth = 0) => {
         if (videoCount !== undefined) {
             parsed.expectedVideoCount = videoCount;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { album: parsed };
         return result;
     }
@@ -2448,7 +2551,7 @@ const parseCore = (fields, depth = 0) => {
         if (packDescription !== undefined) {
             parsed.packDescription = packDescription;
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 11), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 11), depth));
         result.content = { stickerPack: parsed };
         return result;
     }
@@ -2462,7 +2565,7 @@ const parseCore = (fields, depth = 0) => {
                 return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 };
             })
         };
-        applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { pollResult: parsed };
         return result;
     }
@@ -2475,7 +2578,7 @@ const parseCore = (fields, depth = 0) => {
         if (texts.length > 1) {
             parsed.additionalTexts = texts.slice(1);
         }
-        applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth));
+        applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth));
         result.content = { aiRichResponse: parsed };
         return result;
     }
@@ -2537,6 +2640,22 @@ const parseMessageProto = (bytes, depth = 0) => {
         fail('empty-message', 'message proto bytes must be a non-empty Uint8Array');
     }
     const fields = (0, proto_js_1.readProtoFields)(bytes);
+    // Ephemeral wrapper (HB-697): a disappearing-message chat wraps
+    // every message in field 40, whose field 1 carries the wrapped
+    // message (the FutureProofMessage shape). Unwrap it exactly like
+    // the view-once wrappers below — without this branch every
+    // disappearing-chat message fell into 'unknown-shape' and the
+    // receive pipeline counted a content gap as a decrypt failure.
+    const ephemeralWrapped = fBytes(fields, EPHEMERAL_FIELD);
+    if (ephemeralWrapped !== undefined) {
+        const inner = fBytes((0, proto_js_1.readProtoFields)(ephemeralWrapped), 1);
+        if (inner === undefined) {
+            fail('invalid-ephemeral', 'ephemeral wrapper carries no inner message');
+        }
+        const parsed = (0, exports.parseMessageProto)(inner, depth + 1);
+        parsed.ephemeral = true;
+        return parsed;
+    }
     for (const version of ['v1', 'v2', 'v2ext']) {
         const wrapped = fBytes(fields, VIEW_ONCE_FIELD[version]);
         if (wrapped !== undefined) {
@@ -2555,6 +2674,15 @@ const parseMessageProto = (bytes, depth = 0) => {
         const contextInfo = (0, proto_js_1.readProtoFields)(contextInfoBytes);
         const secret = fBytes(contextInfo, 3);
         if (secret !== undefined) {
+            // Length is validated at the parse boundary (HB-655 /
+            // SCAN-M3): the build side refuses any secret that is not
+            // exactly 32 bytes, so a malformed stamp must not be
+            // committed to the store from the receive side either.
+            if (secret.byteLength !== 32) {
+                fail('invalid-message-secret', `a parsed messageSecret must be exactly 32 bytes, got ${secret.byteLength}`, {
+                    length: secret.byteLength
+                });
+            }
             parsed.messageSecret = secret;
         }
         const botMetadataBytes = fBytes(contextInfo, 7);

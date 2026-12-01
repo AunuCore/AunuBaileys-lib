@@ -25,6 +25,13 @@ export const MAX_PROTO_FIELDS = 1024;
 export class ProtoWriter {
     parts = [];
     varint(value) {
+        // Type gate before any coercion (HB-513 addendum): a string like
+        // '12' used to be silently accepted and 'abc' died as a raw
+        // SyntaxError from BigInt(); null/undefined/objects died as raw
+        // TypeErrors. Only number and bigint are encodable.
+        if (typeof value !== 'number' && typeof value !== 'bigint') {
+            throw new SessionError('bad-protobuf-value', `varint requires a number or bigint, got ${typeof value}`);
+        }
         if (typeof value === 'number') {
             // Number.isSafeInteger, not just isInteger: an integer past 2^53
             // is not exactly representable, so BigInt(value) would silently
@@ -66,6 +73,12 @@ export class ProtoWriter {
         return this.varintField(field, value ? 1 : 0);
     }
     bytesField(field, data) {
+        // Type gate (HB-513 addendum): a plain string used to be iterated
+        // into NUL bytes with the right length, and null/undefined died as
+        // raw TypeErrors. Only real byte arrays are encodable.
+        if (!(data instanceof Uint8Array)) {
+            throw new SessionError('bad-protobuf-value', `bytes field ${field} requires a Uint8Array, got ${typeof data}`);
+        }
         if (data.length > MAX_BYTES_FIELD_LENGTH) {
             throw new SessionError('bad-protobuf-value', `bytes field ${field} carries ${data.length} bytes, above the ${MAX_BYTES_FIELD_LENGTH}-byte cap`);
         }
@@ -77,6 +90,11 @@ export class ProtoWriter {
         return this;
     }
     stringField(field, value) {
+        // Type gate (HB-513 addendum): TextEncoder.encode would silently
+        // stringify a non-string; reject it with the structured error.
+        if (typeof value !== 'string') {
+            throw new SessionError('bad-protobuf-value', `string field ${field} requires a string, got ${typeof value}`);
+        }
         return this.bytesField(field, new TextEncoder().encode(value));
     }
     finish() {
@@ -308,122 +326,370 @@ export const decodeCertificateDetails = (data) => {
     }
     return details;
 };
+const encodeAppVersion = (av) => {
+    const writer = new ProtoWriter().varintField(1, av.primary).varintField(2, av.secondary).varintField(3, av.tertiary);
+    if (av.quaternary !== undefined) {
+        writer.varintField(4, av.quaternary);
+    }
+    if (av.quinary !== undefined) {
+        writer.varintField(5, av.quinary);
+    }
+    return writer.finish();
+};
+const decodeAppVersion = (data) => {
+    const fields = readProtoFields(data);
+    for (const versionFieldNo of [1, 2, 3, 4, 5]) {
+        assertFieldWire(fields, versionFieldNo, 0, 'bad-client-payload', 'app version field has the wrong wire type');
+    }
+    const av = {
+        primary: varintToSafeNumber(fieldVarint(fields, 1) ?? 0n, 'bad-client-payload', 'app version primary'),
+        secondary: varintToSafeNumber(fieldVarint(fields, 2) ?? 0n, 'bad-client-payload', 'app version secondary'),
+        tertiary: varintToSafeNumber(fieldVarint(fields, 3) ?? 0n, 'bad-client-payload', 'app version tertiary')
+    };
+    const quaternary = fieldVarint(fields, 4);
+    if (quaternary !== undefined) {
+        av.quaternary = varintToSafeNumber(quaternary, 'bad-client-payload', 'app version quaternary');
+    }
+    const quinary = fieldVarint(fields, 5);
+    if (quinary !== undefined) {
+        av.quinary = varintToSafeNumber(quinary, 'bad-client-payload', 'app version quinary');
+    }
+    return av;
+};
+const encodeUserAgent = (ua) => {
+    const writer = new ProtoWriter();
+    if (ua.platform !== undefined) {
+        writer.varintField(1, ua.platform);
+    }
+    if (ua.appVersion) {
+        writer.bytesField(2, encodeAppVersion(ua.appVersion));
+    }
+    if (ua.mcc !== undefined) {
+        writer.stringField(3, ua.mcc);
+    }
+    if (ua.mnc !== undefined) {
+        writer.stringField(4, ua.mnc);
+    }
+    if (ua.osVersion !== undefined) {
+        writer.stringField(5, ua.osVersion);
+    }
+    if (ua.manufacturer !== undefined) {
+        writer.stringField(6, ua.manufacturer);
+    }
+    if (ua.device !== undefined) {
+        writer.stringField(7, ua.device);
+    }
+    if (ua.osBuildNumber !== undefined) {
+        writer.stringField(8, ua.osBuildNumber);
+    }
+    if (ua.phoneId !== undefined) {
+        writer.stringField(9, ua.phoneId);
+    }
+    if (ua.releaseChannel !== undefined) {
+        writer.varintField(10, ua.releaseChannel);
+    }
+    if (ua.localeLanguageIso6391 !== undefined) {
+        writer.stringField(11, ua.localeLanguageIso6391);
+    }
+    if (ua.localeCountryIso31661Alpha2 !== undefined) {
+        writer.stringField(12, ua.localeCountryIso31661Alpha2);
+    }
+    return writer.finish();
+};
+const decodeUserAgent = (data) => {
+    const fields = readProtoFields(data);
+    assertFieldWire(fields, 1, 0, 'bad-client-payload', 'user agent platform has the wrong wire type');
+    assertFieldWire(fields, 2, 2, 'bad-client-payload', 'user agent appVersion has the wrong wire type');
+    for (const stringFieldNo of [3, 4, 5, 6, 7, 8, 9, 11, 12]) {
+        assertFieldWire(fields, stringFieldNo, 2, 'bad-client-payload', 'user agent string field has the wrong wire type');
+    }
+    assertFieldWire(fields, 10, 0, 'bad-client-payload', 'user agent releaseChannel has the wrong wire type');
+    const ua = {};
+    const platform = fieldVarint(fields, 1);
+    if (platform !== undefined) {
+        ua.platform = varintToSafeNumber(platform, 'bad-client-payload', 'user agent platform');
+    }
+    const avBytes = fieldBytes(fields, 2);
+    if (avBytes) {
+        ua.appVersion = decodeAppVersion(avBytes);
+    }
+    const setIf = (key, value) => {
+        if (value !== undefined) {
+            ua[key] = value;
+        }
+    };
+    setIf('mcc', fieldString(fields, 3));
+    setIf('mnc', fieldString(fields, 4));
+    setIf('osVersion', fieldString(fields, 5));
+    setIf('manufacturer', fieldString(fields, 6));
+    setIf('device', fieldString(fields, 7));
+    setIf('osBuildNumber', fieldString(fields, 8));
+    setIf('phoneId', fieldString(fields, 9));
+    const releaseChannel = fieldVarint(fields, 10);
+    if (releaseChannel !== undefined) {
+        ua.releaseChannel = varintToSafeNumber(releaseChannel, 'bad-client-payload', 'user agent releaseChannel');
+    }
+    setIf('localeLanguageIso6391', fieldString(fields, 11));
+    setIf('localeCountryIso31661Alpha2', fieldString(fields, 12));
+    return ua;
+};
+const encodeHistorySyncConfig = (config) => {
+    const writer = new ProtoWriter();
+    if (config.storageQuotaMb !== undefined) {
+        writer.varintField(3, config.storageQuotaMb);
+    }
+    if (config.inlineInitialPayloadInE2EeMsg !== undefined) {
+        writer.boolField(4, config.inlineInitialPayloadInE2EeMsg);
+    }
+    if (config.supportCallLogHistory !== undefined) {
+        writer.boolField(6, config.supportCallLogHistory);
+    }
+    if (config.supportBotUserAgentChatHistory !== undefined) {
+        writer.boolField(7, config.supportBotUserAgentChatHistory);
+    }
+    if (config.supportCagReactionsAndPolls !== undefined) {
+        writer.boolField(8, config.supportCagReactionsAndPolls);
+    }
+    if (config.supportBizHostedMsg !== undefined) {
+        writer.boolField(9, config.supportBizHostedMsg);
+    }
+    if (config.supportRecentSyncChunkMessageCountTuning !== undefined) {
+        writer.boolField(10, config.supportRecentSyncChunkMessageCountTuning);
+    }
+    if (config.supportHostedGroupMsg !== undefined) {
+        writer.boolField(11, config.supportHostedGroupMsg);
+    }
+    if (config.supportFbidBotChatHistory !== undefined) {
+        writer.boolField(12, config.supportFbidBotChatHistory);
+    }
+    if (config.supportMessageAssociation !== undefined) {
+        writer.boolField(14, config.supportMessageAssociation);
+    }
+    if (config.supportGroupHistory !== undefined) {
+        writer.boolField(15, config.supportGroupHistory);
+    }
+    return writer.finish();
+};
+const decodeHistorySyncConfig = (data) => {
+    const fields = readProtoFields(data);
+    assertFieldWire(fields, 3, 0, 'bad-client-payload', 'history sync storageQuotaMb has the wrong wire type');
+    for (const boolFieldNo of [4, 6, 7, 8, 9, 10, 11, 12, 14, 15]) {
+        assertFieldWire(fields, boolFieldNo, 0, 'bad-client-payload', 'history sync flag has the wrong wire type');
+    }
+    const config = {};
+    const storageQuotaMb = fieldVarint(fields, 3);
+    if (storageQuotaMb !== undefined) {
+        config.storageQuotaMb = varintToSafeNumber(storageQuotaMb, 'bad-client-payload', 'history sync storageQuotaMb');
+    }
+    const setBool = (key, fieldNo) => {
+        const value = fieldVarint(fields, fieldNo);
+        if (value !== undefined) {
+            ;
+            config[key] = value !== 0n;
+        }
+    };
+    setBool('inlineInitialPayloadInE2EeMsg', 4);
+    setBool('supportCallLogHistory', 6);
+    setBool('supportBotUserAgentChatHistory', 7);
+    setBool('supportCagReactionsAndPolls', 8);
+    setBool('supportBizHostedMsg', 9);
+    setBool('supportRecentSyncChunkMessageCountTuning', 10);
+    setBool('supportHostedGroupMsg', 11);
+    setBool('supportFbidBotChatHistory', 12);
+    setBool('supportMessageAssociation', 14);
+    setBool('supportGroupHistory', 15);
+    return config;
+};
+const encodeDeviceProps = (props) => {
+    const writer = new ProtoWriter();
+    if (props.os !== undefined) {
+        writer.stringField(1, props.os);
+    }
+    if (props.version) {
+        writer.bytesField(2, encodeAppVersion(props.version));
+    }
+    if (props.platformType !== undefined) {
+        writer.varintField(3, props.platformType);
+    }
+    if (props.requireFullSync !== undefined) {
+        writer.boolField(4, props.requireFullSync);
+    }
+    if (props.historySyncConfig) {
+        writer.bytesField(5, encodeHistorySyncConfig(props.historySyncConfig));
+    }
+    return writer.finish();
+};
+const decodeDeviceProps = (data) => {
+    const fields = readProtoFields(data);
+    assertFieldWire(fields, 1, 2, 'bad-client-payload', 'device props os has the wrong wire type');
+    assertFieldWire(fields, 2, 2, 'bad-client-payload', 'device props version has the wrong wire type');
+    assertFieldWire(fields, 3, 0, 'bad-client-payload', 'device props platformType has the wrong wire type');
+    assertFieldWire(fields, 4, 0, 'bad-client-payload', 'device props requireFullSync has the wrong wire type');
+    assertFieldWire(fields, 5, 2, 'bad-client-payload', 'device props historySyncConfig has the wrong wire type');
+    const props = {};
+    const os = fieldString(fields, 1);
+    if (os !== undefined) {
+        props.os = os;
+    }
+    const versionBytes = fieldBytes(fields, 2);
+    if (versionBytes) {
+        props.version = decodeAppVersion(versionBytes);
+    }
+    const platformType = fieldVarint(fields, 3);
+    if (platformType !== undefined) {
+        props.platformType = varintToSafeNumber(platformType, 'bad-client-payload', 'device props platformType');
+    }
+    const requireFullSync = fieldVarint(fields, 4);
+    if (requireFullSync !== undefined) {
+        props.requireFullSync = requireFullSync !== 0n;
+    }
+    const historyBytes = fieldBytes(fields, 5);
+    if (historyBytes) {
+        props.historySyncConfig = decodeHistorySyncConfig(historyBytes);
+    }
+    return props;
+};
+const encodeDevicePairingRegistration = (registration) => {
+    return new ProtoWriter()
+        .bytesField(1, registration.eRegid)
+        .bytesField(2, registration.eKeytype)
+        .bytesField(3, registration.eIdent)
+        .bytesField(4, registration.eSkeyId)
+        .bytesField(5, registration.eSkeyVal)
+        .bytesField(6, registration.eSkeySig)
+        .bytesField(7, registration.buildHash)
+        .bytesField(8, encodeDeviceProps(registration.deviceProps))
+        .finish();
+};
+const decodeDevicePairingRegistration = (data) => {
+    const fields = readProtoFields(data);
+    for (const bytesFieldNo of [1, 2, 3, 4, 5, 6, 7, 8]) {
+        assertFieldWire(fields, bytesFieldNo, 2, 'bad-client-payload', 'device pairing registration field has the wrong wire type');
+    }
+    const eRegid = fieldBytes(fields, 1);
+    const eKeytype = fieldBytes(fields, 2);
+    const eIdent = fieldBytes(fields, 3);
+    const eSkeyId = fieldBytes(fields, 4);
+    const eSkeyVal = fieldBytes(fields, 5);
+    const eSkeySig = fieldBytes(fields, 6);
+    const buildHash = fieldBytes(fields, 7);
+    const devicePropsBytes = fieldBytes(fields, 8);
+    if (!eRegid || !eKeytype || !eIdent || !eSkeyId || !eSkeyVal || !eSkeySig || !buildHash || !devicePropsBytes) {
+        throw new SessionError('bad-client-payload', 'device pairing registration is missing a required field');
+    }
+    return {
+        eRegid,
+        eKeytype,
+        eIdent,
+        eSkeyId,
+        eSkeyVal,
+        eSkeySig,
+        buildHash,
+        deviceProps: decodeDeviceProps(devicePropsBytes)
+    };
+};
 export const encodeClientPayload = (payload) => {
     const writer = new ProtoWriter();
     if (payload.username !== undefined) {
         writer.varintField(1, payload.username);
     }
     if (payload.passive !== undefined) {
-        writer.boolField(2, payload.passive);
+        writer.boolField(3, payload.passive);
     }
     if (payload.userAgent) {
-        const ua = payload.userAgent;
-        const uaWriter = new ProtoWriter();
-        if (ua.platform !== undefined) {
-            uaWriter.varintField(1, ua.platform);
-        }
-        if (ua.appVersion) {
-            const av = ua.appVersion;
-            const avWriter = new ProtoWriter().varintField(1, av.primary).varintField(2, av.secondary).varintField(3, av.tertiary);
-            if (av.quaternary !== undefined) {
-                avWriter.varintField(4, av.quaternary);
-            }
-            uaWriter.bytesField(2, avWriter.finish());
-        }
-        if (ua.mcc !== undefined) {
-            uaWriter.stringField(3, ua.mcc);
-        }
-        if (ua.mnc !== undefined) {
-            uaWriter.stringField(4, ua.mnc);
-        }
-        if (ua.osVersion !== undefined) {
-            uaWriter.stringField(5, ua.osVersion);
-        }
-        if (ua.manufacturer !== undefined) {
-            uaWriter.stringField(6, ua.manufacturer);
-        }
-        if (ua.device !== undefined) {
-            uaWriter.stringField(7, ua.device);
-        }
-        if (ua.osBuildNumber !== undefined) {
-            uaWriter.stringField(8, ua.osBuildNumber);
-        }
-        writer.bytesField(3, uaWriter.finish());
+        writer.bytesField(5, encodeUserAgent(payload.userAgent));
     }
     if (payload.webInfo) {
         const webWriter = new ProtoWriter();
         if (payload.webInfo.webSubPlatform !== undefined) {
-            webWriter.varintField(1, payload.webInfo.webSubPlatform);
+            webWriter.varintField(4, payload.webInfo.webSubPlatform);
         }
-        writer.bytesField(5, webWriter.finish());
+        writer.bytesField(6, webWriter.finish());
+    }
+    if (payload.pushName !== undefined) {
+        writer.stringField(7, payload.pushName);
+    }
+    if (payload.connectType !== undefined) {
+        writer.varintField(12, payload.connectType);
+    }
+    if (payload.connectReason !== undefined) {
+        writer.varintField(13, payload.connectReason);
+    }
+    if (payload.device !== undefined) {
+        writer.varintField(18, payload.device);
+    }
+    if (payload.devicePairingData) {
+        writer.bytesField(19, encodeDevicePairingRegistration(payload.devicePairingData));
+    }
+    if (payload.pull !== undefined) {
+        writer.boolField(33, payload.pull);
+    }
+    if (payload.lidDbMigrated !== undefined) {
+        writer.boolField(41, payload.lidDbMigrated);
     }
     return writer.finish();
 };
 export const decodeClientPayload = (data) => {
     const fields = readProtoFields(data);
     assertFieldWire(fields, 1, 0, 'bad-client-payload', 'client payload username has the wrong wire type');
-    assertFieldWire(fields, 2, 0, 'bad-client-payload', 'client payload passive has the wrong wire type');
-    assertFieldWire(fields, 3, 2, 'bad-client-payload', 'client payload userAgent has the wrong wire type');
-    assertFieldWire(fields, 5, 2, 'bad-client-payload', 'client payload webInfo has the wrong wire type');
+    assertFieldWire(fields, 3, 0, 'bad-client-payload', 'client payload passive has the wrong wire type');
+    assertFieldWire(fields, 5, 2, 'bad-client-payload', 'client payload userAgent has the wrong wire type');
+    assertFieldWire(fields, 6, 2, 'bad-client-payload', 'client payload webInfo has the wrong wire type');
+    assertFieldWire(fields, 7, 2, 'bad-client-payload', 'client payload pushName has the wrong wire type');
+    assertFieldWire(fields, 12, 0, 'bad-client-payload', 'client payload connectType has the wrong wire type');
+    assertFieldWire(fields, 13, 0, 'bad-client-payload', 'client payload connectReason has the wrong wire type');
+    assertFieldWire(fields, 18, 0, 'bad-client-payload', 'client payload device has the wrong wire type');
+    assertFieldWire(fields, 19, 2, 'bad-client-payload', 'client payload devicePairingData has the wrong wire type');
+    assertFieldWire(fields, 33, 0, 'bad-client-payload', 'client payload pull has the wrong wire type');
+    assertFieldWire(fields, 41, 0, 'bad-client-payload', 'client payload lidDbMigrated has the wrong wire type');
     const payload = {};
     const username = fieldVarint(fields, 1);
     if (username !== undefined) {
         payload.username = varintToSafeNumber(username, 'bad-client-payload', 'client payload username');
     }
-    const passive = fieldVarint(fields, 2);
+    const passive = fieldVarint(fields, 3);
     if (passive !== undefined) {
         payload.passive = passive !== 0n;
     }
-    const uaBytes = fieldBytes(fields, 3);
+    const uaBytes = fieldBytes(fields, 5);
     if (uaBytes) {
-        const uaFields = readProtoFields(uaBytes);
-        assertFieldWire(uaFields, 1, 0, 'bad-client-payload', 'user agent platform has the wrong wire type');
-        assertFieldWire(uaFields, 2, 2, 'bad-client-payload', 'user agent appVersion has the wrong wire type');
-        for (const stringFieldNo of [3, 4, 5, 6, 7, 8]) {
-            assertFieldWire(uaFields, stringFieldNo, 2, 'bad-client-payload', 'user agent string field has the wrong wire type');
-        }
-        const ua = {};
-        const platform = fieldVarint(uaFields, 1);
-        if (platform !== undefined) {
-            ua.platform = varintToSafeNumber(platform, 'bad-client-payload', 'user agent platform');
-        }
-        const avBytes = fieldBytes(uaFields, 2);
-        if (avBytes) {
-            const avFields = readProtoFields(avBytes);
-            for (const versionFieldNo of [1, 2, 3, 4]) {
-                assertFieldWire(avFields, versionFieldNo, 0, 'bad-client-payload', 'app version field has the wrong wire type');
-            }
-            const av = {
-                primary: varintToSafeNumber(fieldVarint(avFields, 1) ?? 0n, 'bad-client-payload', 'app version primary'),
-                secondary: varintToSafeNumber(fieldVarint(avFields, 2) ?? 0n, 'bad-client-payload', 'app version secondary'),
-                tertiary: varintToSafeNumber(fieldVarint(avFields, 3) ?? 0n, 'bad-client-payload', 'app version tertiary')
-            };
-            const quaternary = fieldVarint(avFields, 4);
-            if (quaternary !== undefined) {
-                av.quaternary = varintToSafeNumber(quaternary, 'bad-client-payload', 'app version quaternary');
-            }
-            ua.appVersion = av;
-        }
-        const setIf = (key, value) => {
-            if (value !== undefined) {
-                ua[key] = value;
-            }
-        };
-        setIf('mcc', fieldString(uaFields, 3));
-        setIf('mnc', fieldString(uaFields, 4));
-        setIf('osVersion', fieldString(uaFields, 5));
-        setIf('manufacturer', fieldString(uaFields, 6));
-        setIf('device', fieldString(uaFields, 7));
-        setIf('osBuildNumber', fieldString(uaFields, 8));
-        payload.userAgent = ua;
+        payload.userAgent = decodeUserAgent(uaBytes);
     }
-    const webBytes = fieldBytes(fields, 5);
+    const webBytes = fieldBytes(fields, 6);
     if (webBytes) {
         const webFields = readProtoFields(webBytes);
-        assertFieldWire(webFields, 1, 0, 'bad-client-payload', 'web info webSubPlatform has the wrong wire type');
-        const webSubPlatform = fieldVarint(webFields, 1);
+        assertFieldWire(webFields, 4, 0, 'bad-client-payload', 'web info webSubPlatform has the wrong wire type');
+        const webSubPlatform = fieldVarint(webFields, 4);
         payload.webInfo =
             webSubPlatform === undefined ? {} : { webSubPlatform: varintToSafeNumber(webSubPlatform, 'bad-client-payload', 'web info webSubPlatform') };
+    }
+    const pushName = fieldString(fields, 7);
+    if (pushName !== undefined) {
+        payload.pushName = pushName;
+    }
+    const connectType = fieldVarint(fields, 12);
+    if (connectType !== undefined) {
+        payload.connectType = varintToSafeNumber(connectType, 'bad-client-payload', 'client payload connectType');
+    }
+    const connectReason = fieldVarint(fields, 13);
+    if (connectReason !== undefined) {
+        payload.connectReason = varintToSafeNumber(connectReason, 'bad-client-payload', 'client payload connectReason');
+    }
+    const device = fieldVarint(fields, 18);
+    if (device !== undefined) {
+        payload.device = varintToSafeNumber(device, 'bad-client-payload', 'client payload device');
+    }
+    const registrationBytes = fieldBytes(fields, 19);
+    if (registrationBytes) {
+        payload.devicePairingData = decodeDevicePairingRegistration(registrationBytes);
+    }
+    const pull = fieldVarint(fields, 33);
+    if (pull !== undefined) {
+        payload.pull = pull !== 0n;
+    }
+    const lidDbMigrated = fieldVarint(fields, 41);
+    if (lidDbMigrated !== undefined) {
+        payload.lidDbMigrated = lidDbMigrated !== 0n;
     }
     return payload;
 };

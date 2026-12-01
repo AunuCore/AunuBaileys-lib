@@ -50,17 +50,39 @@ export interface OutboundAddressDecision {
  * TypeError from dereferencing caller data.
  */
 export declare const resolveOutboundAddress: (input: OutboundAddressInput) => OutboundAddressDecision;
-/**
- * Bidirectional LID<->PN map with a hard entry bound and LRU eviction
- * (Bagian A). Keys are stored device-stripped so device variants of the
- * same peer share one mapping.
- */
 export declare class IdentityMap {
     private readonly byPn;
     private readonly byLid;
+    /**
+     * Pairs established by a verified link (host/migration/direct
+     * `link()`), keyed as `${pn}\n${lid}`. An unverified
+     * participant_alt claim must never displace one of these
+     * (HB-649 / SCAN-I1). Bounded like the maps it guards; if an entry
+     * is evicted the pair merely degrades to unverified, never to a
+     * wrong mapping.
+     */
+    private readonly verifiedPairs;
     constructor(maxEntries?: number);
     private stripDevice;
+    private pairKey;
+    /**
+     * Establish a VERIFIED LID<->PN mapping: the host, a migration, or
+     * another trusted source asserts this pair. A verified link
+     * replaces whatever either side mapped to before (including an
+     * unverified claim) and marks the new pair verified.
+     */
     link(pnJid: string, lidJid: string): void;
+    /**
+     * Record an UNVERIFIED pair claimed by a peer stanza attribute
+     * (`participant_alt`). Such a claim is only a hint: it is applied
+     * when neither side is mapped yet, and it NEVER displaces an
+     * existing mapping — verified or not (HB-649 / SCAN-I1: a crafted
+     * stanza must not be able to swap the identity of a peer whose
+     * mapping is already established). Returns true when the claim is
+     * the mapping now in effect (already present, or newly recorded).
+     */
+    linkAltClaim(pnJid: string, lidJid: string): boolean;
+    private linkChecked;
     lidFor(pnJid: string): string | undefined;
     pnFor(lidJid: string): string | undefined;
     get size(): number;

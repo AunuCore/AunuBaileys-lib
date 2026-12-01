@@ -72,7 +72,26 @@ const EVENT_SENSITIVE_FIELDS = {
 };
 const MAX_SHAPE_DEPTH = 3;
 const MAX_STANZA_DEPTH = 64;
-const ENTRY_OVERHEAD_BYTES = 48;
+/**
+ * Widest shape one entry may carry (HB-652 / SCAN-X3): depth was
+ * capped but breadth was not, so one payload with thousands of fields
+ * produced one entry with thousands of shape rows and blew the ring's
+ * byte budget accounting. Fields past the cap are not walked and not
+ * stored — the entry keeps the first fields in walk order.
+ */
+const MAX_SHAPE_FIELDS = 64;
+/**
+ * Per-entry fixed cost used by the byte estimator (HB-652): the entry
+ * object, its shape/redacted containers, and the ring slot. The old
+ * estimator counted raw string lengths only and understated real
+ * memory by roughly 5.7x, so the 32 MiB ring budget was not real;
+ * the estimator now charges UTF-16 storage (2 bytes per character)
+ * plus a per-field property-slot cost, which keeps the estimate at
+ * or above the entry's actual footprint.
+ */
+const ENTRY_OVERHEAD_BYTES = 128;
+const SHAPE_FIELD_OVERHEAD_BYTES = 48;
+const REDACTED_FIELD_OVERHEAD_BYTES = 32;
 const normalizeFieldName = (name) => {
     return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 };
@@ -133,6 +152,9 @@ const buildShape = (payload, event) => {
     const shape = {};
     const redactedFields = [];
     const visit = (path, field, value, depth) => {
+        if (Object.keys(shape).length >= MAX_SHAPE_FIELDS) {
+            return;
+        }
         if (isSensitiveField(field, event)) {
             shape[path] = BLACKBOX_REDACTED;
             redactedFields.push(path);
@@ -177,27 +199,30 @@ const estimateStanzaBytes = (node, depth) => {
     if (depth > MAX_STANZA_DEPTH || node === null || node === undefined) {
         return 0;
     }
+    // Strings are charged at UTF-16 width plus a per-value slot cost,
+    // matching the entry estimator's conservative accounting (HB-652):
+    // counting raw character lengths understated the real footprint.
     if (typeof node === 'string') {
-        return node.length;
+        return node.length * 2 + 16;
     }
     if (node instanceof Uint8Array) {
-        return node.length;
+        return node.length + 16;
     }
     if (Array.isArray(node)) {
-        let total = 0;
+        let total = 16;
         for (const child of node) {
             total += estimateStanzaBytes(child, depth + 1);
         }
         return total;
     }
     if (typeof node === 'object') {
-        let total = 0;
+        let total = 16;
         for (const [field, value] of Object.entries(node)) {
-            total += field.length + estimateStanzaBytes(value, depth + 1);
+            total += field.length * 2 + estimateStanzaBytes(value, depth + 1);
         }
         return total;
     }
-    return 8;
+    return 16;
 };
 const sanitizeLimit = (value, fallback, cap, code, label) => {
     if (value === undefined) {
@@ -416,15 +441,15 @@ export class BlackBoxRecorder {
             this.droppedCount += 1;
             return undefined;
         }
-        let byteEstimate = ENTRY_OVERHEAD_BYTES + category.length + event.length;
+        let byteEstimate = ENTRY_OVERHEAD_BYTES + 2 * (category.length + event.length);
         for (const [field, descriptor] of Object.entries(shape)) {
-            byteEstimate += field.length + descriptor.length;
+            byteEstimate += SHAPE_FIELD_OVERHEAD_BYTES + 2 * (field.length + descriptor.length);
         }
         for (const field of redactedFields) {
-            byteEstimate += field.length;
+            byteEstimate += REDACTED_FIELD_OVERHEAD_BYTES + 2 * field.length;
         }
         if (stanza) {
-            byteEstimate += stanza.tag.length + 16;
+            byteEstimate += 2 * stanza.tag.length + 32;
         }
         if (byteEstimate > this.maxBytes) {
             // A single entry that can never fit is dropped whole and

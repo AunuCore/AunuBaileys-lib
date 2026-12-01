@@ -196,7 +196,10 @@ const decodeCredentials = (text) => {
     // lengths or a bad registrationId surface as structured errors.
     return (0, creds_js_1.normalizeCredentials)(raw);
 };
-const encodePair = (pair) => JSON.stringify({ public: encodeB64(pair.publicKey), private: encodeB64(pair.privateKey) });
+const encodePair = (pair) => JSON.stringify({
+    public: encodeB64(reqKeyBytes(pair.publicKey, 'identity public key')),
+    private: encodeB64(reqKeyBytes(pair.privateKey, 'identity private key'))
+});
 const decodePair = (text, what) => {
     const record = parseJsonRecord(text, what);
     return { publicKey: decodeB64(record['public'], `${what}.public`), privateKey: decodeB64(record['private'], `${what}.private`) };
@@ -215,6 +218,13 @@ const decodePair = (text, what) => {
 const reqKeyBytes = (value, what) => {
     if (!(value instanceof Uint8Array)) {
         fail('invalid-record', `${what} must be a byte array`, { what });
+    }
+    // Zero-length key material is rejected at the same boundary
+    // (HB-717): it would encode to an empty base64 string, which the
+    // load-side decoder refuses as `auth-state/corrupt-record`, so a
+    // record saved here could never be read back by this same store.
+    if (value.length === 0) {
+        fail('invalid-record', `${what} must not be empty`, { what });
     }
     return value;
 };
@@ -331,8 +341,25 @@ const checkStoreShape = (store) => {
  */
 const makeAuthStateFromStore = (store, options = {}) => {
     checkStoreShape(store);
+    if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
+        throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof options.onEvict });
+    }
+    const onEvict = options.onEvict;
+    const evictionCountsByKind = new Map();
     const namespace = resolveNamespace(options);
     const prefix = `${namespace}:`;
+    const noteEviction = (kind, fullKey) => {
+        evictionCountsByKind.set(kind, (evictionCountsByKind.get(kind) ?? 0) + 1);
+        if (onEvict !== undefined) {
+            try {
+                onEvict({ kind, key: fullKey.slice(prefix.length) });
+            }
+            catch {
+                // The count above already recorded the eviction; a
+                // failing hook must not break the save in progress.
+            }
+        }
+    };
     let closed = false;
     const assertOpen = () => {
         if (closed) {
@@ -375,30 +402,51 @@ const makeAuthStateFromStore = (store, options = {}) => {
     const MAX_ADAPTER_SESSIONS = 2_000;
     const MAX_ADAPTER_SENDER_KEY_STATES = 1_000;
     const MAX_ADAPTER_PEER_IDENTITIES = 10_000;
-    const enforceCap = async (innerPrefix, cap, numericIds) => {
-        const keys = await listInner(innerPrefix);
-        if (keys.length <= cap) {
-            return;
-        }
-        const prefixLength = key(innerPrefix).length;
-        const sorted = [...keys].sort((a, b) => {
-            if (numericIds) {
-                const aNum = Number(a.slice(prefixLength));
-                const bNum = Number(b.slice(prefixLength));
-                const aNumeric = Number.isSafeInteger(aNum) && /^\d+$/.test(a.slice(prefixLength));
-                const bNumeric = Number.isSafeInteger(bNum) && /^\d+$/.test(b.slice(prefixLength));
-                if (aNumeric && bNumeric) {
-                    return aNum - bNum;
-                }
-                if (aNumeric !== bNumeric) {
-                    return aNumeric ? -1 : 1;
-                }
+    // HB-725: eviction runs AFTER the save it belongs to, so it must
+    // never turn that successful save into a failure, and it must
+    // never evict the record that was just saved. The deterministic
+    // key order below would otherwise happily pick the just-saved
+    // key itself (a session whose address sorts first, the smallest
+    // pre-key id), and a backend throw mid-eviction would reject a
+    // save whose record is already durably stored. So: the
+    // just-saved full key is excluded from the victim candidates of
+    // this call, every eviction is surfaced through noteEviction,
+    // and any eviction failure is swallowed here — the collection
+    // may stay over its cap until the next save retries the trim.
+    const enforceCap = async (innerPrefix, cap, numericIds, kind, protectedFullKey) => {
+        try {
+            const keys = await listInner(innerPrefix);
+            if (keys.length <= cap) {
+                return;
             }
-            return a < b ? -1 : a > b ? 1 : 0;
-        });
-        for (const victim of sorted.slice(0, keys.length - cap)) {
-            assertOpen();
-            await store.delete(victim);
+            const prefixLength = key(innerPrefix).length;
+            const sorted = [...keys].sort((a, b) => {
+                if (numericIds) {
+                    const aNum = Number(a.slice(prefixLength));
+                    const bNum = Number(b.slice(prefixLength));
+                    const aNumeric = Number.isSafeInteger(aNum) && /^\d+$/.test(a.slice(prefixLength));
+                    const bNumeric = Number.isSafeInteger(bNum) && /^\d+$/.test(b.slice(prefixLength));
+                    if (aNumeric && bNumeric) {
+                        return aNum - bNum;
+                    }
+                    if (aNumeric !== bNumeric) {
+                        return aNumeric ? -1 : 1;
+                    }
+                }
+                return a < b ? -1 : a > b ? 1 : 0;
+            });
+            const excess = keys.length - cap;
+            const victims = sorted.filter((candidate) => candidate !== protectedFullKey).slice(0, excess);
+            for (const victim of victims) {
+                assertOpen();
+                await store.delete(victim);
+                noteEviction(kind, victim);
+            }
+        }
+        catch {
+            // Eviction is bookkeeping after a successful save (HB-725):
+            // its failure is reported through the missing trim, never
+            // by rejecting the save whose record is already stored.
         }
     };
     const credsStore = {
@@ -471,8 +519,9 @@ const makeAuthStateFromStore = (store, options = {}) => {
             return text === undefined ? undefined : decodePreKey(text, id, false);
         },
         async savePreKey(record) {
-            await set(`pre-key:${reqId(record?.keyId, 'pre-key id')}`, encodePreKey(record, false));
-            await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true);
+            const inner = `pre-key:${reqId(record?.keyId, 'pre-key id')}`;
+            await set(inner, encodePreKey(record, false));
+            await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner));
         },
         async removePreKey(keyId) {
             await del(`pre-key:${reqId(keyId, 'pre-key id')}`);
@@ -515,8 +564,9 @@ const makeAuthStateFromStore = (store, options = {}) => {
             return text === undefined ? undefined : decodePreKey(text, newest, true);
         },
         async saveSignedPreKey(record) {
-            await set(`signed-pre-key:${reqId(record?.keyId, 'signed pre-key id')}`, encodePreKey(record, true));
-            await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true);
+            const inner = `signed-pre-key:${reqId(record?.keyId, 'signed pre-key id')}`;
+            await set(inner, encodePreKey(record, true));
+            await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner));
         },
         async loadSession(address) {
             if (typeof address !== 'string' || address.length === 0) {
@@ -529,7 +579,7 @@ const makeAuthStateFromStore = (store, options = {}) => {
                 fail('invalid-record', 'a session save needs a non-empty address and a serialized string');
             }
             await set(`session:${address}`, serialized);
-            await enforceCap('session:', MAX_ADAPTER_SESSIONS, false);
+            await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`));
         },
         async removeSession(address) {
             await del(`session:${address}`);
@@ -539,11 +589,14 @@ const makeAuthStateFromStore = (store, options = {}) => {
             return text === undefined ? undefined : decodeB64(text, 'peer identity');
         },
         async savePeerIdentity(identifier, identityKey) {
-            if (typeof identifier !== 'string' || identifier.length === 0 || !(identityKey instanceof Uint8Array)) {
-                fail('invalid-record', 'a peer identity save needs a non-empty identifier and byte-array key');
+            // The zero-length check is HB-717: an empty key encodes to an
+            // empty string the load path rejects as corrupt, so the pin
+            // would poison every later trust check for that peer.
+            if (typeof identifier !== 'string' || identifier.length === 0 || !(identityKey instanceof Uint8Array) || identityKey.length === 0) {
+                fail('invalid-record', 'a peer identity save needs a non-empty identifier and a non-empty byte-array key');
             }
             await set(`peer-identity:${identifier}`, encodeB64(identityKey));
-            await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false);
+            await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`));
         },
         async removePeerIdentity(identifier) {
             await del(`peer-identity:${identifier}`);
@@ -578,7 +631,7 @@ const makeAuthStateFromStore = (store, options = {}) => {
                 fail('invalid-id', 'a sender-key state key must be a non-empty string');
             }
             await set(`sender-key:${stateKey}`, encodeSenderKeyState(state));
-            await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false);
+            await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`));
         }
     };
     return {
@@ -586,6 +639,15 @@ const makeAuthStateFromStore = (store, options = {}) => {
         signalStore,
         store,
         namespace,
+        evictionCounts() {
+            return {
+                preKey: evictionCountsByKind.get('preKey') ?? 0,
+                signedPreKey: evictionCountsByKind.get('signedPreKey') ?? 0,
+                session: evictionCountsByKind.get('session') ?? 0,
+                peerIdentity: evictionCountsByKind.get('peerIdentity') ?? 0,
+                senderKey: evictionCountsByKind.get('senderKey') ?? 0
+            };
+        },
         async clearAll() {
             assertOpen();
             const keys = await store.list(prefix);
@@ -698,8 +760,20 @@ class SingleFileKeyValueStore {
             await (0, promises_1.mkdir)((0, node_path_1.dirname)(this.path), { recursive: true });
             this.writeCounter += 1;
             const tempPath = `${this.path}.tmp-${process.pid}-${this.writeCounter}`;
-            await (0, promises_1.writeFile)(tempPath, payload, 'utf8');
+            // The file holds private key material, so it is created
+            // owner-only (HB-646 / SCAN-S2) instead of inheriting the
+            // process umask, and the rename target is chmodded as well
+            // so a file that pre-exists with looser permissions is
+            // tightened on the first write. chmod is best-effort:
+            // platforms without POSIX modes must not fail the save.
+            await (0, promises_1.writeFile)(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
             await (0, promises_1.rename)(tempPath, this.path);
+            try {
+                await (0, promises_1.chmod)(this.path, 0o600);
+            }
+            catch {
+                // Permission modes are not supported on every platform.
+            }
             this.cache = next;
         };
         const task = this.tail.then(run);
@@ -767,7 +841,19 @@ class SqlKeyValueStore {
     ensureTable() {
         if (!this.ready) {
             const columns = this.dialect === 'mysql' ? '(k VARCHAR(512) PRIMARY KEY, v LONGTEXT NOT NULL)' : '(k TEXT PRIMARY KEY, v TEXT NOT NULL)';
-            this.ready = this.client.execute(`CREATE TABLE IF NOT EXISTS ${this.table} ${columns}`, []);
+            const pending = this.client.execute(`CREATE TABLE IF NOT EXISTS ${this.table} ${columns}`, []);
+            this.ready = pending;
+            // A rejected CREATE TABLE must not wedge the store for its
+            // whole lifetime (HB-711): clear the cached promise on
+            // rejection so the next operation retries the create. The
+            // caller of THIS attempt still receives the rejection
+            // through the returned promise; this branch only resets
+            // the cache and always resolves, so it is not an orphan.
+            pending.catch(() => {
+                if (this.ready === pending) {
+                    this.ready = undefined;
+                }
+            });
         }
         return this.ready;
     }

@@ -15,6 +15,14 @@ import { DOUBLE_TOKENS, SINGLE_TOKENS, TAG } from './tokens.js'
 
 /** Deepest node nesting accepted from the wire. Legitimate stanzas nest far shallower. */
 export const MAX_NODE_DEPTH = 512
+/**
+ * Largest total node count accepted in one decoded frame (HB-645).
+ * The depth cap alone does not bound breadth: a flat frame can carry
+ * millions of sibling nodes and exhaust memory while staying shallow.
+ * Legitimate stanzas — including full participant lists and history
+ * batches — stay orders of magnitude below this.
+ */
+export const MAX_TOTAL_NODES = 100_000
 /** Largest accepted decompressed stanza size (128 MiB). */
 export const MAX_DECOMPRESSED_SIZE = 128 * 1024 * 1024
 
@@ -157,6 +165,8 @@ const readListSize = (reader: ByteReader, tag: number): number => {
 interface DecodeState {
 	serverlessInterop: Set<number>
 	interopCandidates: number[]
+	/** Nodes decoded so far in this attempt, bounded by MAX_TOTAL_NODES. */
+	nodeCount: number
 }
 
 /** How many server-less retries one frame gets before its first error stands. */
@@ -273,6 +283,13 @@ const readNode = (reader: ByteReader, depth: number, state: DecodeState): Binary
 		throw new CodecError('depth-exceeded', `binary node nesting exceeds the ${MAX_NODE_DEPTH}-level safety cap`)
 	}
 
+	state.nodeCount += 1
+	if (state.nodeCount > MAX_TOTAL_NODES) {
+		throw new CodecError('node-count-exceeded', `frame carries more than the ${MAX_TOTAL_NODES}-node safety cap`, {
+			maxNodes: MAX_TOTAL_NODES
+		})
+	}
+
 	const listSize = readListSize(reader, reader.byte())
 	const header = readString(reader, reader.byte(), 0, state)
 	if (listSize < 1 || header.length === 0) {
@@ -353,7 +370,7 @@ export const decodeNode = (frame: Uint8Array): BinaryNode => {
 	// server-less: its "server" bytes were really the following strings.
 	const serverlessInterop = new Set<number>()
 	for (let attempt = 0; ; attempt++) {
-		const state: DecodeState = { serverlessInterop, interopCandidates: [] }
+		const state: DecodeState = { serverlessInterop, interopCandidates: [], nodeCount: 0 }
 		const reader = new ByteReader(payload)
 		try {
 			const node = readNode(reader, 0, state)

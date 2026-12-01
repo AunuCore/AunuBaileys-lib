@@ -18,7 +18,7 @@ Dokumen ini menetapkan sesi Noise generasi v3: pola jabat tangan XX, suite kript
 
 Sebelum transport aktif, dua data di-authenticate secara berurutan:
 
-1. Header aliran (byte `WA` + versi protokol + versi kamus, termasuk awalan routing bila dipakai — persis byte yang dikirim di aliran).
+1. Header aliran: TEPAT 4 byte (byte `WA` + versi protokol + versi kamus). Awalan routing (prefix `ED` + info routing) adalah framing wire saja yang mendahului header di aliran — awalan itu TIDAK pernah di-authenticate dan tidak pernah masuk hash berjalan (koreksi HB-716: meng-authenticate intro ber-routing membuat setiap jabat tangan ber-routing gagal MAC terhadap responder yang benar).
 2. Kunci publik ephemeral klien.
 
 Fungsi authenticate: `h := SHA-256(h ‖ data)`, dengan `h` adalah hash berjalan. Sesudah transport aktif, authenticate tidak dipakai lagi; pembaruan hash berjalan selama jabat tangan mengikuti aturan enkripsi/dekripsi Bagian 5.
@@ -67,7 +67,7 @@ Pesan jabat tangan berbentuk protobuf `HandshakeMessage`:
 - Klien mengenkripsi kunci statis identitasnya sendiri dan mengirimnya sebagai field `static`.
 - Klien menjalankan `mixIntoKey(DH(static klien, ephemeral server))`.
 - Klien mengenkripsi payload klien (`ClientPayload`) dan mengirimnya sebagai field `payload`.
-- Bentuk `ClientPayload` yang ditetapkan pada Fase 0: `username = 1` (varint), `passive = 2` (bool), `userAgent = 3` (pesan), `webInfo = 5` (pesan). Susunan lengkapnya adalah hutang verifikasi Fase 2 (lihat akhir dokumen).
+- Bentuk `ClientPayload` (terverifikasi terhadap skema wire yang ter-pin, HB-715 — bentuk Fase 0 sebelumnya SALAH: `passive = 2`, `userAgent = 3`, `webInfo = 5`/`webSubPlatform = 1` membuat payload ter-decode KOSONG di server): `username = 1` (varint), `passive = 3` (bool), `userAgent = 5` (pesan), `webInfo = 6` (pesan; `webSubPlatform = 4` di dalamnya), `pushName = 7` (string), `sessionId = 9` (fixed32; tidak dikomposisi klien ini), `connectType = 12` (varint), `connectReason = 13` (varint), `device = 18` (varint), `devicePairingData = 19` (pesan), `pull = 33` (bool), `lidDbMigrated = 41` (bool). Di dalam `userAgent`: `platform = 1`, `appVersion = 2`, `mcc = 3`, `mnc = 4`, `osVersion = 5`, `manufacturer = 6`, `device = 7`, `osBuildNumber = 8`, `phoneId = 9`, `releaseChannel = 10`, `localeLanguageIso6391 = 11`, `localeCountryIso31661Alpha2 = 12`. Semantik komposisi: identitas terdaftar → payload login (`passive`/`pull` true, `username` + `device` dari id identitas, `lidDbMigrated` false, tanpa data pairing); identitas belum terdaftar → payload registrasi (`passive`/`pull` false) dengan `devicePairingData`: `eRegid = 1` (big-endian 4 byte dari registrationId), `eKeytype = 2` (satu byte 0x05), `eIdent = 3` (kunci publik identitas bertanda tangan), `eSkeyId = 4` (big-endian 3 byte dari id signed pre-key), `eSkeyVal = 5`, `eSkeySig = 6`, `buildHash = 7` (MD5 dari string versi aplikasi "mayor.minor.patch"), `deviceProps = 8` (`os = 1`, `version = 2`, `platformType = 3`, `requireFullSync = 4`, `historySyncConfig = 5`). Default wire: `connectType = 1` (WIFI_UNKNOWN), `connectReason = 1` (USER_ACTIVATED), `userAgent.platform = 14` (WEB), `releaseChannel = 0`, `mcc`/`mnc` = `'000'`, `osVersion`/`osBuildNumber` = `'0.1'`, `device` = `'Desktop'`, locale `en`/kode negara dari opsi. Versi aplikasi (`userAgent.appVersion`) di-resolve saat connect dari sumber versi publik (auto-catch: fetch → ingatan monoton → lantai terbundel), kecuali di-pin eksplisit oleh host. Otoritas kesegaran adalah `client_revision` yang dilayani WA Web sendiri di `sw.js` (dicoba PERTAMA); sumber kedua adalah baris versi yang di-pin di berkas Defaults referensi. Lantai terbundel adalah `[2,3000,1056665813]` — versi yang terbukti baik untuk pairing per 1 Des 2026; pin lama `[2,3000,1043857760]` sudah ditolak server sebagai terlalu tua (405) dan tidak lagi dipakai sebagai lantai.
 
 ## 7. Sertifikat server dan verifikasi
 
@@ -125,5 +125,5 @@ Sesudah langkah 3 selesai:
 ## Hutang verifikasi
 
 - Nomor field `issuerSerial` (= 6 menurut catatan Fase 0) pada `Details` sertifikat adalah hutang verifikasi Fase 2 terhadap observasi bundle dan sertifikat live.
-- Susunan lengkap `ClientPayload` — field selain `username`, `passive`, `userAgent`, dan `webInfo` yang sudah tercatat, termasuk nomor field dan kewajiban masing-masing — adalah hutang verifikasi Fase 2 terhadap bundle WA Web yang ter-pin.
+- ~~Susunan lengkap `ClientPayload`~~ — LUNAS (HB-715, 1 Des 2026): susunan lengkap terverifikasi terhadap skema wire yang ter-pin dan tercatat di Bagian 6 Langkah 3; encoder/decoder di `src/kernel/session/proto.ts` dan komposer di `src/client/payload.ts` mengikuti susunan itu, dibuktikan vektor byte emas terhadap skema acuan.
 - Apakah pemeriksaan masa berlaku sertifikat diterapkan server secara simetris terhadap sertifikat klien pada varian jabat tangan lain di luar XX adalah hutang verifikasi Fase 2; v3 hanya menetapkan alur XX.

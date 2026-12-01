@@ -97,4 +97,13 @@ export interface ReviewAndPayBuildResult {
 export declare const buildReviewAndPayMessage: (input: ReviewAndPayInput) => ReviewAndPayBuildResult;
 /** Build and deliver a review_and_pay message through an injected sender port. */
 export declare const sendReviewAndPay: (sender: NativeFlowSender, chatJid: string, input: ReviewAndPayInput) => Promise<unknown>;
+/** True when the content is a legacy shape the send path converts to a native-flow card. */
+export declare const isLegacyInteractiveContent: (content: ContentInput) => boolean;
+/**
+ * Convert a legacy buttons/list content value to the equivalent
+ * native-flow interactive card. Any other kind passes through
+ * unchanged (the same reference), so the send path can call this
+ * unconditionally on the content it is about to build.
+ */
+export declare const convertLegacyInteractive: (content: ContentInput) => ContentInput;
 //# sourceMappingURL=native-flow.d.ts.map

@@ -8,7 +8,7 @@
 // the shared handshake cipher key, and one handshake counter — exactly
 // the moving parts the XX pattern defines, nothing more.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.NoiseResponder = exports.NoiseInitiator = exports.verifyCertChain = exports.TransportCipher = exports.FrameReassembler = exports.frameMessage = exports.buildStreamIntro = exports.MAX_FRAME_SIZE = exports.PINNED_CERT_ROOT = exports.STREAM_HEADER = void 0;
+exports.NoiseResponder = exports.NoiseInitiator = exports.verifyCertChain = exports.TransportCipher = exports.FrameReassembler = exports.frameMessage = exports.buildStreamIntro = exports.DEFAULT_PARTIAL_FRAME_TIMEOUT_MS = exports.MAX_FRAME_SIZE = exports.PINNED_CERT_ROOT = exports.STREAM_HEADER = void 0;
 const errors_js_1 = require("../errors.js");
 const crypto_js_1 = require("./crypto.js");
 const proto_js_1 = require("./proto.js");
@@ -25,6 +25,31 @@ exports.PINNED_CERT_ROOT = {
 /** Largest frame payload accepted on the receive path. */
 exports.MAX_FRAME_SIZE = 10 * 1024 * 1024;
 const MAX_WIRE_LENGTH = 0xffffff;
+/** Largest delay a platform timer accepts without overflowing to ~1ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * Default budget for one frame to finish reassembling once its first
+ * bytes have arrived. Without a bound, a peer that sends part of a
+ * frame and then only keepalive traffic leaves the partial frame
+ * buffered forever and the session wedged open with no error and no
+ * progress (HB-527 add.1). The deadline is anchored at the first
+ * partial byte: later chunks of the same frame do not extend it, so a
+ * drip-feed cannot evade expiry.
+ */
+exports.DEFAULT_PARTIAL_FRAME_TIMEOUT_MS = 30_000;
+const sanitizePartialFrameTimeoutMs = (value) => {
+    if (value === undefined) {
+        return exports.DEFAULT_PARTIAL_FRAME_TIMEOUT_MS;
+    }
+    // Host-supplied, so sanitized at this boundary: a non-finite or
+    // negative value degrades to the default, an explicit 0 disables
+    // the deadline, and anything positive is clamped to the timer
+    // range so it cannot overflow into an immediate expiry.
+    if (!Number.isFinite(value) || value < 0) {
+        return exports.DEFAULT_PARTIAL_FRAME_TIMEOUT_MS;
+    }
+    return Math.min(Math.round(value), MAX_TIMER_MS);
+};
 /** Build the stream intro: the plain header, or the routed variant when routing info exists. */
 const buildStreamIntro = (routingInfo) => {
     if (!routingInfo || routingInfo.length === 0) {
@@ -90,7 +115,25 @@ class FrameReassembler {
     scratchStart = 0;
     scratchLength = 0;
     buffered = 0;
+    partialTimeoutMs;
+    onPartialFrameTimeout;
+    partialTimer;
+    expiredError;
+    disposed = false;
+    constructor(options = {}) {
+        this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs);
+        this.onPartialFrameTimeout = options.onPartialFrameTimeout;
+    }
     push(chunk) {
+        // An expiry that fired with no callback registered surfaces
+        // here, once, as the same structured error the callback would
+        // have received; the buffer was already dropped at expiry, so
+        // the pushes after this one start from a clean stream.
+        if (this.expiredError) {
+            const error = this.expiredError;
+            this.expiredError = undefined;
+            throw error;
+        }
         // A non-byte chunk from a JS host must fail structured: reading
         // `.length` off null throws a raw TypeError, and a string would be
         // silently treated as zero bytes and drop wire data.
@@ -129,17 +172,77 @@ class FrameReassembler {
             this.drop(3);
             frames.push(this.take(size));
         }
+        this.updatePartialDeadline(frames.length > 0);
         return frames;
     }
     get bufferedBytes() {
         return this.buffered;
     }
+    /** Whether the partial-frame deadline timer is currently armed (lifecycle assertions in tests). */
+    get partialTimeoutPending() {
+        return this.partialTimer !== undefined;
+    }
     reset() {
+        this.clearPartialTimer();
         this.segments = [];
         this.headOffset = 0;
         this.scratchStart = 0;
         this.scratchLength = 0;
         this.buffered = 0;
+    }
+    /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+    dispose() {
+        this.disposed = true;
+        this.clearPartialTimer();
+    }
+    /**
+     * Maintain the reassembly deadline after a push: no buffered bytes
+     * means no deadline; bytes left over after a completed frame are a
+     * NEW partial frame and start a fresh deadline; bytes of a frame
+     * already under deadline keep the original one.
+     */
+    updatePartialDeadline(frameCompleted) {
+        if (this.buffered === 0) {
+            this.clearPartialTimer();
+            return;
+        }
+        if (frameCompleted) {
+            this.clearPartialTimer();
+        }
+        if (this.partialTimer === undefined && !this.disposed && this.partialTimeoutMs > 0) {
+            this.partialTimer = setTimeout(() => {
+                this.partialTimer = undefined;
+                this.expirePartialFrame();
+            }, this.partialTimeoutMs);
+            this.partialTimer.unref?.();
+        }
+    }
+    clearPartialTimer() {
+        if (this.partialTimer !== undefined) {
+            clearTimeout(this.partialTimer);
+            this.partialTimer = undefined;
+        }
+    }
+    /** Drop a partial frame that outlived its deadline and report it as a fatal session error. */
+    expirePartialFrame() {
+        if (this.buffered === 0 || this.disposed) {
+            return;
+        }
+        this.reset();
+        const error = new errors_js_1.SessionError('frame-reassembly-timeout', `incoming frame was still incomplete after ${this.partialTimeoutMs}ms; the partial frame was dropped`, { fatal: true });
+        if (this.onPartialFrameTimeout) {
+            try {
+                this.onPartialFrameTimeout(error);
+            }
+            catch {
+                // The timeout callback must not take the process down as
+                // an uncaught exception from a timer; the owner surfaces
+                // the failure through its own error channel.
+            }
+        }
+        else {
+            this.expiredError = error;
+        }
     }
     /** Append one arrival, preserving byte order across the segment list and the scratch tail. */
     absorb(chunk) {

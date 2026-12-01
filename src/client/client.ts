@@ -12,6 +12,8 @@
 // spec/catalog-fragments/p2-pairing.md (see PairingCodeManager), with
 // the sub-shapes the record does not cover marked PARTIAL there.
 
+import { randomBytes } from 'node:crypto'
+
 import { TypedBus } from '../bus/bus.js'
 import { IdentityMap } from '../identity/identity.js'
 import { decodeNode, encodeNode, type BinaryNode } from '../kernel/codec/index.js'
@@ -29,6 +31,7 @@ import { generateX25519KeyPair } from '../kernel/session/crypto.js'
 import {
 	FrameReassembler,
 	NoiseInitiator,
+	STREAM_HEADER,
 	buildStreamIntro,
 	frameMessage,
 	type TransportCipher
@@ -43,9 +46,12 @@ import {
 } from '../kernel/transport/transport.js'
 import { WsTransport } from '../kernel/transport/ws-transport.js'
 import { EngineSignalProvider, type SignalProvider } from '../signal/index.js'
+import { requireIqResult } from '../services/iq.js'
 import type { OwnPreKeyBundle } from '../signal/provider.js'
 import { BoundedMap } from '../store/bounded-map.js'
-import { composeClientPayload, type ClientPayloadOptions } from './payload.js'
+import type { FetchLatestVersion } from '../services/version-store.js'
+import { composeClientPayload, type ClientPayloadOptions, type RegistrationMaterial } from './payload.js'
+import { BUNDLED_WA_VERSION, createConnectVersionResolver, type ConnectVersionResolver } from './wa-version.js'
 
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed'
 
@@ -183,13 +189,34 @@ export interface ClientOptions {
 	transportFactory?: (url: string) => Transport
 	routingInfo?: Uint8Array
 	payloadOptions?: ClientPayloadOptions
+	/**
+	 * Fetch port for the latest wire application version, consulted at
+	 * connect time when payloadOptions.appVersion is not pinned
+	 * (auto-catch, HB-715 addendum). The default port reads the public
+	 * version source over HTTPS with a bounded timeout; tests inject a
+	 * stub so the suite stays offline. Resolution is monotonic and can
+	 * never fail the connect: failures degrade to the remembered or
+	 * bundled floor version.
+	 */
+	fetchLatestVersion?: FetchLatestVersion
 	/** Which challenge channel to enter after the handshake when unregistered. Default 'scan'. */
 	pairingMode?: 'scan' | 'code'
 	/** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
 	pairingCodeTimeoutMs?: number
 	connectTimeoutMs?: number
+	/** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value; default 10000. */
+	credsLoadTimeoutMs?: number
 	/** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
 	keepAliveIntervalMs?: number
+	/**
+	 * Deadline for an incomplete inbound frame (HB-527 add.1): a
+	 * partial frame that never completes is dropped and the session
+	 * torn down once this elapses. Sanitized to a positive finite
+	 * value clamped to the 32-bit timer range; undefined selects the
+	 * 30 s default; 0 disables the deadline. Passed through to the
+	 * frame reassembler.
+	 */
+	partialFrameTimeoutMs?: number
 	/** Signed pre-key rotation period. Undefined selects the 24h default; 0 disables rotation; positive values are clamped to the 32-bit timer range. */
 	signedPreKeyRotationMs?: number
 	/** Delay before a scheduled prewarm job starts its connect attempt. Default 0; invalid or negative values degrade to 0; positive values are clamped to the 32-bit timer range. The delay is what makes a not-yet-started job replaceable (spec resource-budget.md, Prewarm row). */
@@ -288,6 +315,7 @@ const PENDING_QUERY_LIMIT = 1000
 const DEFAULT_QUERY_TIMEOUT_MS = 10_000
 const MAX_QUERY_TIMEOUT_MS = 120_000
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000
+const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000
 const EARLY_FRAME_LIMIT = 64
 /** Server JID the pre-key iq namespace is addressed to (wire fact, same value the codec token table carries). */
 const SERVER_JID = 's.whatsapp.net'
@@ -354,6 +382,12 @@ interface PendingQuery {
 	resolve: (node: BinaryNode) => void
 	reject: (error: Error) => void
 	timer: ReturnType<typeof setTimeout>
+	/** Addressee the query was sent to; a response carrying a different `from` never settles this query (HB-650). */
+	to?: string
+	/** Namespace the query was issued in; a response carrying a different `xmlns` never settles this query (HB-650). */
+	xmlns?: string
+	/** Stanza type the query was issued with ('get' | 'set'); a response carrying the OTHER query type never settles this query (HB-650). */
+	queryType?: string
 }
 
 const sanitizeFlushTimeout = (value: number | undefined): number => {
@@ -362,6 +396,23 @@ const sanitizeFlushTimeout = (value: number | undefined): number => {
 	}
 
 	return Math.min(30_000, Math.max(0, Math.round(value)))
+}
+
+/**
+ * The reassembler deadline (HB-527 add.1): undefined keeps the 30 s
+ * default, an explicit 0 disables the deadline, anything else is a
+ * positive finite value clamped to the 32-bit timer range.
+ */
+const sanitizePartialFrameTimeoutMs = (value: number | undefined): number | undefined => {
+	if (value === undefined || !Number.isFinite(value)) {
+		return undefined
+	}
+
+	if (value <= 0) {
+		return 0
+	}
+
+	return Math.min(Math.round(value), MAX_TIMER_MS)
 }
 
 const sanitizePositiveMs = (value: number | undefined): number | undefined => {
@@ -385,8 +436,12 @@ class ClientFacade implements Client, SessionPort {
 	private readonly transportFactory: (url: string) => Transport
 	private readonly routingInfo: Uint8Array | undefined
 	private readonly payloadOptions: ClientPayloadOptions
+	private readonly versionResolver: ConnectVersionResolver
+	private versionResolution: Promise<ClientPayloadOptions> | undefined
 	private pairingMode: 'scan' | 'code'
 	private readonly connectTimeoutMs: number | undefined
+	private readonly partialFrameTimeoutMs: number | undefined
+	private readonly credsLoadTimeoutMs: number
 	private readonly keepAliveIntervalMs: number
 	private readonly signedPreKeyRotationMs: number
 	private readonly prewarmDelayMs: number
@@ -422,7 +477,7 @@ class ClientFacade implements Client, SessionPort {
 	private transport: Transport | undefined
 	private transportOffs: (() => void)[] = []
 	private cipher: TransportCipher | undefined
-	private reassembler = new FrameReassembler()
+	private reassembler = this.createReassembler()
 	private earlyFrames: Uint8Array[] = []
 	private frameWaiter: { resolve: (frame: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | undefined
 	private currentCreds: Credentials | undefined
@@ -463,7 +518,8 @@ class ClientFacade implements Client, SessionPort {
 	// close event that never arrives cannot poison the next transport.
 	private failureClose = false
 	private connectInFlight: Promise<void> | undefined
-	private querySeq = 0
+	/** A signed pre-key rotation minted a new key while the transport was down: the key is stored locally but was never published, so the next replenishment pass must upload even when the server count looks sufficient (HB-705). */
+	private unpublishedSignedRotation = false
 
 	constructor(options: ClientOptions) {
 		if (!options || typeof options.url !== 'string' || options.url.length === 0) {
@@ -484,8 +540,13 @@ class ClientFacade implements Client, SessionPort {
 				}))
 		this.routingInfo = options.routingInfo
 		this.payloadOptions = options.payloadOptions ?? {}
+		this.versionResolver = createConnectVersionResolver(
+			options.fetchLatestVersion !== undefined ? { fetchLatest: options.fetchLatestVersion } : {}
+		)
 		this.pairingMode = options.pairingMode ?? 'scan'
 		this.connectTimeoutMs = sanitizePositiveMs(options.connectTimeoutMs)
+		this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs)
+		this.credsLoadTimeoutMs = sanitizePositiveMs(options.credsLoadTimeoutMs) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS
 		this.keepAliveIntervalMs = sanitizeKeepAliveMs(options.keepAliveIntervalMs)
 		this.signedPreKeyRotationMs = sanitizeRotationMs(options.signedPreKeyRotationMs)
 		this.prewarmDelayMs = sanitizePrewarmDelayMs(options.prewarmDelayMs)
@@ -517,7 +578,11 @@ class ClientFacade implements Client, SessionPort {
 					this.machine.state === 'registered' ||
 					(this.currentCreds !== undefined && this.currentCreds.me !== undefined && !hasProvisionalPairingMarkers(this.currentCreds))
 			},
-			timeoutMs: this.pairingCodeTimeoutMs
+			timeoutMs: this.pairingCodeTimeoutMs,
+			// One credential-store budget for the pairing path
+			// (HB-685 P3): the manager's save race shares the
+			// connect path's store timeout.
+			saveTimeoutMs: this.credsLoadTimeoutMs
 		})
 		// The companion handler lives on the stanza route: notifications
 		// carrying a link_code_companion_reg node (and bare such nodes)
@@ -635,7 +700,13 @@ class ClientFacade implements Client, SessionPort {
 		// at all and a generated one takes its place — registering the
 		// empty id would strand the query until its timeout.
 		const suppliedId = node.attrs?.id
-		const id = typeof suppliedId === 'string' && suppliedId.length > 0 ? suppliedId : `v3q-${++this.querySeq}`
+		// Generated ids are unguessable (HB-650): a sequential id
+		// would let any stanza injector forge a response for a query
+		// it never saw. The duplicate gate below still applies to the
+		// generated value, and routeNode binds the response to the
+		// registered to/xmlns/type on top of the id.
+		const id =
+			typeof suppliedId === 'string' && suppliedId.length > 0 ? suppliedId : `v3q-${randomBytes(9).toString('hex')}`
 		if (this.pendingIds.has(id)) {
 			return Promise.reject(new SessionError('duplicate-query-id', `a query with id "${id}" is already pending`, { id }))
 		}
@@ -646,7 +717,17 @@ class ClientFacade implements Client, SessionPort {
 				this.dropPending(id)
 				reject(new SessionError('query-timeout', `query "${id}" received no response within ${timeout}ms`, { id, timeoutMs: timeout }))
 			}, timeout)
-			this.pending.set(id, { resolve, reject, timer })
+			const to = node.attrs?.to
+			const xmlns = node.attrs?.xmlns
+			const queryType = node.attrs?.type
+			this.pending.set(id, {
+				resolve,
+				reject,
+				timer,
+				...(typeof to === 'string' && to.length > 0 ? { to } : {}),
+				...(typeof xmlns === 'string' && xmlns.length > 0 ? { xmlns } : {}),
+				...(typeof queryType === 'string' && queryType.length > 0 ? { queryType } : {})
+			})
 			this.pendingIds.add(id)
 			try {
 				this.sendNode(outgoing)
@@ -783,6 +864,11 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.ended = true
+		// HB-726: no reassembler timer may outlive the client — a
+		// deadline armed on a partial frame would otherwise fire
+		// during/after shutdown and close a transport that is
+		// already gone (or, on a later reuse, a live one).
+		this.reassembler.dispose()
 		// A still-pending pairing-code request is cancelled with
 		// snapshot rollback as part of shutdown (recorded semantics:
 		// rollback on expiry, cancel, and end).
@@ -922,8 +1008,11 @@ class ClientFacade implements Client, SessionPort {
 		try {
 			// Snapshot through the store boundary: the store contract is
 			// atomic persistence; the 'creds' event below may only fire
-			// after this resolves (spec pairing Bagian 8).
-			await this.credsStore.save(snapshotCredentials(normalized))
+			// after this resolves (spec pairing Bagian 8). The save is
+			// bounded by the same budget as every other credential-store
+			// path (HB-685 add.1): a store that never settles must fail
+			// this completion instead of parking it forever.
+			await this.saveCredsBounded(normalized)
 		} catch (err) {
 			// Write failed after the server accepted: keep the working
 			// snapshot in memory, stay in validating, and let the caller
@@ -965,6 +1054,11 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.transition('reset')
+		// The memoized version resolution must not survive a pairing
+		// reset (HB-721): the next connect re-resolves, so a version
+		// fetched for the failed attempt cannot stay stale for the
+		// fresh window.
+		this.versionResolution = undefined
 		// The timer may have been stopped on exhaustion; a reset must
 		// re-arm it or the next window could never schedule a retry.
 		this.reconnectTimer.reset()
@@ -978,7 +1072,19 @@ class ClientFacade implements Client, SessionPort {
 				const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true })
 				if (this.isOpen) {
 					await this.uploadPreKeyBundle(bundle)
+					this.unpublishedSignedRotation = false
 					this.events.emit('prekeys.upload', { status: 'uploaded', uploaded: bundle.preKeys.length })
+				} else {
+					// The rotation already committed locally — the
+					// provider minted and stored the new signed pre-key
+					// before this branch — but with the transport down
+					// it cannot be published (HB-705). Stay honest:
+					// report the failure on the event channel and mark
+					// the rotation unpublished, so the next
+					// replenishment pass uploads it instead of taking
+					// the 'sufficient' early return past it.
+					this.unpublishedSignedRotation = true
+					this.events.emit('prekeys.upload', { status: 'failed', code: 'session/not-open' })
 				}
 			} catch (err) {
 				// Rotation is maintenance, not a caller-critical operation:
@@ -1039,13 +1145,19 @@ class ClientFacade implements Client, SessionPort {
 			// signed pre-key exists and reports whether it changed.
 			const initial = await this.signal.ownPreKeyBundle({ oneTimeCount: 0 })
 			const serverCount = await this.queryServerPreKeyCount()
-			if (serverCount !== undefined && serverCount >= PREKEY_SUFFICIENT_COUNT && !initial.signedPreKeyChanged) {
+			if (
+				serverCount !== undefined &&
+				serverCount >= PREKEY_SUFFICIENT_COUNT &&
+				!initial.signedPreKeyChanged &&
+				!this.unpublishedSignedRotation
+			) {
 				this.events.emit('prekeys.upload', { status: 'sufficient', serverCount })
 				return
 			}
 
 			const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT })
 			await this.uploadPreKeyBundle(bundle)
+			this.unpublishedSignedRotation = false
 			this.events.emit('prekeys.upload', {
 				status: 'uploaded',
 				uploaded: bundle.preKeys.length,
@@ -1122,7 +1234,14 @@ class ClientFacade implements Client, SessionPort {
 				}
 			]
 		}
-		await this.query(node)
+		// An iq error reply is a refusal, not a publication (HB-520
+		// add. 1): query() resolves any stanza with a matching id, so
+		// the result passes the same requireIqResult gate the domain
+		// services use — a rejected upload surfaces as 'iq/error' and
+		// the callers report 'prekeys.upload' failed, never a
+		// fabricated 'uploaded'.
+		const reply = await this.query(node)
+		requireIqResult(reply, 'prekey-upload')
 	}
 
 	private startSignedPreKeyRotation(): void {
@@ -1222,6 +1341,15 @@ class ClientFacade implements Client, SessionPort {
 		let preAttempt = true
 		try {
 			await this.loadCredsOnce()
+			if (this.ended) {
+				// end() finished while the store load was in flight
+				// (HB-690 add. 2): the machine is already closed, so
+				// announcing 'connecting' now would contradict the
+				// terminal state on a dead client. Mirror of the
+				// post-transport check below.
+				throw new SessionError('client-closed', 'the client was closed while credentials were loading')
+			}
+
 			this.events.emit('connection', { state: fromTimer ? 'reconnecting' : 'connecting' })
 			this.moveToConnecting()
 			preAttempt = false
@@ -1229,7 +1357,12 @@ class ClientFacade implements Client, SessionPort {
 			const transport = this.transportFactory(this.url)
 			this.transport = transport
 			this.failureClose = false
-			this.reassembler = new FrameReassembler()
+			// HB-726: the old reassembler owns a deadline timer that
+			// must not outlive it — replacing it without disposing
+			// lets the stale timer fire later and close this fresh,
+			// healthy transport. Dispose is idempotent.
+			this.reassembler.dispose()
+			this.reassembler = this.createReassembler()
 			this.earlyFrames = []
 			this.transportOffs = [
 				transport.onData((data) => this.onTransportData(data)),
@@ -1255,6 +1388,17 @@ class ClientFacade implements Client, SessionPort {
 			}
 
 			await this.runHandshake(transport)
+			if (this.ended) {
+				// end() ran while the handshake was in flight — parked
+				// in its async dispose phase, or called from a stanza
+				// handler during early-frame processing (HB-690 +
+				// add. 1): the session must not be marked open, no
+				// 'open' event may fire, and connect() must not
+				// resolve on a client the host already closed. Mirror
+				// of the post-transport check above.
+				throw new SessionError('client-closed', 'the client was closed while the handshake was running')
+			}
+
 			this.isOpen = true
 			this.reconnectTimer.reset()
 
@@ -1362,7 +1506,7 @@ class ClientFacade implements Client, SessionPort {
 			return
 		}
 
-		const stored = await this.credsStore.load()
+		const stored = await this.withStoreTimeout('load', this.credsStore.load())
 		if (stored) {
 			// Store output passes the same single normalization point as
 			// every other creds source (invariant B): a corrupt load is a
@@ -1397,9 +1541,79 @@ class ClientFacade implements Client, SessionPort {
 			return
 		}
 
-		const snapshot = await store.loadPairingWindow()
+		const snapshot = await this.withStoreTimeout('loadPairingWindow', store.loadPairingWindow())
 		if (snapshot) {
 			this.machine.restoreAttemptWindow(snapshot)
+		}
+	}
+
+	/**
+	 * Race one credential-store save against the configured store
+	 * timeout (HB-685 add.1): the same budget the pairing-code path
+	 * races through its saveCredsBounded (the manager is wired with
+	 * saveTimeoutMs = credsLoadTimeoutMs). A host store that never
+	 * settles must fail the save with a structured error instead of
+	 * parking its caller forever. The timer is owned here and always
+	 * cleared; the losing store promise keeps the race's handlers, so
+	 * a late settlement can never surface as an orphan rejection.
+	 */
+	private async saveCredsBounded(creds: Credentials): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			await Promise.race([
+				this.credsStore.save(snapshotCredentials(creds)),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(
+							new SessionError(
+								'creds-save-timeout',
+								`the credential store did not answer "save" within ${this.credsLoadTimeoutMs}ms`,
+								{ operation: 'save', timeoutMs: this.credsLoadTimeoutMs }
+							)
+						)
+					}, this.credsLoadTimeoutMs)
+					timer.unref?.()
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
+	}
+
+	/**
+	 * Race one credential-store read against the configured load
+	 * timeout (HB-685): a host store that never settles (locked file,
+	 * wedged network store) must fail the connect attempt with a
+	 * structured error — feeding the ordinary attempt-budget path —
+	 * instead of parking connect() forever with no event, no
+	 * rejection and no reconnect. The timer is owned here and always
+	 * cleared; the losing store promise keeps the race's handlers, so
+	 * a late settlement can never surface as an orphan rejection.
+	 */
+	private async withStoreTimeout<T>(operation: string, read: Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				read,
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(
+							new SessionError(
+								'creds-load-timeout',
+								`the credential store did not answer "${operation}" within ${this.credsLoadTimeoutMs}ms`,
+								{ operation, timeoutMs: this.credsLoadTimeoutMs }
+							)
+						)
+					}, this.credsLoadTimeoutMs)
+					timer.unref?.()
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
 		}
 	}
 
@@ -1416,7 +1630,25 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const snapshot = this.machine.snapshotAttemptWindow()
-		void store.savePairingWindow(snapshot).catch(() => {
+		let write: Promise<void>
+		try {
+			write = store.savePairingWindow(snapshot)
+		} catch {
+			// A store whose savePairingWindow throws SYNCHRONOUSLY must
+			// degrade exactly like an async rejection (HB-701): the
+			// .catch() below only sees rejections, so without this
+			// guard the raw throw escaped transition() after the
+			// machine had already dispatched — breaking completePairing,
+			// resetPairing and the post-handshake path while their
+			// state changes stood.
+			return
+		}
+
+		if (!write || typeof write.catch !== 'function') {
+			return
+		}
+
+		void write.catch(() => {
 			// A store that cannot persist the window degrades the budget
 			// to in-memory for this process; the transition stands.
 		})
@@ -1486,17 +1718,61 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
+	/**
+	 * The payload options for the next handshake: the caller's options
+	 * with the wire application version resolved (auto-catch, HB-715
+	 * addendum). A host pin in payloadOptions.appVersion wins and skips
+	 * resolution entirely. Resolution is cached per client instance
+	 * and can never throw: the resolver degrades to the bundled floor.
+	 */
+	private resolvePayloadOptions(): Promise<ClientPayloadOptions> {
+		if (this.payloadOptions.appVersion !== undefined) {
+			return Promise.resolve(this.payloadOptions)
+		}
+
+		this.versionResolution ??= this.versionResolver.resolve().then((version) => ({
+			...this.payloadOptions,
+			appVersion: {
+				primary: version[0] ?? BUNDLED_WA_VERSION[0] ?? 0,
+				secondary: version[1] ?? BUNDLED_WA_VERSION[1] ?? 0,
+				tertiary: version[2] ?? BUNDLED_WA_VERSION[2] ?? 0
+			}
+		}))
+		return this.versionResolution
+	}
+
 	private async runHandshake(transport: Transport): Promise<void> {
 		const creds = this.currentCreds
 		if (!creds) {
 			throw new SessionError('no-credentials', 'credentials were not loaded before the handshake')
 		}
 
+		const payloadOptions = await this.resolvePayloadOptions()
+		let registration: RegistrationMaterial | undefined
+		if (!creds.me) {
+			// A registration payload carries the device pairing data,
+			// built from the account's current signed pre-key (HB-715).
+			// Without the bundle there is no valid registration payload,
+			// so a provider failure here fails the handshake loudly.
+			const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: 0 })
+			registration = {
+				signedPreKey: {
+					keyId: bundle.signedPreKey.keyId,
+					publicKey: bundle.signedPreKey.keyPair.publicKey,
+					signature: bundle.signedPreKey.signature
+				}
+			}
+		}
+
 		const intro = buildStreamIntro(this.routingInfo)
 		const initiator = new NoiseInitiator({
 			identity: creds.noiseKey,
-			prologue: intro,
-			clientPayload: composeClientPayload(creds, this.payloadOptions),
+			// The authenticated prologue is ALWAYS the bare 4-byte stream
+			// header (HB-716): the routing prefix is wire framing only and
+			// never enters the handshake hash. Authenticating the routed
+			// intro instead made every routed handshake fail its MAC.
+			prologue: STREAM_HEADER,
+			clientPayload: composeClientPayload(creds, payloadOptions, registration),
 			...(this.certRootPublicKey !== undefined ? { certRootPublicKey: this.certRootPublicKey } : {}),
 			...(this.certRootSerial !== undefined ? { certRootSerial: this.certRootSerial } : {}),
 			...(this.certNowSeconds !== undefined ? { certNowSeconds: this.certNowSeconds } : {})
@@ -1544,6 +1820,18 @@ class ClientFacade implements Client, SessionPort {
 			return Promise.reject(new SessionError('client-closed', 'the client was closed before the handshake'))
 		}
 
+		// A frame that arrived before the waiter was armed is already
+		// the server hello (HB-706): a transport that answers
+		// synchronously inside send() delivers it into earlyFrames
+		// before runHandshake reaches this call, and waiting for a
+		// NEXT frame would park the handshake until its timeout on a
+		// server that answered instantly. Buffered frames are consumed
+		// in arrival order, ahead of any newly arriving frame.
+		const buffered = this.earlyFrames.shift()
+		if (buffered !== undefined) {
+			return Promise.resolve(buffered)
+		}
+
 		const timeoutMs = this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
 		return new Promise<Uint8Array>((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -1563,6 +1851,48 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
+	/**
+	 * The reassembler carries the partial-frame deadline (HB-527
+	 * add.1): its expiry callback lands here so a stream wedged on an
+	 * incomplete frame is torn down even when no further chunk ever
+	 * arrives to push.
+	 */
+	private createReassembler(): FrameReassembler {
+		return new FrameReassembler({
+			onPartialFrameTimeout: (error) => this.onPartialFrameTimeout(error),
+			...(this.partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs: this.partialFrameTimeoutMs } : {})
+		})
+	}
+
+	private onPartialFrameTimeout(error: SessionError): void {
+		// Mirror the fatal framing failure in onTransportData: reject
+		// any waiter, flag a failure close (not a clean shutdown) and
+		// drop the transport so the close path runs the recovery
+		// semantics instead of early-returning as if end() was called.
+		this.rejectFrameWaiter(error)
+		this.failureClose = true
+		const transport = this.transport
+		if (transport) {
+			void transport.close().catch(() => {
+				// the close handler owns the fallout
+			})
+		}
+	}
+
+	/**
+	 * Tell the transport whether a partial frame is pending so its own
+	 * stall deadline (which pongs cannot mask) tracks the reassembler.
+	 * Transports without the hook (test doubles, future transports)
+	 * are simply skipped — the reassembler deadline above still
+	 * bounds the wedge on its own.
+	 */
+	private syncPartialFrameSignal(): void {
+		const candidate = this.transport as unknown as { notePartialFramePending?: unknown } | undefined
+		if (candidate && typeof candidate.notePartialFramePending === 'function') {
+			candidate.notePartialFramePending(this.reassembler.partialTimeoutPending)
+		}
+	}
+
 	private onTransportData(data: Uint8Array): void {
 		let frames: Uint8Array[]
 		try {
@@ -1576,6 +1906,7 @@ class ClientFacade implements Client, SessionPort {
 			// recovery semantics instead of early-returning as if the
 			// host had called end() (HB-525).
 			this.reassembler.reset()
+			this.syncPartialFrameSignal()
 			this.failureClose = true
 			const transport = this.transport
 			if (transport) {
@@ -1586,6 +1917,8 @@ class ClientFacade implements Client, SessionPort {
 
 			return
 		}
+
+		this.syncPartialFrameSignal()
 
 		for (const frame of frames) {
 			if (!this.cipher) {
@@ -1641,13 +1974,51 @@ class ClientFacade implements Client, SessionPort {
 			const id = node.attrs?.id
 			if (id && this.pendingIds.has(id)) {
 				const entry = this.pending.get(id)
-				this.dropPending(id)
-				if (entry) {
+				// HB-650 / SCAN-I2: an id match alone does not bind a
+				// response to its query — the pending table lives here
+				// (services/iq.ts keeps none), so the binding lives here
+				// too. The registration stores the query's addressee,
+				// namespace and stanza type, and a stanza settles the
+				// query only when every attribute it carries agrees:
+				// a different `from` than the query's `to`, a different
+				// `xmlns` than the query's, or a stanza type that is
+				// neither a response type ('result' | 'error') nor the
+				// query's own type (the echo shape the wire rigs use)
+				// all disqualify it, however well it guesses the id.
+				// A disqualified stanza falls through to the stanza
+				// handlers like any unowned stanza, and the query stays
+				// pending for its real response (or its timeout).
+				const from = node.attrs?.from
+				const fromBound =
+					!entry || entry.to === undefined || typeof from !== 'string' || from.length === 0 || from === entry.to
+				const respXmlns = node.attrs?.xmlns
+				const xmlnsBound =
+					!entry ||
+					entry.xmlns === undefined ||
+					typeof respXmlns !== 'string' ||
+					respXmlns.length === 0 ||
+					respXmlns === entry.xmlns
+				const respType = node.attrs?.type
+				const typeBound =
+					!entry ||
+					entry.queryType === undefined ||
+					typeof respType !== 'string' ||
+					respType.length === 0 ||
+					respType === 'result' ||
+					respType === 'error' ||
+					respType === entry.queryType
+				const bound = fromBound && xmlnsBound && typeBound
+				if (entry && bound) {
+					this.dropPending(id)
 					clearTimeout(entry.timer)
 					entry.resolve(node)
 					return
 				}
 
+				if (entry) {
+					// Binding mismatch: not this query's response.
+					// Fall through to the stanza handlers below.
+				}
 				// No live entry behind a gated id: the id is stale (its
 				// query was evicted or otherwise dropped). Fall through
 				// to the stanza handlers instead of swallowing the
@@ -1678,7 +2049,18 @@ class ClientFacade implements Client, SessionPort {
 		const unexpected = info.unexpected || failureClose
 		this.isOpen = false
 		this.cipher = undefined
+		const released = this.transport
 		this.detachTransport()
+		if (released) {
+			// The client builds a fresh transport per attempt through
+			// the factory, so a released transport is never reused —
+			// but without a dispose it stays alive on its own timers
+			// (a transport-level reconnect would reopen a socket no
+			// handler listens to: one ghost per drop, HB-692). Dispose
+			// is idempotent, so this is safe alongside the dispose
+			// calls in end() and cleanupFailedAttempt().
+			released.dispose()
+		}
 		this.rejectFrameWaiter(new SessionError('transport-closed', 'the transport closed during the handshake'))
 		this.events.emit('close', {
 			unexpected,

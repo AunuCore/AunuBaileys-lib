@@ -74,6 +74,7 @@ export interface AppVersionData {
     secondary: number;
     tertiary: number;
     quaternary?: number;
+    quinary?: number;
 }
 export interface UserAgentData {
     platform?: number;
@@ -84,14 +85,56 @@ export interface UserAgentData {
     manufacturer?: string;
     device?: string;
     osBuildNumber?: string;
+    phoneId?: string;
+    releaseChannel?: number;
+    localeLanguageIso6391?: string;
+    localeCountryIso31661Alpha2?: string;
+}
+export interface WebInfoData {
+    webSubPlatform?: number;
+}
+export interface HistorySyncConfigData {
+    storageQuotaMb?: number;
+    inlineInitialPayloadInE2EeMsg?: boolean;
+    supportCallLogHistory?: boolean;
+    supportBotUserAgentChatHistory?: boolean;
+    supportCagReactionsAndPolls?: boolean;
+    supportBizHostedMsg?: boolean;
+    supportRecentSyncChunkMessageCountTuning?: boolean;
+    supportHostedGroupMsg?: boolean;
+    supportFbidBotChatHistory?: boolean;
+    supportMessageAssociation?: boolean;
+    supportGroupHistory?: boolean;
+}
+export interface DevicePropsData {
+    os?: string;
+    version?: AppVersionData;
+    platformType?: number;
+    requireFullSync?: boolean;
+    historySyncConfig?: HistorySyncConfigData;
+}
+export interface DevicePairingRegistrationData {
+    eRegid: Uint8Array;
+    eKeytype: Uint8Array;
+    eIdent: Uint8Array;
+    eSkeyId: Uint8Array;
+    eSkeyVal: Uint8Array;
+    eSkeySig: Uint8Array;
+    buildHash: Uint8Array;
+    deviceProps: DevicePropsData;
 }
 export interface ClientPayloadData {
     username?: number;
     passive?: boolean;
     userAgent?: UserAgentData;
-    webInfo?: {
-        webSubPlatform?: number;
-    };
+    webInfo?: WebInfoData;
+    pushName?: string;
+    connectType?: number;
+    connectReason?: number;
+    device?: number;
+    devicePairingData?: DevicePairingRegistrationData;
+    pull?: boolean;
+    lidDbMigrated?: boolean;
 }
 export declare const encodeClientPayload: (payload: ClientPayloadData) => Uint8Array;
 export declare const decodeClientPayload: (data: Uint8Array) => ClientPayloadData;

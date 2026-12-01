@@ -155,22 +155,6 @@ class EngineStorageAdapter {
      * practice.
      */
     pendingPeerIdentities = new Map();
-    /**
-     * Device of the peer the provider is currently running an engine
-     * operation for (HB-612/HB-618). The engine's trust check receives
-     * only a bare peer name on the outgoing/cipher paths, so the
-     * provider sets this hint around each engine call and restores it
-     * afterwards; the provider serialises hinted engine calls through
-     * a single chain, so one hint field can never be observed by a
-     * different peer's operation.
-     */
-    deviceHint;
-    /** Set the current operation's device hint; returns the previous one. */
-    setDeviceHint(deviceId) {
-        const previous = this.deviceHint;
-        this.deviceHint = deviceId;
-        return previous;
-    }
     constructor(store, ensureIdentity) {
         this.store = store;
         this.ensureIdentity = ensureIdentity;
@@ -230,6 +214,20 @@ class EngineStorageAdapter {
         await this.store.saveSession(id, JSON.stringify(session.serialize()));
     }
     async isTrustedIdentity(identifier, identityKey) {
+        // Direct calls carry no operation device, so a bare name
+        // defaults to device 1 (canonicalPeerIdentifier). Engine
+        // paths always go through DeviceHintStorageView (HB-719),
+        // which binds the operation's device explicitly.
+        return this.isTrustedIdentityWithHint(identifier, identityKey, undefined);
+    }
+    /**
+     * The trust check bound to one operation's device (HB-719):
+     * the engine asks with a bare peer name, and the device it
+     * belongs to must be supplied by the caller, never read from a
+     * shared mutable field — a concurrent operation for another
+     * device would otherwise clobber the hint mid-flight.
+     */
+    async isTrustedIdentityWithHint(identifier, identityKey, deviceHint) {
         // Trust on first use: the first key seen for a peer is pinned;
         // a different key later is rejected by the engine. The pin is
         // keyed by the canonical identifier so both engine call forms
@@ -237,7 +235,7 @@ class EngineStorageAdapter {
         // key is only STAGED here — the provider commits it once the
         // session operation succeeds (HB-550 facet) — while a staged
         // pin already answers later checks within the same operation.
-        const canonical = canonicalPeerIdentifier(identifier, this.deviceHint);
+        const canonical = canonicalPeerIdentifier(identifier, deviceHint);
         const stored = await this.store.loadPeerIdentity(canonical);
         const known = stored ?? this.pendingPeerIdentities.get(canonical);
         if (known === undefined) {
@@ -281,6 +279,148 @@ class EngineStorageAdapter {
     async getOurIdentity() {
         const { identity } = await this.ensureIdentity();
         return { privKey: Buffer.from(identity.privateKey), pubKey: Buffer.from(identity.publicKey) };
+    }
+}
+/**
+ * A per-operation view of the shared storage adapter (HB-719): the
+ * engine's trust question arrives with a bare peer name, so the
+ * device it belongs to travels WITH the cipher/builder that asks it,
+ * never in one shared mutable field on the adapter. A shared field
+ * lets a concurrent operation for another device clobber the hint in
+ * both directions — a slow predecessor overwrites the successor's
+ * hint before the successor's trust check, and the predecessor's
+ * restore clears the successor's hint mid-flight — so the trust check
+ * consults the wrong device's TOFU pin. Every method delegates to
+ * the shared adapter except the trust check, which is bound to this
+ * operation's device; staged pins still land in the shared adapter's
+ * map, so the provider's commit/discard sites (keyed by the
+ * operation's full address) keep working unchanged. The view is
+ * created fresh per engine call and never escapes the operation.
+ *
+ * The same per-operation view also carries the pkmsg capture sinks
+ * (HB-660 addenda 2 and 3): the engine's atomic pkmsg decrypt stores
+ * the session and then removes the one-time pre-key inside one call,
+ * so a store failure in either step would otherwise surface as a
+ * decrypt failure. The sinks let the provider capture both, return
+ * the plaintext, and drain the writes afterwards.
+ */
+class DeviceHintStorageView {
+    shared;
+    deviceHint;
+    sinks;
+    constructor(shared, deviceHint, sinks) {
+        this.shared = shared;
+        this.deviceHint = deviceHint;
+        this.sinks = sinks;
+    }
+    // Set when a session store failed inside this operation's engine
+    // call (HB-660 addendum 3). While it is set, a one-time pre-key
+    // removal is DEFERRED, not run: the session was not persisted,
+    // so deleting the key would strand the message permanently —
+    // the key is the only way back for a redelivery.
+    storeSessionFailed = false;
+    loadSession(id) {
+        return this.shared.loadSession(id);
+    }
+    async storeSession(id, session) {
+        try {
+            return await this.shared.storeSession(id, session);
+        }
+        catch (err) {
+            // A session-record write that fails INSIDE the engine's
+            // atomic pkmsg decrypt (HB-660 addendum 3) must not fail
+            // the decrypt: the session is never stored and the
+            // one-time pre-key is intact, so a redelivery rebuilds
+            // from the pre-key and recovers — the only harm is the
+            // report. When the cipher's operation registered a
+            // capture sink (pkmsg decrypt only), record the failure
+            // with the exact bytes the engine tried to store and
+            // return success; the provider retries the write and
+            // surfaces it as signal/store-failed. Without a sink
+            // the failure throws exactly as before.
+            if (this.sinks?.onStoreSessionFailed === undefined)
+                throw err;
+            let payload;
+            try {
+                payload = JSON.stringify(session.serialize());
+            }
+            catch {
+                // The record itself cannot be serialised: there is
+                // no faithful retry payload, so do not capture —
+                // the original failure propagates as before.
+                throw err;
+            }
+            this.storeSessionFailed = true;
+            try {
+                this.sinks.onStoreSessionFailed(id, payload, err);
+            }
+            catch {
+                // The sink is the provider's own capture list; it must
+                // never take a won plaintext back.
+            }
+        }
+    }
+    isTrustedIdentity(identifier, identityKey, _direction) {
+        return this.shared.isTrustedIdentityWithHint(identifier, identityKey, this.deviceHint);
+    }
+    loadPreKey(id) {
+        return this.shared.loadPreKey(id);
+    }
+    async removePreKey(id) {
+        if (this.storeSessionFailed) {
+            // The session store failed earlier in this same engine
+            // call (HB-660 addendum 3): the session was NOT
+            // persisted, so deleting the one-time pre-key now would
+            // strand the message permanently — the key is the only
+            // way back for a redelivery. Defer the removal instead:
+            // the provider retries the store first and only removes
+            // the key once the session is durably stored. Report
+            // the deferral when a sink is registered; without one
+            // the removal is still skipped — deleting here could
+            // never be safe while the store is failing.
+            try {
+                this.sinks?.onPreKeyRemovalDeferred?.(id);
+            }
+            catch {
+                // The sink is the provider's own capture list; it must
+                // never take a won plaintext back.
+            }
+            return;
+        }
+        try {
+            return await this.shared.removePreKey(id);
+        }
+        catch (err) {
+            // A one-time pre-key removal that fails AFTER a successful
+            // pkmsg decrypt (HB-660 addendum 2) must not fail the
+            // decrypt: the plaintext is already won and the session
+            // already stored, so throwing here discards the message
+            // and strands it permanently — a byte-identical redelivery
+            // can never decrypt again. When the cipher's operation
+            // registered a capture sink (pkmsg decrypt only), report
+            // the failure there and return success; the provider
+            // retries the removal and surfaces it as
+            // signal/store-failed. Without a sink the failure throws
+            // exactly as before.
+            if (this.sinks?.onRemovePreKeyFailed === undefined)
+                throw err;
+            try {
+                this.sinks.onRemovePreKeyFailed(id, err);
+            }
+            catch {
+                // The sink is the provider's own capture list; it must
+                // never take a won plaintext back.
+            }
+        }
+    }
+    loadSignedPreKey(id) {
+        return this.shared.loadSignedPreKey(id);
+    }
+    getOurRegistrationId() {
+        return this.shared.getOurRegistrationId();
+    }
+    getOurIdentity() {
+        return this.shared.getOurIdentity();
     }
 }
 const encodeBase64 = (bytes) => Buffer.from(bytes).toString('base64');
@@ -425,17 +565,16 @@ class EngineSignalProvider {
      */
     opChains = new Map();
     /**
-     * Serialises engine calls that run under a device hint
-     * (HB-612/HB-618). The per-peer chains above key by address, so
-     * operations for DIFFERENT peers may run concurrently — a single
-     * hint field on the storage adapter would be clobbered between a
-     * peer's hint-set and the engine's trust check. Hinted engine
-     * calls therefore also pass through this one chain, which makes
-     * the hint stable for the whole engine operation that reads it.
-     * The tail never rejects, so one failed operation cannot poison
-     * the next caller's hint window.
+     * Sender-key ids this provider has already replaced per
+     * (group, sender) state key (HB-695). Key ids are random, so a
+     * distribution carrying a retired id can only be a delayed
+     * backlog copy of a chain the sender has abandoned; accepting it
+     * would roll the receiver back off the live chain. Bounded to
+     * the last few ids per state key and to the sender-key state
+     * budget overall. In-memory only: a restart forgets retired ids,
+     * which narrows — but does not eliminate — the protection.
      */
-    hintChain = Promise.resolve();
+    retiredSenderKeyIds = new Map();
     /**
      * Highest one-time pre-key id this provider has minted or observed
      * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -446,8 +585,9 @@ class EngineSignalProvider {
      * there, and a peer building a session from the stale bundle
      * encrypts to a private key the store no longer holds. The mark
      * only ever advances. It is also persisted through the store's
-     * optional high-water slot whenever a batch is minted (HB-528
-     * facet 3), so a fresh instance over the same store re-seeds it
+     * optional high-water slot whenever a batch is minted through a
+     * publishing entry point (HB-528 facet 3), so a fresh instance
+     * over the same store re-seeds it
      * from the persisted value — including ids that were consumed in
      * a previous life and are no longer visible in the stored id set.
      * With a store that omits the slot the mark is in-memory only and
@@ -469,6 +609,7 @@ class EngineSignalProvider {
      */
     publishedPreKeyHighWater = INITIAL_PRE_KEY_START_ID - 1;
     operationTimeoutMs;
+    onStoreFailure;
     // The default store carries no onEvict hook by design: eviction
     // observability is a host seam, not a provider default. A host
     // that needs to know when a session or pre-key is evicted
@@ -485,6 +626,34 @@ class EngineSignalProvider {
             configured !== undefined && Number.isFinite(configured) && configured > 0
                 ? Math.min(Math.round(configured), MAX_TIMER_MS)
                 : DEFAULT_OPERATION_TIMEOUT_MS;
+        this.onStoreFailure = options.onStoreFailure;
+    }
+    /**
+     * Retry a store write that failed after a successful decrypt
+     * (HB-660 addendum 1) and, if it still fails, surface the
+     * failure on the host seam as `signal/store-failed`. Never
+     * throws: the decrypt already won its plaintext, and neither a
+     * failing store nor a failing host callback may take it back.
+     * The unwritten state is simply stale — a redelivery decrypts
+     * against it again, exactly as if this delivery had not run.
+     * Returns true when the write eventually landed, false when it
+     * still fails — the caller needs that answer to decide whether
+     * a write deferred on this failure (HB-660 addendum 3) may run.
+     */
+    async retryStoreWrite(write, firstError, context) {
+        try {
+            await write();
+            return true;
+        }
+        catch {
+            try {
+                this.onStoreFailure?.(new errors_js_1.SignalError('store-failed', `session store write failed after a successful decrypt: ${describe(firstError)}`, context));
+            }
+            catch {
+                // The plaintext won; a host callback never takes it back.
+            }
+            return false;
+        }
     }
     /**
      * Race `operation` against the operation timeout (HB-577). The
@@ -510,26 +679,84 @@ class EngineSignalProvider {
         });
     }
     /**
-     * Run an engine operation with the storage adapter's device hint
-     * set to `deviceId`, restoring the previous hint afterwards
-     * (HB-612/HB-618). The engine asks its trust question with a bare
-     * peer name on the outgoing/cipher paths; the hint is what lets
-     * the adapter key the staged pin by the device this operation
-     * actually addresses, so staging, commit and discard all agree on
-     * `name.<operation device>`.
+     * A per-operation storage view for one engine call (HB-719):
+     * the device the engine's trust check must consult travels with
+     * the cipher/builder itself (DeviceHintStorageView), so concurrent
+     * operations for different devices can never clobber each other.
+     * This replaces withPeerDeviceHint (removed): its shared hint
+     * field plus bounded wait let two hinted operations overlap and
+     * read each other's device, and its global chain was the wedge
+     * HB-693 had to bound in the first place — with the hint carried
+     * per operation there is no chain left to wedge. Per-peer
+     * serialisation still holds via serializeOp (`peer:<address>`).
      */
-    withPeerDeviceHint(deviceId, operation) {
-        const run = this.hintChain.then(async () => {
-            const previous = this.storage.setDeviceHint(deviceId);
-            try {
-                return await operation();
+    storageForDevice(deviceId, sinks) {
+        return new DeviceHintStorageView(this.storage, deviceId, sinks);
+    }
+    /**
+     * Load-side validation of the one-time pre-key id space
+     * (HB-625 addendum 3): a host store may hand back ids or the
+     * high-water mark as strings, and the provider must reject that
+     * shape HERE, before any arithmetic — a string id concatenated
+     * into a start id silently re-mints published keys, and a string
+     * mark blinds the re-mint guard after a restart. Store failures
+     * on these slots are wrapped as structured SignalErrors
+     * (HB-702), never leaked as raw host errors.
+     */
+    async loadValidatedPreKeyIds() {
+        let raw;
+        try {
+            raw = await this.store.preKeyIds();
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('prekey-failed', `failed to read the stored pre-key ids: ${describe(err)}`);
+        }
+        if (!Array.isArray(raw)) {
+            throw new errors_js_1.SignalError('corrupt-pre-key', 'the store returned a non-array pre-key id list');
+        }
+        for (const id of raw) {
+            if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
+                throw new errors_js_1.SignalError('corrupt-pre-key', `the store returned an invalid pre-key id: ${String(id)}`, {
+                    keyId: String(id)
+                });
             }
-            finally {
-                this.storage.setDeviceHint(previous);
-            }
-        });
-        this.hintChain = run.then(() => undefined, () => undefined);
-        return run;
+        }
+        return raw;
+    }
+    async loadValidatedPreKeyHighWater() {
+        if (typeof this.store.loadPreKeyHighWater !== 'function')
+            return undefined;
+        let raw;
+        try {
+            raw = await this.store.loadPreKeyHighWater();
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('prekey-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
+        }
+        if (raw === undefined)
+            return undefined;
+        if (!isIntegerInRange(raw, 0, MAX_KEY_ID)) {
+            throw new errors_js_1.SignalError('corrupt-pre-key', `the stored pre-key high-water mark is invalid: ${String(raw)}`, {
+                mark: String(raw)
+            });
+        }
+        return raw;
+    }
+    async saveValidatedPreKeyHighWater(mark) {
+        if (typeof this.store.savePreKeyHighWater !== 'function')
+            return;
+        try {
+            await this.store.savePreKeyHighWater(mark);
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('prekey-failed', `failed to persist the pre-key high-water mark: ${describe(err)}`);
+        }
     }
     /** Run `operation` after every previously queued operation for `key` settles. */
     serializeOp(key, operation) {
@@ -606,19 +833,30 @@ class EngineSignalProvider {
                 throw err;
             throw new errors_js_1.SignalError('prekey-failed', `failed to generate pre-keys: ${describe(err)}`);
         }
-        // Every minted id counts as published, whichever entry point
-        // asked for it — the high-water mark advances past the whole
-        // batch so no later bundle can re-mint any of these ids. The
-        // advanced mark is persisted through the store's optional slot
-        // (HB-528 facet 3) so it survives a provider restart; a store
-        // without the slot keeps the in-memory behaviour only.
+        // Every minted id advances the in-memory high-water mark past
+        // the whole batch so no later bundle can re-mint any of these
+        // ids. The mark is NOT persisted here: the raw path also mints
+        // the bootstrap seed batch, which is unpublished inventory —
+        // persisting it would make the persisted mark (and therefore
+        // the HB-619 guard seeded from it) treat seed ids as
+        // published. The publishing entry points persist the mark
+        // themselves after minting through this helper.
         if (count > 0 && startId + count - 1 > this.oneTimePreKeyHighWater) {
             this.oneTimePreKeyHighWater = startId + count - 1;
-            if (typeof this.store.savePreKeyHighWater === 'function') {
-                await this.store.savePreKeyHighWater(this.oneTimePreKeyHighWater);
-            }
         }
         return records;
+    }
+    /**
+     * Persist the PUBLISHED high-water mark after a publishing mint
+     * (HB-702: wrapped, never raw). Only the published mark belongs
+     * in the slot: the guard seeded from it (HB-619 addendum 1) must
+     * refuse exactly the ids that left this provider in a bundle or
+     * a public batch — the bootstrap seed ids the raw path also
+     * advanced the in-memory mark past are unpublished inventory and
+     * stay re-mintable.
+     */
+    async persistPreKeyHighWater() {
+        await this.saveValidatedPreKeyHighWater(this.publishedPreKeyHighWater);
     }
     /** Identity material is generated once, through the store, then reused. */
     ensureIdentity() {
@@ -654,7 +892,7 @@ class EngineSignalProvider {
                 if (!signedPreKey) {
                     await this.createSignedPreKeyRaw(identity, INITIAL_SIGNED_PRE_KEY_ID);
                 }
-                const preKeyIds = await this.store.preKeyIds();
+                const preKeyIds = await this.loadValidatedPreKeyIds();
                 if (preKeyIds.length === 0) {
                     await this.createPreKeysRaw(INITIAL_PRE_KEY_START_ID, INITIAL_PRE_KEY_COUNT);
                 }
@@ -723,6 +961,17 @@ class EngineSignalProvider {
     }
     async generatePreKeysLocked(startId, count) {
         await this.ensureIdentity();
+        // Seed the published mark from the PERSISTENT high-water slot
+        // before checking overlap (HB-619 addendum 1): the in-memory
+        // mark starts at zero for every new instance, so without this
+        // read a restarted provider is blind to every id a previous
+        // life published — exactly the ids the slot exists to protect.
+        // The read also validates the stored shape (HB-625 addendum 3)
+        // and wraps store failures (HB-702).
+        const persisted = await this.loadValidatedPreKeyHighWater();
+        if (persisted !== undefined && persisted > this.publishedPreKeyHighWater) {
+            this.publishedPreKeyHighWater = persisted;
+        }
         // Never re-mint an already-published id whose private key is
         // still in the store (HB-619): a peer holding the earlier
         // bundle would encrypt to material this call just overwrote,
@@ -731,7 +980,7 @@ class EngineSignalProvider {
         // stays unguarded for bootstrap and bundle assembly, which
         // allocate strictly above the total high-water mark.
         if (startId <= this.publishedPreKeyHighWater) {
-            const storedIds = new Set(await this.store.preKeyIds());
+            const storedIds = new Set(await this.loadValidatedPreKeyIds());
             const overlapEnd = Math.min(startId + count - 1, this.publishedPreKeyHighWater);
             for (let id = startId; id <= overlapEnd; id += 1) {
                 if (storedIds.has(id)) {
@@ -742,6 +991,9 @@ class EngineSignalProvider {
         const records = await this.createPreKeysRaw(startId, count);
         if (count > 0 && startId + count - 1 > this.publishedPreKeyHighWater) {
             this.publishedPreKeyHighWater = startId + count - 1;
+        }
+        if (count > 0) {
+            await this.persistPreKeyHighWater();
         }
         return records;
     }
@@ -755,6 +1007,35 @@ class EngineSignalProvider {
     }
     async generateSignedPreKeyLocked(keyId) {
         const { identity } = await this.ensureIdentity();
+        // Parallel-overlap guard, mirroring HB-619 for one-time keys
+        // (HB-668/HB-708): a signed pre-key id that is already stored
+        // is NEVER re-minted. Re-minting would overwrite the private
+        // key that bundles already in peers' hands point at, and the
+        // peer's first pre-key message would then fail with a MAC
+        // error that names no local cause; it would also break the
+        // monotonic "current" definition behind HB-620/HB-624. The
+        // call is therefore idempotent: an existing id returns its
+        // stored record unchanged, so the widespread "ensure this id
+        // exists, then build a bundle from the result" pattern stays
+        // safe. Rotation goes through ownPreKeyBundle({
+        // rotateSignedPreKey: true }), which mints the NEXT id
+        // through the raw path below.
+        // The guard read is a store call like any other: a throwing
+        // store must surface as a structured SignalError (HB-702
+        // addendum 1), never a raw host Error — mirroring
+        // loadValidatedPreKeyHighWater.
+        let existing;
+        try {
+            existing = await this.store.loadSignedPreKey(keyId);
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`);
+        }
+        if (existing) {
+            return copySignedPreKeyRecord(existing);
+        }
         return this.createSignedPreKeyRaw(identity, keyId);
     }
     /**
@@ -826,7 +1107,7 @@ class EngineSignalProvider {
         }
         let preKeys = [];
         if (oneTimeCount > 0) {
-            const ids = await this.store.preKeyIds();
+            const ids = await this.loadValidatedPreKeyIds();
             let storeMax = INITIAL_PRE_KEY_START_ID - 1;
             for (const id of ids) {
                 if (id > storeMax)
@@ -847,11 +1128,16 @@ class EngineSignalProvider {
             if (storeMax > this.oneTimePreKeyHighWater) {
                 this.oneTimePreKeyHighWater = storeMax;
             }
-            if (typeof this.store.loadPreKeyHighWater === 'function') {
-                const persisted = await this.store.loadPreKeyHighWater();
-                if (persisted !== undefined && persisted > this.oneTimePreKeyHighWater) {
-                    this.oneTimePreKeyHighWater = persisted;
-                }
+            // Validated + wrapped load (HB-625 addendum 3, HB-702): a
+            // string mark must fail here, before it can poison the
+            // start-id arithmetic below, and a throwing slot must
+            // surface as a SignalError, not a raw host error.
+            const persisted = await this.loadValidatedPreKeyHighWater();
+            if (persisted !== undefined && persisted > this.oneTimePreKeyHighWater) {
+                this.oneTimePreKeyHighWater = persisted;
+            }
+            if (persisted !== undefined && persisted > this.publishedPreKeyHighWater) {
+                this.publishedPreKeyHighWater = persisted;
             }
             const startId = this.oneTimePreKeyHighWater + 1;
             // Same range guard as the public generator: minting past
@@ -873,6 +1159,7 @@ class EngineSignalProvider {
             if (startId + oneTimeCount - 1 > this.publishedPreKeyHighWater) {
                 this.publishedPreKeyHighWater = startId + oneTimeCount - 1;
             }
+            await this.persistPreKeyHighWater();
         }
         // The signed pre-key is copied on the way out (HB-559 facet):
         // `current` may be a live reference into a host store.
@@ -952,7 +1239,7 @@ class EngineSignalProvider {
         }
         await this.ensureIdentity();
         try {
-            const builder = new engine_api_js_1.engine.SessionBuilder(this.storage, new engine_api_js_1.engine.ProtocolAddress(name, deviceId));
+            const builder = new engine_api_js_1.engine.SessionBuilder(this.storageForDevice(deviceId), new engine_api_js_1.engine.ProtocolAddress(name, deviceId));
             // The engine insists on Buffer instances at its boundary, so
             // contract-level Uint8Arrays are converted here and only here.
             const engineBundle = {
@@ -970,7 +1257,7 @@ class EngineSignalProvider {
                     publicKey: Buffer.from(validated.oneTimePreKey.publicKey)
                 };
             }
-            await this.withPeerDeviceHint(deviceId, () => builder.initOutgoing(engineBundle));
+            await builder.initOutgoing(engineBundle);
             // The session exists now: only now may the staged TOFU pin
             // become durable (HB-550 facet).
             await this.storage.commitPendingPeerIdentity(address);
@@ -1011,9 +1298,13 @@ class EngineSignalProvider {
             throw new errors_js_1.SignalError('reset-failed', `failed to reset peer state: ${describe(err)}`, { peerId: address });
         }
     }
-    cipherFor(peerId) {
+    cipherFor(peerId, options) {
         const { name, deviceId } = (0, exports.parsePeerId)(peerId);
-        return new engine_api_js_1.engine.SessionCipher(this.storage, new engine_api_js_1.engine.ProtocolAddress(name, deviceId));
+        // The cipher carries its own device-bound storage view (HB-719):
+        // the trust check inside encrypt/decrypt consults this
+        // operation's device even when another peer's operation runs
+        // concurrently.
+        return new engine_api_js_1.engine.SessionCipher(this.storageForDevice(deviceId, options), new engine_api_js_1.engine.ProtocolAddress(name, deviceId));
     }
     async encryptForPeer(peerId, plaintext) {
         const { address } = (0, exports.parsePeerId)(peerId);
@@ -1022,10 +1313,10 @@ class EngineSignalProvider {
     async encryptForPeerLocked(peerId, plaintext) {
         const data = validatePlaintext(plaintext, 'encryptForPeer');
         await this.ensureIdentity();
-        const { address, deviceId } = (0, exports.parsePeerId)(peerId);
+        const { address } = (0, exports.parsePeerId)(peerId);
         let result;
         try {
-            result = await this.withPeerDeviceHint(deviceId, () => this.cipherFor(peerId).encrypt(Buffer.from(data)));
+            result = await this.cipherFor(peerId).encrypt(Buffer.from(data));
             await this.storage.commitPendingPeerIdentity(address);
         }
         catch (err) {
@@ -1061,23 +1352,256 @@ class EngineSignalProvider {
         }
         const data = validateCiphertextBody(body, 'decryptFromPeer');
         await this.ensureIdentity();
-        const { address, deviceId } = (0, exports.parsePeerId)(peerId);
+        const { name, address } = (0, exports.parsePeerId)(peerId);
+        // Snapshot the stored session record before a ratchet-message
+        // decrypt (HB-712): the engine tries sessions most-recently
+        // used first and steps the ratchet of each candidate BEFORE
+        // its MAC check, so when a stale message is finally decrypted
+        // by an archived session, the record it saves back carries a
+        // mutated — broken — copy of the healthy open session. The
+        // snapshot lets the non-winning sessions be restored below.
+        const sessionSnapshot = kind === 'msg' ? await this.snapshotSession(address) : undefined;
+        let plaintext;
+        let winnerKey;
+        // One-time pre-key removals that fail after a successful pkmsg
+        // decrypt (HB-660 addendum 2) are captured here, not thrown:
+        // the engine calls removePreKey as the last step of its atomic
+        // pkmsg decrypt, after the session is stored and the message
+        // key consumed — throwing there discards a won plaintext and
+        // strands the message permanently. The list is drained after
+        // the decrypt below: each removal is retried once, and a
+        // still-failing one surfaces as signal/store-failed.
+        const failedPreKeyRemovals = [];
+        // Session-record writes that fail INSIDE the engine's atomic
+        // pkmsg decrypt (HB-660 addendum 3) are captured the same
+        // way: the session is never stored and the pre-key is intact,
+        // so throwing there only misreports a store flake as a
+        // decrypt failure. The list is drained after the decrypt
+        // below: each write is retried once, and a still-failing
+        // one surfaces as signal/store-failed. A removal the view
+        // DEFERRED while the store was failing is only drained once
+        // the session is durably stored — deleting the key before
+        // that would strand the message permanently.
+        const failedStoreSessions = [];
+        const deferredPreKeyRemovals = [];
         try {
-            const cipher = this.cipherFor(peerId);
-            const plaintext = await this.withPeerDeviceHint(deviceId, () => kind === 'pkmsg'
-                ? cipher.decryptPreKeyWhisperMessage(Buffer.from(data))
-                : cipher.decryptWhisperMessage(Buffer.from(data)));
-            // A first-contact pkmsg stages the sender's pin during
-            // the engine's incoming-session build; it becomes durable
-            // only now that the decrypt succeeded (HB-550 facet).
-            await this.storage.commitPendingPeerIdentity(address);
-            return new Uint8Array(plaintext);
+            // The capture sinks are registered for the pkmsg decrypt
+            // only: it is the one engine path that stores a session
+            // and removes a one-time pre-key inside a single atomic
+            // call. Encrypt and ratchet-message decrypts keep the
+            // plain cipher, so their behaviour is byte-identical.
+            const cipher = this.cipherFor(peerId, kind === 'pkmsg'
+                ? {
+                    onRemovePreKeyFailed: (id, error) => {
+                        failedPreKeyRemovals.push({ id, error });
+                    },
+                    onStoreSessionFailed: (id, payload, error) => {
+                        failedStoreSessions.push({ id, payload, error });
+                    },
+                    onPreKeyRemovalDeferred: (id) => {
+                        deferredPreKeyRemovals.push(id);
+                    }
+                }
+                : undefined);
+            if (kind === 'pkmsg') {
+                const decrypted = await cipher.decryptPreKeyWhisperMessage(Buffer.from(data));
+                plaintext = new Uint8Array(decrypted);
+            }
+            else {
+                // Drive the engine's decryptWithSessions directly
+                // instead of decryptWhisperMessage (HB-720): it
+                // returns the WINNING session with the plaintext, so
+                // the winner is known by identity — its baseKey —
+                // rather than by the 1 ms `used` stamp, which ties
+                // under a frozen clock. The steps below mirror
+                // decryptWhisperMessage exactly (trust check, closed
+                // warning, store) so behaviour is unchanged; the
+                // per-peer serializeOp already provides the
+                // serialisation the engine's per-instance queueJob
+                // would add, and every cipher here is a fresh
+                // instance anyway.
+                const record = await cipher.getRecord();
+                if (!record) {
+                    throw new Error('No session record');
+                }
+                const result = await cipher.decryptWithSessions(Buffer.from(data), record.getSessions());
+                const trusted = await cipher.storage.isTrustedIdentity(name, result.session.indexInfo.remoteIdentityKey);
+                if (!trusted) {
+                    throw new Error(`Untrusted identity key: ${name}`);
+                }
+                if (record.isClosed(result.session)) {
+                    console.warn('Decrypted message with closed session.');
+                }
+                winnerKey = result.session.indexInfo.baseKey.toString('base64');
+                plaintext = new Uint8Array(result.plaintext);
+                // The record write is NOT part of the decrypt
+                // (HB-660 addendum 1): the plaintext above is
+                // already won, so a store write that fails here is
+                // a store failure, not a decrypt failure — folding
+                // it into the catch below misreported it as
+                // 'signal/decrypt-failed', discarded the plaintext
+                // and (via the caller's failure counter) escalated
+                // against a healthy session. It is retried once
+                // and then surfaced separately; the plaintext is
+                // returned either way.
+                try {
+                    await cipher.storeRecord(record);
+                }
+                catch (storeErr) {
+                    await this.retryStoreWrite(() => cipher.storeRecord(record), storeErr, { peerId });
+                }
+            }
         }
         catch (err) {
             this.storage.discardPendingPeerIdentity(address);
             if (err instanceof errors_js_1.SignalError)
                 throw err;
             throw new errors_js_1.SignalError('decrypt-failed', `failed to decrypt message from peer: ${describe(err)}`, { peerId });
+        }
+        if (sessionSnapshot !== undefined) {
+            await this.restoreNonWinningSessions(address, sessionSnapshot, winnerKey);
+        }
+        // A session-record write that failed INSIDE the engine's
+        // atomic pkmsg decrypt (HB-660 addendum 3): the plaintext is
+        // already won and the pre-key is intact, so the write is
+        // retried once here and a still-failing one surfaces as
+        // signal/store-failed via retryStoreWrite — never as a
+        // decrypt failure, never counting toward escalation. A
+        // deferred one-time pre-key removal only runs once the
+        // session is durably stored; when the store never recovers
+        // the key stays, and a byte-identical redelivery rebuilds
+        // the session from it.
+        let storeRecovered = true;
+        for (const { id, payload, error } of failedStoreSessions) {
+            const recovered = await this.retryStoreWrite(() => this.store.saveSession(id, payload), error, { peerId });
+            if (!recovered)
+                storeRecovered = false;
+        }
+        if (storeRecovered) {
+            for (const id of deferredPreKeyRemovals) {
+                await this.retryStoreWrite(() => this.store.removePreKey(id), new Error('one-time pre-key removal deferred: the session store failed during the pkmsg decrypt'), { peerId, preKeyId: id });
+            }
+        }
+        // A one-time pre-key removal that failed after a successful
+        // pkmsg decrypt (HB-660 addendum 2): the plaintext is already
+        // won, so the removal is retried once here and a still-failing
+        // one surfaces as signal/store-failed via retryStoreWrite —
+        // never as a decrypt failure. A pre-key that still cannot be
+        // removed lingers in the store: it is consumed on the next
+        // re-key for this peer, and the session underneath it is
+        // already stored and healthy.
+        for (const { id, error } of failedPreKeyRemovals) {
+            await this.retryStoreWrite(() => this.store.removePreKey(id), error, { peerId, preKeyId: id });
+        }
+        // A first-contact pkmsg stages the sender's pin during the
+        // engine's incoming-session build; it becomes durable only
+        // now that the decrypt succeeded (HB-550 facet). A commit
+        // failure must NOT discard the plaintext (HB-660): by this
+        // point the engine has already saved the advanced session
+        // and consumed the one-time pre-key, so reporting the decrypt
+        // as failed loses the message permanently — a byte-identical
+        // redelivery can never decrypt again. Retry the commit once;
+        // if it still fails, return the plaintext anyway and leave
+        // the pin staged, so the next successful operation for this
+        // peer commits it then.
+        try {
+            await this.storage.commitPendingPeerIdentity(address);
+        }
+        catch {
+            try {
+                await this.storage.commitPendingPeerIdentity(address);
+            }
+            catch {
+                // Pin stays staged in the adapter; the plaintext won.
+            }
+        }
+        return plaintext;
+    }
+    /** Best-effort read of the raw stored session record; undefined when absent or unreadable. */
+    async snapshotSession(address) {
+        try {
+            return await this.store.loadSession(address);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
+     * Undo the collateral ratchet damage a multi-session decrypt
+     * leaves behind (HB-712): every stored session except the one
+     * that actually decrypted the message is restored to its
+     * snapshot entry. The winner is identified by identity (HB-720):
+     * decryptFromPeerLocked passes the winning session's baseKey,
+     * as returned by the engine itself, and that key is never
+     * guessed — the winner's legitimate chain advance is kept and
+     * it is never rolled back (a rollback would resurrect its
+     * consumed message keys). When no winner key is supplied the
+     * fallback is strict: exactly one session may carry a strictly
+     * advanced `used` stamp, otherwise nothing is restored, because
+     * `used` is Date.now() at 1 ms resolution and a tie makes the
+     * winner unknowable from stamps alone. Sessions the engine
+     * dropped are not resurrected. Best-effort by design: a restore
+     * failure must never lose a plaintext that was already won.
+     */
+    async restoreNonWinningSessions(address, snapshotRaw, winnerKey) {
+        try {
+            const currentRaw = await this.store.loadSession(address);
+            if (!currentRaw || currentRaw === snapshotRaw)
+                return;
+            const snapshot = JSON.parse(snapshotRaw);
+            const current = JSON.parse(currentRaw);
+            if (!isRecord(snapshot) || !isRecord(current))
+                return;
+            const snapshotSessions = snapshot['_sessions'];
+            const currentSessions = current['_sessions'];
+            if (!isRecord(snapshotSessions) || !isRecord(currentSessions))
+                return;
+            const usedOf = (sessions, key) => {
+                const entry = sessions[key];
+                if (!isRecord(entry))
+                    return 0;
+                const info = entry['indexInfo'];
+                if (!isRecord(info))
+                    return 0;
+                const used = info['used'];
+                return typeof used === 'number' && Number.isFinite(used) ? used : 0;
+            };
+            // Winner by identity when the engine reported it
+            // (HB-720): the baseKey is the record's own key for the
+            // session, so this holds under a frozen clock too.
+            // Without it, fall back to the strict stamp rule: exactly
+            // one session may carry a strictly advanced `used` stamp
+            // — the engine stamps only the session that decrypted
+            // the message. Zero advanced sessions (a `used` tie,
+            // frozen clock, clock skew) or more than one means the
+            // winner is unknown: restore nothing rather than guess.
+            let winner = winnerKey;
+            if (winner === undefined) {
+                const advancedKeys = Object.keys(currentSessions).filter((key) => usedOf(currentSessions, key) > usedOf(snapshotSessions, key));
+                if (advancedKeys.length !== 1)
+                    return;
+                winner = advancedKeys[0];
+            }
+            if (winner === undefined || currentSessions[winner] === undefined)
+                return;
+            let changed = false;
+            for (const [key, snapshotEntry] of Object.entries(snapshotSessions)) {
+                if (key === winner)
+                    continue;
+                const currentEntry = currentSessions[key];
+                if (currentEntry === undefined)
+                    continue;
+                if (JSON.stringify(currentEntry) !== JSON.stringify(snapshotEntry)) {
+                    currentSessions[key] = snapshotEntry;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                await this.store.saveSession(address, JSON.stringify(current));
+            }
+        }
+        catch {
+            // Best-effort restore; see the doc comment above.
         }
     }
     ownSenderKeyId(groupId) {
@@ -1199,17 +1723,85 @@ class EngineSignalProvider {
                         iteration: state.iteration
                     });
                 }
-                // Same key, same signer, iteration at or ahead: a
-                // re-delivery of the current chain. Accept it.
+                // Same chain, iteration at or ahead: a re-delivery. Its
+                // (iteration, chainKey) pair must be CONSISTENT with the
+                // stored chain (HB-517 addendum 1 facet B, addendum 2,
+                // HB-647): step the stored chain key forward to the
+                // claimed iteration and compare. A forked chain key at
+                // the same iteration, or a stale chain key under an
+                // inflated iteration, does not match and is rejected —
+                // accepting either would silently fork or desync the
+                // receiver's chain until the next rotation.
+                const jump = state.iteration - existing.iteration;
+                if (jump > MAX_CHAIN_JUMP) {
+                    throw new errors_js_1.SignalError('invalid-distribution', 'group distribution iteration is too far ahead of the stored chain to verify', { groupId: group, senderId, iteration: state.iteration });
+                }
+                let chainKey = existing.chainKey;
+                const derivedSkipped = [];
+                for (let at = existing.iteration; at < state.iteration; at += 1) {
+                    const step = this.stepChain(chainKey);
+                    derivedSkipped.push({ iteration: at, messageKey: new Uint8Array(step.messageKey) });
+                    chainKey = new Uint8Array(step.nextChainKey);
+                }
+                if (chainKey.byteLength !== state.chainKey.byteLength ||
+                    !chainKey.every((byte, index) => byte === state.chainKey[index])) {
+                    throw new errors_js_1.SignalError('distribution-mismatch', 'group distribution chain key does not match the stored chain at its claimed iteration', { groupId: group, senderId, iteration: state.iteration });
+                }
+                // Accept, without losing buffered work (HB-675 and its
+                // addendum 1, HB-517 addendum 1 facet A): skipped keys
+                // already buffered stay valid — they derive from this
+                // same chain — and the iterations this re-delivery jumps
+                // over get their message keys derived and buffered too,
+                // so a late arrival below the new iteration still
+                // decrypts instead of reading as already consumed.
+                const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration);
+                const carriedIterations = new Set(carried.map((entry) => entry.iteration));
+                const merged = [...carried, ...derivedSkipped.filter((entry) => !carriedIterations.has(entry.iteration))];
+                while (merged.length > MAX_SKIPPED_MESSAGE_KEYS) {
+                    merged.shift();
+                }
+                state.skippedMessageKeys = merged;
             }
-            // A different keyId from the same sender is a rotation and
-            // replaces the chain. That is only safe because the caller
-            // guarantees the channel: distributions reach this method
-            // solely after decryption from the sender's authenticated
-            // 1:1 session (MessagesService rejects a distribution that
-            // arrives in the clear and never passes it here).
+            else {
+                // A different keyId from the same sender is a rotation
+                // and replaces the chain — unless the id was already
+                // retired by an earlier rotation (HB-695): key ids are
+                // random and never reused, so a distribution carrying a
+                // retired id is a delayed backlog copy of an abandoned
+                // chain, and accepting it would roll the receiver off
+                // the live chain. That is only safe because the caller
+                // guarantees the channel: distributions reach this
+                // method solely after decryption from the sender's
+                // authenticated 1:1 session (MessagesService rejects a
+                // distribution that arrives in the clear and never
+                // passes it here).
+                const retired = this.retiredSenderKeyIds.get(stateKey);
+                if (retired !== undefined && retired.includes(state.keyId)) {
+                    throw new errors_js_1.SignalError('distribution-stale', 'group distribution uses a sender key id that was already replaced by a rotation', { groupId: group, senderId, keyId: state.keyId });
+                }
+                this.noteRetiredSenderKeyId(stateKey, existing.keyId);
+            }
         }
         await this.store.saveSenderKeyState(stateKey, state);
+    }
+    /** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
+    noteRetiredSenderKeyId(stateKey, keyId) {
+        let retired = this.retiredSenderKeyIds.get(stateKey);
+        if (retired === undefined) {
+            if (this.retiredSenderKeyIds.size >= 1_000) {
+                const oldest = this.retiredSenderKeyIds.keys().next();
+                if (!oldest.done)
+                    this.retiredSenderKeyIds.delete(oldest.value);
+            }
+            retired = [];
+            this.retiredSenderKeyIds.set(stateKey, retired);
+        }
+        if (!retired.includes(keyId)) {
+            retired.push(keyId);
+            while (retired.length > 8) {
+                retired.shift();
+            }
+        }
     }
     /** One sender-key chain step: message key for the current position, then advance. */
     stepChain(chainKey) {
@@ -1393,8 +1985,26 @@ class EngineSignalProvider {
             }
             const { cipherKey, iv } = this.messageKeysFor(messageKey);
             const plaintext = engine_api_js_1.engine.crypto.decrypt(cipherKey, Buffer.from(envelope.ciphertext), iv);
-            await this.store.saveSenderKeyState(stateKey, state);
-            return new Uint8Array(plaintext);
+            const decrypted = new Uint8Array(plaintext);
+            // The state write is NOT part of the decrypt (HB-660
+            // addendum 1, group path): the plaintext is already
+            // won, so a failing save is a store failure, not a
+            // decrypt failure — folding it into the catch below
+            // misreported it as 'signal/decrypt-failed' and
+            // discarded the plaintext. It is retried once and
+            // then surfaced separately; the plaintext is returned
+            // either way, and the unsaved chain state means a
+            // redelivery derives the same message key again.
+            try {
+                await this.store.saveSenderKeyState(stateKey, state);
+            }
+            catch (storeErr) {
+                await this.retryStoreWrite(() => this.store.saveSenderKeyState(stateKey, state), storeErr, {
+                    groupId: group,
+                    senderId
+                });
+            }
+            return decrypted;
         }
         catch (err) {
             if (err instanceof errors_js_1.SignalError)

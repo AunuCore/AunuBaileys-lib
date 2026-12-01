@@ -21,6 +21,20 @@ export interface NewsletterMessageRef {
     id?: string;
     type?: string;
 }
+/** One channel insight metric (D-0671-D1): the metric id as a string and its sanitised value. */
+export interface NewsletterInsight {
+    metric: string;
+    value: number;
+}
+/** One pending channel admin invite (D-0671-D1), normalised from the wire entry. */
+export interface NewsletterPendingInvite {
+    /** The channel JID the invite belongs to, when the entry carries one. */
+    jid?: string;
+    /** The invited / requesting user id, when the entry carries one. */
+    userId?: string;
+    /** The invite state label, when the entry carries one. */
+    state?: string;
+}
 /** Fully-defaulted channel-forward attribution (D-1501-A): the recorded defaults are applied. */
 export interface NormalizedForwardedNewsletterInfo {
     newsletterJid: string;
@@ -65,6 +79,21 @@ export declare const normalizeForwardedNewsletterInfo: (info: ForwardedNewslette
  */
 export declare const buildForwardChannelContent: (content: ContentInput, info: ForwardedNewsletterInfo) => ContentInput;
 export declare const parseNewsletterMetadata: (raw: unknown) => NewsletterMetadata;
+/**
+ * Normalise an insights answer (D-0671-D1): the payload is either an
+ * array of `{ metric | metric_id | id, value }` entries or an object
+ * carrying that array under `insights`. Anything else — and any
+ * entry without a usable metric id or numeric value — is a
+ * structured refusal, never a fabricated empty result.
+ */
+export declare const parseNewsletterInsights: (raw: unknown) => NewsletterInsight[];
+/**
+ * Normalise a pending-invites answer (D-0671-D1): the payload is
+ * either an array of invite entries or an object carrying that
+ * array under `invites`. An entry that is not an object is a
+ * structured refusal; string fields are taken only when present.
+ */
+export declare const parseNewsletterPendingInvites: (raw: unknown) => NewsletterPendingInvite[];
 export declare class NewsletterService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -74,6 +103,22 @@ export declare class NewsletterService implements DomainService {
     start(): void;
     dispose(): void;
     getNewsletterMetadata(jid: string): Promise<NewsletterMetadata>;
+    /**
+     * Fetch channel insight metrics (D-0671-D1, wire shape per the
+     * latest recorded form): metric ids travel as STRINGS — a
+     * numeric id is stringified at this boundary, never sent as a
+     * number. No dedicated query id is recorded for this operation,
+     * so the recorded metadata query id is used (the same documented
+     * deviation as the invite resolve, D-1504-A).
+     */
+    fetchInsights(jid: string, metrics: readonly (number | string)[]): Promise<NewsletterInsight[]>;
+    /**
+     * Fetch pending channel admin invites (D-0671-D1): the request
+     * carries the user id plus the `country` and `limit` parameters;
+     * the limit is sanitised at the boundary. Query-id status is the
+     * same documented deviation as fetchInsights above.
+     */
+    fetchPendingInvites(userId: string, country: string, limit?: number): Promise<NewsletterPendingInvite[]>;
     createNewsletter(name: string, description?: string): Promise<NewsletterMetadata>;
     deleteNewsletter(jid: string): Promise<void>;
     private updateNewsletter;

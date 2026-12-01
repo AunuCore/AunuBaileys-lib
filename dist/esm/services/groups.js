@@ -10,6 +10,10 @@ import { randomBytes } from 'node:crypto';
 import { KernelError } from '../kernel/errors.js';
 import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, participantIdOf, sanitizeInt, textOf } from './iq.js';
 const MAX_PARTICIPANTS = 1024;
+/** Cap on groups taken from one participating-groups result (invariant A: every collection is bounded). */
+const MAX_PARTICIPATING_GROUPS = 2048;
+/** Longest disappearing-message duration the server offers (90 days). */
+const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000;
 const newKey = () => randomBytes(10).toString('hex');
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export const parseGroupNode = (group) => {
@@ -242,6 +246,16 @@ export class GroupsService {
         return parseMetadataResponse(result);
     }
     async settingUpdate(jid, setting) {
+        // HB-729: a wrong-typed truthy/falsy value used to coerce into the
+        // opposite wire value ('false' -> announcement, 0 -> unlocked).
+        // Refuse it at the boundary instead of sending a command that
+        // contradicts the caller's intent.
+        if (setting.announce !== undefined && typeof setting.announce !== 'boolean') {
+            throw new KernelError('service/invalid-request', 'group settingUpdate announce must be a boolean when present', {});
+        }
+        if (setting.restrict !== undefined && typeof setting.restrict !== 'boolean') {
+            throw new KernelError('service/invalid-request', 'group settingUpdate restrict must be a boolean when present', {});
+        }
         if (setting.announce !== undefined) {
             await this.groupQuery(jid, 'set', [{ tag: setting.announce ? 'announcement' : 'not_announcement', attrs: {} }]);
         }
@@ -261,12 +275,28 @@ export class GroupsService {
         }
     }
     async toggleEphemeral(jid, durationSeconds) {
-        const duration = sanitizeInt(durationSeconds, 0);
+        // HB-727: sanitizeInt used to collapse every invalid input to 0,
+        // which silently DISABLED disappearing messages (NaN, negatives,
+        // Infinity and wrong-typed values all sent [not_ephemeral]), and
+        // an unbounded value produced an expiration of ~285,000 years.
+        // Like the HB-707 mute guard, refuse invalid input at the
+        // boundary instead: 0 (disable) up to the 90-day server maximum.
+        if (typeof durationSeconds !== 'number' ||
+            !Number.isSafeInteger(durationSeconds) ||
+            durationSeconds < 0 ||
+            durationSeconds > MAX_EPHEMERAL_DURATION_SECONDS) {
+            throw new KernelError('service/invalid-request', `toggleEphemeral durationSeconds must be a safe integer between 0 and ${MAX_EPHEMERAL_DURATION_SECONDS}`, {});
+        }
+        const duration = durationSeconds;
         const child = duration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(duration) } } : { tag: 'not_ephemeral', attrs: {} };
         await this.groupQuery(jid, 'set', [child]);
         this.bus?.emit('groups.update', { groups: [{ id: jid, ephemeralDuration: duration }] });
     }
     async joinApprovalMode(jid, on) {
+        // HB-729: a truthy non-boolean ('false') used to send state "on".
+        if (typeof on !== 'boolean') {
+            throw new KernelError('service/invalid-request', 'joinApprovalMode on must be a boolean', {});
+        }
         await this.groupQuery(jid, 'set', [
             {
                 tag: 'membership_approval_mode',
@@ -277,6 +307,10 @@ export class GroupsService {
         this.bus?.emit('groups.update', { groups: [{ id: jid, joinApprovalMode: on }] });
     }
     async memberAddMode(jid, mode) {
+        // HB-729: any unrecorded mode used to fall through to 'admin_add'.
+        if (mode !== 'admin' && mode !== 'all_member') {
+            throw new KernelError('service/invalid-request', "memberAddMode mode must be 'admin' or 'all_member'", {});
+        }
         await this.groupQuery(jid, 'set', [
             { tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
         ]);
@@ -301,7 +335,7 @@ export class GroupsService {
             throw new KernelError('groups/invalid-response', 'participating response carried no groups node', {});
         }
         const data = {};
-        for (const groupNode of childrenNamed(groupsNode, 'group')) {
+        for (const groupNode of childrenNamed(groupsNode, 'group').slice(0, MAX_PARTICIPATING_GROUPS)) {
             try {
                 const meta = parseGroupNode(groupNode);
                 data[meta.id] = meta;

@@ -19,12 +19,8 @@
 // a structured error while `build()` keeps working offline.
 
 import { KernelError } from '../kernel/errors.js'
-import {
-	buildMessageProto,
-	type ButtonsInput,
-	type ContentInput,
-	type InteractiveInput
-} from './message-proto.js'
+import { buildOutgoing } from './content.js'
+import { type ButtonsInput, type ContentInput, type InteractiveInput } from './message-proto.js'
 import { compileRichMessage, type RichDeferred, type RichPrimitive } from './rich-message.js'
 
 // ---- errors, bounds, sender port ---------------------------------------------
@@ -52,13 +48,54 @@ const DEFERRED_REASON =
  * structurally; tests inject a recording fake.
  */
 export interface BuilderSender {
-	send: (chatJid: string, content: ContentInput) => Promise<unknown>
+	send: (chatJid: string, content: ContentInput, options?: { messageSecret?: Uint8Array }) => Promise<unknown>
 }
 
 export interface BuiltBuilderMessage {
 	content: ContentInput
 	protoBytes: Uint8Array
 	deferred: RichDeferred[]
+	/**
+	 * The message secret stamped into protoBytes, when the content
+	 * kind stamps one (HB-616 addendum 2). `send()` forwards exactly
+	 * this secret to the sender port, so the bytes that leave are the
+	 * bytes `build()` returned — a biz-required kind rebuilt per send
+	 * with a fresh secret made the returned protoBytes a message that
+	 * was never sent.
+	 */
+	messageSecret?: Uint8Array
+}
+
+/**
+ * Build one builder message through the ONE shared outbound builder
+ * (HB-616 addendum 2): the secret buildOutgoing stamps is pinned on
+ * the builder instance, so repeated build() calls and the build
+ * inside send() all produce identical bytes, and sendVia forwards
+ * that same secret to the sender.
+ */
+const buildForBuilder = (
+	holder: { pinnedSecret?: Uint8Array | undefined },
+	content: ContentInput,
+	deferred: RichDeferred[]
+): BuiltBuilderMessage => {
+	const outgoing = buildOutgoing(content, {
+		...(holder.pinnedSecret !== undefined ? { messageSecret: holder.pinnedSecret } : {}),
+		// Builders construct the shape they document: a classic-button build stays a
+		// legacy buttons value here (its golden vector pins those bytes). Conversion
+		// to native flow is a send-path decision the sender applies when it rebuilds
+		// for delivery, not a construction step.
+		legacyInteractive: true
+	})
+	if (outgoing.messageSecret !== undefined) {
+		holder.pinnedSecret = outgoing.messageSecret
+	}
+
+	const built: BuiltBuilderMessage = { content, protoBytes: outgoing.protoBytes, deferred }
+	if (outgoing.messageSecret !== undefined) {
+		built.messageSecret = outgoing.messageSecret
+	}
+
+	return built
 }
 
 // ---- input guards --------------------------------------------------------------
@@ -106,7 +143,11 @@ const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, bui
 		return fail('builder-no-sender', 'this builder was created without a sender port; call build() and deliver the content yourself')
 	}
 
-	return (sender as BuilderSender).send(jid, built.content)
+	return (sender as BuilderSender).send(
+		jid,
+		built.content,
+		built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : undefined
+	)
 }
 
 // ---- rich-response builder -------------------------------------------------------
@@ -124,6 +165,8 @@ interface AirichState {
  */
 export class AIRichBuilder {
 	private readonly state: AirichState = { primitives: [] }
+	/** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+	pinnedSecret: Uint8Array | undefined
 
 	constructor(private readonly sender?: BuilderSender) {}
 
@@ -187,7 +230,7 @@ export class AIRichBuilder {
 		}
 
 		deferred.push(...compiled.deferred)
-		return { content: compiled.content, protoBytes: buildMessageProto(compiled.content), deferred }
+		return buildForBuilder(this, compiled.content, deferred)
 	}
 
 	async send(jid: string): Promise<unknown> {
@@ -221,11 +264,14 @@ export interface BuilderCard {
 /**
  * Fluent native-flow button builder, compiling to the interactive
  * card shape. Reply buttons follow the catalog vector pattern exactly
- * (name `cta`, paramsJson `{"id":...}`); URL and copy buttons have no
- * recorded params shape and are deferred per action.
+ * (name `cta`, paramsJson `{"id":...}`); URL buttons use `cta_url`
+ * with `{"display_text","url","merchant_url"}` and copy buttons use
+ * `cta_copy` with `{"display_text","id","copy_code"}` (D-1697-A).
  */
 export class ButtonBuilder {
 	private readonly state: ButtonState = { actions: [] }
+	/** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+	pinnedSecret: Uint8Array | undefined
 
 	constructor(private readonly sender?: BuilderSender) {}
 
@@ -277,13 +323,26 @@ export class ButtonBuilder {
 	private compile(): { content: InteractiveInput; deferred: RichDeferred[] } {
 		const deferred: RichDeferred[] = []
 		const buttons: { name: string; paramsJson: string }[] = []
-		this.state.actions.forEach((action, index) => {
+		this.state.actions.forEach((action) => {
 			if (action.kind === 'reply') {
 				buttons.push({ name: 'cta', paramsJson: JSON.stringify({ id: action.id }) })
 				return
 			}
 
-			deferred.push({ index, kind: action.kind === 'url' ? 'urlButton' : 'copyButton', reason: DEFERRED_REASON })
+			if (action.kind === 'url') {
+				// D-1697-A: recorded wire shape; merchant_url defaults to the URL itself.
+				buttons.push({
+					name: 'cta_url',
+					paramsJson: JSON.stringify({ display_text: action.label, url: action.url, merchant_url: action.url })
+				})
+				return
+			}
+
+			// D-1697-A: recorded wire shape; the button id defaults to the copy code.
+			buttons.push({
+				name: 'cta_copy',
+				paramsJson: JSON.stringify({ display_text: action.label, id: action.code, copy_code: action.code })
+			})
 		})
 		if (this.state.imageUrl !== undefined) {
 			deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON })
@@ -307,10 +366,7 @@ export class ButtonBuilder {
 		}
 
 		if (content.headerTitle === undefined && content.bodyText === undefined && content.buttons === undefined) {
-			fail(
-				'builder-no-encodable-content',
-				'a button message needs a title, a body or at least one encodable reply button; URL/copy buttons alone have no recorded wire shape yet'
-			)
+			fail('builder-no-encodable-content', 'a button message needs a title, a body or at least one button')
 		}
 
 		return { content, deferred }
@@ -319,7 +375,7 @@ export class ButtonBuilder {
 	build(): BuiltBuilderMessage {
 		const compiled = this.compile()
 		const content: ContentInput = { interactive: compiled.content }
-		return { content, protoBytes: buildMessageProto(content), deferred: compiled.deferred }
+		return buildForBuilder(this, content, compiled.deferred)
 	}
 
 	/** Compiles this builder into one carousel card (see BuilderCard for the media rule). */
@@ -356,6 +412,8 @@ interface ButtonV2State {
  */
 export class ButtonV2Builder {
 	private readonly state: ButtonV2State = { buttons: [] }
+	/** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+	pinnedSecret: Uint8Array | undefined
 
 	constructor(private readonly sender?: BuilderSender) {}
 
@@ -424,7 +482,7 @@ export class ButtonV2Builder {
 		}
 
 		const content: ContentInput = { buttons }
-		return { content, protoBytes: buildMessageProto(content), deferred }
+		return buildForBuilder(this, content, deferred)
 	}
 
 	async send(jid: string): Promise<unknown> {
@@ -449,6 +507,8 @@ interface CarouselState {
  */
 export class CarouselBuilder {
 	private readonly state: CarouselState = { cards: [] }
+	/** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+	pinnedSecret: Uint8Array | undefined
 
 	constructor(private readonly sender?: BuilderSender) {}
 
@@ -507,7 +567,7 @@ export class CarouselBuilder {
 		}
 
 		const content: ContentInput = { interactive }
-		return { content, protoBytes: buildMessageProto(content), deferred }
+		return buildForBuilder(this, content, deferred)
 	}
 
 	async send(jid: string): Promise<unknown> {

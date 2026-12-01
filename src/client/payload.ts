@@ -1,46 +1,115 @@
 // ClientPayload composition for the final handshake flight.
 //
-// Only the fields recorded in spec/noise-session.md Bagian 6 are composed
-// here: username = 1, passive = 2, userAgent = 3, webInfo = 5. Inside
-// userAgent, the subfields recorded by the proto inventory
-// (UserAgentData in src/kernel/session/proto.ts) are composed:
-// platform = 1, appVersion = 2, mcc = 3, mnc = 4, osVersion = 5,
-// manufacturer = 6, device = 7, osBuildNumber = 8; inside webInfo,
-// webSubPlatform = 1. The full payload layout beyond those recorded
-// fields is a verification debt in that spec, so this composer invents
-// nothing: every value comes from the caller's options or from the
-// loaded credentials, and anything not supplied is omitted from the
-// wire form entirely rather than filled with a made-up default.
+// The composed layout is the wire layout recorded in
+// spec/noise-session.md Bagian 6 (HB-715): username = 1, passive = 3,
+// userAgent = 5, webInfo = 6 (webSubPlatform = 4), pushName = 7,
+// connectType = 12, connectReason = 13, device = 18,
+// devicePairingData = 19, pull = 33, lidDbMigrated = 41.
+//
+// Two composition modes, mirroring the reference client semantics:
+//   - Registered identity (creds.me present): a LOGIN payload —
+//     passive/pull default true, username and device come from the
+//     identity id, lidDbMigrated is sent false, no pairing data.
+//   - Unregistered identity: a REGISTRATION payload — passive/pull
+//     default false and devicePairingData is composed from the
+//     credentials plus the current signed pre-key, which the caller
+//     (the client) supplies from the signal provider. Registration
+//     without that material is impossible on the wire, so a missing or
+//     malformed bundle fails with a structured error instead of
+//     silently emitting a payload the server decodes as empty.
+//
+// The userAgent is always composed: the wire schema expects it, and a
+// payload without it is another silent-empty failure mode. Values the
+// caller does not pin fall back to the recorded wire defaults below —
+// including the application version, which falls back to the bundled
+// floor version (src/client/wa-version.ts); the client normally
+// injects the freshly resolved latest version as appVersion before
+// composing, and an explicit host pin always wins.
+
+import { createHash } from 'node:crypto'
 
 import { SessionError } from '../kernel/errors.js'
 import type { Credentials } from '../kernel/session/creds.js'
-import type { AppVersionData, ClientPayloadData } from '../kernel/session/proto.js'
+import type { AppVersionData, ClientPayloadData, DevicePropsData } from '../kernel/session/proto.js'
+import { BUNDLED_WA_VERSION } from './wa-version.js'
+
+/** userAgent.platform default: the web client platform code on the wire. */
+const DEFAULT_PLATFORM = 14
+/** userAgent.releaseChannel default: the release channel code on the wire. */
+const DEFAULT_RELEASE_CHANNEL = 0
+/** webInfo.webSubPlatform default: the web browser code on the wire. */
+const DEFAULT_WEB_SUB_PLATFORM = 0
+/** connectType default: WIFI_UNKNOWN on the wire. */
+const DEFAULT_CONNECT_TYPE = 1
+/** connectReason default: USER_ACTIVATED on the wire. */
+const DEFAULT_CONNECT_REASON = 1
+/** The signed pre-key type byte that prefixes every key bundle on the wire. */
+const KEY_TYPE_BYTE = 5
+/** deviceProps.platformType default: the desktop browser code on the wire. */
+const DEFAULT_DEVICE_PROPS_PLATFORM_TYPE = 1
+/** deviceProps.version: the companion device-props version on the wire. */
+const DEVICE_PROPS_VERSION: AppVersionData = { primary: 10, secondary: 15, tertiary: 7 }
 
 export interface ClientPayloadOptions {
-	/** Sent as the `passive` field. Default false. */
+	/**
+	 * Sent as the `passive` field. Defaults by mode: true for a login
+	 * payload (registered identity), false for a registration payload.
+	 */
 	passive?: boolean
 	/**
-	 * Pinned application version, supplied by the caller. There is no
-	 * built-in default: an invented version string would be a wire claim
-	 * this library cannot back, so omitting it omits the field.
+	 * Application version sent as userAgent.appVersion. The client
+	 * injects the resolved latest wire version here at connect time;
+	 * an explicit host pin wins over that resolution. When nobody
+	 * supplies a version, the bundled floor version is used so the
+	 * payload always carries one.
 	 */
 	appVersion?: AppVersionData
-	/** userAgent.platform — only ever sent when the caller states it explicitly. */
+	/** userAgent.platform. Default 14 (web). */
 	platform?: number
-	/** userAgent.mcc — only ever sent when the caller states it explicitly. */
+	/** userAgent.mcc. Default '000'. */
 	mcc?: string
-	/** userAgent.mnc — only ever sent when the caller states it explicitly. */
+	/** userAgent.mnc. Default '000'. */
 	mnc?: string
-	/** userAgent.osVersion — only ever sent when the caller states it explicitly. */
+	/** userAgent.osVersion. Default '0.1'. */
 	osVersion?: string
-	/** userAgent.manufacturer — only ever sent when the caller states it explicitly. */
+	/** userAgent.manufacturer — omitted unless the caller states it. */
 	manufacturer?: string
-	/** userAgent.device — only ever sent when the caller states it explicitly. */
+	/** userAgent.device. Default 'Desktop'. */
 	device?: string
-	/** userAgent.osBuildNumber — only ever sent when the caller states it explicitly. */
+	/** userAgent.osBuildNumber. Default '0.1'. */
 	osBuildNumber?: string
-	/** webInfo.webSubPlatform — only ever sent when the caller states it explicitly. */
+	/** userAgent.phoneId — omitted unless the caller states it. */
+	phoneId?: string
+	/** userAgent.releaseChannel. Default 0 (release). */
+	releaseChannel?: number
+	/** userAgent.localeLanguageIso6391. Default 'en'. */
+	localeLanguageIso6391?: string
+	/** userAgent.localeCountryIso31661Alpha2, from this country code option. Default 'ID'. */
+	countryCode?: string
+	/** webInfo.webSubPlatform. Default 0 (web browser). */
 	webSubPlatform?: number
+	/** connectType. Default 1 (WIFI_UNKNOWN). */
+	connectType?: number
+	/** connectReason. Default 1 (USER_ACTIVATED). */
+	connectReason?: number
+	/** pushName override. Default: the registered identity's name (login only). */
+	pushName?: string
+	/** deviceProps.os. Default 'Chrome'. */
+	devicePropsOs?: string
+	/** deviceProps.platformType. Default 1 (desktop browser). */
+	devicePropsPlatformType?: number
+	/** deviceProps.requireFullSync. Default false. */
+	requireFullSync?: boolean
+}
+
+/**
+ * The signed pre-key material a registration payload is built from,
+ * in the flattened wire shape: the key id, the public key bytes and
+ * the signature over them. The client obtains it from the signal
+ * provider's own pre-key bundle at handshake time.
+ */
+export interface RegistrationMaterial {
+	signedPreKey: { keyId: number; publicKey: Uint8Array; signature: Uint8Array }
 }
 
 const requireVersionPart = (value: number, label: string): number => {
@@ -67,6 +136,14 @@ const requireStringField = (value: string, label: string): string => {
 	return value
 }
 
+const requireKeyBytes = (value: Uint8Array, label: string): Uint8Array => {
+	if (!(value instanceof Uint8Array) || value.length === 0) {
+		throw new SessionError('bad-credentials', `${label} must be a non-empty Uint8Array`)
+	}
+
+	return value
+}
+
 /**
  * The numeric user part of an identity id: the substring before the first
  * ':' (device separator) or '@' (domain separator), but only when it is
@@ -83,12 +160,98 @@ const numericUsername = (id: string): number | undefined => {
 	return Number.isSafeInteger(value) ? value : undefined
 }
 
+/** The device part of an identity id ("user:device@domain"), when present and numeric. */
+const numericDevice = (id: string): number | undefined => {
+	const match = /^\d+:(\d+)@/.exec(id)
+	if (!match) {
+		return undefined
+	}
+
+	const value = Number(match[1])
+	return Number.isSafeInteger(value) ? value : undefined
+}
+
+/** Big-endian fixed-width encoding of a non-negative id, as carried in the registration fields. */
+const encodeBigEndian = (value: number, width: number, label: string): Uint8Array => {
+	if (!Number.isInteger(value) || value < 0 || value >= 2 ** (8 * width)) {
+		throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${String(value)}`)
+	}
+
+	const out = new Uint8Array(width)
+	let remaining = value
+	for (let index = width - 1; index >= 0; index -= 1) {
+		out[index] = remaining & 0xff
+		remaining = Math.floor(remaining / 256)
+	}
+
+	return out
+}
+
+const resolveAppVersion = (options: ClientPayloadOptions): AppVersionData => {
+	if (options.appVersion === undefined) {
+		return {
+			primary: BUNDLED_WA_VERSION[0] ?? 0,
+			secondary: BUNDLED_WA_VERSION[1] ?? 0,
+			tertiary: BUNDLED_WA_VERSION[2] ?? 0
+		}
+	}
+
+	if (typeof options.appVersion !== 'object' || options.appVersion === null) {
+		throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts')
+	}
+
+	const version: AppVersionData = {
+		primary: requireVersionPart(options.appVersion.primary, 'primary'),
+		secondary: requireVersionPart(options.appVersion.secondary, 'secondary'),
+		tertiary: requireVersionPart(options.appVersion.tertiary, 'tertiary')
+	}
+	if (options.appVersion.quaternary !== undefined) {
+		version.quaternary = requireVersionPart(options.appVersion.quaternary, 'quaternary')
+	}
+
+	if (options.appVersion.quinary !== undefined) {
+		version.quinary = requireVersionPart(options.appVersion.quinary, 'quinary')
+	}
+
+	return version
+}
+
+const composeDeviceProps = (opts: ClientPayloadOptions): DevicePropsData => ({
+	os: opts.devicePropsOs !== undefined ? requireStringField(opts.devicePropsOs, 'devicePropsOs') : 'Chrome',
+	version: { ...DEVICE_PROPS_VERSION },
+	platformType:
+		opts.devicePropsPlatformType !== undefined
+			? requireNonNegativeInt(opts.devicePropsPlatformType, 'devicePropsPlatformType')
+			: DEFAULT_DEVICE_PROPS_PLATFORM_TYPE,
+	requireFullSync: opts.requireFullSync ?? false,
+	historySyncConfig: {
+		storageQuotaMb: 10240,
+		inlineInitialPayloadInE2EeMsg: true,
+		supportCallLogHistory: false,
+		supportBotUserAgentChatHistory: true,
+		supportCagReactionsAndPolls: true,
+		supportBizHostedMsg: true,
+		supportRecentSyncChunkMessageCountTuning: true,
+		supportHostedGroupMsg: true,
+		supportFbidBotChatHistory: true,
+		supportMessageAssociation: true,
+		supportGroupHistory: false
+	}
+})
+
 /**
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same
- * payload.
+ * payload. `registration` is required when the credentials carry no
+ * registered identity yet: without the signed pre-key material there
+ * is no valid registration payload, and composing one anyway is the
+ * HB-715 failure mode.
  */
-export const composeClientPayload = (creds: Credentials, options: ClientPayloadOptions = {}): ClientPayloadData => {
+export const composeClientPayload = (
+	creds: Credentials,
+	options: ClientPayloadOptions = {},
+	registration?: RegistrationMaterial
+): ClientPayloadData => {
 	// A null options object from an untyped caller counts as no options;
 	// dereferencing it would leak a raw TypeError across the boundary.
 	const opts: ClientPayloadOptions = options ?? {}
@@ -117,68 +280,83 @@ export const composeClientPayload = (creds: Credentials, options: ClientPayloadO
 		throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof opts.passive}`)
 	}
 
-	const payload: ClientPayloadData = { passive: opts.passive ?? false }
-
-	if (creds.me) {
-		const username = numericUsername(creds.me.id)
-		if (username !== undefined) {
-			payload.username = username
-		}
+	const me = creds.me ?? undefined
+	const appVersion = resolveAppVersion(opts)
+	const userAgent: NonNullable<ClientPayloadData['userAgent']> = {
+		platform: opts.platform !== undefined ? requireNonNegativeInt(opts.platform, 'platform') : DEFAULT_PLATFORM,
+		appVersion,
+		mcc: opts.mcc !== undefined ? requireStringField(opts.mcc, 'mcc') : '000',
+		mnc: opts.mnc !== undefined ? requireStringField(opts.mnc, 'mnc') : '000',
+		osVersion: opts.osVersion !== undefined ? requireStringField(opts.osVersion, 'osVersion') : '0.1',
+		device: opts.device !== undefined ? requireStringField(opts.device, 'device') : 'Desktop',
+		osBuildNumber: opts.osBuildNumber !== undefined ? requireStringField(opts.osBuildNumber, 'osBuildNumber') : '0.1',
+		releaseChannel:
+			opts.releaseChannel !== undefined ? requireNonNegativeInt(opts.releaseChannel, 'releaseChannel') : DEFAULT_RELEASE_CHANNEL,
+		localeLanguageIso6391:
+			opts.localeLanguageIso6391 !== undefined ? requireStringField(opts.localeLanguageIso6391, 'localeLanguageIso6391') : 'en',
+		localeCountryIso31661Alpha2: opts.countryCode !== undefined ? requireStringField(opts.countryCode, 'countryCode') : 'ID'
 	}
-
-	const userAgent: NonNullable<ClientPayloadData['userAgent']> = {}
-	if (opts.platform !== undefined) {
-		userAgent.platform = requireNonNegativeInt(opts.platform, 'platform')
-	}
-
-	if (opts.appVersion !== undefined) {
-		if (typeof opts.appVersion !== 'object' || opts.appVersion === null) {
-			throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts')
-		}
-
-		const version: AppVersionData = {
-			primary: requireVersionPart(opts.appVersion.primary, 'primary'),
-			secondary: requireVersionPart(opts.appVersion.secondary, 'secondary'),
-			tertiary: requireVersionPart(opts.appVersion.tertiary, 'tertiary')
-		}
-		if (opts.appVersion.quaternary !== undefined) {
-			version.quaternary = requireVersionPart(opts.appVersion.quaternary, 'quaternary')
-		}
-
-		userAgent.appVersion = version
-	}
-
-	if (opts.mcc !== undefined) {
-		userAgent.mcc = requireStringField(opts.mcc, 'mcc')
-	}
-
-	if (opts.mnc !== undefined) {
-		userAgent.mnc = requireStringField(opts.mnc, 'mnc')
-	}
-
-	if (opts.osVersion !== undefined) {
-		userAgent.osVersion = requireStringField(opts.osVersion, 'osVersion')
-	}
-
 	if (opts.manufacturer !== undefined) {
 		userAgent.manufacturer = requireStringField(opts.manufacturer, 'manufacturer')
 	}
 
-	if (opts.device !== undefined) {
-		userAgent.device = requireStringField(opts.device, 'device')
+	if (opts.phoneId !== undefined) {
+		userAgent.phoneId = requireStringField(opts.phoneId, 'phoneId')
 	}
 
-	if (opts.osBuildNumber !== undefined) {
-		userAgent.osBuildNumber = requireStringField(opts.osBuildNumber, 'osBuildNumber')
+	const payload: ClientPayloadData = {
+		passive: opts.passive ?? me !== undefined,
+		userAgent,
+		webInfo: {
+			webSubPlatform: opts.webSubPlatform !== undefined ? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform') : DEFAULT_WEB_SUB_PLATFORM
+		},
+		connectType: opts.connectType !== undefined ? requireNonNegativeInt(opts.connectType, 'connectType') : DEFAULT_CONNECT_TYPE,
+		connectReason: opts.connectReason !== undefined ? requireNonNegativeInt(opts.connectReason, 'connectReason') : DEFAULT_CONNECT_REASON
 	}
 
-	if (Object.keys(userAgent).length > 0) {
-		payload.userAgent = userAgent
+	if (me) {
+		const username = numericUsername(me.id)
+		if (username !== undefined) {
+			payload.username = username
+		}
+
+		const device = numericDevice(me.id)
+		if (device !== undefined) {
+			payload.device = device
+		}
+
+		const pushName = opts.pushName ?? me.name
+		if (pushName !== undefined) {
+			payload.pushName = requireStringField(pushName, 'pushName')
+		}
+
+		payload.pull = true
+		payload.lidDbMigrated = false
+		return payload
 	}
 
-	if (opts.webSubPlatform !== undefined) {
-		payload.webInfo = { webSubPlatform: requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform') }
+	// Registration mode: the pairing material is mandatory. Composing
+	// without it would emit a payload the server cannot pair against —
+	// the exact silent failure HB-715 documented — so fail loudly.
+	if (!registration || typeof registration !== 'object' || !registration.signedPreKey || typeof registration.signedPreKey !== 'object') {
+		throw new SessionError(
+			'bad-credentials',
+			'an unregistered payload requires the signed pre-key registration material (composeClientPayload third argument)'
+		)
 	}
 
+	const signedPreKey = registration.signedPreKey
+	const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`
+	payload.pull = false
+	payload.devicePairingData = {
+		eRegid: encodeBigEndian(creds.registrationId, 4, 'registrationId'),
+		eKeytype: Uint8Array.of(KEY_TYPE_BYTE),
+		eIdent: requireKeyBytes(creds.identityKey?.publicKey, 'identityKey.publicKey'),
+		eSkeyId: encodeBigEndian(signedPreKey.keyId, 3, 'signedPreKey.keyId'),
+		eSkeyVal: requireKeyBytes(signedPreKey.publicKey, 'signedPreKey.publicKey'),
+		eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature'),
+		buildHash: createHash('md5').update(versionString).digest(),
+		deviceProps: composeDeviceProps(opts)
+	}
 	return payload
 }

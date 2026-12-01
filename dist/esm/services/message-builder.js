@@ -18,7 +18,8 @@
 // with a sender port can `send(jid)`; without one, `send` refuses with
 // a structured error while `build()` keeps working offline.
 import { KernelError } from '../kernel/errors.js';
-import { buildMessageProto } from './message-proto.js';
+import { buildOutgoing } from './content.js';
+import {} from './message-proto.js';
 import { compileRichMessage } from './rich-message.js';
 // ---- errors, bounds, sender port ---------------------------------------------
 const fail = (code, message, context) => {
@@ -32,6 +33,31 @@ export const MAX_CAROUSEL_CARDS = 32;
 const MAX_BUILDER_TEXT_LENGTH = 65536;
 const MAX_BUILDER_LABEL_LENGTH = 256;
 const DEFERRED_REASON = 'this facet is recorded in the builder description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
+/**
+ * Build one builder message through the ONE shared outbound builder
+ * (HB-616 addendum 2): the secret buildOutgoing stamps is pinned on
+ * the builder instance, so repeated build() calls and the build
+ * inside send() all produce identical bytes, and sendVia forwards
+ * that same secret to the sender.
+ */
+const buildForBuilder = (holder, content, deferred) => {
+    const outgoing = buildOutgoing(content, {
+        ...(holder.pinnedSecret !== undefined ? { messageSecret: holder.pinnedSecret } : {}),
+        // Builders construct the shape they document: a classic-button build stays a
+        // legacy buttons value here (its golden vector pins those bytes). Conversion
+        // to native flow is a send-path decision the sender applies when it rebuilds
+        // for delivery, not a construction step.
+        legacyInteractive: true
+    });
+    if (outgoing.messageSecret !== undefined) {
+        holder.pinnedSecret = outgoing.messageSecret;
+    }
+    const built = { content, protoBytes: outgoing.protoBytes, deferred };
+    if (outgoing.messageSecret !== undefined) {
+        built.messageSecret = outgoing.messageSecret;
+    }
+    return built;
+};
 // ---- input guards --------------------------------------------------------------
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const reqText = (value, what, max = MAX_BUILDER_TEXT_LENGTH) => {
@@ -66,7 +92,7 @@ const sendVia = async (sender, jidInput, built) => {
     if (sender === undefined) {
         return fail('builder-no-sender', 'this builder was created without a sender port; call build() and deliver the content yourself');
     }
-    return sender.send(jid, built.content);
+    return sender.send(jid, built.content, built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : undefined);
 };
 /**
  * Fluent rich-response builder. Text primitives compile through the
@@ -76,6 +102,8 @@ const sendVia = async (sender, jidInput, built) => {
 export class AIRichBuilder {
     sender;
     state = { primitives: [] };
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret;
     constructor(sender) {
         this.sender = sender;
     }
@@ -128,7 +156,7 @@ export class AIRichBuilder {
             deferred.push({ index: -1, kind: 'footer', reason: DEFERRED_REASON });
         }
         deferred.push(...compiled.deferred);
-        return { content: compiled.content, protoBytes: buildMessageProto(compiled.content), deferred };
+        return buildForBuilder(this, compiled.content, deferred);
     }
     async send(jid) {
         return sendVia(this.sender, jid, this.build());
@@ -137,12 +165,15 @@ export class AIRichBuilder {
 /**
  * Fluent native-flow button builder, compiling to the interactive
  * card shape. Reply buttons follow the catalog vector pattern exactly
- * (name `cta`, paramsJson `{"id":...}`); URL and copy buttons have no
- * recorded params shape and are deferred per action.
+ * (name `cta`, paramsJson `{"id":...}`); URL buttons use `cta_url`
+ * with `{"display_text","url","merchant_url"}` and copy buttons use
+ * `cta_copy` with `{"display_text","id","copy_code"}` (D-1697-A).
  */
 export class ButtonBuilder {
     sender;
     state = { actions: [] };
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret;
     constructor(sender) {
         this.sender = sender;
     }
@@ -185,12 +216,24 @@ export class ButtonBuilder {
     compile() {
         const deferred = [];
         const buttons = [];
-        this.state.actions.forEach((action, index) => {
+        this.state.actions.forEach((action) => {
             if (action.kind === 'reply') {
                 buttons.push({ name: 'cta', paramsJson: JSON.stringify({ id: action.id }) });
                 return;
             }
-            deferred.push({ index, kind: action.kind === 'url' ? 'urlButton' : 'copyButton', reason: DEFERRED_REASON });
+            if (action.kind === 'url') {
+                // D-1697-A: recorded wire shape; merchant_url defaults to the URL itself.
+                buttons.push({
+                    name: 'cta_url',
+                    paramsJson: JSON.stringify({ display_text: action.label, url: action.url, merchant_url: action.url })
+                });
+                return;
+            }
+            // D-1697-A: recorded wire shape; the button id defaults to the copy code.
+            buttons.push({
+                name: 'cta_copy',
+                paramsJson: JSON.stringify({ display_text: action.label, id: action.code, copy_code: action.code })
+            });
         });
         if (this.state.imageUrl !== undefined) {
             deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON });
@@ -209,14 +252,14 @@ export class ButtonBuilder {
             content.buttons = buttons;
         }
         if (content.headerTitle === undefined && content.bodyText === undefined && content.buttons === undefined) {
-            fail('builder-no-encodable-content', 'a button message needs a title, a body or at least one encodable reply button; URL/copy buttons alone have no recorded wire shape yet');
+            fail('builder-no-encodable-content', 'a button message needs a title, a body or at least one button');
         }
         return { content, deferred };
     }
     build() {
         const compiled = this.compile();
         const content = { interactive: compiled.content };
-        return { content, protoBytes: buildMessageProto(content), deferred: compiled.deferred };
+        return buildForBuilder(this, content, compiled.deferred);
     }
     /** Compiles this builder into one carousel card (see BuilderCard for the media rule). */
     toCard() {
@@ -239,6 +282,8 @@ export class ButtonBuilder {
 export class ButtonV2Builder {
     sender;
     state = { buttons: [] };
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret;
     constructor(sender) {
         this.sender = sender;
     }
@@ -294,7 +339,7 @@ export class ButtonV2Builder {
             buttons.footerText = this.state.footer;
         }
         const content = { buttons };
-        return { content, protoBytes: buildMessageProto(content), deferred };
+        return buildForBuilder(this, content, deferred);
     }
     async send(jid) {
         return sendVia(this.sender, jid, this.build());
@@ -310,6 +355,8 @@ export class ButtonV2Builder {
 export class CarouselBuilder {
     sender;
     state = { cards: [] };
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret;
     constructor(sender) {
         this.sender = sender;
     }
@@ -358,7 +405,7 @@ export class CarouselBuilder {
             interactive.footerText = this.state.footer;
         }
         const content = { interactive };
-        return { content, protoBytes: buildMessageProto(content), deferred };
+        return buildForBuilder(this, content, deferred);
     }
     async send(jid) {
         return sendVia(this.sender, jid, this.build());

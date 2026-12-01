@@ -592,5 +592,8 @@ test('fix SS-004 control: composeClientPayload still composes valid input', () =
 	const payload = composeClientPayload(creds, { passive: true })
 	assert.equal(payload.username, 12345)
 	assert.equal(payload.passive, true)
-	assert.equal(composeClientPayload(creds).passive, false)
+	// HB-715: registered credentials compose a login payload, whose
+	// passive default is true (the pre-fix default false was part of
+	// the wrong-schema composition).
+	assert.equal(composeClientPayload(creds).passive, true)
 })

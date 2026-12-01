@@ -18,6 +18,10 @@
 // - its media content must carry a mediaKey, or the call fails with
 //   the recorded clear error 'runtime/view-once-key-missing';
 // - its media content must carry a url or a directPath locator.
+// - a marked message whose media slot is malformed (or absent)
+//   fails with 'runtime/view-once-no-media', not
+//   'runtime/not-view-once' (HB-632 add. 1): the message IS
+//   view-once, it is the media that is missing.
 
 import { KernelError } from '../kernel/errors.js'
 import type { DownloadRequest, MediaType } from './media.js'
@@ -70,11 +74,17 @@ const hasMediaSlot = (message: StoredMessage): boolean => {
 
 const VIEW_ONCE_VERSIONS: readonly ViewOnceVersion[] = ['v1', 'v2', 'v2ext']
 
+/**
+ * True when the envelope itself carries a valid view-once version.
+ * The envelope counts as marked only for an actual version value:
+ * any other defined value (false, null, 0, '') is a host-supplied
+ * non-mark, not a view-once mark (HB-632).
+ */
+const isEnvelopeMarkedViewOnce = (message: StoredMessage): boolean =>
+	VIEW_ONCE_VERSIONS.includes(message.viewOnce as ViewOnceVersion)
+
 const isMarkedViewOnce = (message: StoredMessage, found: ViewOnceMedia): boolean => {
-	// The envelope counts as marked only for an actual version value:
-	// any other defined value (false, null, 0, '') is a host-supplied
-	// non-mark, not a view-once mark (HB-632).
-	if (VIEW_ONCE_VERSIONS.includes(message.viewOnce as ViewOnceVersion)) {
+	if (isEnvelopeMarkedViewOnce(message)) {
 		return true
 	}
 
@@ -116,11 +126,20 @@ export class ViewOnceDownloader {
 			}
 		}
 
+		// HB-632 add. 1: a message whose envelope carries a valid
+		// view-once version IS view-once — when its media slot is
+		// malformed (mediaOf skipped it) or absent, the failure is
+		// "no media", not "not view-once". Only a message (and
+		// quoted message, when supplied) with media present and
+		// NOTHING marked earns not-view-once.
+		const marked =
+			isEnvelopeMarkedViewOnce(message) || (quoted !== undefined && isEnvelopeMarkedViewOnce(quoted))
 		if (
-			direct !== undefined ||
-			(quoted !== undefined && mediaOf(quoted) !== undefined) ||
-			hasMediaSlot(message) ||
-			(quoted !== undefined && hasMediaSlot(quoted))
+			!marked &&
+			(direct !== undefined ||
+				(quoted !== undefined && mediaOf(quoted) !== undefined) ||
+				hasMediaSlot(message) ||
+				(quoted !== undefined && hasMediaSlot(quoted)))
 		) {
 			fail('not-view-once', 'the message (and its quoted message, when supplied) is not marked view-once')
 		}
@@ -146,6 +165,12 @@ export class ViewOnceDownloader {
 		const request: DownloadRequest = {
 			mediaKey: media.mediaKey as Uint8Array,
 			mediaType: found.kind as MediaType,
+			// HB-724: forward the recorded hashes so an unencrypted
+			// view-once blob (enc hash == plain hash) can take the
+			// plaintext path in the media service instead of failing
+			// decryption it never needed.
+			...(media.fileSha256 instanceof Uint8Array ? { fileSha256: media.fileSha256 } : {}),
+			...(media.fileEncSha256 instanceof Uint8Array ? { fileEncSha256: media.fileEncSha256 } : {}),
 			...(typeof media.url === 'string' ? { url: media.url } : {}),
 			...(typeof media.directPath === 'string' ? { directPath: media.directPath } : {})
 		}

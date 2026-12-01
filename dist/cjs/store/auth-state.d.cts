@@ -22,6 +22,13 @@ export declare class MemoryAuthKeyValueStore implements AuthKeyValueStore {
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
 }
+/** Which signal collection an adapter capacity eviction came from (mirrors the in-memory store's kinds). */
+export type AuthStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey';
+export interface AuthStoreEviction {
+    kind: AuthStoreEvictionKind;
+    /** The evicted record's inner key (without the namespace prefix). Key material itself is never reported. */
+    key: string;
+}
 export interface AuthStateOptions {
     /**
      * Isolation prefix inside the shared store. Two auth states with
@@ -30,6 +37,15 @@ export interface AuthStateOptions {
      * with the adapter's own `:` separator or a backend glob pattern.
      */
     namespace?: string;
+    /**
+     * Called once per capacity eviction, after the entry is removed —
+     * the same surfacing the in-memory signal store offers (HB-725):
+     * without it an adapter eviction was silent and a host only
+     * discovered a lost session or pre-key on a later failure. A
+     * throwing hook is swallowed: eviction bookkeeping never breaks
+     * a save.
+     */
+    onEvict?: (eviction: AuthStoreEviction) => void;
 }
 export interface AuthState {
     credsStore: CredsStore & PairingWindowStore;
@@ -37,6 +53,8 @@ export interface AuthState {
     /** The underlying key/value backend, for hosts that need raw access or diagnostics. */
     store: AuthKeyValueStore;
     namespace: string;
+    /** Capacity evictions so far, per collection kind — a read-only snapshot for hosts that poll instead of registering `onEvict`. */
+    evictionCounts(): Record<AuthStoreEvictionKind, number>;
     /** Deletes every record in this namespace (creds, pairing window and all signal keys). Other namespaces are untouched. */
     clearAll(): Promise<void>;
     /** Closes this auth state (and the backend's own dispose, when it has one). Later operations fail with `auth-state/closed`. */

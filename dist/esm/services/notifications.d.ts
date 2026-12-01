@@ -5,6 +5,24 @@ import type { DomainService } from './host.js';
 export interface NotificationsOptions {
     /** Called with the collection name when an app-state sync mark reports it dirty. */
     onAppStateDirty?: (collection: string) => void;
+    /**
+     * Called when a devices notification reports a peer's device list
+     * changed; the host invalidates its cached device list for `user`
+     * (this layer keeps no device cache of its own).
+     */
+    onDevicesUpdate?: (update: {
+        user: string;
+        action: string;
+        devices: string[];
+    }) => void;
+    /**
+     * Called when the server reports the remaining pre-key count below
+     * the low threshold; the host tops the pre-key pool up (the upload
+     * itself belongs to the session layer).
+     */
+    onPreKeyCountLow?: (count: number) => void;
+    /** Called when the account default disappearing mode changes (duration and setting timestamp, seconds). */
+    onDisappearingMode?: (durationSeconds: number, timestampSeconds: number) => void;
 }
 export declare class NotificationsService implements DomainService {
     private readonly port;
@@ -20,5 +38,17 @@ export declare class NotificationsService implements DomainService {
     private parse;
     private parseGroupNotification;
     private parseAccountSync;
+    /** HB-667/HB-713: the server asks for one app-state collection to be refetched — the same dirty route account_sync uses. */
+    private parseServerSync;
+    /** HB-666/HB-713: a contact photo or group icon was set or deleted. */
+    private parsePicture;
+    /** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
+    private parseNewsletterNotification;
+    /** HB-713: a Mex push; only the message-capping operation has a registered event in this layer. */
+    private parseMexNotification;
+    /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
+    private parseDevicesNotification;
+    /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
+    private parseEncryptNotification;
 }
 //# sourceMappingURL=notifications.d.ts.map

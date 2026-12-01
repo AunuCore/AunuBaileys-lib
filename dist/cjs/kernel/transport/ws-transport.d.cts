@@ -6,6 +6,12 @@ export interface WsTransportOptions {
     connectTimeoutMs?: number;
     /** Send protocol-level pings at this interval; 0 disables. Default 0. */
     keepAliveMs?: number;
+    /**
+     * Budget for an incomplete inbound frame reported through
+     * notePartialFramePending() to finish. Default 30s. Pongs do not
+     * extend this budget.
+     */
+    partialFrameTimeoutMs?: number;
     /** When set, unexpected closes schedule a deterministic-backoff reconnect. */
     reconnect?: BackoffOptions | false;
 }
@@ -16,6 +22,7 @@ export declare class WsTransport implements Transport {
     private _state;
     private connectTimer;
     private keepAliveTimer;
+    private partialFrameTimer;
     private readonly reconnectTimer;
     private readonly dataHandlers;
     private readonly closeHandlers;
@@ -39,8 +46,25 @@ export declare class WsTransport implements Transport {
     get handlerCount(): number;
     /** Delay the reconnect policy would use for the next attempt (diagnostics/tests). */
     nextReconnectDelay(): number;
+    /** Whether the partial-frame stall timer is currently armed (lifecycle assertions in tests). */
+    get partialFrameTimeoutPending(): boolean;
+    /**
+     * Report whether the layer above currently holds an incomplete
+     * inbound frame. Framing lives above this transport, so the stall
+     * signal has to cross the boundary explicitly: while a partial
+     * frame is pending, a stall timer runs that protocol pongs cannot
+     * reset — a peer that sends part of a frame and then only answers
+     * pings otherwise updates lastActivityAt forever and the HB-527
+     * watchdog never fires, leaving the session wedged open with no
+     * completed frame (HB-527 add.1). Reporting `true` again while a
+     * timer is already armed does not extend the deadline, so a
+     * drip-feed of further partial chunks cannot evade it; reporting
+     * `false` (the frame completed or was dropped) disarms it.
+     */
+    notePartialFramePending(pending: boolean): void;
     private startKeepAlive;
     private stopKeepAlive;
+    private clearPartialFrameTimer;
     private clearConnectTimer;
     private emitError;
     /** Notify close subscribers, then engage the reconnect policy for an unexpected close. */

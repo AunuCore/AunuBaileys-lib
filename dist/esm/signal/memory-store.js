@@ -22,10 +22,21 @@ const copy = (bytes) => new Uint8Array(bytes);
  * the same decision the auth-state adapter's identity save makes.
  * (This store's only other structured throw is a ConfigError for a
  * bad constructor option, which does not fit a record failure.)
+ *
+ * A zero-length array is rejected the same way (HB-717 addendum 1):
+ * the auth-state adapter already refuses 0-byte key material at its
+ * save boundary, and this store must not diverge — a stored 0-byte
+ * TOFU pin makes every trust check for that peer fail (the pin's
+ * length never matches a real 32-byte key), and a stored 0-byte
+ * pre-key loads back as a key that can never work. No key-material
+ * field this guard covers is ever legitimately empty.
  */
 const reqBytes = (value, what) => {
     if (!(value instanceof Uint8Array)) {
         throw new SignalError('invalid-record', `${what} must be a byte array`, { what });
+    }
+    if (value.byteLength === 0) {
+        throw new SignalError('invalid-record', `${what} must not be empty`, { what });
     }
     return value;
 };

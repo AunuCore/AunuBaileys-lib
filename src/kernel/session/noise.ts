@@ -49,6 +49,48 @@ export const PINNED_CERT_ROOT = {
 export const MAX_FRAME_SIZE = 10 * 1024 * 1024
 const MAX_WIRE_LENGTH = 0xffffff
 
+/** Largest delay a platform timer accepts without overflowing to ~1ms. */
+const MAX_TIMER_MS = 2_147_483_647
+
+/**
+ * Default budget for one frame to finish reassembling once its first
+ * bytes have arrived. Without a bound, a peer that sends part of a
+ * frame and then only keepalive traffic leaves the partial frame
+ * buffered forever and the session wedged open with no error and no
+ * progress (HB-527 add.1). The deadline is anchored at the first
+ * partial byte: later chunks of the same frame do not extend it, so a
+ * drip-feed cannot evade expiry.
+ */
+export const DEFAULT_PARTIAL_FRAME_TIMEOUT_MS = 30_000
+
+const sanitizePartialFrameTimeoutMs = (value: number | undefined): number => {
+	if (value === undefined) {
+		return DEFAULT_PARTIAL_FRAME_TIMEOUT_MS
+	}
+
+	// Host-supplied, so sanitized at this boundary: a non-finite or
+	// negative value degrades to the default, an explicit 0 disables
+	// the deadline, and anything positive is clamped to the timer
+	// range so it cannot overflow into an immediate expiry.
+	if (!Number.isFinite(value) || value < 0) {
+		return DEFAULT_PARTIAL_FRAME_TIMEOUT_MS
+	}
+
+	return Math.min(Math.round(value), MAX_TIMER_MS)
+}
+
+export interface FrameReassemblerOptions {
+	/** Budget for a partial frame to complete; 0 disables the deadline. Default 30s. */
+	partialFrameTimeoutMs?: number
+	/**
+	 * Called once when a partial frame expires, with a fatal
+	 * SessionError. The owner is expected to close/reset the session,
+	 * mirroring the fatal framing-error path. When no callback is
+	 * registered, the same error is thrown by the next push() instead.
+	 */
+	onPartialFrameTimeout?: (error: SessionError) => void
+}
+
 /** Build the stream intro: the plain header, or the routed variant when routing info exists. */
 export const buildStreamIntro = (routingInfo?: Uint8Array): Uint8Array => {
 	if (!routingInfo || routingInfo.length === 0) {
@@ -118,8 +160,27 @@ export class FrameReassembler {
 	private scratchStart = 0
 	private scratchLength = 0
 	private buffered = 0
+	private readonly partialTimeoutMs: number
+	private readonly onPartialFrameTimeout: ((error: SessionError) => void) | undefined
+	private partialTimer: ReturnType<typeof setTimeout> | undefined
+	private expiredError: SessionError | undefined
+	private disposed = false
+
+	constructor(options: FrameReassemblerOptions = {}) {
+		this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs)
+		this.onPartialFrameTimeout = options.onPartialFrameTimeout
+	}
 
 	push(chunk: Uint8Array): Uint8Array[] {
+		// An expiry that fired with no callback registered surfaces
+		// here, once, as the same structured error the callback would
+		// have received; the buffer was already dropped at expiry, so
+		// the pushes after this one start from a clean stream.
+		if (this.expiredError) {
+			const error = this.expiredError
+			this.expiredError = undefined
+			throw error
+		}
 		// A non-byte chunk from a JS host must fail structured: reading
 		// `.length` off null throws a raw TypeError, and a string would be
 		// silently treated as zero bytes and drop wire data.
@@ -165,6 +226,7 @@ export class FrameReassembler {
 			frames.push(this.take(size))
 		}
 
+		this.updatePartialDeadline(frames.length > 0)
 		return frames
 	}
 
@@ -172,12 +234,81 @@ export class FrameReassembler {
 		return this.buffered
 	}
 
+	/** Whether the partial-frame deadline timer is currently armed (lifecycle assertions in tests). */
+	get partialTimeoutPending(): boolean {
+		return this.partialTimer !== undefined
+	}
+
 	reset(): void {
+		this.clearPartialTimer()
 		this.segments = []
 		this.headOffset = 0
 		this.scratchStart = 0
 		this.scratchLength = 0
 		this.buffered = 0
+	}
+
+	/** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+	dispose(): void {
+		this.disposed = true
+		this.clearPartialTimer()
+	}
+
+	/**
+	 * Maintain the reassembly deadline after a push: no buffered bytes
+	 * means no deadline; bytes left over after a completed frame are a
+	 * NEW partial frame and start a fresh deadline; bytes of a frame
+	 * already under deadline keep the original one.
+	 */
+	private updatePartialDeadline(frameCompleted: boolean): void {
+		if (this.buffered === 0) {
+			this.clearPartialTimer()
+			return
+		}
+
+		if (frameCompleted) {
+			this.clearPartialTimer()
+		}
+
+		if (this.partialTimer === undefined && !this.disposed && this.partialTimeoutMs > 0) {
+			this.partialTimer = setTimeout(() => {
+				this.partialTimer = undefined
+				this.expirePartialFrame()
+			}, this.partialTimeoutMs)
+			this.partialTimer.unref?.()
+		}
+	}
+
+	private clearPartialTimer(): void {
+		if (this.partialTimer !== undefined) {
+			clearTimeout(this.partialTimer)
+			this.partialTimer = undefined
+		}
+	}
+
+	/** Drop a partial frame that outlived its deadline and report it as a fatal session error. */
+	private expirePartialFrame(): void {
+		if (this.buffered === 0 || this.disposed) {
+			return
+		}
+
+		this.reset()
+		const error = new SessionError(
+			'frame-reassembly-timeout',
+			`incoming frame was still incomplete after ${this.partialTimeoutMs}ms; the partial frame was dropped`,
+			{ fatal: true }
+		)
+		if (this.onPartialFrameTimeout) {
+			try {
+				this.onPartialFrameTimeout(error)
+			} catch {
+				// The timeout callback must not take the process down as
+				// an uncaught exception from a timer; the owner surfaces
+				// the failure through its own error channel.
+			}
+		} else {
+			this.expiredError = error
+		}
 	}
 
 	/** Append one arrival, preserving byte order across the segment list and the scratch tail. */

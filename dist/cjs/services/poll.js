@@ -136,9 +136,26 @@ class PollManager {
         if (poll === undefined) {
             return undefined;
         }
+        // An option literally named '__proto__' assigned onto a plain
+        // object is swallowed by the prototype setter (HB-654 /
+        // SCAN-M2): the option vanished from the counts — and its
+        // votes with it — without any error. It is therefore stored
+        // as an own data property, which shadows the accessor; every
+        // other option name is an ordinary key. (A null-prototype
+        // object would also work but changes the result's shape for
+        // every consumer; the guarded key keeps counts a plain
+        // record.)
         const counts = {};
+        const setCount = (option, value) => {
+            if (option === '__proto__') {
+                Object.defineProperty(counts, option, { value, writable: true, enumerable: true, configurable: true });
+            }
+            else {
+                counts[option] = value;
+            }
+        };
         for (const option of poll.options) {
-            counts[option] = 0;
+            setCount(option, 0);
         }
         let unknown = 0;
         let totalVoters = 0;
@@ -153,7 +170,7 @@ class PollManager {
                 const index = poll.optionHashes.indexOf(hash.toLowerCase());
                 if (index >= 0) {
                     const option = poll.options[index];
-                    counts[option] = (counts[option] ?? 0) + 1;
+                    setCount(option, (counts[option] ?? 0) + 1);
                 }
                 else {
                     unknown += 1;

@@ -13,7 +13,37 @@ export interface BuildOutgoingOptions {
     aiLabel?: boolean;
     /** Forces the <biz> requirement (and therefore a secret stamp) for any kind. */
     secureMetaServiceLabel?: boolean;
+    /** Wraps the built message in the ephemeral (disappearing-message) wrapper (HB-697). */
+    ephemeral?: boolean;
+    /**
+     * Legacy interactive handling: `true` keeps a legacy buttons/list shape verbatim.
+     * `false` converts it to the equivalent native-flow interactive card before encoding.
+     * Unset preserves the shape — the shared builder never rewrites what the caller
+     * built unless asked; the send path passes `false` by default (see the catalog
+     * entry for the legacy-to-native conversion).
+     */
+    legacyInteractive?: boolean;
+    /**
+     * Reconciles PN<->LID mentions before encoding (FIX303-EXT F1). Absent means
+     * mentions pass through untouched. Any reconciler fault is fail-open: the
+     * message is sent as-is instead of failing the send.
+     */
+    mentionReconciler?: MentionReconciler;
+    /** Chat the message is addressed to; the reconciler uses it for the group-participant refresh. */
+    chatJid?: string;
+    /** Target form for reconciled mentions: 'pn' (default), 'lid', or 'keep' (leave mentions untouched). */
+    mentionFormat?: MentionFormat;
 }
+/**
+ * The ONE predicate for "building this kind stamps a messageSecret"
+ * (HB-634 addendum 1): a biz-required kind, any kind under the
+ * secure-meta label, or the rich tag card. Send-side secret pinning
+ * must consult exactly this predicate — when the pinning condition
+ * in MessagesService.send was a hand-copied subset, the richTagCard
+ * kind (added after the pinning fix) diverged and retries re-stamped
+ * a fresh secret per attempt under a pinned id.
+ */
+export declare const kindStampsMessageSecret: (kind: string, secureMetaServiceLabel?: boolean) => boolean;
 export interface BuildOutgoingResult {
     protoBytes: Uint8Array;
     requiresBiz: boolean;
@@ -65,4 +95,50 @@ export interface AddressAssertOptions {
  * the LID form hoping it renders, unless the caller explicitly opted in.
  */
 export declare const assertAddressable: (contentKind: string, address: string, options?: AddressAssertOptions) => OutboundAddressDecision;
+/** Target form for reconciled mentions. */
+export type MentionFormat = 'pn' | 'lid' | 'keep';
+/**
+ * Single-pass PN<->LID mention reconciliation over one content value:
+ * the mention list and the @digits in its text are rewritten to the
+ * chosen form using the identity map; anyone unmapped keeps the form
+ * supplied. No group refresh — use MentionReconciler when the caller
+ * wants a group re-read on an incomplete mapping.
+ */
+export declare const reconcileMentions: (content: ContentInput, identity: IdentityMap, format?: MentionFormat) => ContentInput;
+export interface MentionReconcilerOptions {
+    /** The identity map that resolves PN<->LID pairs. */
+    identity: IdentityMap;
+    /**
+     * Synchronous group-participant refresh: called with the group JID when
+     * reconciliation is incomplete; the callback is expected to learn
+     * participants into the identity map. Throttled to one call per group
+     * per ten minutes by this class. A throwing callback is fail-open.
+     */
+    refreshGroupParticipants?: (chatJid: string) => void;
+    /** Clock override for tests; defaults to Date.now. */
+    now?: () => number;
+}
+/**
+ * Stateful mention reconciler: the single-pass rewrite plus the
+ * group-participant refresh, throttled to one refresh per group per
+ * ten minutes. One instance per send path (no module-level state, per
+ * the dual-package hazard rule); dispose() drops the throttle table.
+ */
+export declare class MentionReconciler {
+    private readonly identity;
+    private readonly refreshGroupParticipants?;
+    private readonly now;
+    private readonly lastRefresh;
+    private disposedFlag;
+    constructor(options: MentionReconcilerOptions);
+    /**
+     * Reconcile mentions to the target form ('pn' default). When the
+     * mapping is incomplete for a group chat and a refresh callback was
+     * supplied, the group is refreshed once (throttled) and the rewrite
+     * runs again; anything still unmapped keeps its supplied form.
+     */
+    reconcile(content: ContentInput, chatJid?: string, format?: MentionFormat): ContentInput;
+    /** Drops the refresh throttle table; further reconcile() calls are refused. */
+    dispose(): void;
+}
 //# sourceMappingURL=content.d.ts.map

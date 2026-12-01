@@ -92,6 +92,13 @@ class NewsletterVotePoll {
         if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
             fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a malformed result');
         }
+        // HB-728: the port's `acknowledged` field was never read, so a
+        // vote the port explicitly declined still produced a success
+        // receipt. An explicit `acknowledged: false` is a failed vote,
+        // not a cast one; `true` and a void answer keep the old receipt.
+        if (raw !== undefined && raw.acknowledged === false) {
+            return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid });
+        }
         const receipt = { jid, options: [...vote.options], sentAt: this.now() };
         if (vote.serverId !== undefined) {
             receipt.serverId = vote.serverId;

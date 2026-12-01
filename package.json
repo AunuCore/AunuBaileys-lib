@@ -111,6 +111,29 @@
     "NOTICE",
     "README.md"
   ],
+  "keywords": [
+    "aunubaileys",
+    "aunucore",
+    "automation",
+    "baileys",
+    "bot",
+    "chatbot",
+    "esm",
+    "library",
+    "lid",
+    "multi-device",
+    "newsletter",
+    "nodejs",
+    "pairing-code",
+    "signal-protocol",
+    "typescript",
+    "websocket",
+    "whatsapp",
+    "whatsapp-api",
+    "whatsapp-automation",
+    "whatsapp-bot",
+    "whatsapp-web"
+  ],
   "license": "AGPL-3.0-only",
   "main": "./dist/cjs/index.js",
   "module": "./dist/esm/index.js",
@@ -123,5 +146,5 @@
   },
   "type": "module",
   "types": "./dist/esm/index.d.ts",
-  "version": "3.0.2"
+  "version": "3.0.4"
 }

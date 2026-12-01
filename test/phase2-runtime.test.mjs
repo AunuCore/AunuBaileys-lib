@@ -409,6 +409,19 @@ test('H: with a port the validated vote is cast and receipted locally', async ()
 	await assert.rejects(() => failing.vote(NEWSLETTER, { id: 'X1', options: ['A'] }), isCode('runtime/newsletter-vote-failed'))
 })
 
+test('H: a port answer of acknowledged: false fails without a receipt (HB-728)', async () => {
+	const declined = new NewsletterVotePoll(async () => ({ acknowledged: false }), { now: () => 4242 })
+	await assert.rejects(
+		() => declined.vote(NEWSLETTER, { serverId: '100', options: ['A'] }),
+		isCode('runtime/newsletter-vote-not-acknowledged')
+	)
+	// A void answer keeps the old receipt, exactly like acknowledged: true.
+	const silent = new NewsletterVotePoll(async () => undefined, { now: () => 4242 })
+	const receipt = await silent.vote(NEWSLETTER, { serverId: '100', options: ['A'] })
+	assert.equal(receipt.sentAt, 4242)
+	assert.equal(receipt.serverId, '100')
+})
+
 // ---------------------------------------------------------------- I: send queue
 
 const scriptedClock = () => {

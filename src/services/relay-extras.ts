@@ -516,8 +516,33 @@ export const sendLocationButtonCard = async (
 	const built = buildLocationButtonCard(spec)
 	const locationBuild = buildOutgoing(built.location)
 	const cardBuild = buildOutgoing(built.card)
-	await sender.send(jid, built.location)
-	await sender.send(jid, built.card, cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+	const locationResult = await sender.send(jid, built.location)
+	try {
+		await sender.send(jid, built.card, cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+	} catch (err) {
+		// The location is already in the chat (HB-664): a bare sender
+		// error here leaves the caller unable to tell a half-sent
+		// pair from a clean failure, and the only retry the API
+		// allowed — repeating the whole call — duplicated the
+		// location under a fresh message id. The failure is
+		// therefore rethrown as a structured partial-delivery error
+		// carrying the fact (and, when the sender returned one, the
+		// id) of the location send, so the caller can retry ONLY the
+		// card.
+		const locationId =
+			typeof locationResult === 'object' && locationResult !== null && typeof (locationResult as { id?: unknown }).id === 'string'
+				? (locationResult as { id: string }).id
+				: undefined
+		return contentFail(
+			'location-card-partial',
+			'the location message was sent but its button card failed; retry the card only — repeating the whole call would duplicate the location',
+			{
+				locationSent: true,
+				...(locationId !== undefined ? { locationMessageId: locationId } : {}),
+				cause: err instanceof KernelError ? err.code : 'unknown'
+			}
+		)
+	}
 	const sent: BuiltLocationButtonCard = {
 		...built,
 		locationBytes: locationBuild.protoBytes,

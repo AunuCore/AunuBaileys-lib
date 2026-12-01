@@ -66,11 +66,24 @@ test('payload: golden composition covers every recorded field and round-trips by
 	assert.deepEqual(roundTripped, payload)
 })
 
-test('payload: userAgent string fields alone still compose a userAgent, and omitted ones stay omitted', () => {
+test('payload: a single userAgent option composes over the wire defaults (HB-715)', () => {
 	const creds = normalizeCredentials(registeredRaw())
 	const payload = composeClientPayload(creds, { device: 'RigPhone' })
-	assert.deepEqual(payload.userAgent, { device: 'RigPhone' })
-	assert.equal(payload.webInfo, undefined)
+	// HB-715: the userAgent is always composed with the recorded wire
+	// defaults; a caller option overrides exactly its own field.
+	assert.deepEqual(payload.userAgent, {
+		platform: 14,
+		appVersion: { primary: 2, secondary: 3000, tertiary: 1056665813 },
+		mcc: '000',
+		mnc: '000',
+		osVersion: '0.1',
+		device: 'RigPhone',
+		osBuildNumber: '0.1',
+		releaseChannel: 0,
+		localeLanguageIso6391: 'en',
+		localeCountryIso31661Alpha2: 'ID'
+	})
+	assert.deepEqual(payload.webInfo, { webSubPlatform: 0 })
 	const roundTripped = decodeClientPayload(encodeClientPayload(payload))
 	assert.deepEqual(roundTripped, payload)
 })
@@ -80,8 +93,10 @@ test('payload: guards stay structured — null options, null appVersion, mistype
 
 	// Null options from an untyped caller count as no options.
 	const fromNull = composeClientPayload(creds, null)
-	assert.equal(fromNull.passive, false)
-	assert.equal(fromNull.userAgent, undefined)
+	// HB-715: registered credentials default to a login payload
+	// (passive true) and always carry the default userAgent.
+	assert.equal(fromNull.passive, true)
+	assert.deepEqual(fromNull.userAgent.appVersion, { primary: 2, secondary: 3000, tertiary: 1056665813 })
 
 	assert.throws(
 		() => composeClientPayload(creds, { appVersion: null }),

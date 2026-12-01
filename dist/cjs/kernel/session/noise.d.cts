@@ -1,3 +1,4 @@
+import { SessionError } from '../errors.js';
 import { type KeyPairBytes } from './crypto.js';
 import { type CertChain, type ClientPayloadData } from './proto.js';
 /** Stream header prepended to the first frame: 'WA', protocol 6, dictionary 3. Wire fact. */
@@ -10,6 +11,27 @@ export declare const PINNED_CERT_ROOT: {
 };
 /** Largest frame payload accepted on the receive path. */
 export declare const MAX_FRAME_SIZE: number;
+/**
+ * Default budget for one frame to finish reassembling once its first
+ * bytes have arrived. Without a bound, a peer that sends part of a
+ * frame and then only keepalive traffic leaves the partial frame
+ * buffered forever and the session wedged open with no error and no
+ * progress (HB-527 add.1). The deadline is anchored at the first
+ * partial byte: later chunks of the same frame do not extend it, so a
+ * drip-feed cannot evade expiry.
+ */
+export declare const DEFAULT_PARTIAL_FRAME_TIMEOUT_MS = 30000;
+export interface FrameReassemblerOptions {
+    /** Budget for a partial frame to complete; 0 disables the deadline. Default 30s. */
+    partialFrameTimeoutMs?: number;
+    /**
+     * Called once when a partial frame expires, with a fatal
+     * SessionError. The owner is expected to close/reset the session,
+     * mirroring the fatal framing-error path. When no callback is
+     * registered, the same error is thrown by the next push() instead.
+     */
+    onPartialFrameTimeout?: (error: SessionError) => void;
+}
 /** Build the stream intro: the plain header, or the routed variant when routing info exists. */
 export declare const buildStreamIntro: (routingInfo?: Uint8Array) => Uint8Array;
 /** Prefix a payload with its 3-byte big-endian frame length. */
@@ -36,9 +58,29 @@ export declare class FrameReassembler {
     private scratchStart;
     private scratchLength;
     private buffered;
+    private readonly partialTimeoutMs;
+    private readonly onPartialFrameTimeout;
+    private partialTimer;
+    private expiredError;
+    private disposed;
+    constructor(options?: FrameReassemblerOptions);
     push(chunk: Uint8Array): Uint8Array[];
     get bufferedBytes(): number;
+    /** Whether the partial-frame deadline timer is currently armed (lifecycle assertions in tests). */
+    get partialTimeoutPending(): boolean;
     reset(): void;
+    /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+    dispose(): void;
+    /**
+     * Maintain the reassembly deadline after a push: no buffered bytes
+     * means no deadline; bytes left over after a completed frame are a
+     * NEW partial frame and start a fresh deadline; bytes of a frame
+     * already under deadline keep the original one.
+     */
+    private updatePartialDeadline;
+    private clearPartialTimer;
+    /** Drop a partial frame that outlived its deadline and report it as a fatal session error. */
+    private expirePartialFrame;
     /** Append one arrival, preserving byte order across the segment list and the scratch tail. */
     private absorb;
     /** Move the scratch's live bytes into the segment list (ownership transfer, no copy). */

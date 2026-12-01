@@ -21,6 +21,16 @@
 // event subscription for 'close' / 'connection', a connect() and an
 // optional end(). The tree's Client satisfies it structurally.
 //
+// Ownership (HB-671): the manager is the ONLY reconnect driver for a
+// socket it manages. A socket whose close the manager has observed is
+// ended before any replacement is built, so a socket that also
+// reconnects itself (the tree's Client with its internal reconnect
+// enabled) cannot keep a second live session running alongside the
+// manager's next socket — "two sockets never run at once" includes
+// across reconnect cycles. Hosts composing the manager over such a
+// socket should still disable the socket's own reconnect where they
+// can; the end-on-close here is the enforcement when they do not.
+//
 // All state lives in the manager instance (no module singleton).
 // Every timer is owned by the instance and cancelled by dispose();
 // dispose() returns the manager to zero subscriptions and zero
@@ -69,6 +79,8 @@ class ReconnectManagerImpl {
     attemptCount = 0;
     generation = 0;
     cancelWait;
+    /** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
+    endedSockets = new WeakSet();
     /** Resolved by dispose(); wakes a loop parked on a connected socket so the loop promise settles instead of outliving the manager. */
     disposedSignal;
     resolveDisposed = () => { };
@@ -116,7 +128,19 @@ class ReconnectManagerImpl {
         this.resolveDisposed();
         this.cancelWait?.();
         this.cancelWait = undefined;
+        // The live socket is ENDED, not merely unsubscribed and
+        // forgotten (HB-659 + add. 1): the manager holds the only
+        // reference, so a teardown that only drops it leaks a live
+        // socket (and its timers) that nobody can ever close again.
+        // This also covers a socket whose connect() is still in
+        // flight — it is already assigned to this.socket before that
+        // await — and endQuietly's once-guard keeps the attempt loop's
+        // own stopped-path ending from doubling this one (HB-681).
+        const socket = this.socket;
         this.teardownSocket();
+        if (socket !== undefined) {
+            await this.endQuietly(socket);
+        }
     }
     /**
      * The one retry driver: an iterative loop, not a recursive chain
@@ -245,18 +269,43 @@ class ReconnectManagerImpl {
         this.settleFirst?.();
         if (closeInfo !== undefined) {
             // The close landed before connect() resolved: it is this
-            // cycle's close, handled by the loop like any other.
-            this.teardownSocket();
+            // cycle's close, handled by the loop like any other. The
+            // socket is ended as part of the handoff (HB-671): the
+            // manager owns reconnect, so the closed socket must not
+            // pursue a reconnect of its own alongside the next cycle.
+            if (this.socket === socket) {
+                this.teardownSocket();
+            }
+            await this.endQuietly(socket);
             return { kind: 'connected', closeInfo };
         }
         if (!this.running || generation !== this.generation) {
+            // Dispose raced a connect() that then succeeded (HB-681
+            // path A): the socket is live and connected — end it
+            // instead of returning with it still running unowned.
+            if (this.socket === socket) {
+                this.teardownSocket();
+            }
+            await this.endQuietly(socket);
             return { kind: 'stopped' };
         }
         const info = await Promise.race([closed, this.disposedSignal.then(() => undefined)]);
         if (info === undefined || !this.running || generation !== this.generation) {
+            // Dispose (or supersede) while parked on a connected
+            // socket's close (HB-681 path B): same leak, same ending.
+            // dispose() itself also ends this.socket; the once-guard
+            // in endQuietly keeps the two from doubling.
+            if (this.socket === socket) {
+                this.teardownSocket();
+            }
+            await this.endQuietly(socket);
             return { kind: 'stopped' };
         }
+        // The cycle's close: end the socket before the loop backs off
+        // and builds its replacement (HB-671) — see the closeInfo path
+        // above.
         this.teardownSocket();
+        await this.endQuietly(socket);
         return { kind: 'connected', closeInfo: info };
     }
     safeIsLoggedOut(info) {
@@ -329,6 +378,10 @@ class ReconnectManagerImpl {
         this.socket = undefined;
     }
     async endQuietly(socket) {
+        if (this.endedSockets.has(socket)) {
+            return;
+        }
+        this.endedSockets.add(socket);
         try {
             await socket.end?.();
         }

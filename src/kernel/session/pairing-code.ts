@@ -35,6 +35,15 @@ export const MAX_PAIRING_CODE_TIMEOUT_MS = 180_000
 /** Local default inside the recorded range, used when the host configures none. */
 export const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000
 
+/**
+ * Bound on credential-save awaits on the pairing path (HB-685 facet
+ * P3): the pairing TTL above is far too long for a save race, so
+ * saves race this shorter budget instead. The client wires its own
+ * credential-store budget here; direct users get the same 10 s
+ * default the client uses for store reads.
+ */
+export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000
+
 const MAX_PAIRING_REF_BYTES = 4096
 const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
@@ -401,6 +410,8 @@ export interface PairingCodeManagerOptions {
 	host: PairingCodeCredsHost
 	/** Already sanitized by the caller into the recorded 30–180 s range. */
 	timeoutMs?: number
+	/** Bound on credential-save awaits (HB-685 P3); sanitized to a positive finite value, default 10 s. */
+	saveTimeoutMs?: number
 	now?: () => number
 	/** Timer injection for tests; defaults to the platform timers. The manager owns every timer it arms and clears it on settle/dispose. */
 	setTimer?: (fn: () => void, ms: number) => unknown
@@ -418,23 +429,32 @@ interface PendingPairing {
 	finishAttempts: number
 	finishInFlight: Promise<void> | undefined
 	lastFinishError: string | undefined
+	/** Set by clearPending: a companion-finish flight that was already launched when the pending state ended (cancel, expiry, completion) must not send its node afterwards (HB-677 add. 1). */
+	cancelled: boolean
 }
 
 export class PairingCodeManager {
 	private readonly port: PairingCodePort
 	private readonly host: PairingCodeCredsHost
 	private readonly timeoutMs: number
+	private readonly saveTimeoutMs: number
 	private readonly now: () => number
 	private readonly setTimer: (fn: () => void, ms: number) => unknown
 	private readonly clearTimer: (handle: unknown) => void
 	private pending: PendingPairing | undefined
 	/** Set synchronously at request entry, cleared when the request settles: the pending state only exists after the server answers, so without this flag two concurrent requests both pass the pending check (HB-628). */
 	private requestInFlight = false
+	/** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
+	private requestCancelled = false
 
 	constructor(options: PairingCodeManagerOptions) {
 		this.port = options.port
 		this.host = options.host
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_PAIRING_CODE_TIMEOUT_MS
+		this.saveTimeoutMs =
+			options.saveTimeoutMs !== undefined && Number.isFinite(options.saveTimeoutMs) && options.saveTimeoutMs > 0
+				? Math.round(options.saveTimeoutMs)
+				: DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS
 		this.now = options.now ?? (() => Date.now())
 		this.setTimer =
 			options.setTimer ??
@@ -480,6 +500,7 @@ export class PairingCodeManager {
 		}
 
 		this.requestInFlight = true
+		this.requestCancelled = false
 		try {
 			return await this.performRequestPairingCode(phoneInput, customCode)
 		} finally {
@@ -530,6 +551,16 @@ export class PairingCodeManager {
 			throw err
 		}
 
+		if (this.requestCancelled) {
+			// Cancelled while the companion-hello query was in flight
+			// (HB-677): the server answered, but the host already
+			// cancelled — roll the provisional credentials back and
+			// refuse the request instead of creating a pending pairing
+			// the host believes is dead.
+			await this.rollbackTo(snapshot)
+			throw new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight')
+		}
+
 		const classified = classifyNodeError(response)
 		if (classified) {
 			// Rate-limited or otherwise refused: provisional credentials
@@ -551,10 +582,19 @@ export class PairingCodeManager {
 		withRef.pairingCodeGeneratedAt = generatedAt
 		this.host.setCreds(withRef)
 		try {
-			await this.host.saveCreds(snapshotCredentials(withRef))
+			await this.saveCredsBounded(snapshotCredentials(withRef))
 		} catch (err) {
 			await this.rollbackTo(snapshot)
 			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${err instanceof Error ? err.message : String(err)}`)
+		}
+
+		if (this.requestCancelled) {
+			// Cancelled while the provisional credentials were being
+			// persisted (HB-677): the last await before the pending
+			// state exists, so this is the final gate — never create
+			// the pending state for a cancelled request.
+			await this.rollbackTo(snapshot)
+			throw new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight')
 		}
 
 		const pending: PendingPairing = {
@@ -566,7 +606,8 @@ export class PairingCodeManager {
 			timer: undefined,
 			finishAttempts: 0,
 			finishInFlight: undefined,
-			lastFinishError: undefined
+			lastFinishError: undefined,
+			cancelled: false
 		}
 		pending.timer = this.setTimer(() => {
 			void this.expirePending(pending)
@@ -577,6 +618,17 @@ export class PairingCodeManager {
 
 	/** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
 	async cancelPairingCode(): Promise<boolean> {
+		if (this.requestInFlight) {
+			// The request has not produced a pending state yet
+			// (HB-677): there is nothing to roll back at this moment,
+			// but the cancellation is real — flag it, and the
+			// in-flight request rolls back and refuses with
+			// 'session/pairing-cancelled' when the server answers,
+			// instead of completing a pairing the host cancelled.
+			this.requestCancelled = true
+			return true
+		}
+
 		const pending = this.pending
 		if (!pending) {
 			return false
@@ -624,8 +676,18 @@ export class PairingCodeManager {
 		}
 
 		const echoedRef = extractPairingReference(linkNode)
-		const candidate = echoedRef ?? pending.ref
-		if (!isValidPairingRef(candidate, pending.ref, pending.generatedAt, this.now())) {
+		if (!echoedRef) {
+			// A primary_hello carrying no ref has nothing to validate
+			// (HB-648 / SCAN-S4): falling back to the stored ref would
+			// validate it against itself — vacuously true — and burn
+			// one of the three companion-finish attempts on a
+			// notification that never proved it belongs to this
+			// pairing. Ref-less notifications are ignored; the finish
+			// budget is spent only on a notification echoing a ref.
+			return false
+		}
+
+		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.now())) {
 			return false
 		}
 
@@ -633,6 +695,14 @@ export class PairingCodeManager {
 		const finishNode = buildCompanionFinishNode(pending.ref)
 		const flight = Promise.resolve()
 			.then(() => {
+				// The pending state may have ended while this flight
+				// was queued (cancel, expiry, completion — HB-677
+				// add. 1): a cancelled pairing must not send its
+				// finish node after the host was told it is cancelled.
+				if (pending.cancelled) {
+					return
+				}
+
 				this.port.sendNode(finishNode)
 			})
 			.catch((err: unknown) => {
@@ -660,6 +730,10 @@ export class PairingCodeManager {
 	}
 
 	private clearPending(pending: PendingPairing): void {
+		// Any finish flight already launched for this pending state is
+		// cancelled with it (HB-677 add. 1): the flight checks this
+		// flag before it sends.
+		pending.cancelled = true
 		if (pending.timer !== undefined) {
 			this.clearTimer(pending.timer)
 			pending.timer = undefined
@@ -671,18 +745,54 @@ export class PairingCodeManager {
 	}
 
 	/**
+	 * Race one credential-save against the save timeout (HB-685
+	 * facet P3): a host saveCreds that never settles must not wedge
+	 * the pairing path — cancel/dispose/end all await rollbackTo,
+	 * and the provisional persist awaits the save directly. On
+	 * timeout the save fails with a structured error; the timer is
+	 * owned here via the injected timers and always cleared, so a
+	 * late settlement can never surface as an orphan rejection.
+	 */
+	private async saveCredsBounded(creds: Credentials): Promise<void> {
+		let timer: unknown
+		try {
+			await Promise.race([
+				this.host.saveCreds(snapshotCredentials(creds)),
+				new Promise<never>((_resolve, reject) => {
+					timer = this.setTimer(() => {
+						reject(
+							new SessionError(
+								'creds-save-timeout',
+								`the credential store did not answer "saveCreds" within ${this.saveTimeoutMs}ms`,
+								{ operation: 'saveCreds', timeoutMs: this.saveTimeoutMs }
+							)
+						)
+					}, this.saveTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				this.clearTimer(timer)
+			}
+		}
+	}
+
+	/**
 	 * Rollback is always a whole-snapshot restore (invariant B): the
 	 * in-memory creds are replaced by the snapshot and the snapshot is
 	 * persisted again. A persistence failure during rollback is
 	 * swallowed — rollback runs from expiry/cancel/shutdown paths that
 	 * must not throw into timers or close handling; the in-memory
-	 * restore has already happened.
+	 * restore has already happened. A never-settling save is bounded
+	 * by saveCredsBounded, so rollback itself always settles (HB-685
+	 * P3): its timeout failure is swallowed exactly like any other
+	 * persistence failure.
 	 */
 	private async rollbackTo(snapshot: Credentials | undefined): Promise<void> {
 		this.host.setCreds(snapshot ? snapshotCredentials(snapshot) : undefined)
 		if (snapshot) {
 			try {
-				await this.host.saveCreds(snapshotCredentials(snapshot))
+				await this.saveCredsBounded(snapshotCredentials(snapshot))
 			} catch {
 				// See the note above: in-memory state is already restored.
 			}

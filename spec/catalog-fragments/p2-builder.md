@@ -26,12 +26,12 @@ tidak di-encode dengan field karangan dan tidak dibuang senyap.
 | Kunci konten publik | (bukan kunci konten baru) — kelas `AIRichBuilder`, `ButtonBuilder`, `ButtonV2Builder`, `CarouselBuilder`, dikelompokkan pada konstanta `MB`; konstanta versi `MESSAGE_BUILDER_VERSION = '4.7'` |
 | Bentuk proto | Sama persis dengan bentuk sasaran kompilasi: AIRich → respons kaya AI (field 97); Button → kartu interaktif native flow (field 45); ButtonV2 → tombol warisan (field 42); Carousel → kartu interaktif dengan field carousel 7 |
 | Aturan generate | Metode tercatat saja: AIRich `setTitle/setFooter/addText/addCode/addTable/addSuggest`; Button `setTitle/setBody/setFooter/setImage/addReply/addUrl/addCopy/toCard`; ButtonV2 `setTitle/setSubtitle/setBody/setFooter/setThumbnail/addButton`; Carousel `setBody/setFooter/addCard`. Semua masukan divalidasi di batas (string tidak kosong, URL http(s) untuk faset URL, koleksi terbatas: tombol ≤32, kartu ≤32, primitif mengikuti batas pembangun kaya). Tombol balas Button dikompilasi persis pola vektor katalog `interactive-card-biz-basic` (nama `cta`, paramsJson `{"id":...}`) |
-| Faset deferred (tercatat, tanpa bentuk wire tercatat) | Button `addUrl`/`addCopy` (paramsJson tombol URL/salin tidak tercatat di katalog); Button `setImage` dan header media kartu carousel (bentuk interaktif v3 tidak membawa field header media); ButtonV2 `setTitle/setSubtitle/setThumbnail` (bentuk tombol warisan hanya membawa contentText/footerText/tombol); AIRich `setTitle/setFooter` serta primitif code/table/suggestions (mengikuti daftar deferred pembangun primitif kaya); Toolkit `getMp4Preview` (bergantung perkakas eksternal di luar pohon, tanpa bentuk tercatat) dan ekspor `bind` (disebut tanpa deskripsi perilaku apa pun) |
+| Faset deferred (tercatat, tanpa bentuk wire tercatat) | Button `setImage` dan header media kartu carousel (bentuk interaktif v3 tidak membawa field header media); ButtonV2 `setTitle/setSubtitle/setThumbnail` (bentuk tombol warisan hanya membawa contentText/footerText/tombol); AIRich `setTitle/setFooter` serta primitif code/table/suggestions (mengikuti daftar deferred pembangun primitif kaya); Toolkit `getMp4Preview` (bergantung perkakas eksternal di luar pohon, tanpa bentuk tercatat) dan ekspor `bind` (disebut tanpa deskripsi perilaku apa pun) |
 | Syarat relay | Mengikuti bentuk sasaran; keluarga interaktif (Button/Carousel) mewarisi syarat `<biz>` + stempel `messageSecret` dan aturan PN dari entri 4.3 katalog utama |
 | Syarat kutipan dan sebutan | contextInfo baku lewat bentuk sasaran |
 | Peringatan render | Kartu carousel menurut deskripsi tercatat WAJIB ber-header gambar/video; pembangun menegakkan kehadiran URL media di tingkat builder, tetapi faset medianya sendiri deferred (lihat atas) — kartu terkirim tanpa media header pada versi ini |
 | Aturan pengalamatan | Mengikuti bentuk sasaran; interaktif wajib PN |
-| Status vektor | Terverifikasi pada perubahan yang sama — vektor `builder-button-basic`, `builder-buttonv2-basic`, `builder-carousel-basic`, `builder-airich-basic` (hex nyata dari encoder v3 sendiri, diisi pada perubahan yang sama) |
+| Status vektor | Terverifikasi pada perubahan yang sama — vektor `builder-button-basic`, `builder-button-url-copy`, `builder-buttonv2-basic`, `builder-carousel-basic`, `builder-airich-basic` (hex nyata dari encoder v3 sendiri, diisi pada perubahan yang sama). Catatan batch 3.0.3 (HB-616 add.2): sejak `build()` men-stamp `messageSecret` per-instans yang sama dengan yang dipakai `send()`, ketiga vektor keluarga interaktif di bawah adalah byte BENTUK tanpa field `messageSecret` penutup (field 51, 32 byte acak per instans builder); tes membandingkan byte penuh = vektor + field stamp dari secret yang dilaporkan hasil build |
 
 Vektor:
 
@@ -41,6 +41,15 @@ Vektor:
   "shape": "Pembangun pesan terpadu",
   "bytes": "ea02590a0d0a0b53656c656374204d656e7512220a2043686f6f7365206f6e65206f6620746865206f7074696f6e732062656c6f772e1a0a0a085069636b206f6e6532180a140a03637461120d7b226964223a2270696e67227d1801",
   "notes": "Button: title 'Select Menu', body 'Choose one of the options below.', footer 'Pick one', satu tombol balas ('Ping','ping'). Membuktikan kompilasi fluent → bentuk interaktif katalog tanpa pembungkus tambahan."
+}
+```
+
+```json
+{
+  "name": "builder-button-url-copy",
+  "shape": "Pembangun pesan terpadu",
+  "bytes": "ea02d20112110a0f5069636b20616e20616374696f6e2e32bc010a6b0a076374615f75726c12607b22646973706c61795f74657874223a224f70656e2057656273697465222c2275726c223a2268747470733a2f2f6578616d706c652e636f6d222c226d65726368616e745f75726c223a2268747470733a2f2f6578616d706c652e636f6d227d0a4b0a086374615f636f7079123f7b22646973706c61795f74657874223a22436f707920436f6465222c226964223a224b4f44452d31222c22636f70795f636f6465223a224b4f44452d31227d1801",
+  "notes": "Button: body 'Pick an action.', satu tombol URL ('Open Website','https://example.com') dan satu tombol salin ('Copy Code','KODE-1'). Membuktikan kompilasi fluent ke bentuk interaktif katalog dengan paramsJson tercatat D-1697-A: cta_url {display_text,url,merchant_url=url} dan cta_copy {display_text,id=copy_code,copy_code}."
 }
 ```
 

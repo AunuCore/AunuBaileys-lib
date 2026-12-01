@@ -11,6 +11,8 @@ import { ProtoWriter } from '../kernel/session/proto.js';
 import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js';
 import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js';
 const MAX_USYNC_USERS = 256;
+/** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
+const MAX_BLOCKLIST_ENTRIES = 4096;
 export class ContactsService {
     port;
     bus;
@@ -85,9 +87,14 @@ export class ContactsService {
             for (const user of childrenNamed(list, 'user')) {
                 const contactNode = childOf(user, 'contact');
                 const jid = attrOf(user, 'jid');
-                if (jid) {
-                    answered.add(jid);
+                // HB-591 add. 1: a <user> entry without a <contact> child
+                // carries no verdict, so it must not mark the number as
+                // answered — otherwise the unverified fallback below is
+                // suppressed and the number vanishes from the results.
+                if (!jid || !contactNode) {
+                    continue;
                 }
+                answered.add(jid);
                 const contactText = textOf(contactNode);
                 if (contactText) {
                     const digits = contactText.replace(/\D/g, '');
@@ -95,16 +102,24 @@ export class ContactsService {
                         answered.add(`${digits}@s.whatsapp.net`);
                     }
                 }
-                if (!jid || !contactNode) {
-                    continue;
-                }
                 results.push({ jid, exists: attrOf(contactNode, 'type') === 'in' });
             }
             // A requested number with no entry in the response was not
             // answered at all: report it explicitly as unverified
             // instead of dropping it, which would read as "checked".
             for (const number of batch) {
-                const digits = number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? '';
+                // HB-591 add. 2 + add. 3: normalise the fallback input
+                // exactly like the query path above — cut any '@'
+                // domain and any ':' device suffix FIRST, then strip
+                // every non-digit — a human-formatted number
+                // ('62899 888 777') or a device-suffixed one
+                // ('6281234567890:19') must resolve to the same JID
+                // the server answered with, or the number gets a
+                // second, contradictory entry (add. 3: stripping
+                // non-digits alone fused the device suffix into the
+                // digits, minting a ghost JID alongside the server's
+                // exists:true verdict).
+                const digits = (number.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '');
                 const requestedJid = `${digits}@s.whatsapp.net`;
                 if (digits.length > 0 && !answered.has(requestedJid)) {
                     results.push({ jid: requestedJid, exists: false, verified: false });
@@ -134,6 +149,7 @@ export class ContactsService {
             throw new KernelError('service/invalid-response', 'blocklist response carried no list node', {});
         }
         const blocklist = childrenNamed(listNode, 'item')
+            .slice(0, MAX_BLOCKLIST_ENTRIES)
             .map((entry) => attrOf(entry, 'jid'))
             .filter((jid) => jid !== undefined);
         // A fetch returns the whole list at once: that is the 'set'

@@ -221,7 +221,15 @@ export class VoipSignalingService {
                 sequence: ++this.sequence
             };
             this.tracked.set(transition.callId, tracked);
-            this.onTransition?.(transition, tracked);
+            // HB-689: a throwing host observer must not kill the
+            // remaining transitions of the same stanza — the bus and
+            // the message pipeline isolate host hooks the same way.
+            try {
+                this.onTransition?.(transition, tracked);
+            }
+            catch {
+                // Observer failures are the host's, not the stanza's.
+            }
         }
     }
     /** The tracked state of one call, or undefined when it is not (or no longer) tracked. */

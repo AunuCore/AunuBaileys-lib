@@ -389,7 +389,39 @@ export interface MessageBuildOptions {
     viewOnce?: ViewOnceVersion;
     /** Marks the message with the AI/bot metadata label in the message context info. */
     aiLabel?: boolean;
+    /** Wraps the message in the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
+    ephemeral?: boolean;
 }
+/**
+ * Envelope keys of a decoded message RECORD (the object shape a
+ * generic proto decode produces), outermost first in traversal
+ * order. The first eight mirror the byte-level wrappers this layer
+ * already unwraps; the last four are recorded envelope shapes whose
+ * byte field numbers are recorded nowhere in this tree's sources
+ * (F1) — they are therefore unwrapped at the record level only,
+ * exactly like the object-level spoiler facet (D-1506-A), and no
+ * field number is invented for them.
+ */
+export declare const MESSAGE_ENVELOPE_KEYS: readonly string[];
+export interface UnwrappedMessageRecord {
+    /** The innermost record after every envelope layer is removed. */
+    record: Record<string, unknown>;
+    /** Envelope field names traversed, outermost first. */
+    envelopes: string[];
+}
+/**
+ * Unwrap the envelope chain of a decoded message record (F1): each
+ * envelope carries its inner message either under its `message`
+ * slot or as the envelope value itself — the same two shapes the
+ * media classifier descends. The walk is depth-bounded and
+ * cycle-guarded; a malformed envelope value stops the descent and
+ * the record reached so far is returned, never a throw on wire
+ * data. Before this helper existed, a record wrapped in
+ * `lottieStickerMessage` / `audioStickerMessage` /
+ * `groupMentionedMessage` / `spoilerMessage` classified as unknown
+ * and was dropped by object-level consumers.
+ */
+export declare const unwrapMessageRecord: (input: unknown) => UnwrappedMessageRecord;
 export declare const buildMessageProto: (content: ContentInput, options?: MessageBuildOptions, depth?: number) => Uint8Array;
 /** Standalone encoder for the group sender-key distribution shape (message field 2). */
 export declare const buildSenderKeyDistributionProto: (groupId: string, distribution: Uint8Array) => Uint8Array;
@@ -400,6 +432,8 @@ export interface ParsedMessage {
     aiLabel?: boolean;
     forwarded?: boolean;
     forwardingScore?: number;
+    /** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
+    ephemeral?: boolean;
 }
 export declare const parseMessageProto: (bytes: Uint8Array, depth?: number) => ParsedMessage;
 export {};

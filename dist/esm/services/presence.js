@@ -115,12 +115,20 @@ export class PresenceService {
     }
     async sendPresenceUpdate(type, jid) {
         if (type === 'available' || type === 'unavailable') {
-            const name = this.port.creds()?.me?.name;
+            // HB-686: without a known session identity there is no id
+            // to attribute the self-echo to; sending anyway produced a
+            // phantom presence.update with an empty id. The chatstate
+            // branch below refuses the same state, so refuse here too.
+            const me = this.port.creds()?.me;
+            if (!me?.id) {
+                throw new KernelError('service/not-authenticated', 'cannot send a presence update before the session identity is known', {});
+            }
+            const name = me.name;
             this.port.sendNode({
                 tag: 'presence',
                 attrs: { type, ...(name ? { name: name.replace(/@/g, '') } : {}) }
             });
-            this.bus?.emit('presence.update', { id: this.port.creds()?.me?.id ?? '', presences: {} });
+            this.bus?.emit('presence.update', { id: me.id, presences: {} });
             return;
         }
         if (!jid) {

@@ -2,15 +2,26 @@ export interface EngineKeyPair {
     pubKey: Buffer;
     privKey: Buffer;
 }
+/** One live session entry inside a record, as the engine returns it. */
+export interface EngineSessionEntry {
+    indexInfo: {
+        baseKey: Buffer;
+        remoteIdentityKey: Buffer;
+        used?: number;
+        closed?: number;
+    };
+}
 export interface EngineSessionRecord {
     serialize(): unknown;
     haveOpenSession(): boolean;
+    getSessions(): EngineSessionEntry[];
+    isClosed(session: EngineSessionEntry): boolean;
 }
 /** Storage shape the engine classes call; every method may be async. */
 export interface EngineStorage {
     loadSession(id: string): Promise<EngineSessionRecord | null | undefined>;
     storeSession(id: string, session: EngineSessionRecord): Promise<void>;
-    isTrustedIdentity(identifier: string, identityKey: Uint8Array, direction: number): Promise<boolean>;
+    isTrustedIdentity(identifier: string, identityKey: Uint8Array, direction?: number): Promise<boolean>;
     loadPreKey(id: number | string): Promise<{
         privKey: Buffer;
         pubKey: Buffer;
@@ -56,6 +67,13 @@ interface EngineModuleShape {
         }>;
         decryptWhisperMessage(ciphertext: Buffer): Promise<Buffer>;
         decryptPreKeyWhisperMessage(ciphertext: Buffer): Promise<Buffer>;
+        getRecord(): Promise<EngineSessionRecord | null | undefined>;
+        storeRecord(record: EngineSessionRecord): Promise<void>;
+        decryptWithSessions(data: Buffer, sessions: EngineSessionEntry[]): Promise<{
+            session: EngineSessionEntry;
+            plaintext: Buffer;
+        }>;
+        readonly storage: EngineStorage;
     };
     SessionRecord: {
         deserialize(serialized: unknown): EngineSessionRecord;

@@ -18,7 +18,7 @@ export * as services from './services/index.js';
 // Convenience flat exports for the most-used codec entry points.
 export { decodeNode, encodeNode } from './kernel/codec/index.js';
 // Client facade (L2/L3 composition): createClient plus its public types.
-export { composeClientPayload, createClient } from './client/index.js';
+export { BUNDLED_WA_VERSION, WA_VERSION_SOURCE_URL, WA_WEB_SW_URL, composeClientPayload, createClient, createConnectVersionResolver, fetchLatestBaileysVersion, fetchLatestWaVersion, fetchLatestWaWebVersion } from './client/index.js';
 // Diagnostics (flight recorder): bounded, redacted session diagnostics.
 export { BLACKBOX_MAX_BYTES, BLACKBOX_MAX_ENTRIES, BLACKBOX_REDACTED, BlackBoxRecorder } from './diagnostics/index.js';
 // Migration: legacy auth-state conversion into the v3 store formats.

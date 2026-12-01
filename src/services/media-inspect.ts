@@ -72,10 +72,21 @@ const WRAPPER_KEYS = [
 	'viewOnceMessageV2',
 	'viewOnceMessageV2Extension',
 	'editedMessage',
-	'associatedChildMessage'
+	'associatedChildMessage',
+	// Recorded envelope keys the classifier previously did not know
+	// (F1): each wraps an inner message under the same `message`
+	// slot as the envelopes above, so descent is identical — without
+	// them the wrapped media was reported 'missing-media'.
+	'lottieStickerMessage',
+	'audioStickerMessage',
+	'groupMentionedMessage',
+	'spoilerMessage'
 ] as const
 
 const VIEW_ONCE_WRAPPERS: ReadonlySet<string> = new Set(['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'])
+
+/** Envelopes whose very presence marks the wrapped content as spoiler-hidden (F1). */
+const SPOILER_WRAPPERS: ReadonlySet<string> = new Set(['spoilerMessage'])
 
 const MEDIA_KEYS: readonly (readonly [string, MediaType])[] = [
 	['imageMessage', 'image'],
@@ -143,6 +154,18 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 	const instantVideo = node['instantVideoMessage']
 	if (isRecord(instantVideo)) {
 		return { mediaType: instantVideo['gifPlayback'] === true ? 'gif' : 'video', record: instantVideo }
+	}
+
+	// Sticker envelopes carrying their media fields directly instead
+	// of an inner `message` (F1): a lottie sticker classifies as a
+	// sticker, and so does the sticker half of an audio sticker. A
+	// record without media fields is not classified here — the
+	// wrapper descent below handles its inner message instead.
+	for (const key of ['lottieStickerMessage', 'audioStickerMessage'] as const) {
+		const value = node[key]
+		if (isRecord(value) && (value['mediaKey'] !== undefined || value['url'] !== undefined || value['directPath'] !== undefined)) {
+			return { mediaType: 'sticker', record: value }
+		}
 	}
 
 	for (const [key, mediaType] of MEDIA_KEYS) {
@@ -226,8 +249,12 @@ const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: bool
 	// present would report a 'ready' verdict whose media carries no
 	// key at all (HB-633). A string key classifies as missing, like
 	// the empty string already did.
-	const hasKey = key instanceof Uint8Array && key.byteLength > 0
-	if (key instanceof Uint8Array && key.byteLength > 0) {
+	// The key must be exactly 32 bytes (HB-633 addendum 2): the
+	// downloader rejects any other length and the upload path is
+	// equally strict, so a shorter or longer byte key classifies as
+	// missing instead of earning a 'ready' verdict it cannot fulfil.
+	const hasKey = key instanceof Uint8Array && key.byteLength === 32
+	if (key instanceof Uint8Array && key.byteLength === 32) {
 		media.mediaKey = key
 	}
 
@@ -288,7 +315,12 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 		}
 
 		visited.add(current)
-		if (current['viewOnce'] !== undefined && current['viewOnce'] !== false) {
+		// Only a genuinely truthy marker counts (HB-687): falsy wire
+		// values such as 0, null or '' mean the flag is unset, so
+		// treating mere presence as a mark would condemn ordinary
+		// messages as view-once. The recorded truthy forms are the
+		// boolean true and the numeric 1.
+		if (current['viewOnce'] === true || current['viewOnce'] === 1) {
 			viewOnce = true
 		}
 
@@ -303,7 +335,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 
 		const found = findMedia(current)
 		if (found !== undefined) {
-			if (found.record['viewOnce'] === true) {
+			if (found.record['viewOnce'] === true || found.record['viewOnce'] === 1) {
 				viewOnce = true
 			}
 
@@ -359,6 +391,10 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 			wrappers.push(wrapper)
 			if (VIEW_ONCE_WRAPPERS.has(wrapper)) {
 				viewOnce = true
+			}
+
+			if (SPOILER_WRAPPERS.has(wrapper)) {
+				spoiler = true
 			}
 		}
 

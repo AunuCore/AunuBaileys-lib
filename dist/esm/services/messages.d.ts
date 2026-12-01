@@ -1,6 +1,7 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { PeerPreKeyBundle } from '../signal/provider.js';
+import type { MentionFormat } from './content.js';
 import type { DomainService } from './host.js';
 import { type ContentInput, type ParsedMessage, type ViewOnceVersion } from './message-proto.js';
 export interface StoredMessage {
@@ -21,6 +22,8 @@ export interface StoredMessage {
     messageSecret?: Uint8Array;
     viewOnce?: ViewOnceVersion;
     aiLabel?: boolean;
+    /** The message travelled inside the ephemeral (disappearing-message) wrapper (HB-697); preserved so a retry re-send rebuilds the same wrapper. */
+    ephemeral?: boolean;
     /**
      * Send-side only: the secure-meta label is a stanza-level <biz>
      * decision, not a proto field, so the parser never recovers it
@@ -103,6 +106,44 @@ export type MessagesEventMap = {
         id: string;
         code: string;
     };
+    /**
+     * The store commit of a successfully decrypted inbound message
+     * threw (HB-700): the message was NOT committed and got NO
+     * receipt (invariant C — a receipt follows a commit), and the
+     * failure is observable here instead of being swallowed by the
+     * receive queue's catch-all, where it used to chain into decrypt
+     * failures on redelivery and a reset of the healthy session.
+     * The id is recorded, so a redelivery's decrypt failure (the
+     * consumed ratchet key of this same message) is recognised and
+     * never counted towards escalation either.
+     */
+    'messages.commit-failed': {
+        chatId: string;
+        id: string;
+        code: string;
+    };
+    /**
+     * The store commit of an outbound message threw AFTER its frame
+     * had already left (HB-700 addendum 1): the message WAS delivered,
+     * so it is not a dead letter — the send resolves with the sent
+     * record and the commit gap is reported here instead.
+     */
+    'messages.commit-failed-after-send': {
+        chatId: string;
+        id: string;
+        code: string;
+    };
+    /**
+     * The store lookup answering a 1:1 retry receipt threw (HB-703):
+     * the receipt was not answered, the retry cap was NOT charged
+     * (a store failure is not a peer's exhausted budget), and no
+     * misleading 'retry-limit' follows from it.
+     */
+    'messages.retry-store-failed': {
+        chatId: string;
+        messageId: string;
+        code: string;
+    };
     'messages.lock-watchdog': {
         chatId: string;
         waitedMs: number;
@@ -171,6 +212,16 @@ export interface SendOptions {
     allowLidWhenPnUnknown?: boolean;
     viewOnce?: ViewOnceVersion;
     aiLabel?: boolean;
+    /** Wraps the message in the ephemeral (disappearing-message) wrapper (HB-697). */
+    ephemeral?: boolean;
+    /**
+     * Keep a legacy buttons/list shape verbatim (FIX303-EXT item 24):
+     * the send path converts legacy interactive shapes to the native
+     * interactive card by default; pass true to keep the legacy shape.
+     */
+    legacyInteractive?: boolean;
+    /** Target form for reconciled mentions on this send ('pn' default; 'lid', or 'keep' to leave mentions untouched). */
+    mentionFormat?: MentionFormat;
     secureMetaServiceLabel?: boolean;
     /**
      * Group sends only: the member JIDs the sender-key distribution
@@ -292,6 +343,33 @@ export declare class MessagesService implements DomainService {
      * decrypt on the same (chat, peer) pair.
      */
     private readonly decryptFailures;
+    /**
+     * Ids of messages that DECRYPTED but failed to parse (HB-609
+     * addendum 4), keyed chat + canonical sender + id. A parse
+     * failure is never committed and draws no receipt, so the
+     * server redelivers the stanza; by then the ratchet key is
+     * consumed and the redelivery fails DECRYPTION — without this
+     * record that failure counted towards escalation and the third
+     * redelivery reset a healthy 1:1 session over content this
+     * layer simply cannot read. Bounded with oldest-first eviction
+     * (invariant A): an evicted id's redelivery counts again, which
+     * is safe — eviction needs a thousand newer parse failures.
+     */
+    private readonly parseFailedIds;
+    /**
+     * Ids of messages that DECRYPTED and parsed but whose store
+     * commit threw (HB-700), keyed chat + canonical sender + id.
+     * The chain is the parse failure's (HB-609 addendum 4): the
+     * message is never committed and draws no receipt, so the
+     * server redelivers it; by then the ratchet key is consumed
+     * and the redelivery fails DECRYPTION — without this record
+     * that failure counted towards escalation and the third
+     * redelivery reset a healthy 1:1 session over a store
+     * problem, after which even healthy text failed. Bounded
+     * with oldest-first eviction (invariant A), like its
+     * parse-failure sibling.
+     */
+    private readonly commitFailedIds;
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     private readReceiptsPrivacy;
     /** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
@@ -303,6 +381,53 @@ export declare class MessagesService implements DomainService {
     private receiptUnsubscribe;
     private settingsUnsubscribe;
     private disposed;
+    /**
+     * Generation counter (HB-698 addendum 4): bumped by every
+     * dispose(). Lock and receive-queue entries are stamped with
+     * the generation that created them; an entry from an older
+     * generation was detached by dispose() and must never be used
+     * after a restart — a waiter that wakes on one re-queues on a
+     * current entry instead of holding a detached lock beside a
+     * new one. start() never resets this: the entries predate the
+     * dispose that detached them, whatever the disposed latch says.
+     */
+    private generation;
+    /**
+     * Every long-lived timer this service arms (HB-698): the lock
+     * abandon watchdog, the receive-queue watchdogs and both
+     * acquireLock timers (wait and hold, addendum 2) register here
+     * and dispose() clears them all, so a disposed service holds no
+     * timer and can never emit on the shared bus after disposal
+     * (resource-budget Bagian 2/4: dispose returns zero timers).
+     */
+    private readonly serviceTimers;
+    /**
+     * Reject functions of lock waits currently parked in acquireLock
+     * (HB-698 addendum 6): dispose() settles every one with
+     * 'messages/disposed' instead of merely clearing their wait
+     * timers (addendum 2) — a cleared timer never fires, so
+     * without this a waiter hung until its holder settled,
+     * unbounded past the lock bound, with no watchdog. Entries
+     * are removed when the wait settles either way.
+     */
+    private readonly lockWaitRejects;
+    /**
+     * One mention reconciler per service (FIX303-EXT item 23),
+     * built from the port's identity map. No group-participant
+     * refresh callback: this service holds no cached group
+     * metadata, and the only group source in the tree (the groups
+     * service) is not reachable from here cheaply — an incomplete
+     * mapping therefore keeps the caller's form instead of
+     * re-reading the group. The reconciler lives for the service
+     * instance's lifetime, not per run: disposing it on service
+     * dispose would refuse every later reconcile after a restart,
+     * and its throttle table is bounded.
+     */
+    private readonly mentionReconciler;
+    /** Arm a service-owned timer; it unregisters itself when it fires and is cleared by dispose(). */
+    private setServiceTimer;
+    /** Disarm a service-owned timer (a no-op once it fired or dispose() cleared it). */
+    private clearServiceTimer;
     constructor(port: SessionPort, bus: TypedBus<MessagesEventMap>, options?: MessagesServiceOptions);
     get messageStore(): MessageStore;
     deadLetters(): DeadLetterEntry[];
@@ -367,6 +492,10 @@ export declare class MessagesService implements DomainService {
      * proceeds anyway — the wait is cancelled, the holder is never
      * killed mid-operation, and no message is dropped over a stuck
      * queue. Queue entries delete themselves as soon as they drain.
+     * A stanza that wakes on a queue entry detached by dispose()
+     * (HB-698 addendum 4) is queued again on the current
+     * generation's entry instead of running beside stanzas queued
+     * on a new one, so the per-sender order survives a restart.
      */
     private enqueueReceive;
     private handleIncoming;
@@ -387,6 +516,8 @@ export declare class MessagesService implements DomainService {
     private failureKeyOf;
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     private canonicalJid;
+    /** The signal peer id of a JID's canonical form (HB-549 addenda 3–4): sessions are keyed under the canonical peer, never under a linked alternate form. */
+    private canonicalPeerId;
     private buildReceiptNode;
     /**
      * Every dedup key form of one incoming message (Bagian 5 +
@@ -482,6 +613,36 @@ export declare class MessagesService implements DomainService {
      * decrypted against a half-reset session.
      */
     private noteDecryptFailure;
+    /**
+     * A post-decryption PARSE failure (HB-609 addendum 2): the
+     * plaintext decrypted fine but its content shape is unknown to
+     * this layer (for example a content type from a newer client).
+     * That is a content failure, not a session failure — it is
+     * surfaced on the same failure event for observability, but it
+     * never advances the decrypt-failure counter, never escalates
+     * and never resets the healthy session or draws a retry receipt:
+     * counting it there destroyed a working session every three
+     * unknown-shape messages and re-armed the same destruction on
+     * every redelivery of the same unparseable content. The id is
+     * recorded (addendum 4) because the redelivery itself fails
+     * decryption — the ratchet key is already consumed — and must
+     * be recognised at the decrypt-failure site, not counted there.
+     */
+    private noteParseFailure;
+    /** The record key for one never-committed message: chat + canonical sender + id (HB-609 addendum 4, HB-700). */
+    private uncommittedMessageKeyOf;
+    /**
+     * A pre-decrypt VALIDATION failure (HB-609 addendum 3): the
+     * engine rejected the stanza before touching session state
+     * (unknown ciphertext kind, empty/non-bytes body). Like a parse
+     * failure, it is surfaced on the same failure event for
+     * observability, but it never advances the decrypt-failure
+     * counter, never escalates and never resets the healthy session
+     * or draws a retry receipt: counting it there reset a working
+     * session every three malformed stanzas, and the following valid
+     * message then failed against the deleted session.
+     */
+    private noteValidationFailure;
     /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
      * the recovery bundle FIRST, drop the stale session and identity
@@ -594,6 +755,8 @@ export declare class MessagesService implements DomainService {
      */
     private emitMediaRetryUpdate;
     private handleRetryReceipt;
+    /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */
+    private restoreRetryCount;
     /**
      * Parse the session bundle a 1:1 retry receipt may carry
      * (HB-614): a `<registration>` child (the peer's registration id
@@ -629,6 +792,18 @@ export declare class MessagesService implements DomainService {
      * finally releases the lock for the next waiter. The watchdog
      * never kills the transport and never guesses the stuck
      * operation's outcome.
+     *
+     * A waiter that wakes on a lock entry detached by dispose()
+     * (HB-698 addendum 4) does not take that entry: it steps out
+     * of the detached chain and queues again on the current
+     * generation's entry, so it serialises behind whatever holds
+     * the chat now instead of running beside a new send under a
+     * second lock. This is the second line: dispose() settles a
+     * parked waiter first (addendum 6), so the re-queue only runs
+     * for a waiter whose turn came due exactly as dispose+restart
+     * landed — one repeat per dispose — and a disposed (not
+     * restarted) service still fails the waiter with
+     * 'messages/disposed', exactly as before.
      */
     private acquireLock;
 }

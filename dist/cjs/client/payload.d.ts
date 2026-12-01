@@ -1,35 +1,76 @@
 import type { Credentials } from '../kernel/session/creds.js';
 import type { AppVersionData, ClientPayloadData } from '../kernel/session/proto.js';
 export interface ClientPayloadOptions {
-    /** Sent as the `passive` field. Default false. */
+    /**
+     * Sent as the `passive` field. Defaults by mode: true for a login
+     * payload (registered identity), false for a registration payload.
+     */
     passive?: boolean;
     /**
-     * Pinned application version, supplied by the caller. There is no
-     * built-in default: an invented version string would be a wire claim
-     * this library cannot back, so omitting it omits the field.
+     * Application version sent as userAgent.appVersion. The client
+     * injects the resolved latest wire version here at connect time;
+     * an explicit host pin wins over that resolution. When nobody
+     * supplies a version, the bundled floor version is used so the
+     * payload always carries one.
      */
     appVersion?: AppVersionData;
-    /** userAgent.platform — only ever sent when the caller states it explicitly. */
+    /** userAgent.platform. Default 14 (web). */
     platform?: number;
-    /** userAgent.mcc — only ever sent when the caller states it explicitly. */
+    /** userAgent.mcc. Default '000'. */
     mcc?: string;
-    /** userAgent.mnc — only ever sent when the caller states it explicitly. */
+    /** userAgent.mnc. Default '000'. */
     mnc?: string;
-    /** userAgent.osVersion — only ever sent when the caller states it explicitly. */
+    /** userAgent.osVersion. Default '0.1'. */
     osVersion?: string;
-    /** userAgent.manufacturer — only ever sent when the caller states it explicitly. */
+    /** userAgent.manufacturer — omitted unless the caller states it. */
     manufacturer?: string;
-    /** userAgent.device — only ever sent when the caller states it explicitly. */
+    /** userAgent.device. Default 'Desktop'. */
     device?: string;
-    /** userAgent.osBuildNumber — only ever sent when the caller states it explicitly. */
+    /** userAgent.osBuildNumber. Default '0.1'. */
     osBuildNumber?: string;
-    /** webInfo.webSubPlatform — only ever sent when the caller states it explicitly. */
+    /** userAgent.phoneId — omitted unless the caller states it. */
+    phoneId?: string;
+    /** userAgent.releaseChannel. Default 0 (release). */
+    releaseChannel?: number;
+    /** userAgent.localeLanguageIso6391. Default 'en'. */
+    localeLanguageIso6391?: string;
+    /** userAgent.localeCountryIso31661Alpha2, from this country code option. Default 'ID'. */
+    countryCode?: string;
+    /** webInfo.webSubPlatform. Default 0 (web browser). */
     webSubPlatform?: number;
+    /** connectType. Default 1 (WIFI_UNKNOWN). */
+    connectType?: number;
+    /** connectReason. Default 1 (USER_ACTIVATED). */
+    connectReason?: number;
+    /** pushName override. Default: the registered identity's name (login only). */
+    pushName?: string;
+    /** deviceProps.os. Default 'Chrome'. */
+    devicePropsOs?: string;
+    /** deviceProps.platformType. Default 1 (desktop browser). */
+    devicePropsPlatformType?: number;
+    /** deviceProps.requireFullSync. Default false. */
+    requireFullSync?: boolean;
+}
+/**
+ * The signed pre-key material a registration payload is built from,
+ * in the flattened wire shape: the key id, the public key bytes and
+ * the signature over them. The client obtains it from the signal
+ * provider's own pre-key bundle at handshake time.
+ */
+export interface RegistrationMaterial {
+    signedPreKey: {
+        keyId: number;
+        publicKey: Uint8Array;
+        signature: Uint8Array;
+    };
 }
 /**
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same
- * payload.
+ * payload. `registration` is required when the credentials carry no
+ * registered identity yet: without the signed pre-key material there
+ * is no valid registration payload, and composing one anyway is the
+ * HB-715 failure mode.
  */
-export declare const composeClientPayload: (creds: Credentials, options?: ClientPayloadOptions) => ClientPayloadData;
+export declare const composeClientPayload: (creds: Credentials, options?: ClientPayloadOptions, registration?: RegistrationMaterial) => ClientPayloadData;
 //# sourceMappingURL=payload.d.ts.map

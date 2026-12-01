@@ -2,8 +2,9 @@
 //
 // The socket is an implementation detail behind the Transport interface:
 // swapping it for another WebSocket client must not affect the session
-// layer. All timers created here (connect timeout, keepalive) are owned
-// by this instance and cleared on close/dispose.
+// layer. All timers created here (connect timeout, keepalive,
+// partial-frame stall) are owned by this instance and cleared on
+// close/dispose.
 import WebSocket from 'ws';
 import { TransportError } from '../errors.js';
 import { backoffDelay, ReconnectTimer } from './transport.js';
@@ -39,6 +40,7 @@ export class WsTransport {
     _state = 'idle';
     connectTimer;
     keepAliveTimer;
+    partialFrameTimer;
     reconnectTimer;
     dataHandlers = new Set();
     closeHandlers = new Set();
@@ -173,6 +175,7 @@ export class WsTransport {
                     return;
                 }
                 this.stopKeepAlive();
+                this.clearPartialFrameTimer();
                 const wasOpen = this._state === 'open';
                 const failedAttempt = this.lastAttemptFailed;
                 this.lastAttemptFailed = false;
@@ -225,6 +228,7 @@ export class WsTransport {
         this.closeExpected = true;
         this.reconnectTimer?.stop();
         this.stopKeepAlive();
+        this.clearPartialFrameTimer();
         this.clearConnectTimer();
         const socket = this.socket;
         if (!socket) {
@@ -277,6 +281,7 @@ export class WsTransport {
         this.disposed = true;
         this.reconnectTimer?.stop();
         this.stopKeepAlive();
+        this.clearPartialFrameTimer();
         this.clearConnectTimer();
         if (this.socket) {
             try {
@@ -311,6 +316,47 @@ export class WsTransport {
     /** Delay the reconnect policy would use for the next attempt (diagnostics/tests). */
     nextReconnectDelay() {
         return backoffDelay(this.reconnectTimer?.attempts ?? 0, this.options.reconnect || {});
+    }
+    /** Whether the partial-frame stall timer is currently armed (lifecycle assertions in tests). */
+    get partialFrameTimeoutPending() {
+        return this.partialFrameTimer !== undefined;
+    }
+    /**
+     * Report whether the layer above currently holds an incomplete
+     * inbound frame. Framing lives above this transport, so the stall
+     * signal has to cross the boundary explicitly: while a partial
+     * frame is pending, a stall timer runs that protocol pongs cannot
+     * reset — a peer that sends part of a frame and then only answers
+     * pings otherwise updates lastActivityAt forever and the HB-527
+     * watchdog never fires, leaving the session wedged open with no
+     * completed frame (HB-527 add.1). Reporting `true` again while a
+     * timer is already armed does not extend the deadline, so a
+     * drip-feed of further partial chunks cannot evade it; reporting
+     * `false` (the frame completed or was dropped) disarms it.
+     */
+    notePartialFramePending(pending) {
+        if (!pending) {
+            this.clearPartialFrameTimer();
+            return;
+        }
+        if (this.disposed || this.partialFrameTimer !== undefined) {
+            return;
+        }
+        const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000);
+        this.partialFrameTimer = setTimeout(() => {
+            this.partialFrameTimer = undefined;
+            if (this.disposed || !this.socket) {
+                return;
+            }
+            this.emitError(new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.options.url}`));
+            try {
+                this.socket.terminate();
+            }
+            catch {
+                // already gone; the close path handles the fallout
+            }
+        }, timeoutMs);
+        this.partialFrameTimer.unref?.();
     }
     startKeepAlive() {
         // Clamped to the 32-bit timer range (HB-542): an unclamped
@@ -353,6 +399,12 @@ export class WsTransport {
         if (this.keepAliveTimer !== undefined) {
             clearInterval(this.keepAliveTimer);
             this.keepAliveTimer = undefined;
+        }
+    }
+    clearPartialFrameTimer() {
+        if (this.partialFrameTimer !== undefined) {
+            clearTimeout(this.partialFrameTimer);
+            this.partialFrameTimer = undefined;
         }
     }
     clearConnectTimer() {

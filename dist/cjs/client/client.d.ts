@@ -5,6 +5,7 @@ import { type Credentials, type CredsStore, type RawCredentials } from '../kerne
 import { type PairingEvent, type PairingState } from '../kernel/session/pairing.js';
 import { type BackoffOptions, type Transport } from '../kernel/transport/transport.js';
 import { type SignalProvider } from '../signal/index.js';
+import type { FetchLatestVersion } from '../services/version-store.js';
 import { type ClientPayloadOptions } from './payload.js';
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 export type ClientEventMap = {
@@ -114,13 +115,34 @@ export interface ClientOptions {
     transportFactory?: (url: string) => Transport;
     routingInfo?: Uint8Array;
     payloadOptions?: ClientPayloadOptions;
+    /**
+     * Fetch port for the latest wire application version, consulted at
+     * connect time when payloadOptions.appVersion is not pinned
+     * (auto-catch, HB-715 addendum). The default port reads the public
+     * version source over HTTPS with a bounded timeout; tests inject a
+     * stub so the suite stays offline. Resolution is monotonic and can
+     * never fail the connect: failures degrade to the remembered or
+     * bundled floor version.
+     */
+    fetchLatestVersion?: FetchLatestVersion;
     /** Which challenge channel to enter after the handshake when unregistered. Default 'scan'. */
     pairingMode?: 'scan' | 'code';
     /** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
     pairingCodeTimeoutMs?: number;
     connectTimeoutMs?: number;
+    /** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value; default 10000. */
+    credsLoadTimeoutMs?: number;
     /** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
     keepAliveIntervalMs?: number;
+    /**
+     * Deadline for an incomplete inbound frame (HB-527 add.1): a
+     * partial frame that never completes is dropped and the session
+     * torn down once this elapses. Sanitized to a positive finite
+     * value clamped to the 32-bit timer range; undefined selects the
+     * 30 s default; 0 disables the deadline. Passed through to the
+     * frame reassembler.
+     */
+    partialFrameTimeoutMs?: number;
     /** Signed pre-key rotation period. Undefined selects the 24h default; 0 disables rotation; positive values are clamped to the 32-bit timer range. */
     signedPreKeyRotationMs?: number;
     /** Delay before a scheduled prewarm job starts its connect attempt. Default 0; invalid or negative values degrade to 0; positive values are clamped to the 32-bit timer range. The delay is what makes a not-yet-started job replaceable (spec resource-budget.md, Prewarm row). */

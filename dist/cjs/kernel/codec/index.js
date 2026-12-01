@@ -1,10 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TOKEN_LOOKUP = exports.TAG = exports.SINGLE_TOKENS = exports.DOUBLE_TOKENS = exports.serverForDomainType = exports.parseJid = exports.JID_DOMAIN = exports.isJid = exports.formatJid = exports.encodeNode = exports.MAX_NODE_DEPTH = exports.MAX_DECOMPRESSED_SIZE = exports.decodeNode = void 0;
+exports.TOKEN_LOOKUP = exports.TAG = exports.SINGLE_TOKENS = exports.DOUBLE_TOKENS = exports.serverForDomainType = exports.parseJid = exports.JID_DOMAIN = exports.isJid = exports.formatJid = exports.encodeNode = exports.MAX_TOTAL_NODES = exports.MAX_NODE_DEPTH = exports.MAX_DECOMPRESSED_SIZE = exports.decodeNode = void 0;
 var decode_js_1 = require("./decode.js");
 Object.defineProperty(exports, "decodeNode", { enumerable: true, get: function () { return decode_js_1.decodeNode; } });
 Object.defineProperty(exports, "MAX_DECOMPRESSED_SIZE", { enumerable: true, get: function () { return decode_js_1.MAX_DECOMPRESSED_SIZE; } });
 Object.defineProperty(exports, "MAX_NODE_DEPTH", { enumerable: true, get: function () { return decode_js_1.MAX_NODE_DEPTH; } });
+Object.defineProperty(exports, "MAX_TOTAL_NODES", { enumerable: true, get: function () { return decode_js_1.MAX_TOTAL_NODES; } });
 var encode_js_1 = require("./encode.js");
 Object.defineProperty(exports, "encodeNode", { enumerable: true, get: function () { return encode_js_1.encodeNode; } });
 var jid_js_1 = require("./jid.js");

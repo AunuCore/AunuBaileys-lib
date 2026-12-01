@@ -94,6 +94,16 @@ class SendQueue {
         this.perChatDelayMs = sanitizeGap(options.perChatDelayMs, 'perChatDelayMs');
         this.maxPerMinute = sanitizePerMinute(options.maxPerMinute);
         this.maxQueueSize = sanitizeQueueSize(options.maxQueueSize);
+        // The injected clock/wait are validated like the port (HB-676):
+        // a non-function now/sleep used to pass construction and then
+        // throw inside pump(), where the failure dropped a shifted
+        // entry and orphaned the caller's promise.
+        if (options.now !== undefined && typeof options.now !== 'function') {
+            fail('send-queue-invalid-options', 'now must be a function when supplied', { now: typeof options.now });
+        }
+        if (options.sleep !== undefined && typeof options.sleep !== 'function') {
+            fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof options.sleep });
+        }
         this.now = options.now ?? Date.now;
         this.sleep = options.sleep ?? defaultSleep;
     }
@@ -167,27 +177,43 @@ class SendQueue {
                     entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
                     continue;
                 }
-                await this.waitForSlot(entry.chatId);
-                if (this.disposed) {
-                    entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
-                    continue;
-                }
-                const startedAt = this.now();
-                this.lastGlobalStartAt = startedAt;
-                this.lastChatStartAt.set(entry.chatId, startedAt);
-                // Start times are recorded ONLY when a per-minute cap
-                // is configured (HB-610): the rolling window is the
-                // array's only reader, and uncapped it was pushed on
-                // every send and never pruned — unbounded dead weight
-                // for the queue's whole lifetime (invariant A).
-                if (this.maxPerMinute !== undefined) {
-                    this.recentStarts.push(startedAt);
-                }
+                // The whole per-entry body is guarded (HB-676): the
+                // entry is already shifted, so a throwing injected
+                // clock/wait (waitForSlot, now) must reject THIS entry
+                // and let the loop continue — an exception escaping
+                // pump() dropped the entry (its caller's promise hung
+                // forever) and left pump()'s own promise an unhandled
+                // rejection.
                 try {
-                    entry.resolve(await this.port(entry.chatId, entry.content));
+                    await this.waitForSlot(entry.chatId);
+                    if (this.disposed) {
+                        entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
+                        continue;
+                    }
+                    const startedAt = this.now();
+                    this.lastGlobalStartAt = startedAt;
+                    this.lastChatStartAt.set(entry.chatId, startedAt);
+                    // Start times are recorded ONLY when a per-minute cap
+                    // is configured (HB-610): the rolling window is the
+                    // array's only reader, and uncapped it was pushed on
+                    // every send and never pruned — unbounded dead weight
+                    // for the queue's whole lifetime (invariant A).
+                    if (this.maxPerMinute !== undefined) {
+                        this.recentStarts.push(startedAt);
+                    }
+                    try {
+                        entry.resolve(await this.port(entry.chatId, entry.content));
+                    }
+                    catch (error) {
+                        entry.reject(error);
+                    }
                 }
                 catch (error) {
-                    entry.reject(error);
+                    entry.reject(error instanceof errors_js_1.KernelError
+                        ? error
+                        : new errors_js_1.KernelError('runtime/send-queue-wait-failed', 'the send queue pacing wait failed for this entry', {
+                            cause: error instanceof Error ? error.message : String(error)
+                        }));
                 }
             }
         }

@@ -29,6 +29,19 @@ import { BanChecker, checkBan, normalizeBanCheckNumber } from '../dist/esm/servi
 import { buildRichMenu, RichMenuBuilder, sendRichMenu } from '../dist/esm/services/rich-menu.js'
 
 const hex = (bytes) => Buffer.from(bytes).toString('hex')
+
+// HB-616 addendum 2 (batch 3.0.3): build() now stamps the same
+// per-instance messageSecret send() uses, so for secret-stamping kinds
+// the wire bytes are the recorded golden shape PLUS the trailing
+// messageSecret field (field 51: tag 9a02, inner field 3, 32 bytes)
+// carrying exactly the secret the built message reports. The secret is
+// random per builder instance, so the golden vector records the shape
+// and this helper appends the instance's own stamp for an exact match.
+const withStampedSecret = (goldenHex, built) => {
+	assert.ok(built.messageSecret, 'a secret-stamping kind must report its stamped secret')
+	assert.equal(built.messageSecret.length, 32)
+	return `${goldenHex}9a02221a20${hex(built.messageSecret)}`
+}
 const fragmentText = readFileSync(new URL('../spec/catalog-fragments/p2-builder.md', import.meta.url), 'utf8')
 const fragmentHexFor = (name) => {
 	const match = new RegExp(`"name": "${name}",\\s*"shape": "[^"]*",\\s*"bytes": "([0-9a-f]+)"`).exec(fragmentText)
@@ -135,11 +148,11 @@ test('builder A: Button compiles to the interactive shape and matches the golden
 		}
 	})
 	assert.deepEqual(built.deferred, [])
-	assert.equal(hex(built.protoBytes), fragmentHexFor('builder-button-basic'))
+	assert.equal(hex(built.protoBytes), withStampedSecret(fragmentHexFor('builder-button-basic'), built))
 	assert.deepEqual(parseMessageProto(built.protoBytes).content, built.content)
 })
 
-test('builder A: Button URL/copy actions and header image are deferred per facet', () => {
+test('builder A: Button URL/copy actions encode (D-1697-A); header image stays deferred per facet', () => {
 	const built = new ButtonBuilder()
 		.setBody('Pilih aksi.')
 		.setImage('https://example.com/header.jpg')
@@ -147,18 +160,34 @@ test('builder A: Button URL/copy actions and header image are deferred per facet
 		.addUrl('Open Website', 'https://example.com')
 		.addCopy('Copy Code', 'KODE-1')
 		.build()
-	assert.deepEqual(built.content.interactive.buttons, [{ name: 'cta', paramsJson: '{"id":"ping"}' }])
+	assert.deepEqual(built.content.interactive.buttons, [
+		{ name: 'cta', paramsJson: '{"id":"ping"}' },
+		{
+			name: 'cta_url',
+			paramsJson: '{"display_text":"Open Website","url":"https://example.com","merchant_url":"https://example.com"}'
+		},
+		{ name: 'cta_copy', paramsJson: '{"display_text":"Copy Code","id":"KODE-1","copy_code":"KODE-1"}' }
+	])
 	assert.deepEqual(
 		built.deferred.map((entry) => entry.kind),
-		['urlButton', 'copyButton', 'headerImage']
+		['headerImage']
 	)
+	assert.deepEqual(parseMessageProto(built.protoBytes).content, built.content)
 })
 
-test('builder A: Button with only deferred actions and no body refuses; bad inputs fail structured', () => {
-	structured(() => new ButtonBuilder().addUrl('Open', 'https://example.com').build(), 'builder-no-encodable-content')
+test('builder A: Button with only URL/copy actions builds; bad inputs fail structured', () => {
+	const built = new ButtonBuilder().addUrl('Open', 'https://example.com').build()
+	assert.deepEqual(built.content.interactive.buttons, [
+		{
+			name: 'cta_url',
+			paramsJson: '{"display_text":"Open","url":"https://example.com","merchant_url":"https://example.com"}'
+		}
+	])
+	assert.deepEqual(built.deferred, [])
 	structured(() => new ButtonBuilder().addUrl('Open', 'bukan-url'), 'builder-invalid-input')
 	structured(() => new ButtonBuilder().addReply('', 'x'), 'builder-invalid-input')
 	structured(() => new ButtonBuilder().setImage('ftp://example.com/x.jpg'), 'builder-invalid-input')
+	structured(() => new ButtonBuilder().build(), 'builder-no-encodable-content')
 })
 
 // ---- D-1487-A: ButtonV2 --------------------------------------------------------------
@@ -180,7 +209,7 @@ test('builder A: ButtonV2 compiles to the legacy buttons shape and matches the g
 			]
 		}
 	})
-	assert.equal(hex(built.protoBytes), fragmentHexFor('builder-buttonv2-basic'))
+	assert.equal(hex(built.protoBytes), withStampedSecret(fragmentHexFor('builder-buttonv2-basic'), built))
 	assert.deepEqual(parseMessageProto(built.protoBytes).content, built.content)
 })
 
@@ -211,7 +240,7 @@ test('builder A: Carousel compiles two media cards and matches the golden vector
 		built.deferred.map((entry) => entry.kind),
 		['headerImage', 'headerImage']
 	)
-	assert.equal(hex(built.protoBytes), fragmentHexFor('builder-carousel-basic'))
+	assert.equal(hex(built.protoBytes), withStampedSecret(fragmentHexFor('builder-carousel-basic'), built))
 	assert.deepEqual(parseMessageProto(built.protoBytes).content, built.content)
 })
 

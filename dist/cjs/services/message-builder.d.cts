@@ -11,12 +11,23 @@ export declare const MAX_CAROUSEL_CARDS = 32;
  * structurally; tests inject a recording fake.
  */
 export interface BuilderSender {
-    send: (chatJid: string, content: ContentInput) => Promise<unknown>;
+    send: (chatJid: string, content: ContentInput, options?: {
+        messageSecret?: Uint8Array;
+    }) => Promise<unknown>;
 }
 export interface BuiltBuilderMessage {
     content: ContentInput;
     protoBytes: Uint8Array;
     deferred: RichDeferred[];
+    /**
+     * The message secret stamped into protoBytes, when the content
+     * kind stamps one (HB-616 addendum 2). `send()` forwards exactly
+     * this secret to the sender port, so the bytes that leave are the
+     * bytes `build()` returned — a biz-required kind rebuilt per send
+     * with a fresh secret made the returned protoBytes a message that
+     * was never sent.
+     */
+    messageSecret?: Uint8Array;
 }
 /**
  * Fluent rich-response builder. Text primitives compile through the
@@ -26,6 +37,8 @@ export interface BuiltBuilderMessage {
 export declare class AIRichBuilder {
     private readonly sender?;
     private readonly state;
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret: Uint8Array | undefined;
     constructor(sender?: BuilderSender | undefined);
     setTitle(title: string): this;
     setFooter(footer: string): this;
@@ -46,12 +59,15 @@ export interface BuilderCard {
 /**
  * Fluent native-flow button builder, compiling to the interactive
  * card shape. Reply buttons follow the catalog vector pattern exactly
- * (name `cta`, paramsJson `{"id":...}`); URL and copy buttons have no
- * recorded params shape and are deferred per action.
+ * (name `cta`, paramsJson `{"id":...}`); URL buttons use `cta_url`
+ * with `{"display_text","url","merchant_url"}` and copy buttons use
+ * `cta_copy` with `{"display_text","id","copy_code"}` (D-1697-A).
  */
 export declare class ButtonBuilder {
     private readonly sender?;
     private readonly state;
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret: Uint8Array | undefined;
     constructor(sender?: BuilderSender | undefined);
     setTitle(title: string): this;
     setBody(body: string): this;
@@ -75,6 +91,8 @@ export declare class ButtonBuilder {
 export declare class ButtonV2Builder {
     private readonly sender?;
     private readonly state;
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret: Uint8Array | undefined;
     constructor(sender?: BuilderSender | undefined);
     setTitle(title: string): this;
     setSubtitle(subtitle: string): this;
@@ -95,6 +113,8 @@ export declare class ButtonV2Builder {
 export declare class CarouselBuilder {
     private readonly sender?;
     private readonly state;
+    /** Secret pinned across build()/send() for byte parity (HB-616 addendum 2). */
+    pinnedSecret: Uint8Array | undefined;
     constructor(sender?: BuilderSender | undefined);
     setBody(body: string): this;
     setFooter(footer: string): this;

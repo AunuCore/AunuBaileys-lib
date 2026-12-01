@@ -39,7 +39,7 @@ import { randomBytes } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError, SessionError, SignalError, TransportError } from '../kernel/errors.js';
 import { BoundedMap } from '../store/bounded-map.js';
-import { assertAddressable, BIZ_REQUIRED_KINDS, buildOutgoing } from './content.js';
+import { assertAddressable, buildOutgoing, kindStampsMessageSecret, MentionReconciler } from './content.js';
 import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js';
 import { parseMsmsgBotMessage } from './meta-ai.js';
 import { buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
@@ -60,10 +60,23 @@ export class MemoryMessageStore {
             chat = new BoundedMap({ maxEntries: MAX_MESSAGES_PER_CHAT });
             this.chats.set(chatId, chat);
         }
-        chat.set(message.id, message);
+        // The store key is namespaced by direction, like the dedup key
+        // (HB-694): a peer sees the ids of our outbound messages (they
+        // ride on every stanza we send), so an inbound message reusing
+        // one of those ids must not overwrite the outbound record —
+        // a retry receipt for our message would then be answered
+        // 'not-in-store' off the peer's record. One id therefore holds
+        // one record per direction.
+        chat.set(`${message.fromMe ? 'out' : 'in'}:${message.id}`, message);
     }
     get(chatId, id) {
-        return this.chats.get(chatId)?.get(id);
+        const chat = this.chats.get(chatId);
+        if (chat === undefined) {
+            return undefined;
+        }
+        // The outbound record wins: retry receipts are answered from
+        // it, and it is the record the id was minted for.
+        return chat.get(`out:${id}`) ?? chat.get(`in:${id}`);
     }
 }
 const DEDUP_LIMIT = 10_000;
@@ -77,6 +90,25 @@ const LOCK_DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Consecutive decrypt failures from one peer that trigger the session-recovery escalation event (O-1470-A). */
 const DECRYPT_FAILURE_ESCALATION_THRESHOLD = 3;
+/**
+ * Decrypt-path failures that are NOT cryptographic failures on an
+ * existing session and must never count towards the escalation
+ * threshold. Two families: pre-decrypt validation failures
+ * (HB-609 addendum 3) — the engine rejects these BEFORE touching
+ * any session state, an unknown ciphertext kind or an
+ * empty/non-bytes body — and post-decrypt STORE failures
+ * (HB-660 addendum 1) — the plaintext decrypted fine but the
+ * provider's session store rejected the write, so the failure is
+ * the host store's, not the peer session's; counting it reset a
+ * healthy session over a disk problem. The provider is the
+ * authority on the split: only these codes take the
+ * non-escalating path; every other decrypt error still counts.
+ */
+const PRE_DECRYPT_VALIDATION_CODES = new Set([
+    'signal/unsupported-kind',
+    'signal/invalid-ciphertext',
+    'signal/store-failed'
+]);
 /**
  * Abandon bound for a per-chat lock whose holder never settles
  * (observation K5, run-1520): a multiple of the lock bound. The
@@ -97,6 +129,8 @@ const MAX_DISTRIBUTION_GROUPS = 1_000;
 const MAX_MESSAGE_RETRY_RESENDS = 5;
 /** The retry counter map is bookkeeping only, so it is capped like every other collection. */
 const RETRY_COUNT_LIMIT = 1_000;
+/** Id records of messages that were never committed (parse failure HB-609 addendum 4, commit failure HB-700) are bookkeeping only, capped like every other collection; eviction is oldest-first. */
+const UNCOMMITTED_MESSAGE_ID_LIMIT = 1_000;
 const defaultSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
@@ -118,6 +152,34 @@ const isPermanent = (err) => {
     return false;
 };
 const isTransient = (err) => err instanceof TransportError || err instanceof SessionError || err instanceof SignalError;
+/**
+ * True only for a SignalError that genuinely means "no session
+ * exists" (HB-704): the engine has no dedicated code for it — the
+ * provider wraps the engine's 'No session record' failure as
+ * 'signal/encrypt-failed' — so the message is the evidence, with a
+ * 'no-session' code accepted as well. Every other SignalError
+ * (lock-timeout, corrupt-session, a generic encrypt failure, …) is
+ * a transient signal failure and must flow into the retry budgets
+ * as itself, never be re-labelled 'messages/no-session' permanent.
+ */
+const isNoSessionSignalError = (err) => err instanceof SignalError && (err.code.includes('no-session') || /no sessions?\b/i.test(err.message));
+/**
+ * Failure codes of a retry-receipt re-send that prove no frame ever
+ * left (HB-614 addendum 2): the lock was never acquired, the input
+ * or the addressing was refused, the service was disposed, or there
+ * is no session to encrypt under. A re-send that fails this way did
+ * not consume anything, so it must not consume the retry cap
+ * either; content/* refusals from the builder are pre-frame by
+ * construction and are recognised by their prefix at the call site.
+ */
+const PRE_SEND_FAILURE_CODES = new Set([
+    'messages/no-session',
+    'messages/lock-timeout',
+    'messages/invalid-input',
+    'messages/disposed',
+    'messages/group-members-required'
+]);
+const isPreSendFailure = (code) => PRE_SEND_FAILURE_CODES.has(code) || code.startsWith('content/');
 /** Encode a non-negative integer as `bytes` big-endian bytes (retry-receipt key ids and registration ids travel in this form). */
 const uintBytesBE = (value, bytes) => {
     const out = new Uint8Array(bytes);
@@ -282,6 +344,33 @@ export class MessagesService {
      * decrypt on the same (chat, peer) pair.
      */
     decryptFailures = new BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    /**
+     * Ids of messages that DECRYPTED but failed to parse (HB-609
+     * addendum 4), keyed chat + canonical sender + id. A parse
+     * failure is never committed and draws no receipt, so the
+     * server redelivers the stanza; by then the ratchet key is
+     * consumed and the redelivery fails DECRYPTION — without this
+     * record that failure counted towards escalation and the third
+     * redelivery reset a healthy 1:1 session over content this
+     * layer simply cannot read. Bounded with oldest-first eviction
+     * (invariant A): an evicted id's redelivery counts again, which
+     * is safe — eviction needs a thousand newer parse failures.
+     */
+    parseFailedIds = new BoundedMap({ maxEntries: UNCOMMITTED_MESSAGE_ID_LIMIT });
+    /**
+     * Ids of messages that DECRYPTED and parsed but whose store
+     * commit threw (HB-700), keyed chat + canonical sender + id.
+     * The chain is the parse failure's (HB-609 addendum 4): the
+     * message is never committed and draws no receipt, so the
+     * server redelivers it; by then the ratchet key is consumed
+     * and the redelivery fails DECRYPTION — without this record
+     * that failure counted towards escalation and the third
+     * redelivery reset a healthy 1:1 session over a store
+     * problem, after which even healthy text failed. Bounded
+     * with oldest-first eviction (invariant A), like its
+     * parse-failure sibling.
+     */
+    commitFailedIds = new BoundedMap({ maxEntries: UNCOMMITTED_MESSAGE_ID_LIMIT });
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     readReceiptsPrivacy;
     /** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
@@ -293,9 +382,67 @@ export class MessagesService {
     receiptUnsubscribe;
     settingsUnsubscribe;
     disposed = false;
+    /**
+     * Generation counter (HB-698 addendum 4): bumped by every
+     * dispose(). Lock and receive-queue entries are stamped with
+     * the generation that created them; an entry from an older
+     * generation was detached by dispose() and must never be used
+     * after a restart — a waiter that wakes on one re-queues on a
+     * current entry instead of holding a detached lock beside a
+     * new one. start() never resets this: the entries predate the
+     * dispose that detached them, whatever the disposed latch says.
+     */
+    generation = 0;
+    /**
+     * Every long-lived timer this service arms (HB-698): the lock
+     * abandon watchdog, the receive-queue watchdogs and both
+     * acquireLock timers (wait and hold, addendum 2) register here
+     * and dispose() clears them all, so a disposed service holds no
+     * timer and can never emit on the shared bus after disposal
+     * (resource-budget Bagian 2/4: dispose returns zero timers).
+     */
+    serviceTimers = new Set();
+    /**
+     * Reject functions of lock waits currently parked in acquireLock
+     * (HB-698 addendum 6): dispose() settles every one with
+     * 'messages/disposed' instead of merely clearing their wait
+     * timers (addendum 2) — a cleared timer never fires, so
+     * without this a waiter hung until its holder settled,
+     * unbounded past the lock bound, with no watchdog. Entries
+     * are removed when the wait settles either way.
+     */
+    lockWaitRejects = new Set();
+    /**
+     * One mention reconciler per service (FIX303-EXT item 23),
+     * built from the port's identity map. No group-participant
+     * refresh callback: this service holds no cached group
+     * metadata, and the only group source in the tree (the groups
+     * service) is not reachable from here cheaply — an incomplete
+     * mapping therefore keeps the caller's form instead of
+     * re-reading the group. The reconciler lives for the service
+     * instance's lifetime, not per run: disposing it on service
+     * dispose would refuse every later reconcile after a restart,
+     * and its throttle table is bounded.
+     */
+    mentionReconciler;
+    /** Arm a service-owned timer; it unregisters itself when it fires and is cleared by dispose(). */
+    setServiceTimer(callback, ms) {
+        const timer = setTimeout(() => {
+            this.serviceTimers.delete(timer);
+            callback();
+        }, ms);
+        this.serviceTimers.add(timer);
+        return timer;
+    }
+    /** Disarm a service-owned timer (a no-op once it fired or dispose() cleared it). */
+    clearServiceTimer(timer) {
+        clearTimeout(timer);
+        this.serviceTimers.delete(timer);
+    }
     constructor(port, bus, options = {}) {
         this.port = port;
         this.bus = bus;
+        this.mentionReconciler = new MentionReconciler({ identity: this.port.identity });
         this.store = options.store ?? new MemoryMessageStore();
         this.sleep = options.sleep ?? defaultSleep;
         this.lockTimeoutMs =
@@ -361,6 +508,18 @@ export class MessagesService {
     }
     dispose() {
         this.disposed = true;
+        this.generation += 1;
+        // Settle every parked lock waiter (HB-698 addendum 6):
+        // clearing the wait timers below never fires them, so a
+        // waiter would otherwise hang until its holder settled —
+        // unbounded past the lock bound, with no watchdog. Each
+        // waiter fails with the structured disposed error, exactly
+        // as if it had woken after disposal on its own.
+        const waiting = [...this.lockWaitRejects];
+        this.lockWaitRejects.clear();
+        for (const rejectWait of waiting) {
+            rejectWait(new KernelError('messages/disposed', 'the messages service was disposed while waiting for a chat lock'));
+        }
         this.unsubscribe?.();
         this.unsubscribe = undefined;
         this.notificationUnsubscribe?.();
@@ -369,6 +528,10 @@ export class MessagesService {
         this.receiptUnsubscribe = undefined;
         this.settingsUnsubscribe?.();
         this.settingsUnsubscribe = undefined;
+        for (const timer of this.serviceTimers) {
+            clearTimeout(timer);
+        }
+        this.serviceTimers.clear();
         this.locks.clear();
         this.receiveQueues.clear();
         this.overflowReceive = undefined;
@@ -378,22 +541,45 @@ export class MessagesService {
         if (typeof chatJid !== 'string' || chatJid.length === 0) {
             throw new KernelError('messages/invalid-input', 'send requires a non-empty chat JID');
         }
+        // A caller-supplied message id must be a non-empty string
+        // (HB-658 + addendum 1): an empty id was committed verbatim
+        // (frame id="", colliding store records), and a non-string id
+        // was dropped by the stanza encoder entirely — the frame left
+        // with NO id while the record sat under a numeric store key
+        // no string lookup could ever find. Both are false successes;
+        // refuse them here, mirroring the chatJid check above.
+        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0)) {
+            throw new KernelError('messages/invalid-input', 'send option messageId must be a non-empty string when supplied', {
+                messageIdType: typeof opts.messageId
+            });
+        }
         // The lock is keyed on the RESOLVED address (HB-556): two
         // callers naming the same peer in different address forms
         // resolve to one target, and serialisation must follow the
         // target, not the caller's spelling. A resolution failure is
         // not thrown here — sendOnce reproduces it inside the
         // retry/dead-letter path, exactly as before.
+        //
+        // The resolution is also PINNED for the whole call (HB-556
+        // addendum 1): the identity map mutates at runtime — an
+        // inbound stanza can teach a LID<->PN link between this
+        // resolution and a retry attempt — and re-resolving per
+        // attempt let a second send to the same peer take the OTHER
+        // form's lock and complete while this one was still in
+        // flight. Lock and target come from this one decision.
         let lockKey = chatJid;
+        let resolvedTarget;
         try {
-            lockKey = assertAddressable(contentKindOf(content), chatJid, {
+            resolvedTarget = assertAddressable(contentKindOf(content), chatJid, {
                 ...(opts.alternateAddress !== undefined ? { alternateAddress: opts.alternateAddress } : {}),
                 ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
                 identity: this.port.identity
             }).address;
+            lockKey = resolvedTarget;
         }
         catch {
             lockKey = chatJid;
+            resolvedTarget = undefined;
         }
         // One message id is pinned for the whole call (HB-557): a
         // retry re-sends the SAME message, so every attempt must carry
@@ -423,13 +609,74 @@ export class MessagesService {
             catch {
                 kind = undefined;
             }
-            if (kind !== undefined && (BIZ_REQUIRED_KINDS.has(kind) || pinnedOpts.secureMetaServiceLabel === true)) {
+            // The pinning condition is the generate condition itself
+            // (kindStampsMessageSecret, HB-634 addendum 1): a
+            // hand-copied subset here missed richTagCard when that
+            // kind landed, and its retries re-stamped a fresh secret
+            // per attempt under the pinned id.
+            if (kind !== undefined && kindStampsMessageSecret(kind, pinnedOpts.secureMetaServiceLabel)) {
                 pinnedOpts.messageSecret = new Uint8Array(randomBytes(32));
             }
         }
-        const lock = await this.acquireLock(lockKey);
+        // The lock is taken on EVERY address form of the peer known
+        // at this moment (HB-556 addendum 1): the caller's spelling,
+        // the resolved target, and the identity map's linked forms of
+        // both. A send that started before a LID<->PN link was
+        // learned holds only the form it knew; a later send — which
+        // resolves through the now-known link to the OTHER form —
+        // would otherwise take that form's free lock and complete
+        // while the first send is still in flight, two concurrent
+        // sends to one peer under two locks. Locking every known
+        // form makes the later send wait on the form the earlier
+        // send holds. Forms are acquired in sorted order so two
+        // multi-form sends can never deadlock each other, and the
+        // set is almost always a single form (unlinked peers, groups
+        // and every non-user address have no second form).
+        const lockForms = new Set([lockKey, chatJid]);
+        try {
+            for (const base of [chatJid, lockKey]) {
+                const pn = this.port.identity.pnFor(base);
+                if (pn !== undefined && pn.length > 0) {
+                    lockForms.add(pn);
+                }
+                const lid = this.port.identity.lidFor(base);
+                if (lid !== undefined && lid.length > 0) {
+                    lockForms.add(lid);
+                }
+            }
+        }
+        catch {
+            // A malformed identity form never widens or blocks the
+            // lock set already collected.
+        }
+        const lockHandles = [];
+        try {
+            for (const form of [...lockForms].sort()) {
+                lockHandles.push(await this.acquireLock(form));
+            }
+        }
+        catch (err) {
+            for (const handle of lockHandles) {
+                handle.release();
+            }
+            throw err;
+        }
+        const lock = {
+            release: () => {
+                for (const handle of lockHandles) {
+                    handle.release();
+                }
+            },
+            expired: Promise.race(lockHandles.map((handle) => handle.expired))
+        };
         const lockAcquiredAt = this.now();
-        const operation = this.sendWithRetry(chatJid, content, pinnedOpts);
+        // The generations the locks were taken in (HB-698 addendum 4):
+        // sendOnce refuses to send under an entry from an older
+        // generation — a dispose+restart between acquisition and
+        // the frame leaving must not revive the send under a
+        // detached lock.
+        const lockGenerations = lockHandles.map((handle) => handle.generation ?? this.generation);
+        const operation = this.sendWithRetry(chatJid, content, pinnedOpts, resolvedTarget, lockGenerations);
         let settled = false;
         const tracked = operation.then((result) => {
             settled = true;
@@ -475,12 +722,15 @@ export class MessagesService {
                 // locked for the life of the process. Serialisation is
                 // unaffected for any send that settles within the
                 // abandon horizon, which is ten lock bounds wide.
-                const abandonTimer = setTimeout(() => {
+                const abandonTimer = this.setServiceTimer(() => {
+                    if (this.disposed) {
+                        return;
+                    }
                     this.bus.emit('messages.lock-abandoned', { chatId: lockKey, heldMs: this.now() - lockAcquiredAt });
                     lock.release();
                 }, this.lockAbandonMs);
                 void tracked.catch(() => undefined).then(() => {
-                    clearTimeout(abandonTimer);
+                    this.clearServiceTimer(abandonTimer);
                     lock.release();
                 });
             }
@@ -507,12 +757,22 @@ export class MessagesService {
             this.port.sendNode(node);
         }
     }
-    async sendWithRetry(chatJid, content, opts) {
+    async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = []) {
         let attempts = 0;
         for (;;) {
+            // A send already in flight when the service is disposed
+            // stops at the next attempt boundary (HB-698 addendum 1):
+            // no further attempts run and no dead-letter is emitted on
+            // the shared bus after disposal — the caller simply gets
+            // the structured disposed error.
+            if (this.disposed && attempts > 0) {
+                throw new KernelError('messages/disposed', 'the messages service was disposed during send retry backoff', {
+                    chatId: chatJid
+                });
+            }
             attempts += 1;
             try {
-                return await this.sendOnce(chatJid, content, opts, attempts);
+                return await this.sendOnce(chatJid, content, opts, attempts, resolvedTarget, lockGenerations);
             }
             catch (err) {
                 const retryable = !isPermanent(err) && isTransient(err) && attempts < MAX_SEND_ATTEMPTS;
@@ -520,25 +780,57 @@ export class MessagesService {
                     await this.sleep(Math.min(SEND_BACKOFF_BASE_MS * 2 ** (attempts - 1), SEND_BACKOFF_CAP_MS));
                     continue;
                 }
-                this.recordDeadLetter(chatJid, content, err, attempts);
+                // No dead letter for a disposed send, with or without
+                // a restart since (HB-698 addendum 4): the caller
+                // holds the structured error and may retry, so a
+                // record here would double-report a send whose frame
+                // never left.
+                if (!this.disposed && errorCodeOf(err) !== 'messages/disposed') {
+                    this.recordDeadLetter(chatJid, content, err, attempts);
+                }
                 throw err;
             }
         }
     }
-    async sendOnce(chatJid, content, opts, _attempt) {
+    async sendOnce(chatJid, content, opts, _attempt, resolvedTarget, lockGenerations = []) {
         const kind = contentKindOf(content);
-        const decision = assertAddressable(kind, chatJid, {
-            ...(opts.alternateAddress !== undefined ? { alternateAddress: opts.alternateAddress } : {}),
-            ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
-            identity: this.port.identity
-        });
-        const target = decision.address;
-        const built = buildOutgoing(content, {
+        // The target is the address send() resolved and locked on
+        // (HB-556 addendum 1), when that resolution succeeded; only a
+        // send() whose own resolution failed re-resolves here, where
+        // the failure reproduces inside the retry/dead-letter path.
+        const target = resolvedTarget ??
+            assertAddressable(kind, chatJid, {
+                ...(opts.alternateAddress !== undefined ? { alternateAddress: opts.alternateAddress } : {}),
+                ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
+                identity: this.port.identity
+            }).address;
+        // Send-path shims (FIX303-EXT items 23/24): a legacy buttons/list
+        // shape converts to the native interactive card, and mentions
+        // reconcile PN<->LID — unless the caller asked to keep the
+        // legacy shape. Fail-open: a shim fault must never fail a send
+        // that used to succeed, so a throwing shimmed build falls
+        // back to the plain build, exactly as sendOnce did before the
+        // hook; a fault in the plain build still throws as before.
+        const plainOptions = {
             ...(opts.messageSecret !== undefined ? { messageSecret: opts.messageSecret } : {}),
             ...(opts.viewOnce !== undefined ? { viewOnce: opts.viewOnce } : {}),
             ...(opts.aiLabel !== undefined ? { aiLabel: opts.aiLabel } : {}),
-            ...(opts.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: opts.secureMetaServiceLabel } : {})
-        });
+            ...(opts.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: opts.secureMetaServiceLabel } : {}),
+            ...(opts.ephemeral !== undefined ? { ephemeral: opts.ephemeral } : {})
+        };
+        let built;
+        try {
+            built = buildOutgoing(content, {
+                ...plainOptions,
+                legacyInteractive: opts.legacyInteractive === true,
+                mentionReconciler: this.mentionReconciler,
+                chatJid: target,
+                ...(opts.mentionFormat !== undefined ? { mentionFormat: opts.mentionFormat } : {})
+            });
+        }
+        catch {
+            built = buildOutgoing(content, plainOptions);
+        }
         const id = opts.messageId ?? generateMessageId();
         const isGroup = classifyAddress(target) === 'group';
         let encType;
@@ -561,13 +853,22 @@ export class MessagesService {
                 ciphertext = encrypted.body;
             }
             catch (err) {
-                if (err instanceof SignalError && opts.peerBundle !== undefined) {
+                // Only a genuine no-session failure is mapped to the
+                // permanent 'messages/no-session' (HB-704): a supplied
+                // bundle is processed for exactly that failure, and
+                // every other SignalError (lock-timeout,
+                // corrupt-session, a transient encrypt failure) is
+                // rethrown AS a SignalError so sendWithRetry's budget
+                // sees a transient failure — mapping them all used to
+                // kill the send permanently on the first stall and
+                // record a dead letter claiming no session existed.
+                if (isNoSessionSignalError(err) && opts.peerBundle !== undefined) {
                     await this.port.signal.processPeerBundle(peerId, opts.peerBundle);
                     const encrypted = await this.port.signal.encryptForPeer(peerId, built.protoBytes);
                     encType = encrypted.kind;
                     ciphertext = encrypted.body;
                 }
-                else if (err instanceof SignalError) {
+                else if (isNoSessionSignalError(err)) {
                     throw new KernelError('messages/no-session', `no signal session exists for ${target} and no peer bundle was supplied`, { chatId: target, cause: err.code });
                 }
                 else {
@@ -594,6 +895,20 @@ export class MessagesService {
             attrs: { to: target, id, type: stanzaTypeFor(kind) },
             content: stanzaContent
         };
+        // Disposal may have landed while the encryption was in flight
+        // (HB-698 addendum 5): the frame must not leave from a dead
+        // service — the same post-encrypt check the group
+        // distribution site already has (addendum 3). A restart
+        // after disposal does not revive the send either (HB-698
+        // addendum 4): a lock entry from an older generation was
+        // detached by dispose(), so a send holding one must not use
+        // it after the restart — the caller gets the structured
+        // disposed error and may retry under a fresh lock.
+        if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+            throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+                chatId: chatJid
+            });
+        }
         // Bagian 6.5: the commit below happens only once the send itself
         // has succeeded. With a tracked send that is the moment the frame
         // is flushed; a rejection is a structured transient failure, so it
@@ -618,9 +933,25 @@ export class MessagesService {
             ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {}),
             ...(opts.viewOnce !== undefined ? { viewOnce: opts.viewOnce } : {}),
             ...(opts.aiLabel !== undefined ? { aiLabel: opts.aiLabel } : {}),
+            ...(opts.ephemeral !== undefined ? { ephemeral: opts.ephemeral } : {}),
             ...(opts.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: opts.secureMetaServiceLabel } : {})
         };
-        this.store.upsert(target, stored);
+        try {
+            this.store.upsert(target, stored);
+        }
+        catch (err) {
+            // The frame already left (HB-700 addendum 1): the message
+            // WAS delivered, so recording it as a failed dead letter
+            // would be a false record and a caller retry would
+            // duplicate it at the peer. The commit gap is reported on
+            // its own event and the sent record is returned — the
+            // store simply cannot answer a later retry receipt for it.
+            this.bus.emit('messages.commit-failed-after-send', {
+                chatId: target,
+                id,
+                code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+            });
+        }
         this.dedup.set(`${target}|${stored.from}|out|${id}`, true);
         return stored;
     }
@@ -648,15 +979,15 @@ export class MessagesService {
             record = undefined;
         }
         const selfJid = this.port.creds()?.me?.id;
-        const selfId = selfJid !== undefined ? peerIdFromJid(selfJid) : undefined;
+        const selfId = selfJid !== undefined ? this.canonicalPeerId(selfJid) : undefined;
         const delivered = record?.members ?? new Set();
         const pending = members.filter((member) => {
-            const peerId = peerIdFromJid(member);
+            const peerId = this.canonicalPeerId(member);
             return peerId !== selfId && (record === undefined || !record.members.has(peerId));
         });
         for (const member of pending) {
             await this.sendDistributionToMember(groupId, member, distributionMessage, opts.groupPeerBundles);
-            delivered.add(peerIdFromJid(member));
+            delivered.add(this.canonicalPeerId(member));
         }
         if (this.distributionDelivered.size >= MAX_DISTRIBUTION_GROUPS && !this.distributionDelivered.has(groupId)) {
             // Oldest-first eviction: the record is only an optimisation,
@@ -677,10 +1008,26 @@ export class MessagesService {
      * left must never become a delivery record.
      */
     async sendDistributionToMember(groupId, member, distributionMessage, bundles) {
-        const peerId = peerIdFromJid(member);
+        // The session lookup is canonicalised (HB-549 addendum 4):
+        // a member named only by their linked alternate address form
+        // must find the 1:1 session established under the canonical
+        // form — looking the session up under the raw form threw
+        // 'messages/no-session' and dead-lettered the group send
+        // while the canonical session was alive.
+        const peerId = this.canonicalPeerId(member);
         const protoBytes = buildSenderKeyDistributionProto(groupId, distributionMessage);
         let attempts = 0;
         for (;;) {
+            // A distribution in flight when the service is disposed
+            // stops at the next attempt boundary (HB-698 addendum 3):
+            // no further member is supplied and no ciphertext frame
+            // leaves from a dead service — the caller gets the same
+            // structured disposed error the send path raises.
+            if (this.disposed) {
+                throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                    chatId: groupId
+                });
+            }
             attempts += 1;
             try {
                 let encrypted;
@@ -688,7 +1035,15 @@ export class MessagesService {
                     encrypted = await this.port.signal.encryptForPeer(peerId, protoBytes);
                 }
                 catch (err) {
-                    if (err instanceof SignalError) {
+                    // The HB-704 mapping, at the distribution site
+                    // (HB-704 addendum 1): only a genuine no-session
+                    // failure consumes a supplied bundle or becomes
+                    // the permanent 'messages/no-session'; a transient
+                    // SignalError is rethrown as itself so this loop's
+                    // own budget (and the caller's) can retry it —
+                    // mapping it used to kill the whole group send on
+                    // one member's stall.
+                    if (isNoSessionSignalError(err)) {
                         const bundle = bundles?.[peerId];
                         if (bundle !== undefined) {
                             await this.port.signal.processPeerBundle(peerId, bundle);
@@ -701,6 +1056,14 @@ export class MessagesService {
                     else {
                         throw err;
                     }
+                }
+                // Disposal may have landed while the encryption was
+                // in flight (HB-698 addendum 3): the frame must not
+                // leave from a dead service.
+                if (this.disposed) {
+                    throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                        chatId: groupId
+                    });
                 }
                 await this.sendStanza({
                     tag: 'message',
@@ -767,16 +1130,20 @@ export class MessagesService {
      * proceeds anyway — the wait is cancelled, the holder is never
      * killed mid-operation, and no message is dropped over a stuck
      * queue. Queue entries delete themselves as soon as they drain.
+     * A stanza that wakes on a queue entry detached by dispose()
+     * (HB-698 addendum 4) is queued again on the current
+     * generation's entry instead of running beside stanzas queued
+     * on a new one, so the per-sender order survives a restart.
      */
     enqueueReceive(node) {
         const key = this.receiveKeyOf(node);
         let entry = this.receiveQueues.get(key);
         if (entry === undefined) {
             if (this.receiveQueues.size >= MAX_RECEIVE_QUEUES) {
-                entry = this.overflowReceive ??= { tail: Promise.resolve(), pending: 0 };
+                entry = this.overflowReceive ??= { tail: Promise.resolve(), pending: 0, generation: this.generation };
             }
             else {
-                entry = { tail: Promise.resolve(), pending: 0 };
+                entry = { tail: Promise.resolve(), pending: 0, generation: this.generation };
                 this.receiveQueues.set(key, entry);
             }
         }
@@ -796,8 +1163,15 @@ export class MessagesService {
                 await Promise.race([
                     previous,
                     new Promise((resolve) => {
-                        timer = setTimeout(() => {
-                            this.bus.emit('messages.lock-watchdog', { chatId: key, waitedMs: this.now() - startedAt });
+                        // Service-owned (HB-698): dispose() clears this
+                        // timer, so a stanza still queued at disposal
+                        // never produces a watchdog emit from a dead
+                        // service; the disposed check inside is the
+                        // second line for a timer already firing.
+                        timer = this.setServiceTimer(() => {
+                            if (!this.disposed) {
+                                this.bus.emit('messages.lock-watchdog', { chatId: key, waitedMs: this.now() - startedAt });
+                            }
                             resolve();
                         }, this.lockTimeoutMs);
                     })
@@ -805,11 +1179,27 @@ export class MessagesService {
             }
             finally {
                 if (timer !== undefined) {
-                    clearTimeout(timer);
+                    this.clearServiceTimer(timer);
                 }
             }
             try {
-                if (!this.disposed) {
+                if (this.disposed) {
+                    // Dropped: a disposed (not restarted) service
+                    // never handles a parked stanza — the server
+                    // redelivers it, exactly as before.
+                }
+                else if (current.generation !== this.generation || (!isOverflow && this.receiveQueues.get(key) !== current)) {
+                    // Detached by dispose() (HB-698 addendum 4): the
+                    // stanza waited out a dispose+restart under an
+                    // entry the map no longer holds. Handling it
+                    // here would run it beside stanzas queued on the
+                    // new entry and break the per-sender order —
+                    // queue it again on the current generation's
+                    // entry instead, so it keeps its place behind
+                    // whatever arrived since.
+                    this.enqueueReceive(node);
+                }
+                else {
                     await this.handleIncoming(node);
                 }
             }
@@ -833,13 +1223,48 @@ export class MessagesService {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-address' });
             return;
         }
-        const isGroup = classifyAddress(chatId) === 'group';
+        const chatKind = classifyAddress(chatId);
+        // A newsletter channel is not a 1:1 peer (HB-691): channel
+        // posts do not arrive as signal ciphertext from a session the
+        // channel never built with us, so decrypting under a ghost
+        // peer named by the channel id only manufactured failures,
+        // escalations, a reset of that ghost and a retry receipt TO
+        // the channel address. Reject the stanza structurally, before
+        // any decryption, without counting a failure. (A receive
+        // surface for channels is a separate coverage decision; this
+        // pipeline has none.)
+        if (chatKind === 'newsletter') {
+            this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
+            return;
+        }
+        const isGroup = chatKind === 'group';
+        // A broadcast chat (status@broadcast, broadcast lists) names
+        // its sender in `participant`, exactly like a group (HB-688):
+        // treating the broadcast address itself as a 1:1 peer made a
+        // ghost peer out of it — decrypt attempts under a session that
+        // never existed, one shared failure counter across ALL
+        // posters, and a retry receipt addressed to the broadcast.
+        const isBroadcast = chatKind === 'broadcast';
         const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
-        const sender = isGroup ? (participant ?? '') : chatId;
+        const sender = isGroup || isBroadcast ? (participant ?? '') : chatId;
         if (sender.length === 0) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
             return;
         }
+        // Own-device echo (HB-684): a message we sent from another
+        // device fans out back to this client as an ordinary stanza
+        // whose sender IS us. It is not peer traffic: an echo that
+        // fails to decrypt (the normal multi-device case — it was
+        // encrypted under the originating device's session) must
+        // never strike the failure counter, reset OUR OWN session or
+        // draw a retry receipt to ourselves; an echo that does
+        // decrypt is our own message, committed fromMe in the chat it
+        // was sent TO (the stanza's `recipient`), not in a chat named
+        // by our own JID.
+        const meJid = this.port.creds()?.me?.id;
+        const fromSelf = typeof meJid === 'string' && meJid.length > 0 && peerIdFromJid(sender) === peerIdFromJid(meJid);
+        const recipientAttr = typeof node.attrs?.['recipient'] === 'string' && node.attrs['recipient'].length > 0 ? node.attrs['recipient'] : undefined;
+        const commitChatId = fromSelf && !isGroup && !isBroadcast && recipientAttr !== undefined ? recipientAttr : chatId;
         const children = Array.isArray(node.content) ? node.content : [];
         // Wire children are typed as nodes, but a malformed stanza can
         // carry null / non-object entries; reading `.tag` off one throws
@@ -921,9 +1346,14 @@ export class MessagesService {
         // reprocessed. Genuinely new messages fall through to the
         // locked decrypt -> commit -> receipt order below unchanged.
         const earlyCanonicalSender = this.port.identity.pnFor(sender) ?? sender;
-        const earlyDedupKeys = this.dedupKeysFor(chatId, sender, earlyCanonicalSender, id);
+        const earlyDedupKeys = this.dedupKeysFor(commitChatId, sender, earlyCanonicalSender, id);
         if (earlyDedupKeys.some((key) => this.dedup.has(key))) {
-            this.sendReceipt(chatId, id, sender, isGroup, earlyDedupKeys);
+            // An own-device echo gets no delivery receipt (HB-684):
+            // the message is ours, there is no peer delivery to
+            // acknowledge.
+            if (!fromSelf) {
+                this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, earlyDedupKeys);
+            }
             return;
         }
         const encType = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : 'msg';
@@ -955,33 +1385,77 @@ export class MessagesService {
                     : await this.port.signal.decryptFromPeer(senderPeerId, encType, encNode.content);
             }
             catch (err) {
-                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
+                // An own-device echo that does not decrypt is the
+                // normal multi-device case, not a peer failure
+                // (HB-684): no counter strike, no escalation, no
+                // reset of our own session, no retry receipt to
+                // ourselves — the stanza is simply not ours to open.
+                if (fromSelf) {
+                    return;
+                }
+                // A pre-decrypt validation failure (HB-609 addendum 3)
+                // is not a session failure: the engine rejected the
+                // stanza before touching session state, so counting
+                // it would reset a healthy session over malformed
+                // input and draw a retry receipt for it.
+                const code = errorCodeOf(err);
+                if (PRE_DECRYPT_VALIDATION_CODES.has(code)) {
+                    this.noteValidationFailure(chatId, id, code);
+                    return;
+                }
+                // A redelivery of a message that already failed
+                // PARSING (HB-609 addendum 4) or whose COMMIT threw
+                // (HB-700): its first delivery was never committed
+                // and drew no receipt, so this decrypt failure is
+                // the consumed ratchet key of a known-uncommitted
+                // message, not a session failure — surface it, but
+                // never count it towards escalation.
+                if (this.parseFailedIds.has(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id)) ||
+                    this.commitFailedIds.has(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id))) {
+                    this.noteValidationFailure(chatId, id, code);
+                    return;
+                }
+                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, code);
                 return;
             }
+            // A successful decrypt breaks the consecutive-failure run
+            // for this (chat, peer) channel (O-1470-A, HB-630). The
+            // run is broken HERE, at the decrypt: what follows is
+            // content parsing, whose failures are a different class
+            // (HB-609 addendum 2, below).
+            this.decryptFailures.delete(this.failureKeyOf(chatId, canonicalSenderJid));
             try {
                 parsed = parseMessageProto(plaintext);
             }
             catch (err) {
-                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
+                this.noteParseFailure(chatId, id, canonicalSenderJid, errorCodeOf(err));
                 return;
             }
-            // A successful decrypt breaks the consecutive-failure run
-            // for this (chat, peer) channel (O-1470-A, HB-630).
-            this.decryptFailures.delete(this.failureKeyOf(chatId, canonicalSenderJid));
         }
         // Identity normalisation (Bagian 3 step 2): when the stanza carries
         // both address forms of the sender, link them so later dedup and
         // addressing see one canonical peer.
+        //
+        // The stanza's claim is UNVERIFIED, so it goes through
+        // linkAltClaim, never link (HB-649 / SCAN-I1): a crafted
+        // participant_alt must not displace a mapping that is already
+        // established for either side — the verified link() path is
+        // reserved for trusted sources. A refused claim (false) is
+        // also not announced: the 'lid-mapping.update' event tells
+        // the host a mapping is in effect, and for a refused claim
+        // none is.
         const alternate = typeof node.attrs?.['participant_alt'] === 'string' ? node.attrs['participant_alt'] : undefined;
         if (alternate !== undefined) {
             try {
                 if (classifyAddress(sender) === 'user-pn' && classifyAddress(alternate) === 'user-lid') {
-                    this.port.identity.link(sender, alternate);
-                    this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: alternate, pn: sender }] });
+                    if (this.port.identity.linkAltClaim(sender, alternate)) {
+                        this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: alternate, pn: sender }] });
+                    }
                 }
                 else if (classifyAddress(sender) === 'user-lid' && classifyAddress(alternate) === 'user-pn') {
-                    this.port.identity.link(alternate, sender);
-                    this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: sender, pn: alternate }] });
+                    if (this.port.identity.linkAltClaim(alternate, sender)) {
+                        this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: sender, pn: alternate }] });
+                    }
                 }
             }
             catch {
@@ -994,15 +1468,17 @@ export class MessagesService {
         // delivery that arrived before the PN/LID link was known was
         // recorded under the raw form, so checking only the canonical
         // key would let a cross-form redelivery process twice.
-        const dedupKeys = this.dedupKeysFor(chatId, sender, canonicalSender, id);
+        const dedupKeys = this.dedupKeysFor(commitChatId, sender, canonicalSender, id);
         if (dedupKeys.some((key) => this.dedup.has(key))) {
             // Already committed once: no reprocessing. But a committed
             // message whose receipt failed to leave is owed that
             // receipt (HB-561): the redelivery that dedup just caught
             // is the retry opportunity, so re-send the receipt before
             // returning instead of acknowledging nothing, forever.
-            if (!dedupKeys.some((key) => this.receipted.has(key))) {
-                this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
+            // Own-device echoes are exempt (HB-684): no receipt is
+            // ever owed for our own message.
+            if (!fromSelf && !dedupKeys.some((key) => this.receipted.has(key))) {
+                this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
             }
             return;
         }
@@ -1029,9 +1505,11 @@ export class MessagesService {
         }
         const stored = {
             id,
-            chatId,
+            chatId: commitChatId,
             from: sender,
-            fromMe: false,
+            // An own-device echo is our own message (HB-684); every
+            // other committed stanza is a peer's.
+            fromMe: fromSelf,
             content: parsed.content,
             timestamp: this.now(),
             // The envelope is part of the message: a retry receipt
@@ -1041,17 +1519,44 @@ export class MessagesService {
             // — parsed bytes alias the decrypted buffer.
             ...(parsed.messageSecret !== undefined ? { messageSecret: new Uint8Array(parsed.messageSecret) } : {}),
             ...(parsed.viewOnce !== undefined ? { viewOnce: parsed.viewOnce } : {}),
-            ...(parsed.aiLabel !== undefined ? { aiLabel: parsed.aiLabel } : {})
+            ...(parsed.aiLabel !== undefined ? { aiLabel: parsed.aiLabel } : {}),
+            ...(parsed.ephemeral !== undefined ? { ephemeral: parsed.ephemeral } : {})
         };
-        this.store.upsert(chatId, stored);
+        try {
+            this.store.upsert(commitChatId, stored);
+        }
+        catch (err) {
+            // A store that throws on commit (HB-700): the message was
+            // decrypted but is NOT committed, so it gets no receipt
+            // and no dedup record — and the failure is observable on
+            // its own event instead of being swallowed by the receive
+            // queue's catch-all, where the redelivery it provoked
+            // used to decrypt-fail (the key material was consumed)
+            // and chain into a reset of the healthy session. It is
+            // NOT counted as a decrypt failure either: decryption
+            // succeeded; the store failed. The id is recorded (like
+            // a parse failure, HB-609 addendum 4) so the redelivery's
+            // decrypt failure is recognised at the decrypt site and
+            // never counted towards escalation either.
+            this.commitFailedIds.set(this.uncommittedMessageKeyOf(commitChatId, canonicalSenderJid, id), true);
+            this.bus.emit('messages.commit-failed', {
+                chatId: commitChatId,
+                id,
+                code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+            });
+            return;
+        }
         for (const key of dedupKeys) {
             this.dedup.set(key, true);
         }
         // Receipt strictly after commit (Bagian 3 step 5). Success is
         // recorded against the dedup keys (HB-561): a failure leaves
         // them unmarked, so a redelivery re-sends the receipt from
-        // the dedup branch above.
-        this.sendReceipt(chatId, id, sender, isGroup, dedupKeys);
+        // the dedup branch above. Own-device echoes get no receipt
+        // (HB-684).
+        if (!fromSelf) {
+            this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
+        }
         this.bus.emit('messages.upsert', { message: stored });
         // A bot msmsg payload riding beside the ciphertext (HB-580)
         // is decrypted and announced only now — after dedup, commit
@@ -1147,6 +1652,10 @@ export class MessagesService {
             return jid;
         }
     }
+    /** The signal peer id of a JID's canonical form (HB-549 addenda 3–4): sessions are keyed under the canonical peer, never under a linked alternate form. */
+    canonicalPeerId(jid) {
+        return peerIdFromJid(this.canonicalJid(jid));
+    }
     buildReceiptNode(chatId, id, sender, isGroup) {
         const attrs = { id, to: chatId };
         if (isGroup) {
@@ -1239,7 +1748,18 @@ export class MessagesService {
         const node = typeof wrapped === 'object' && wrapped !== null ? wrapped : record;
         const keyRecord = node['targetMessageKey'];
         const originalMsgId = typeof keyRecord === 'object' && keyRecord !== null ? keyRecord['id'] : undefined;
-        const original = typeof originalMsgId === 'string' && originalMsgId.length > 0 ? this.store.get(stored.chatId, originalMsgId) : undefined;
+        // A store whose get() throws must not break the receive path
+        // here either (HB-703 sister site): the message itself is
+        // already committed and receipted — only the edit surface is
+        // skipped, exactly as for an original with no record.
+        let original;
+        try {
+            original =
+                typeof originalMsgId === 'string' && originalMsgId.length > 0 ? this.store.get(stored.chatId, originalMsgId) : undefined;
+        }
+        catch {
+            return;
+        }
         try {
             const decrypted = decryptMessageEdit({
                 message: candidate,
@@ -1387,9 +1907,53 @@ export class MessagesService {
             failures,
             code
         });
-        if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0 && classifyAddress(chatId) !== 'group') {
+        if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0 &&
+            classifyAddress(chatId) !== 'group' &&
+            classifyAddress(chatId) !== 'broadcast') {
             await this.recoverPeerSession(chatId, id, canonicalSenderJid, failures);
         }
+    }
+    /**
+     * A post-decryption PARSE failure (HB-609 addendum 2): the
+     * plaintext decrypted fine but its content shape is unknown to
+     * this layer (for example a content type from a newer client).
+     * That is a content failure, not a session failure — it is
+     * surfaced on the same failure event for observability, but it
+     * never advances the decrypt-failure counter, never escalates
+     * and never resets the healthy session or draws a retry receipt:
+     * counting it there destroyed a working session every three
+     * unknown-shape messages and re-armed the same destruction on
+     * every redelivery of the same unparseable content. The id is
+     * recorded (addendum 4) because the redelivery itself fails
+     * decryption — the ratchet key is already consumed — and must
+     * be recognised at the decrypt-failure site, not counted there.
+     */
+    noteParseFailure(chatId, id, canonicalSenderJid, code) {
+        // Record the id (HB-609 addendum 4): this delivery is never
+        // committed and draws no receipt, so the server WILL
+        // redeliver it, and that redelivery's decrypt failure must
+        // be recognised as this same unreadable message — not as a
+        // strike against the healthy session.
+        this.parseFailedIds.set(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id), true);
+        this.bus.emit('messages.decrypt-failure', { chatId, id, code });
+    }
+    /** The record key for one never-committed message: chat + canonical sender + id (HB-609 addendum 4, HB-700). */
+    uncommittedMessageKeyOf(chatId, canonicalSenderJid, id) {
+        return `${chatId}\n${canonicalSenderJid}\n${id}`;
+    }
+    /**
+     * A pre-decrypt VALIDATION failure (HB-609 addendum 3): the
+     * engine rejected the stanza before touching session state
+     * (unknown ciphertext kind, empty/non-bytes body). Like a parse
+     * failure, it is surfaced on the same failure event for
+     * observability, but it never advances the decrypt-failure
+     * counter, never escalates and never resets the healthy session
+     * or draws a retry receipt: counting it there reset a working
+     * session every three malformed stanzas, and the following valid
+     * message then failed against the deleted session.
+     */
+    noteValidationFailure(chatId, id, code) {
+        this.bus.emit('messages.decrypt-failure', { chatId, id, code });
     }
     /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
@@ -1581,13 +2145,50 @@ export class MessagesService {
             const value = node.attrs?.[name];
             return typeof value === 'string' && value.length > 0 ? value : undefined;
         };
-        const messageId = attr('id');
         const chatId = attr('from') ?? attr('to');
-        if (messageId === undefined || chatId === undefined) {
+        if (chatId === undefined) {
+            return;
+        }
+        const type = attr('type');
+        // A group receipt can carry one delivery state per member
+        // (HB-723): a `<participants>` child whose entries name the
+        // member in `key` and the message in `message_id`. The
+        // stanza's own id/participant attributes describe at most
+        // one member, so building a single receipt from them lost
+        // every other member's state. When the child is present,
+        // emit one receipt per well-formed entry; entries with a
+        // missing or non-string attribute are dropped, never
+        // dereferenced. Without the child the stanza-level receipt
+        // below is the whole update, exactly as before.
+        const participantsNode = nodeChildrenOf(node).find((child) => child.tag === 'participants');
+        if (participantsNode !== undefined) {
+            const receipts = [];
+            for (const entry of nodeChildrenOf(participantsNode)) {
+                const entryAttr = (name) => {
+                    const value = entry.attrs?.[name];
+                    return typeof value === 'string' && value.length > 0 ? value : undefined;
+                };
+                const entryMessageId = entryAttr('message_id');
+                const entryParticipant = entryAttr('key');
+                if (entryMessageId === undefined || entryParticipant === undefined) {
+                    continue;
+                }
+                const receipt = { chatId, messageId: entryMessageId, participant: entryParticipant };
+                if (type !== undefined) {
+                    receipt['type'] = type;
+                }
+                receipts.push(receipt);
+            }
+            if (receipts.length > 0) {
+                this.serviceBus().emit('message-receipt.update', { receipts });
+                return;
+            }
+        }
+        const messageId = attr('id');
+        if (messageId === undefined) {
             return;
         }
         const receipt = { chatId, messageId };
-        const type = attr('type');
         if (type !== undefined) {
             receipt['type'] = type;
         }
@@ -1673,36 +2274,20 @@ export class MessagesService {
         if (peerChat === undefined || messageId === undefined) {
             return;
         }
-        const retryKey = `${peerChat}:${messageId}`;
-        const retryCountBefore = this.retryCounts.get(retryKey) ?? 0;
-        const retryCount = retryCountBefore + 1;
-        this.retryCounts.set(retryKey, retryCount);
-        if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
-            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
-            return;
-        }
-        const stored = this.store.get(peerChat, messageId);
-        if (stored === undefined || !stored.fromMe) {
-            // The store holds inbound and outbound messages in one
-            // per-chat namespace, but a retry receipt may only be
-            // answered for a message WE sent (MS-001 / HB-533 facet):
-            // an id that names an INBOUND message is treated exactly
-            // like an unknown id, never reflected back to the peer as
-            // our own outbound message under the same id.
-            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'not-in-store' });
-            return;
-        }
         // The receipt may carry the peer's fresh session bundle
         // (HB-614): a `<keys>` + `<registration>` the peer stamped
-        // because ITS session is gone. Injecting it BEFORE the
-        // re-send builds a fresh session, so the re-send leaves as a
-        // pre-key message the peer can actually decrypt — answering
-        // under the stale existing session produced copies the peer
-        // could never read, and answering with no session at all
-        // dead-lettered a message the peer explicitly asked for. A
-        // malformed or engine-rejected bundle is ignored and the
-        // existing path runs; parsing and injection never throw out
-        // of this handler.
+        // because ITS session is gone. The bundle is parsed and
+        // injected BEFORE the store lookup (HB-614 addendum 1): the
+        // ids peers ask about most — sender-key distribution ids —
+        // are never in the store, so reading the bundle only after a
+        // successful lookup threw away the session material on
+        // exactly the receipts that carried it, and the rebuilt
+        // session is what later traffic (above all group
+        // distributions) needs. Injecting it on a store miss costs
+        // nothing and answers nothing by itself. A malformed or
+        // engine-rejected bundle is ignored and the existing path
+        // runs; parsing and injection never throw out of this
+        // handler.
         const bundle = this.parseRetryReceiptBundle(node);
         let bundleInjected = false;
         if (bundle !== undefined) {
@@ -1713,6 +2298,41 @@ export class MessagesService {
             catch {
                 bundleInjected = false;
             }
+        }
+        // The store lookup is guarded (HB-703): a host store whose
+        // get() throws (locked DB, IO failure) used to be swallowed
+        // by the receipt dispatcher's catch-all AFTER the cap below
+        // had already been charged — five such receipts burned the
+        // whole budget in silence and the sixth was answered with a
+        // misleading 'retry-limit' for a message that IS in the
+        // store. A store failure is reported on its own event, the
+        // cap is not charged, and the receipt stays answerable once
+        // the store recovers.
+        let stored;
+        try {
+            stored = this.store.get(peerChat, messageId);
+        }
+        catch (err) {
+            this.bus.emit('messages.retry-store-failed', { chatId: peerChat, messageId, code: errorCodeOf(err) });
+            return;
+        }
+        const retryKey = `${peerChat}:${messageId}`;
+        const retryCountBefore = this.retryCounts.get(retryKey) ?? 0;
+        const retryCount = retryCountBefore + 1;
+        this.retryCounts.set(retryKey, retryCount);
+        if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
+            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
+            return;
+        }
+        if (stored === undefined || !stored.fromMe) {
+            // The store holds inbound and outbound messages in one
+            // per-chat namespace, but a retry receipt may only be
+            // answered for a message WE sent (MS-001 / HB-533 facet):
+            // an id that names an INBOUND message is treated exactly
+            // like an unknown id, never reflected back to the peer as
+            // our own outbound message under the same id.
+            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'not-in-store' });
+            return;
         }
         // The re-send goes through send(), not sendWithRetry directly:
         // send() owns the per-chat lock, so a retry re-send is serialised
@@ -1728,30 +2348,51 @@ export class MessagesService {
             ...(stored.messageSecret !== undefined ? { messageSecret: stored.messageSecret } : {}),
             ...(stored.viewOnce !== undefined ? { viewOnce: stored.viewOnce } : {}),
             ...(stored.aiLabel !== undefined ? { aiLabel: stored.aiLabel } : {}),
+            ...(stored.ephemeral !== undefined ? { ephemeral: stored.ephemeral } : {}),
             ...(stored.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: stored.secureMetaServiceLabel } : {})
         }).catch((err) => {
             const code = errorCodeOf(err);
-            if (code === 'messages/no-session' && !bundleInjected) {
-                // No session and no usable bundle (HB-614): the
-                // re-send could never have worked, so it must not
-                // burn the retry cap or stand as a dead letter — the
-                // peer asked explicitly, and a later receipt carrying
-                // a bundle can still be answered. Roll the cap charge
-                // back, drop the dead-letter record this attempt just
-                // made, and surface the unresolvable state instead of
-                // a send failure.
-                if (retryCountBefore > 0) {
-                    this.retryCounts.set(retryKey, retryCountBefore);
-                }
-                else {
-                    this.retryCounts.delete(retryKey);
-                }
+            if (isPreSendFailure(code) || err instanceof SignalError) {
+                // The re-send never ran (HB-614 addendum 2): no frame
+                // left — the per-chat lock timed out, the input or
+                // addressing was refused, or there is no session to
+                // encrypt under. A SignalError is likewise pre-frame
+                // (HB-614 addendum 3): the encrypt threw before any
+                // frame left, so it rolls the cap back exactly like
+                // the group branch already does — without this, five
+                // receipts against a failing encrypt spent the whole
+                // budget without one frame leaving. A cap is a budget
+                // of re-sends that actually happened, so the charge is
+                // rolled back and the dead-letter record this attempt
+                // just made is dropped, for EVERY pre-send failure
+                // class — the original HB-614 rollback covered only
+                // no-session and left lock-timeout burning the whole
+                // budget while the chat was merely busy.
+                this.restoreRetryCount(retryKey, retryCountBefore);
                 this.dropDeadLetter(peerChat, stored.content, code);
-                this.bus.emit('messages.retry-unresolvable', { chatId: peerChat, messageId, peerId: peerIdFromJid(peerChat) });
+                if (code === 'messages/no-session' && !bundleInjected) {
+                    // No session and no usable bundle (HB-614): the
+                    // stored message stays resendable — a later
+                    // receipt carrying a bundle can still be
+                    // answered — and the unresolvable state is
+                    // surfaced instead of a send failure.
+                    this.bus.emit('messages.retry-unresolvable', { chatId: peerChat, messageId, peerId: peerIdFromJid(peerChat) });
+                    return;
+                }
+                this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
                 return;
             }
             this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
         });
+    }
+    /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */
+    restoreRetryCount(retryKey, countBefore) {
+        if (countBefore > 0) {
+            this.retryCounts.set(retryKey, countBefore);
+        }
+        else {
+            this.retryCounts.delete(retryKey);
+        }
     }
     /**
      * Parse the session bundle a 1:1 retry receipt may carry
@@ -1845,8 +2486,31 @@ export class MessagesService {
         if (requester.length === 0) {
             return;
         }
+        // A group retry receipt can also carry the requester's fresh
+        // session bundle (HB-614 addendum 1): this branch never read
+        // it at all, so a member who had lost their 1:1 session got
+        // the distribution re-encrypted under the stale session
+        // forever. Parse and inject it before anything else — the
+        // rebuilt session serves the re-send below and every later
+        // distribution. A malformed or rejected bundle is ignored.
+        const bundle = this.parseRetryReceiptBundle(node);
+        if (bundle !== undefined) {
+            try {
+                await this.port.signal.processPeerBundle(this.canonicalPeerId(requester), bundle);
+            }
+            catch {
+                // Ignored: the existing path runs, exactly as for a
+                // receipt that carried no bundle.
+            }
+        }
         const record = this.distributionDelivered.get(groupId);
-        const requesterId = peerIdFromJid(requester);
+        // The gate compares CANONICAL peer ids (HB-549 addendum 3),
+        // exactly like the 1:1 branch canonicalises its peer chat:
+        // the delivery record is keyed by the canonical peer, so a
+        // requester naming themselves by their linked alternate
+        // address form missed the gate and their receipt was dropped
+        // in silence while they held no current chain.
+        const requesterId = this.canonicalPeerId(requester);
         // A member is answerable if they hold the current chain
         // (`members`) or held the previous one and are still owed the
         // new chain (`previousMembers`, HB-541 addendum 1): after a
@@ -1867,8 +2531,9 @@ export class MessagesService {
         // 'retry-limit' event the 1:1 branch emits (with an empty id
         // when the receipt carried none).
         const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].length > 0 ? node.attrs['id'] : undefined;
-        const retryKey = `${groupId}:${peerIdFromJid(requester)}`;
-        const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1;
+        const retryKey = `${groupId}:${requesterId}`;
+        const retryCountBefore = this.retryCounts.get(retryKey) ?? 0;
+        const retryCount = retryCountBefore + 1;
         this.retryCounts.set(retryKey, retryCount);
         if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
             this.bus.emit('messages.retry-not-found', { chatId: groupId, messageId: messageId ?? '', reason: 'retry-limit' });
@@ -1913,6 +2578,16 @@ export class MessagesService {
             }
         }
         catch (err) {
+            // A distribution re-send that failed before any frame
+            // left (above all 'messages/no-session' — the member's
+            // 1:1 session is gone, the very case the 1:1 branch rolls
+            // back) must not burn the group cap either (HB-614
+            // addendum 2): this branch used to have no rollback at
+            // all, so five receipts against a missing session spent
+            // the whole budget without one distribution leaving.
+            if (isPreSendFailure(errorCodeOf(err)) || err instanceof SignalError) {
+                this.restoreRetryCount(retryKey, retryCountBefore);
+            }
             this.bus.emit('messages.distribution-failed', { chatId: groupId, member: requester, code: errorCodeOf(err) });
         }
     }
@@ -1928,13 +2603,27 @@ export class MessagesService {
         // messages were read, so the self-only form is sent instead.
         // Until the setting is known the default stays 'read'.
         const type = this.readReceiptsPrivacy !== undefined && this.readReceiptsPrivacy !== 'all' ? 'read-self' : 'read';
+        const isGroupChat = classifyAddress(chatId) === 'group';
         let sent = 0;
         for (const id of ids) {
-            if (this.store.get(chatId, id) === undefined) {
+            const stored = this.store.get(chatId, id);
+            if (stored === undefined) {
                 continue;
             }
+            // A group read receipt names the message's author in
+            // `participant` (HB-696) — one receipt stanza carries one
+            // participant, and the delivery receipts this service
+            // itself sends (buildReceiptNode) already stamp it for
+            // groups; without it the author never learns the message
+            // was read. The `t` (unix seconds) rides along, as on
+            // every other read receipt shape. 1:1 receipts carry no
+            // participant.
+            const attrs = { id, to: chatId, type, t: `${Math.floor(this.now() / 1000)}` };
+            if (isGroupChat && !stored.fromMe && stored.from.length > 0) {
+                attrs['participant'] = stored.from;
+            }
             try {
-                this.port.sendNode({ tag: 'receipt', attrs: { id, to: chatId, type } });
+                this.port.sendNode({ tag: 'receipt', attrs });
                 sent += 1;
             }
             catch (err) {
@@ -1978,83 +2667,132 @@ export class MessagesService {
      * finally releases the lock for the next waiter. The watchdog
      * never kills the transport and never guesses the stuck
      * operation's outcome.
+     *
+     * A waiter that wakes on a lock entry detached by dispose()
+     * (HB-698 addendum 4) does not take that entry: it steps out
+     * of the detached chain and queues again on the current
+     * generation's entry, so it serialises behind whatever holds
+     * the chat now instead of running beside a new send under a
+     * second lock. This is the second line: dispose() settles a
+     * parked waiter first (addendum 6), so the re-queue only runs
+     * for a waiter whose turn came due exactly as dispose+restart
+     * landed — one repeat per dispose — and a disposed (not
+     * restarted) service still fails the waiter with
+     * 'messages/disposed', exactly as before.
      */
     async acquireLock(chatId) {
-        let entry = this.locks.get(chatId);
-        if (entry === undefined) {
-            entry = { tail: Promise.resolve(), waiters: 0 };
-            this.locks.set(chatId, entry);
-        }
-        const current = entry;
-        current.waiters += 1;
-        const startedAt = this.now();
-        let releaseInner;
-        const mine = new Promise((resolve) => {
-            releaseInner = resolve;
-        });
-        const previous = current.tail;
-        current.tail = previous.then(() => mine);
-        let timer;
-        try {
-            await Promise.race([
-                previous,
-                new Promise((_resolve, reject) => {
-                    timer = setTimeout(() => {
-                        this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.now() - startedAt });
-                        reject(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was not acquired within ${this.lockTimeoutMs}ms`, {
-                            chatId,
-                            timeoutMs: this.lockTimeoutMs
-                        }));
-                    }, this.lockTimeoutMs);
-                })
-            ]);
-        }
-        catch (err) {
-            // Timed out while waiting: step out of the queue so the chain
-            // behind us is not blocked by a waiter that already gave up.
-            releaseInner?.();
-            current.waiters -= 1;
-            throw err;
-        }
-        finally {
-            if (timer !== undefined) {
-                clearTimeout(timer);
+        for (;;) {
+            let entry = this.locks.get(chatId);
+            if (entry === undefined) {
+                entry = { tail: Promise.resolve(), waiters: 0, generation: this.generation };
+                this.locks.set(chatId, entry);
             }
-        }
-        if (this.disposed) {
-            releaseInner?.();
-            current.waiters -= 1;
-            throw new KernelError('messages/disposed', 'the messages service was disposed while waiting for a chat lock');
-        }
-        // Hold watchdog (HB-562): armed at acquisition, disarmed by
-        // release(). The startedAt of the hold is the acquisition
-        // moment, so waitedMs on the event is the bound itself.
-        const acquiredAt = this.now();
-        let rejectHold;
-        const expired = new Promise((_resolve, reject) => {
-            rejectHold = reject;
-        });
-        const holdTimer = setTimeout(() => {
-            this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.now() - acquiredAt });
-            rejectHold?.(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was held longer than ${this.lockTimeoutMs}ms`, {
-                chatId,
-                timeoutMs: this.lockTimeoutMs
-            }));
-        }, this.lockTimeoutMs);
-        let released = false;
-        const release = () => {
-            if (released) {
-                return;
+            const current = entry;
+            current.waiters += 1;
+            const startedAt = this.now();
+            let releaseInner;
+            const mine = new Promise((resolve) => {
+                releaseInner = resolve;
+            });
+            const previous = current.tail;
+            current.tail = previous.then(() => mine);
+            let timer;
+            let rejectWait;
+            try {
+                await Promise.race([
+                    previous,
+                    new Promise((_resolve, reject) => {
+                        // Registered for dispose() (HB-698 addendum 6):
+                        // dispose() clears the wait timer below
+                        // without firing it, so the waiter is settled
+                        // through this reject instead of hanging until
+                        // its holder settles.
+                        rejectWait = reject;
+                        this.lockWaitRejects.add(reject);
+                        // Service-owned (HB-698 addendum 2): dispose()
+                        // clears this timer, so a waiter queued at
+                        // disposal never produces a watchdog emit from a
+                        // dead service; the disposed check inside is the
+                        // second line for a timer already firing.
+                        timer = this.setServiceTimer(() => {
+                            if (this.disposed) {
+                                return;
+                            }
+                            this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.now() - startedAt });
+                            reject(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was not acquired within ${this.lockTimeoutMs}ms`, {
+                                chatId,
+                                timeoutMs: this.lockTimeoutMs
+                            }));
+                        }, this.lockTimeoutMs);
+                    })
+                ]);
             }
-            released = true;
-            clearTimeout(holdTimer);
-            releaseInner?.();
-            current.waiters -= 1;
-            if (current.waiters <= 0 && this.locks.get(chatId) === current) {
-                this.locks.delete(chatId);
+            catch (err) {
+                // Timed out while waiting: step out of the queue so the chain
+                // behind us is not blocked by a waiter that already gave up.
+                releaseInner?.();
+                current.waiters -= 1;
+                throw err;
             }
-        };
-        return { release, expired };
+            finally {
+                if (timer !== undefined) {
+                    this.clearServiceTimer(timer);
+                }
+                if (rejectWait !== undefined) {
+                    this.lockWaitRejects.delete(rejectWait);
+                }
+            }
+            if (this.disposed) {
+                releaseInner?.();
+                current.waiters -= 1;
+                throw new KernelError('messages/disposed', 'the messages service was disposed while waiting for a chat lock');
+            }
+            // Detached by dispose() (HB-698 addendum 4): this entry
+            // is from an older generation and the map no longer
+            // holds it — a send that took the lock here would run
+            // beside a new send on the current entry. Step out of
+            // the detached chain and queue again above.
+            if (current.generation !== this.generation || this.locks.get(chatId) !== current) {
+                releaseInner?.();
+                current.waiters -= 1;
+                continue;
+            }
+            // Hold watchdog (HB-562): armed at acquisition, disarmed by
+            // release(). The startedAt of the hold is the acquisition
+            // moment, so waitedMs on the event is the bound itself.
+            const acquiredAt = this.now();
+            let rejectHold;
+            const expired = new Promise((_resolve, reject) => {
+                rejectHold = reject;
+            });
+            // Service-owned like the wait timer above (HB-698
+            // addendum 2): dispose() clears it, so a lock still held at
+            // disposal never fires its watchdog from a dead service.
+            const holdTimer = this.setServiceTimer(() => {
+                if (this.disposed) {
+                    return;
+                }
+                this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.now() - acquiredAt });
+                rejectHold?.(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was held longer than ${this.lockTimeoutMs}ms`, {
+                    chatId,
+                    timeoutMs: this.lockTimeoutMs
+                }));
+            }, this.lockTimeoutMs);
+            let released = false;
+            const release = () => {
+                if (released) {
+                    return;
+                }
+                released = true;
+                this.clearServiceTimer(holdTimer);
+                releaseInner?.();
+                current.waiters -= 1;
+                if (current.waiters <= 0 && this.locks.get(chatId) === current) {
+                    this.locks.delete(chatId);
+                }
+            };
+            return { release, expired, generation: current.generation };
+        }
     }
 }
 //# sourceMappingURL=messages.js.map

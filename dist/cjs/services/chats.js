@@ -67,9 +67,19 @@ class ChatsService {
             applied = true;
         }
         if ('mute' in mod) {
-            const writer = new proto_js_1.ProtoWriter().boolField(1, mod.mute !== null && mod.mute !== undefined);
-            if (mod.mute) {
-                writer.varintField(2, mod.mute);
+            // HB-707 (+ add. 1) / HB-673: mute is null (unmute) or a
+            // positive safe-integer end timestamp. Anything else —
+            // 0, NaN, non-finite, fractional, or a wrong-typed truthy
+            // value the proto writer would silently coerce — used to
+            // encode as mute-ON with no end while the event reported
+            // the raw value; refuse it at the boundary instead.
+            const mute = mod.mute;
+            if (mute !== null && mute !== undefined && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds', {});
+            }
+            const writer = new proto_js_1.ProtoWriter().boolField(1, mute !== null && mute !== undefined);
+            if (mute) {
+                writer.varintField(2, mute);
             }
             await this.apply({
                 collection: 'regular_high',
@@ -79,7 +89,7 @@ class ChatsService {
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.mute,
                 actionInner: writer.finish()
             });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mod.mute ?? null }] });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mute ?? null }] });
             applied = true;
         }
         if ('markRead' in mod) {

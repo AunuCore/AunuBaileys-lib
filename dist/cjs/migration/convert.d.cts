@@ -23,7 +23,7 @@ export interface MigratedSenderKey {
     state: SenderKeyState;
 }
 export interface MigratedAppStateSyncKey {
-    /** Key id exactly as named in the source file name (base64url). */
+    /** Key id as standard base64, re-encoded from keyIdBytes (the source file name carries it filename-escaped). */
     keyId: string;
     keyIdBytes: Uint8Array;
     keyData: Uint8Array;

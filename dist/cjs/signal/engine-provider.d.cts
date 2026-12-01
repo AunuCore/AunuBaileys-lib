@@ -1,8 +1,19 @@
+import { SignalError } from '../kernel/errors.js';
 import type { CiphertextKind, OwnPreKeyBundle, PeerPreKeyBundle, PreKeyRecord, SignalProvider, SignedPreKeyRecord } from './provider.js';
 import type { SignalStore } from './signal-store.js';
 export interface EngineSignalProviderOptions {
     /** Bound per serialised operation and for identity bootstrap, in ms. Default: 30000. */
     operationTimeoutMs?: number;
+    /**
+     * Host seam for a store write that failed AFTER a successful
+     * decrypt (HB-660 addendum 1): the plaintext is returned to the
+     * caller regardless — the failure is the host store's, not the
+     * peer session's — and the failure is surfaced here as a
+     * structured `signal/store-failed` error instead of being
+     * misreported as `signal/decrypt-failed`. A throwing callback
+     * is ignored: it must never lose a won plaintext either.
+     */
+    onStoreFailure?: (err: SignalError) => void;
 }
 export declare const parsePeerId: (peerId: unknown) => {
     name: string;
@@ -28,17 +39,16 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private readonly opChains;
     /**
-     * Serialises engine calls that run under a device hint
-     * (HB-612/HB-618). The per-peer chains above key by address, so
-     * operations for DIFFERENT peers may run concurrently — a single
-     * hint field on the storage adapter would be clobbered between a
-     * peer's hint-set and the engine's trust check. Hinted engine
-     * calls therefore also pass through this one chain, which makes
-     * the hint stable for the whole engine operation that reads it.
-     * The tail never rejects, so one failed operation cannot poison
-     * the next caller's hint window.
+     * Sender-key ids this provider has already replaced per
+     * (group, sender) state key (HB-695). Key ids are random, so a
+     * distribution carrying a retired id can only be a delayed
+     * backlog copy of a chain the sender has abandoned; accepting it
+     * would roll the receiver back off the live chain. Bounded to
+     * the last few ids per state key and to the sender-key state
+     * budget overall. In-memory only: a restart forgets retired ids,
+     * which narrows — but does not eliminate — the protection.
      */
-    private hintChain;
+    private readonly retiredSenderKeyIds;
     /**
      * Highest one-time pre-key id this provider has minted or observed
      * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -49,8 +59,9 @@ export declare class EngineSignalProvider implements SignalProvider {
      * there, and a peer building a session from the stale bundle
      * encrypts to a private key the store no longer holds. The mark
      * only ever advances. It is also persisted through the store's
-     * optional high-water slot whenever a batch is minted (HB-528
-     * facet 3), so a fresh instance over the same store re-seeds it
+     * optional high-water slot whenever a batch is minted through a
+     * publishing entry point (HB-528 facet 3), so a fresh instance
+     * over the same store re-seeds it
      * from the persisted value — including ids that were consumed in
      * a previous life and are no longer visible in the stored id set.
      * With a store that omits the slot the mark is in-memory only and
@@ -72,7 +83,21 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private publishedPreKeyHighWater;
     private readonly operationTimeoutMs;
+    private readonly onStoreFailure;
     constructor(store?: SignalStore, options?: EngineSignalProviderOptions);
+    /**
+     * Retry a store write that failed after a successful decrypt
+     * (HB-660 addendum 1) and, if it still fails, surface the
+     * failure on the host seam as `signal/store-failed`. Never
+     * throws: the decrypt already won its plaintext, and neither a
+     * failing store nor a failing host callback may take it back.
+     * The unwritten state is simply stale — a redelivery decrypts
+     * against it again, exactly as if this delivery had not run.
+     * Returns true when the write eventually landed, false when it
+     * still fails — the caller needs that answer to decide whether
+     * a write deferred on this failure (HB-660 addendum 3) may run.
+     */
+    private retryStoreWrite;
     /**
      * Race `operation` against the operation timeout (HB-577). The
      * underlying operation is NOT cancelled — a store call cannot be
@@ -83,15 +108,31 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private withOperationTimeout;
     /**
-     * Run an engine operation with the storage adapter's device hint
-     * set to `deviceId`, restoring the previous hint afterwards
-     * (HB-612/HB-618). The engine asks its trust question with a bare
-     * peer name on the outgoing/cipher paths; the hint is what lets
-     * the adapter key the staged pin by the device this operation
-     * actually addresses, so staging, commit and discard all agree on
-     * `name.<operation device>`.
+     * A per-operation storage view for one engine call (HB-719):
+     * the device the engine's trust check must consult travels with
+     * the cipher/builder itself (DeviceHintStorageView), so concurrent
+     * operations for different devices can never clobber each other.
+     * This replaces withPeerDeviceHint (removed): its shared hint
+     * field plus bounded wait let two hinted operations overlap and
+     * read each other's device, and its global chain was the wedge
+     * HB-693 had to bound in the first place — with the hint carried
+     * per operation there is no chain left to wedge. Per-peer
+     * serialisation still holds via serializeOp (`peer:<address>`).
      */
-    private withPeerDeviceHint;
+    private storageForDevice;
+    /**
+     * Load-side validation of the one-time pre-key id space
+     * (HB-625 addendum 3): a host store may hand back ids or the
+     * high-water mark as strings, and the provider must reject that
+     * shape HERE, before any arithmetic — a string id concatenated
+     * into a start id silently re-mints published keys, and a string
+     * mark blinds the re-mint guard after a restart. Store failures
+     * on these slots are wrapped as structured SignalErrors
+     * (HB-702), never leaked as raw host errors.
+     */
+    private loadValidatedPreKeyIds;
+    private loadValidatedPreKeyHighWater;
+    private saveValidatedPreKeyHighWater;
     /** Run `operation` after every previously queued operation for `key` settles. */
     private serializeOp;
     /**
@@ -104,6 +145,16 @@ export declare class EngineSignalProvider implements SignalProvider {
     private createSignedPreKeyRaw;
     /** Raw one-time pre-key batch creation; same no-ensureIdentity rule as above. */
     private createPreKeysRaw;
+    /**
+     * Persist the PUBLISHED high-water mark after a publishing mint
+     * (HB-702: wrapped, never raw). Only the published mark belongs
+     * in the slot: the guard seeded from it (HB-619 addendum 1) must
+     * refuse exactly the ids that left this provider in a bundle or
+     * a public batch — the bootstrap seed ids the raw path also
+     * advanced the in-memory mark past are unpublished inventory and
+     * stay re-mintable.
+     */
+    private persistPreKeyHighWater;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
     identityKeyPair(): Promise<{
@@ -145,6 +196,26 @@ export declare class EngineSignalProvider implements SignalProvider {
     private encryptForPeerLocked;
     decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>;
     private decryptFromPeerLocked;
+    /** Best-effort read of the raw stored session record; undefined when absent or unreadable. */
+    private snapshotSession;
+    /**
+     * Undo the collateral ratchet damage a multi-session decrypt
+     * leaves behind (HB-712): every stored session except the one
+     * that actually decrypted the message is restored to its
+     * snapshot entry. The winner is identified by identity (HB-720):
+     * decryptFromPeerLocked passes the winning session's baseKey,
+     * as returned by the engine itself, and that key is never
+     * guessed — the winner's legitimate chain advance is kept and
+     * it is never rolled back (a rollback would resurrect its
+     * consumed message keys). When no winner key is supplied the
+     * fallback is strict: exactly one session may carry a strictly
+     * advanced `used` stamp, otherwise nothing is restored, because
+     * `used` is Date.now() at 1 ms resolution and a tie makes the
+     * winner unknowable from stamps alone. Sessions the engine
+     * dropped are not resurrected. Best-effort by design: a restore
+     * failure must never lose a plaintext that was already won.
+     */
+    private restoreNonWinningSessions;
     private ownSenderKeyId;
     private peerSenderKeyId;
     private encodeDistribution;
@@ -156,6 +227,8 @@ export declare class EngineSignalProvider implements SignalProvider {
     private createGroupSessionLocked;
     processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
     private processGroupDistributionLocked;
+    /** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
+    private noteRetiredSenderKeyId;
     /** One sender-key chain step: message key for the current position, then advance. */
     private stepChain;
     private messageKeysFor;

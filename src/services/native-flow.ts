@@ -21,7 +21,15 @@
 // KernelError whose code starts with 'content/'. No module state.
 
 import { KernelError } from '../kernel/errors.js'
-import { buildMessageProto, type ContentInput } from './message-proto.js'
+import {
+	buildMessageProto,
+	contentKindOf,
+	type ButtonsInput,
+	type ContentInput,
+	type InteractiveButtonInput,
+	type InteractiveInput,
+	type ListInput
+} from './message-proto.js'
 
 // ---- errors, bounds -------------------------------------------------------------
 
@@ -600,4 +608,144 @@ export const sendReviewAndPay = async (sender: NativeFlowSender, chatJid: string
 
 	const built = buildReviewAndPayMessage(input)
 	return sender.send(chatJid, built.content)
+}
+
+// ---- legacy interactive -> native-flow conversion (FIX303-EXT F2) --------------------------
+// Classic buttons/list shapes are no longer rendered by current clients, so the
+// send path converts them to native-flow interactive cards instead: reply buttons
+// become quick_reply buttons, a list becomes one single_select button carrying
+// the sections. The conversion is a pure shape rewrite — no new proto type is
+// invented, the target is the interactive shape the shared encoder already
+// knows. A template shape has no v3 input form, so there is nothing to convert
+// for it here; if one is ever added, it extends this converter. Malformed
+// legacy input is a structured rejection (the legacy encoder would reject
+// the same input), never a silent drop. Relay keeps the legacy shape: only
+// the send path converts, and only when the caller asks for it.
+
+/** True when the content is a legacy shape the send path converts to a native-flow card. */
+export const isLegacyInteractiveContent = (content: ContentInput): boolean => {
+	const kind = contentKindOf(content)
+	return kind === 'buttons' || kind === 'list'
+}
+
+const reqLegacyText = (value: unknown, what: string): string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		fail('legacy-interactive-invalid', `${what} must be a non-empty string`, { what })
+	}
+
+	return value as string
+}
+
+const optLegacyText = (value: unknown, what: string): string | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	return reqLegacyText(value, what)
+}
+
+const reqLegacyRecord = (value: unknown, what: string): Record<string, unknown> => {
+	if (!isRecord(value)) {
+		fail('legacy-interactive-invalid', `${what} must be an object`, { what })
+	}
+
+	return value as Record<string, unknown>
+}
+
+/** Context facets ride the conversion unchanged: a converted card keeps its mentions and quote. */
+const copyLegacyContext = (source: Record<string, unknown>, target: Record<string, unknown>): void => {
+	for (const key of ['mentions', 'quoted', 'forwardedNewsletter']) {
+		if (source[key] !== undefined) {
+			target[key] = source[key]
+		}
+	}
+}
+
+const convertButtons = (input: ButtonsInput): InteractiveInput => {
+	const record = input as unknown as Record<string, unknown>
+	const contentText = reqLegacyText(record['contentText'], 'buttons.contentText')
+	const buttonsRaw = record['buttons']
+	if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+		fail('legacy-interactive-invalid', 'buttons.buttons must be a non-empty array', { what: 'buttons.buttons' })
+	}
+
+	const buttons: InteractiveButtonInput[] = (buttonsRaw as unknown[]).map((entry, index) => {
+		const button = reqLegacyRecord(entry, `buttons.buttons[${index}]`)
+		const displayText = reqLegacyText(button['displayText'], `buttons.buttons[${index}].displayText`)
+		const buttonId = reqLegacyText(button['buttonId'], `buttons.buttons[${index}].buttonId`)
+		return { name: 'quick_reply', paramsJson: JSON.stringify({ display_text: displayText, id: buttonId }) }
+	})
+	const interactive: InteractiveInput = { bodyText: contentText, buttons }
+	const footerText = optLegacyText(record['footerText'], 'buttons.footerText')
+	if (footerText !== undefined) {
+		interactive.footerText = footerText
+	}
+
+	copyLegacyContext(record, interactive as unknown as Record<string, unknown>)
+	return interactive
+}
+
+const convertList = (input: ListInput): InteractiveInput => {
+	const record = input as unknown as Record<string, unknown>
+	const title = reqLegacyText(record['title'], 'list.title')
+	const buttonText = reqLegacyText(record['buttonText'], 'list.buttonText')
+	const sectionsRaw = record['sections']
+	if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
+		fail('legacy-interactive-invalid', 'list.sections must be a non-empty array', { what: 'list.sections' })
+	}
+
+	const sections = (sectionsRaw as unknown[]).map((sectionEntry, sectionIndex) => {
+		const section = reqLegacyRecord(sectionEntry, `list.sections[${sectionIndex}]`)
+		const rowsRaw = section['rows']
+		if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
+			fail('legacy-interactive-invalid', `list.sections[${sectionIndex}].rows must be a non-empty array`, {
+				what: `list.sections[${sectionIndex}].rows`
+			})
+		}
+
+		const rows = (rowsRaw as unknown[]).map((rowEntry, rowIndex) => {
+			const row = reqLegacyRecord(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`)
+			const rowTitle = reqLegacyText(row['title'], `list.sections[${sectionIndex}].rows[${rowIndex}].title`)
+			const rowId = reqLegacyText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`)
+			const rowDescription = optLegacyText(row['description'], `list.sections[${sectionIndex}].rows[${rowIndex}].description`)
+			return { header: '', title: rowTitle, description: rowDescription ?? '', id: rowId }
+		})
+		const sectionTitle = optLegacyText(section['title'], `list.sections[${sectionIndex}].title`)
+		return { title: sectionTitle ?? '', highlight_label: '', rows }
+	})
+	const interactive: InteractiveInput = {
+		headerTitle: title,
+		buttons: [{ name: 'single_select', paramsJson: JSON.stringify({ title: buttonText, sections }) }]
+	}
+	const description = optLegacyText(record['description'], 'list.description')
+	if (description !== undefined) {
+		interactive.bodyText = description
+	}
+
+	const footerText = optLegacyText(record['footerText'], 'list.footerText')
+	if (footerText !== undefined) {
+		interactive.footerText = footerText
+	}
+
+	copyLegacyContext(record, interactive as unknown as Record<string, unknown>)
+	return interactive
+}
+
+/**
+ * Convert a legacy buttons/list content value to the equivalent
+ * native-flow interactive card. Any other kind passes through
+ * unchanged (the same reference), so the send path can call this
+ * unconditionally on the content it is about to build.
+ */
+export const convertLegacyInteractive = (content: ContentInput): ContentInput => {
+	const kind = contentKindOf(content)
+	if (kind === 'buttons') {
+		return { interactive: convertButtons((content as { buttons: ButtonsInput }).buttons) }
+	}
+
+	if (kind === 'list') {
+		return { interactive: convertList((content as { list: ListInput }).list) }
+	}
+
+	return content
 }

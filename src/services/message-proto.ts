@@ -2370,9 +2370,82 @@ export interface MessageBuildOptions {
 	viewOnce?: ViewOnceVersion
 	/** Marks the message with the AI/bot metadata label in the message context info. */
 	aiLabel?: boolean
+	/** Wraps the message in the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
+	ephemeral?: boolean
 }
 
 const VIEW_ONCE_FIELD: Record<ViewOnceVersion, number> = { v1: 37, v2: 55, v2ext: 59 }
+/** Schema field of the ephemeral wrapper message; its field 1 carries the wrapped message (HB-697). */
+const EPHEMERAL_FIELD = 40
+
+/**
+ * Envelope keys of a decoded message RECORD (the object shape a
+ * generic proto decode produces), outermost first in traversal
+ * order. The first eight mirror the byte-level wrappers this layer
+ * already unwraps; the last four are recorded envelope shapes whose
+ * byte field numbers are recorded nowhere in this tree's sources
+ * (F1) — they are therefore unwrapped at the record level only,
+ * exactly like the object-level spoiler facet (D-1506-A), and no
+ * field number is invented for them.
+ */
+export const MESSAGE_ENVELOPE_KEYS: readonly string[] = [
+	'deviceSentMessage',
+	'ephemeralMessage',
+	'documentWithCaptionMessage',
+	'viewOnceMessage',
+	'viewOnceMessageV2',
+	'viewOnceMessageV2Extension',
+	'editedMessage',
+	'associatedChildMessage',
+	'lottieStickerMessage',
+	'audioStickerMessage',
+	'groupMentionedMessage',
+	'spoilerMessage'
+]
+
+export interface UnwrappedMessageRecord {
+	/** The innermost record after every envelope layer is removed. */
+	record: Record<string, unknown>
+	/** Envelope field names traversed, outermost first. */
+	envelopes: string[]
+}
+
+/**
+ * Unwrap the envelope chain of a decoded message record (F1): each
+ * envelope carries its inner message either under its `message`
+ * slot or as the envelope value itself — the same two shapes the
+ * media classifier descends. The walk is depth-bounded and
+ * cycle-guarded; a malformed envelope value stops the descent and
+ * the record reached so far is returned, never a throw on wire
+ * data. Before this helper existed, a record wrapped in
+ * `lottieStickerMessage` / `audioStickerMessage` /
+ * `groupMentionedMessage` / `spoilerMessage` classified as unknown
+ * and was dropped by object-level consumers.
+ */
+export const unwrapMessageRecord = (input: unknown): UnwrappedMessageRecord => {
+	const envelopes: string[] = []
+	const visited = new Set<object>()
+	let current: unknown = input
+	while (isRecord(current) && !visited.has(current) && envelopes.length <= MAX_CONTENT_DEPTH) {
+		visited.add(current)
+		let descended = false
+		for (const envelopeKey of MESSAGE_ENVELOPE_KEYS) {
+			const value = current[envelopeKey]
+			if (isRecord(value)) {
+				envelopes.push(envelopeKey)
+				current = isRecord(value['message']) ? value['message'] : value
+				descended = true
+				break
+			}
+		}
+
+		if (!descended) {
+			break
+		}
+	}
+
+	return { record: isRecord(current) ? (current as Record<string, unknown>) : {}, envelopes }
+}
 
 export const buildMessageProto = (content: ContentInput, options: MessageBuildOptions = {}, depth = 0): Uint8Array => {
 	checkDepth(depth)
@@ -2407,6 +2480,13 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 		bytes = new ProtoWriter().bytesField(field, wrapped).finish()
 	}
 
+	if (options.ephemeral === true) {
+		// The ephemeral wrapper is the outermost one: a disappearing
+		// view-once message arrives as ephemeral(viewOnce(content)).
+		const wrapped = new ProtoWriter().bytesField(1, bytes).finish()
+		bytes = new ProtoWriter().bytesField(EPHEMERAL_FIELD, wrapped).finish()
+	}
+
 	return bytes
 }
 
@@ -2422,6 +2502,8 @@ export interface ParsedMessage {
 	aiLabel?: boolean
 	forwarded?: boolean
 	forwardingScore?: number
+	/** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
+	ephemeral?: boolean
 }
 
 const parseInteractive = (bytes: Uint8Array, depth = 0): InteractiveInput => {
@@ -2496,6 +2578,25 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const result: ParsedMessage = { content: { text: '' } }
 	const present = (field: number): Uint8Array | undefined => fBytes(fields, field)
 
+	// Every context application in this parser also surfaces the
+	// forwarding context on the ParsedMessage (HB-653 / SCAN-M1):
+	// before, only the extended-text branch did, so a forwarded
+	// image/video/document parsed with its forwarding context
+	// silently dropped — and relay, which rebuilds from the parsed
+	// message, dropped it for every shape. The content value itself
+	// stays clean; the flags live on the wrapper, where the
+	// extended-text branch always put them.
+	const applyCtx = (target: Contextual, patch: ContextPatch): void => {
+		applyContext(target, patch)
+		if (patch.isForwarded === true) {
+			result.forwarded = true
+		}
+
+		if (patch.forwardingScore !== undefined) {
+			result.forwardingScore = patch.forwardingScore
+		}
+	}
+
 	const conversation = fString(fields, 1)
 	if (conversation !== undefined) {
 		result.content = { text: conversation }
@@ -2534,7 +2635,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.viewOnce = true
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { image: parsed }
 		return result
 	}
@@ -2544,7 +2645,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		const inner = readProtoFields(contact)
 		const card: ContactCard = { displayName: fString(inner, 1) ?? '', vcard: fString(inner, 16) ?? '' }
 		const parsed: ContactsInput = { list: [card] }
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { contacts: parsed }
 		return result
 	}
@@ -2571,7 +2672,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.accuracyInMeters = accuracy
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { location: parsed }
 		return result
 	}
@@ -2601,7 +2702,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		}
 
 		const context = parseContextInfo(fBytes(inner, 17), depth)
-		applyContext(parsed, context)
+		applyCtx(parsed, context)
 		result.content = { extendedText: parsed }
 		if (context.isForwarded === true) {
 			result.forwarded = true
@@ -2631,7 +2732,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.pageCount = pageCount
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { document: parsed }
 		return result
 	}
@@ -2657,7 +2758,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.waveform = waveform
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { audio: parsed }
 		return result
 	}
@@ -2695,7 +2796,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.ptv = true
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { video: parsed }
 		return result
 	}
@@ -2763,7 +2864,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.displayName = displayName
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { contacts: parsed }
 		return result
 	}
@@ -2786,7 +2887,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.caption = caption
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { location: parsed }
 		return result
 	}
@@ -2842,7 +2943,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.emojis = emojis
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { sticker: parsed }
 		return result
 	}
@@ -2869,7 +2970,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.caption = caption
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 7), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 7), depth))
 		result.content = { groupInvite: parsed }
 		return result
 	}
@@ -2883,7 +2984,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.displayText = displayText
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth))
 		result.content = { buttonReply: parsed }
 		return result
 	}
@@ -2943,7 +3044,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.footer = footer
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { product: parsed }
 		return result
 	}
@@ -2989,7 +3090,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.footerText = footerText
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth))
 		result.content = { list: parsed }
 		return result
 	}
@@ -3013,7 +3114,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.description = description
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth))
 		result.content = { listReply: parsed }
 		return result
 	}
@@ -3037,7 +3138,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.footerText = footerText
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 8), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth))
 		result.content = { buttons: parsed }
 		return result
 	}
@@ -3046,7 +3147,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (buttonsResponse !== undefined) {
 		const inner = readProtoFields(buttonsResponse)
 		const parsed: ButtonReplyInput = { selectedButtonId: fString(inner, 1) ?? '' }
-		applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth))
 		result.content = { buttonReply: parsed }
 		return result
 	}
@@ -3081,12 +3182,24 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				}
 			}
 
-			applyContext(parsed, parseContextInfo(fBytes(inner, 15), depth))
+			applyCtx(parsed, parseContextInfo(fBytes(inner, 15), depth))
 			result.content = { a2ui: parsed }
 			return result
 		}
 
 		result.content = { interactive: parseInteractive(interactive, depth) }
+		// parseInteractive applies the context (field 15) to the
+		// content value itself; surface its forwarding context on
+		// the wrapper like every other shape (HB-653).
+		const interactivePatch = parseContextInfo(fBytes(readProtoFields(interactive), 15), depth)
+		if (interactivePatch.isForwarded === true) {
+			result.forwarded = true
+		}
+
+		if (interactivePatch.forwardingScore !== undefined) {
+			result.forwardingScore = interactivePatch.forwardingScore
+		}
+
 		return result
 	}
 
@@ -3116,6 +3229,16 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		}
 		const encKey = fBytes(inner, 1)
 		if (encKey !== undefined) {
+			// Same parse-boundary length rule as the message secret
+			// (HB-655 / SCAN-M3): the creation encoder stamps exactly
+			// 32 bytes (optBytes with exact length), so any other
+			// length is malformed wire data, not a usable key.
+			if (encKey.byteLength !== 32) {
+				fail('invalid-poll-enc-key', `a parsed poll encKey must be exactly 32 bytes, got ${encKey.byteLength}`, {
+					length: encKey.byteLength
+				})
+			}
+
 			parsed.encKey = encKey
 		}
 
@@ -3124,7 +3247,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.selectableCount = selectableCount
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 5), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 5), depth))
 		result.content = { pollCreation: parsed }
 		return result
 	}
@@ -3217,7 +3340,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.location = location
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 1), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 1), depth))
 		result.content = { event: parsed }
 		return result
 	}
@@ -3236,7 +3359,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.expectedVideoCount = videoCount
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 17), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { album: parsed }
 		return result
 	}
@@ -3288,7 +3411,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.packDescription = packDescription
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 11), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 11), depth))
 		result.content = { stickerPack: parsed }
 		return result
 	}
@@ -3303,7 +3426,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 }
 			})
 		}
-		applyContext(parsed, parseContextInfo(fBytes(inner, 3), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth))
 		result.content = { pollResult: parsed }
 		return result
 	}
@@ -3318,7 +3441,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.additionalTexts = texts.slice(1)
 		}
 
-		applyContext(parsed, parseContextInfo(fBytes(inner, 4), depth))
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth))
 		result.content = { aiRichResponse: parsed }
 		return result
 	}
@@ -3388,6 +3511,24 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 	}
 
 	const fields = readProtoFields(bytes as Uint8Array)
+	// Ephemeral wrapper (HB-697): a disappearing-message chat wraps
+	// every message in field 40, whose field 1 carries the wrapped
+	// message (the FutureProofMessage shape). Unwrap it exactly like
+	// the view-once wrappers below — without this branch every
+	// disappearing-chat message fell into 'unknown-shape' and the
+	// receive pipeline counted a content gap as a decrypt failure.
+	const ephemeralWrapped = fBytes(fields, EPHEMERAL_FIELD)
+	if (ephemeralWrapped !== undefined) {
+		const inner = fBytes(readProtoFields(ephemeralWrapped), 1)
+		if (inner === undefined) {
+			fail('invalid-ephemeral', 'ephemeral wrapper carries no inner message')
+		}
+
+		const parsed = parseMessageProto(inner as Uint8Array, depth + 1)
+		parsed.ephemeral = true
+		return parsed
+	}
+
 	for (const version of ['v1', 'v2', 'v2ext'] as ViewOnceVersion[]) {
 		const wrapped = fBytes(fields, VIEW_ONCE_FIELD[version])
 		if (wrapped !== undefined) {
@@ -3408,6 +3549,16 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 		const contextInfo = readProtoFields(contextInfoBytes)
 		const secret = fBytes(contextInfo, 3)
 		if (secret !== undefined) {
+			// Length is validated at the parse boundary (HB-655 /
+			// SCAN-M3): the build side refuses any secret that is not
+			// exactly 32 bytes, so a malformed stamp must not be
+			// committed to the store from the receive side either.
+			if (secret.byteLength !== 32) {
+				fail('invalid-message-secret', `a parsed messageSecret must be exactly 32 bytes, got ${secret.byteLength}`, {
+					length: secret.byteLength
+				})
+			}
+
 			parsed.messageSecret = secret
 		}
 

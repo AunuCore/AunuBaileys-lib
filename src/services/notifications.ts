@@ -17,16 +17,53 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import type { ServiceEventMap } from './events-config.js'
 import { parseGroupNode } from './groups.js'
 import type { DomainService } from './host.js'
-import { attrOf, childOf, childrenNamed, childrenOf, participantIdOf, sanitizeInt, textOf } from './iq.js'
+import { SERVER_JID, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, sanitizeInt, textOf } from './iq.js'
 
 export interface NotificationsOptions {
 	/** Called with the collection name when an app-state sync mark reports it dirty. */
 	onAppStateDirty?: (collection: string) => void
+	/**
+	 * Called when a devices notification reports a peer's device list
+	 * changed; the host invalidates its cached device list for `user`
+	 * (this layer keeps no device cache of its own).
+	 */
+	onDevicesUpdate?: (update: { user: string; action: string; devices: string[] }) => void
+	/**
+	 * Called when the server reports the remaining pre-key count below
+	 * the low threshold; the host tops the pre-key pool up (the upload
+	 * itself belongs to the session layer).
+	 */
+	onPreKeyCountLow?: (count: number) => void
+	/** Called when the account default disappearing mode changes (duration and setting timestamp, seconds). */
+	onDisappearingMode?: (durationSeconds: number, timestampSeconds: number) => void
 }
 
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024
 const MAX_PARTICIPANTS = 1024
+
+/** Remaining pre-key count below which the server asks for a top-up (recorded threshold). */
+const MIN_PREKEY_COUNT = 5
+
+/**
+ * HB-657: a group notification is only meaningful from the group it
+ * describes (its state changes are addressed from the group JID, with
+ * the acting member in the stanza's participant attribute) or from
+ * the server. Any other sender is not authoritative for group state,
+ * so its stanza is acked but never turned into events.
+ */
+const isGroupNotificationSender = (node: BinaryNode, from: string): boolean => {
+	if (from === SERVER_JID) {
+		return true
+	}
+
+	if (!from.endsWith('@g.us')) {
+		return false
+	}
+
+	const participant = attrOf(node, 'participant')
+	return participant === undefined || participant.endsWith('@s.whatsapp.net') || participant.endsWith('@lid')
+}
 
 const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'] as const
 type ParticipantAction = (typeof PARTICIPANT_ACTIONS)[number]
@@ -109,7 +146,9 @@ export class NotificationsService implements DomainService {
 		// stanza is acked either way, and dropping it would silently
 		// discard any peer that does send it.
 		if (type === 'w:gp2' || type === 'w:g2') {
-			this.parseGroupNotification(node, from)
+			if (isGroupNotificationSender(node, from)) {
+				this.parseGroupNotification(node, from)
+			}
 		} else if (type === 'w:chat') {
 			// No wire evidence for this type was found in the recorded
 			// protocol facts; the branch is retained defensively because
@@ -118,6 +157,18 @@ export class NotificationsService implements DomainService {
 			this.bus?.emit('chats.update', { chats: [{ id: from }] })
 		} else if (type === 'account_sync') {
 			this.parseAccountSync(node)
+		} else if (type === 'server_sync') {
+			this.parseServerSync(node)
+		} else if (type === 'picture') {
+			this.parsePicture(node, from)
+		} else if (type === 'newsletter') {
+			this.parseNewsletterNotification(node, from)
+		} else if (type === 'mex') {
+			this.parseMexNotification(node)
+		} else if (type === 'devices') {
+			this.parseDevicesNotification(node, from)
+		} else if (type === 'encrypt') {
+			this.parseEncryptNotification(node, from)
 		}
 		// Unknown types carry no event; the ack in handle() still applies.
 	}
@@ -186,12 +237,24 @@ export class NotificationsService implements DomainService {
 				child.tag === 'created_membership_requests' ||
 				child.tag === 'revoked_membership_requests'
 			) {
+				// HB-682: a join request nobody can be attributed to is
+				// not a request — emitting without a participant would
+				// fabricate a request from no one.
 				const participant = participantIdOf(child) ?? participantIdOf(childOf(child, 'participant'))
-				this.bus?.emit('group.join-request', {
-					id: from,
-					...(participant ? { participant } : {}),
-					action: child.tag
-				})
+				if (participant) {
+					this.bus?.emit('group.join-request', {
+						id: from,
+						participant,
+						action: child.tag
+					})
+				}
+			} else if (child.tag === 'invite') {
+				// HB-661: the invite link changed (a fresh code) or was
+				// revoked (no code attribute). The groups.update shape
+				// gains the code so hosts holding a cached code learn
+				// it is stale; a missing code reports inviteCode: null.
+				const code = attrOf(child, 'code')
+				this.bus?.emit('groups.update', { groups: [{ id: from, inviteCode: code ?? null }] })
 			} else if (child.tag === 'announcement' || child.tag === 'not_announcement') {
 				this.bus?.emit('groups.update', { groups: [{ id: from, announce: child.tag === 'announcement' }] })
 			} else if (child.tag === 'locked' || child.tag === 'unlocked') {
@@ -220,28 +283,198 @@ export class NotificationsService implements DomainService {
 					this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on' }] })
 				}
 			} else if (child.tag === 'member_tag') {
+				// HB-682: same guard as the join-request branch — a tag
+				// update without a resolvable member names no one.
 				const participant = participantIdOf(childOf(child, 'participant')) ?? participantIdOf(child)
-				this.bus?.emit('group.member-tag.update', {
-					id: from,
-					...(participant ? { participant } : {})
-				})
+				if (participant) {
+					this.bus?.emit('group.member-tag.update', {
+						id: from,
+						participant
+					})
+				}
 			}
-			// Any other child (including invite, which carries no
-			// field in the existing group update shape) is ignored; the
-			// stanza is still acked.
+			// Any other child is ignored; the stanza is still acked.
 		}
 	}
 
 	private parseAccountSync(node: BinaryNode): void {
-		for (const collection of childrenNamed(node, 'collection').slice(0, MAX_CHILDREN)) {
-			if (attrOf(collection, 'type') !== 'dirty') {
-				continue
-			}
+		for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
+			if (child.tag === 'collection') {
+				if (attrOf(child, 'type') !== 'dirty') {
+					continue
+				}
 
+				const name = attrOf(child, 'name')
+				if (name) {
+					this.options.onAppStateDirty?.(name)
+				}
+			} else if (child.tag === 'disappearing_mode') {
+				// HB-713: the account default disappearing mode changed.
+				// The registered creds.update shape carries only which
+				// fields changed; the values ride the dedicated callback.
+				const duration = attrOf(child, 'duration')
+				if (duration !== undefined) {
+					this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] })
+					this.options.onDisappearingMode?.(sanitizeInt(duration, 0), sanitizeInt(attrOf(child, 't'), 0))
+				}
+			} else if (child.tag === 'blocklist') {
+				// HB-713: per-item blocklist deltas, mirroring the
+				// outbound updateBlockStatus event shape.
+				for (const item of childrenNamed(child, 'item').slice(0, MAX_PARTICIPANTS)) {
+					const jid = attrOf(item, 'jid')
+					if (!jid) {
+						continue
+					}
+
+					const action = attrOf(item, 'action')
+					this.bus?.emit('blocklist.update', { blocklist: [jid], ...(action ? { action } : {}) })
+				}
+			}
+		}
+	}
+
+	/** HB-667/HB-713: the server asks for one app-state collection to be refetched — the same dirty route account_sync uses. */
+	private parseServerSync(node: BinaryNode): void {
+		for (const collection of childrenNamed(node, 'collection').slice(0, MAX_CHILDREN)) {
 			const name = attrOf(collection, 'name')
 			if (name) {
 				this.options.onAppStateDirty?.(name)
 			}
+		}
+	}
+
+	/** HB-666/HB-713: a contact photo or group icon was set or deleted. */
+	private parsePicture(node: BinaryNode, from: string): void {
+		const setNode = childOf(node, 'set')
+		const deleteNode = childOf(node, 'delete')
+		if (!setNode && !deleteNode) {
+			return
+		}
+
+		this.bus?.emit('contacts.update', { contacts: [{ id: from, imgUrl: setNode ? 'changed' : 'removed' }] })
+		if (from.endsWith('@g.us')) {
+			const pictureId = setNode ? attrOf(setNode, 'id') : undefined
+			this.bus?.emit('groups.update', { groups: [{ id: from, ...(pictureId ? { pictureId } : {}) }] })
+		}
+	}
+
+	/** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
+	private parseNewsletterNotification(node: BinaryNode, from: string): void {
+		for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
+			if (child.tag === 'reaction') {
+				const reactionNode = childOf(child, 'reaction')
+				const code = attrOf(reactionNode, 'code') ?? textOf(reactionNode)
+				const messageId = attrOf(child, 'message_id')
+				this.bus?.emit('newsletter.reaction', {
+					jid: from,
+					...(messageId ? { messageId } : {}),
+					...(code ? { reaction: code } : {})
+				})
+			} else if (child.tag === 'view') {
+				const countText = textOf(child)
+				this.bus?.emit('newsletter.view', {
+					jid: from,
+					...(countText !== undefined ? { count: sanitizeInt(countText, 0) } : {})
+				})
+			} else if (child.tag === 'participant') {
+				const action = attrOf(child, 'action')
+				this.bus?.emit('newsletter-participants.update', { jid: from, ...(action ? { action } : {}) })
+			} else if (child.tag === 'update') {
+				const settingsNode = childOf(child, 'settings')
+				if (settingsNode) {
+					const settings: Record<string, unknown> = {}
+					const name = textOf(childOf(settingsNode, 'name'))
+					if (name !== undefined) {
+						settings['name'] = name
+					}
+
+					const description = textOf(childOf(settingsNode, 'description'))
+					if (description !== undefined) {
+						settings['description'] = description
+					}
+
+					this.bus?.emit('newsletter-settings.update', { jid: from, settings })
+				}
+			}
+			// A <message> child carries proto-encoded channel content:
+			// decoding it belongs to the message pipeline, which this
+			// service does not own, so it is acked without an event
+			// rather than surfaced undecoded.
+		}
+	}
+
+	/** HB-713: a Mex push; only the message-capping operation has a registered event in this layer. */
+	private parseMexNotification(node: BinaryNode): void {
+		const update = childOf(node, 'update')
+		if (!update || attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
+			return
+		}
+
+		const raw = textOf(update)
+		if (!raw) {
+			return
+		}
+
+		let parsed: unknown
+		try {
+			parsed = JSON.parse(raw)
+		} catch {
+			return
+		}
+
+		if (typeof parsed !== 'object' || parsed === null) {
+			return
+		}
+
+		const data = (parsed as Record<string, unknown>)['data']
+		if (typeof data !== 'object' || data === null) {
+			return
+		}
+
+		const payload = (data as Record<string, unknown>)['xwa2_notify_new_chat_messages_capping_info_update']
+		if (typeof payload !== 'object' || payload === null) {
+			return
+		}
+
+		const quota = (payload as Record<string, unknown>)['total_quota']
+		const cap = typeof quota === 'number' || typeof quota === 'string' ? sanitizeInt(quota, 0) : undefined
+		this.bus?.emit('message-capping.update', { ...(cap !== undefined ? { cap } : {}) })
+	}
+
+	/** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
+	private parseDevicesNotification(node: BinaryNode, from: string): void {
+		const change = childrenOf(node)[0]
+		if (!change) {
+			return
+		}
+
+		const devices: string[] = []
+		for (const device of childrenNamed(change, 'device').slice(0, MAX_PARTICIPANTS)) {
+			const jid = attrOf(device, 'jid')
+			if (jid) {
+				devices.push(jid)
+			}
+		}
+
+		if (devices.length > 0) {
+			this.options.onDevicesUpdate?.({ user: from, action: change.tag, devices })
+		}
+	}
+
+	/** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
+	private parseEncryptNotification(node: BinaryNode, from: string): void {
+		if (from !== SERVER_JID) {
+			return
+		}
+
+		const value = attrOf(childOf(node, 'count'), 'value')
+		if (value === undefined) {
+			return
+		}
+
+		const count = sanitizeInt(value, 0)
+		if (count < MIN_PREKEY_COUNT) {
+			this.options.onPreKeyCountLow?.(count)
 		}
 	}
 }

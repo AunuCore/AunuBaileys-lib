@@ -319,24 +319,34 @@ test('payload composer round-trips the recorded fields', () => {
 	assert.deepEqual(roundTripped, payload)
 })
 
-test('payload composer omits a non-numeric username and defaults passive to false', () => {
+test('payload composer omits a non-numeric username and defaults passive to true for a login payload (HB-715)', () => {
 	const raw = registeredRaw()
 	raw.me = { id: 'not-a-number@s.whatsapp.net' }
 	const creds = normalizeCredentials(raw)
 	const payload = composeClientPayload(creds)
 	assert.equal(payload.username, undefined)
-	assert.equal(payload.passive, false)
+	// HB-715: a registered identity composes a LOGIN payload — the
+	// reference semantics default passive (and pull) to true.
+	assert.equal(payload.passive, true)
+	assert.equal(payload.pull, true)
 	assert.equal(decodeClientPayload(encodeClientPayload(payload)).username, undefined)
 })
 
-test('payload composer omits username without me and invents no version or platform', () => {
+test('payload composer without me composes a registration payload with the wire defaults (HB-715)', () => {
 	const raw = registeredRaw()
 	delete raw.me
 	const creds = normalizeCredentials(raw)
-	const payload = composeClientPayload(creds)
+	const payload = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: new Uint8Array(32), signature: new Uint8Array(64) } })
 	assert.equal(payload.username, undefined)
-	assert.equal(payload.userAgent, undefined)
-	assert.equal(payload.webInfo, undefined)
+	// HB-715 + auto-catch: the userAgent is always composed — platform
+	// and the bundled floor version are wire defaults now, not inventions
+	// the composer withholds (a payload without them decoded empty).
+	assert.equal(payload.userAgent.platform, 14)
+	assert.deepEqual(payload.userAgent.appVersion, { primary: 2, secondary: 3000, tertiary: 1056665813 })
+	assert.deepEqual(payload.webInfo, { webSubPlatform: 0 })
+	assert.equal(payload.passive, false)
+	assert.equal(payload.pull, false)
+	assert.ok(payload.devicePairingData, 'a registration payload carries the device pairing data')
 })
 
 // ---- facade ---------------------------------------------------------------

@@ -133,10 +133,14 @@ const normalizePeerIdentityIdentifier = (rawName, explicitDevice) => {
             }
         }
     }
-    // Device 0 and a missing device keep the bare name: the provider
-    // canonicalises bare identifiers itself (HB-550), while an explicit
-    // device above 0 renders in the `name.device` form it queries.
-    return device !== undefined && device > 0 ? `${name}.${device}` : name;
+    // The pin must land under the exact identifier the provider
+    // queries (HB-670): its canonical form is always `name.device` —
+    // an explicit device (including device 0) is preserved, and a
+    // missing device defaults to device 1, the same default the
+    // provider applies to bare identifiers. Rendering the bare name
+    // here stored the pin under a key no provider lookup ever uses,
+    // so a migrated device-0 / bare pin silently did nothing.
+    return `${name}.${device ?? 1}`;
 };
 /** Decode + length-check key bytes through the shared normalization utility; undefined when invalid. */
 const checkedKeyBytes = (value, expectedLength, label) => {
@@ -509,21 +513,62 @@ const convertSessionFile = async (dir, name, identifier, result, report, seen) =
 const MAX_PROVIDER_KEY_ID = 0xffffffff;
 const MAX_PROVIDER_CHAIN_ITERATION = 0x7fffffff;
 const MAX_PROVIDER_SKIPPED_MESSAGE_KEYS = 200;
+/**
+ * Unwrap the envelope the predecessor actually writes for sender-key
+ * files (HB-680): the record is serialized to a JSON text, that text
+ * is carried as bytes, and the bytes are written through the
+ * BufferJSON replacer, so the file content is
+ * `{ type: 'Buffer', data: <base64 string | byte array> }` whose
+ * payload decodes to the serialized record JSON (an array of states,
+ * or a single record object). Anything that is not that envelope
+ * crosses unchanged; an envelope whose payload is not JSON text
+ * yields undefined, which the caller turns into a rejection.
+ */
+const unwrapSenderKeyEnvelope = (value) => {
+    if (!isRecord(value) || value['type'] !== 'Buffer') {
+        return value;
+    }
+    const data = value['data'];
+    let bytes;
+    if (typeof data === 'string') {
+        const compact = data.replace(/\s+/g, '');
+        if (BASE64_SHAPE.test(compact) && compact.length % 4 === 0) {
+            bytes = Buffer.from(compact, 'base64');
+        }
+    }
+    else if (isByteArray(data)) {
+        bytes = Buffer.from(data);
+    }
+    if (!bytes) {
+        return undefined;
+    }
+    try {
+        return JSON.parse(bytes.toString('utf8'));
+    }
+    catch {
+        return undefined;
+    }
+};
 /** Extract a v3 SenderKeyState from the predecessor serialized sender-key record shape; undefined when the shape does not map. */
 const senderKeyStateFromRecord = (value) => {
-    if (!isRecord(value)) {
+    const unwrapped = unwrapSenderKeyEnvelope(value);
+    if (!isRecord(unwrapped) && !Array.isArray(unwrapped)) {
         return undefined;
     }
-    const statesRaw = value['_senderKeyStates'];
-    const firstState = Array.isArray(statesRaw) ? statesRaw[0] : value;
-    if (!isRecord(firstState)) {
+    // The predecessor appends each new sender-key generation to the
+    // end of its state list (and reads the tail itself), so the LAST
+    // state is the current generation (HB-674). Taking the first one
+    // migrated a chain the sender had already rotated away from.
+    const statesRaw = Array.isArray(unwrapped) ? unwrapped : unwrapped['_senderKeyStates'];
+    const chosenState = Array.isArray(statesRaw) ? statesRaw[statesRaw.length - 1] : unwrapped;
+    if (!isRecord(chosenState)) {
         return undefined;
     }
-    const keyIdRaw = firstState['senderKeyId'] ?? firstState['keyId'];
+    const keyIdRaw = chosenState['senderKeyId'] ?? chosenState['keyId'];
     if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 0 || keyIdRaw > MAX_PROVIDER_KEY_ID) {
         return undefined;
     }
-    const chainRaw = firstState['senderChainKey'];
+    const chainRaw = chosenState['senderChainKey'];
     if (!isRecord(chainRaw)) {
         return undefined;
     }
@@ -532,7 +577,7 @@ const senderKeyStateFromRecord = (value) => {
     if (typeof iterationRaw !== 'number' || !Number.isInteger(iterationRaw) || iterationRaw < 0 || iterationRaw > MAX_PROVIDER_CHAIN_ITERATION || !chainKey) {
         return undefined;
     }
-    const signingRaw = firstState['senderSigningKey'];
+    const signingRaw = chosenState['senderSigningKey'];
     if (!isRecord(signingRaw)) {
         return undefined;
     }
@@ -552,7 +597,7 @@ const senderKeyStateFromRecord = (value) => {
     if (signingPrivate) {
         state.signingPrivateKey = signingPrivate;
     }
-    const messageKeysRaw = firstState['senderMessageKeys'];
+    const messageKeysRaw = chosenState['senderMessageKeys'];
     if (Array.isArray(messageKeysRaw)) {
         for (const entry of messageKeysRaw) {
             if (!isRecord(entry)) {
@@ -626,6 +671,34 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
     result.senderKeys.push({ stateKey, state });
     report.add(`sender-key/${groupId}`, 'moved', `group sender-key state carried over under store key "${stateKey}"`, name);
 };
+/**
+ * Decode the key id carried by an app-state-sync-key filename stem
+ * (HB-663). The predecessor writes the id as standard base64 into the
+ * file NAME, escaping `/` as `__` (and `:` as `-`) so the name is
+ * filesystem-safe. That escape must be reversed BEFORE decoding:
+ * feeding the stem to a generic base64url decoder turns every `__`
+ * back into two `/` characters and shifts the whole stream, which
+ * either rejects the key or silently corrupts its id. A base64url or
+ * unpadded spelling of the id is also accepted, for stems produced by
+ * writers that did not apply the filename escape.
+ */
+const appStateKeyIdBytes = (stem) => {
+    // A stem carrying `-` cannot be the predecessor's escaped form
+    // (its only `-` source is a `:` escape, which a base64 key id
+    // never contains), so it is read as base64url: each `-`/`_` maps
+    // to `+`/`/` individually. Without `-`, the predecessor form
+    // wins: `__` collapses back to the single `/` it escaped, and any
+    // remaining lone `_` is read as a base64url `/`.
+    const compact = stem.includes('-')
+        ? stem.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/')
+        : stem.replace(/__/g, '/').replace(/\s+/g, '').replace(/_/g, '/');
+    if (!BASE64_SHAPE.test(compact) || compact.length % 4 === 1) {
+        return undefined;
+    }
+    const padded = compact + '='.repeat((4 - (compact.length % 4)) % 4);
+    const bytes = Buffer.from(padded, 'base64');
+    return bytes.length > 0 ? bytes : undefined;
+};
 const convertAppStateKeyFile = async (dir, name, keyId, result, report) => {
     if (result.appStateSyncKeys.length >= MAX_APP_STATE_KEYS) {
         report.add(`app-state-sync-key/${keyId}`, 'rejected', 'app-state sync key budget is exhausted', name);
@@ -637,12 +710,16 @@ const convertAppStateKeyFile = async (dir, name, keyId, result, report) => {
         return;
     }
     const keyData = isRecord(read.value) ? bytesFromJsonValue(read.value['keyData']) : bytesFromJsonValue(read.value);
-    const keyIdBytes = bytesFromJsonValue(keyId);
+    const keyIdBytes = appStateKeyIdBytes(keyId);
     if (!keyData || keyData.length === 0 || keyData.length > MAX_APP_STATE_KEY_DATA_BYTES || !keyIdBytes) {
         report.add(`app-state-sync-key/${keyId}`, 'rejected', 'app-state sync key file does not carry usable key data', name);
         return;
     }
-    result.appStateSyncKeys.push({ keyId, keyIdBytes, keyData });
+    // The stored keyId is the true base64 re-encoded from the decoded
+    // bytes (HB-663), never the filename stem: the stem carries the
+    // predecessor's filename escaping, which is not valid base64 for
+    // any key id whose encoding contains a `/`.
+    result.appStateSyncKeys.push({ keyId: Buffer.from(keyIdBytes).toString('base64'), keyIdBytes, keyData });
     report.add(`app-state-sync-key/${keyId}`, 'moved', 'app-state sync key carried over as conversion data (the v3 store contract has no slot for it yet; the host keeps it or feeds an app-state keys provider)', name);
 };
 const convertAppStateVersionFile = async (dir, name, collection, result, report) => {

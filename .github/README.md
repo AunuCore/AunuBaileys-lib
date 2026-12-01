@@ -6,9 +6,69 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.2.** The design
+**Status: released as `@aunucore/baileys` 3.0.3.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.4
+
+A patch release completing the 3.0.3 maintenance line. On top of
+everything in 3.0.3, Signal store failures inside an atomic pre-key
+decrypt are now separated from decrypt failures end-to-end: a failed
+one-time pre-key removal after a successful decrypt, and a failed
+session-record write inside the decrypt, both surface as
+`signal/store-failed` with the plaintext preserved — and a pre-key
+removal is deferred while its session write is failing, so a store
+flake can never strand a peer. Group setters validate their inputs
+at the boundary (ephemeral durations must be 0–90 days; wrong-typed
+settings are rejected instead of being sent as the opposite wire
+value), a newsletter vote now fails structurally when the port does
+not acknowledge it instead of issuing a success receipt, and native
+URL and copy-code buttons are encoded with their recorded wire
+shapes. Test suite: 1344 tests, all passing offline.
+
+## What's new in 3.0.3
+
+A maintenance release fixing 132 verified defects and gaps. The headline fix
+is the client payload: the login and pairing payloads are now
+composed in the complete wire layout the server actually decodes
+(the previous layout decoded incorrectly server-side, which could
+fail the handshake for both registered logins and fresh pairings),
+verified byte-for-byte against golden vectors; routed connections
+now authenticate the noise handshake with the correct prologue.
+The client also resolves the WhatsApp Web version at connect time
+from live sources and cross-validates them — a stale source that
+labels itself "latest" can no longer win over the live revision —
+with a bundled floor of `[2, 3000, 1056665813]`, so connections no
+longer depend on a static version pin.
+
+This release also hardens the per-chat send/receive machinery
+around dispose and restart (lock timers, detached locks, waiters
+settled on dispose, no frames sent after disposal), stops a stale
+frame-reassembler timer from closing a healthy reconnected
+transport, keeps the auth-state capacity cap from evicting the
+record that was just saved, and preserves per-participant ids in
+group receipts. Media downloads now handle unencrypted media
+(plain hash equal to encrypted hash) and a new Group History
+download type. Newsletters gain metadata query-id rotation plus
+insights and pending-invites queries. New message envelopes
+(lottie sticker, audio sticker, group mention, spoiler) are
+unwrapped and classified, mentions are reconciled between PN and
+LID forms on send, and legacy button/list messages are converted
+to native-flow cards automatically on send.
+
+Across the services: zero-length key material is rejected at every
+save boundary; pre-decrypt validation failures (unknown ciphertext
+kind, empty body) no longer count toward session recovery, so a
+healthy session is never reset by malformed input; dispose now
+stops service timers and in-flight retries; iq responses are only
+resolved when sender, namespace and type match the request;
+ephemeral messages decrypt, commit and relay with their envelope
+intact; group read receipts carry participant and timestamp;
+signed pre-key generation is idempotent, so a re-mint can never
+orphan a peer's first message; and media, migration, identity and
+notification paths gained the bounds and guards their audits
+specified. Test suite: 1325 tests, all passing offline.
 
 ## What's new in 3.0.2
 

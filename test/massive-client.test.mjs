@@ -443,6 +443,8 @@ test('fix: composeClientPayload rejects a null appVersion with a structured erro
 		(err) => err.name === 'SessionError' && err.code === 'session/bad-client-payload-options'
 	)
 	const payload = composeClientPayload(creds, null)
-	assert.equal(payload.passive, false)
+	// HB-715: registered credentials compose a login payload — passive
+	// defaults to true under the corrected composition semantics.
+	assert.equal(payload.passive, true)
 	assert.equal(payload.username, 12345)
 })

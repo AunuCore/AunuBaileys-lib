@@ -16,16 +16,31 @@ export interface EngineKeyPair {
 	privKey: Buffer
 }
 
+/** One live session entry inside a record, as the engine returns it. */
+export interface EngineSessionEntry {
+	indexInfo: {
+		baseKey: Buffer
+		remoteIdentityKey: Buffer
+		used?: number
+		closed?: number
+	}
+}
+
 export interface EngineSessionRecord {
 	serialize(): unknown
 	haveOpenSession(): boolean
+	getSessions(): EngineSessionEntry[]
+	isClosed(session: EngineSessionEntry): boolean
 }
 
 /** Storage shape the engine classes call; every method may be async. */
 export interface EngineStorage {
 	loadSession(id: string): Promise<EngineSessionRecord | null | undefined>
 	storeSession(id: string, session: EngineSessionRecord): Promise<void>
-	isTrustedIdentity(identifier: string, identityKey: Uint8Array, direction: number): Promise<boolean>
+	// The engine calls the trust check with two arguments (no
+	// direction) on both the encrypt and decrypt paths; the
+	// direction is part of the shipped declaration only.
+	isTrustedIdentity(identifier: string, identityKey: Uint8Array, direction?: number): Promise<boolean>
 	loadPreKey(id: number | string): Promise<{ privKey: Buffer; pubKey: Buffer } | undefined>
 	removePreKey(id: number): Promise<void>
 	loadSignedPreKey(id?: number): Promise<{ privKey: Buffer; pubKey: Buffer }>
@@ -55,6 +70,19 @@ interface EngineModuleShape {
 		encrypt(data: Buffer): Promise<{ type: number; body: Buffer }>
 		decryptWhisperMessage(ciphertext: Buffer): Promise<Buffer>
 		decryptPreKeyWhisperMessage(ciphertext: Buffer): Promise<Buffer>
+		// Used by the provider's multi-session decrypt (HB-720):
+		// decryptWithSessions returns the winning session with the
+		// plaintext, so the winner is known by identity. getRecord /
+		// storeRecord are the same load/store the engine's own
+		// decryptWhisperMessage uses; `storage` is the view the
+		// cipher was built with.
+		getRecord(): Promise<EngineSessionRecord | null | undefined>
+		storeRecord(record: EngineSessionRecord): Promise<void>
+		decryptWithSessions(
+			data: Buffer,
+			sessions: EngineSessionEntry[]
+		): Promise<{ session: EngineSessionEntry; plaintext: Buffer }>
+		readonly storage: EngineStorage
 	}
 	SessionRecord: {
 		deserialize(serialized: unknown): EngineSessionRecord

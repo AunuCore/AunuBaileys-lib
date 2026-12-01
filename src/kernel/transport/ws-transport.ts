@@ -2,8 +2,9 @@
 //
 // The socket is an implementation detail behind the Transport interface:
 // swapping it for another WebSocket client must not affect the session
-// layer. All timers created here (connect timeout, keepalive) are owned
-// by this instance and cleared on close/dispose.
+// layer. All timers created here (connect timeout, keepalive,
+// partial-frame stall) are owned by this instance and cleared on
+// close/dispose.
 
 import WebSocket from 'ws'
 
@@ -24,6 +25,12 @@ export interface WsTransportOptions {
 	connectTimeoutMs?: number
 	/** Send protocol-level pings at this interval; 0 disables. Default 0. */
 	keepAliveMs?: number
+	/**
+	 * Budget for an incomplete inbound frame reported through
+	 * notePartialFramePending() to finish. Default 30s. Pongs do not
+	 * extend this budget.
+	 */
+	partialFrameTimeoutMs?: number
 	/** When set, unexpected closes schedule a deterministic-backoff reconnect. */
 	reconnect?: BackoffOptions | false
 }
@@ -65,6 +72,7 @@ export class WsTransport implements Transport {
 	private _state: TransportState = 'idle'
 	private connectTimer: ReturnType<typeof setTimeout> | undefined
 	private keepAliveTimer: ReturnType<typeof setInterval> | undefined
+	private partialFrameTimer: ReturnType<typeof setTimeout> | undefined
 	private readonly reconnectTimer: ReconnectTimer | undefined
 	private readonly dataHandlers = new Set<Handler<Uint8Array>>()
 	private readonly closeHandlers = new Set<Handler<TransportCloseInfo>>()
@@ -209,6 +217,7 @@ export class WsTransport implements Transport {
 				}
 
 				this.stopKeepAlive()
+				this.clearPartialFrameTimer()
 				const wasOpen = this._state === 'open'
 				const failedAttempt = this.lastAttemptFailed
 				this.lastAttemptFailed = false
@@ -266,6 +275,7 @@ export class WsTransport implements Transport {
 		this.closeExpected = true
 		this.reconnectTimer?.stop()
 		this.stopKeepAlive()
+		this.clearPartialFrameTimer()
 		this.clearConnectTimer()
 		const socket = this.socket
 		if (!socket) {
@@ -323,6 +333,7 @@ export class WsTransport implements Transport {
 		this.disposed = true
 		this.reconnectTimer?.stop()
 		this.stopKeepAlive()
+		this.clearPartialFrameTimer()
 		this.clearConnectTimer()
 		if (this.socket) {
 			try {
@@ -363,6 +374,53 @@ export class WsTransport implements Transport {
 	/** Delay the reconnect policy would use for the next attempt (diagnostics/tests). */
 	nextReconnectDelay(): number {
 		return backoffDelay(this.reconnectTimer?.attempts ?? 0, this.options.reconnect || {})
+	}
+
+	/** Whether the partial-frame stall timer is currently armed (lifecycle assertions in tests). */
+	get partialFrameTimeoutPending(): boolean {
+		return this.partialFrameTimer !== undefined
+	}
+
+	/**
+	 * Report whether the layer above currently holds an incomplete
+	 * inbound frame. Framing lives above this transport, so the stall
+	 * signal has to cross the boundary explicitly: while a partial
+	 * frame is pending, a stall timer runs that protocol pongs cannot
+	 * reset — a peer that sends part of a frame and then only answers
+	 * pings otherwise updates lastActivityAt forever and the HB-527
+	 * watchdog never fires, leaving the session wedged open with no
+	 * completed frame (HB-527 add.1). Reporting `true` again while a
+	 * timer is already armed does not extend the deadline, so a
+	 * drip-feed of further partial chunks cannot evade it; reporting
+	 * `false` (the frame completed or was dropped) disarms it.
+	 */
+	notePartialFramePending(pending: boolean): void {
+		if (!pending) {
+			this.clearPartialFrameTimer()
+			return
+		}
+
+		if (this.disposed || this.partialFrameTimer !== undefined) {
+			return
+		}
+
+		const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000)
+		this.partialFrameTimer = setTimeout(() => {
+			this.partialFrameTimer = undefined
+			if (this.disposed || !this.socket) {
+				return
+			}
+
+			this.emitError(
+				new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.options.url}`)
+			)
+			try {
+				this.socket.terminate()
+			} catch {
+				// already gone; the close path handles the fallout
+			}
+		}, timeoutMs)
+		this.partialFrameTimer.unref?.()
 	}
 
 	private startKeepAlive(): void {
@@ -409,6 +467,13 @@ export class WsTransport implements Transport {
 		if (this.keepAliveTimer !== undefined) {
 			clearInterval(this.keepAliveTimer)
 			this.keepAliveTimer = undefined
+		}
+	}
+
+	private clearPartialFrameTimer(): void {
+		if (this.partialFrameTimer !== undefined) {
+			clearTimeout(this.partialFrameTimer)
+			this.partialFrameTimer = undefined
 		}
 	}
 

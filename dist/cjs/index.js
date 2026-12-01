@@ -40,7 +40,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.convertLegacyAuthState = exports.applyMigration = exports.BlackBoxRecorder = exports.BLACKBOX_REDACTED = exports.BLACKBOX_MAX_ENTRIES = exports.BLACKBOX_MAX_BYTES = exports.createClient = exports.composeClientPayload = exports.encodeNode = exports.decodeNode = exports.services = exports.ServiceHost = exports.BoundedMap = exports.resolveOutboundAddress = exports.PN_ONLY_CONTENT_KINDS = exports.IdentityMap = exports.classifyAddress = exports.UnconnectedSignalProvider = exports.parsePeerId = exports.InMemorySignalStore = exports.EngineSignalProvider = exports.TypedBus = exports.session = exports.transport = exports.codec = exports.TransportError = exports.SignalError = exports.SessionError = exports.KernelError = exports.ConfigError = exports.CodecError = void 0;
+exports.convertLegacyAuthState = exports.applyMigration = exports.BlackBoxRecorder = exports.BLACKBOX_REDACTED = exports.BLACKBOX_MAX_ENTRIES = exports.BLACKBOX_MAX_BYTES = exports.fetchLatestWaWebVersion = exports.fetchLatestWaVersion = exports.fetchLatestBaileysVersion = exports.createConnectVersionResolver = exports.createClient = exports.composeClientPayload = exports.WA_WEB_SW_URL = exports.WA_VERSION_SOURCE_URL = exports.BUNDLED_WA_VERSION = exports.encodeNode = exports.decodeNode = exports.services = exports.ServiceHost = exports.BoundedMap = exports.resolveOutboundAddress = exports.PN_ONLY_CONTENT_KINDS = exports.IdentityMap = exports.classifyAddress = exports.UnconnectedSignalProvider = exports.parsePeerId = exports.InMemorySignalStore = exports.EngineSignalProvider = exports.TypedBus = exports.session = exports.transport = exports.codec = exports.TransportError = exports.SignalError = exports.SessionError = exports.KernelError = exports.ConfigError = exports.CodecError = void 0;
 var errors_js_1 = require("./kernel/errors.js");
 Object.defineProperty(exports, "CodecError", { enumerable: true, get: function () { return errors_js_1.CodecError; } });
 Object.defineProperty(exports, "ConfigError", { enumerable: true, get: function () { return errors_js_1.ConfigError; } });
@@ -74,8 +74,15 @@ Object.defineProperty(exports, "decodeNode", { enumerable: true, get: function (
 Object.defineProperty(exports, "encodeNode", { enumerable: true, get: function () { return index_js_6.encodeNode; } });
 // Client facade (L2/L3 composition): createClient plus its public types.
 var index_js_7 = require("./client/index.js");
+Object.defineProperty(exports, "BUNDLED_WA_VERSION", { enumerable: true, get: function () { return index_js_7.BUNDLED_WA_VERSION; } });
+Object.defineProperty(exports, "WA_VERSION_SOURCE_URL", { enumerable: true, get: function () { return index_js_7.WA_VERSION_SOURCE_URL; } });
+Object.defineProperty(exports, "WA_WEB_SW_URL", { enumerable: true, get: function () { return index_js_7.WA_WEB_SW_URL; } });
 Object.defineProperty(exports, "composeClientPayload", { enumerable: true, get: function () { return index_js_7.composeClientPayload; } });
 Object.defineProperty(exports, "createClient", { enumerable: true, get: function () { return index_js_7.createClient; } });
+Object.defineProperty(exports, "createConnectVersionResolver", { enumerable: true, get: function () { return index_js_7.createConnectVersionResolver; } });
+Object.defineProperty(exports, "fetchLatestBaileysVersion", { enumerable: true, get: function () { return index_js_7.fetchLatestBaileysVersion; } });
+Object.defineProperty(exports, "fetchLatestWaVersion", { enumerable: true, get: function () { return index_js_7.fetchLatestWaVersion; } });
+Object.defineProperty(exports, "fetchLatestWaWebVersion", { enumerable: true, get: function () { return index_js_7.fetchLatestWaWebVersion; } });
 // Diagnostics (flight recorder): bounded, redacted session diagnostics.
 var index_js_8 = require("./diagnostics/index.js");
 Object.defineProperty(exports, "BLACKBOX_MAX_BYTES", { enumerable: true, get: function () { return index_js_8.BLACKBOX_MAX_BYTES; } });

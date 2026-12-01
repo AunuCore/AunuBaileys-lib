@@ -85,9 +85,27 @@ exports.resolveOutboundAddress = resolveOutboundAddress;
  * (Bagian A). Keys are stored device-stripped so device variants of the
  * same peer share one mapping.
  */
+/**
+ * User-part shape accepted for a link (HB-651 / SCAN-I3): both the
+ * phone-number form and the LID form carry a decimal user part —
+ * digits only, within a generous length bound. A peer-supplied
+ * `participant_alt` value with any other shape (letters, separators,
+ * an embedded device string that does not parse) is not a user id
+ * this map may key on.
+ */
+const USER_PART_PATTERN = /^[0-9]{1,32}$/;
 class IdentityMap {
     byPn;
     byLid;
+    /**
+     * Pairs established by a verified link (host/migration/direct
+     * `link()`), keyed as `${pn}\n${lid}`. An unverified
+     * participant_alt claim must never displace one of these
+     * (HB-649 / SCAN-I1). Bounded like the maps it guards; if an entry
+     * is evicted the pair merely degrades to unverified, never to a
+     * wrong mapping.
+     */
+    verifiedPairs;
     constructor(maxEntries = 100_000) {
         // Sanitised here so a bad bound surfaces as a structured config
         // error instead of the store layer's raw throw. The default is the
@@ -97,6 +115,7 @@ class IdentityMap {
         }
         this.byPn = new bounded_map_js_1.BoundedMap({ maxEntries });
         this.byLid = new bounded_map_js_1.BoundedMap({ maxEntries });
+        this.verifiedPairs = new bounded_map_js_1.BoundedMap({ maxEntries });
     }
     stripDevice(jid) {
         const parsed = (0, jid_js_1.parseJid)(jid);
@@ -105,24 +124,82 @@ class IdentityMap {
         }
         return `${parsed.user}@${parsed.server}`;
     }
+    pairKey(pn, lid) {
+        return `${pn}\n${lid}`;
+    }
+    /**
+     * Establish a VERIFIED LID<->PN mapping: the host, a migration, or
+     * another trusted source asserts this pair. A verified link
+     * replaces whatever either side mapped to before (including an
+     * unverified claim) and marks the new pair verified.
+     */
     link(pnJid, lidJid) {
+        this.linkChecked(pnJid, lidJid, true);
+    }
+    /**
+     * Record an UNVERIFIED pair claimed by a peer stanza attribute
+     * (`participant_alt`). Such a claim is only a hint: it is applied
+     * when neither side is mapped yet, and it NEVER displaces an
+     * existing mapping — verified or not (HB-649 / SCAN-I1: a crafted
+     * stanza must not be able to swap the identity of a peer whose
+     * mapping is already established). Returns true when the claim is
+     * the mapping now in effect (already present, or newly recorded).
+     */
+    linkAltClaim(pnJid, lidJid) {
+        return this.linkChecked(pnJid, lidJid, false);
+    }
+    linkChecked(pnJid, lidJid, verified) {
         if ((0, exports.classifyAddress)(pnJid) !== 'user-pn' || (0, exports.classifyAddress)(lidJid) !== 'user-lid') {
             throw new errors_js_1.KernelError('identity/invalid-link', 'link requires a phone-number-form address first and a LID-form address second');
         }
+        // Shape validation of the user parts (HB-651 / SCAN-I3): the
+        // server classification alone accepts any user string, so a
+        // malformed peer-supplied value could otherwise be stored as
+        // a mapping key and shadow the peer's real addresses.
+        const pnUser = (0, jid_js_1.parseJid)(pnJid)?.user ?? '';
+        const lidUser = (0, jid_js_1.parseJid)(lidJid)?.user ?? '';
+        if (!USER_PART_PATTERN.test(pnUser) || !USER_PART_PATTERN.test(lidUser)) {
+            throw new errors_js_1.KernelError('identity/invalid-link', 'link requires decimal user parts on both addresses');
+        }
         const pn = this.stripDevice(pnJid);
         const lid = this.stripDevice(lidJid);
+        const existingLid = this.byPn.get(pn);
+        const existingPn = this.byLid.get(lid);
+        if (!verified) {
+            // An unverified claim that conflicts with ANY established
+            // mapping for either side is refused wholesale; a claim
+            // that merely repeats the current pair is a no-op.
+            if (existingLid !== undefined && existingLid !== lid) {
+                return false;
+            }
+            if (existingPn !== undefined && existingPn !== pn) {
+                return false;
+            }
+            if (existingLid === lid && existingPn === pn) {
+                return true;
+            }
+        }
         // Re-linking either side must not leave a stale reverse entry
         // pointing at the peer this side no longer maps to.
         const previousLid = this.byPn.get(pn);
         if (previousLid !== undefined && previousLid !== lid) {
             this.byLid.delete(previousLid);
+            this.verifiedPairs.delete(this.pairKey(pn, previousLid));
         }
         const previousPn = this.byLid.get(lid);
         if (previousPn !== undefined && previousPn !== pn) {
             this.byPn.delete(previousPn);
+            this.verifiedPairs.delete(this.pairKey(previousPn, lid));
         }
         this.byPn.set(pn, lid);
         this.byLid.set(lid, pn);
+        if (verified) {
+            this.verifiedPairs.set(this.pairKey(pn, lid), true);
+        }
+        else {
+            this.verifiedPairs.delete(this.pairKey(pn, lid));
+        }
+        return true;
     }
     lidFor(pnJid) {
         const pn = this.stripDevice(pnJid);
@@ -134,6 +211,7 @@ class IdentityMap {
         // reverse entry is gone (or re-pointed) is not a usable mapping.
         if (this.byLid.get(lid) !== pn) {
             this.byPn.delete(pn);
+            this.verifiedPairs.delete(this.pairKey(pn, lid));
             return undefined;
         }
         return lid;
@@ -146,6 +224,7 @@ class IdentityMap {
         }
         if (this.byPn.get(pn) !== lid) {
             this.byLid.delete(lid);
+            this.verifiedPairs.delete(this.pairKey(pn, lid));
             return undefined;
         }
         return pn;
@@ -156,6 +235,7 @@ class IdentityMap {
     clear() {
         this.byPn.clear();
         this.byLid.clear();
+        this.verifiedPairs.clear();
     }
 }
 exports.IdentityMap = IdentityMap;

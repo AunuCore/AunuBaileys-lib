@@ -2,7 +2,7 @@ import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
-export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video';
+export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video' | 'group-history';
 export interface MediaFetchResponse {
     ok: boolean;
     status: number;
@@ -51,9 +51,19 @@ export interface UploadResult {
 export interface DownloadRequest {
     url?: string;
     directPath?: string;
-    mediaKey: Uint8Array;
+    /**
+     * Required for encrypted media. Optional only for a plaintext
+     * download (HB-724): when fileSha256 and fileEncSha256 are both
+     * present and equal, the stored blob IS the plaintext, so no
+     * media key is needed — or used — to fetch it.
+     */
+    mediaKey?: Uint8Array;
     mediaType: MediaType;
     mediaHost?: string;
+    /** SHA-256 of the plaintext, as parsed from the message carrying this media. */
+    fileSha256?: Uint8Array;
+    /** SHA-256 of the stored (encrypted) blob, as parsed from the message carrying this media. */
+    fileEncSha256?: Uint8Array;
 }
 export declare class MediaService implements DomainService {
     private readonly port;

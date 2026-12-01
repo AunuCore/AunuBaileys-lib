@@ -55,6 +55,14 @@ export interface SignalProvider {
 	 * should start above the highest id they have issued.
 	 */
 	generatePreKeys(startId: number, count: number): Promise<PreKeyRecord[]>
+	/**
+	 * Mint the signed pre-key with the given id — or, if a record
+	 * with that id already exists, return it unchanged. Ids are
+	 * never re-minted (HB-668): a peer may hold a bundle pointing at
+	 * the stored private key, and overwriting it would strand that
+	 * bundle. Rotate by minting a fresh id, directly or through
+	 * `ownPreKeyBundle({ rotateSignedPreKey: true })`.
+	 */
 	generateSignedPreKey(keyId: number): Promise<SignedPreKeyRecord>
 	ownPreKeyBundle(options: { oneTimeCount: number; rotateSignedPreKey?: boolean }): Promise<OwnPreKeyBundle>
 	processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>

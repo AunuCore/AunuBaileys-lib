@@ -22,6 +22,16 @@ const QUERY_IDS = {
     unmute: '9864994326891137',
     delete: '30062808666639665'
 };
+/**
+ * Rotation of recorded Mex query ids for the metadata fetch
+ * (O-1690-A): the primary id first, then the two further recorded
+ * ids in order. A metadata fetch tries each id in turn and returns
+ * the first answer that parses; an id whose shape is not a plain
+ * digit string is never sent. Only the metadata fetch rotates —
+ * the other operations have exactly one recorded id each.
+ */
+const METADATA_QUERY_ID_ROTATION = ['6563316087068696', '6620195908089573', '27456920720571478'];
+const QUERY_ID_SHAPE = /^[0-9]+$/;
 /** Recorded Mex data paths for the channel operations (wire facts). */
 const DATA_PATHS = {
     create: 'xwa2_newsletter_create',
@@ -34,8 +44,14 @@ const DATA_PATHS = {
     unmute: 'xwa2_newsletter_unmute_v2',
     delete: 'xwa2_newsletter_delete_v2',
     /** Invite-keyed metadata answers live under their own data path (recorded fact, D-1504-A). */
-    metadataByInvite: 'xwa2_newsletter_metadata'
+    metadataByInvite: 'xwa2_newsletter_metadata',
+    /** Pending-admin-invite answers live under the admin data path (recorded fact, D-0671-D1). */
+    pendingInvites: 'xwa2_newsletter_admin',
+    /** Insights answers follow the recorded newsletter data-path naming family (D-0671-D1; see the catalog entry for its status). */
+    insights: 'xwa2_newsletter_insights'
 };
+/** Cap on message refs taken from one fetch result (invariant A: every collection is bounded). */
+const MAX_FETCHED_MESSAGE_REFS = 1024;
 const INVITE_CODE_PATTERN = /^[A-Za-z0-9_-]+$/;
 /**
  * The invite code of a channel link or bare code (D-1504-A): the
@@ -179,6 +195,66 @@ export const parseNewsletterMetadata = (raw) => {
     }
     return metadata;
 };
+/** Cap on insight entries taken from one answer (invariant A: every collection is bounded). */
+const MAX_INSIGHT_ENTRIES = 256;
+/** Cap on pending invites taken from one answer (invariant A). */
+const MAX_PENDING_INVITES = 1024;
+/**
+ * Normalise an insights answer (D-0671-D1): the payload is either an
+ * array of `{ metric | metric_id | id, value }` entries or an object
+ * carrying that array under `insights`. Anything else — and any
+ * entry without a usable metric id or numeric value — is a
+ * structured refusal, never a fabricated empty result.
+ */
+export const parseNewsletterInsights = (raw) => {
+    const list = isRecord(raw) && Array.isArray(raw.insights) ? raw.insights : raw;
+    if (!Array.isArray(list)) {
+        throw new KernelError('service/invalid-response', 'newsletter insights payload was not a list', {});
+    }
+    return list.slice(0, MAX_INSIGHT_ENTRIES).map((entry) => {
+        if (!isRecord(entry)) {
+            throw new KernelError('service/invalid-response', 'newsletter insights entry was not an object', {});
+        }
+        const metricRaw = entry.metric ?? entry.metric_id ?? entry.id;
+        const metric = typeof metricRaw === 'number' && Number.isFinite(metricRaw) ? String(metricRaw) : stringField(entry, 'metric') ?? stringField(entry, 'metric_id') ?? stringField(entry, 'id');
+        const valueRaw = entry.value;
+        if (metric === undefined || metric.length === 0 || (typeof valueRaw !== 'number' && typeof valueRaw !== 'string')) {
+            throw new KernelError('service/invalid-response', 'newsletter insights entry carried no metric id or numeric value', {});
+        }
+        return { metric, value: sanitizeInt(valueRaw, 0) };
+    });
+};
+/**
+ * Normalise a pending-invites answer (D-0671-D1): the payload is
+ * either an array of invite entries or an object carrying that
+ * array under `invites`. An entry that is not an object is a
+ * structured refusal; string fields are taken only when present.
+ */
+export const parseNewsletterPendingInvites = (raw) => {
+    const list = isRecord(raw) && Array.isArray(raw.invites) ? raw.invites : raw;
+    if (!Array.isArray(list)) {
+        throw new KernelError('service/invalid-response', 'newsletter pending invites payload was not a list', {});
+    }
+    return list.slice(0, MAX_PENDING_INVITES).map((entry) => {
+        if (!isRecord(entry)) {
+            throw new KernelError('service/invalid-response', 'newsletter pending invite entry was not an object', {});
+        }
+        const invite = {};
+        const jid = stringField(entry, 'jid') ?? stringField(entry, 'newsletter_id') ?? stringField(entry, 'id');
+        if (jid !== undefined) {
+            invite.jid = jid;
+        }
+        const userId = stringField(entry, 'user_id') ?? stringField(entry, 'userId');
+        if (userId !== undefined) {
+            invite.userId = userId;
+        }
+        const state = stringField(entry, 'state');
+        if (state !== undefined) {
+            invite.state = state;
+        }
+        return invite;
+    });
+};
 export class NewsletterService {
     port;
     bus;
@@ -192,13 +268,79 @@ export class NewsletterService {
     start() { }
     dispose() { }
     async getNewsletterMetadata(jid) {
-        const raw = await this.iq.queryMex({
+        const variables = {
             fetch_creation_time: true,
             fetch_full_image: true,
             fetch_viewer_metadata: true,
             input: { key: jid, type: 'JID' }
-        }, QUERY_IDS.metadata, DATA_PATHS.metadata);
-        return parseNewsletterMetadata(raw);
+        };
+        // Rotation fallback (O-1690-A): a query id the server no
+        // longer honours fails the whole fetch under a single-id
+        // shape, so each recorded id is tried in order and the first
+        // answer that parses wins. When every id fails, the LAST
+        // failure is the one reported — it is the freshest evidence.
+        let lastError;
+        for (const queryId of METADATA_QUERY_ID_ROTATION) {
+            if (!QUERY_ID_SHAPE.test(queryId)) {
+                continue;
+            }
+            try {
+                const raw = await this.iq.queryMex(variables, queryId, DATA_PATHS.metadata);
+                return parseNewsletterMetadata(raw);
+            }
+            catch (err) {
+                lastError = err;
+            }
+        }
+        throw lastError instanceof Error
+            ? lastError
+            : new KernelError('service/invalid-response', 'newsletter metadata fetch failed under every recorded query id', {});
+    }
+    /**
+     * Fetch channel insight metrics (D-0671-D1, wire shape per the
+     * latest recorded form): metric ids travel as STRINGS — a
+     * numeric id is stringified at this boundary, never sent as a
+     * number. No dedicated query id is recorded for this operation,
+     * so the recorded metadata query id is used (the same documented
+     * deviation as the invite resolve, D-1504-A).
+     */
+    async fetchInsights(jid, metrics) {
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'fetchInsights requires a channel JID', {});
+        }
+        if (!Array.isArray(metrics) || metrics.length === 0) {
+            throw new KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {});
+        }
+        const metricIds = metrics.map((metric) => {
+            if (typeof metric === 'number') {
+                if (!Number.isFinite(metric)) {
+                    throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be finite numbers or non-empty strings', {});
+                }
+                return String(Math.trunc(metric));
+            }
+            if (typeof metric === 'string' && metric.length > 0) {
+                return metric;
+            }
+            throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be finite numbers or non-empty strings', {});
+        });
+        const raw = await this.iq.queryMex({ newsletter_id: jid, metric_ids: metricIds }, QUERY_IDS.metadata, DATA_PATHS.insights);
+        return parseNewsletterInsights(raw);
+    }
+    /**
+     * Fetch pending channel admin invites (D-0671-D1): the request
+     * carries the user id plus the `country` and `limit` parameters;
+     * the limit is sanitised at the boundary. Query-id status is the
+     * same documented deviation as fetchInsights above.
+     */
+    async fetchPendingInvites(userId, country, limit) {
+        if (typeof userId !== 'string' || userId.length === 0) {
+            throw new KernelError('service/invalid-request', 'fetchPendingInvites requires a user id', {});
+        }
+        if (typeof country !== 'string' || country.length === 0) {
+            throw new KernelError('service/invalid-request', 'fetchPendingInvites requires a country parameter', {});
+        }
+        const raw = await this.iq.queryMex({ user_id: userId, country, limit: sanitizeLimit(limit, 25, 100) }, QUERY_IDS.metadata, DATA_PATHS.pendingInvites);
+        return parseNewsletterPendingInvites(raw);
     }
     async createNewsletter(name, description) {
         const raw = await this.iq.queryMex({ input: { name, description: description ?? null } }, QUERY_IDS.create, DATA_PATHS.create);
@@ -246,9 +388,14 @@ export class NewsletterService {
     }
     async muteNewsletter(jid) {
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.mute, DATA_PATHS.mute);
+        // HB-669: every other channel state mutation in this class
+        // emits after the Mex call succeeds; mute must too, so stores
+        // tracking muteState do not keep the stale value.
+        this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'ON' } });
     }
     async unmuteNewsletter(jid) {
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unmute, DATA_PATHS.unmute);
+        this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'OFF' } });
     }
     async reactToMessage(jid, messageId, reaction) {
         const result = await this.port.query({
@@ -283,7 +430,7 @@ export class NewsletterService {
         if (!updates) {
             throw new KernelError('service/invalid-response', 'newsletter fetch response carried no message_updates node', {});
         }
-        const refs = childrenNamed(updates, 'message').map((entry) => {
+        const refs = childrenNamed(updates, 'message').slice(0, MAX_FETCHED_MESSAGE_REFS).map((entry) => {
             const ref = {};
             const serverId = attrOf(entry, 'server_id');
             if (serverId !== undefined) {

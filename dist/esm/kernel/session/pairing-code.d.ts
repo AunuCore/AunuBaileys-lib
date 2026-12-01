@@ -14,6 +14,14 @@ export declare const MIN_PAIRING_CODE_TIMEOUT_MS = 30000;
 export declare const MAX_PAIRING_CODE_TIMEOUT_MS = 180000;
 /** Local default inside the recorded range, used when the host configures none. */
 export declare const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120000;
+/**
+ * Bound on credential-save awaits on the pairing path (HB-685 facet
+ * P3): the pairing TTL above is far too long for a save race, so
+ * saves race this shorter budget instead. The client wires its own
+ * credential-store budget here; direct users get the same 10 s
+ * default the client uses for store reads.
+ */
+export declare const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10000;
 /** Clamp a host-supplied pairing timeout into the recorded 30–180 s range; non-finite input degrades to the default. */
 export declare const sanitizePairingCodeTimeoutMs: (value: number | undefined) => number;
 /** Structured 409: the account is already registered, or a pairing-code request is already pending. */
@@ -117,6 +125,8 @@ export interface PairingCodeManagerOptions {
     host: PairingCodeCredsHost;
     /** Already sanitized by the caller into the recorded 30–180 s range. */
     timeoutMs?: number;
+    /** Bound on credential-save awaits (HB-685 P3); sanitized to a positive finite value, default 10 s. */
+    saveTimeoutMs?: number;
     now?: () => number;
     /** Timer injection for tests; defaults to the platform timers. The manager owns every timer it arms and clears it on settle/dispose. */
     setTimer?: (fn: () => void, ms: number) => unknown;
@@ -126,12 +136,15 @@ export declare class PairingCodeManager {
     private readonly port;
     private readonly host;
     private readonly timeoutMs;
+    private readonly saveTimeoutMs;
     private readonly now;
     private readonly setTimer;
     private readonly clearTimer;
     private pending;
     /** Set synchronously at request entry, cleared when the request settles: the pending state only exists after the server answers, so without this flag two concurrent requests both pass the pending check (HB-628). */
     private requestInFlight;
+    /** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
+    private requestCancelled;
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
@@ -170,12 +183,25 @@ export declare class PairingCodeManager {
     private expirePending;
     private clearPending;
     /**
+     * Race one credential-save against the save timeout (HB-685
+     * facet P3): a host saveCreds that never settles must not wedge
+     * the pairing path — cancel/dispose/end all await rollbackTo,
+     * and the provisional persist awaits the save directly. On
+     * timeout the save fails with a structured error; the timer is
+     * owned here via the injected timers and always cleared, so a
+     * late settlement can never surface as an orphan rejection.
+     */
+    private saveCredsBounded;
+    /**
      * Rollback is always a whole-snapshot restore (invariant B): the
      * in-memory creds are replaced by the snapshot and the snapshot is
      * persisted again. A persistence failure during rollback is
      * swallowed — rollback runs from expiry/cancel/shutdown paths that
      * must not throw into timers or close handling; the in-memory
-     * restore has already happened.
+     * restore has already happened. A never-settling save is bounded
+     * by saveCredsBounded, so rollback itself always settles (HB-685
+     * P3): its timeout failure is swallowed exactly like any other
+     * persistence failure.
      */
     private rollbackTo;
 }

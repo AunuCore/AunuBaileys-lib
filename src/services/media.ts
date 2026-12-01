@@ -21,7 +21,18 @@ import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt } from './iq.js'
 
-export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video'
+export type MediaType =
+	| 'image'
+	| 'video'
+	| 'audio'
+	| 'document'
+	| 'sticker'
+	| 'gif'
+	| 'ptt'
+	| 'product'
+	| 'thumbnail-image'
+	| 'thumbnail-video'
+	| 'group-history'
 
 /** HKDF info fragments per media type (wire facts). */
 const HKDF_INFO: Record<MediaType, string> = {
@@ -34,7 +45,11 @@ const HKDF_INFO: Record<MediaType, string> = {
 	ptt: 'Audio',
 	product: 'Image',
 	'thumbnail-image': 'Image Thumbnail',
-	'thumbnail-video': 'Video Thumbnail'
+	'thumbnail-video': 'Video Thumbnail',
+	// F2: the group-history bundle download derives with the full
+	// info string `WhatsApp Group History Keys` (the derive step
+	// wraps the fragment in `WhatsApp … Keys` like every other type).
+	'group-history': 'Group History'
 }
 
 /** Upload path per media type (wire facts). */
@@ -287,9 +302,40 @@ export interface UploadResult {
 export interface DownloadRequest {
 	url?: string
 	directPath?: string
-	mediaKey: Uint8Array
+	/**
+	 * Required for encrypted media. Optional only for a plaintext
+	 * download (HB-724): when fileSha256 and fileEncSha256 are both
+	 * present and equal, the stored blob IS the plaintext, so no
+	 * media key is needed — or used — to fetch it.
+	 */
+	mediaKey?: Uint8Array
 	mediaType: MediaType
 	mediaHost?: string
+	/** SHA-256 of the plaintext, as parsed from the message carrying this media. */
+	fileSha256?: Uint8Array
+	/** SHA-256 of the stored (encrypted) blob, as parsed from the message carrying this media. */
+	fileEncSha256?: Uint8Array
+}
+
+/**
+ * Whether a download request describes unencrypted media (HB-724):
+ * the encrypted-blob hash equalling the plaintext hash means the
+ * blob was stored without encryption, so it must be fetched as
+ * plaintext and verified against the plaintext hash instead of
+ * being run through media-key decryption, which can only fail its
+ * MAC check. Malformed hash fields never qualify — the caller
+ * validates their shape before consulting this.
+ */
+const isPlaintextDownload = (request: DownloadRequest): boolean => {
+	const plain = request.fileSha256
+	const enc = request.fileEncSha256
+	return (
+		plain instanceof Uint8Array &&
+		enc instanceof Uint8Array &&
+		plain.length === 32 &&
+		enc.length === 32 &&
+		timingSafeEqual(Buffer.from(plain), Buffer.from(enc))
+	)
 }
 
 interface MediaKeys {
@@ -558,11 +604,16 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-response', 'media_conn response carried no usable host', {})
 		}
 
-		const ttlRaw = Number(attrOf(connNode, 'ttl'))
+		// The ttl is a wire number, so it is sanitised into a sane
+		// range at the boundary (HB-662 + addendum 1): an unbounded
+		// finite ttl would overflow `ttlSeconds * 1000` to Infinity
+		// and pin this cache forever, while a fractional 0<ttl<1
+		// truncates to 0 and the cache would never be fresh. Clamping
+		// to [60, 86400] seconds closes both facets at once.
 		const info: MediaConnInfo = {
 			hosts,
 			auth,
-			ttlSeconds: Number.isFinite(ttlRaw) && ttlRaw > 0 ? Math.trunc(ttlRaw) : 3600,
+			ttlSeconds: sanitizeInt(attrOf(connNode, 'ttl'), 3600, 60, 86_400),
 			fetchedAt: this.now()
 		}
 		this.cachedConn = info
@@ -608,7 +659,22 @@ export class MediaService implements DomainService {
 		const fileEncSha256 = new Uint8Array(createHash('sha256').update(encBytes).digest())
 		const fileEncSha256B64 = encodeForUpload(fileEncSha256)
 
-		let conn = await this.refreshMediaConn(false)
+		// A failed initial refresh falls back to the cached
+		// connection when one is in hand (HB-709), the same pattern
+		// the download failover path uses: stale hosts that still
+		// work beat an instant failure. Only with no cache at all
+		// does the refresh error surface.
+		let conn: MediaConnInfo
+		try {
+			conn = await this.refreshMediaConn(false)
+		} catch (error) {
+			if (!this.cachedConn) {
+				throw error
+			}
+
+			conn = this.cachedConn
+		}
+
 		let hostnames = this.uploadHostnames(conn)
 		if (hostnames.length === 0) {
 			throw new KernelError('service/invalid-response', 'no media host available for upload', {})
@@ -622,6 +688,7 @@ export class MediaService implements DomainService {
 		// attempt budget below caps the total work per call even when
 		// every refresh advertises brand-new hostnames (HB-538).
 		const tried = new Set<string>()
+		const skipped = new Set<string>()
 		let lastError: unknown
 		let lastHost = ''
 		let attempted = false
@@ -631,24 +698,28 @@ export class MediaService implements DomainService {
 				break
 			}
 
-			const host = hostnames.find((hostname) => !tried.has(hostname))
+			const host = hostnames.find((hostname) => !tried.has(hostname) && !skipped.has(hostname))
 			if (host === undefined) {
 				break
 			}
 
-			tried.add(host)
-			lastHost = host
 			// A host that advertised a content limit smaller than the
 			// encrypted payload will certainly reject it, so skip it
 			// without sending a byte — the same advertised value the
 			// download side already enforces as a cap (HB-546). A skip
-			// is not a failure: no refresh is spent on it.
+			// is not a failure: no refresh is spent on it, and it must
+			// not consume the attempt budget either (HB-683) — the
+			// budget counts real attempts only, otherwise a capable
+			// host behind eight too-small ones would never be tried.
 			const limit = this.uploadLimitFor(conn, host)
 			if (limit !== undefined && encBytes.byteLength > limit) {
+				skipped.add(host)
 				skippedForLimit = true
 				continue
 			}
 
+			tried.add(host)
+			lastHost = host
 			attempted = true
 			const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}`
 			try {
@@ -663,26 +734,24 @@ export class MediaService implements DomainService {
 						throw new KernelError('service/upload-failed', `media upload failed with HTTP ${response.status}`, { status: response.status })
 					}
 
+					// The response body is read through the same
+					// bounded reader as downloads (HB-638): a small
+					// cap, then JSON.parse — never an unbounded
+					// response.json(). The two phases fail
+					// differently (HB-714 add. 1): a read failure is
+					// a property of the host — structured codes
+					// (timeout, oversize) keep their verdict, and a
+					// raw rejection rethrows untouched so the outer
+					// catch treats it as a per-attempt host failure
+					// eligible for failover — while only a body that
+					// was read COMPLETELY and then fails JSON.parse
+					// is a genuinely malformed response, terminal
+					// as 'service/invalid-response'.
+					const bodyBytes = await this.readBoundedBody(response, timed.signal, MAX_UPLOAD_RESPONSE_BYTES, 'media upload response')
 					let payload: unknown
 					try {
-						// The response body is read through the same
-						// bounded reader as downloads (HB-638): a
-						// small cap, then JSON.parse — never an
-						// unbounded response.json().
-						const bodyBytes = await this.readBoundedBody(response, timed.signal, MAX_UPLOAD_RESPONSE_BYTES, 'media upload response')
 						payload = JSON.parse(new TextDecoder().decode(bodyBytes))
-					} catch (error) {
-						// A body-phase timeout and an oversize body
-						// keep their own codes; only a genuinely
-						// malformed body becomes
-						// 'service/invalid-response'.
-						if (
-							error instanceof KernelError &&
-							(error.code === 'service/media-timeout' || error.code === 'service/media-too-large')
-						) {
-							throw error
-						}
-
+					} catch {
 						throw new KernelError('service/invalid-response', 'media upload response was not JSON', {})
 					}
 
@@ -711,8 +780,15 @@ export class MediaService implements DomainService {
 				// propagates immediately, the same discipline the
 				// download side applies to an oversize blob (HB-552),
 				// instead of being retried and finally masked as
-				// 'service/upload-failed'.
-				if (error instanceof KernelError && error.code === 'service/media-too-large') {
+				// 'service/upload-failed'. An invalid response (HTTP
+				// 200 but not JSON, or JSON without direct_path/url)
+				// is a property of the response in the same way
+				// (HB-714): retrying it across hosts only masks the
+				// real verdict behind the generic failure.
+				if (
+					error instanceof KernelError &&
+					(error.code === 'service/media-too-large' || error.code === 'service/invalid-response')
+				) {
 					throw error
 				}
 
@@ -723,6 +799,15 @@ export class MediaService implements DomainService {
 					try {
 						conn = await this.refreshMediaConn(true)
 						hostnames = this.uploadHostnames(conn)
+						// HB-683 add. 1: the refresh replaced the
+						// connection, so a host skipped for the OLD
+						// connection's advertised limit must be
+						// re-evaluated against the new one — the
+						// refreshed connection may advertise the same
+						// hostname with a larger limit (or a fresh
+						// hostname set entirely). Without this the
+						// skip was permanent for the whole call.
+						skipped.clear()
 					} catch {
 						// A failed refresh keeps the current host list; the
 						// upload error above stays the one that is reported.
@@ -751,7 +836,21 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {})
 		}
 
-		if (!(request.mediaKey instanceof Uint8Array) || request.mediaKey.length !== 32) {
+		// Hash fields are wire/caller data: when present they must be
+		// real 32-byte digests before any equality verdict is trusted.
+		for (const field of ['fileSha256', 'fileEncSha256'] as const) {
+			const value = request[field]
+			if (value !== undefined && (!(value instanceof Uint8Array) || value.length !== 32)) {
+				throw new KernelError('service/invalid-request', `downloadMedia requires ${field} to be a 32-byte digest when supplied`, {
+					field
+				})
+			}
+		}
+
+		// HB-724: unencrypted media (enc hash == plain hash) needs no
+		// media key at all; every other download still requires the
+		// exact 32-byte key its decryption is derived from.
+		if (!isPlaintextDownload(request) && (!(request.mediaKey instanceof Uint8Array) || request.mediaKey.length !== 32)) {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {})
 		}
 
@@ -779,7 +878,22 @@ export class MediaService implements DomainService {
 
 	/** One download attempt against one resolved url. */
 	private async fetchDownload(request: DownloadRequest, url: string): Promise<Uint8Array> {
-		const timed = await this.fetchWithTimeout(url, { method: 'GET' })
+		// The fetch itself runs inside the guard (HB-710): a raw
+		// fetch rejection on the single-attempt paths (caller url, or
+		// mediaHost + directPath) must surface as the structured
+		// 'service/download-failed', exactly as the failover path
+		// wraps it, never as an untyped platform error.
+		let timed: TimedFetch
+		try {
+			timed = await this.fetchWithTimeout(url, { method: 'GET' })
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('service/download-failed', 'media download fetch failed', {})
+		}
+
 		try {
 			const response = timed.response
 			if (!response.ok) {
@@ -787,8 +901,38 @@ export class MediaService implements DomainService {
 			}
 
 			const blob = await this.readBoundedBody(response, timed.signal)
-			const keys = deriveMediaKeys(new Uint8Array(request.mediaKey), request.mediaType)
+			if (isPlaintextDownload(request)) {
+				// HB-724: the blob is the plaintext itself — return
+				// it without media-key decryption, but only after
+				// its SHA-256 matches the plaintext hash the
+				// message advertised; a mismatch is a property of
+				// the blob, never partially-trusted output.
+				const digest = new Uint8Array(createHash('sha256').update(blob).digest())
+				const expected = request.fileSha256 as Uint8Array
+				if (!timingSafeEqual(Buffer.from(digest), Buffer.from(expected))) {
+					throw new KernelError('service/media-hash-mismatch', 'plaintext media hash verification failed; refusing to return it', {})
+				}
+
+				return blob
+			}
+
+			const keys = deriveMediaKeys(new Uint8Array(request.mediaKey as Uint8Array), request.mediaType)
 			return decryptMedia(blob, keys)
+		} catch (error) {
+			// HB-710 add. 1: the body phase gets the same wrapping
+			// discipline as the fetch phase above — a raw rejection
+			// from reading the body (a plain platform Error with no
+			// code) must surface as the structured
+			// 'service/download-failed', on the single-attempt paths
+			// as much as on the failover path. Structured errors
+			// (timeout, oversize, MAC, hash) keep their own codes:
+			// they are properties of the blob or the bound, not of
+			// the host, and must not be masked or failed over.
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('service/download-failed', 'media download body failed', {})
 		} finally {
 			timed.finish()
 		}
