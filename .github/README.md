@@ -1,5 +1,6 @@
 # @aunucore/baileys
 
+
 AunuCore's third-generation WhatsApp Web protocol library: written
 independently from a behavioural protocol specification, with a layered
 kernel — transport, stanza codec, session/pairing, the Signal protocol
