@@ -27,8 +27,12 @@ export {
 	type StanzaErrorInfo
 } from './iq.js'
 export {
+	GROUP_BOT_PRODUCTS,
 	GroupsService,
 	parseGroupNode,
+	type GroupBotProduct,
+	type GroupEncryptionKeyMaterial,
+	type GroupEncryptionKeys,
 	type GroupMetadata,
 	type GroupsServiceOptions,
 	type GroupParticipant,
@@ -86,10 +90,21 @@ export {
 } from './business.js'
 export {
 	AntiTeleGuard,
+	CALL_LINK_AUDIO_PREFIX,
+	CALL_LINK_VIDEO_PREFIX,
 	CallsService,
+	buildCallAckNode,
+	buildCallLinkNode,
+	buildCallLinkUrl,
+	callStatusFromNode,
+	parseCallEvents,
+	parseCallLink,
 	type AntiTeleGuardOptions,
+	type CallEvent,
 	type CallEventMap,
-	type CallRejectedEvent
+	type CallLinkKind,
+	type CallRejectedEvent,
+	type CallStatus
 } from './calls.js'
 export {
 	createCommunityUnsupported,
@@ -160,6 +175,8 @@ export {
 	type ReactionInput,
 	type RichTagCardInput,
 	type RichTagCardSubmessage,
+	type ScheduledCallCreationInput,
+	type ScheduledCallEditInput,
 	type SenderKeyDistributionInput,
 	type StickerAudioInput,
 	type StickerInput,
@@ -192,6 +209,33 @@ export {
 	type SoundStickerUploadPort,
 	type SoundStickerUploadedMedia
 } from './sound-sticker.js'
+export {
+	buildExifChunkData,
+	buildStickerExifPayload,
+	isWebPBuffer,
+	readSoundSha256FromWebP,
+	readStickerExifFromWebP,
+	readWebpChunks,
+	readWebpExifData,
+	webpCanvasSize,
+	webpIsAnimated,
+	writeStickerExifToWebP,
+	writeWebpExif,
+	type StickerExifData,
+	type WebpChunk
+} from './sticker-exif.js'
+export {
+	STICKER_MAX_BYTES,
+	buildSticker,
+	inspectStickerWebp,
+	sendSticker,
+	type BuildStickerOptions,
+	type BuiltSticker,
+	type StickerUploadOptions,
+	type StickerBytesUploadPort,
+	type StickerUploadedMedia,
+	type StickerWebpInfo
+} from './sticker.js'
 export {
 	MemoryMessageStore,
 	MessagesService,
@@ -299,7 +343,9 @@ export {
 
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow, type ConditionalRevealMessage, type DecodedScheduledMessage, type EncryptWithRevealKeyOptions, type ScheduleMessageInput, type ScheduleWindow, type ScheduledEntry, type ScheduledEnvelope, type ScheduledMeta, type ScheduledTargetKind, type UnscheduleDescriptor } from './scheduled.js'
-export { buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
+export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusEventMap, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
+export { parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
+export { buildPdoResendKeys, type PdoResendKey, type PdoResendKeyInput } from './pdo-resend.js'
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest, type HistorySyncOnDemandField, type HistorySyncOnDemandRequestDescriptor, type HistorySyncOnDemandRequestInput, type HistorySyncRecordedField, type HistorySyncRecordedMessageType } from './history-sync.js'
 export { AIRichBuilder, ButtonBuilder, ButtonV2Builder, CarouselBuilder, MAX_BUILDER_BUTTONS, MAX_CAROUSEL_CARDS, MB, MESSAGE_BUILDER_VERSION, Toolkit, type BuilderCard, type BuilderSender, type BuiltBuilderMessage } from './message-builder.js'
@@ -311,7 +357,7 @@ export { MAX_MUSIC_ALLOWED_HOSTS, MUSIC_ALLOWLIST_DEFERRED_REASON, STICKER_CONST
 export { MAX_VOICE_WAKE_PHRASE_LENGTH, MAX_VOICE_WAKE_SCOPES, VOICE_RECOGNITION_DEFERRED_REASON, VoiceWakePhraseStore, bindVoiceRecognition, matchVoiceWakePhrase, normalizeWakeText, type BindVoiceRecognitionOptions, type VoiceRecognitionPort, type VoiceWakeBinding, type VoiceWakeMatch } from './voice-wake.js'
 export { HTML_APP_BUDGET_BYTES, HTML_APP_CEILING_BYTES, HTML_APP_GUARD_DEFERRED_REASON, MAX_MULTIPLAYER_SEAT, MULTIPLAYER_RECONNECT_INITIAL_MS, MULTIPLAYER_RECONNECT_MAX_MS, MULTIPLAYER_TRANSPORT_DEFERRED_REASON, buildMultiplayerPrelude, multiplayerReconnectDelayMs, validateHtmlApp, type HtmlAppInput, type HtmlAppStorageDeclaration, type HtmlAppValidation, type HtmlAppVisibility, type MultiplayerPrelude, type MultiplayerPreludeInput } from './html-app.js'
 export { AudioNormalizer, BroadcastRelay, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, KeepInChat, LOCATION_CARD_DEFERRED, MAX_BROADCAST_JIDS, broadcastJidList, buildFooterAudio, buildLocationButtonCard, buildProductHeader, buildStickerReaction, buildViewOnceText, keepInChat, normalizeAudioWith, sendLocationButtonCard, sendStickerReaction, sendViewOnceText, unkeepInChat, validateAudioNormalizeParams, validateBroadcastJidList, validateKeepMessageKey, type AudioNormalizeParams, type AudioNormalizeProcessor, type AudioNormalizeResult, type BroadcastRelayFailure, type BroadcastRelayOptions, type BroadcastRelayResult, type BroadcastRelaySender, type BuiltLocationButtonCard, type BuiltStickerReaction, type BuiltViewOnceText, type KeepInChatPort, type LocationButtonCardSpec, type RelayProtoSender, type ResolvedAudioNormalizeParams } from './relay-extras.js'
-export { MAX_CALL_FRAME_BYTES, MAX_FRAMES_PER_PUMP, MAX_TRACKED_CALLS, MediaFeeder, VOIP_DEFERRED_WIRE_SURFACES, VoipSignalingService, parseCallTransitions, type CallTransition, type TrackedCall, type VoipFrameSourcePort, type VoipMediaEnginePort, type VoipMediaKind, type VoipRelayTransportPort, type VoipSignalingOptions } from './voip.js'
+export { DEFAULT_MISSED_CALL_TIMEOUT_MS, MAX_CALL_FRAME_BYTES, MAX_CALL_HISTORY_ENTRIES, MAX_ENDED_CALL_HISTORY, MAX_FRAMES_PER_PUMP, MAX_TRACKED_CALLS, MediaFeeder, VOIP_DEFERRED_WIRE_SURFACES, VoipSignalingService, parseCallTransitions, registerCallServices, type CallHistoryEntry, type CallPhase, type CallServices, type CallServicesOptions, type CallStateEvent, type CallTransition, type TrackedCall, type VoipCallEventMap, type VoipFrameSourcePort, type VoipMediaEnginePort, type VoipMediaKind, type VoipRelayTransportPort, type VoipSignalingOptions } from './voip.js'
 export { MAX_VOICE_AUDIO_BYTES, MAX_VOICE_SAMPLE_RATE, MIN_VOICE_SAMPLE_RATE, VoiceRecognitionService, type SpeechRecognitionEnginePort, type VoiceRecognitionInput, type VoiceRecognitionResult } from './voice-recognition.js'
 export { MAX_USERNAME_QUERY_USERS, USERNAME_MAX_LENGTH, UsernameService, buildUsernameQueryNode, isUsernameFormatValid, parseUsernameList, validateUsernameFormat, type UsernameFormatResult, type UsernameLookupResult, type UsernameQueryOptions, type UsernameServiceOptions } from './username.js'
 export { RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS, createReconnectManager, type ReconnectCloseInfo, type ReconnectConnectionInfo, type ReconnectManager, type ReconnectManagerOptions, type ReconnectSocket } from './reconnect-manager.js'

@@ -8,10 +8,30 @@
 // read from the response stanza — a participant the server marks with
 // an error attribute keeps that status, never a fabricated '200'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.GroupsService = exports.parseGroupNode = void 0;
+exports.GroupsService = exports.parseGroupNode = exports.GROUP_BOT_PRODUCTS = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
+/**
+ * Bot-product values recorded for the participant `bot_product`
+ * attribute (D-1722-A): the closed set the wire schema names. A
+ * participant attribute outside this set is not a recorded value and
+ * is not surfaced — the parser never fabricates a product identity.
+ */
+exports.GROUP_BOT_PRODUCTS = [
+    '1p_Caravan',
+    '1p_CoExV2',
+    '1p_GroupMuse',
+    '1p_MAIBAHubChat',
+    '1p_MetaAI',
+    '1p_MetaAIThread',
+    '1p_Muse',
+    '1p_TEE',
+    '1p_WAForWork',
+    '1p_WAIAS',
+    '3p_Agent'
+];
+const GROUP_BOT_PRODUCT_SET = new Set(exports.GROUP_BOT_PRODUCTS);
 const MAX_PARTICIPANTS = 1024;
 /** Cap on groups taken from one participating-groups result (invariant A: every collection is bounded). */
 const MAX_PARTICIPATING_GROUPS = 2048;
@@ -28,8 +48,42 @@ const normalizeGroupId = (id) => (id.includes('@') ? id : `${id}@g.us`);
  */
 const copyGroupMetadata = (metadata) => ({
     ...metadata,
-    participants: metadata.participants.map((participant) => ({ ...participant }))
+    participants: metadata.participants.map((participant) => ({ ...participant })),
+    ...(metadata.encryptionKeys !== undefined
+        ? {
+            encryptionKeys: {
+                groupEncryptionKey: {
+                    ...metadata.encryptionKeys.groupEncryptionKey,
+                    key: new Uint8Array(metadata.encryptionKeys.groupEncryptionKey.key)
+                },
+                ...(metadata.encryptionKeys.membershipFormKey !== undefined
+                    ? {
+                        membershipFormKey: {
+                            ...metadata.encryptionKeys.membershipFormKey,
+                            key: new Uint8Array(metadata.encryptionKeys.membershipFormKey.key)
+                        }
+                    }
+                    : {})
+            }
+        }
+        : {})
 });
+/**
+ * Parse one recorded encryption-key child (D-1722-A): `key_id` /
+ * `key_update_time` numeric attributes plus raw key bytes as the node
+ * content. A child without byte content is not a key — it yields
+ * undefined instead of a fabricated empty key.
+ */
+const parseGroupEncryptionKey = (node) => {
+    if (node === undefined || !(node.content instanceof Uint8Array) || node.content.length === 0) {
+        return undefined;
+    }
+    return {
+        keyId: (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(node, 'key_id'), 0),
+        keyUpdateTime: (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(node, 'key_update_time'), 0),
+        key: node.content
+    };
+};
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 const parseGroupNode = (group) => {
     if (!group) {
@@ -59,6 +113,10 @@ const parseGroupNode = (group) => {
         const lid = (0, iq_js_1.attrOf)(entry, 'lid');
         if (lid !== undefined) {
             participant.lid = lid;
+        }
+        const botProduct = (0, iq_js_1.attrOf)(entry, 'bot_product');
+        if (botProduct !== undefined && GROUP_BOT_PRODUCT_SET.has(botProduct)) {
+            participant.botProduct = botProduct;
         }
         participants.push(participant);
     }
@@ -98,6 +156,21 @@ const parseGroupNode = (group) => {
     const linkedParent = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(group, 'linked_parent'), 'jid');
     if (linkedParent !== undefined) {
         metadata.linkedParent = linkedParent;
+    }
+    // D-1722-A: the recorded `<encryption_keys>` child replaces the
+    // removed `light_e2ee` node. The group encryption key is the
+    // required child — an `<encryption_keys>` node without a usable
+    // one carries no recorded key material and surfaces nothing.
+    const encryptionKeysNode = (0, iq_js_1.childOf)(group, 'encryption_keys');
+    if (encryptionKeysNode !== undefined) {
+        const groupEncryptionKey = parseGroupEncryptionKey((0, iq_js_1.childOf)(encryptionKeysNode, 'group_encryption_key'));
+        if (groupEncryptionKey !== undefined) {
+            const membershipFormKey = parseGroupEncryptionKey((0, iq_js_1.childOf)(encryptionKeysNode, 'membership_form_key'));
+            metadata.encryptionKeys = {
+                groupEncryptionKey,
+                ...(membershipFormKey !== undefined ? { membershipFormKey } : {})
+            };
+        }
     }
     return metadata;
 };

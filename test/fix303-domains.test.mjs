@@ -633,8 +633,8 @@ test('HB-689: a throwing onTransition observer does not kill later transitions o
 	const seen = []
 	const service = new VoipSignalingService(port, {
 		onTransition: (transition) => {
-			seen.push(transition.callId)
-			if (transition.callId === 'c1') {
+			seen.push(transition.id)
+			if (transition.id === 'c1') {
 				throw new Error('host observer blew up')
 			}
 		}

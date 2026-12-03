@@ -139,6 +139,19 @@ export declare class EngineSignalProvider implements SignalProvider {
     private loadValidatedPreKeyIds;
     private loadValidatedPreKeyHighWater;
     private saveValidatedPreKeyHighWater;
+    /**
+     * Queue `operation` after every previously queued operation for
+     * `key` settles and return its RAW result promise. The stored
+     * tail never rejects, so one failed operation cannot poison the
+     * chain for the next caller; the failure itself is delivered
+     * through the result only, and the result settles only when the
+     * operation itself settles. Callers that merely need to bound
+     * their own wait use serializeOp instead; the identity bootstrap
+     * memoises this raw promise so the memo is freed by the body's
+     * own settlement — never by a wait timeout expiring while the
+     * body is still writing (HB-577 addendum, HB-799).
+     */
+    private chainOp;
     /** Run `operation` after every previously queued operation for `key` settles. */
     private serializeOp;
     /**
@@ -165,18 +178,30 @@ export declare class EngineSignalProvider implements SignalProvider {
      * Seed the identity and registrationId from an external authority
      * (the client's loaded credentials, HB-733) BEFORE the provider
      * bootstraps its own. The seed only fills EMPTY store slots: a
-     * store that already holds an identity or registrationId keeps it,
-     * and a bootstrap already in flight is left alone — its attempt
-     * owns the store until it settles. Without this, a provider
-     * created with an empty store generates a random identity that
-     * diverges from the identity the session's credentials advertise
-     * (the migration path derives the signal identity from the creds;
-     * the native path must agree with it).
+     * store that already holds an identity or registrationId keeps
+     * it. Without this, a provider created with an empty store
+     * generates a random identity that diverges from the identity
+     * the session's credentials advertise (the migration path
+     * derives the signal identity from the creds; the native path
+     * must agree with it).
+     *
+     * The seed is serialised against the identity bootstrap on the
+     * 'identity' chain (HB-799): the bootstrap body runs on the same
+     * chain, so a seed and a bootstrap can never interleave their
+     * store reads and writes and leave the store holding one
+     * identity with a signed pre-key signed by another. A seed that
+     * arrives while a bootstrap is in flight waits for that attempt
+     * to settle, then acts on the final state — if the bootstrap
+     * produced an identity the seed leaves it alone, and if the
+     * bootstrap FAILED the seed still lands instead of being
+     * silently dropped, so the next bootstrap reads the seeded
+     * identity rather than generating a random one.
      */
     seedIdentity(seed: {
         identity: StoredIdentityKeyPair;
         registrationId: number;
     }): Promise<void>;
+    private seedIdentityLocked;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
     identityKeyPair(): Promise<{

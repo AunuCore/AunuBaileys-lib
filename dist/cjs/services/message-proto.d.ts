@@ -86,6 +86,8 @@ export interface StickerInput extends MediaInput {
     width?: number;
     isAnimated?: boolean;
     isAvatar?: boolean;
+    /** Lottie sticker flag (D-1076-A): sticker message field 21, recorded in the reference protobuf schema. */
+    isLottie?: boolean;
     emojis?: string;
 }
 export interface DocumentInput extends MediaInput {
@@ -125,6 +127,27 @@ export interface PollResultInput extends Contextual {
         optionName: string;
         count: number;
     }[];
+}
+/**
+ * Scheduled call creation (schema-recorded): the sub-message rides
+ * Message field 61 and carries the scheduled timestamp in ms
+ * (field 1), the call type (field 2: voice 1, video 2) and an
+ * optional title (field 3). The schema names no contextInfo field
+ * for this shape, so it does not extend Contextual.
+ */
+export interface ScheduledCallCreationInput {
+    scheduledTimestampMs: number;
+    callType?: 'voice' | 'video';
+    title?: string;
+}
+/**
+ * Scheduled call edit (schema-recorded): Message field 65, carrying
+ * the target message key (field 1) and the edit type (field 2:
+ * cancel 1 — the only edit the schema names).
+ */
+export interface ScheduledCallEditInput {
+    key: MessageKeyInput;
+    editType?: 'cancel';
 }
 export interface AlbumInput extends Contextual {
     expectedImageCount?: number;
@@ -366,6 +389,10 @@ export type ContentInput = {
     pollVote: PollVoteInput;
 } | {
     pollResult: PollResultInput;
+} | {
+    scheduledCallCreation: ScheduledCallCreationInput;
+} | {
+    scheduledCallEdit: ScheduledCallEditInput;
 } | {
     album: AlbumInput;
 } | {

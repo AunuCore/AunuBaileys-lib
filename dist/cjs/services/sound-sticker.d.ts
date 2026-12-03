@@ -7,15 +7,16 @@ export declare const SOUND_STICKER_MAX_AUDIO_BYTES: number;
 /** Hex SHA-256 of the audio bytes — the value stamped into the sticker EXIF and recorded as soundSha256. */
 export declare const computeSoundSha256: (audioBytes: Uint8Array) => string;
 /**
- * Writes the "sound-sha256" EXIF into a WebP sticker. Any existing
- * EXIF chunk is replaced, the VP8X EXIF flag (0x08) is set — a VP8X
- * header is synthesised for plain VP8/VP8L files — and the RIFF size
- * is rebuilt. Stamping is idempotent: stamping an already-stamped
- * sticker with the same hash yields the same bytes, and stamping with
- * a new hash replaces the old EXIF cleanly. Throws a structured
- * 'service/invalid-request' KernelError for a non-WebP input, a hash
- * that is not 64 hex characters, a malformed chunk layout, or a WebP
- * whose canvas size cannot be determined when a VP8X header is needed.
+ * Writes the "sound-sha256" EXIF into a WebP sticker, through the
+ * shared sticker-exif machinery: any existing EXIF chunk is replaced,
+ * the VP8X EXIF flag (0x08) is set — a VP8X header is synthesised for
+ * plain VP8/VP8L files — and the RIFF size is rebuilt. Stamping is
+ * idempotent: stamping an already-stamped sticker with the same hash
+ * yields the same bytes, and stamping with a new hash replaces the
+ * old EXIF cleanly. Throws a structured 'service/invalid-request'
+ * KernelError for a non-WebP input, a hash that is not 64 hex
+ * characters, a malformed chunk layout, or a WebP whose canvas size
+ * cannot be determined when a VP8X header is needed.
  */
 export declare const stampSoundSha256IntoWebP: (webp: Uint8Array, soundSha256Hex: string) => Uint8Array;
 export interface SoundStickerOptions {

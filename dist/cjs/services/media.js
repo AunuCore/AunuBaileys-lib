@@ -1026,6 +1026,16 @@ class MediaService {
             else {
                 host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? DEFAULT_MEDIA_HOST;
             }
+            // HB-796: the placeholder host is a well-formed
+            // *.whatsapp.net name, so it passes the allowlist — but
+            // it never resolves, and this branch is a single attempt,
+            // so fetching it verbatim failed the download outright.
+            // The url branch folds the placeholder to the default
+            // host (D-1698-A); this branch folds it the same way,
+            // whichever source named it.
+            if (host === PLACEHOLDER_MEDIA_HOST) {
+                host = DEFAULT_MEDIA_HOST;
+            }
             return `https://${host}${request.directPath}`;
         }
         if (request.url) {

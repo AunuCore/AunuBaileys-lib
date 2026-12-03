@@ -9,9 +9,19 @@
 //   (offer, accept, reject, terminate, ...), each child carrying a
 //   'call-id' attribute, and a transition carrying a <video> child
 //   marks a video call;
+// - the enriched transition parse (normalised statuses, caller /
+//   date / offline / latency fields, group offers) lives in
+//   calls.ts as parseCallEvents and drives the local call state
+//   machine below;
 // - the one recorded outbound call stanza is the reject:
 //   <call from=me to=caller><reject call-id call-creator count="0"/>
 //   sent through SessionPort.query and validated with assertIqOk.
+//
+// The state machine itself (ringing / accepted / missed / rejected
+// / ended phases, per-call timestamps and duration, a bounded
+// transition history per call and a bounded ended-call history, and
+// the missed-call timer) is LOCAL bookkeeping over those facts —
+// it defines no wire shape of its own.
 //
 // NOT recorded, and therefore NOT invented here: outbound
 // offer/accept/terminate stanza construction, the relay transport
@@ -27,18 +37,26 @@
 // malformed caller input is rejected at the boundary with a
 // structured KernelError whose code starts with 'voip/'.
 
+import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
 import { BoundedMap } from '../store/bounded-map.js'
-import { CallsService } from './calls.js'
-import type { DomainService } from './host.js'
+import { CallsService, parseCallEvents, type CallEvent } from './calls.js'
+import type { ServiceEventMap } from './events-config.js'
+import type { DomainService, ServiceHost } from './host.js'
 import { attrOf, childrenOf } from './iq.js'
 
 // ---- bounds (local) -------------------------------------------------------------
 
 /** Registry bound on simultaneously tracked calls (invariant A). */
 export const MAX_TRACKED_CALLS = 1_000
+/** Bound on the per-call transition history (invariant A). */
+export const MAX_CALL_HISTORY_ENTRIES = 16
+/** Bound on the service-level ended-call history (invariant A). */
+export const MAX_ENDED_CALL_HISTORY = 100
+/** Default window after which an unanswered ringing call is recorded as missed (local policy). */
+export const DEFAULT_MISSED_CALL_TIMEOUT_MS = 60_000
 /** Local per-frame byte cap enforced by the feeders before a frame reaches the relay port. */
 export const MAX_CALL_FRAME_BYTES = 1_048_576
 /** Local hard cap on frames per feeder pump run. */
@@ -240,14 +258,77 @@ export class MediaFeeder {
 
 // ---- signaling service -----------------------------------------------------------------------
 
+// ---- local call state machine -----------------------------------------------------------
+
+/** Lifecycle phase of a tracked call (local bookkeeping over the recorded transitions). */
+export type CallPhase = 'ringing' | 'accepted' | 'missed' | 'rejected' | 'ended'
+
+/** One recorded transition in a call's bounded local history. */
+export interface CallHistoryEntry {
+	/** The normalised status of the transition. */
+	status: string
+	/** Local clock time (ms) at which the transition was applied. */
+	at: number
+}
+
 export interface TrackedCall {
 	callId: string
+	/** The chat the call belongs to (the stanza sender). */
 	peer: string
-	/** Last transition status seen for this call, verbatim from the wire child tag. */
+	/** The child-level caller identity ('from' / 'call-creator'), when the wire named one beyond the chat. */
+	caller?: string
+	callerPn?: string
+	/** Last normalised transition status applied to this call. */
 	status: string
+	/** Current lifecycle phase of the local state machine. */
+	phase: CallPhase
 	video: boolean
+	isGroup?: boolean
+	groupJid?: string
+	/** Local clock time the call was first seen. */
+	startedAt: number
+	/** Local clock time the call was accepted, when it was. */
+	answeredAt?: number
+	/** Local clock time the call reached a terminal phase, when it did. */
+	endedAt?: number
+	/** endedAt minus the answer time (or the start, when never answered). */
+	durationMs?: number
 	/** Monotonic per-instance sequence of the last transition applied. */
 	sequence: number
+	/** Bounded transition history, oldest first. */
+	history: CallHistoryEntry[]
+}
+
+/** The payload of the 'call.state' event: the tracked snapshot after one applied transition. */
+export interface CallStateEvent {
+	callId: string
+	peer: string
+	status: string
+	phase: CallPhase
+	video: boolean
+	startedAt: number
+	answeredAt?: number
+	endedAt?: number
+	durationMs?: number
+	sequence: number
+}
+
+export type VoipCallEventMap = {
+	'call.state': CallStateEvent
+}
+
+const TERMINAL_PHASES: ReadonlySet<CallPhase> = new Set(['missed', 'rejected', 'ended'])
+
+const isTerminalPhase = (phase: CallPhase): boolean => TERMINAL_PHASES.has(phase)
+
+/** Append one entry to a call's transition history, dropping the oldest beyond the bound. */
+const pushHistory = (history: CallHistoryEntry[], status: string, at: number): CallHistoryEntry[] => {
+	const next = [...history, { status, at }]
+	while (next.length > MAX_CALL_HISTORY_ENTRIES) {
+		next.shift()
+	}
+
+	return next
 }
 
 export interface VoipSignalingOptions {
@@ -255,16 +336,32 @@ export interface VoipSignalingOptions {
 	engine?: VoipMediaEnginePort
 	/** Injected relay transport (local port), handed to feeders built by feederFor(). */
 	relay?: VoipRelayTransportPort
-	/** Observer for every parsed inbound transition. */
-	onTransition?: (transition: CallTransition, tracked: TrackedCall) => void
+	/** Observer for every parsed inbound transition (the enriched recorded event shape). */
+	onTransition?: (transition: CallEvent, tracked: TrackedCall) => void
+	/** Bus receiving the normalised 'call.state' event after every applied transition. */
+	bus?: TypedBus<VoipCallEventMap>
+	/** Clock override for tests; a non-finite reading falls back to the wall clock. */
+	now?: () => number
+	/**
+	 * Window after which an unanswered ringing call is recorded as
+	 * missed. Sanitised to a positive finite value (default
+	 * DEFAULT_MISSED_CALL_TIMEOUT_MS); 0 disables the timer.
+	 */
+	missedCallTimeoutMs?: number
 }
 
 /**
  * Signaling layer over the recorded call facts. Inbound <call>
- * stanzas are parsed into transitions and tracked in a bounded
- * per-instance registry; the recorded reject stanza is sent through
- * CallsService unchanged. Outbound offer/accept/terminate are
- * DEFERRED (no recorded wire shape) and throw structurally.
+ * stanzas are parsed into enriched transitions (parseCallEvents)
+ * and folded into a bounded per-instance registry by the local
+ * state machine: offers ring (arming the missed-call timer),
+ * accepts answer, rejects and terminations close the call out as
+ * rejected / missed / ended with timestamps and a duration, and
+ * every applied transition is announced on the optional bus as a
+ * normalised 'call.state' event. The recorded reject stanza is
+ * sent through CallsService unchanged. Outbound offer/accept/
+ * terminate are DEFERRED (no recorded wire shape) and throw
+ * structurally.
  */
 export class VoipSignalingService implements DomainService {
 	readonly name = 'voip-signaling'
@@ -272,7 +369,18 @@ export class VoipSignalingService implements DomainService {
 	private readonly engine: VoipMediaEnginePort | undefined
 	private readonly relay: VoipRelayTransportPort | undefined
 	private readonly onTransition: VoipSignalingOptions['onTransition']
-	private readonly tracked = new BoundedMap<string, TrackedCall>({ maxEntries: MAX_TRACKED_CALLS })
+	private readonly bus: VoipSignalingOptions['bus']
+	private readonly nowFn: () => number
+	private readonly missedCallTimeoutMs: number
+	private readonly tracked = new BoundedMap<string, TrackedCall>({
+		maxEntries: MAX_TRACKED_CALLS,
+		onEvict: (callId) => {
+			// A capacity-evicted call must not keep a live timer.
+			this.clearMissedTimer(callId)
+		}
+	})
+	private readonly missedTimers = new Map<string, ReturnType<typeof setTimeout>>()
+	private readonly endedHistory: TrackedCall[] = []
 	private readonly feeders = new Set<MediaFeeder>()
 	private sequence = 0
 	private unsubscribe: (() => void) | undefined
@@ -285,10 +393,20 @@ export class VoipSignalingService implements DomainService {
 			fail('invalid-port', 'VoipSignalingService requires a session port with onNode and query functions')
 		}
 
+		if (!options || typeof options !== 'object') {
+			fail('invalid-input', 'VoipSignalingService options must be an object when supplied')
+		}
+
 		this.calls = new CallsService(port)
 		this.engine = options.engine
 		this.relay = options.relay
 		this.onTransition = options.onTransition
+		this.bus = options.bus
+		this.nowFn = options.now ?? Date.now
+		this.missedCallTimeoutMs =
+			options.missedCallTimeoutMs !== undefined && Number.isFinite(options.missedCallTimeoutMs) && options.missedCallTimeoutMs >= 0
+				? Math.min(2_147_483_647, Math.trunc(options.missedCallTimeoutMs))
+				: DEFAULT_MISSED_CALL_TIMEOUT_MS
 	}
 
 	start(): void {
@@ -308,39 +426,233 @@ export class VoipSignalingService implements DomainService {
 	dispose(): void {
 		this.unsubscribe?.()
 		this.unsubscribe = undefined
+		for (const timer of this.missedTimers.values()) {
+			clearTimeout(timer)
+		}
+
+		this.missedTimers.clear()
 		for (const feeder of this.feeders) {
 			feeder.dispose()
 		}
 
 		this.feeders.clear()
 		this.tracked.clear()
+		this.endedHistory.length = 0
+	}
+
+	/** The injected clock's value, sanitised at the point of use: a non-finite reading falls back to the wall clock. */
+	private now(): number {
+		const value = this.nowFn()
+		return Number.isFinite(value) ? value : Date.now()
 	}
 
 	private handleCallNode(node: BinaryNode): void {
-		for (const transition of parseCallTransitions(node)) {
-			const previous = this.tracked.get(transition.callId)
-			const tracked: TrackedCall = {
-				callId: transition.callId,
-				peer: transition.from,
-				status: transition.status,
-				video: transition.video ?? previous?.video ?? false,
-				sequence: ++this.sequence
-			}
-			this.tracked.set(transition.callId, tracked)
+		for (const event of parseCallEvents(node)) {
+			const tracked = this.applyEvent(event)
 			// HB-689: a throwing host observer must not kill the
 			// remaining transitions of the same stanza — the bus and
 			// the message pipeline isolate host hooks the same way.
 			try {
-				this.onTransition?.(transition, tracked)
+				this.onTransition?.(event, tracked)
 			} catch {
 				// Observer failures are the host's, not the stanza's.
 			}
+
+			this.emitState(tracked)
 		}
+	}
+
+	/** Fold one parsed transition into the registry and return the resulting tracked snapshot. */
+	private applyEvent(event: CallEvent): TrackedCall {
+		const at = this.now()
+		const previous = this.tracked.get(event.id)
+		const sequence = ++this.sequence
+
+		if (previous && isTerminalPhase(previous.phase) && event.status !== 'offer') {
+			// A late transition for a finished call is recorded in
+			// its history but never resurrects the phase or a timer.
+			const tracked: TrackedCall = {
+				...previous,
+				status: event.status,
+				sequence,
+				history: pushHistory(previous.history, event.status, at)
+			}
+			this.tracked.set(event.id, tracked)
+			return tracked
+		}
+
+		if (!previous || (previous && isTerminalPhase(previous.phase))) {
+			// First sight of the call — or a fresh offer reusing the
+			// id of a finished one: the record starts over.
+			const tracked: TrackedCall = {
+				callId: event.id,
+				peer: event.chatId,
+				...(event.from !== event.chatId ? { caller: event.from } : {}),
+				...(event.callerPn !== undefined ? { callerPn: event.callerPn } : {}),
+				status: event.status,
+				phase: 'ringing',
+				video: event.isVideo ?? false,
+				...(event.isGroup !== undefined ? { isGroup: event.isGroup } : {}),
+				...(event.groupJid !== undefined ? { groupJid: event.groupJid } : {}),
+				startedAt: at,
+				sequence,
+				history: [{ status: event.status, at }]
+			}
+			if (event.status === 'accept') {
+				// First seen already answered: no ring window ever ran.
+				tracked.phase = 'accepted'
+				tracked.answeredAt = at
+			}
+
+			this.closeOut(tracked, event.status, at)
+			this.tracked.set(event.id, tracked)
+			if (tracked.phase === 'ringing') {
+				this.armMissedTimer(tracked.callId)
+			} else {
+				this.recordEnded(tracked)
+			}
+
+			return tracked
+		}
+
+		const tracked: TrackedCall = {
+			...previous,
+			...(previous.caller === undefined && event.from !== event.chatId ? { caller: event.from } : {}),
+			...(event.callerPn !== undefined ? { callerPn: event.callerPn } : {}),
+			status: event.status,
+			video: event.isVideo ?? previous.video,
+			...(event.isGroup !== undefined ? { isGroup: event.isGroup } : {}),
+			...(event.groupJid !== undefined ? { groupJid: event.groupJid } : {}),
+			sequence,
+			history: pushHistory(previous.history, event.status, at)
+		}
+		if (event.status === 'accept' && tracked.phase === 'ringing') {
+			tracked.phase = 'accepted'
+			tracked.answeredAt = at
+			this.clearMissedTimer(event.id)
+		} else if (event.status === 'offer') {
+			// A re-offer restarts the ring window.
+			this.armMissedTimer(event.id)
+		}
+
+		this.closeOut(tracked, event.status, at)
+		this.tracked.set(event.id, tracked)
+		if (isTerminalPhase(tracked.phase)) {
+			this.clearMissedTimer(event.id)
+			this.recordEnded(tracked)
+		}
+
+		return tracked
+	}
+
+	/**
+	 * Apply the terminal half of a transition: a reject closes the
+	 * call as rejected; a terminate/timeout closes an answered call
+	 * as ended and an unanswered one as missed. Stamps endedAt and
+	 * the duration. Non-terminal statuses leave the record open.
+	 */
+	private closeOut(tracked: TrackedCall, status: string, at: number): void {
+		if (status === 'reject') {
+			tracked.phase = 'rejected'
+		} else if (status === 'terminate' || status === 'timeout') {
+			tracked.phase = tracked.phase === 'accepted' ? 'ended' : 'missed'
+		} else {
+			return
+		}
+
+		tracked.endedAt = at
+		tracked.durationMs = at - (tracked.answeredAt ?? tracked.startedAt)
+	}
+
+	private recordEnded(tracked: TrackedCall): void {
+		this.endedHistory.push({ ...tracked, history: [...tracked.history] })
+		while (this.endedHistory.length > MAX_ENDED_CALL_HISTORY) {
+			this.endedHistory.shift()
+		}
+	}
+
+	private emitState(tracked: TrackedCall): void {
+		if (!this.bus) {
+			return
+		}
+
+		try {
+			this.bus.emit('call.state', {
+				callId: tracked.callId,
+				peer: tracked.peer,
+				status: tracked.status,
+				phase: tracked.phase,
+				video: tracked.video,
+				startedAt: tracked.startedAt,
+				...(tracked.answeredAt !== undefined ? { answeredAt: tracked.answeredAt } : {}),
+				...(tracked.endedAt !== undefined ? { endedAt: tracked.endedAt } : {}),
+				...(tracked.durationMs !== undefined ? { durationMs: tracked.durationMs } : {}),
+				sequence: tracked.sequence
+			})
+		} catch {
+			// A throwing bus listener is the host's failure, not the stanza's.
+		}
+	}
+
+	private armMissedTimer(callId: string): void {
+		this.clearMissedTimer(callId)
+		if (this.missedCallTimeoutMs <= 0) {
+			return
+		}
+
+		const timer = setTimeout(() => {
+			this.missedTimers.delete(callId)
+			this.expireMissed(callId)
+		}, this.missedCallTimeoutMs)
+		if (typeof timer.unref === 'function') {
+			timer.unref()
+		}
+
+		this.missedTimers.set(callId, timer)
+	}
+
+	private clearMissedTimer(callId: string): void {
+		const timer = this.missedTimers.get(callId)
+		if (timer !== undefined) {
+			clearTimeout(timer)
+			this.missedTimers.delete(callId)
+		}
+	}
+
+	/** The missed-call deadline elapsed with the call still ringing: close it out as missed. */
+	private expireMissed(callId: string): void {
+		const tracked = this.tracked.get(callId)
+		if (!tracked || tracked.phase !== 'ringing') {
+			return
+		}
+
+		const at = this.now()
+		const missed: TrackedCall = {
+			...tracked,
+			phase: 'missed',
+			endedAt: at,
+			durationMs: at - tracked.startedAt,
+			sequence: ++this.sequence,
+			history: pushHistory(tracked.history, 'timeout', at)
+		}
+		this.tracked.set(callId, missed)
+		this.recordEnded(missed)
+		this.emitState(missed)
+	}
+
+	/** Test-visible: how many missed-call timers are currently armed. */
+	get pendingMissedTimers(): number {
+		return this.missedTimers.size
 	}
 
 	/** The tracked state of one call, or undefined when it is not (or no longer) tracked. */
 	callState(callId: string): TrackedCall | undefined {
 		return this.tracked.get(reqString(callId, 'callId'))
+	}
+
+	/** Snapshots of calls that reached a terminal phase, oldest first (bounded). */
+	callHistory(): TrackedCall[] {
+		return [...this.endedHistory]
 	}
 
 	get trackedCallCount(): number {
@@ -360,8 +672,21 @@ export class VoipSignalingService implements DomainService {
 		reqString(callId, 'reject callId')
 		await this.calls.rejectCall(fromJid, callId)
 		const tracked = this.tracked.get(callId)
-		if (tracked) {
-			this.tracked.set(callId, { ...tracked, status: 'reject', sequence: ++this.sequence })
+		if (tracked && !isTerminalPhase(tracked.phase)) {
+			const at = this.now()
+			const rejected: TrackedCall = {
+				...tracked,
+				status: 'reject',
+				phase: 'rejected',
+				endedAt: at,
+				durationMs: at - (tracked.answeredAt ?? tracked.startedAt),
+				sequence: ++this.sequence,
+				history: pushHistory(tracked.history, 'reject', at)
+			}
+			this.tracked.set(callId, rejected)
+			this.clearMissedTimer(callId)
+			this.recordEnded(rejected)
+			this.emitState(rejected)
 		}
 	}
 
@@ -427,4 +752,52 @@ export class VoipSignalingService implements DomainService {
 		this.feeders.add(feeder)
 		return feeder
 	}
+}
+
+// ---- facade wiring (opt-in) ------------------------------------------------------------------
+
+/** The call stack assembled by registerCallServices. */
+export interface CallServices {
+	/** The stanza processor: normalised 'call' events, the call ACK, the recorded reject, call links. */
+	calls: CallsService
+	/** The signaling layer: the local call state machine over the same stanzas. */
+	signaling: VoipSignalingService
+}
+
+export interface CallServicesOptions {
+	/** Service bus for CallsService's generic 'call' events. */
+	bus?: TypedBus<ServiceEventMap>
+	/** Bus for the signaling layer's normalised 'call.state' events. */
+	voipBus?: TypedBus<VoipCallEventMap>
+	/** Options handed to the signaling layer (its bus is options.voipBus). */
+	signaling?: VoipSignalingOptions
+}
+
+/**
+ * Opt-in facade wiring for the call stack: construct the call
+ * services against a session port and register them on the host —
+ * the composition pattern every domain service in this tree uses.
+ * Each service subscribes to the 'call' tag exactly once (its own
+ * role: stanza processing vs state tracking), the host refuses a
+ * duplicate registration, and the host owns start/dispose, so a
+ * disposed stack holds no subscription and no timer. Nothing is
+ * wired unless the host calls this.
+ */
+export const registerCallServices = (host: ServiceHost, port: SessionPort, options: CallServicesOptions = {}): CallServices => {
+	if (!host || typeof host !== 'object' || typeof (host as ServiceHost).register !== 'function') {
+		fail('invalid-input', 'registerCallServices requires a service host with a register function')
+	}
+
+	if (!options || typeof options !== 'object') {
+		fail('invalid-input', 'registerCallServices options must be an object when supplied')
+	}
+
+	const calls = new CallsService(port, options.bus)
+	const signaling = new VoipSignalingService(port, {
+		...(options.signaling ?? {}),
+		...(options.voipBus ? { bus: options.voipBus } : {})
+	})
+	host.register(calls)
+	host.register(signaling)
+	return { calls, signaling }
 }

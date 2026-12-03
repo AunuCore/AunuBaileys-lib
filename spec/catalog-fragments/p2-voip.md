@@ -144,6 +144,7 @@ membawa anak `<video/>`):
 | Bentuk proto | TIDAK ADA — tidak tercatat: (1) konstruksi stanza offer/accept/terminate keluar; (2) protokol wire relay transport (alamat, handshake, format paket); (3) format frame audio/video dan negosiasi codec; (4) implementasi mesin media (wasm-engine yang dinamai recon adalah nama komponen donor, bukan fakta wire) |
 | Aturan generate | Method keluar yang belum tercatat selalu melempar error terstruktur; tidak ada stanza yang dikarang |
 | Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+| Status Batch C (3.0.6) | Terbangun di atas fakta tercatat referensi paritas (entri lengkap + vektor di `spec/content-catalog.md` seksi D-1488-A): parse transisi diperkaya + normalisasi status (`parseCallEvents`), ACK stanza panggilan (`buildCallAckNode`), pembuatan link panggilan (`createCallLink`), mesin keadaan panggilan lokal + wiring facade opt-in (`registerCallServices`). TETAP deferred: stanza offer/accept/terminate keluar, protokol wire relay, format frame + negosiasi codec, implementasi mesin media |
 
 ---
 

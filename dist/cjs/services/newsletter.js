@@ -268,6 +268,8 @@ const parseNewsletterPendingInvites = (raw) => {
     });
 };
 exports.parseNewsletterPendingInvites = parseNewsletterPendingInvites;
+/** The recorded batch actions (D-1698-C); any other caller-supplied value is refused at the boundary. */
+const NEWSLETTER_BATCH_ACTIONS = ['follow', 'unfollow', 'mute', 'unmute', 'delete'];
 /** Cap on channels in one batch action (recorded donor bound, D-1698-C). */
 exports.MAX_NEWSLETTER_BATCH = 100;
 /** Default delay between batch actions in ms (recorded donor default, D-1698-C). */
@@ -398,6 +400,14 @@ class NewsletterService {
      * reported in that channel's outcome and never aborts the batch.
      */
     async newsletterBatchAction(action, jids, options) {
+        // The action is caller-supplied and TypeScript cannot police a
+        // plain-JS caller: an unrecorded value must be refused here,
+        // because the dispatch below has no branch for it and would
+        // otherwise report success for work that was never sent
+        // (HB-729 addendum 5).
+        if (!NEWSLETTER_BATCH_ACTIONS.includes(action)) {
+            throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${String(action)}"`, {});
+        }
         if (!Array.isArray(jids) || jids.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {});
         }
@@ -430,6 +440,11 @@ class NewsletterService {
                     return this.unmuteNewsletter(jid);
                 case 'delete':
                     return this.deleteNewsletter(jid);
+                default:
+                    // Unreachable while the boundary check above stands;
+                    // kept so a future dispatch path can never fall
+                    // through to a fabricated success (HB-729 add. 5).
+                    throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${String(action)}"`, {});
             }
         };
         const outcomes = [];

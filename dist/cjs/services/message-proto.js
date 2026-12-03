@@ -240,6 +240,8 @@ const CONTENT_KEYS = new Set([
     'pollCreation',
     'pollVote',
     'pollResult',
+    'scheduledCallCreation',
+    'scheduledCallEdit',
     'album',
     'contacts',
     'location',
@@ -1124,6 +1126,9 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (optBool(input.isAvatar, 'sticker.isAvatar') === true) {
                 inner.boolField(19, true);
             }
+            if (optBool(input.isLottie, 'sticker.isLottie') === true) {
+                inner.boolField(21, true);
+            }
             const emojis = optString(input.emojis, 'sticker.emojis');
             if (emojis !== undefined) {
                 inner.stringField(25, emojis);
@@ -1262,6 +1267,45 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             }
             withContext(inner, 3, input, forwardPatch, depth);
             writer.bytesField(88, inner.finish());
+            return writer.finish();
+        }
+        case 'scheduledCallCreation': {
+            const input = content.scheduledCallCreation;
+            const record = reqRecord(input, 'scheduledCallCreation');
+            const inner = new proto_js_1.ProtoWriter();
+            // Schema fields, exactly as recorded: 1 = scheduled
+            // timestamp (ms, int64), 2 = call type enum, 3 = title.
+            inner.varintField(1, BigInt(reqCount(record['scheduledTimestampMs'], 'scheduledCallCreation.scheduledTimestampMs')));
+            const callType = record['callType'];
+            if (callType !== undefined) {
+                if (callType !== 'voice' && callType !== 'video') {
+                    fail('invalid-scheduled-call', 'scheduledCallCreation.callType must be "voice" or "video" when present', {
+                        callType: String(callType)
+                    });
+                }
+                inner.varintField(2, callType === 'video' ? 2 : 1);
+            }
+            const title = optString(record['title'], 'scheduledCallCreation.title');
+            if (title !== undefined) {
+                inner.stringField(3, title);
+            }
+            writer.bytesField(61, inner.finish());
+            return writer.finish();
+        }
+        case 'scheduledCallEdit': {
+            const input = content.scheduledCallEdit;
+            const record = reqRecord(input, 'scheduledCallEdit');
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, buildMessageKey(record['key'], 'scheduledCallEdit.key'));
+            const editType = record['editType'];
+            if (editType !== undefined) {
+                if (editType !== 'cancel') {
+                    fail('invalid-scheduled-call', 'scheduledCallEdit.editType must be "cancel" when present (the only edit the schema names)', {
+                        editType: String(editType)
+                    });
+                }
+                inner.varintField(2, 1);
+            }
+            writer.bytesField(65, inner.finish());
             return writer.finish();
         }
         case 'album': {
@@ -2397,6 +2441,9 @@ const parseCore = (fields, depth = 0) => {
         if (fBool(inner, 19) === true) {
             parsed.isAvatar = true;
         }
+        if (fBool(inner, 21) === true) {
+            parsed.isLottie = true;
+        }
         const emojis = fString(inner, 25);
         if (emojis !== undefined) {
             parsed.emojis = emojis;
@@ -2688,6 +2735,39 @@ const parseCore = (fields, depth = 0) => {
     const requestPhone = present(54);
     if (requestPhone !== undefined) {
         result.content = { requestPhoneNumber: true };
+        return result;
+    }
+    const scheduledCreation = present(61);
+    if (scheduledCreation !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(scheduledCreation);
+        const parsed = {
+            scheduledTimestampMs: fNum(inner, 1) ?? 0
+        };
+        const callType = fNum(inner, 2);
+        if (callType === 1) {
+            parsed.callType = 'voice';
+        }
+        else if (callType === 2) {
+            parsed.callType = 'video';
+        }
+        const title = fString(inner, 3);
+        if (title !== undefined) {
+            parsed.title = title;
+        }
+        result.content = { scheduledCallCreation: parsed };
+        return result;
+    }
+    const scheduledEdit = present(65);
+    if (scheduledEdit !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(scheduledEdit);
+        const keyBytes = fBytes(inner, 1);
+        const parsed = {
+            key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
+        };
+        if (fNum(inner, 2) === 1) {
+            parsed.editType = 'cancel';
+        }
+        result.content = { scheduledCallEdit: parsed };
         return result;
     }
     const pin = present(63);

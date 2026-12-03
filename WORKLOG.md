@@ -1,0 +1,1633 @@
+# WORKLOG — Build v3 (codename `aunucore-v3`)
+
+Sesi build: 27 November 2026. Status: **LOKAL SAJA — belum publish, tidak
+ada remote, tidak ada koneksi ke server sungguhan.** Semua tes offline via
+rig fake-server sendiri.
+
+Hasil akhir sesi: `npm run build` 0 error; `npm test` **56/56 tes runtime
+lulus + cek resolusi tipe lulus**; grep kata terlarang **NIHIL** (0
+kecocokan di seluruh pohon di luar `node_modules`, termasuk `dist/` dan
+`spec/`).
+
+## A. Scaffold proyek — SELESAI
+
+- `package.json`: codename `aunucore-v3`, versi `0.0.0-local.0`, lisensi
+  `AGPL-3.0-only`, engines Node ≥ 20.
+- **Paket ganda (Amendemen #1)** — sumber TS ESM; build menghasilkan ESM +
+  CommonJS + deklarasi tipe untuk keduanya (`.d.cts` untuk CJS):
+  - Alat: **dua konfigurasi `tsc` murni + skrip postbuild kecil** (bukan
+    bundler). Alasan: output transparan per berkas, tidak ada dependensi
+    build tambahan selain TypeScript sendiri, dan perilaku resolusi
+    `exports` mudah diaudit.
+  - `exports` map dengan kondisi `types`/`import`/`require` untuk entry
+    utama + subpath `./codec`, `./transport`, `./session`, `./signal`,
+    `./bus`.
+  - Postbuild menulis penanda `type` per pohon output dan menyalin
+    deklarasi CJS menjadi `.d.cts`.
+  - Catatan dual-package hazard (tidak ada state singleton tingkat modul
+    yang diasumsikan tunggal lintas salinan ESM/CJS) tertulis di
+    `AGENTS.md` proyek dan `README.md`.
+- `LICENSE`: teks penuh AGPL-3.0. `NOTICE`: hanya komponen yang benar-benar
+  dipakai (ws — MIT; node:crypto — bawaan platform; TypeScript — Apache-2.0
+  dev; @types — MIT dev; mesin Signal BELUM terhubung sesi ini).
+- Struktur `src/` per lapisan: `kernel/{codec,transport,session}`,
+  `signal/`, `identity/`, `services/`, `bus/`, `store/` — 27 berkas TS.
+- `AGENTS.md` proyek: aturan kode warisan 2.x + invarian A–D + larangan
+  nama pihak ketiga + aturan clean-room.
+
+## B. Paket spesifikasi Fase 0 — SELESAI (9 dokumen, Bahasa Indonesia)
+
+1. `spec/pairing-state-machine.md` — 10 keadaan, tabel transisi, kegagalan
+   + pemulihan per transisi, skema creds, satu titik normalisasi.
+2. `spec/send-receive-pipeline.md` — urutan terkunci dekripsi → commit →
+   receipt, semantik flush `end()`, dedup ber-namespace, kunci per-chat +
+   watchdog, retry berbatas + dead-letter, aturan pengalamatan per tipe.
+3. `spec/resource-budget.md` — anggaran 13 subsistem + konvensi lifecycle.
+4. `spec/wire-codec.md` — format binary node, kamus token (236 entri +
+   4×256 dua-byte) sebagai fakta wire, framing, pinning versi.
+5. `spec/noise-session.md` — Noise XX, sertifikat server sebagai konstanta
+   protokol, guard serverHello.
+6. `spec/content-catalog.md` — kerangka katalog ±31 bentuk + format vektor
+   emas + 3 entri terisi; field `bytes` vektor ditandai eksplisit
+   `PENDING-FASE-1` (encoder belum ada saat spec ditulis — tidak mengarang
+   hex).
+7. `spec/migration-map.md` — kerangka pemetaan inventaris → v3 + pola
+   ganti nama; nama lama konkret hidup di luar pohon v3.
+8. `spec/protocol-strings-audit.md` — string fakta-wire byte-identik +
+   alasan protokol per string + inventaris lisensi dependensi.
+9. `spec/ledger-coverage.md` — **Amendemen #2, status SEBAGIAN** (lihat
+   bagian khusus di bawah).
+
+## C. Kernel Fase 1 — SELESAI (dengan penundaan tercatat)
+
+1. **L1 Codec** — encoder/decoder binary node implementasi sendiri:
+   kamus token 1/2 byte, ukuran list 8/16, JID pair + AD JID, pengepakan
+   nibble/hex, string panjang (BINARY_20/32), guard decoder (EOS, panjang
+   unsigned, kedalaman maks 512, inflate maks 128 MiB). Tes: 4 vektor emas
+   hasil hitung tangan dari spec + 6 round-trip + guard. **SELESAI.**
+2. **L0 Transport** — antarmuka `Transport`; `WsTransport` di atas paket
+   `ws` di balik antarmuka; framing adalah urusan lapisan sesi (kontrak:
+   setiap muatan di-wire dibungkus awalan panjang 3-byte BE); keepalive
+   opsional; reconnect backoff deterministik murni (`backoffDelay` +
+   `ReconnectTimer` pemilik tunggal). **SELESAI.**
+3. **Rig fake-server offline** (`test/helpers/fake-server.mjs`) — server
+   WebSocket lokal: rantai sertifikat terbitan sendiri (root →
+   intermediate → leaf), handshake Noise sisi server, echo node biner
+   terenkripsi. **SELESAI** — dipakai tes sesi end-to-end.
+4. **L2 Sesi** — handshake Noise XX sisi klien (X25519 + AES-256-GCM +
+   SHA-256 murni `node:crypto`); verifikasi rantai sertifikat terhadap
+   root ter-pin + pencocokan kunci leaf dengan kunci statis server;
+   enkripsi/dekripsi frame pasca-handshake; `CredsStore` +
+   `MemoryCredsStore` dengan normalisasi material kunci satu titik;
+   `PairingMachine` sesuai spec B1. **SELESAI untuk kerangka** — jalur
+   QR/pairing-code berhenti di keadaan + transisi mesin (sesuai brief;
+   integrasi Signal penuh bukan sesi ini).
+5. **L3 SignalProvider** — kontrak lengkap (identitas, prekey, sesi 1:1,
+   sender-key grup) + `UnconnectedSignalProvider` yang melempar
+   `SignalError` berkode `signal/not-connected` dari SETIAP metode —
+   terverifikasi 11 tes. Bukan stub diam. **SELESAI sesuai batas sesi.**
+6. **Bus + error + lifecycle** — `TypedBus` (isolasi kegagalan listener ke
+   hook/penghitung), kelas error terstruktur sendiri
+   (`KernelError`/`CodecError`/`TransportError`/`SessionError`/
+   `SignalError`/`ConfigError`, kode stabil berprefix), invarian dispose
+   nol listener/timer terverifikasi tes. **SELESAI.**
+
+## Amendemen #2 — cakupan ledger (SEBAGIAN, jujur)
+
+- `spec/ledger-coverage.md` dibuat: struktur tabel, tiga kategori
+  disposisi (INvariAN DESAIN / TES REGRESI / DEFERRED), isi kelas gerbang
+  A–D, contoh per kategori, dan daftar HELD sebagai KEPUTUSAN TERBUKA
+  (HB-350, HB-407, HB-38 addendum, HB-2026-1112-60 + addenda, latency #2,
+  TOFU HB-410) — tidak diputuskan, tidak dihilangkan.
+- **Angka target cakupan: 76 nomor + 176 addenda terbuka + seluruh riwayat
+  FIXED di 1.x/2.x** (jumlah persis riwayat FIXED dihitung saat pengisian).
+- Pengisian 100% adalah pekerjaan Fase 2 dan menjadi syarat gerbang
+  paritas: paritas tidak boleh dinyatakan selesai sebelum tabel penuh.
+
+## Keputusan teknis sesi ini
+
+- **Kripto dari `node:crypto` saja** (X25519/Ed25519 via JWK mentah,
+  AES-256-GCM, SHA-256, HKDF) — tanpa dependensi kripto tambahan; dicatat
+  di NOTICE.
+- **Kontrak framing eksplisit**: cipher transport mengembalikan ciphertext
+  mentah; pembungkus panjang 3-byte adalah langkah terpisah
+  (`frameMessage`). Bug framing pada rig/tes sesi ini (echo menggantung
+  karena ciphertext dikirim tanpa bungkus) membuktikan kontrak ini perlu
+  tertulis — sudah dicatat di sini dan di komentar rig.
+- **Error koneksi transport dibungkus** menjadi `TransportError`
+  berkode `transport/connect-failed` (sebelumnya error mentah lolos) —
+  selaras aturan error terstruktur proyek.
+- **`verbatimModuleSyntax` dimatikan hanya di konfigurasi CJS** (tidak
+  kompatibel dengan output CommonJS); konfigurasi ESM tetap menegakkannya
+  sebagai disiplin penulisan sumber.
+- Penamaan keadaan pairing di kode diselaraskan ke spec (`handshake`).
+
+## Ditunda (dengan alasan)
+
+- **Keadaan `closed` pada mesin pairing**: spec mendaftar 10 keadaan,
+  kode mengimplementasikan 9 (tanpa `closed` terminal eksplisit —
+  `dispose` transport menutup siklus hidupnya). Rekonsiliasi kecil,
+  antrean sesi berikutnya.
+- **Susunan lengkap ClientPayload + nomor field `issuerSerial`**: hutang
+  verifikasi Fase 2 (tertulis di `spec/noise-session.md`).
+- **Mesin Signal sendiri / integrasi libsignal**: di balik antarmuka,
+  pasca-paritas (keputusan rute bertahap (c)).
+- **BlackBox + Prewarm**: subsistem kernel asli v3 untuk fase berikutnya;
+  sesi ini hanya anggaran sumber dayanya di `resource-budget.md`.
+- **L5 layanan domain** (pesan, grup, media, app-state): sesi ini baru
+  kerangka `ServiceHost` dengan isolasi kegagalan antarlayanan.
+- **Vektor emas katalog konten**: hex final menunggu encoder Fase 1
+  dipakai mengisi `content-catalog.md` (status PENDING-FASE-1 di dokumen).
+- **Pengisian 100% `ledger-coverage.md`**: Fase 2 (lihat Amendemen #2).
+
+## Hasil verifikasi akhir
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — build + **56/56 tes runtime lulus** (codec 16, sesi 8,
+  transport 3, bus 6, signal 11, platform 8, konsumen ESM 2, konsumen
+  CJS 2) + `tsc --noEmit` node16 untuk konsumen TS ESM & CJS lulus.
+- Grep kata terlarang (`baileys|itsliaaa|ourin|whiskeysockets|zapo|
+  whatsmeow`, segala kapitalisasi) atas seluruh pohon di luar
+  `node_modules`: **0 kecocokan**.
+- Tidak ada publish, push, remote, atau koneksi keluar ke layanan
+  sungguhan selama sesi ini.
+
+---
+
+## Fase 2 — Hunt super deep + alokasi penuh (28 November 2026)
+
+Brief Aunu 16:52 WIB: hunt manual super deep atas v3 lokal + alokasikan
+SEMUA fitur di API agar connect total. Kerja lokal saja; clean-room
+(tidak ada salinan kode 2.x — hanya fakta protokol/permukaan); pohon
+selalu hijau di setiap titik serah antar-worker. Hasil akhir sesi ini:
+`npm run build` 0 error; `npm test` **246/246 tes lulus** (56 Fase 0/1 +
+190 baru); grep kata terlarang NIHIL kecuali baris warisan Fase 1 di
+WORKLOG.md:149-150 yang mendokumentasikan pola grep itu sendiri.
+
+### Gelombang 1 — Hunt (3 worker paralel, kepemilikan berkas disjoin)
+
+- **1-A codec+store** — 20 temuan ter-fix, `test/codec-hunt.test.mjs`.
+  Kritis: encoder AD_JID menulis ulang JID ber-device dengan server tak
+  terpetakan menjadi domain PN secara diam-diam (kini bentuk string
+  mentah bila domain tak cocok). HIGH: device >255 terpotong `& 0xff`;
+  decoder AD_JID menerima domainType tak dikenal (kini hanya 0/1/128/129
+  sah); ukuran list >65535 terpotong ke header LIST_16; encoder membuang
+  anak node tak sah via `.filter` senyap. Sisanya MEDIUM/LOW: attrs
+  non-plain-record, TypeError mentah di `decodeNode`, nibble/hex tak
+  terverifikasi, FB_JID server kosong, trailing bytes, `formatJid`/`parseJid`
+  tanpa validasi, plus 8 temuan `BoundedMap` (Error mentah di konstruktor,
+  opsi null, ttlMs tak divalidasi, `now` non-fungsi, eviksi entri hidup,
+  `has()` untuk `undefined`, snapshot opsi, `delete()` entri kedaluwarsa).
+- **1-B transport+session** — temuan ter-fix, `test/session-hunt.test.mjs`
+  (38 tes). Sorotan: sanitasi backoff hostile; ReconnectTimer selamat
+  dari callback melempar + semantik schedule-sesudah-stop; WsTransport
+  (URL invalid, timeout/keepalive NaN, isolasi handler, error pasca-open,
+  dispose saat connect, connect saat closing, retry sesudah gagal);
+  `verifyCertChain` menolak sertifikat kedaluwarsa (jam injeksi);
+  `TransportCipher` menolak wrap penghitung; disiplin keadaan
+  NoiseInitiator/Responder; `counterIv`, wrapper AES-GCM, `hkdfSha256`,
+  `x25519SharedSecret`, `normalizeCredentials`, `readProtoFields`/
+  `ProtoWriter`, dekoder ClientPayload/CertDetails.
+- **1-C bus+identity+host** — 12 temuan ter-fix, `test/platform-hunt.test.mjs`
+  (15 tes "fix:" terbukti GAGAL di kode pra-fix; 7 "verified:" lulus di
+  kedua versi). Temuan parent: `ServiceHost.register()` Error mentah →
+  `ConfigError('duplicate-service')`. Lainnya: `startAll()` kedua
+  me-restart layanan jalan; `startAll()` konkuren bergabung satu run;
+  registrasi terlambat = pending; `resolveOutboundAddress` TypeError
+  mentah; PN-only tanpa PN kini `held: true` + opsi `allowLidWhenPnUnknown`;
+  sanitasi batas IdentityMap; default batas 10.000 → **100.000** (sesuai
+  resource-budget); validasi `link()`; re-link menghapus pemetaan basi;
+  lookup verifikasi konsistensi arah balik. `bus.ts` BERSIH (audit
+  terverifikasi + dipin tes).
+
+### Gelombang 2 — SignalProvider nyata
+
+`libsignal@6.0.0` (GPL-3.0, kompatibel AGPL-3.0; dicatat di NOTICE) di
+balik kontrak `src/signal/provider.ts`: `EngineSignalProvider`
+(kind `'engine'`), `InMemorySignalStore` (berbatas, byte disalin in/out),
+store pluggable. 1:1 (pkmsg/msg) + sender-key grup di atas primitif
+curve/crypto mesin (rantai HMAC, cache skipped-key 200, lompatan maks
+1000, envelope JSON `v:1` rancangan v3). Grup: paket tidak punya API grup
+sama sekali — sender-key diimplementasikan di `src/signal`. Tes
+`test/signal-engine.test.mjs` (round-trip dua arah, grup dua arah, store
+pluggable). `provider.ts` + `UnconnectedSignalProvider` TIDAK diubah.
+
+### Gelombang 3 — Fasad klien
+
+`PairingMachine` tepat 10 keadaan (termasuk `closed` terminal); event
+`close`, `challenge-reissued`, `handshake-done-code`. `composeClientPayload`
+(username hanya dari bagian murni-digit `creds.me.id`; appVersion/platform
+hanya dari options eksplisit; angka disanitasi). `createClient`:
+`supplyChallenge` + `completePairing` (save creds dulu, baru emit `creds`
+dengan `PublicCredentialsView` — TANPA kunci privat); reconnect +
+`end()` idempoten + `dispose()`. Tes `test/client.test.mjs`.
+
+### Gelombang 4 — Layanan domain (pesan+konten, domain)
+
+- **Pesan+konten** (`message-proto.ts`, `content.ts`, `messages.ts`,
+  `poll.ts`; `spec/content-catalog.md`): encoder/decoder protobuf minimal
+  rancangan sendiri untuk **31/31 bentuk** (nomor field = fakta dari
+  skema pesan tergenerasi, tanpa menyalin kode); vektor emas katalog
+  terisi semua (0 `PENDING` tersisa). `buildOutgoing`/`relayOutgoing`
+  satu fungsi (stempel `<biz>`/`messageSecret`, tahan alamat).
+  `MessagesService` (kunci per-chat 30 dtk, urutan terima terkunci,
+  dedup 10.000, retry 3× + dead-letter 500). `PollManager` (hash opsi =
+  SHA-256 nama opsi, vote terakhir menang; dekripsi vote NYATA
+  AES-256-GCM + cermin `encryptVote`, round-trip teruji).
+  Fakta kunci: `messageSecret` = `Message.messageContextInfo` field 35,
+  di dalamnya field 3; `pollCreation` = `Message` field 64; `interactive`
+  = field 45; `senderKeyDistribution` = field 2.
+- **Domain** (`iq`, `groups`, `chats`, `appstate`, `contacts`,
+  `presence`, `newsletter`, `media`, `privacy`, `business`, `calls`,
+  `unsupported`, `events-config`; `test/domains.test.mjs`): pola
+  method = node iq via `port.query` + guard + error terstruktur.
+  NYATA: IqClient; groups ±16; AppStatePatcher (encoder SyncData subset +
+  MAC/LT-hash); **favorites NYATA** (index `['favorites']`,
+  `regular_low`, apiVersion 5, field 56, SET/REMOVE — dari fakta protokol
+  saja, tanpa port donor); chats (chatModify + 8 pembungkus); contacts 7;
+  presence 2; newsletter 13; media (fetch injeksi, AES-256-CBC+HMAC,
+  round-trip offline); privacy 9; business 8; calls rejectCall +
+  **AntiTeleGuard NYATA** (default-ON, auto-reply, cooldown 60 dtk);
+  `unsupported.ts`: **106 method bernama** (komunitas 23, GraphQL 17,
+  interop 25, akun terkelola 20, registrasi 20, transport Mex 1) — semua
+  melempar `service/unsupported`. `events-config.ts`: 39 nama event,
+  45 opsi `ClientConfigOptions` + 2 dikecualikan tercatat.
+- **Pengkabelan ekspor publik**: `src/services/index.ts` + `export * as
+  services` di `src/index.ts`. Satu tabrakan `ProductInput` diselesaikan
+  dengan alias `ProductMessageInput`.
+
+### Gelombang 5 — E2E rig fake-server
+
+`test/helpers/fake-server.mjs` diperluas (`onStanza`/`script`,
+`receivedNodes`, `connections[]`) + `test/e2e.test.mjs` (5 tes, loopback
+offline): connect+handshake → awaiting-scan; pairing →
+`registered`, event `creds` hanya sesudah creds tersimpan; kirim 1:1
+(peer kedua mendekripsi `pkmsg`, teks persis, ciphertext ≠ plaintext);
+terima pesan → receipt tiba di rig; `end()` idempotent → `closed`,
+300 ms diam.
+
+### Temuan heartbeat (sudah difile di ledger oleh parent — langsung perbaiki, tiap fix + tes regresi gagal tanpa fix)
+
+| HB | Sev | Berkas | Fix + tes |
+|---|---|---|---|
+| 513 | LOW | `src/kernel/session/proto.ts` `varint` | Validasi finite+integer (`session/bad-protobuf-value`); cap bigint 2⁶⁴−1; nomor field 1..2²⁹−1; perbaikan overflow bit-shift. 3 tes di session-hunt. |
+| 514 | LOW | `src/services/host.ts` | Guard generasi `disposeAll` (join konkuren; service yang start-nya selesai sesudah dispose ikut ter-dispose; `startAll` menunggu dispose berjalan). 3 tes di platform-hunt. |
+| 515 | MEDIUM | `src/kernel/session/noise.ts` `FrameReassembler`, `src/client/client.ts` | Header oversize dibuang sebelum throw (`bufferedBytes` kembali 0); `onTransportData` menutup transport seperti jalur dekripsi gagal. 3 tes (1 session-hunt + 2 client). |
+| 516 | MEDIUM | `src/client/client.ts` | `transition()` membaca `attemptsExhausted` → `failed`; penjadwalan berhenti saat anggaran habis; `Client.resetPairing()` (satu-satunya jalan keluar dari `failed`). Tes: transport selalu gagal → tepat 5 panggilan factory, lalu diam. **Diverifikasi parent (probe run-1427): BUDGET-ENFORCED** — `factoryCalls=5`, state akhir `failed`, jejak `recovering->failed:attempts-exhausted`. |
+| 517 | HIGH (keamanan) | `src/signal/engine-provider.ts`, `src/services/messages.ts` | Distribusi sender-key grup TIDAK LAGI plaintext: enkripsi 1:1 per anggota via sesi terautentikasi (`groupMembers` wajib, `messages/group-members-required` bila absen); retry distribusi beranggaran sendiri (3×, backoff 100·2ⁿ); pelacak pengiriman per keyId; distribusi plaintext masuk ditolak (`messages/plaintext-distribution-rejected`); `processGroupDistribution` menolak mismatch signing key (`signal/distribution-mismatch`) + iterasi basi (`signal/distribution-stale`); rotasi (keyId baru) diterima; handler retry-receipt inbound (bentuk v3-defined, wire shape BELUM terverifikasi) + event `messages.distribution-failed`. Distribusi yang dikirim adalah snapshot saat rantai dibuat (iterasi 0) — encode ulang dari state yang sudah maju akan useless bagi penerima yang ketinggalan. 7 tes (1 signal-engine + 6 messages). Semua 7 terbukti GAGAL di kode pra-fix (revert manual). |
+| 518 | MEDIUM | `src/services/messages.ts` | Lihat HB-517 (retry distribusi + retry-receipt adalah fix yang sama). |
+| 519 | MEDIUM | `src/services/appstate.ts` | `buildPatchNode` kini murni (tidak memutasi state); lipatan versi/hash/indexValueMap di-commit HANYA sesudah `port.query` sukses; `applyPatch` mengantre per koleksi; `collectionState()` + `resyncCollection()` sebagai jalur resync snapshot. 5 tes di domains (P1a/P1b/P1c + sekuensial + resync). |
+| 520 | LOW | `src/services/newsletter.ts` `reactToMessage`, `src/services/calls.ts` `rejectCall` | Keduanya kini memvalidasi jawaban via `assertIqOk` → iq error 404 melempar `iq/error`. Catatan: `requireIqResult` TIDAK dipakai — kedua stanza bukan iq, jadi cek bentuk iq akan salah menolak jawaban sukses; `assertIqOk` adalah validasi error yang sama tanpa tuntutan bentuk. 2 tes di domains (+ kontrol grup yang sudah ada). |
+| 521 | LOW | `src/services/chats.ts` `favoritesPatch` | >256 jid kini dikirim bertahap per 256 dan di-emit per batch yang benar-benar terkirim (bukan satu patch terpotong + emit 300). Dipilih batching di atas tolak-di-muka: niat pemanggil terpenuhi penuh tanpa silent loss. 1 tes di domains (wire ter-decode 256+44, emit 256+44). |
+| 522 | MEDIUM (keamanan) | `src/services/media.ts` `downloadMedia` | Allowlist host (`.whatsapp.net`/`.fbcdn.net` + domain telanjang; trik sufiks `evilwhatsapp.net` ditolak); skema non-https ditolak; `mediaHost` asing + directPath → fallback `mmg.whatsapp.net`; url malformed → error terstruktur (bukan TypeError mentah); cap unduhan 256 MiB bawaan (opsi `maxDownloadBytes`, diperketat batas server bila ada) — baca streaming chunk-by-chunk dengan cancel saat cap terlampaui; fallback `arrayBuffer()` ikut dicek panjangnya. `MediaFetchResponse.body` ditambah; `defaultFetch` meneruskan body. 3 tes di domains. |
+| 523 | LOW | `src/services/message-proto.ts` `writeMediaCore` | `mediaKey` kini `optBytes(..., 32)` — kunci 16/33 byte ditolak di batas encode, menutup asimetri dengan `downloadMedia` (yang sudah menolak ≠32). Tes relay memakai proto wire tangan (field 3/8) karena jalur relay parse-dulu. 1 tes di content. |
+| 524 | LOW | `src/store/bounded-map.ts`, `src/client/client.ts` | `BoundedMap` mendapat hook `onEvict` (generik `K, V`; validasi `config/invalid-eviction-hook`; hanya eviksi kapasitas — bukan delete/TTL/clear; hook melempar ditelan agar insert tak pernah rusak). `pending` query memakai hook: query tereviksi di-reject `session/query-evicted` + timer di-clear + id dihapus dari `pendingIds`. `routeNode` kini fall-through ke handler bila id gate tak punya entri hidup (defense-in-depth). 4 tes (3 codec-hunt + 1 client, 1001 query). Semua 4 terbukti GAGAL di kode pra-fix. **Diverifikasi parent (probe run-1427 dijalankan ulang): DEFECT SUDAH TIDAK TERBUKTI** — respons id tereviksi REJECTED `session/query-evicted` + `iqHandlerCalls=1`; query baru dengan id sama DITERIMA; kontrol live `q-1000` RESOLVED. |
+| 525 | LOW-MEDIUM | `src/client/client.ts` | Close internal akibat kegagalan dekripsi/framing kini dibedakan dari close bersih host: flag `failureClose` disetel kedua situs pemicu (`onEncryptedFrame`, `onTransportData`) sebelum `transport.close()` — karena `WsTransport.close()` menandai close sebagai expected, `onTransportClosed` sebelumnya early-return dan melewati `rejectAllPending` + penjadwalan reconnect. Kini `onTransportClosed` membaca flag (read-and-clear; juga di-clear saat percobaan connect baru) dan memperlakukan close itu sebagai `unexpected: true` — event `close` melaporkannya demikian, query pending di-reject `session/transport-closed` seketika (bukan `session/query-timeout` sesudah timeout), dan reconnect dijadwalkan seperti drop tak terduga; `end()` tetap menang (flag diabaikan bila `ended`). 2 tes di client (dekripsi: frame ciphertext acak 48 byte; framing: header oversize HB-515 + asersi pemulihan). Keduanya terbukti GAGAL di kode pra-fix (tepat 2/18 gagal; 16 lainnya lulus). |
+
+### Peta alokasi (INVENTORY → API v3 → status)
+
+- **Bentuk konten: 31/31 NYATA** — semua round-trip + vektor emas terisi (0 `PENDING`).
+- **Event: 39 nama terdaftar; 8 di-emit kode saat ini** (`chats.update`,
+  `presence.update`, `messages.upsert`, `messages.decrypt-failure`,
+  `groups.update`, `blocklist.update`, `newsletter-participants.update`,
+  `settings.update`); **31 nama+tipe tanpa pemancar** (history-sync,
+  upsert chat/kontak/grup, receipt, dsb. — HUTANG: permukaan belum
+  dibangun, bukan sukses palsu). Di luar ke-39: event per-layanan yang
+  di-emit (`call.rejected`, `messages.receipt-failed`,
+  `messages.dead-letter`, `messages.distribution-failed`,
+  `messages.lock-watchdog`) + event fasad klien (`connection`, `qr`,
+  `pairingCode`, `pairingState`, `close`, `creds`).
+- **Opsi config: 45 bernama di `ClientConfigOptions` + 2 dikecualikan
+  tercatat** (`mobile`, `forkCompatHelpers`) — dari ±46 opsi inventaris
+  (angka inventaris pembulatan).
+- **Method layanan: 85 async publik + 14 privat/helper di 13 modul**
+  (groups 16, privacy 16, newsletter 14, chats 13, business 8, contacts 7,
+  media 3, presence 2, calls 1, iq 2, appstate 1, messages 1, poll 1) +
+  fasad `createClient` + `EngineSignalProvider` (~17 method) — NYATA.
+  **106 method bernama melempar `service/unsupported`** (komunitas 23,
+  GraphQL 17, interop 25, akun terkelola 20, registrasi 20, transport Mex
+  1) + 3 method tema chat langsung + `UnconnectedSignalProvider`
+  (11 method, `signal/not-connected`). Rekonsiliasi 1:1 terhadap ±282
+  method inventaris belum dilakukan baris-per-baris — peta di atas
+  memakai hitungan modul terverifikasi; selisih adalah pekerjaan
+  audit lanjutan, bukan klaim paritas penuh.
+- **Empat delta ekosistem** (adjudikasi heartbeat, parent-verified):
+  favorites **NYATA**; poll manager **NYATA**; anti-tele **NYATA**
+  (`AntiTeleGuard`); direct-chat theme **HUTANG** — 3 method melempar
+  `service/unsupported` alasan `'direct-chat theme wire shape
+  unverified'` (bentuk wire-nya protocol message via pipa relay, bukan
+  iq; `SessionPort` tidak mengekspos relay pesan).
+
+### Hutang tersisa (jujur, dengan alasan)
+
+- **Susunan lengkap ClientPayload + nomor field `issuerSerial`** — fakta
+  tidak tercatat di spec/INVENTORY; JANGAN karang nilai (lihat
+  `spec/noise-session.md`).
+- **Bentuk wire retry-receipt** — v3-defined (stanza `receipt`
+  `type: 'retry'`), belum terverifikasi terhadap server.
+- **Direct-chat theme** — lihat di atas.
+- **App-state keys** — belum dibawa creds v3; semua method patch
+  keys-gated (`service/requires-app-state-keys`).
+- **Kompatibilitas byte LT-hash** — ekspansi MAC v3 belum terverifikasi
+  terhadap server.
+- **`updateCoverPhoto`** memakai directPath sebagai id (token/ts unggahan
+  tidak dibawa); **`updateBlockStatus`** mengirim jid apa adanya
+  (resolusi LID↔PN belum di-wire).
+- **Race kedatangan distribusi grup**: SKDM + pesan grup yang tiba
+  berurutan rapat dapat diproses konkuren sebelum commit distribusi
+  mendarat — antrean terima per-chat akan menutupnya (di luar HB-517/518).
+- **Event 31 nama tanpa pemancar** — lihat peta alokasi di atas.
+- **Pengisian 100% `spec/ledger-coverage.md`** — sesi ini menambah
+  disposisi untuk yang disentuh Fase 2 saja (lihat dokumen itu);
+  pengisian 252 baris + riwayat FIXED tetap pekerjaan lanjutan.
+- **Nama final produk** — belum dipilih Aunu; codename `aunucore-v3`
+  tetap dipakai; JANGAN karang nama final.
+
+### Hasil verifikasi akhir Fase 2
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **246/246 tes runtime lulus** + cek resolusi tipe
+  konsumen lulus + tes E2E rig connect-total lulus (5/5).
+- Grep kata terlarang — NIHIL di luar `node_modules`, kecuali baris
+  warisan Fase 1 di `WORKLOG.md:149-150` (mendokumentasikan pola grep
+  itu sendiri — pengecualian terdokumentasi sejak Fase 1).
+- Verifikasi pra-fix: setiap tes regresi HB-513–525 dijalankan terhadap
+  kode pra-fix (revert manual, salinan fix di `/tmp/hb*-fix/`) dan
+  terbukti GAGAL di sana — lalu fix dikembalikan dan suite hijau penuh.
+- Tidak ada publish, push, remote, koneksi sungguhan, atau kredensial
+  sungguhan selama sesi ini.
+
+---
+
+## Sesi follow-up Fase 2 — HB-526 s/d HB-536 + adjudikasi wiring media (28 November 2026)
+
+Brief Aunu 21:00 WIB: setujui perbaikan HB-526 lewat widget, lalu
+perbaiki SELURUH antrean follow-up pasca-Fase-2. HB-536 (run-1439)
+mendarat saat sesi berjalan dan dilipat sebagai item ke-11 atas
+tambahan scope parent. Kerja oleh koordinator + 4 worker anak (2
+worker pertama terputus daemon restart tanpa checkpoint — kode
+mereka selamat di pohon; tes client ditulis ulang + diverifikasi
+worker pengganti; tidak ada pekerjaan hilang). Semua tes offline
+terhadap rig sendiri; setiap tes regresi dibuktikan GAGAL tanpa
+fix-nya (revert sementara, lalu pulihkan).
+
+### HB-526 — Pesan keluar tanpa konfirmasi pengiriman: FIXED
+
+- `SessionPort` gains `sendNodeTracked?(node): Promise<void>`
+  (opsional — probe t1429 membangun `MessagesService` dgn fake port
+  permukaan lama, jadi pemanggilan tanpa syarat akan crash).
+  `Transport`/`WsTransport` gains `sendTracked(data)` (resolve di
+  callback ws sukses, reject `TransportError` `send-failed` di
+  callback error).
+- `ClientFacade.sendNodeTracked`: guard not-open (`SessionError`
+  `session/not-open`), encode+encrypt jalur sama dgn `sendNode`,
+  await tracked send (fallback sinkron bila transport tak
+  mendukung, terdokumentasi); pending-send di-reject
+  `session/transport-closed` saat transport close dan saat `end()`,
+  set dibersihkan saat settle (termasuk hardening: transport yg
+  melempar sinkron tetap settle + reject terstruktur).
+- `MessagesService.sendOnce`: memakai tracked send bila port
+  menyediakannya; commit (store.upsert + dedup.set) HANYA setelah
+  tracked send resolve. Reject mengalir ke `sendWithRetry` (bounded
+  3 percobaan) lalu jalur dead-letter yg sudah ada (`messages.dead-letter`).
+  Distribusi grup tetap sinkron (anggaran HB-518).
+- Berkas: `src/client/client.ts`, `src/kernel/transport/transport.ts`,
+  `src/kernel/transport/ws-transport.ts`, `src/services/messages.ts`.
+  Tes: `test/followup-client.test.mjs` (tracked resolve/reject,
+  guard, fallback, pending-send reject saat drop + `end()`),
+  `test/followup-messages.test.mjs` (commit sesudah resolve, tanpa
+  commit + dead-letter saat reject, fallback port lama).
+
+### HB-527 — Tanpa deteksi peer-mati (sesi zombie): FIXED
+
+- `WsTransport` lacak `lastActivityAt` (event `message` + `pong`);
+  tiap tick keepalive kirim ping, lalu terminate socket bila diam >
+  3× interval — tutup sebagai failure-close supaya jalur close +
+  reconnect berjalan (semantik HB-525). Peer yg menjawab pong tidak
+  terganggu.
+- `ClientOptions.keepAliveIntervalMs` dikabelkan ke factory default
+  transport (default 25000; sanitasi finite + positif).
+- Berkas: `src/kernel/transport/ws-transport.ts`, `src/client/client.ts`.
+  Tes: `test/followup-client.test.mjs` (server pause → failure-close
+  ~0,4 dtk; kontrol auto-pong tetap open).
+
+### HB-528 — Klien segar tanpa signed/one-time pre-key: FIXED
+
+- Provider: `EngineSignalProvider.ensureIdentity` kini juga
+  membangkitkan signed pre-key keyId 1 + batch awal 30 one-time
+  pre-key bila belum ada di store (helper privat mentah bersama —
+  tanpa rekursi ke method publik, memo `ensureIdentity` aman).
+  Kontrak baru `SignalProvider.ownPreKeyBundle({ oneTimeCount,
+  rotateSignedPreKey? })` → `{ signedPreKey, preKeys,
+  signedPreKeyChanged }`; `SignalStore` gains `preKeyIds()`
+  (satu-satunya implementor `InMemorySignalStore` diperbarui);
+  `UnconnectedSignalProvider` melempar `signal/not-connected`.
+- Klien: `ensurePreKeyUpload()` sesudah `registered` di `doConnect`
+  DAN `completePairing` (dedupe in-flight, tak pernah throw —
+  gagal → event baru `prekeys.upload` `failed`); query count iq
+  `encrypt`, unggah bundle (registration-id + identity + skey +
+  list) bila count < 30 atau signed pre-key baru; count ≥ 30 →
+  event `sufficient`. Rotasi: method publik `rotateSignedPreKey()`
+  + timer milik klien (default 24 jam, opsi
+  `signedPreKeyRotationMs`, 0 = mati), dibersihkan di `end()`.
+- Berkas: `src/signal/provider.ts`, `src/signal/signal-store.ts`,
+  `src/signal/memory-store.ts`, `src/signal/engine-provider.ts`,
+  `src/client/client.ts`; ekspor `OwnPreKeyBundle` ditambah di
+  `src/signal/index.ts`.
+  Tes: `test/followup-signal.test.mjs` (bootstrap via
+  `identityKeyPair()` saja; provider segar dekripsi pkmsg pertama
+  tanpa langkah manual; rotasi keyId naik), `test/followup-client.test.mjs`
+  (iq set `encrypt` teramati di rig count=0; `sufficient` di count=50).
+
+### HB-529 — Stanza `<notification>` masuk tidak ditangani: FIXED
+
+- Service baru `NotificationsService` (`src/services/notifications.ts`,
+  name `notifications`, diekspor dari `src/services/index.ts`):
+  langganan `onNode('notification')` di `start()` (idempoten, lepas
+  di `dispose()`), parse terguard penuh per tipe: `w:g2`
+  add/remove/promote/demote → `group-participants.update`,
+  subject/description → `groups.update`, request →
+  `group.join-request`, member_tag → `group.member-tag.update`;
+  `w:chat` → `chats.update`; `account_sync` dirty → hook opsional
+  `onAppStateDirty(collection)`. Ack `{ tag: 'ack', class:
+  'notification', id, to, type?, participant? }` di `finally`
+  selalu bila from+id valid, try/catch.
+- Tes: `test/followup-notifications.test.mjs` (8 tes: bentuk persis
+  probe t1432, semua tipe, tipe tak dikenal → ack saja, stanza
+  rusak → tak throw, dispose menghentikan penanganan).
+
+### HB-530 — Fetch media tanpa timeout: FIXED
+
+- `MediaServiceOptions.timeoutMs` (default 120000; sanitasi finite
+  + > 0, clamp batas timer 32-bit); `MediaFetch` init gains
+  `signal?: AbortSignal`; `defaultFetch` meneruskan signal;
+  helper `fetchWithTimeout` (AbortController + timer, clear di
+  `finally`) di semua panggilan fetch (upload + download); abort →
+  `KernelError` baru `service/media-timeout`.
+- Berkas: `src/services/media.ts`. Tes: `test/followup-media.test.mjs`
+  (black-hole download + upload timeout ~50 ms; timeout tak valid
+  → `service/invalid-request`; kontrol round-trip sukses).
+
+### HB-531 — `uploadMedia` hanya mencoba `hosts[0]`: FIXED
+
+- Loop failover: daftar host = `[...customUploadHosts,
+  ...conn.hosts]` ter-dedupe; `refreshMediaConn(true)` paksa tiap
+  kegagalan host; daftar diperbarui dari conn segar; throw hanya
+  bila semua host gagal (timeout terakhir → `service/media-timeout`
+  apa adanya; selain itu `service/upload-failed` dgn konteks host
+  terakhir). `MediaServiceOptions.customUploadHosts?: string[]`
+  (sanitasi, dedupe); kegagalan payload kini juga memicu failover
+  lalu terlipat ke `service/upload-failed` (perubahan perilaku
+  tercatat, mengikuti bunyi tugas).
+- Berkas: `src/services/media.ts`. Tes: `test/followup-media.test.mjs`
+  (failover host2 + refresh paksa teramati; custom host dicoba
+  pertama; semua gagal → `service/upload-failed`).
+
+### HB-532 — Satu kegagalan load store mematikan klien permanen: FIXED
+
+- `loadCredsOnce` (`src/client/client.ts`): `credsLoaded = true`
+  hanya diset SESUDAH load berhasil di ketiga jalur sukses
+  (initialCreds sesudah normalize, stored sesudah `await load()`,
+  fresh sesudah normalize); jalur gagal tidak menandai, supaya
+  `connect()` berikut mengulang `credsStore.load()`.
+- Tes: `test/followup-client.test.mjs` (load gagal sekali lalu
+  berhasil → connect pertama reject, kedua sukses registered,
+  `loadCalls === 2`).
+
+### HB-533 — Retry receipt 1:1 diabaikan diam-diam: FIXED
+
+- `handleRetryReceipt` (`src/services/messages.ts`): cabang grup
+  (HB-518) dipertahankan persis; cabang non-grup kini membaca
+  `id`, lookup `store.get(peerChat, id)` (peerChat = `attrs.from`,
+  berlaku untuk bentuk tanpa `to` maupun bentuk routed `to` = JID
+  kita), kirim ulang lewat `sendWithRetry` dgn `messageId` sama
+  (enkripsi segar), cap 5 kirim-ulang per pesan via `retryCounts`
+  yg sudah ada; tidak ditemukan / cap terlampaui → event baru
+  `messages.retry-not-found` (`MessagesEventMap`, reason
+  `not-in-store` | `retry-limit`); kegagalan kirim-ulang →
+  `messages.receipt-failed`.
+- Tes: `test/followup-messages.test.mjs` (retry 1:1 → stanza baru
+  messageId sama; id tak dikenal → event; cabang grup tetap lulus).
+
+### HB-534 — `readMessages` selalu `type: 'read'`: FIXED
+
+- `MessagesService` kini mengetahui `readreceipts`: opsi
+  `readReceiptsPrivacy` (cache awal) + langganan `settings.update`
+  pada bus yg sama di `start()` (view `TypedBus<ServiceEventMap>`
+  dari bus miliknya — bus memang dibagi antar-service oleh host;
+  fungsi off dipanggil di `dispose()`); `readMessages` mengirim
+  `type: 'read-self'` bila cache ≠ `'all'`, default `'read'` bila
+  belum diketahui.
+- Berkas: `src/services/messages.ts`. Tes:
+  `test/followup-messages.test.mjs` (bus dibagi dgn PrivacyService
+  pola probe t1436: sebelum set → `read`; sesudah
+  `setReadReceiptsPrivacy('none')` → `read-self`; kembali `'all'`
+  → `read`).
+
+### HB-535 — Frame awal gagal dekripsi tak menggagalkan connect: FIXED
+
+- `onEncryptedFrame` mengembalikan boolean; loop early-frame di
+  `runHandshake` (`src/client/client.ts`) melempar `SessionError`
+  `session/handshake-frame-failed` bila ada frame gagal atau
+  `failureClose` ter-set sesudah loop — catch `doConnect`
+  menjalankan attempt-failed + penjadwalan reconnect. Semantik
+  HB-525 (`failureClose`) utuh; jalur normal tak berubah.
+- Tes: `test/followup-client.test.mjs` (pola probe t1437: frame
+  sampah sebundel dgn server hello → connect reject
+  `session/handshake-frame-failed`, klien tidak open; kontrol
+  tanpa racun → sukses).
+
+### HB-536 — Stanza `presence`/`chatstate` masuk dibuang diam-diam: FIXED
+
+- `PresenceService.start()` kini mendaftarkan
+  `onNode('presence')` + `onNode('chatstate')` (idempoten, lepas di
+  `dispose()`; start sesudah dispose bisa mendaftar ulang);
+  handler sinkron terguard, try/catch agar parse tak pernah throw
+  ke receive loop. `presence` type `available`/`unavailable` →
+  `presence.update { id: from, presences: { [from]: {
+  lastKnownPresence, lastSeen } } }`; tipe handshake
+  (subscribe/dll.) diabaikan. `chatstate` anak `composing` (+
+  media audio → `recording`) / `paused` → pemetaan yg sama; id
+  tetap `from` (partisipan pengirim, termasuk grup). Echo diri
+  `sendPresenceUpdate('available')` dan `presenceSubscribe` tidak
+  diubah.
+- Berkas: `src/services/presence.ts`. Tes:
+  `test/followup-presence.test.mjs` (6 tes, pola probe t1439:
+  presence + 3 varian chatstate, subscribe → event, stanza rusak
+  → tak throw/tak event, dispose + start ganda, kontrol echo diri).
+
+### Adjudikasi wiring media — BY-DESIGN host composition (BUKAN wiring)
+
+Putusan: komposisi media adalah tanggung jawab host, BUKAN klien —
+JANGAN paksa wiring. Bukti: (1) `MediaInput` di `message-proto.ts`
+hanya membawa field pasca-upload (`url` + `fileSha256` wajib;
+`mediaKey`, `directPath`, dll. opsional) — TIDAK ada field bytes
+mentah di `ContentInput` mana pun, jadi pipa kirim memang dirancang
+mengonsumsi deskriptor media yg sudah ter-upload. (2) Header
+`src/services/index.ts`: semua service dibangun eksplisit oleh
+pemanggil dan diregistrasi ke ServiceHost — komposisi adalah tugas
+host untuk SEMUA service. (3) Pola Fase 2 yg konsisten: pemanggil
+memasok input protokol yg tak bisa diperoleh service sendiri
+(`groupMembers`/`groupPeerBundles` pada kirim grup; PollManager
+mengait via hook `onContent`). (4) FASE2-REPORT menghitung service
+media sebagai REAL (fetch dapat diinjeksi, AES-256-CBC+HMAC) — service-nya
+lengkap; tidak ada janji wiring internal klien di FASE2-REPORT/WORKLOG.
+Alur host: `MediaService.uploadMedia(bytes)` → `{ directPath, url,
+mediaKey, fileSha256, fileEncSha256 }` → masukkan ke input konten.
+Celah didokumentasikan sebagai hutang yg disadari (bukan hilang):
+lihat `spec/ledger-coverage.md` (seksi adjudikasi wiring media)
+dan FOLLOWUP-REPORT.md. Catatan: `ClientConfigOptions.customUploadHosts`
+bertipe `{ hostname: string }[]` sedangkan opsi service
+`MediaServiceOptions.customUploadHosts` bertipe `string[]` —
+pengkabelan client→service (bila dikerjakan nanti) perlu memetakan
+`.hostname`.
+
+### Hutang tersisa (jujur, dengan alasan)
+
+- **HB-526 residual:** konfirmasi tulis transport (flush ke buffer
+  OS) ≠ receipt server; pelacakan ack per-id pesan TIDAK
+  diimplementasikan — bentuk wire ack belum terverifikasi, jadi
+  frame yg ter-flush tepat saat peer mati masih bisa hilang tanpa
+  terdeteksi. Yang dijanjikan sekarang: kegagalan kirim teramati
+  (retry + dead-letter), bukan garansi sampai-ke-server.
+- **HB-528 residual:** bentuk bundle iq `encrypt` (count query +
+  upload key/registration-id/identity/skey/list) adalah v3-defined,
+  bentuk wire belum terverifikasi terhadap server; rotasi signed
+  pre-key saat offline hanya mengubah sisi lokal — server tetap
+  memegang signed pre-key lama sampai count turun dan unggahan
+  berikutnya terjadi (dekripsi tetap jalan karena record lama
+  dipertahankan di store).
+- **Wiring media:** by-design host (lihat di atas) — tidak ada
+  helper komposisi praktis; host harus memanggil upload secara
+  manual sebelum mengirim konten media.
+- **HB-531 perubahan perilaku:** kegagalan payload (JSON rusak /
+  tanpa direct_path) kini memicu failover dan terlipat ke
+  `service/upload-failed`, bukan lagi langsung
+  `service/invalid-response` seperti kode lama.
+- **HB-533:** cap kirim-ulang 5 per pesan memakai `retryCounts`
+  yg sudah ada; peer yg membanjiri retry receipt sesudah cap
+  hanya mendapat event `retry-not-found` reason `retry-limit`.
+
+### Hasil verifikasi akhir sesi follow-up
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **293/293 tes runtime lulus** (baseline Fase 2 246 +
+  **47 tes baru**: client 12, messages 9, media 6, signal 6,
+  notifications 8, presence 6) + cek resolusi tipe konsumen lulus.
+- Grep kata terlarang (`baileys|itsliaaa|ourin|whiskeysockets|zapo|
+  whatsmeow`, segala kapitalisasi) atas seluruh pohon di luar
+  `node_modules`/`dist`: **NIHIL** di luar baris warisan Fase 1 di
+  `WORKLOG.md:149-150` (mendokumentasikan pola grep itu sendiri).
+- Verifikasi pra-fix: setiap tes regresi dijalankan terhadap kode
+  pra-fix (revert manual per item) dan terbukti GAGAL di sana —
+  lalu fix dikembalikan dan suite hijau penuh.
+- Tidak ada publish, push, remote, koneksi sungguhan, atau
+  kredensial sungguhan selama sesi ini.
+
+## Sesi Massive Update — hunt super-deep + massive features (28 November 2026)
+
+Sesi lanjutan atas perintah "lanjutkan update, dan lakukan massive fix
+bug dan massive features". Baseline masuk: 293/293 (sesi follow-up).
+Sebelas worker paralel per wilayah kepemilikan berkas + integrasi oleh
+koordinator. Laporan lengkap: `MASSIVE-UPDATE-REPORT.md`.
+
+### Hunt Bagian 1 — temuan terverifikasi + fix (semua dengan tes regresi
+### yang dibuktikan GAGAL tanpa fix)
+
+- **Kernel (4 keluarga, 11 situs guard, 15 tes —
+  `test/massive-kernel.test.mjs`):** F1 encoder codec rekursi tanpa cap
+  kedalaman (pohon 100k → RangeError mentah; 600 tingkat ter-encode
+  tapi ditolak decoder sendiri) → cap + `codec/depth-exceeded`. F2
+  TypeError mentah di `MemoryCredsStore.save`/`snapshotCredentials` +
+  `advSecretKey` string diam-diam jadi byte UTF-8 → guard
+  `session/bad-credentials`. F3 proto input non-bytes TypeError mentah
+  + presisi varint hilang diam-diam di atas MAX_SAFE_INTEGER → guard
+  `session/bad-protobuf`/`bad-certificate`/`bad-client-payload`. F4
+  noise: `buildStreamIntro` routing info > 0xffffff menulis panjang
+  terdeklarasi salah (kepala aliran korup); `FrameReassembler.push`
+  menerima null/string/angka diam-diam; `verifyCertChain` bentuk rusak
+  TypeError → guard `session/bad-routing-info`/`bad-frame`/
+  `bad-certificate`. **F5 DIBATALKAN jujur:** guard attempts-exhausted
+  PairingMachine direvert penuh — melanggar kontrak ter-pin
+  `test/client.test.mjs` (mesin caller-driven by design).
+- **Signal/store/bus (6 temuan, 8 tes — `test/massive-signal.test.mjs`):**
+  (1) KRITIS race `encryptForGroup` — dua ciphertext di bawah SATU
+  message key; fix serialisasi `serializeOp` per kunci. (2) Race
+  `decryptFromGroup` — rollback menghidupkan kembali message key
+  terpakai → replay diterima; fix serialisasi sama. (3) State
+  sender-key korup → TypeError mentah; fix `assertSenderKeyState` →
+  `signal/corrupt-sender-key-state`. (4) Material identitas korup
+  diterima diam-diam; fix `assertStoredIdentity`/
+  `assertStoredRegistrationId` → `signal/corrupt-identity` (+ validasi
+  SPK tersimpan). (5) Cap peta sesi memory-store 1.000 vs spec 2.000 →
+  `MAX_SESSIONS = 2_000`. (6) Handler bus tetap jalan sesudah
+  `dispose()` di tengah emit → loop emit cek `disposed`.
+- **Services (6 temuan, 9 tes — `test/massive-services.test.mjs`):**
+  (1) **HB-530 ADDENDUM** (item tambahan parent, run-1440): timeout
+  media hanya time-to-headers; baca body tanpa timer → gantung
+  selamanya; fix timer tetap armed sampai body selesai +
+  `service/media-timeout` (3 tes headers-then-stall + 1 kontrol).
+  (2) `poll.ts` array voters tak terbatas → eviksi selaras cap map.
+  (3) Kirim-ulang retry receipt 1:1 melompati lock per-chat (Invarian
+  C) → kini lewat `send()`. (4) Anak `null` di content stanza →
+  TypeError tertelan diam-diam → guard + event
+  `messages/no-enc-node`. (5) `start()` sesudah `dispose()` tak
+  mereset latch `disposed` → restart host membunuh kirim permanen;
+  fix reset latch. (6) `downloadMedia` mediaType tak dikenal fetch
+  dulu baru gagal MAC → validasi sebelum fetch.
+- **Client (6 temuan, 7 tes — `test/massive-client.test.mjs`):**
+  (1) **HB-537** (item tambahan parent, run-1444): guard
+  `completePairing` konkuren mati (`if (false && ...)`) → dihidupkan;
+  panggilan kedua ditolak `session/pairing-in-progress`; tes :198
+  diperbaiki strukturnya jadi fail-fast anti-deadlock (TIDAK
+  dilemahkan). Koreksi tercatat: klaim run-1441 K-E bahwa ini "sudah
+  diperbaiki in-tree" SALAH — yang ada hanya tesnya. (2) **HB-528
+  ADDENDUM** (run-1444): `runPreKeyPass` tidak merangkai
+  `preKeyPassChain` → unggahan stale-last [102, 101]; fix rantai tak
+  pernah menolak; tes :278 hijau tanpa dilemahkan. (3) `end()` saat
+  `transport.connect()` tertunda → frame handshake terkirim sesudah
+  `end()` + `connect()` menggantung; fix cek `ended`. (4)
+  `sendNodeTracked` non-promise → TypeError mentah + registrasi bocor;
+  fix validasi thenable → `session/send-failed`. (5)
+  `composeClientPayload` opsi null → TypeError mentah; fix guard
+  `session/bad-client-payload-options`. (6) Query id kosong selalu
+  timeout; fix id tergenerasi.
+- **HB-533 ADDENDUM + HB-526 ADDENDUM + observasi eviksi (9 tes —
+  `test/massive-hb533-addendum.test.mjs`; item tambahan parent
+  run-1441/1442/1443):** kirim-ulang retry receipt 1:1 menanggalkan
+  envelope — `StoredMessage` kini mendeklarasikan + menyimpan
+  `messageSecret`/`viewOnce`/`aiLabel`/`secureMetaServiceLabel`
+  (label dari keputusan parent atas O1 run-1443: disimpan dari opts
+  saat commit sisi-kirim karena `ParsedMessage` tidak membawanya) dan
+  `handleRetryReceipt` meneruskan keempatnya. **HB-526 ADDENDUM:**
+  distribusi sender-key grup kini lewat helper `sendStanza()` (tracked
+  send bila tersedia); rejeksi masuk anggaran retry distribusi;
+  anggota TIDAK ditandai delivered bila kirim gagal → kirim berikut
+  memasok ulang (tes mode hilang-diam-diam T1/T2 pola probe run-1443).
+  **Eviki signal store (keputusan koordinator: DITAMBAH
+  observabilitas, bukan hutang):** `InMemorySignalStoreOptions.onEvict`
+  + `SignalStoreEviction { kind, key }` (tanpa nilai kunci) +
+  `evictionCounts()` untuk kelima koleksi; perilaku pulih pasca-eviksi
+  terverifikasi di rig (sesi tereviksi → error terstruktur; bundle
+  segar → pkmsg baru terdekripsi peer). Batasan tercatat: commit
+  INBOUND tetap tidak bisa memulihkan `secureMetaServiceLabel`
+  (informasinya tidak ada di `ParsedMessage`).
+
+### Fitur Bagian 2 — status per item
+
+1. **Pengkabelan event — SELESAI dengan hutang.** Audit 39 event:
+   11 sudah hidup, 15 HIDUP-baru, 13 HUTANG beralasan (18 tes —
+   `test/massive-events.test.mjs`). Service baru `ClientEventBridge`
+   (`src/services/event-bridge.ts`) menghidupkan `connection.update` +
+   `creds.update`; jalur masuk yang ada menghidupkan `chats.delete`,
+   `lid-mapping.update`, `contacts.upsert`, `messages.delete`,
+   `messages.reaction`, `message-receipt.update`, `groups.upsert`,
+   `blocklist.set`, `call`, 4 event newsletter. Hutang 13:
+   `messaging-history.set`/`.status` (tak ada jalur history-sync
+   nyata), `chats.upsert`, `contacts.update` (patch SET tak bisa
+   dibedakan → diumumkan upsert), `messages.update`,
+   `messages.media-update`, `messages.meta-ai`, `labels.edit`,
+   `labels.association`, `message-capping.update`, `chats.lock`,
+   `interop` (by-design di luar lapisan sesi), `session.watchdog`
+   (hutang integrasi — lihat item 5 di bawah).
+2. **Re-audit unsupported — SELESAI.** 106 entri ter-audit: A=3
+   terimplementasi (`isInteropJid` + `parseInteropJid` di
+   `src/services/interop.ts`; `executeMexQuery` generik di
+   `src/services/mex-transport.ts`), B=0, C=76, D=27; 103 method tetap
+   `service/unsupported` dengan alasan per keluarga/method terdokumentasi
+   di kepala `src/services/unsupported.ts` (9 tes —
+   `test/massive-unsupported.test.mjs`).
+3. **Konverter migrasi auth-state — SELESAI.** `src/migration/`:
+   `convertLegacyAuthState` murni + `applyMigration`; fixture emas +
+   10 tes (`test/migration.test.mjs`) membuktikan konversi byte-per-byte,
+   state termuat mencapai `registered` di rig TANPA pairing ulang, 7
+   kasus korup ditolak terstruktur. Panduan: `spec/panduan-migrasi.md`.
+   Subpath paket `./migration` ditambah koordinator. Hutang: slot
+   app-state sync key/version belum ada di `SignalStore` v3 (data
+   terkonversi, host yang menyimpan); byte-compat record sesi verbatim
+   dengan deserializer engine v3 tidak dibuktikan.
+   **Fix integrasi koordinator:** `applyMigration` awalnya menyalin
+   kunci publik identitas creds (32 byte mentah, kontrak normalisasi
+   creds) verbatim ke signal store yang kontraknya 33 byte ber-prefix
+   0x05 — ditolak guard `signal/corrupt-identity` baru dari hunt
+   signal. Fix: translasi representasi di batas itu (prefix 0x05 saat
+   seeding signal store); assertion tes (b) disesuaikan ke bentuk
+   ber-prefix + assertion private-key ditambah (diperkuat, bukan
+   dilemahkan). Suite gabungan migrasi+signal 35/35 sesudah fix.
+4. **BlackBox — SELESAI.** `src/diagnostics/blackbox.ts`: ring buffer
+   bounded (2.000 entri / 32 MiB per `spec/resource-budget.md`), redaksi
+   mutlak (nilai payload tak pernah disimpan), attach ke bus klien +
+   bus layanan, dispose → nol listener terbukti (9 tes —
+   `test/blackbox.test.mjs`). Ekspor root + subpath `./diagnostics`
+   dikabelkan koordinator. Hutang: flush ke sink persisten = integrasi
+   host; estimasi byte adalah estimasi bentuk.
+5. **Prewarm — SELESAI.** `Client.prewarm()` + `ClientOptions.
+   prewarmDelayMs` + event klien `prewarm`: tepat 1 pekerjaan per
+   klien, pekerjaan terjadwal bisa digantikan teramati, `connect()`
+   mengalahkan jadwal, `end()` membatalkan + membersihkan timer;
+   pekerjaan menjalankan jalur connect biasa yang sama (budget
+   percobaan pairing sama — terbukti tes kontrol budget identik);
+   promise pekerjaan tidak pernah reject untuk kegagalan percobaan
+   (dilaporkan via event). 9 tes — `test/massive-prewarm.test.mjs`
+   (jalur cepat dibuktikan penghitung rig: connectCount/helloCount = 1).
+6. **Direct-chat theme — TETAP HUTANG (putusan final sesi ini).**
+   Situs `src/services/chats.ts` (`setDirectChatWallpaper`,
+   `resetDirectChatWallpaper`, `setDirectChatColorScheme`): fakta yang
+   hilang = tipe+nomor field protocol-message, struktur payload/enum,
+   semantik konfirmasi server; `SessionPort` tak punya relay pesan.
+   Alasan lengkap di `spec/ledger-coverage.md`.
+7. **ClientPayload — SELESAI sebagian tercatat; sisa HUTANG.**
+   Enam subfield UserAgent yang nomornya tercatat di inventaris proto
+   pohon (`mcc`, `mnc`, `osVersion`, `manufacturer`, `device`,
+   `osBuildNumber`) dilengkapi ke `ClientPayloadOptions` + guard tipe
+   (3 tes — `test/massive-payload.test.mjs`). `issuerSerial` TETAP
+   hutang verifikasi (nomornya tak terverifikasi terhadap observasi
+   live) — tidak dikarang; susunan lengkap di luar field tercatat
+   tetap hutang Fase 2.
+8. **Ledger-coverage — SELESAI (dengan caveat jujur).**
+   `spec/ledger-coverage.md`: denominator ter-audit 394 judul (185
+   nomor + 209 addendum) = 232 nomor basis unik; **232/232 basis
+   (100%) berdisposisi eksplisit, 394/394 judul tercakup**; terpetakan
+   substantif 132 basis (56,9%); deferred beralasan 100 basis (43,1%).
+   Caveat: terhadap definisi target awal dokumen BELUM 100% — 68 nomor
+   unik berbentuk bullet di seksi "Fixed in…" ledger belum diberi baris
+   satu-per-satu = hutang rekonsiliasi tertulis. Lead terbuka yang
+   SENGAJA tidak diklaim tertutup: **HB-361** (hasil verifikasi tanda
+   tangan dibuang — usulan antrean hunt berikutnya), **HB-338**
+   (kebocoran sesi ke log; belum ada invarian+tes pin v3), HB-126,
+   HB-434.
+
+### Pengkabelan integrasi oleh koordinator
+
+- `src/index.ts`: ekspor root BlackBox + migrasi; tipe eviksi signal
+  (`SignalStoreEviction`, `SignalStoreEvictionKind`,
+  `InMemorySignalStoreOptions`) masuk permukaan publik.
+- `src/signal/index.ts`: re-export tipe eviksi dari `memory-store.js`.
+- `package.json`: subpath `./migration` + `./diagnostics` (bidang
+  `files` sudah ada: dist + LICENSE + NOTICE + README.md).
+- `test/types/consumer.ts`: impor subpath `diagnostics` + `migration`
+  — cek resolusi tipe lulus.
+- `README.md`: ditulis ulang Bahasa Inggris untuk halaman npm (tanpa
+  nama pihak ketiga); nama paket + versi TIDAK diubah
+  (`aunucore-v3` / `0.0.0-local.0`) — nama final + versi rilis adalah
+  keputusan pemilik yang dipasang job publish terpisah.
+
+### Hasil verifikasi akhir sesi Massive Update
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **399/399 tes runtime lulus** (baseline 293 + **106 tes
+  baru**: kernel 15, signal 8, services 9, events 18, unsupported 9,
+  migration 10, blackbox 9, client 7, hb533-addendum 9, prewarm 9,
+  payload 3) + cek resolusi tipe konsumen lulus. Suite berjalan sampai
+  selesai di bawah timeout (tidak menggantung).
+- Grep kata terlarang atas seluruh pohon di luar `node_modules`/`dist`:
+  **NIHIL** di luar baris yang mendokumentasikan pola grep itu sendiri
+  di `WORKLOG.md`/`FOLLOWUP-REPORT.md`.
+- Pindai secret (private key / token pola umum) atas pohon: NIHIL.
+- `npm pack --dry-run`: 537 berkas, 450,3 kB (hanya dist + LICENSE +
+  NOTICE + README.md + package.json) — bersih, tanpa berkas
+  sampah/evidence/tes.
+- Verifikasi pra-fix: setiap tes regresi dibuktikan GAGAL tanpa fix
+  oleh worker pemiliknya (revert sementara per berkas, lalu pulihkan).
+- Tidak ada publish, push, remote, koneksi sungguhan, atau perubahan
+  nama/versi selama sesi ini.
+
+## Sesi Follow-up 2 (28 November 2026, ~23:03 WIB)
+
+Perintah parent: dua sisa yang sudah parent-verifikasi pasca Massive
+Update + satu keputusan kecil. Baseline masuk: Massive Update selesai,
+suite 399/399. Satu agen, tanpa subagen.
+
+### Item 1 — HB-528 ADDENDUM run-1445: mint pre-key tanpa serialisasi
+
+Temuan: `ownPreKeyBundle` (L496-549), `generatePreKeys` (L460-480),
+`generateSignedPreKey` (L482-493) di
+`src/signal/engine-provider.ts` melakukan load-modify-save atas state
+store bersama TANPA `serializeOp`, padahal setiap method
+load-modify-save lain di kelas yang sama memakainya dan komentar
+`serializeOp` (L300-308) menjanjikan persis perlindungan itu.
+Dibuktikan probe run-1445 (P1+P2+P3): dua `ownPreKeyBundle`
+konkuren → signed keyId sama (2=2) dengan pubkey berbeda, one-time
+id [31..35] bertabrakan 5/5, bundle pecundang → `FAILED:
+signal/decrypt-failed` di peer.
+
+Fix: ketiga entry point minting kini berjalan di dalam rantai
+`'prekeys'` yang sama (method publik = wrapper validasi +
+`serializeOp`, body pindah ke `*Locked` mengikuti pola kelas:
+`processPeerBundleLocked`, `encryptForPeerLocked`, dst.).
+`ownPreKeyBundleLocked` memanggil `createPreKeysRaw` langsung, BUKAN
+`generatePreKeys` publik — body itu sudah berada di dalam rantai
+`'prekeys'`, dan masuk ulang ke rantai yang sama akan menunggu
+dirinya sendiri selamanya (deadlock). Komentar `opChains`
+diperbarui: pre-key minting kini disebut sebagai anggota ketiga yang
+dilindungi. `runPreKeyPass` sisi-klien TIDAK disentuh (sudah
+diperbaiki, client.ts:845-846) — faset ini provider-level dan
+bertahan untuk host SignalProvider langsung.
+
+Tes regresi: `test/followup2-signal.test.mjs` (3 tes, pola probe
+run-1445 P1/P2/P3): rotasi konkuren → keyId [2,3] + one-time
+[31..35]/[36..40] + store memegang material kedua; non-rotasi
+konkuren → id disjoint; kedua bundle konkuren terdekripsi ujung-ke-
+ujung (peer kedua di-seed dengan identitas peer pertama, seperti
+probe -p3, karena TOFU menolak identitas baru untuk peer id yang
+sama). **Dibuktikan GAGAL pra-fix**: revert sementara ketiga
+pembungkusan → build hijau, ketiga tes gagal (tabrakan [31..35] vs
+[31..35], keyId 31=31); fix dipulihkan byte-identik dari cadangan,
+3/3 hijau lagi.
+
+Probe run-1445 dijalankan ulang terhadap build hasil fix — **FLIP**:
+P1 `id1=2 id2=3 sameId=false`, one-time [31..35]/[36..40],
+`collidingIdsWithDifferentKeys=0/5`, verdict `no-collision`; P2
+idem `no-collision`; P3 (berkas `-p3`): kontrol sekuensial
+DECRYPTED, `loser otk=31 winner otk=32`,
+`P3 loser-bundle decrypt: DECRYPTED:hello loser` (pra-fix FAILED),
+`P3 winner-bundle decrypt: DECRYPTED:hello winner`, store
+`has31=false` sesudah percobaan pecundang (kunci terpakai, benar).
+Catatan jujur: string verdict probe P3 tetap `inconclusive` — rumus
+verdict-nya mendeteksi pola BUG (`loser FAILED + winner DECRYPTED`);
+pasca-fix pecundang DECRYPTED, jadi labelnya tidak berlaku lagi,
+tetapi baris-baris hasilnya membuktikan flip. (P3 di dalam berkas
+`t1445-probe.mjs` — tanpa seed identitas — gagal di sisi winner
+karena TOFU, cacat rig probe itu sendiri; itulah alasan berkas `-p3`
+ada.)
+
+### Item 2 — modernisasi probe t1443 (HB-526 addendum)
+
+Parent menjalankan ulang keempat probe yang ditunda: t1440, t1442,
+t1444 FLIP; t1443 tidak — tetapi parent memverifikasi langsung fix-
+nya benar untuk komposisi nyata (`sendDistributionToMember` menunggu
+`sendStanza` di dalam loop retry berbatas; `ensureGroupDistribution`
+menandai delivered hanya sesudah resolve; klien nyata memasang
+`sendNodeTracked`, client.ts:449). Probe lama gagal flip karena
+FakePort-nya TIDAK punya `sendNodeTracked`, sehingga `sendStanza`
+jatuh ke `sendNode` tanpa pelacakan dan mode hilang-diam-diam lama
+terproduksi ulang.
+
+Pekerjaan: `t1443-probe.mjs` ditulis ulang — FakePort kini
+menawarkan `sendNodeTracked` yang menolak dengan SessionError
+`session/send-failed` saat frame di-drop (cermin persis FakePort
+tes tree + error yang dimunculkan klien nyata pada kegagalan tulis
+socket async), dengan penghitung `droppedTracked`. T1/T2 ditulis
+ulang ke bentuk flip: T1 `send()` menolak `session/send-failed`,
+9 percobaan terlacak gagal (3 distribusi × 3 percobaan kirim),
+dead-letter=1, 0 stanza grup, B tidak menerima apa-apa; T2 kirim
+kedua memasok ulang distribusi (1 stanza) dan B mendekripsi pesan
+grup. Probe berjalan: **T0 OK, T1 FLIPPED, T2 FLIPPED**, exit 0.
+
+Tes regresi di tree TIDAK perlu ditambah — sudah ada dan sudah
+mengunci perilaku persis ini sejak Massive Update:
+`test/massive-hb533-addendum.test.mjs:451` ("a dropped distribution
+fails loudly and is re-supplied on the next send", FakePort terlacak
++ `droppedTracked === 9` + dead-letter + pasok-ulang). Duplikasi
+tes yang sama akan menambah beban suite tanpa menambah perlindungan.
+Semantik fallback tanpa-pelacakan (`sendStanza` → `sendNode` bila
+port tidak menawarkan tracked send) TIDAK diubah: itu degradasi
+terdokumentasi di client.ts:449-458 untuk transport tanpa
+`sendTracked`, dan mengubahnya di luar cakupan perintah ini.
+
+### Item 3 — K-A: keputusan pengkabelan hook eviksi (bukan kode baru)
+
+`InMemorySignalStoreOptions.onEvict` + `evictionCounts()` ada sejak
+Massive Update, tetapi tidak ada pemanggil in-tree yang memasang
+hook; konstruksi default di engine-provider.ts:315 (`new
+EngineSignalProvider()` → store dibuat di dalam provider) tanpa
+opsi. Keputusan sesi ini: **pengkabelan host-only adalah panggilan
+yang benar — tidak ada default sink yang dipasang di klien.**
+Alasan, satu per satu:
+
+- Hook itu dirancang sebagai seam host (komentar di memory-store.ts:
+  "a host that needs to know ... registers here"). Host yang
+  membangun store-nya sendiri memasang `onEvict` — misalnya
+  meneruskan ke BlackBox miliknya — dan menyerahkannya ke provider.
+  Jalur default tetap terhitung via `evictionCounts()` (polling),
+  dan observabilitas + pemulihan pasca-eviksi sudah dibuktikan tes
+  Massive Update (`test/massive-hb533-addendum.test.mjs`:
+  eviksi dilaporkan `{ kind, key }`, sesi tereviksi gagal terstruktur,
+  bundle segar membangun ulang).
+- Klien tidak punya sink diagnostik yang cocok. `ClientEventMap`
+  (client.ts:50) hanya berisi lifecycle koneksi/pairing/creds/
+  prewarm — tidak ada event store-internal; menambah event publik
+  baru hanya untuk diagnostik internal adalah pelebaran permukaan
+  API tanpa peminta. BlackBox adalah host-attached
+  (`attachClientEvents` menerima bus dari host); klien sendiri tidak
+  pernah membuat BlackBox.
+- Store adalah milik provider, bukan klien: agar klien memasang
+  hook, ia harus membangun store lalu menyerahkannya ke provider —
+  itu merusak batas komposisi host (host boleh membawa store-nya
+  sendiri; klien tidak boleh mengasumsikan store default).
+
+Jejak yang ditinggalkan: komentar di konstruktor
+`EngineSignalProvider` (mengapa default tanpa hook + cara host
+memasangnya) + seksi ini + FOLLOWUP2-REPORT.md. Tidak ada perubahan
+perilaku.
+
+### Hasil verifikasi akhir sesi Follow-up 2
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **402/402 tes runtime lulus** (baseline 399 + **3 tes
+  baru** `test/followup2-signal.test.mjs`) + cek resolusi tipe
+  konsumen lulus. Suite berjalan sampai selesai di bawah timeout
+  (durasi tes runtime ±34 dtk; total perintah ±103 dtk).
+- Grep kata terlarang (`baileys|itsliaaa|ourin|whiskeysockets|zapo|
+  whatsmeow`, segala kapitalisasi) atas seluruh pohon di luar
+  `node_modules`/`dist`: **NIHIL** di luar baris yang
+  mendokumentasikan pola grep itu sendiri di `WORKLOG.md` /
+  `FOLLOWUP-REPORT.md` / `MASSIVE-UPDATE-REPORT.md` /
+  `FOLLOWUP2-REPORT.md`.
+- Probe t1445 P1/P2/P3: FLIP (di atas). Probe t1443 termodernisasi:
+  FLIP (T0 OK, T1/T2 FLIPPED, exit 0).
+- Verifikasi pra-fix: 3 tes baru dibuktikan GAGAL tanpa fix (revert
+  sementara, lalu dipulihkan byte-identik).
+- Tidak ada publish, push, remote, koneksi WhatsApp sungguhan,
+  perubahan nama/codename, atau kenaikan versi selama sesi ini
+  (tetap `aunucore-v3` / `0.0.0-local.0`). Pohon 2.x tidak disentuh;
+  heartbeat ledger tidak disentuh.
+
+## Sesi Follow-up 3 — fix-all + audit rich message (29 November 2026, ~00:30–01:10 WIB)
+
+Perintah Aunu (29 Nov 2026 00:25 WIB): "Fix dulu semua baru publish
+nanti" + "Dan pastikan rich message aman". Deadline keras 05:30 WIB
+(job publish 05:30 mensyaratkan laporan ini + keempat item inti
+selesai + probe flip + suite > 402). Lokal saja; tanpa publish/push/
+remote/koneksi WhatsApp sungguhan; nama + versi tidak berubah
+(`aunucore-v3` / `0.0.0-local.0`). Pohon 2.x tidak disentuh; ledger
+heartbeat tidak disentuh; cron/job publish tidak disentuh.
+
+### Item 1 — HB-540 (MEDIUM): pesan grup pertama hilang saat tiba berurutan rapat setelah distribusi sender-key — FIXED
+
+Akar: dispatcher stanza memanggil `handleIncoming` fire-and-forget
+tanpa serialisasi terima; dekripsi grup memuat state sender-key
+sebelum commit `processGroupDistribution` dari stanza distribusi
+tepat di depannya mendarat → `signal/no-sender-key` → pesan hilang
+tanpa receipt, tanpa pemulihan (v3 tidak mengirim retry receipt atas
+decrypt failure).
+
+Fix (`src/services/messages.ts`): antrean terima per-pengirim.
+`enqueueReceive` membungkus handler `onNode('message')` di
+`start()`; kunci antrean adalah peer id PENGIRIM
+(`peerIdFromJid(sender)`, bukan chatId) — distribusi tiba di chat
+1:1 pengirim sementara ciphertext grup tiba di chat grup, jadi hanya
+kunci pengirim yang menyerikan keduanya. Kunci dikanonikalisasi
+melalui `identity.pnFor` bila bentuk alamat lain sudah tertaut.
+Rantai promise per kunci, entri dihapus saat mengering; watchdog
+berbatas `lockTimeoutMs` memakai event `messages.lock-watchdog`
+yang sama dengan send lock — saat timeout stanza tetap diproses
+(wait dibatalkan, holder tidak pernah dibunuh, tidak ada pesan yang
+dibuang karena antrean macet). Anggaran 1.000 antrean
+(`MAX_RECEIVE_QUEUES`): pengirim baru di luar anggaran berbagi satu
+rantai overflow (serialisasi mengasar, tidak hilang). `dispose()`
+mengosongkan antrean; tugas yang sudah antre tapi belum jalan
+melewatkan `handleIncoming` bila service sudah di-dispose. Handler
+retry-receipt tetap tidak diantrekan.
+
+Tes: `test/followup3-messages.test.mjs` (2 tes) — 10/10 trial
+back-to-back distribusi + ciphertext grup → upsert grup; plus tes
+drop-saat-dispose. Probe t1449: **FLIP** — P1 LOST-GROUP 0/10 (dari
+10/10), P2 kontrol 2/2. Verifikasi pra-fix: kedua tes GAGAL tanpa
+fix (trial timeout menunggu upsert ke-2; tes dispose gagal karena
+stanza tetap diproses).
+
+### Item 2 — HB-538 (LOW): loop failover `uploadMedia` tak berbatas saat refresh mengembalikan hostname baru — FIXED
+
+Akar: `catch` mengganti `hostnames` dengan daftar segar setiap
+kegagalan, jadi `for(;;)` selalu menemukan host yang belum dicoba
+(parent: 2.609 percobaan + 2.609 query media_conn dalam 3 dtk, masih
+pending).
+
+Fix (`src/services/media.ts`): anggaran percobaan keras
+`MAX_UPLOAD_ATTEMPTS = 8` per panggilan `uploadMedia` — loop
+berhenti saat anggaran habis meski setiap refresh mengiklankan host
+baru; refresh dilewati bila anggaran sudah habis (tidak ada lagi
+round-trip iq yang sia-sia). Daftar host awal tetap dipakai apa
+adanya; perilaku daftar stabil dan kode error tidak berubah
+(`service/upload-failed` setelah semua host gagal / anggaran habis).
+
+Tes: `test/followup3-media.test.mjs` (2 tes) — host berotasi
+menetap di `service/upload-failed` setelah tepat 8 percobaan / 8
+query; kontrol 2 host tetap menetap setelah tepat 2 percobaan.
+Probe t1447: **FLIP** — P1 menetap `["rejected",
+"service/upload-failed"]`, 8 percobaan / 8 query (label probe
+"NOT-PROVEN" = perilaku tak-berbatas sudah hilang); P2 CONTROL-OK.
+Verifikasi pra-fix: tes host-berotasi tidak pernah menetap
+("Promise resolution is still pending", dimatikan pada ~25 dtk).
+
+### Item 3 — HB-539 (LOW): `requireKeys` tidak memeriksa panjang kunci cipher app-state — FIXED
+
+Akar: `valueEncryptionKey` 16/24 byte lolos cek `instanceof` +
+non-empty, lalu `createCipheriv('aes-256-cbc', …)` melempar raw
+`RangeError ERR_CRYPTO_INVALID_KEYLEN` (bukan KernelError).
+
+Fix (`src/services/appstate.ts`): `requireKeys` menolak
+`valueEncryptionKey` yang panjangnya ≠ 32 dengan
+`service/requires-app-state-keys` sebelum mencapai cipher. Kunci
+MAC tetap tidak dibatasi panjang (HMAC menerima panjang berapa
+pun); hanya kunci cipher yang di-gate keras. Tidak ada jalur
+decipher `valueEncryptionKey` lain di berkas ini (satu-satunya
+pemakai adalah `aesEncryptPrefixed`).
+
+Tes: `test/followup3-appstate.test.mjs` (5 tes) — 16/24/48 byte
+ditolak terstruktur; 32 byte OK; MAC 16 byte tetap OK. Probe
+t1448: **FLIP** — T2/T3 kini KernelError
+`service/requires-app-state-keys`; T1/T4/T5 tidak berubah.
+Verifikasi pra-fix: 3 tes gagal dengan raw `RangeError: Invalid
+key length`.
+
+### Item 4 — Audit keamanan rich message ("pastikan rich message aman") — SELESAI, 2 kelas cacat diperbaiki
+
+Permukaan yang diaudit (dari `spec/content-catalog.md` + kode):
+`interactive` (termasuk varian carousel, field 7),
+`a2ui` (field 45), `buttons` (field 42), `list` (field 36),
+`product` (field 30), `aiRichResponse` (field 97), balasan
+`buttonReply` (field 29) dan `listReply` (field 39), plus modifier
+lintas bentuk viewOnce (field 37/55/59), aiLabel, dan
+secureMetaServiceLabel. Dua probe malformed-input terhadap dist
+(`/tmp/rich-audit-probe.mjs`, `/tmp/rich-audit-probe2.mjs`):
+encode salah-tipe / nested-hilang / oversized per tipe, parse
+byte-terpotong / salah-tipe / nesting-dalam per arah, relay
+round-trip per tipe.
+
+Cacat terbukti #1 — rekursi nesting konten tanpa batas
+(`src/services/message-proto.ts`): forward berantai, quoted stub
+berantai, wrapper viewOnce, wrapper limitSharing (field 99),
+carousel bersarang, dan stub quoted di wire — semuanya melempar raw
+`RangeError: Maximum call stack size exceeded` pada kedalaman
+1000–20000 (encode) / 2000–20000 (parse), termasuk input siklik
+dari host. Fix: cap `MAX_CONTENT_DEPTH = 32` (cermin pola codec
+`MAX_NODE_DEPTH` / `depth-exceeded`) yang di-thread melalui
+`buildMessageProto` → `encodeShape` → `buildContextInfo`/
+`encodeInteractive` dan `parseMessageProto` → `parseCore` →
+`parseContextInfo`/`parseInteractive`; pelanggaran gagal dengan
+`content/depth-exceeded` (KernelError). Nesting sah hanya segelintir
+level; 32 memberi headroom besar dengan margin jauh dari batas
+stack (overflow encode mulai ~1000, parse ~2000).
+
+Cacat terbukti #2 — silent drop di `encodeInteractive`: field
+`buttons` berupa string, `headerTitle`/`bodyText` berupa angka,
+dan array `buttons`/`cards` kosong dikodekan seolah field itu tidak
+ada (pesan terkirim berbeda dari yang diminta host, tanpa error).
+Fix: field yang hadir tapi salah bentuk / array kosong kini gagal
+dengan `content/invalid-interactive` — aturan yang sama dengan
+encoder legacy `buttons`/`list`. Parse juga tidak lagi menghasilkan
+`cards: []` kosong (carousel tanpa kartu tidak membawa field cards),
+supaya relay pesan wire malformed itu tidak tersandung aturan baru.
+
+Terbukti aman (tidak diubah): semua input salah-tipe / nested-hilang
+lainnya gagal terstruktur (`content/invalid-*`); semua byte
+terpotong/salah-bentuk gagal terstruktur (`session/bad-protobuf`,
+`content/empty-message`, `content/unknown-shape`); array oversized
+host (100k tombol / 100k vote / 10k seksi) linear tanpa crash —
+tidak ada batas spec untuk jumlah host, jadi tidak dibuat-buat;
+relay: paritas generate↔relay 9/9 tipe (secret dipertahankan,
+penggantian secret bekerja), tidak ada injeksi default (produk
+tanpa owner tetap tanpa owner; interactive tanpa footer tetap tanpa
+footer); `messageSecret` salah panjang tetap ditolak; label aman
+tetap memaksa biz+secret.
+
+Tes: `test/followup3-content.test.mjs` (20 tes) — batas 32/33
+encode+parse, siklik, silent-drop, kontrol. Probe audit ulang:
+P25/P27/P28/P29/P30 kini `KERNEL content/depth-exceeded`; relay
+R0–R13 tidak berubah. Verifikasi pra-fix: 15/20 tes gagal (5 yang
+lulus adalah kontrol batas 32/10).
+
+### Item 5 — HB-541 (LOW, bonus run-1450): cabang rotasi retry-receipt grup mencatat pengiriman sebelum terkirim — FIXED
+
+Akar: `handleGroupRetryReceipt` (`src/services/messages.ts`)
+menimpa `distributionDelivered` dengan `{ keyId: BARU, members:
+[requester] }` SEBELUM `sendDistributionToMember` berjalan. Bila
+pengiriman gagal, catatan palsu mengklaim requester memegang chain
+baru, sehingga group send berikutnya melewatinya namun tetap resolve
+— kegagalan keras `messages/no-session` tersamarkan menjadi
+non-delivery diam-diam.
+
+Fix: `set` dipindah ke SETELAH `sendDistributionToMember` resolve
+(pola add-after-success yang sama dengan `ensureGroupDistribution` /
+HB-526 addendum). Bila gagal, catatan lama tetap jujur dan group
+send berikutnya mencoba distribusi lalu gagal keras + dead-letter.
+
+Tes: `test/followup3-retry.test.mjs` (2 tes, bentuk probe t1450) —
+gagal-rotasi → group send berikutnya melempar `messages/no-session`
++ dead-letter; sukses-rotasi → catatan diperbarui, send berikutnya
+tidak mendistribusi ulang. Probe t1450: **FLIP** — P1 kini
+melempar `KernelError: messages/no-session` pada group send ke-2
+(probe P1 meng-assert perilaku buggy, jadi throw itu sendiri adalah
+flip-nya; perilaku kontrol P2 tidak berubah). Verifikasi pra-fix:
+tes pertama gagal (send resolve, bukan throw).
+
+### Item 6 — HB-542 (LOW, bonus run-1451): `connectTimeoutMs` / `keepAliveMs` tak diklem ke rentang timer 32-bit — FIXED
+
+Akar: nilai > 2.147.483.647 ms meluap di timer Node menjadi ~1ms:
+handshake client abort dalam ~11ms (bukan ~34 hari) dan keepAlive
+WsTransport menjadi ping storm (~533 ping dalam 600ms).
+`sanitizePositiveMs` (client) dan `positiveMsOr` (WsTransport)
+hanya memeriksa finite + >0; `startKeepAlive` memakai
+`keepAliveMs` mentah.
+
+Fix: klem ke `MAX_TIMER_MS` di batas sanitasi — `sanitizePositiveMs`
+di `src/client/client.ts` (menutup `connectTimeoutMs` client;
+jalur keepAlive client sudah aman karena diklem lagi ke 1 jam),
+`positiveMsOr` + `startKeepAlive` di
+`src/kernel/transport/ws-transport.ts` (menutup `connectTimeoutMs`
+dan `keepAliveMs` WsTransport). Mengikuti pola
+`sanitizeRotationMs`/`sanitizePrewarmDelayMs` yang sudah ada.
+
+Tes: `test/followup3-timers.test.mjs` (5 tes, bentuk probe t1451)
+— 3e9 masih pending setelah 500ms (client + transport), 0 ping
+dalam 600ms; kontrol 300ms / 100ms tidak berubah. Probe t1451:
+**FLIP** — pasca-fix probe tidak mencetak apa pun dalam 20 dtk
+(P1 menunggu timeout yang sudah diklem ~24,8 hari; probe aslinya
+tidak punya jendela observasi, jadi tidak bisa selesai pasca-fix —
+bukti flip-nya adalah tes regresi + run berbatas ini, bukan run
+probe sampai selesai). Pra-fix (parent): P1 11,0ms, P3 12,3ms, P5
+533 ping. Verifikasi pra-fix: 3/5 tes gagal (2 kontrol lulus).
+
+Pengamatan yang TIDAK diperbaiki (di luar cakupan brief, dicatat
+untuk antrean): `ReconnectTimer` di `src/kernel/transport/
+transport.ts` memakai `sanitizePositiveMs` sendiri untuk
+`baseMs`/`maxMs` tanpa klem `MAX_TIMER_MS` — backoff dengan cap
+sangat besar bisa meluap dengan cara yang sama. Belum dibuktikan
+dengan probe; jangan diperbaiki tanpa adjudikasi.
+
+### Item 7 — HB-528 addendum facet 2 (LOW-MEDIUM, bonus run-1452): `ownPreKeyBundle` mencetak ulang id one-time yang sudah terpakai — FIXED
+
+Akar: `ownPreKeyBundleLocked` (`src/signal/engine-provider.ts`)
+mengalokasikan batch berikutnya dari `max(store.preKeyIds()) +
+1`, tanpa high-water mark dan tanpa validasi rentang. Engine
+menghapus one-time pre-key setelah dekripsi pkmsg berhasil,
+sehingga max tersimpan MENYUSUT: bundle berikutnya mencetak ulang
+id max yang terpakai dengan material BERBEDA sementara bundle lama
+(pubkey lama untuk id itu) masih terbit — peer yang membangun sesi
+dari bundle basi mengenkripsi ke private key yang sudah tidak ada
+di store → `signal/decrypt-failed`, inisiasi sesi mati. Faset
+kedua: tanpa guard `startId + oneTimeCount - 1 <= MAX_KEY_ID`,
+setelah mencetak id 2147483647 bundle berikutnya mencetak id
+2147483648 — di luar rentang, ditolak validasi bundle provider
+sendiri. Berbeda dari faset run-1445 (konkurensi, sudah diperbaiki
+serializeOp) — ini sekuensial + digerakkan konsumsi engine.
+
+Fix: high-water mark `oneTimePreKeyHighWater` di provider, hanya
+naik. `createPreKeysRaw` (jalur mint bersama ketiga entry point:
+bootstrap, `generatePreKeys`, `ownPreKeyBundle`) memajukannya
+melewati tiap batch yang berhasil dicetak; `ownPreKeyBundleLocked`
+juga menyerap max tersimpan yang teramati (menutup store hasil
+restore yang tidak pernah dicetak lewat instance ini), lalu
+mengalokasikan dari `mark + 1` dengan guard rentang yang sama
+dengan `generatePreKeys` (`signal/invalid-argument` bila meluap).
+Jalur bahagia tidak berubah: tanpa konsumsi, id batch berikutnya
+sama seperti sebelumnya (store max yang menggerakkan).
+
+Tes: `test/followup3-prekeys.test.mjs` (4 tes, bentuk probe t1452)
+— max terpakai tidak dicetak ulang (36..40), id dari
+`generatePreKeys` publik tercakup mark yang sama, kontrol id-31
+tetap mendekripsi, mint melewati MAX gagal terstruktur dan provider
+tetap bisa dipakai. Probe t1452: **FLIP** — P1 `no-reuse` (dari
+HWM-REUSE-PROVEN); P3 melempar `signal/invalid-argument` (dari
+OVERFLOW-ID-MINTED). P2 (peer C memakai bundle basi id-35) tetap
+gagal `signal/decrypt-failed` — itu inheren: kunci yang terpakai
+sudah hilang dari store dan tidak ada fix yang bisa menghidupkannya
+kembali; yang diperbaiki adalah tidak ada bundle segar yang
+menerbitkan ulang id terpakai itu. Verifikasi pra-fix: 3/4 tes
+gagal (kontrol lulus).
+
+### Hasil verifikasi akhir sesi Follow-up 3
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **442/442 tes runtime lulus** (baseline 402 + **40
+  tes baru**: appstate 5, media 2, messages 2, retry 2, content 20,
+  timers 5, prekeys 4) + cek resolusi tipe konsumen lulus. Suite
+  berjalan sampai selesai (durasi tes runtime ±24 dtk).
+- Grep kata terlarang (`baileys|itsliaaa|ourin|whiskeysockets|zapo|
+  whatsmeow`, segala kapitalisasi) atas seluruh pohon di luar
+  `node_modules`/`dist`: **NIHIL** di luar baris yang
+  mendokumentasikan pola grep itu sendiri di `WORKLOG.md` /
+  `FOLLOWUP-REPORT.md` / `MASSIVE-UPDATE-REPORT.md` /
+  `FOLLOWUP2-REPORT.md` / `FOLLOWUP3-REPORT.md`.
+- Probe: t1447 FLIP, t1448 FLIP, t1449 FLIP (0/10), t1450 FLIP
+  (throw `messages/no-session`), t1451 FLIP (tidak ada penolakan
+  cepat dalam 20 dtk + tes regresi 5/5), t1452 FLIP (P1 no-reuse,
+  P3 structured throw; P2 tetap gagal karena kunci terpakai memang
+  hilang — inheren, bukan regresi), audit rich probe FLIP
+  (P25/P27–P30 → `content/depth-exceeded`, relay tidak berubah).
+- Setiap tes regresi dibuktikan GAGAL tanpa fix-nya (revert
+  sementara per berkas → jalankan → pulihkan byte-identik).
+- Tidak ada publish, push, remote, koneksi WhatsApp sungguhan,
+  perubahan nama/codename, atau kenaikan versi selama sesi ini
+  (tetap `aunucore-v3` / `0.0.0-local.0`). Pohon 2.x tidak disentuh;
+  heartbeat ledger tidak disentuh; cron/job publish tidak disentuh.
+
+## Sesi Fix-All 3.0.1 — seluruh antrean heartbeat run-1453 s/d 1476 (29 November 2026, ~09:57–10:35 WIB)
+
+Order Aunu: perbaiki SEMUA antrean temuan v3 terverifikasi parent
+untuk rilis 3.0.1. Pelaksana: koordinator + 11 worker paralel per
+kelompok file (messages/transport, signal, migrasi, media,
+notifications, client/pairing, services, rich, meta-ai, msgedit,
+payment). Laporan lengkap per item:
+`FIXALL-301-REPORT.md` di root pohon ini.
+
+Hasil: **32 item — 28 FIXED/IMPLEMENTED penuh, 3 PARSIAL
+terdokumentasi, 1 faset DEFERRED terbukti konflik.**
+
+- Bug FIXED (25): HB-543, HB-544, HB-545, HB-546, HB-547, HB-548,
+  HB-549 + faset 2, HB-550, HB-551, HB-552, HB-553, HB-554, HB-555,
+  HB-556, HB-557, HB-558, HB-559, HB-560, HB-561, HB-562, HB-563,
+  HB-564, HB-565, HB-566, HB-530 addendum faset 2.
+- Delta: D-1457-A IMPLEMENTED (+ wiring event `messages.meta-ai`;
+  batas jujur tercatat), D-1475-A IMPLEMENTED (modul mandiri),
+  D-1475-B IMPLEMENTED, D-1456-A PARSIAL (teks + edit flow jadi;
+  11 keluarga primitif DEFERRED — tidak ada shape sub-pesan tercatat
+  di spec, divalidasi + dilaporkan di daftar `deferred`),
+  D-1475-C IMPLEMENTED via carrier interaktif (shape proto payment
+  native DEFERRED per-shape — tidak ada field yang dikarang; daftar
+  nilai enum rancangan sendiri, menunggu adjudikasi parent).
+- Observasi: O-1472-A FIXED (`client.switchPairingChannel`);
+  O-1470-A PARSIAL — penghitung kegagalan dekripsi beruntun + event
+  `messages.decrypt-failure-escalation` jadi; faset retry-receipt
+  saat gagal dekripsi DEFERRED karena konflik tes ter-pin
+  `messages.test.mjs` + spec §3 (receipt hanya sesudah commit) dan
+  kontrak SignalProvider tanpa primitif rebuild sesi.
+- Keputusan tercatat: `w:g2` dipertahankan sebagai alias notifikasi
+  grup (HB-565; `w:gp2` yang wajib jalan); cabang `w:chat`
+  dipertahankan defensif dengan komentar jujur (O-1474-A);
+  `createGroup` gagal keras terstruktur alih-alih batching (HB-543);
+  kunci cap retry grup per-requester (HB-555); penghitungan drop
+  pairing ditaruh di mesin, bukan edge `attempt-failed` (HB-563).
+- Penutup koordinator: lima modul baru diekspor dari
+  `src/services/index.ts`; dua baris konstanta fakta-wire baru di
+  `spec/protocol-strings-audit.md` (info HKDF pesan bot + label edit
+  pesan).
+
+### Hasil verifikasi akhir sesi Fix-All 3.0.1
+
+- `npm run build` — 0 error (ESM + CJS + .d.cts).
+- `npm test` — **563/563 tes runtime lulus** (baseline 442 + **121
+  tes baru**: fixall301-messages 13, fixall301-signal 7,
+  fixall301-migration 7, fixall301-media 18, fixall301-notifications
+  7, fixall301-client 13, fixall301-services 10, fixall301-rich 14,
+  fixall301-metaai 9, fixall301-msgedit 11, fixall301-payment 12)
+  + cek resolusi tipe konsumen lulus. Catatan flake: 1 dari 6 run
+  terisolasi subset fixall301 menunjukkan 1 kegagalan tunggal tak
+  teridentifikasi (5 run lain 121/121, suite penuh 563/563) —
+  konsisten flake timing beban paralel; dicatat jujur di
+  `FIXALL-301-REPORT.md`, tidak dihapus.
+- Grep kata terlarang (nama pihak ketiga, batas kata, segala
+  kapitalisasi) atas `src/` + `test/` + `spec/`: **NIHIL** di luar
+  baris yang mendokumentasikan pola grep itu sendiri di berkas
+  laporan/WORKLOG.
+- Setiap tes regresi dibuktikan GAGAL tanpa fix-nya (tes ditulis
+  dulu terhadap tree original oleh tiap worker; kegagalan tercatat
+  per item di `FIXALL-301-REPORT.md`).
+- Tidak ada publish, push, remote, koneksi WhatsApp sungguhan,
+  perubahan nama/codename, atau kenaikan versi selama sesi ini
+  (tetap `aunucore-v3` / `0.0.0-local.0`). Pohon 2.x tidak disentuh;
+  heartbeat ledger tidak disentuh.
+- Hutang yang tetap tercatat (tidak disentuh sesi ini): O-1472-B,
+  direct-chat theme, issuerSerial, bentuk iq bundle HB-528,
+  app-state keys di creds v3, LT-hash byte-compat, 11 keluarga
+  primitif rich, shape payment native, wiring terima D-1475-A,
+  O-1470-A faset (a). Rincian di `FIXALL-301-REPORT.md`.
+
+## Sesi FIX-ALL POST-3.0.1 (29 November 2026) — semua antrean terbuka + Fase 2 delta fitur
+
+Perintah pemilik 13:01 WIB (batch bug) + perluasan 13:03 WIB (O-1470-A
+faset (a) diimplementasikan atas keputusan pemilik; Fase 2: semua delta
+fitur). Laporan lengkap per item: `FIXALL-POST301-REPORT.md`.
+
+- Fase 1: 59 item antrean (36 nomor mega HB-571..HB-606, 11 faset mega,
+  5 nomor heartbeat HB-567/568/569/570/607, 6 faset heartbeat, wiring
+  D-1475-A) → **58 FIXED, 1 PARTIAL** (D-1475-A: hook jalur terima
+  terpasang; nomor field add-on edit terenkripsi tidak tercatat di
+  parser proto — hutang wire eksplisit di kode, bukan stub senyap).
+  O-1470-A faset (a) FIXED: retry receipt (permintaan kirim-ulang, bukan
+  ack) terbit tepat pada persilangan ambang eskalasi, hanya 1:1, sesudah
+  `resetPeer` (primitif pemulihan baru HB-570); spec
+  send-receive-pipeline §3/§7/§10 diubah dengan alasan tertulis atas
+  wewenang keputusan pemilik; counter + event eskalasi utuh.
+- Tes lama yang diubah Fase 1 (masing-masing dengan alasan di laporan):
+  1 tes ter-pin O-1470-A (keputusan pemilik), 2 hitungan anggaran retry
+  HB-603 (spec §7), 1 tes addendum HB-533 ditulis ulang separuh
+  (MS-001), 1 tes platform-hunt diselaraskan ke peta HB-604
+  (album→buttons).
+- Fase 2: 33 kelas delta → 7 SELESAI/FIXED, 15 PARTIAL, 11 DEFERRED.
+  Aturan kejujuran diterapkan seragam: nama tercatat tanpa bentuk
+  tercatat = permukaan lokal tervalidasi + penolakan/registri DEFERRED
+  terstruktur, tidak ada byte wire karangan (D-1481-D 10 konstruktor
+  dan D-1481-H DEFERRED penuh karena itu). 11 primitif rich D-1456-A
+  tetap DEFERRED — catatan diseksi run-1456 hanya memberi nama/
+  deskripsi, bukan bentuk sub-pesan.
+- Wiring koordinator: ekspor barrel untuk 24 modul layanan baru +
+  auth-state + pairing-code, subpath `./voip`, entri NOTICE driver
+  auth-state, fragmen katalog Fase 2 digabung ke
+  `spec/content-catalog.md`.
+- Gerbang gabungan akhir (dijalankan koordinator): build 0 error;
+  `npm test` **899/899 PASS** (baseline 563 → 697 Fase 1 → 899);
+  `test:types` bersih; sweep nama pihak ketiga NIHIL.
+- Tidak ada publish, bump versi, atau sentuhan repo/npm/salinan
+  publish pada sesi ini.
+
+## Sesi 3.0.6 Batch B — Sticker (3 Desember 2026)
+
+Baseline sebelum batch: `npm test` **1646/1646 PASS** (sesudah Batch A).
+Tiga item celah sticker yang tercatat buildable ditutup:
+
+- **D-1100-A — metadata paket pada EXIF WebP.** Mesin chunk WebP +
+  payload TIFF/JSON yang semula privat di `sound-sticker.ts`
+  digeneralisasi menjadi modul bersama baru `src/services/sticker-exif.ts`:
+  writer + reader dokumen metadata tercatat (`sticker-pack-id`,
+  `sticker-pack-name`, `sticker-pack-publisher`, `emojis`, plus kunci
+  `sound-sha256` yang berbagi payload sama). `sound-sticker.ts` kini
+  memakai mesin bersama itu; perilaku `stampSoundSha256IntoWebP`
+  byte-identik (seluruh tes lamanya hijau tanpa diubah). Sisi terima:
+  `readStickerExifFromWebP` / `readSoundSha256FromWebP` tidak pernah
+  melempar — EXIF absen/rusak/tanpa kunci tercatat terbaca sebagai
+  tidak ada metadata, field bertipe salah dibuang per field. Entri
+  katalog baru + vektor emas `sticker-exif-pack` di
+  `spec/content-catalog.md`.
+- **Helper sticker polos** (`src/services/sticker.ts`):
+  `inspectStickerWebp` memvalidasi kontainer RIFF/WEBP dan mem-probe
+  ukuran canvas (VP8/VP8L/VP8X) + flag animasi (bit VP8X 0x02 / chunk
+  ANIM) dari byte mentah; `buildSticker`/`sendSticker` menstempel
+  metadata paket ke EXIF bila opsi `pack` diberi, mengunggah lewat
+  port suntikan, dan merakit konten lewat encoder bersama dengan
+  width/height/isAnimated hasil probe. Konversi media→sticker tetap
+  di luar cakupan (port host).
+- **D-1076-A — isLottie.** Nomor field ditemukan tercatat pada skema
+  protobuf referensi sumber cross-validation pohon (pesan stiker
+  field 21), jadi faset ini dibangun: `StickerInput.isLottie`,
+  encoder menulis field 21 hanya bila true, parser memunculkannya
+  kembali. Entri katalog Media stiker diperbarui + vektor emas
+  `sticker-lottie`.
+
+Gerbang akhir: build 0 error; `npm test` **1660/1660 PASS** (1646 +
+14 tes baru di `test/fix306-sticker.test.mjs`); `test:types` bersih.
+Tidak ada publish, bump versi, atau sentuhan repo/npm/salinan publish
+pada sesi ini.
+
+## Sesi 3.0.6 Batch C — VOIP signaling parity (3 Desember 2026)
+
+Paritas signaling di atas fakta tercatat — BUKAN VOIP penuh. Stanza
+offer/accept/terminate keluar, protokol wire relay, format frame +
+negosiasi codec, dan implementasi mesin media tetap DEFERRED
+(`voip/deferred-wire-shape`); media plane tetap port suntikan host.
+
+- **Parse transisi diperkaya** (`src/services/calls.ts`):
+  `parseCallEvents` + `callStatusFromNode` — normalisasi status
+  tercatat (`offer_notice`→offer; terminate reason=timeout→timeout;
+  preaccept/transport/relaylatency diteruskan; tag lain→ringing),
+  field chatId/from (fallback call-creator), callerPn, date dari
+  atribut `t`, offline, latencyMs (tiga ejaan atribut), fakta offer
+  (video/grup). Event bus generik `call` di CallsService kini
+  memakai normalisasi yang sama (kunci payload tidak berubah).
+- **ACK stanza `<call>`**: `buildCallAckNode` (kelas `call`, pola
+  ack tercatat pohon) dikirim CallsService pada finally untuk setiap
+  stanza terproses yang membawa from+id. Vektor emas
+  `call-ack-basic`.
+- **Link panggilan**: `CallsService.createCallLink` — stanza
+  `<call to="@call"><link_create media>` (+ varian `<event
+  start_time>`), token dari jawaban, URL dari prefix tercatat
+  (`/voice/` + `/video/`), `buildCallLinkUrl`/`parseCallLink`
+  round-trip. Vektor emas `call-link-create-video-event` +
+  `call-link-create-audio`.
+- **Mesin keadaan panggilan lokal** (`src/services/voip.ts`):
+  korelasi per call-id; fase ringing/accepted/missed/rejected/
+  ended; stempel startedAt/answeredAt/endedAt + durationMs;
+  pewarisan fakta offer (video/grup/callerPn) seperti cache offer
+  tercatat; riwayat transisi per panggilan terbatas 16 + riwayat
+  panggilan berakhir terbatas 100; timer missed-call dimiliki
+  service (dibersihkan saat terminal/eviksi/dispose → 0); event
+  ternormalisasi `call.state` di bus opsional. `TrackedCall`
+  berubah bentuk (fase + stempel + riwayat) — tes phase2-voip dan
+  HB-689 (fix303-domains) disesuaikan.
+- **Wiring facade opt-in**: `registerCallServices(host, port,
+  options)` merakit CallsService + VoipSignalingService ke
+  ServiceHost (pola komposisi pohon); tiap service berlangganan
+  `call` tepat sekali, host menolak registrasi ganda, disposeAll
+  membersihkan langganan + timer.
+- **Pesan panggilan terjadwal dari skema**: field Message 61
+  (ScheduledCallCreationMessage: scheduledTimestampMs 1 int64,
+  callType 2 [VOICE 1/VIDEO 2], title 3) dan 65
+  (ScheduledCallEditMessage: key 1 MessageKey, editType 2
+  [CANCEL 1]) tercatat persis dari skema referensi ke katalog;
+  encode/parse dibangun sebagai kunci konten
+  `scheduledCallCreation`/`scheduledCallEdit` di message-proto
+  dengan vektor emas yang diverifikasi decoder independen.
+  Konstruktor deskriptif `buildScheduledCallMessage` TETAP
+  deferred: kontrak masukannya (edit hanya membawa callId) tidak
+  dapat membentuk MessageKey tercatat — alasannya dicatat di
+  entri katalog konstruktor.
+
+Gerbang akhir: build 0 error; `npm test` **1685/1685 PASS**
+(1660 + 25 tes baru di `test/fix306-voip.test.mjs`); `test:types`
+bersih. Tidak ada publish, bump versi, atau sentuhan repo/npm/
+salinan publish pada sesi ini.
+
+## Sesi 3.0.6 Batch D — unimplemented-buildable + fix HB-737 add. 2 (3 Desember 2026)
+
+Baseline sesi: 1685/1685 (Batch A/B/C sudah mendarat; berkas mereka
+tidak disentuh kecuali messages.ts untuk Item 6 yang memang
+menunjuknya). Semua item dibangun spec-first dari fakta tercatat
+(ledger + spec pohon); yang faktanya tidak cukup dibiarkan deferred
+dan dicatat apa adanya.
+
+- **D-1715-B TERBANGUN — enumerasi kunci resend PDO.** Klasifikasi
+  proto-wall 3.0.5 keliru untuk item ini: tidak ada celah wire, yang
+  tercatat adalah logika lokal murni. `buildPdoResendKeys` baru di
+  `src/services/pdo-resend.ts`: kandidat basis + varian
+  participant-alt + varian remoteJid-alt + varian kedua alt (urutan
+  stabil, duplikat runtuh); arah dihitung dari participant terhadap
+  identitas sendiri (PN+LID, sufiks device diabaikan);
+  `fallbackParticipant` quoted ikut menghitung (delta tercatat);
+  arah tidak pasti menambah kunci arah-berlawanan (basis terbalik +
+  remoteJid-alt terbalik, participant asal). Bentuk alt dari
+  pemanggil atau callback resolver; resolver melempar terdegradasi.
+- **D-1721-A TERBANGUN — repacketize Opus code-3.** `src/services/
+  ogg-opus.ts`: parser Ogg minimal `parseOggOpusPackets` (halaman
+  'OggS', tabel segmen, paket lintas-halaman, preSkip OpusHead) +
+  `repacketizeOggOpusToCode3` dari algoritma tercatat di diff donor:
+  frame code-0 digrup ulang per konfigurasi-sama (bawaan 3,
+  sah 1–48) menjadi paket code-3, granule = preSkip + sampel
+  kumulatif, EOS di halaman terakhir, CRC Ogg dihitung ulang; input
+  bukan code-0 OGG/Opus dikembalikan utuh. SENGAJA belum dihubungkan
+  ke jalur kirim media (media.ts wilayah Batch A) — permukaan lokal
+  murni sesuai brief.
+- **D-1704-C sisi TERIMA TERBANGUN.** Parser `parseChannelStatusNode`
+  sudah ada; yang hilang adalah wiring-nya. `ChannelStatusReceiver`
+  + `buildChannelStatusAckNode` di `src/services/newsletter-status.ts`:
+  berlangganan `<status>` top-level di port; status channel
+  ter-decode → event `newsletter.channel-status` (peta event milik
+  receiver, `ChannelStatusEventMap`); `<status>` bukan status
+  channel → ack bentuk tercatat (`class="status"`) supaya tidak
+  tertelan. Sisi FETCH tetap walled, tidak dibangun.
+- **D-1722-A sisi PARSE TERBANGUN.** `parseGroupNode`
+  (`src/services/groups.ts`): atribut participant `bot_product` →
+  `GroupParticipant.botProduct` hanya untuk 11 nilai tercatat
+  (`GROUP_BOT_PRODUCTS`); node `<encryption_keys>` (pengganti
+  `light_e2ee`) → `GroupMetadata.encryptionKeys`
+  (`group_encryption_key` wajib + `membership_form_key` opsional,
+  `{keyId, keyUpdateTime, key}`); salinan cache menyalin byte kunci
+  (isolasi HB-794). Sisi encode/keluar tetap deferred.
+- **Item 5 — inventaris emitter: TIDAK ADA yang terbangun di luar
+  Item 3.** `unsupported.ts` tidak memuat emitter (keluarga method
+  yang melempar `service/unsupported`). Event terdeklarasi yang tidak
+  pernah di-emit — `chats.lock`, `labels.edit`, `labels.association`,
+  `messaging-history.set`, `messaging-history.status`,
+  `session.watchdog`, `interop` — TIDAK punya trigger internal di
+  pohon (tidak ada layanan label, operasi kunci-chat, pipa
+  history-sync, maupun implementasi watchdog sesi; opsi config
+  `sessionWatchdog` yatim tanpa implementasi). Satu-satunya emitter
+  yang trigger-nya terbukti ada (stanza `<status>` tiba di port +
+  parser sudah ada) adalah sisi terima D-1704-C — dibangun sebagai
+  Item 3. Sisanya dibiarkan, sesuai brief.
+- **FIX HB-737 ADDENDUM 2 (TOCTOU duplikat-id).** Cek duplikat
+  diekstrak menjadi `assertNoConflictingCommittedId` di
+  `src/services/messages.ts`, dipakai `send()` (pra-lock, semantik
+  sama) DAN diulang `sendOnce` di dalam lock sebelum build/kirim —
+  send konkuren id-sama-konten-beda yang lolos cek pra-lock kini
+  bertemu record committed dan ditolak `messages/duplicate-message-id`
+  sebelum frame-nya ada. HB-533 (id sama, konten identik) tetap
+  diizinkan sekuensial maupun konkuren; penolakan di dalam lock
+  dikecualikan dari dead-letter di `sendWithRetry` agar identik
+  observasional dengan penolakan pra-lock. Bukti regresi: tes T1
+  GAGAL saat re-check dinonaktifkan sementara (revert manual),
+  LOLOS sesudah fix dikembalikan.
+
+Gerbang akhir: build 0 error; `npm test` **1707/1707 PASS**
+(1685 + 22 tes baru di `test/fix306-buildable.test.mjs`);
+`test:types` bersih. (Satu kegagalan HB-559 di lari penuh pertama
+terbukti flake di bawah load: standalone 7/7, lari penuh kedua
+bersih.) Katalog diperbarui: entri D-1704-C sisi terima, D-1715-B,
+D-1721-A, D-1722-A di `spec/content-catalog.md`. Tidak ada publish,
+bump versi, atau sentuhan repo/npm/salinan publish pada sesi ini.
+
+## Batch E 3.0.6 — HB-797 + HB-798 (antrean terakhir)
+
+- **FIX HB-797 (factory transport tak-valid + cleanup mengasumsikan
+  anggota).** `src/client/client.ts`: helper `hasTransportShape` +
+  method `buildTransport()` — hasil `transportFactory` divalidasi
+  sebelum deref apa pun; throw non-`KernelError` dan hasil
+  tak-berbentuk menjadi `SessionError` `session/invalid-transport`
+  yang mengalir lewat jalur gagal normal (attempt-failed + budget +
+  reconnect); throw `KernelError` dari factory diteruskan utuh.
+  Permukaan wajib = anggota yang di-deref tanpa guard
+  (`connect`/`send`/`close`/`dispose`/`onData`/`onClose`/`onError`);
+  `sendTracked` tidak diwajibkan (opsional, degradasi HB-526).
+  `cleanupFailedAttempt` dan `end()` men-typeof-check + try/catch
+  `close()`/`dispose()` — cleanup tidak pernah melempar.
+- **FIX HB-798 (tiga await injeksi ReconnectManager tanpa batas).**
+  `src/services/reconnect-manager.ts`: helper `settleWithin()`
+  membatasi await `versionProvider()` (timeout → attempt tanpa
+  versi), factory `connect()` (timeout → outcome gagal biasa), dan
+  `socket.end()` di `endQuietly` (timeout → menyerah diam-diam);
+  `dispose()` selalu kembali. Batas bernama terekspor
+  `RECONNECT_VERSION_TIMEOUT_MS` 10_000 /
+  `RECONNECT_CONNECT_TIMEOUT_MS` 30_000 /
+  `RECONNECT_END_TIMEOUT_MS` 5_000, dapat diatur via opsi
+  `versionTimeoutMs`/`connectTimeoutMs`/`endTimeoutMs` (tak-sah →
+  `runtime/reconnect-invalid-options`).
+
+Gerbang akhir: build 0 error; lint bersih; `npm test`
+**1724/1724 PASS** (1707 + 17 tes baru di
+`test/fix306-client.test.mjs` + `test/fix306-reconnect.test.mjs`);
+`test:types` bersih. Bukti regresi: 12/16 tes gagal terhadap build
+pra-fix, 4 kontrol lolos. Lari penuh pertama pasca-fix sempat gagal
+80 tes rig karena cek bentuk awal mewajibkan `sendTracked`
+(kalibrasi diperbaiki + kontrol ditambahkan; lari ulang bersih).
+Tidak ada publish, bump versi, atau sentuhan repo/npm/salinan
+publish pada sesi ini.
+
+## Batch F 3.0.6 — HB-799 + HB-800 (batch terakhir sebelum rilis)
+
+- **FIX HB-799 (`seedIdentity` tanpa serialisasi terhadap
+  bootstrap).** `src/signal/engine-provider.ts`: `serializeOp`
+  dipecah menjadi `chainOp` (promise hasil mentah rantai) +
+  `serializeOp` (pembungkus timeout, perilaku lama utuh). Badan
+  bootstrap `ensureIdentity` berjalan lewat `chainOp('identity', …)`
+  — memo `identityReady` memegang promise mentah sehingga hanya
+  dibebaskan oleh settlement badan sendiri (HB-577 addendum);
+  tunggu pemanggil tetap dibatasi `withOperationTimeout`.
+  `seedIdentity` menangkap attempt yang sedang berjalan secara
+  sinkron, lalu masuk rantai yang sama (`seedIdentityLocked`):
+  menunggu attempt itu settle (gagal pun seed tetap menulis slot
+  kosong), lalu mengisi hanya slot kosong. Seed tidak lagi hilang
+  diam-diam saat bootstrap gagal, dan seed-vs-bootstrap tidak lagi
+  bisa interleaved menulis dua identitas berbeda (store mismatch
+  persisten `signal/corrupt-signed-pre-key` tertutup).
+- **FIX HB-800 (`generateSignedPreKeyLocked` menyalin record tanpa
+  validasi bentuk).** Helper bersama `assertStoredSignedPreKey`:
+  keyPair (publicKey 33-byte berprefix, privateKey 32 byte) +
+  signature 64 byte wajib berbentuk benar, pelanggaran →
+  `signal/corrupt-signed-pre-key`. Dipakai sebelum copy di
+  `generateSignedPreKeyLocked` dan menggantikan blok validasi
+  inline di `ownPreKeyBundleLocked` (satu titik validasi).
+  Record sehat tetap idempoten (HB-668); jalur engine (C4) utuh.
+
+Gerbang akhir: build 0 error; lint bersih; `npm test`
+**1732/1732 PASS** (1724 + 8 tes baru di
+`test/fix306-signal.test.mjs`); `test:types` bersih. Bukti regresi
+dua arah: terhadap berkas pra-fix tepat 4 tes skenario inti gagal
+(HB-799 A/B, HB-800 C1/C3), 4 kontrol lolos; sesudah fix 8/8
+lolos. Tidak ada publish, bump versi, atau sentuhan repo/npm/
+salinan publish pada sesi ini.
+
+## Batch G 3.0.6 — HB-729 add. 5 (batch terakhir sebelum rilis)
+
+- **FIX HB-729 addendum 5 (`newsletterBatchAction` tidak
+  memvalidasi `action`).** Metode ini memvalidasi `jids` dengan
+  ketat tetapi membiarkan `action` apa pun jatuh lewat switch
+  dispatch tanpa default: action tak-tercatat (`'explode'`,
+  `undefined`, typo `'Follow'`) resolve `{ ok: true }` per channel
+  tanpa satu query pun terkirim — sukses fabrikasi. Fix dua lapis:
+  konstanta `NEWSLETTER_BATCH_ACTIONS` (5 nilai tercatat) +
+  validasi di awal metode → nilai lain throw
+  `service/invalid-request` dengan pesan menyebut action yang
+  diterima; cabang `default:` pada switch dispatch melempar error
+  yang sama sebagai pertahanan berlapis (pola dispatch pohon:
+  payment.ts, message-proto.ts). Perilaku action valid utuh —
+  urutan batch, delay, dan outcome per-channel tidak berubah;
+  kegagalan per-channel tetap `{ ok: false }`, bukan throw.
+
+Gerbang akhir: build 0 error; lint bersih; `npm test`
+**1738/1738 PASS** (1732 + 6 tes baru di
+`test/fix306-newsletter.test.mjs`); `test:types` bersih. Bukti
+regresi dua arah: terhadap build pra-fix tepat 3 tes skenario
+inti gagal (P1/P2/P3 — metode resolve, bukan reject), 3 kontrol
+lolos; sesudah fix 6/6 lolos. Tidak ada publish, bump versi, atau
+sentuhan repo/npm/salinan publish pada sesi ini.

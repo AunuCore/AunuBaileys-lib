@@ -890,6 +890,8 @@ const FILE_FORMAT_VERSION = 1;
 const FILE_LOCK_STALE_MS = 30_000;
 const FILE_LOCK_RETRY_MS = 10;
 const sameStamp = (a, b) => a !== undefined && b !== undefined && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+/** Whether two taken stamps describe different file states: a file present on one side and absent on the other, or two present files whose identity fields differ. */
+const stampsDiffer = (a, b) => (a === null) !== (b === null) || (a !== null && b !== null && !sameStamp(a, b));
 export class SingleFileKeyValueStore {
     path;
     cache;
@@ -973,39 +975,87 @@ export class SingleFileKeyValueStore {
             return this.loading;
         }
         const pending = (async () => {
-            let text;
-            try {
-                text = await readFile(this.path, 'utf8');
-            }
-            catch (error) {
-                if (error.code === 'ENOENT') {
-                    this.cache = new Map();
+            // HB-755 addendum 2: the stamp recorded for the cache
+            // must describe the bytes actually read. The old shape
+            // read the file first and stat-ed it afterwards
+            // (refreshStamp), so a sibling instance's rename landing
+            // between the read and the stat — including during
+            // JSON.parse — stamped the PRE-rename bytes with the
+            // POST-rename stamp. Every later freshness check then
+            // trusted the stale cache, and the addendum-1 write
+            // guard, which compares that same stamp against the
+            // current stat (both post-rename, so it passed), let a
+            // following write clobber the sibling's keys for good.
+            // So the load stats BEFORE and AFTER the read+parse and
+            // re-reads while the two stamps differ: the loop only
+            // repeats while another writer is actively renaming,
+            // the same retry discipline persistWrite uses. A failed
+            // stat on either side keeps the historical fallback
+            // (refreshStamp after the read; an unstat-able file
+            // disables freshness checks rather than failing loads).
+            for (;;) {
+                const before = await this.statStamp();
+                let text;
+                try {
+                    text = await readFile(this.path, 'utf8');
+                }
+                catch (error) {
+                    if (error.code === 'ENOENT') {
+                        const afterMiss = await this.statStamp();
+                        if (afterMiss === undefined) {
+                            this.cache = new Map();
+                            await this.refreshStamp();
+                            return this.cache;
+                        }
+                        if (afterMiss !== null || (before !== undefined && before !== null)) {
+                            // The file existed at one observation and
+                            // was gone at the read (or reappeared after
+                            // vanishing): the observations disagree, so
+                            // read again under a stable one instead of
+                            // stamping an empty cache over real content.
+                            continue;
+                        }
+                        // Absent at both observations: the empty
+                        // cache is current and is stamped as such.
+                        this.cache = new Map();
+                        this.fileStamp = null;
+                        this.stampKnown = true;
+                        return this.cache;
+                    }
+                    throw error;
+                }
+                let parsed;
+                try {
+                    parsed = JSON.parse(text);
+                }
+                catch {
+                    fail('corrupt-file', 'the single-file auth store is not valid JSON', { path: this.path });
+                }
+                if (!isRecord(parsed) || parsed['version'] !== FILE_FORMAT_VERSION || !isRecord(parsed['entries'])) {
+                    fail('corrupt-file', 'the single-file auth store has an unexpected shape or version', { path: this.path });
+                }
+                const root = parsed;
+                const entries = new Map();
+                for (const [entryKey, entryValue] of Object.entries(root['entries'])) {
+                    if (typeof entryValue !== 'string') {
+                        fail('corrupt-file', 'the single-file auth store carries a non-string entry', { path: this.path, key: entryKey });
+                    }
+                    entries.set(entryKey, entryValue);
+                }
+                const after = await this.statStamp();
+                if (before !== undefined && after !== undefined && stampsDiffer(before, after)) {
+                    continue;
+                }
+                this.cache = entries;
+                if (after !== undefined) {
+                    this.fileStamp = after;
+                    this.stampKnown = true;
+                }
+                else {
                     await this.refreshStamp();
-                    return this.cache;
                 }
-                throw error;
+                return entries;
             }
-            let parsed;
-            try {
-                parsed = JSON.parse(text);
-            }
-            catch {
-                fail('corrupt-file', 'the single-file auth store is not valid JSON', { path: this.path });
-            }
-            if (!isRecord(parsed) || parsed['version'] !== FILE_FORMAT_VERSION || !isRecord(parsed['entries'])) {
-                fail('corrupt-file', 'the single-file auth store has an unexpected shape or version', { path: this.path });
-            }
-            const root = parsed;
-            const entries = new Map();
-            for (const [entryKey, entryValue] of Object.entries(root['entries'])) {
-                if (typeof entryValue !== 'string') {
-                    fail('corrupt-file', 'the single-file auth store carries a non-string entry', { path: this.path, key: entryKey });
-                }
-                entries.set(entryKey, entryValue);
-            }
-            this.cache = entries;
-            await this.refreshStamp();
-            return entries;
         })();
         this.loading = pending;
         // A rejected load must not wedge the store for its whole

@@ -17,11 +17,54 @@ import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, participantIdOf, sanitizeInt, textOf } from './iq.js'
 
+/**
+ * Bot-product values recorded for the participant `bot_product`
+ * attribute (D-1722-A): the closed set the wire schema names. A
+ * participant attribute outside this set is not a recorded value and
+ * is not surfaced — the parser never fabricates a product identity.
+ */
+export const GROUP_BOT_PRODUCTS = [
+	'1p_Caravan',
+	'1p_CoExV2',
+	'1p_GroupMuse',
+	'1p_MAIBAHubChat',
+	'1p_MetaAI',
+	'1p_MetaAIThread',
+	'1p_Muse',
+	'1p_TEE',
+	'1p_WAForWork',
+	'1p_WAIAS',
+	'3p_Agent'
+] as const
+
+export type GroupBotProduct = (typeof GROUP_BOT_PRODUCTS)[number]
+
+const GROUP_BOT_PRODUCT_SET: ReadonlySet<string> = new Set(GROUP_BOT_PRODUCTS)
+
 export interface GroupParticipant {
 	id: string
 	admin?: string
 	phoneNumber?: string
 	lid?: string
+	/** Recorded bot product of a bot participant (D-1722-A), when the stanza names one. */
+	botProduct?: GroupBotProduct
+}
+
+/** One recorded group encryption key (D-1722-A): numeric id/update stamps plus the raw key bytes. */
+export interface GroupEncryptionKeyMaterial {
+	keyId: number
+	keyUpdateTime: number
+	key: Uint8Array
+}
+
+/**
+ * The `<encryption_keys>` child of a group node (D-1722-A), which
+ * replaces the removed `light_e2ee` node in the recorded schema: a
+ * group encryption key, plus a membership form key when present.
+ */
+export interface GroupEncryptionKeys {
+	groupEncryptionKey: GroupEncryptionKeyMaterial
+	membershipFormKey?: GroupEncryptionKeyMaterial
 }
 
 export interface GroupMetadata {
@@ -40,6 +83,8 @@ export interface GroupMetadata {
 	memberAddMode: 'admin' | 'all_member'
 	isCommunity: boolean
 	linkedParent?: string
+	/** Recorded group encryption keys (D-1722-A), when the group node carries them. */
+	encryptionKeys?: GroupEncryptionKeys
 }
 
 export interface ParticipantOutcome {
@@ -70,8 +115,44 @@ const normalizeGroupId = (id: string): string => (id.includes('@') ? id : `${id}
  */
 const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => ({
 	...metadata,
-	participants: metadata.participants.map((participant) => ({ ...participant }))
+	participants: metadata.participants.map((participant) => ({ ...participant })),
+	...(metadata.encryptionKeys !== undefined
+		? {
+				encryptionKeys: {
+					groupEncryptionKey: {
+						...metadata.encryptionKeys.groupEncryptionKey,
+						key: new Uint8Array(metadata.encryptionKeys.groupEncryptionKey.key)
+					},
+					...(metadata.encryptionKeys.membershipFormKey !== undefined
+						? {
+								membershipFormKey: {
+									...metadata.encryptionKeys.membershipFormKey,
+									key: new Uint8Array(metadata.encryptionKeys.membershipFormKey.key)
+								}
+							}
+						: {})
+				}
+			}
+		: {})
 })
+
+/**
+ * Parse one recorded encryption-key child (D-1722-A): `key_id` /
+ * `key_update_time` numeric attributes plus raw key bytes as the node
+ * content. A child without byte content is not a key — it yields
+ * undefined instead of a fabricated empty key.
+ */
+const parseGroupEncryptionKey = (node: BinaryNode | undefined): GroupEncryptionKeyMaterial | undefined => {
+	if (node === undefined || !(node.content instanceof Uint8Array) || node.content.length === 0) {
+		return undefined
+	}
+
+	return {
+		keyId: sanitizeInt(attrOf(node, 'key_id'), 0),
+		keyUpdateTime: sanitizeInt(attrOf(node, 'key_update_time'), 0),
+		key: node.content
+	}
+}
 
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export const parseGroupNode = (group: BinaryNode | undefined): GroupMetadata => {
@@ -107,6 +188,11 @@ export const parseGroupNode = (group: BinaryNode | undefined): GroupMetadata => 
 		const lid = attrOf(entry, 'lid')
 		if (lid !== undefined) {
 			participant.lid = lid
+		}
+
+		const botProduct = attrOf(entry, 'bot_product')
+		if (botProduct !== undefined && GROUP_BOT_PRODUCT_SET.has(botProduct)) {
+			participant.botProduct = botProduct as GroupBotProduct
 		}
 
 		participants.push(participant)
@@ -153,6 +239,22 @@ export const parseGroupNode = (group: BinaryNode | undefined): GroupMetadata => 
 	const linkedParent = attrOf(childOf(group, 'linked_parent'), 'jid')
 	if (linkedParent !== undefined) {
 		metadata.linkedParent = linkedParent
+	}
+
+	// D-1722-A: the recorded `<encryption_keys>` child replaces the
+	// removed `light_e2ee` node. The group encryption key is the
+	// required child — an `<encryption_keys>` node without a usable
+	// one carries no recorded key material and surfaces nothing.
+	const encryptionKeysNode = childOf(group, 'encryption_keys')
+	if (encryptionKeysNode !== undefined) {
+		const groupEncryptionKey = parseGroupEncryptionKey(childOf(encryptionKeysNode, 'group_encryption_key'))
+		if (groupEncryptionKey !== undefined) {
+			const membershipFormKey = parseGroupEncryptionKey(childOf(encryptionKeysNode, 'membership_form_key'))
+			metadata.encryptionKeys = {
+				groupEncryptionKey,
+				...(membershipFormKey !== undefined ? { membershipFormKey } : {})
+			}
+		}
 	}
 
 	return metadata

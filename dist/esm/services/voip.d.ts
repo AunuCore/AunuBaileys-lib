@@ -1,8 +1,17 @@
+import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/index.js';
-import type { DomainService } from './host.js';
+import { CallsService, type CallEvent } from './calls.js';
+import type { ServiceEventMap } from './events-config.js';
+import type { DomainService, ServiceHost } from './host.js';
 /** Registry bound on simultaneously tracked calls (invariant A). */
 export declare const MAX_TRACKED_CALLS = 1000;
+/** Bound on the per-call transition history (invariant A). */
+export declare const MAX_CALL_HISTORY_ENTRIES = 16;
+/** Bound on the service-level ended-call history (invariant A). */
+export declare const MAX_ENDED_CALL_HISTORY = 100;
+/** Default window after which an unanswered ringing call is recorded as missed (local policy). */
+export declare const DEFAULT_MISSED_CALL_TIMEOUT_MS = 60000;
 /** Local per-frame byte cap enforced by the feeders before a frame reaches the relay port. */
 export declare const MAX_CALL_FRAME_BYTES = 1048576;
 /** Local hard cap on frames per feeder pump run. */
@@ -75,29 +84,88 @@ export declare class MediaFeeder {
     dispose(): void;
     get isDisposed(): boolean;
 }
+/** Lifecycle phase of a tracked call (local bookkeeping over the recorded transitions). */
+export type CallPhase = 'ringing' | 'accepted' | 'missed' | 'rejected' | 'ended';
+/** One recorded transition in a call's bounded local history. */
+export interface CallHistoryEntry {
+    /** The normalised status of the transition. */
+    status: string;
+    /** Local clock time (ms) at which the transition was applied. */
+    at: number;
+}
 export interface TrackedCall {
     callId: string;
+    /** The chat the call belongs to (the stanza sender). */
     peer: string;
-    /** Last transition status seen for this call, verbatim from the wire child tag. */
+    /** The child-level caller identity ('from' / 'call-creator'), when the wire named one beyond the chat. */
+    caller?: string;
+    callerPn?: string;
+    /** Last normalised transition status applied to this call. */
     status: string;
+    /** Current lifecycle phase of the local state machine. */
+    phase: CallPhase;
     video: boolean;
+    isGroup?: boolean;
+    groupJid?: string;
+    /** Local clock time the call was first seen. */
+    startedAt: number;
+    /** Local clock time the call was accepted, when it was. */
+    answeredAt?: number;
+    /** Local clock time the call reached a terminal phase, when it did. */
+    endedAt?: number;
+    /** endedAt minus the answer time (or the start, when never answered). */
+    durationMs?: number;
     /** Monotonic per-instance sequence of the last transition applied. */
     sequence: number;
+    /** Bounded transition history, oldest first. */
+    history: CallHistoryEntry[];
 }
+/** The payload of the 'call.state' event: the tracked snapshot after one applied transition. */
+export interface CallStateEvent {
+    callId: string;
+    peer: string;
+    status: string;
+    phase: CallPhase;
+    video: boolean;
+    startedAt: number;
+    answeredAt?: number;
+    endedAt?: number;
+    durationMs?: number;
+    sequence: number;
+}
+export type VoipCallEventMap = {
+    'call.state': CallStateEvent;
+};
 export interface VoipSignalingOptions {
     /** Injected media engine (local port). Started/stopped only through explicit engine calls below. */
     engine?: VoipMediaEnginePort;
     /** Injected relay transport (local port), handed to feeders built by feederFor(). */
     relay?: VoipRelayTransportPort;
-    /** Observer for every parsed inbound transition. */
-    onTransition?: (transition: CallTransition, tracked: TrackedCall) => void;
+    /** Observer for every parsed inbound transition (the enriched recorded event shape). */
+    onTransition?: (transition: CallEvent, tracked: TrackedCall) => void;
+    /** Bus receiving the normalised 'call.state' event after every applied transition. */
+    bus?: TypedBus<VoipCallEventMap>;
+    /** Clock override for tests; a non-finite reading falls back to the wall clock. */
+    now?: () => number;
+    /**
+     * Window after which an unanswered ringing call is recorded as
+     * missed. Sanitised to a positive finite value (default
+     * DEFAULT_MISSED_CALL_TIMEOUT_MS); 0 disables the timer.
+     */
+    missedCallTimeoutMs?: number;
 }
 /**
  * Signaling layer over the recorded call facts. Inbound <call>
- * stanzas are parsed into transitions and tracked in a bounded
- * per-instance registry; the recorded reject stanza is sent through
- * CallsService unchanged. Outbound offer/accept/terminate are
- * DEFERRED (no recorded wire shape) and throw structurally.
+ * stanzas are parsed into enriched transitions (parseCallEvents)
+ * and folded into a bounded per-instance registry by the local
+ * state machine: offers ring (arming the missed-call timer),
+ * accepts answer, rejects and terminations close the call out as
+ * rejected / missed / ended with timestamps and a duration, and
+ * every applied transition is announced on the optional bus as a
+ * normalised 'call.state' event. The recorded reject stanza is
+ * sent through CallsService unchanged. Outbound offer/accept/
+ * terminate are DEFERRED (no recorded wire shape) and throw
+ * structurally.
  */
 export declare class VoipSignalingService implements DomainService {
     private readonly port;
@@ -106,16 +174,42 @@ export declare class VoipSignalingService implements DomainService {
     private readonly engine;
     private readonly relay;
     private readonly onTransition;
+    private readonly bus;
+    private readonly nowFn;
+    private readonly missedCallTimeoutMs;
     private readonly tracked;
+    private readonly missedTimers;
+    private readonly endedHistory;
     private readonly feeders;
     private sequence;
     private unsubscribe;
     constructor(port: SessionPort, options?: VoipSignalingOptions);
     start(): void;
     dispose(): void;
+    /** The injected clock's value, sanitised at the point of use: a non-finite reading falls back to the wall clock. */
+    private now;
     private handleCallNode;
+    /** Fold one parsed transition into the registry and return the resulting tracked snapshot. */
+    private applyEvent;
+    /**
+     * Apply the terminal half of a transition: a reject closes the
+     * call as rejected; a terminate/timeout closes an answered call
+     * as ended and an unanswered one as missed. Stamps endedAt and
+     * the duration. Non-terminal statuses leave the record open.
+     */
+    private closeOut;
+    private recordEnded;
+    private emitState;
+    private armMissedTimer;
+    private clearMissedTimer;
+    /** The missed-call deadline elapsed with the call still ringing: close it out as missed. */
+    private expireMissed;
+    /** Test-visible: how many missed-call timers are currently armed. */
+    get pendingMissedTimers(): number;
     /** The tracked state of one call, or undefined when it is not (or no longer) tracked. */
     callState(callId: string): TrackedCall | undefined;
+    /** Snapshots of calls that reached a terminal phase, oldest first (bounded). */
+    callHistory(): TrackedCall[];
     get trackedCallCount(): number;
     /** Build the recorded reject stanza (delegates to CallsService unchanged). */
     buildRejectNode(fromJid: string, callId: string): BinaryNode;
@@ -145,4 +239,30 @@ export declare class VoipSignalingService implements DomainService {
      */
     feederFor(callId: string, kind: VoipMediaKind): MediaFeeder;
 }
+/** The call stack assembled by registerCallServices. */
+export interface CallServices {
+    /** The stanza processor: normalised 'call' events, the call ACK, the recorded reject, call links. */
+    calls: CallsService;
+    /** The signaling layer: the local call state machine over the same stanzas. */
+    signaling: VoipSignalingService;
+}
+export interface CallServicesOptions {
+    /** Service bus for CallsService's generic 'call' events. */
+    bus?: TypedBus<ServiceEventMap>;
+    /** Bus for the signaling layer's normalised 'call.state' events. */
+    voipBus?: TypedBus<VoipCallEventMap>;
+    /** Options handed to the signaling layer (its bus is options.voipBus). */
+    signaling?: VoipSignalingOptions;
+}
+/**
+ * Opt-in facade wiring for the call stack: construct the call
+ * services against a session port and register them on the host —
+ * the composition pattern every domain service in this tree uses.
+ * Each service subscribes to the 'call' tag exactly once (its own
+ * role: stanza processing vs state tracking), the host refuses a
+ * duplicate registration, and the host owns start/dispose, so a
+ * disposed stack holds no subscription and no timer. Nothing is
+ * wired unless the host calls this.
+ */
+export declare const registerCallServices: (host: ServiceHost, port: SessionPort, options?: CallServicesOptions) => CallServices;
 //# sourceMappingURL=voip.d.ts.map

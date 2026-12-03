@@ -1,0 +1,417 @@
+"use strict";
+// Shared WebP sticker EXIF machinery (D-1100-A): the chunk surgery
+// and TIFF/JSON payload handling that used to live privately inside
+// the sound-sticker pipeline, generalised to the full recorded
+// sticker metadata document. A sticker WebP carries one EXIF chunk
+// whose payload is a little-endian TIFF wrapper (tag 0x5741, type 7)
+// around a JSON document. The recorded keys of that document are the
+// pack metadata — "sticker-pack-id", "sticker-pack-name",
+// "sticker-pack-publisher", "emojis" — plus the sound-sticker link
+// key "sound-sha256" stamped by the sound-sticker pipeline.
+//
+// Writers fail with structured KernelErrors ('service/invalid-request',
+// the established code for bad local input in this area). Readers are
+// the receive-side surface: they never throw — a sticker whose EXIF
+// is absent, malformed, or carries none of the recorded keys simply
+// reads as undefined, because EXIF arrives inside peer-supplied bytes
+// and a hostile or corrupt sticker must not break the receive path.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.readSoundSha256FromWebP = exports.readStickerExifFromWebP = exports.readWebpExifData = exports.writeStickerExifToWebP = exports.writeWebpExif = exports.buildStickerExifPayload = exports.buildExifChunkData = exports.webpIsAnimated = exports.webpCanvasSize = exports.readWebpChunks = exports.fourCCAt = exports.writeUIntLE = exports.writeU32LE = exports.readU32LE = exports.isWebPBuffer = void 0;
+const errors_js_1 = require("../kernel/errors.js");
+const fail = (code, message, context) => {
+    throw new errors_js_1.KernelError(`service/${code}`, message, context);
+};
+const invalid = (message, context) => fail('invalid-request', message, context);
+const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// ---- WebP byte helpers -----------------------------------------------------------
+/** RIFF/WEBP magic check: 'RIFF' at 0 and 'WEBP' at 8, at least the 12-byte header. */
+const isWebPBuffer = (bytes) => bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50;
+exports.isWebPBuffer = isWebPBuffer;
+const readU32LE = (bytes, offset) => ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8) | ((bytes[offset + 2] ?? 0) << 16) | ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0;
+exports.readU32LE = readU32LE;
+const writeU32LE = (bytes, offset, value) => {
+    bytes[offset] = value & 0xff;
+    bytes[offset + 1] = (value >>> 8) & 0xff;
+    bytes[offset + 2] = (value >>> 16) & 0xff;
+    bytes[offset + 3] = (value >>> 24) & 0xff;
+};
+exports.writeU32LE = writeU32LE;
+/** Writes a value into `length` little-endian bytes (the VP8X canvas fields are 3 bytes each). */
+const writeUIntLE = (bytes, offset, value, length) => {
+    for (let i = 0; i < length; i++) {
+        bytes[offset + i] = (value >>> (8 * i)) & 0xff;
+    }
+};
+exports.writeUIntLE = writeUIntLE;
+const fourCCAt = (bytes, offset) => String.fromCharCode(bytes[offset] ?? 0, bytes[offset + 1] ?? 0, bytes[offset + 2] ?? 0, bytes[offset + 3] ?? 0);
+exports.fourCCAt = fourCCAt;
+/**
+ * Splits a WebP into its chunks (data slices are copies). Throws a
+ * structured error when a chunk's declared size overruns the file —
+ * the writer-side behaviour; readers use their own guarded walk.
+ */
+const readWebpChunks = (webp) => {
+    const chunks = [];
+    let offset = 12;
+    while (offset + 8 <= webp.length) {
+        const fourCC = (0, exports.fourCCAt)(webp, offset);
+        const size = (0, exports.readU32LE)(webp, offset + 4);
+        if (offset + 8 + size > webp.length) {
+            return invalid('malformed WebP: chunk overruns the file');
+        }
+        chunks.push({ fourCC, data: webp.slice(offset + 8, offset + 8 + size) });
+        offset += 8 + size + (size % 2);
+    }
+    return chunks;
+};
+exports.readWebpChunks = readWebpChunks;
+/** Guarded chunk walk for readers: any malformation reads as "no chunks". */
+const tryReadWebpChunks = (webp) => {
+    if (!(0, exports.isWebPBuffer)(webp)) {
+        return undefined;
+    }
+    const chunks = [];
+    let offset = 12;
+    while (offset + 8 <= webp.length) {
+        const size = (0, exports.readU32LE)(webp, offset + 4);
+        if (offset + 8 + size > webp.length) {
+            return undefined;
+        }
+        chunks.push({ fourCC: (0, exports.fourCCAt)(webp, offset), data: webp.subarray(offset + 8, offset + 8 + size) });
+        offset += 8 + size + (size % 2);
+    }
+    return chunks;
+};
+/**
+ * Canvas size of a WebP: from the VP8X header when the file is
+ * extended, otherwise from the image chunk itself ('VP8 ' lossy or
+ * 'VP8L' lossless). Undefined when no size can be determined.
+ */
+const webpCanvasSize = (webp) => {
+    if (!(0, exports.isWebPBuffer)(webp)) {
+        return undefined;
+    }
+    const chunks = tryReadWebpChunks(webp);
+    if (chunks === undefined) {
+        return undefined;
+    }
+    for (const chunk of chunks) {
+        if (chunk.fourCC === 'VP8X') {
+            if (chunk.data.length < 10) {
+                return undefined;
+            }
+            const width = (chunk.data[4] ?? 0) | ((chunk.data[5] ?? 0) << 8) | ((chunk.data[6] ?? 0) << 16);
+            const height = (chunk.data[7] ?? 0) | ((chunk.data[8] ?? 0) << 8) | ((chunk.data[9] ?? 0) << 16);
+            return { width: width + 1, height: height + 1 };
+        }
+    }
+    for (const chunk of chunks) {
+        const data = chunk.data;
+        if (chunk.fourCC === 'VP8L') {
+            // Signature byte, then width-1 and height-1 as 14-bit LE fields.
+            if (data.length < 5 || data[0] !== 0x2f) {
+                return undefined;
+            }
+            const bits = (0, exports.readU32LE)(data, 1);
+            return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+        }
+        if (chunk.fourCC === 'VP8 ') {
+            // 3-byte frame tag, 3-byte start code, then 14-bit width/height.
+            if (data.length < 10 ||
+                data[3] !== 0x9d ||
+                data[4] !== 0x01 ||
+                data[5] !== 0x2a) {
+                return undefined;
+            }
+            const width = (data[6] ?? 0) | ((data[7] ?? 0) << 8);
+            const height = (data[8] ?? 0) | ((data[9] ?? 0) << 8);
+            return { width: width & 0x3fff, height: height & 0x3fff };
+        }
+    }
+    return undefined;
+};
+exports.webpCanvasSize = webpCanvasSize;
+/**
+ * Whether a WebP is animated, detected from the file itself: the
+ * VP8X animation flag (0x02) or the presence of an ANIM chunk — the
+ * same recorded detection the photo-reactions surface uses. Non-WebP
+ * input is simply not animated (false, never a throw).
+ */
+const webpIsAnimated = (webp) => {
+    const chunks = tryReadWebpChunks(webp);
+    if (chunks === undefined) {
+        return false;
+    }
+    for (const chunk of chunks) {
+        if (chunk.fourCC === 'ANIM') {
+            return true;
+        }
+        if (chunk.fourCC === 'VP8X' && chunk.data.length >= 1 && ((chunk.data[0] ?? 0) & 0x02) !== 0) {
+            return true;
+        }
+    }
+    return false;
+};
+exports.webpIsAnimated = webpIsAnimated;
+// ---- EXIF payload ------------------------------------------------------------------
+/**
+ * Wraps a JSON document in the recorded EXIF payload shape: a
+ * little-endian TIFF header with a single IFD entry (tag 0x5741,
+ * type 7 = undefined byte blob) whose value is the JSON text, stored
+ * right after the IFD at offset 26. Byte layout: 'II', u16LE 0x2a,
+ * u32LE IFD0 offset 8, u16LE entry count 1, then the 12-byte entry
+ * (tag, type, value length, value offset 26), u32LE next-IFD 0,
+ * payload.
+ */
+const buildExifChunkData = (document) => {
+    const payload = new TextEncoder().encode(JSON.stringify(document));
+    const exif = new Uint8Array(26 + payload.length);
+    exif[0] = 0x49; // 'I'
+    exif[1] = 0x49; // 'I'
+    exif[2] = 0x2a;
+    exif[3] = 0; // u16LE 0x2a
+    (0, exports.writeU32LE)(exif, 4, 8); // IFD0 offset
+    exif[8] = 1;
+    exif[9] = 0; // one IFD entry
+    exif[10] = 0x41;
+    exif[11] = 0x57; // tag 0x5741 ('AW')
+    exif[12] = 7;
+    exif[13] = 0; // type: undefined (byte blob)
+    (0, exports.writeU32LE)(exif, 14, payload.length);
+    (0, exports.writeU32LE)(exif, 18, 26); // value offset (right after the IFD)
+    (0, exports.writeU32LE)(exif, 22, 0); // no next IFD
+    exif.set(payload, 26);
+    return exif;
+};
+exports.buildExifChunkData = buildExifChunkData;
+const reqNonEmptyString = (value, field) => {
+    if (typeof value !== 'string' || value.length === 0) {
+        return invalid(`sticker EXIF ${field} must be a non-empty string`);
+    }
+    return value;
+};
+/**
+ * Builds the EXIF chunk data for a sticker metadata document
+ * (D-1100-A). Only the recorded keys are written, in recorded order;
+ * at least one field must be present. A supplied soundSha256 must be
+ * 64 hex characters and is normalised to lowercase.
+ */
+const buildStickerExifPayload = (input) => {
+    if (!isRecord(input)) {
+        return invalid('sticker EXIF metadata must be an object');
+    }
+    const record = input;
+    const document = {};
+    if (record['packId'] !== undefined) {
+        document['sticker-pack-id'] = reqNonEmptyString(record['packId'], 'packId');
+    }
+    if (record['packName'] !== undefined) {
+        document['sticker-pack-name'] = reqNonEmptyString(record['packName'], 'packName');
+    }
+    if (record['packPublisher'] !== undefined) {
+        document['sticker-pack-publisher'] = reqNonEmptyString(record['packPublisher'], 'packPublisher');
+    }
+    if (record['emojis'] !== undefined) {
+        const emojis = record['emojis'];
+        if (!Array.isArray(emojis) || emojis.some((emoji) => typeof emoji !== 'string')) {
+            return invalid('sticker EXIF emojis must be an array of strings');
+        }
+        document['emojis'] = [...emojis];
+    }
+    if (record['soundSha256'] !== undefined) {
+        const soundSha256 = record['soundSha256'];
+        if (typeof soundSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(soundSha256)) {
+            return invalid('sticker EXIF soundSha256 must be a hex SHA-256 digest');
+        }
+        document['sound-sha256'] = soundSha256.toLowerCase();
+    }
+    if (Object.keys(document).length === 0) {
+        return invalid('sticker EXIF metadata must carry at least one recorded field');
+    }
+    return (0, exports.buildExifChunkData)(document);
+};
+exports.buildStickerExifPayload = buildStickerExifPayload;
+// ---- EXIF write ----------------------------------------------------------------------
+/**
+ * Writes EXIF chunk data into a WebP. Any existing EXIF chunk is
+ * replaced, the VP8X EXIF flag (0x08) is set — a VP8X header is
+ * synthesised for plain VP8/VP8L files — and the RIFF size is
+ * rebuilt. The write is idempotent: writing the same EXIF twice
+ * yields the same bytes. Throws a structured 'service/invalid-request'
+ * KernelError for a non-WebP input, a malformed chunk layout, or a
+ * WebP whose canvas size cannot be determined when a VP8X header is
+ * needed.
+ */
+const writeWebpExif = (webp, exif) => {
+    if (!(webp instanceof Uint8Array) || !(0, exports.isWebPBuffer)(webp)) {
+        return invalid('sticker EXIF can only be written into a WebP image');
+    }
+    if (!(exif instanceof Uint8Array) || exif.length === 0) {
+        return invalid('the EXIF chunk data must be a non-empty Uint8Array');
+    }
+    const chunks = (0, exports.readWebpChunks)(webp);
+    const kept = chunks.filter((chunk) => chunk.fourCC !== 'EXIF');
+    const vp8x = kept.find((chunk) => chunk.fourCC === 'VP8X');
+    if (vp8x) {
+        if (vp8x.data.length < 10) {
+            return invalid('malformed WebP: VP8X chunk too short');
+        }
+        // The chunk data is a slice copy, so setting the EXIF flag here
+        // never mutates the caller's buffer.
+        vp8x.data[0] = (vp8x.data[0] ?? 0) | 0x08;
+    }
+    else {
+        const size = (0, exports.webpCanvasSize)(webp);
+        if (!size || size.width < 1 || size.height < 1) {
+            return invalid('cannot determine the WebP canvas size needed to add an EXIF chunk');
+        }
+        const data = new Uint8Array(10);
+        data[0] = 0x08; // EXIF flag
+        (0, exports.writeUIntLE)(data, 4, size.width - 1, 3);
+        (0, exports.writeUIntLE)(data, 7, size.height - 1, 3);
+        kept.unshift({ fourCC: 'VP8X', data });
+    }
+    kept.push({ fourCC: 'EXIF', data: exif });
+    let bodyLength = 0;
+    for (const chunk of kept) {
+        bodyLength += 8 + chunk.data.length + (chunk.data.length % 2);
+    }
+    const out = new Uint8Array(12 + bodyLength);
+    out.set([0x52, 0x49, 0x46, 0x46], 0); // 'RIFF'
+    (0, exports.writeU32LE)(out, 4, 4 + bodyLength);
+    out.set([0x57, 0x45, 0x42, 0x50], 8); // 'WEBP'
+    let cursor = 12;
+    for (const chunk of kept) {
+        for (let i = 0; i < 4; i++) {
+            out[cursor + i] = chunk.fourCC.charCodeAt(i);
+        }
+        (0, exports.writeU32LE)(out, cursor + 4, chunk.data.length);
+        out.set(chunk.data, cursor + 8);
+        cursor += 8 + chunk.data.length + (chunk.data.length % 2);
+    }
+    return out;
+};
+exports.writeWebpExif = writeWebpExif;
+/** Writes a sticker metadata document (D-1100-A) into a WebP as its EXIF chunk. */
+const writeStickerExifToWebP = (webp, data) => (0, exports.writeWebpExif)(webp, (0, exports.buildStickerExifPayload)(data));
+exports.writeStickerExifToWebP = writeStickerExifToWebP;
+// ---- EXIF read (receive side) ---------------------------------------------------------
+/** The raw EXIF chunk payload of a WebP, or undefined when absent or malformed. Never throws. */
+const readWebpExifData = (webp) => {
+    if (!(webp instanceof Uint8Array)) {
+        return undefined;
+    }
+    const chunks = tryReadWebpChunks(webp);
+    if (chunks === undefined) {
+        return undefined;
+    }
+    const exif = chunks.find((chunk) => chunk.fourCC === 'EXIF');
+    return exif?.data;
+};
+exports.readWebpExifData = readWebpExifData;
+/**
+ * Parses the TIFF wrapper of an EXIF payload and returns its JSON
+ * document. Fully guarded: every offset and length is bounds-checked
+ * and any deviation from the recorded layout reads as undefined.
+ */
+const parseExifDocument = (exif) => {
+    // 'II', u16LE 0x2a, u32LE IFD offset — the recorded little-endian shape.
+    if (exif.length < 8 || exif[0] !== 0x49 || exif[1] !== 0x49 || exif[2] !== 0x2a || exif[3] !== 0) {
+        return undefined;
+    }
+    const ifdOffset = (0, exports.readU32LE)(exif, 4);
+    if (ifdOffset + 2 > exif.length) {
+        return undefined;
+    }
+    const count = (exif[ifdOffset] ?? 0) | ((exif[ifdOffset + 1] ?? 0) << 8);
+    for (let i = 0; i < count; i++) {
+        const entry = ifdOffset + 2 + i * 12;
+        if (entry + 12 > exif.length) {
+            return undefined;
+        }
+        const tag = (exif[entry] ?? 0) | ((exif[entry + 1] ?? 0) << 8);
+        const type = (exif[entry + 2] ?? 0) | ((exif[entry + 3] ?? 0) << 8);
+        if (tag !== 0x5741 || type !== 7) {
+            continue;
+        }
+        const length = (0, exports.readU32LE)(exif, entry + 4);
+        let value;
+        if (length <= 4) {
+            // Values of up to 4 bytes are stored inline in the entry.
+            value = exif.subarray(entry + 8, entry + 8 + length);
+        }
+        else {
+            const valueOffset = (0, exports.readU32LE)(exif, entry + 8);
+            if (valueOffset + length > exif.length) {
+                return undefined;
+            }
+            value = exif.subarray(valueOffset, valueOffset + length);
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(value));
+        }
+        catch {
+            return undefined;
+        }
+        return isRecord(parsed) ? parsed : undefined;
+    }
+    return undefined;
+};
+/**
+ * Reads the recorded sticker metadata document (D-1100-A) out of a
+ * WebP's EXIF. Receive-side: never throws; a sticker without EXIF,
+ * with a malformed EXIF, or with none of the recorded keys reads as
+ * undefined. Individual fields are shape-guarded — a field of the
+ * wrong type is dropped, not trusted.
+ */
+const readStickerExifFromWebP = (webp) => {
+    const exif = (0, exports.readWebpExifData)(webp);
+    if (exif === undefined) {
+        return undefined;
+    }
+    const document = parseExifDocument(exif);
+    if (document === undefined) {
+        return undefined;
+    }
+    const data = {};
+    const packId = document['sticker-pack-id'];
+    if (typeof packId === 'string' && packId.length > 0) {
+        data.packId = packId;
+    }
+    const packName = document['sticker-pack-name'];
+    if (typeof packName === 'string' && packName.length > 0) {
+        data.packName = packName;
+    }
+    const packPublisher = document['sticker-pack-publisher'];
+    if (typeof packPublisher === 'string' && packPublisher.length > 0) {
+        data.packPublisher = packPublisher;
+    }
+    const emojis = document['emojis'];
+    if (Array.isArray(emojis) && emojis.every((emoji) => typeof emoji === 'string')) {
+        data.emojis = [...emojis];
+    }
+    const soundSha256 = document['sound-sha256'];
+    if (typeof soundSha256 === 'string' && /^[0-9a-f]{64}$/i.test(soundSha256)) {
+        data.soundSha256 = soundSha256.toLowerCase();
+    }
+    return Object.keys(data).length > 0 ? data : undefined;
+};
+exports.readStickerExifFromWebP = readStickerExifFromWebP;
+/**
+ * The "sound-sha256" a received sticker carries in its EXIF — the
+ * hash the receiving side pairs with the sound of a sound sticker.
+ * Undefined when the sticker carries none. Never throws.
+ */
+const readSoundSha256FromWebP = (webp) => (0, exports.readStickerExifFromWebP)(webp)?.soundSha256;
+exports.readSoundSha256FromWebP = readSoundSha256FromWebP;
+//# sourceMappingURL=sticker-exif.js.map

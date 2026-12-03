@@ -38,7 +38,7 @@
 // pending waits. Malformed options fail with structured KernelErrors
 // whose code starts with 'runtime/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createReconnectManager = exports.RECONNECT_MAX_DELAY_MS = exports.RECONNECT_BASE_DELAY_MS = void 0;
+exports.createReconnectManager = exports.RECONNECT_END_TIMEOUT_MS = exports.RECONNECT_CONNECT_TIMEOUT_MS = exports.RECONNECT_VERSION_TIMEOUT_MS = exports.RECONNECT_MAX_DELAY_MS = exports.RECONNECT_BASE_DELAY_MS = void 0;
 const index_js_1 = require("../kernel/transport/index.js");
 const errors_js_1 = require("../kernel/errors.js");
 const fail = (code, message, context) => {
@@ -47,6 +47,12 @@ const fail = (code, message, context) => {
 /** Recorded backoff shape: 1 s base, doubling, 30 s cap. */
 exports.RECONNECT_BASE_DELAY_MS = 1_000;
 exports.RECONNECT_MAX_DELAY_MS = 30_000;
+/** Default bound on one versionProvider() call (HB-798): mirrors the version fetch's own 10 s budget. */
+exports.RECONNECT_VERSION_TIMEOUT_MS = 10_000;
+/** Default bound on one factory connect() call (HB-798): mirrors the client handshake budget. */
+exports.RECONNECT_CONNECT_TIMEOUT_MS = 30_000;
+/** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
+exports.RECONNECT_END_TIMEOUT_MS = 5_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const sanitizeAttempts = (value) => {
     if (value === undefined) {
@@ -56,6 +62,15 @@ const sanitizeAttempts = (value) => {
         fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: String(value) });
     }
     return value;
+};
+const sanitizeTimeoutMs = (value, fallback, name) => {
+    if (value === undefined) {
+        return fallback;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: String(value) });
+    }
+    return Math.min(Math.round(value), MAX_TIMER_MS);
 };
 /**
  * The shape a factory result must have before the manager may store,
@@ -97,6 +112,9 @@ const sanitizeVersion = (value) => {
 class ReconnectManagerImpl {
     options;
     maxAttempts;
+    versionTimeoutMs;
+    connectTimeoutMs;
+    endTimeoutMs;
     socket;
     unsubscribes = [];
     started = false;
@@ -121,6 +139,9 @@ class ReconnectManagerImpl {
         }
         this.options = options;
         this.maxAttempts = sanitizeAttempts(options.maxAttempts);
+        this.versionTimeoutMs = sanitizeTimeoutMs(options.versionTimeoutMs, exports.RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs');
+        this.connectTimeoutMs = sanitizeTimeoutMs(options.connectTimeoutMs, exports.RECONNECT_CONNECT_TIMEOUT_MS, 'connectTimeoutMs');
+        this.endTimeoutMs = sanitizeTimeoutMs(options.endTimeoutMs, exports.RECONNECT_END_TIMEOUT_MS, 'endTimeoutMs');
         this.disposedSignal = new Promise((resolve) => {
             this.resolveDisposed = resolve;
         });
@@ -230,6 +251,34 @@ class ReconnectManagerImpl {
             this.settleFirst = undefined;
         }
     }
+    /**
+     * Settle one injected promise against a named bound (HB-798): an
+     * injected promise that never settles — versionProvider, the
+     * factory connect, a socket's end — must fail its caller at the
+     * bound instead of parking the loop (or dispose()) forever.
+     * Resolves { ok: false } when the bound elapses first; a
+     * settlement inside the bound passes its value through, and a
+     * rejection inside the bound propagates to the caller's existing
+     * catch. The timer is owned by the race and always cleared; the
+     * losing promise keeps the race's handlers, so a late settlement
+     * can never surface as an orphan rejection.
+     */
+    async settleWithin(pending, timeoutMs) {
+        let timer;
+        try {
+            return await Promise.race([
+                Promise.resolve(pending).then((value) => ({ ok: true, value })),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve({ ok: false }), timeoutMs);
+                })
+            ]);
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
+    }
     /** One connect cycle: build, wire, connect, then (on success) wait out the socket's close as part of the same cycle. */
     async attemptOnce() {
         const generation = this.generation;
@@ -237,7 +286,12 @@ class ReconnectManagerImpl {
         let version;
         if (this.options.versionProvider !== undefined) {
             try {
-                version = sanitizeVersion(await this.options.versionProvider());
+                // Bounded (HB-798): a provider that never settles is a
+                // failed fetch once the bound elapses — the attempt
+                // proceeds without a version instead of the loop
+                // parking on the await forever.
+                const provided = await this.settleWithin(this.options.versionProvider(), this.versionTimeoutMs);
+                version = provided.ok ? sanitizeVersion(provided.value) : undefined;
             }
             catch {
                 // A failed version fetch never blocks a connect attempt
@@ -252,7 +306,15 @@ class ReconnectManagerImpl {
         }
         let socket;
         try {
-            socket = await this.options.connect(version !== undefined ? { version } : {});
+            // Bounded (HB-798): a factory that never settles is a
+            // failed attempt once the bound elapses, exactly like a
+            // factory that throws — the loop retries (and eventually
+            // gives up) instead of parking on the await forever.
+            const built = await this.settleWithin(this.options.connect(version !== undefined ? { version } : {}), this.connectTimeoutMs);
+            if (!built.ok) {
+                return { kind: 'failed', closeInfo: undefined };
+            }
+            socket = built.value;
         }
         catch {
             return { kind: 'failed', closeInfo: undefined };
@@ -469,7 +531,12 @@ class ReconnectManagerImpl {
         }
         this.endedSockets.add(socket);
         try {
-            await socket.end?.();
+            if (typeof socket.end === 'function') {
+                // Bounded (HB-798): ending is best-effort, so an end()
+                // that never settles is given up on at the bound —
+                // dispose() in particular must always return.
+                await this.settleWithin(socket.end(), this.endTimeoutMs);
+            }
         }
         catch {
             // Ending a superseded socket is best-effort.

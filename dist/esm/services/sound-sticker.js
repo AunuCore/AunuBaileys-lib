@@ -16,10 +16,16 @@
 // established 'service/invalid-request' code (the same code
 // MediaService.uploadMedia raises for bad upload input), missing
 // ports use their own service/* codes, mirroring relay-extras.
+//
+// The WebP chunk surgery and the TIFF/JSON EXIF payload shape are
+// shared with the general sticker metadata surface (D-1100-A) and
+// live in sticker-exif.ts; this module stamps the one recorded key
+// it owns, "sound-sha256", through that machinery.
 import { createHash } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
 import { buildMessageProto } from './message-proto.js';
+import { buildExifChunkData, isWebPBuffer, writeWebpExif } from './sticker-exif.js';
 const fail = (code, message, context) => {
     throw new KernelError(`service/${code}`, message, context);
 };
@@ -37,102 +43,17 @@ export const computeSoundSha256 = (audioBytes) => {
     return createHash('sha256').update(audioBytes).digest('hex');
 };
 // ---- WebP EXIF stamp -------------------------------------------------------------
-/** RIFF/WEBP magic check: 'RIFF' at 0 and 'WEBP' at 8, at least the 12-byte header. */
-const isWebPBuffer = (bytes) => bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50;
-const readU32LE = (bytes, offset) => ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8) | ((bytes[offset + 2] ?? 0) << 16) | ((bytes[offset + 3] ?? 0) << 24)) >>>
-    0;
-const writeU32LE = (bytes, offset, value) => {
-    bytes[offset] = value & 0xff;
-    bytes[offset + 1] = (value >>> 8) & 0xff;
-    bytes[offset + 2] = (value >>> 16) & 0xff;
-    bytes[offset + 3] = (value >>> 24) & 0xff;
-};
-/** Writes a value into `length` little-endian bytes (the VP8X canvas fields are 3 bytes each). */
-const writeUIntLE = (bytes, offset, value, length) => {
-    for (let i = 0; i < length; i++) {
-        bytes[offset + i] = (value >>> (8 * i)) & 0xff;
-    }
-};
-const fourCCAt = (bytes, offset) => String.fromCharCode(bytes[offset] ?? 0, bytes[offset + 1] ?? 0, bytes[offset + 2] ?? 0, bytes[offset + 3] ?? 0);
 /**
- * The sound-sha256 EXIF payload: a little-endian TIFF header with a
- * single IFD entry (tag 0x5741, type 7 = undefined byte blob) whose
- * value is the JSON document {"sound-sha256": "<hex>"}, stored right
- * after the IFD at offset 26. Byte layout: 'II', u16LE 0x2a, u32LE
- * IFD0 offset 8, u16LE entry count 1, then the 12-byte entry (tag,
- * type, value length, value offset 26), u32LE next-IFD 0, payload.
- */
-const buildSoundSha256Exif = (soundSha256Hex) => {
-    const payload = new TextEncoder().encode(JSON.stringify({ 'sound-sha256': soundSha256Hex }));
-    const exif = new Uint8Array(26 + payload.length);
-    exif[0] = 0x49; // 'I'
-    exif[1] = 0x49; // 'I'
-    exif[2] = 0x2a;
-    exif[3] = 0; // u16LE 0x2a
-    writeU32LE(exif, 4, 8); // IFD0 offset
-    exif[8] = 1;
-    exif[9] = 0; // one IFD entry
-    exif[10] = 0x41;
-    exif[11] = 0x57; // tag 0x5741 ('AW')
-    exif[12] = 7;
-    exif[13] = 0; // type: undefined (byte blob)
-    writeU32LE(exif, 14, payload.length);
-    writeU32LE(exif, 18, 26); // value offset (right after the IFD)
-    writeU32LE(exif, 22, 0); // no next IFD
-    exif.set(payload, 26);
-    return exif;
-};
-/**
- * Canvas size of a WebP whose first chunk is 'VP8 ' (lossy) or 'VP8L'
- * (lossless) — needed to synthesise a VP8X header when the file has
- * none, because an EXIF chunk is only valid in the extended container.
- */
-const webpCanvasSize = (webp) => {
-    if (webp.length < 25) {
-        return undefined;
-    }
-    const fourCC = fourCCAt(webp, 12);
-    const data = 20;
-    if (fourCC === 'VP8L') {
-        // Signature byte, then width-1 and height-1 as 14-bit LE fields.
-        if (webp[data] !== 0x2f) {
-            return undefined;
-        }
-        const bits = readU32LE(webp, data + 1);
-        return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
-    }
-    if (fourCC === 'VP8 ') {
-        // 3-byte frame tag, 3-byte start code, then 14-bit width/height.
-        if (webp.length < data + 10 ||
-            webp[data + 3] !== 0x9d ||
-            webp[data + 4] !== 0x01 ||
-            webp[data + 5] !== 0x2a) {
-            return undefined;
-        }
-        const width = (webp[data + 6] ?? 0) | ((webp[data + 7] ?? 0) << 8);
-        const height = (webp[data + 8] ?? 0) | ((webp[data + 9] ?? 0) << 8);
-        return { width: width & 0x3fff, height: height & 0x3fff };
-    }
-    return undefined;
-};
-/**
- * Writes the "sound-sha256" EXIF into a WebP sticker. Any existing
- * EXIF chunk is replaced, the VP8X EXIF flag (0x08) is set — a VP8X
- * header is synthesised for plain VP8/VP8L files — and the RIFF size
- * is rebuilt. Stamping is idempotent: stamping an already-stamped
- * sticker with the same hash yields the same bytes, and stamping with
- * a new hash replaces the old EXIF cleanly. Throws a structured
- * 'service/invalid-request' KernelError for a non-WebP input, a hash
- * that is not 64 hex characters, a malformed chunk layout, or a WebP
- * whose canvas size cannot be determined when a VP8X header is needed.
+ * Writes the "sound-sha256" EXIF into a WebP sticker, through the
+ * shared sticker-exif machinery: any existing EXIF chunk is replaced,
+ * the VP8X EXIF flag (0x08) is set — a VP8X header is synthesised for
+ * plain VP8/VP8L files — and the RIFF size is rebuilt. Stamping is
+ * idempotent: stamping an already-stamped sticker with the same hash
+ * yields the same bytes, and stamping with a new hash replaces the
+ * old EXIF cleanly. Throws a structured 'service/invalid-request'
+ * KernelError for a non-WebP input, a hash that is not 64 hex
+ * characters, a malformed chunk layout, or a WebP whose canvas size
+ * cannot be determined when a VP8X header is needed.
  */
 export const stampSoundSha256IntoWebP = (webp, soundSha256Hex) => {
     if (!(webp instanceof Uint8Array) || !isWebPBuffer(webp)) {
@@ -141,58 +62,7 @@ export const stampSoundSha256IntoWebP = (webp, soundSha256Hex) => {
     if (typeof soundSha256Hex !== 'string' || !/^[0-9a-f]{64}$/i.test(soundSha256Hex)) {
         return invalid('sound-sha256 must be a hex SHA-256 digest');
     }
-    const exif = buildSoundSha256Exif(soundSha256Hex.toLowerCase());
-    const chunks = [];
-    let offset = 12;
-    while (offset + 8 <= webp.length) {
-        const fourCC = fourCCAt(webp, offset);
-        const size = readU32LE(webp, offset + 4);
-        if (offset + 8 + size > webp.length) {
-            return invalid('malformed WebP: chunk overruns the file');
-        }
-        chunks.push({ fourCC, data: webp.slice(offset + 8, offset + 8 + size) });
-        offset += 8 + size + (size % 2);
-    }
-    const kept = chunks.filter((chunk) => chunk.fourCC !== 'EXIF');
-    const vp8x = kept.find((chunk) => chunk.fourCC === 'VP8X');
-    if (vp8x) {
-        if (vp8x.data.length < 10) {
-            return invalid('malformed WebP: VP8X chunk too short');
-        }
-        // The chunk data is a slice copy, so setting the EXIF flag here
-        // never mutates the caller's buffer.
-        vp8x.data[0] = (vp8x.data[0] ?? 0) | 0x08;
-    }
-    else {
-        const size = webpCanvasSize(webp);
-        if (!size || size.width < 1 || size.height < 1) {
-            return invalid('cannot determine the WebP canvas size needed to add an EXIF chunk');
-        }
-        const data = new Uint8Array(10);
-        data[0] = 0x08; // EXIF flag
-        writeUIntLE(data, 4, size.width - 1, 3);
-        writeUIntLE(data, 7, size.height - 1, 3);
-        kept.unshift({ fourCC: 'VP8X', data });
-    }
-    kept.push({ fourCC: 'EXIF', data: exif });
-    let bodyLength = 0;
-    for (const chunk of kept) {
-        bodyLength += 8 + chunk.data.length + (chunk.data.length % 2);
-    }
-    const out = new Uint8Array(12 + bodyLength);
-    out.set([0x52, 0x49, 0x46, 0x46], 0); // 'RIFF'
-    writeU32LE(out, 4, 4 + bodyLength);
-    out.set([0x57, 0x45, 0x42, 0x50], 8); // 'WEBP'
-    let cursor = 12;
-    for (const chunk of kept) {
-        for (let i = 0; i < 4; i++) {
-            out[cursor + i] = chunk.fourCC.charCodeAt(i);
-        }
-        writeU32LE(out, cursor + 4, chunk.data.length);
-        out.set(chunk.data, cursor + 8);
-        cursor += 8 + chunk.data.length + (chunk.data.length % 2);
-    }
-    return out;
+    return writeWebpExif(webp, buildExifChunkData({ 'sound-sha256': soundSha256Hex.toLowerCase() }));
 };
 const resolveSoundStickerOptions = (input) => {
     if (input === undefined) {

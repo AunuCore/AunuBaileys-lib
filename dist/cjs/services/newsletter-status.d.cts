@@ -1,5 +1,7 @@
+import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/index.js';
+import type { DomainService } from './host.js';
 import { type ContentInput } from './message-proto.js';
 export interface NewsletterStatusInput {
     jid: string;
@@ -68,6 +70,41 @@ export interface ChannelStatusReceived {
  * message proto bytes. Anything else is a structured refusal.
  */
 export declare const parseChannelStatusNode: (node: unknown) => ChannelStatusReceived;
+/** Events of the channel-status receiver, declared on its own bus map. */
+export type ChannelStatusEventMap = {
+    'newsletter.channel-status': {
+        status: ChannelStatusReceived;
+    };
+};
+/**
+ * Build the ACK answering one <status> stanza that is not a channel
+ * status, following the tree's recorded ack shape (the notification
+ * ack pattern with the stanza's own class): <ack class="status" id
+ * to>, echoing the stanza's type/participant/recipient when present.
+ * A stanza without a sender or an id cannot be acked and yields
+ * undefined.
+ */
+export declare const buildChannelStatusAckNode: (node: unknown) => BinaryNode | undefined;
+/**
+ * Receive-side wiring for channel statuses (D-1704-C): subscribes to
+ * top-level <status> stanzas on the session port, decodes channel
+ * statuses through parseChannelStatusNode and emits them as
+ * 'newsletter.channel-status', and acks every <status> stanza that is
+ * not a decodable channel status. Owns exactly one port subscription;
+ * dispose() releases it. Peer data never breaks the receive loop: a
+ * malformed stanza degrades to the ack path, and a failed ack send is
+ * a missed redelivery guard, never a crash.
+ */
+export declare class ChannelStatusReceiver implements DomainService {
+    private readonly port;
+    private readonly bus?;
+    readonly name = "newsletter-status";
+    private unsubscribe;
+    constructor(port: SessionPort, bus?: TypedBus<ChannelStatusEventMap> | undefined);
+    start(): void;
+    dispose(): void;
+    private handleStatusNode;
+}
 export interface NewsletterStatusAck {
     id?: string;
     serverId?: string;

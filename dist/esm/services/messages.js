@@ -697,6 +697,28 @@ export class MessagesService {
     get messageStore() {
         return this.store;
     }
+    /**
+     * Read the port's credentials without letting a throwing host
+     * accessor escape (HB-790 addendum 1). The constructor check
+     * (HB-790) proves creds() EXISTS; it cannot prove the call
+     * itself succeeds — a host creds() can throw when called (a
+     * credential-store read failure inside the host), and every
+     * bare deref in this service sat outside a try, so the throw
+     * escaped into whichever catch-all was nearest: on the receive
+     * path that meant every inbound stanza died with no event at
+     * all. A throw therefore degrades to the "no credentials
+     * known" result every call site already handles for an
+     * undefined return — the same degradation the bot-msmsg path
+     * always applied around its own creds() read.
+     */
+    portCreds() {
+        try {
+            return this.port.creds();
+        }
+        catch {
+            return undefined;
+        }
+    }
     deadLetters() {
         return [...this.deadLetterList];
     }
@@ -728,7 +750,18 @@ export class MessagesService {
             // rejects — a failed re-send is reported on the bus
             // inside the handler.
             this.retryReceiptChain = this.retryReceiptChain
-                .then(() => this.handleRetryReceipt(node))
+                .then(() => {
+                // HB-698 addendum 8: a receipt queued before
+                // dispose() must not run its handler afterwards —
+                // the handler emits on the shared bus, so a dead
+                // service would announce receipt outcomes it no
+                // longer owns. The head check inside
+                // handleRetryReceipt is the second line.
+                if (this.disposed) {
+                    return;
+                }
+                return this.handleRetryReceipt(node);
+            })
                 .catch(() => {
                 // Nothing may escape as an orphaned rejection.
             });
@@ -854,25 +887,15 @@ export class MessagesService {
         // silently overwrite the first record. The same id with
         // IDENTICAL content is the legitimate re-send shape
         // (HB-533 — a retry receipt answers exactly that way) and
-        // stays allowed. The check runs before the lock: it reads
-        // only committed records, which the per-chat lock already
-        // serialised for every earlier send.
+        // stays allowed. This first check runs before the lock: it
+        // reads only committed records, which the per-chat lock
+        // already serialised for every earlier send. It is NOT
+        // sufficient on its own (HB-737 addendum 2): two CONCURRENT
+        // sends with the same id both pass it before either commits,
+        // so sendOnce repeats the identical check inside the lock,
+        // before its frame is built or sent.
         if (opts.messageId !== undefined) {
-            const candidates = new Set([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]);
-            for (const candidate of candidates) {
-                let existing;
-                try {
-                    existing = this.store.get(candidate, opts.messageId);
-                }
-                catch {
-                    existing = undefined;
-                }
-                if (existing !== undefined &&
-                    existing.fromMe &&
-                    canonicalContentKey(existing.content) !== canonicalContentKey(content)) {
-                    throw new KernelError('messages/duplicate-message-id', `message id ${opts.messageId} is already committed for ${candidate} with different content`, { chatId: candidate, messageId: opts.messageId });
-                }
-            }
+            this.assertNoConflictingCommittedId(new Set([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]), opts.messageId, content);
         }
         // One message id is pinned for the whole call (HB-557): a
         // retry re-sends the SAME message, so every attempt must carry
@@ -1138,6 +1161,33 @@ export class MessagesService {
             });
         }
     }
+    /**
+     * The HB-737 duplicate-id guard, shared by send() (before the
+     * lock) and sendOnce (inside the lock, HB-737 addendum 2): a
+     * caller-supplied id already committed as an OUTBOUND message
+     * with DIFFERENT content is refused as
+     * 'messages/duplicate-message-id'; the same id with IDENTICAL
+     * content is the HB-533 legitimate re-send and passes. A store
+     * read that fails degrades to "no record" — the guard must never
+     * fabricate a refusal from a broken store.
+     */
+    assertNoConflictingCommittedId(candidates, messageId, content) {
+        for (const candidate of candidates) {
+            let existing;
+            try {
+                existing = this.store.get(candidate, messageId);
+            }
+            catch {
+                existing = undefined;
+            }
+            if (existing !== undefined && existing.fromMe && canonicalContentKey(existing.content) !== canonicalContentKey(content)) {
+                throw new KernelError('messages/duplicate-message-id', `message id ${messageId} is already committed for ${candidate} with different content`, {
+                    chatId: candidate,
+                    messageId
+                });
+            }
+        }
+    }
     async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = []) {
         let attempts = 0;
         for (;;) {
@@ -1178,8 +1228,13 @@ export class MessagesService {
                 // a restart since (HB-698 addendum 4): the caller
                 // holds the structured error and may retry, so a
                 // record here would double-report a send whose frame
-                // never left.
-                if (!this.disposed && errorCodeOf(err) !== 'messages/disposed') {
+                // never left. The same holds for the in-lock
+                // duplicate-id refusal (HB-737 addendum 2): the
+                // pre-lock check throws it without a dead letter, so
+                // the in-lock re-check stays observationally
+                // identical — a refused duplicate is a caller error,
+                // not a delivery failure.
+                if (!this.disposed && errorCodeOf(err) !== 'messages/disposed' && errorCodeOf(err) !== 'messages/duplicate-message-id') {
                     this.recordDeadLetter(chatJid, content, err, attempts);
                 }
                 throw err;
@@ -1198,6 +1253,20 @@ export class MessagesService {
                 ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
                 identity: this.port.identity
             }).address;
+        // HB-737 addendum 2: sendOnce runs INSIDE the per-chat lock
+        // send() acquired, so repeating the duplicate-id check here —
+        // before anything is built, encrypted or sent — closes the
+        // race the pre-lock check cannot: a concurrent send with the
+        // same id and different content that passed the pre-lock
+        // check while this send was still in flight now meets the
+        // committed record and is refused before its frame exists.
+        // Identical content still passes (HB-533), and this send's
+        // own retry attempts re-check against records that either do
+        // not exist yet (no attempt committed) or carry this send's
+        // own identical content.
+        if (opts.messageId !== undefined) {
+            this.assertNoConflictingCommittedId(new Set([chatJid, target]), opts.messageId, content);
+        }
         // Send-path shims (FIX303-EXT items 23/24): a legacy buttons/list
         // shape converts to the native interactive card, and mentions
         // reconcile PN<->LID — unless the caller asked to keep the
@@ -1332,7 +1401,7 @@ export class MessagesService {
         const stored = {
             id,
             chatId: target,
-            from: this.port.creds()?.me?.id ?? '',
+            from: this.portCreds()?.me?.id ?? '',
             fromMe: true,
             content,
             timestamp: this.safeNow(),
@@ -1389,7 +1458,7 @@ export class MessagesService {
             this.distributionDelivered.delete(groupId);
             record = undefined;
         }
-        const selfJid = this.port.creds()?.me?.id;
+        const selfJid = this.portCreds()?.me?.id;
         const selfId = selfJid !== undefined ? this.canonicalPeerId(selfJid) : undefined;
         const delivered = record?.members ?? new Set();
         const pending = members.filter((member) => {
@@ -1741,7 +1810,7 @@ export class MessagesService {
         // decrypt is our own message, committed fromMe in the chat it
         // was sent TO (the stanza's `recipient`), not in a chat named
         // by our own JID.
-        const meJid = this.port.creds()?.me?.id;
+        const meJid = this.portCreds()?.me?.id;
         // The comparison is form-blind (HB-684 addendum 2): an echo
         // arriving under our OTHER address form (our LID when creds
         // carry our PN, or the reverse) is still our own traffic —
@@ -2402,7 +2471,7 @@ export class MessagesService {
         const messageIdCandidates = [attr('botEditTargetId'), attr('stanzaId'), attr('metaTargetId'), id].filter((candidate) => candidate !== undefined);
         const targetJidCandidates = [];
         try {
-            const me = this.port.creds()?.me?.id;
+            const me = this.portCreds()?.me?.id;
             if (typeof me === 'string' && me.length > 0) {
                 targetJidCandidates.push(me);
                 const lid = this.port.identity.lidFor(me);
@@ -2678,7 +2747,7 @@ export class MessagesService {
                     ]
                 }
             ];
-            const accountDetails = this.port.creds()?.accountDetails;
+            const accountDetails = this.portCreds()?.accountDetails;
             if (accountDetails instanceof Uint8Array && accountDetails.byteLength > 0) {
                 keysChildren.push({ tag: 'device-identity', attrs: {}, content: new Uint8Array(accountDetails) });
             }
@@ -2840,6 +2909,16 @@ export class MessagesService {
         this.serviceBus().emit('messages.media-update', { updates: [update] });
     }
     async handleRetryReceipt(node) {
+        // HB-698 addendum 8: the handler emits on the shared bus
+        // (receipt updates, media updates, failure events) and
+        // injects peer bundles, none of which a disposed service
+        // may do — a receipt that was already queued on the chain
+        // when dispose() landed is dropped whole. No frame leaves
+        // either way: the send paths were already disposed-guarded,
+        // so the harm was the post-dispose emits themselves.
+        if (this.disposed) {
+            return;
+        }
         if (node.attrs?.['type'] === 'mediaretry') {
             this.emitMediaRetryUpdate(node);
             return;

@@ -159,6 +159,31 @@ const sanitizePositiveMs = (value) => {
         ? Math.min(Math.round(value), MAX_TIMER_MS)
         : undefined;
 };
+/**
+ * The shape a factory result must have before the client may store,
+ * subscribe to, or tear it down (HB-797): an object carrying every
+ * function member the client dereferences without a guard — the
+ * connect/subscribe/teardown surface plus the plain send. Anything
+ * else (null, `{}`, a partial object) is a failed attempt, never a
+ * transport — the same discipline the reconnect manager applies to
+ * its factory results (HB-791). `sendTracked` is deliberately NOT
+ * required: it is an optional member the client already degrades
+ * around (HB-526), so its absence is a valid transport, not an
+ * invalid one.
+ */
+const hasTransportShape = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    const candidate = value;
+    return (typeof candidate.connect === 'function' &&
+        typeof candidate.send === 'function' &&
+        typeof candidate.close === 'function' &&
+        typeof candidate.dispose === 'function' &&
+        typeof candidate.onData === 'function' &&
+        typeof candidate.onClose === 'function' &&
+        typeof candidate.onError === 'function');
+};
 class ClientFacade {
     events = new bus_js_1.TypedBus();
     signal;
@@ -624,7 +649,14 @@ class ClientFacade {
                     clearTimeout(flushTimer);
                 }
             }
-            transport.dispose();
+            if (typeof transport.dispose === 'function') {
+                try {
+                    transport.dispose();
+                }
+                catch {
+                    // A failing dispose during end() must not block the shutdown (HB-797).
+                }
+            }
         }
         if (this.machine.state !== 'closed' && this.machine.can('close')) {
             this.transition('close');
@@ -1051,6 +1083,35 @@ class ClientFacade {
         attempt.then(clear, clear);
         return attempt;
     }
+    /**
+     * Build one attempt's transport through the host factory,
+     * validating the result before anything dereferences it (HB-797).
+     * A factory that resolves to a non-transport (null, `{}`, a
+     * partial object) fails the attempt with a structured SessionError
+     * through the ordinary attempt-failed path, exactly like a
+     * transport whose connect() fails; so does a factory that is not
+     * callable at all, whose invocation throws a raw TypeError. A
+     * factory that throws a structured error of its own keeps it —
+     * that is the host's own failure surface, not a shape problem.
+     */
+    buildTransport() {
+        let transport;
+        try {
+            transport = this.transportFactory(this.url);
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.KernelError) {
+                throw err;
+            }
+            throw new errors_js_1.SessionError('invalid-transport', 'the transport factory threw instead of returning a transport', {
+                reason: err instanceof Error ? err.message : String(err)
+            });
+        }
+        if (!hasTransportShape(transport)) {
+            throw new errors_js_1.SessionError('invalid-transport', 'the transport factory returned a value that is not a transport');
+        }
+        return transport;
+    }
     async doConnect(fromTimer) {
         // True until the machine has been walked to `connecting`: a
         // failure while this holds came from loadCredsOnce() — the store
@@ -1070,7 +1131,7 @@ class ClientFacade {
             this.events.emit('connection', { state: fromTimer ? 'reconnecting' : 'connecting' });
             this.moveToConnecting();
             preAttempt = false;
-            const transport = this.transportFactory(this.url);
+            const transport = this.buildTransport();
             this.transport = transport;
             this.failureClose = false;
             // HB-726: the old reassembler owns a deadline timer that
@@ -1903,10 +1964,31 @@ class ClientFacade {
         const transport = this.transport;
         this.detachTransport();
         if (transport) {
-            void transport.close().catch(() => {
-                // already failing; nothing further to surface
-            });
-            transport.dispose();
+            // HB-797: cleanup runs inside doConnect's catch, so a throw
+            // here would abort the attempt-failed path itself and wedge
+            // the machine in `connecting`. The factory result is
+            // shape-validated before it is stored, but teardown still
+            // guards every call: a close()/dispose() that is missing or
+            // throws is swallowed — the attempt is already failing and
+            // nothing further may surface from its cleanup.
+            if (typeof transport.close === 'function') {
+                try {
+                    void transport.close().catch(() => {
+                        // already failing; nothing further to surface
+                    });
+                }
+                catch {
+                    // close() threw synchronously; nothing further to surface
+                }
+            }
+            if (typeof transport.dispose === 'function') {
+                try {
+                    transport.dispose();
+                }
+                catch {
+                    // already failing; nothing further to surface
+                }
+            }
         }
     }
     detachTransport() {

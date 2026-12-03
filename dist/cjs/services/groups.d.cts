@@ -3,11 +3,36 @@ import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/node.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
+/**
+ * Bot-product values recorded for the participant `bot_product`
+ * attribute (D-1722-A): the closed set the wire schema names. A
+ * participant attribute outside this set is not a recorded value and
+ * is not surfaced — the parser never fabricates a product identity.
+ */
+export declare const GROUP_BOT_PRODUCTS: readonly ["1p_Caravan", "1p_CoExV2", "1p_GroupMuse", "1p_MAIBAHubChat", "1p_MetaAI", "1p_MetaAIThread", "1p_Muse", "1p_TEE", "1p_WAForWork", "1p_WAIAS", "3p_Agent"];
+export type GroupBotProduct = (typeof GROUP_BOT_PRODUCTS)[number];
 export interface GroupParticipant {
     id: string;
     admin?: string;
     phoneNumber?: string;
     lid?: string;
+    /** Recorded bot product of a bot participant (D-1722-A), when the stanza names one. */
+    botProduct?: GroupBotProduct;
+}
+/** One recorded group encryption key (D-1722-A): numeric id/update stamps plus the raw key bytes. */
+export interface GroupEncryptionKeyMaterial {
+    keyId: number;
+    keyUpdateTime: number;
+    key: Uint8Array;
+}
+/**
+ * The `<encryption_keys>` child of a group node (D-1722-A), which
+ * replaces the removed `light_e2ee` node in the recorded schema: a
+ * group encryption key, plus a membership form key when present.
+ */
+export interface GroupEncryptionKeys {
+    groupEncryptionKey: GroupEncryptionKeyMaterial;
+    membershipFormKey?: GroupEncryptionKeyMaterial;
 }
 export interface GroupMetadata {
     id: string;
@@ -25,6 +50,8 @@ export interface GroupMetadata {
     memberAddMode: 'admin' | 'all_member';
     isCommunity: boolean;
     linkedParent?: string;
+    /** Recorded group encryption keys (D-1722-A), when the group node carries them. */
+    encryptionKeys?: GroupEncryptionKeys;
 }
 export interface ParticipantOutcome {
     jid: string;

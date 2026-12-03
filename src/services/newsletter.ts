@@ -370,6 +370,9 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 
 export type NewsletterBatchAction = 'follow' | 'unfollow' | 'mute' | 'unmute' | 'delete'
 
+/** The recorded batch actions (D-1698-C); any other caller-supplied value is refused at the boundary. */
+const NEWSLETTER_BATCH_ACTIONS: readonly NewsletterBatchAction[] = ['follow', 'unfollow', 'mute', 'unmute', 'delete']
+
 export interface NewsletterBatchOutcome {
 	jid: string
 	ok: boolean
@@ -540,6 +543,15 @@ export class NewsletterService implements DomainService {
 		jids: string[],
 		options?: { delayMs?: number; sleep?: (ms: number) => Promise<void> }
 	): Promise<NewsletterBatchOutcome[]> {
+		// The action is caller-supplied and TypeScript cannot police a
+		// plain-JS caller: an unrecorded value must be refused here,
+		// because the dispatch below has no branch for it and would
+		// otherwise report success for work that was never sent
+		// (HB-729 addendum 5).
+		if (!NEWSLETTER_BATCH_ACTIONS.includes(action)) {
+			throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${String(action)}"`, {})
+		}
+
 		if (!Array.isArray(jids) || jids.length === 0) {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {})
 		}
@@ -576,6 +588,11 @@ export class NewsletterService implements DomainService {
 					return this.unmuteNewsletter(jid)
 				case 'delete':
 					return this.deleteNewsletter(jid)
+				default:
+					// Unreachable while the boundary check above stands;
+					// kept so a future dispatch path can never fall
+					// through to a fabricated success (HB-729 add. 5).
+					throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${String(action)}"`, {})
 			}
 		}
 

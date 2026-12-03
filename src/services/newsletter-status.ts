@@ -28,11 +28,13 @@
 // Every malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'newsletter-status/'.
 
+import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
-import { assertIqOk, stanzaErrorOf } from './iq.js'
+import type { DomainService } from './host.js'
+import { assertIqOk, attrOf, stanzaErrorOf } from './iq.js'
 import { buildMessageProto, parseMessageProto, type ContentInput } from './message-proto.js'
 
 // ---- guards -----------------------------------------------------------------
@@ -246,6 +248,122 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 		...(typeof attrs['type'] === 'string' ? { type: attrs['type'] as string } : {}),
 		...(Number.isFinite(tAttr) && tAttr > 0 ? { messageTimestamp: Math.trunc(tAttr) * 1000 } : {}),
 		content: parsed
+	}
+}
+
+// ---- channel status receive wiring (D-1704-C, receive side) -------------------------
+//
+// The parser above has existed since the publish shape was recorded;
+// what was missing is the wiring that feeds it. The recorded receive
+// behaviour: a top-level <status> stanza whose sender is a channel
+// and whose <plaintext> child decodes is surfaced as an event; a
+// <status> stanza that is NOT a channel status is answered with a
+// stanza ack (the tree's recorded ack shape, with the stanza's own
+// class) so it is neither swallowed nor redelivered forever.
+
+/** Events of the channel-status receiver, declared on its own bus map. */
+export type ChannelStatusEventMap = {
+	'newsletter.channel-status': { status: ChannelStatusReceived }
+}
+
+/**
+ * Build the ACK answering one <status> stanza that is not a channel
+ * status, following the tree's recorded ack shape (the notification
+ * ack pattern with the stanza's own class): <ack class="status" id
+ * to>, echoing the stanza's type/participant/recipient when present.
+ * A stanza without a sender or an id cannot be acked and yields
+ * undefined.
+ */
+export const buildChannelStatusAckNode = (node: unknown): BinaryNode | undefined => {
+	if (!node || typeof node !== 'object' || (node as BinaryNode).tag !== 'status') {
+		return undefined
+	}
+
+	const stanza = node as BinaryNode
+	const from = attrOf(stanza, 'from')
+	const id = attrOf(stanza, 'id')
+	if (!from || !id) {
+		return undefined
+	}
+
+	const attrs: Record<string, string> = { class: 'status', id, to: from }
+	const type = attrOf(stanza, 'type')
+	if (type) {
+		attrs['type'] = type
+	}
+
+	const participant = attrOf(stanza, 'participant')
+	if (participant) {
+		attrs['participant'] = participant
+	}
+
+	const recipient = attrOf(stanza, 'recipient')
+	if (recipient) {
+		attrs['recipient'] = recipient
+	}
+
+	return { tag: 'ack', attrs }
+}
+
+/**
+ * Receive-side wiring for channel statuses (D-1704-C): subscribes to
+ * top-level <status> stanzas on the session port, decodes channel
+ * statuses through parseChannelStatusNode and emits them as
+ * 'newsletter.channel-status', and acks every <status> stanza that is
+ * not a decodable channel status. Owns exactly one port subscription;
+ * dispose() releases it. Peer data never breaks the receive loop: a
+ * malformed stanza degrades to the ack path, and a failed ack send is
+ * a missed redelivery guard, never a crash.
+ */
+export class ChannelStatusReceiver implements DomainService {
+	readonly name = 'newsletter-status'
+	private unsubscribe: (() => void) | undefined
+
+	constructor(
+		private readonly port: SessionPort,
+		private readonly bus?: TypedBus<ChannelStatusEventMap>
+	) {}
+
+	start(): void {
+		if (this.unsubscribe) {
+			return
+		}
+
+		this.unsubscribe = this.port.onNode('status', (node) => {
+			try {
+				this.handleStatusNode(node)
+			} catch {
+				// Peer data must never break the receive loop.
+			}
+		})
+	}
+
+	dispose(): void {
+		this.unsubscribe?.()
+		this.unsubscribe = undefined
+	}
+
+	private handleStatusNode(node: BinaryNode): void {
+		let received: ChannelStatusReceived | undefined
+		try {
+			received = parseChannelStatusNode(node)
+		} catch {
+			received = undefined
+		}
+
+		if (received !== undefined) {
+			this.bus?.emit('newsletter.channel-status', { status: received })
+			return
+		}
+
+		const ack = buildChannelStatusAckNode(node)
+		if (ack !== undefined) {
+			try {
+				this.port.sendNode(ack)
+			} catch {
+				// A failed ack is a missed redelivery guard, never a crash.
+			}
+		}
 	}
 }
 

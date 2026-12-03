@@ -6,9 +6,42 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.5.** The design
+**Status: released as `@aunucore/baileys` 3.0.6.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.6
+
+Full VoIP signalling and sticker support, plus the rest of the
+verified maintenance queue. Incoming call stanzas are now parsed
+into normalized call events (offer, preaccept, transport,
+relay-latency and terminate reasons — a terminate with
+`reason="timeout"` surfaces as a timeout), acknowledged with a
+proper `<call>` ack, and tracked by a local call state machine
+(ringing / accepted / missed / rejected / ended, with timestamps,
+durations and a bounded missed-call timer). `createCallLink`
+mints audio and video call links, and scheduled-call creation and
+edit messages are supported at the protocol layer (Message fields
+61 and 65). Outbound call control (offer / accept / terminate) and
+the media plane stay behind the host port — their wire grammar is
+not part of the recorded protocol surface.
+
+Stickers graduate to a general toolkit: a WebP EXIF writer and
+reader for pack metadata (`buildSticker` / `sendSticker` with
+pack id, name, publisher and emojis, plus the shared
+`sound-sha256` payload), sticker size probing for VP8 / VP8L /
+VP8X / animated WebP, and Lottie sticker flags (`isLottie`,
+Message field 21) on the send and receive paths.
+
+Also in: PDO resend-key enumeration, an OGG/Opus code-3
+repacketizer, the receive side of channel status, group
+`bot_product` and `encryption_keys` parsing — and the full batch
+of verified fixes: media direct-URL placeholder folding, the
+auth-state snapshot race, throwing-`creds()` send paths, the
+duplicate-id send race, unvalidated transport factories and
+unbounded reconnect awaits, `seedIdentity` serialization against
+identity bootstrap, signed pre-key record validation, and
+`newsletterBatchAction` action validation.
 
 ## What's new in 3.0.5
 

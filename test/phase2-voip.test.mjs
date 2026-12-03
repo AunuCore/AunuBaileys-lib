@@ -161,7 +161,21 @@ test('voip: signaling service tracks transitions, and dispose zeroes listeners a
 	port.emitNode('call', node('call', { from: PEER }, [node('offer', { 'call-id': 'c1' }, [node('video', {})])]))
 	port.emitNode('call', node('call', { from: PEER }, [node('accept', { 'call-id': 'c1' })]))
 	assert.equal(seen.length, 2)
-	assert.deepEqual(service.callState('c1'), { callId: 'c1', peer: PEER, status: 'accept', video: true, sequence: 2 })
+	// Batch C: the tracked record is now the state-machine snapshot
+	// (phase + local timestamps + bounded history ride along).
+	const state = service.callState('c1')
+	assert.equal(state.callId, 'c1')
+	assert.equal(state.peer, PEER)
+	assert.equal(state.status, 'accept')
+	assert.equal(state.phase, 'accepted')
+	assert.equal(state.video, true)
+	assert.equal(state.sequence, 2)
+	assert.equal(typeof state.startedAt, 'number')
+	assert.equal(state.answeredAt, state.history[1].at)
+	assert.deepEqual(
+		state.history.map((entry) => entry.status),
+		['offer', 'accept']
+	)
 	assert.equal(service.trackedCallCount, 1)
 	service.dispose()
 	assert.equal(port.handlerCount('call'), 0)

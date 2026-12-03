@@ -7,7 +7,7 @@
 export { ServiceHost } from './host.js';
 export { ClientEventBridge } from './event-bridge.js';
 export { GROUP_SERVER_JID, SERVER_JID, assertIqOk, attrOf, childOf, childText, childrenNamed, childrenOf, requireIqResult, sanitizeInt, sanitizeLimit, stanzaErrorOf, textOf, unsupportedError, IqClient } from './iq.js';
-export { GroupsService, parseGroupNode } from './groups.js';
+export { GROUP_BOT_PRODUCTS, GroupsService, parseGroupNode } from './groups.js';
 export { AppStatePatcher, SYNC_ACTION_FIELD, boolAction } from './appstate.js';
 export { ChatsService } from './chats.js';
 export { ContactsService } from './contacts.js';
@@ -17,7 +17,7 @@ export { MediaService, NEWSLETTER_MEDIA_PATH } from './media.js';
 export { PrivacyService } from './privacy.js';
 export { NotificationsService } from './notifications.js';
 export { BusinessService } from './business.js';
-export { AntiTeleGuard, CallsService } from './calls.js';
+export { AntiTeleGuard, CALL_LINK_AUDIO_PREFIX, CALL_LINK_VIDEO_PREFIX, CallsService, buildCallAckNode, buildCallLinkNode, buildCallLinkUrl, callStatusFromNode, parseCallEvents, parseCallLink } from './calls.js';
 export { createCommunityUnsupported, createGraphQlUnsupported, createInteropUnsupported, createManagedAccountUnsupported, createRegistrationUnsupported, createUnsupportedServices } from './unsupported.js';
 export { INTEROP_DEFAULT_SERVER, createInteropHelpers, isInteropJid, parseInteropJid } from './interop.js';
 export { MexTransportService } from './mex-transport.js';
@@ -25,6 +25,8 @@ export { EXCLUDED_CONFIG_OPTIONS, SERVICE_EVENT_NAMES } from './events-config.js
 export { BOT_CAPABILITY_TYPES, buildMessageProto, buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
 export { BIZ_REQUIRED_KINDS, assertAddressable, buildOutgoing, mediaSpoilerOf, relayOutgoing, withMediaSpoiler } from './content.js';
 export { SOUND_STICKER_MAX_AUDIO_BYTES, SOUND_STICKER_MAX_STICKER_BYTES, buildSoundSticker, computeSoundSha256, sendSoundSticker, stampSoundSha256IntoWebP } from './sound-sticker.js';
+export { buildExifChunkData, buildStickerExifPayload, isWebPBuffer, readSoundSha256FromWebP, readStickerExifFromWebP, readWebpChunks, readWebpExifData, webpCanvasSize, webpIsAnimated, writeStickerExifToWebP, writeWebpExif } from './sticker-exif.js';
+export { STICKER_MAX_BYTES, buildSticker, inspectStickerWebp, sendSticker } from './sticker.js';
 export { MemoryMessageStore, MessagesService, buildBizCompanionNode, generateMessageId, peerIdFromJid } from './messages.js';
 export { PollManager, sha256HexOf } from './poll.js';
 export { getMediaType, inspectMediaDownload } from './media-inspect.js';
@@ -34,7 +36,9 @@ export { PAYMENT_FIELD_OFFSET, REMINDER_FREQUENCIES, REMINDER_STATUSES, SPLIT_PA
 export { MAX_RICH_PRIMITIVES, RICH_EDIT_PROTOCOL_TYPE, buildRichEdit, buildRichMessage, compileRichMessage, parseRichEdit } from './rich-message.js';
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow } from './scheduled.js';
-export { buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck } from './newsletter-status.js';
+export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck } from './newsletter-status.js';
+export { parseOggOpusPackets, repacketizeOggOpusToCode3 } from './ogg-opus.js';
+export { buildPdoResendKeys } from './pdo-resend.js';
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors } from './modern-constructors.js';
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest } from './history-sync.js';
 export { AIRichBuilder, ButtonBuilder, ButtonV2Builder, CarouselBuilder, MAX_BUILDER_BUTTONS, MAX_CAROUSEL_CARDS, MB, MESSAGE_BUILDER_VERSION, Toolkit } from './message-builder.js';
@@ -46,7 +50,7 @@ export { MAX_MUSIC_ALLOWED_HOSTS, MUSIC_ALLOWLIST_DEFERRED_REASON, STICKER_CONST
 export { MAX_VOICE_WAKE_PHRASE_LENGTH, MAX_VOICE_WAKE_SCOPES, VOICE_RECOGNITION_DEFERRED_REASON, VoiceWakePhraseStore, bindVoiceRecognition, matchVoiceWakePhrase, normalizeWakeText } from './voice-wake.js';
 export { HTML_APP_BUDGET_BYTES, HTML_APP_CEILING_BYTES, HTML_APP_GUARD_DEFERRED_REASON, MAX_MULTIPLAYER_SEAT, MULTIPLAYER_RECONNECT_INITIAL_MS, MULTIPLAYER_RECONNECT_MAX_MS, MULTIPLAYER_TRANSPORT_DEFERRED_REASON, buildMultiplayerPrelude, multiplayerReconnectDelayMs, validateHtmlApp } from './html-app.js';
 export { AudioNormalizer, BroadcastRelay, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, KeepInChat, LOCATION_CARD_DEFERRED, MAX_BROADCAST_JIDS, broadcastJidList, buildFooterAudio, buildLocationButtonCard, buildProductHeader, buildStickerReaction, buildViewOnceText, keepInChat, normalizeAudioWith, sendLocationButtonCard, sendStickerReaction, sendViewOnceText, unkeepInChat, validateAudioNormalizeParams, validateBroadcastJidList, validateKeepMessageKey } from './relay-extras.js';
-export { MAX_CALL_FRAME_BYTES, MAX_FRAMES_PER_PUMP, MAX_TRACKED_CALLS, MediaFeeder, VOIP_DEFERRED_WIRE_SURFACES, VoipSignalingService, parseCallTransitions } from './voip.js';
+export { DEFAULT_MISSED_CALL_TIMEOUT_MS, MAX_CALL_FRAME_BYTES, MAX_CALL_HISTORY_ENTRIES, MAX_ENDED_CALL_HISTORY, MAX_FRAMES_PER_PUMP, MAX_TRACKED_CALLS, MediaFeeder, VOIP_DEFERRED_WIRE_SURFACES, VoipSignalingService, parseCallTransitions, registerCallServices } from './voip.js';
 export { MAX_VOICE_AUDIO_BYTES, MAX_VOICE_SAMPLE_RATE, MIN_VOICE_SAMPLE_RATE, VoiceRecognitionService } from './voice-recognition.js';
 export { MAX_USERNAME_QUERY_USERS, USERNAME_MAX_LENGTH, UsernameService, buildUsernameQueryNode, isUsernameFormatValid, parseUsernameList, validateUsernameFormat } from './username.js';
 export { RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS, createReconnectManager } from './reconnect-manager.js';

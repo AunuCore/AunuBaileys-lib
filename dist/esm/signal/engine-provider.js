@@ -455,6 +455,29 @@ const assertStoredRegistrationId = (registrationId) => {
     }
 };
 /**
+ * Shape guard for a signed pre-key record loaded from a host store,
+ * shared by every path that consumes one (HB-800): the record is key
+ * material a bundle will publish verbatim or a caller will trust, so
+ * a damaged record — missing key pair, missing signature, wrong byte
+ * lengths — must fail here with a structured error instead of
+ * surfacing as a raw TypeError from the copy helpers or, worse,
+ * being handed back as if it were valid.
+ */
+const assertStoredSignedPreKey = (record) => {
+    if (!isRecord(record) ||
+        !isIntegerInRange(record.keyId, 0, MAX_KEY_ID) ||
+        !isRecord(record.keyPair) ||
+        !isPublicKey(record.keyPair.publicKey) ||
+        !isBytes(record.keyPair.privateKey) ||
+        record.keyPair.privateKey.byteLength !== 32 ||
+        !isBytes(record.signature) ||
+        record.signature.byteLength !== 64) {
+        throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
+            keyId: isRecord(record) ? record.keyId : null
+        });
+    }
+};
+/**
  * Same guard for sender-key states: every field the group paths are
  * about to feed into curve/HMAC primitives is shape-checked at load,
  * so damaged store data produces a structured error instead of a raw
@@ -768,13 +791,21 @@ export class EngineSignalProvider {
             throw new SignalError('prekey-failed', `failed to persist the pre-key high-water mark: ${describe(err)}`);
         }
     }
-    /** Run `operation` after every previously queued operation for `key` settles. */
-    serializeOp(key, operation) {
+    /**
+     * Queue `operation` after every previously queued operation for
+     * `key` settles and return its RAW result promise. The stored
+     * tail never rejects, so one failed operation cannot poison the
+     * chain for the next caller; the failure itself is delivered
+     * through the result only, and the result settles only when the
+     * operation itself settles. Callers that merely need to bound
+     * their own wait use serializeOp instead; the identity bootstrap
+     * memoises this raw promise so the memo is freed by the body's
+     * own settlement — never by a wait timeout expiring while the
+     * body is still writing (HB-577 addendum, HB-799).
+     */
+    chainOp(key, operation) {
         const previous = this.opChains.get(key) ?? Promise.resolve();
         const result = previous.then(operation);
-        // The stored tail never rejects, so one failed operation cannot
-        // poison the chain for the next caller; the failure itself is
-        // delivered through `result` only.
         const tail = result.then(() => undefined, () => undefined);
         this.opChains.set(key, tail);
         void tail.then(() => {
@@ -782,7 +813,11 @@ export class EngineSignalProvider {
                 this.opChains.delete(key);
             }
         });
-        return this.withOperationTimeout(result, `chain:${key}`);
+        return result;
+    }
+    /** Run `operation` after every previously queued operation for `key` settles. */
+    serializeOp(key, operation) {
+        return this.withOperationTimeout(this.chainOp(key, operation), `chain:${key}`);
     }
     /**
      * Raw signed pre-key creation: generate, sign with the identity key,
@@ -872,19 +907,42 @@ export class EngineSignalProvider {
      * Seed the identity and registrationId from an external authority
      * (the client's loaded credentials, HB-733) BEFORE the provider
      * bootstraps its own. The seed only fills EMPTY store slots: a
-     * store that already holds an identity or registrationId keeps it,
-     * and a bootstrap already in flight is left alone — its attempt
-     * owns the store until it settles. Without this, a provider
-     * created with an empty store generates a random identity that
-     * diverges from the identity the session's credentials advertise
-     * (the migration path derives the signal identity from the creds;
-     * the native path must agree with it).
+     * store that already holds an identity or registrationId keeps
+     * it. Without this, a provider created with an empty store
+     * generates a random identity that diverges from the identity
+     * the session's credentials advertise (the migration path
+     * derives the signal identity from the creds; the native path
+     * must agree with it).
+     *
+     * The seed is serialised against the identity bootstrap on the
+     * 'identity' chain (HB-799): the bootstrap body runs on the same
+     * chain, so a seed and a bootstrap can never interleave their
+     * store reads and writes and leave the store holding one
+     * identity with a signed pre-key signed by another. A seed that
+     * arrives while a bootstrap is in flight waits for that attempt
+     * to settle, then acts on the final state — if the bootstrap
+     * produced an identity the seed leaves it alone, and if the
+     * bootstrap FAILED the seed still lands instead of being
+     * silently dropped, so the next bootstrap reads the seeded
+     * identity rather than generating a random one.
      */
     async seedIdentity(seed) {
         assertStoredIdentity(seed?.identity);
         assertStoredRegistrationId(seed?.registrationId);
-        if (this.identityReady) {
-            return;
+        // Captured synchronously at call time: an attempt already in
+        // flight is queued AHEAD of this seed on the identity chain,
+        // so awaiting it inside the locked body can never deadlock
+        // against an attempt queued behind the seed.
+        const inFlight = this.identityReady;
+        return this.serializeOp('identity', () => this.seedIdentityLocked(seed, inFlight));
+    }
+    async seedIdentityLocked(seed, inFlight) {
+        if (inFlight) {
+            // The bootstrap's outcome is not the seed's outcome: a
+            // failed attempt frees the memo and may have written
+            // nothing, so the seed proceeds to fill whatever slots
+            // are still empty either way.
+            await inFlight.then(() => undefined, () => undefined);
         }
         try {
             const existingIdentity = await this.store.loadIdentity();
@@ -908,7 +966,14 @@ export class EngineSignalProvider {
     /** Identity material is generated once, through the store, then reused. */
     ensureIdentity() {
         if (!this.identityReady) {
-            const attempt = (async () => {
+            // The bootstrap body runs on the 'identity' chain (HB-799):
+            // seedIdentity queues on the same chain, so a seed and a
+            // bootstrap can never interleave their store writes. The
+            // memo holds the RAW chain result, not a timeout race —
+            // it is freed only when the body itself settles (HB-577
+            // addendum) — while each caller's wait stays bounded by
+            // the withOperationTimeout at the end of this method.
+            const attempt = this.chainOp('identity', async () => {
                 let identity = await this.store.loadIdentity();
                 if (!identity) {
                     const generated = engine.keyhelper.generateIdentityKeyPair();
@@ -944,7 +1009,7 @@ export class EngineSignalProvider {
                     await this.createPreKeysRaw(INITIAL_PRE_KEY_START_ID, INITIAL_PRE_KEY_COUNT);
                 }
                 return { identity, registrationId };
-            })().catch((err) => {
+            }).catch((err) => {
                 throw err instanceof SignalError
                     ? err
                     : new SignalError('identity-failed', `failed to initialise signal identity: ${describe(err)}`);
@@ -1099,6 +1164,12 @@ export class EngineSignalProvider {
             throw new SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`);
         }
         if (existing) {
+            // The loaded record is shape-validated before it is
+            // copied (HB-800): a host store can hand back a record
+            // with no key pair or no signature, which the copy would
+            // either deref into a raw TypeError or hand back as if
+            // it were valid.
+            assertStoredSignedPreKey(existing);
             return copySignedPreKeyRecord(existing);
         }
         return this.createSignedPreKeyRaw(identity, keyId);
@@ -1142,19 +1213,9 @@ export class EngineSignalProvider {
             throw new SignalError('missing-signed-pre-key', 'no signed pre-key is stored for this identity');
         }
         // The bundle is published verbatim, so a damaged stored record
-        // must fail here rather than ship malformed key material.
-        if (!isRecord(current) ||
-            !isIntegerInRange(current.keyId, 0, MAX_KEY_ID) ||
-            !isRecord(current.keyPair) ||
-            !isPublicKey(current.keyPair.publicKey) ||
-            !isBytes(current.keyPair.privateKey) ||
-            current.keyPair.privateKey.byteLength !== 32 ||
-            !isBytes(current.signature) ||
-            current.signature.byteLength !== 64) {
-            throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
-                keyId: isRecord(current) ? current.keyId : null
-            });
-        }
+        // must fail here rather than ship malformed key material
+        // (the shared shape guard, HB-800).
+        assertStoredSignedPreKey(current);
         // Shape is not consistency (HB-577 addendum): a stored signed
         // pre-key whose signature does not verify against the stored
         // identity key means the two halves of the bootstrap landed

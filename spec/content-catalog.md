@@ -247,13 +247,13 @@ Vektor:
 |---|---|
 | Nama bentuk | Media stiker |
 | Kunci konten publik | `sticker` |
-| Bentuk proto | Pesan stiker (field 26): url 1, fileSha256 2, fileEncSha256 3, mediaKey 4, mimetype 5, height 6, width 7, directPath 8, fileLength 9, mediaKeyTimestamp 10, isAnimated 13, contextInfo 17, isAvatar 19, emojis 25 |
-| Aturan generate | Media inti wajib seperti gambar |
+| Bentuk proto | Pesan stiker (field 26): url 1, fileSha256 2, fileEncSha256 3, mediaKey 4, mimetype 5, height 6, width 7, directPath 8, fileLength 9, mediaKeyTimestamp 10, isAnimated 13, contextInfo 17, isAvatar 19, isLottie 21, emojis 25 |
+| Aturan generate | Media inti wajib seperti gambar; isLottie (D-1076-A) ditulis pada field 21 hanya bila true — nomor field tercatat pada skema protobuf referensi yang menjadi sumber cross-validation pohon (pesan stiker, `isLottie = 21`), perilaku donor 2.x menyalin flag masukan ke pesan stiker |
 | Syarat relay | Node `<biz>`: tidak. Stempel: tidak |
 | Syarat kutipan dan sebutan | contextInfo baku |
 | Peringatan render | — |
 | Aturan pengalamatan | Mengikuti mode chat |
-| Status vektor | Terverifikasi — vektor `sticker-basic` |
+| Status vektor | Terverifikasi — vektor `sticker-basic` + `sticker-lottie` |
 
 Vektor:
 
@@ -263,6 +263,15 @@ Vektor:
   "shape": "Media stiker",
   "bytes": "d201a9010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004",
   "notes": "Stiker WebP statis."
+}
+```
+
+```json
+{
+  "name": "sticker-lottie",
+  "shape": "Media stiker",
+  "bytes": "d201ac010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004a80101",
+  "notes": "Seperti sticker-basic, ditambah isLottie field 21 = true (D-1076-A)."
 }
 ```
 
@@ -968,6 +977,31 @@ Vektor:
 }
 ```
 
+#### Metadata paket pada EXIF WebP (D-1100-A)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Metadata paket stiker pada EXIF WebP (sticker EXIF) |
+| Kunci konten publik | (bukan kunci konten — permukaan byte WebP; modul `src/services/sticker-exif.ts`, helper kirim `src/services/sticker.ts`) |
+| Bentuk byte | Chunk `EXIF` pada kontainer RIFF/WebP; payload = header TIFF little-endian dengan satu entri IFD (tag 0x5741, tipe 7) yang nilainya dokumen JSON, disimpan tepat sesudah IFD pada offset 26. Kunci dokumen tercatat: `sticker-pack-id`, `sticker-pack-name`, `sticker-pack-publisher`, `emojis` (array string) — fakta donor lini 2.x (modul sticker-exif donor); kunci `sound-sha256` berbagi payload yang sama (lihat Stiker bersuara) |
+| Aturan generate | Hanya kunci tercatat yang ditulis, dalam urutan tercatat; minimal satu field hadir. Penulisan mengganti chunk EXIF lama, menyetel flag EXIF VP8X (0x08) — header VP8X disintesis untuk berkas VP8/VP8L polos — dan membangun ulang ukuran RIFF; idempoten. `soundSha256` bila hadir wajib 64 hex dan dinormalkan huruf kecil |
+| Syarat relay | — (metadata hidup di dalam byte media, bukan di proto) |
+| Syarat kutipan dan sebutan | — |
+| Peringatan render | Sisi terima: reader EXIF tidak pernah melempar — EXIF absen/rusak/tanpa kunci tercatat terbaca sebagai tidak ada metadata; field bertipe salah dibuang per field. `sound-sha256` sisi terima dimunculkan reader yang sama (`readSoundSha256FromWebP`) |
+| Aturan pengalamatan | — |
+| Status vektor | Terverifikasi — vektor `sticker-exif-pack` (payload EXIF untuk packId `pack1`, nama `Pack One`, penerbit `Publisher`, emojis `[😀]`) |
+
+Vektor (byte chunk EXIF, bukan proto):
+
+```json
+{
+  "name": "sticker-exif-pack",
+  "shape": "Metadata paket pada EXIF WebP (D-1100-A)",
+  "bytes": "49492a0008000000010041570700710000001a000000000000007b22737469636b65722d7061636b2d6964223a227061636b31222c22737469636b65722d7061636b2d6e616d65223a225061636b204f6e65222c22737469636b65722d7061636b2d7075626c6973686572223a225075626c6973686572222c22656d6f6a6973223a5b22f09f9880225d7d",
+  "notes": "Header TIFF 'II' + satu entri 0x5741 tipe 7, panjang payload 113, offset nilai 26; JSON: {\"sticker-pack-id\":\"pack1\",\"sticker-pack-name\":\"Pack One\",\"sticker-pack-publisher\":\"Publisher\",\"emojis\":[\"😀\"]}."
+}
+```
+
 #### Widget a2ui
 
 | Kolom | Isi |
@@ -1629,14 +1663,54 @@ dipakai hanya untuk validasi sebelum penolakan DEFERRED.
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | scheduled call creation / edit message |
-| Kunci konten publik | (belum ada — DEFERRED) |
-| Bentuk proto | TIDAK TERCATAT di recon-1481 (varian buat dan edit sama-sama tidak tercatat) |
+| Kunci konten publik | Bentuk wire-nya kini TERCATAT dari skema (lihat dua entri sesudah ini): kunci konten `scheduledCallCreation` / `scheduledCallEdit` di `src/services/message-proto.ts`. Konstruktor deskriptif `buildScheduledCallMessage` di `src/services/modern-constructors.ts` tetap DEFERRED (lihat catatan) |
+| Bentuk proto | TERCATAT dari skema referensi (Batch C 3.0.6): Message field 61 = ScheduledCallCreationMessage, field 65 = ScheduledCallEditMessage — tata letak sub-pesan persis pada dua entri berikutnya |
 | Aturan generate | Masukan deskriptif tervalidasi: `startTime` angka wajib, disanitasi finite dan positif; `mode` opsional `create`/`edit` (bawaan `create`); mode `edit` wajib `callId` string tidak kosong. Sesudah validasi: ditolak DEFERRED |
-| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
-| Syarat kutipan dan sebutan | Tidak tercatat |
-| Peringatan render | Tidak tercatat |
-| Aturan pengalamatan | Tidak tercatat |
-| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+| Syarat relay | Untuk kunci konten message-proto: pipa generate↔relay bersama seperti kunci konten lain. Untuk konstruktor deskriptif: tidak dapat ditetapkan |
+| Peringatan render | Konstruktor deskriptif TETAP deferred walau bentuk wire-nya kini tercatat: kontrak masukannya yang tercatat (mode `edit` hanya membawa `callId` string) tidak dapat membentuk MessageKey tercatat (chat + id + participant) yang dituntut bentuk edit, dan unit `startTime`-nya tidak dinyatakan skema — memetakannya berarti mengarang. Pemanggil memakai kunci konten `scheduledCallCreation`/`scheduledCallEdit` langsung lewat pipa pesan |
+| Status vektor | Bentuk wire: Terverifikasi — vektor `scheduled-call-creation-basic` + `scheduled-call-edit-cancel`. Konstruktor deskriptif: DEFERRED (alasan di atas) |
+
+#### Pesan pembuatan panggilan terjadwal (scheduledCallCreation)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | scheduled call creation message |
+| Kunci konten publik | `scheduledCallCreation` — `buildMessageProto` / `parseMessageProto` di `src/services/message-proto.ts`, tipe `ScheduledCallCreationInput` |
+| Bentuk proto | Message field 61 (bytes). Sub-pesan: field 1 `scheduledTimestampMs` int64 (varint, ms); field 2 enum callType (UNKNOWN 0, VOICE 1, VIDEO 2); field 3 `title` string. Skema tidak menamai field contextInfo untuk bentuk ini |
+| Aturan generate | `scheduledTimestampMs` wajib angka finite non-negatif (di-trunc; dienkode varint 64-bit); `callType` opsional `voice`/`video` (selain itu ditolak `invalid-scheduled-call`); `title` opsional string. Parse: nilai enum selain 1/2 tidak memunculkan `callType` (tidak dikarang) |
+| Status vektor | Terverifikasi — vektor `scheduled-call-creation-basic` (decoder independen memverifikasi field 61 + sub-field 1/2/3 dari byte yang sama) |
+
+Vektor (masukan tetap `{ scheduledTimestampMs: 1893456000000, callType: 'video', title: 'Team call' }`; hex = buildMessageProto):
+
+```json
+{
+  "name": "scheduled-call-creation-basic",
+  "shape": "scheduled call creation message",
+  "bytes": "ea03140880e896d68d3710021a095465616d2063616c6c",
+  "notes": "Field 61 membungkus sub-pesan: field 1 varint 1893456000000, field 2 varint 2 (VIDEO), field 3 'Team call'. Round-trip parseMessageProto mengembalikan masukan yang sama."
+}
+```
+
+#### Pesan edit panggilan terjadwal (scheduledCallEdit)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | scheduled call edit message |
+| Kunci konten publik | `scheduledCallEdit` — `buildMessageProto` / `parseMessageProto` di `src/services/message-proto.ts`, tipe `ScheduledCallEditInput` |
+| Bentuk proto | Message field 65 (bytes). Sub-pesan: field 1 MessageKey (remoteJid 1 string, fromMe 2 bool, id 3 string, participant 4 string — skema MessageKey tercatat); field 2 enum editType (UNKNOWN 0, CANCEL 1 — satu-satunya edit yang dinamai skema) |
+| Aturan generate | `key` wajib kunci lengkap (chat + id tidak kosong, penjaga `buildMessageKey` bersama); `editType` opsional, hanya `cancel` diterima (selain itu ditolak `invalid-scheduled-call`). Parse: editType selain 1 tidak memunculkan `editType` |
+| Status vektor | Terverifikasi — vektor `scheduled-call-edit-cancel` (decoder independen memverifikasi field 65 + MessageKey 1/2/3/4 + editType 1) |
+
+Vektor (masukan tetap key `{ chat: '628111@s.whatsapp.net', fromMe: true, id: 'CALLMSG1', participant: '628222@s.whatsapp.net' }`, `editType: 'cancel'`; hex = buildMessageProto):
+
+```json
+{
+  "name": "scheduled-call-edit-cancel",
+  "shape": "scheduled call edit message",
+  "bytes": "8a043e0a3a0a1536323831313140732e77686174736170702e6e657410011a0843414c4c4d534731221536323832323240732e77686174736170702e6e65741001",
+  "notes": "Field 65 membungkus sub-pesan: field 1 MessageKey (remoteJid, fromMe=true, id, participant), field 2 varint 1 (CANCEL). Round-trip parseMessageProto mengembalikan masukan yang sama."
+}
+```
 
 #### Konstruktor sebutan status (status-mention)
 
@@ -2674,6 +2748,83 @@ membawa anak `<video/>`):
 }
 ```
 
+### Transisi panggilan masuk — parse diperkaya (Batch C 3.0.6, tercatat dari referensi paritas)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | inbound call event parse (enriched, recorded) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `parseCallEvents` + `callStatusFromNode`, tipe `CallEvent` di `src/services/calls.ts` |
+| Bentuk proto | Bukan bentuk keluar: parser atas stanza `<call from="…" t="…" offline?>` — setiap anak ber-`call-id` adalah satu event: `chatId` = `from` stanza; `from` = atribut `from` anak, else `call-creator` anak, else pengirim stanza; `callerPn` = atribut `caller_pn` anak; `date` = atribut `t` stanza (detik) sebagai Date (absen bila `t` tak terpakai); `offline` = kehadiran atribut `offline` stanza |
+| Normalisasi status | `offer`/`offer_notice` → `offer`; `terminate` dengan `reason="timeout"` → `timeout`, `terminate` lain → `terminate`; `preaccept`/`transport`/`relaylatency`/`reject`/`accept` diteruskan; tag lain → `ringing` |
+| Field khusus status | `relaylatency`: `latencyMs` dari atribut `latency`, else `latency_ms`, else `latency-ms` anak (angka finite saja). `offer`: `isVideo` bila ada anak `<video>`; `isGroup` bila `type="group"` atau ada `group-jid`; `groupJid` = atribut `group-jid`. Event sesudah offer mewarisi fakta offer dari panggilan terlacak (cache offer tercatat) — pewarisan itu hidup di state machine, bukan parser |
+| Aturan generate | Tidak berlaku (parser); input bukan node / tanpa from menghasilkan daftar kosong, tidak pernah melempar pada data peer |
+| Status vektor | Terverifikasi oleh uji normalisasi per-status di `test/fix306-voip.test.mjs` (tanpa vektor byte — bentuk parse) |
+
+### ACK stanza panggilan (Batch C 3.0.6, tercatat)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | call stanza ack (recorded) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `buildCallAckNode` di `src/services/calls.ts`; dikirim `CallsService` untuk setiap stanza `<call>` yang terproses |
+| Bentuk proto | Node biner `<ack class="call" id="<id stanza>" to="<pengirim stanza>"/>`; atribut `type`/`participant`/`recipient` stanza diteruskan bila ada (pola ack tercatat pohon — pola notifikasi dengan kelas stanza sendiri; ack 2.x untuk stanza yang ditangani selalu dibangun dari id/from/tag stanza) |
+| Aturan generate | Dikirim sesudah stanza diproses (finally — stanza yang gagal parse pun di-ack, karena stanza tanpa ack dikirim ulang server); stanza tanpa `from` atau tanpa `id` tidak di-ack (tidak ada alamat/id untuk dijawab); kegagalan kirim ditelan — ack yang gagal adalah penjaga redeliver yang terlewat, bukan crash |
+| Aturan pengalamatan | `to` = pengirim stanza; `class` = `call` |
+| Status vektor | Terverifikasi — vektor `call-ack-basic` |
+
+Vektor (stanza `<call from="628111@s.whatsapp.net" id="S1" participant="628222@s.whatsapp.net">` dengan anak offer; hex = encodeNode codec pohon atas node ack):
+
+```json
+{
+  "name": "call-ack-basic",
+  "shape": "call stanza ack (recorded)",
+  "bytes": "00f8091b156408fc02533111faff036281110305faff0362822203",
+  "notes": "Node ack yang dibangun buildCallAckNode untuk stanza ini: <ack class=\"call\" id=\"S1\" to=\"628111@s.whatsapp.net\" participant=\"628222@s.whatsapp.net\"/>."
+}
+```
+
+### Pembuatan link panggilan (Batch C 3.0.6, tercatat)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | call link creation (recorded) |
+| Kunci konten publik | (bukan kunci konten) — `CallsService.createCallLink`, `buildCallLinkNode`, `buildCallLinkUrl`, `parseCallLink`, konstanta `CALL_LINK_AUDIO_PREFIX` / `CALL_LINK_VIDEO_PREFIX` di `src/services/calls.ts` |
+| Bentuk proto | Stanza `<call to="@call">` (id diisi facade) dengan satu anak `<link_create media="audio"\|"video">`; varian event membawa anak `<event start_time="<epoch detik>"/>` di dalam `link_create`. Jawaban: anak `<link_create token="…">` |
+| Aturan generate | `media` wajib `audio`/`video`; `start_time` angka positif finite (detik, di-trunc ke integer); token jawaban wajib string tidak kosong — selain itu `service/invalid-response`; jawaban iq error divalidasi `assertIqOk` seperti reject |
+| Syarat relay | Pengiriman lewat `SessionPort.query` |
+| URL | Token dilengkapi prefix tercatat: audio `https://call.whatsapp.com/voice/`, video `https://call.whatsapp.com/video/`; `parseCallLink` membalik URL menjadi { kind, token } (token kosong / mengandung spasi / garis miring = bukan link) |
+| Status vektor | Terverifikasi — vektor `call-link-create-video-event` + `call-link-create-audio` |
+
+Vektor (hex = encodeNode codec pohon atas node yang dibangun `buildCallLinkNode` sebelum facade mengisi id):
+
+```json
+{
+  "name": "call-link-create-video-event",
+  "shape": "call link creation (recorded)",
+  "bytes": "00f8046411fc054063616c6cf801f804fc0b6c696e6b5f6372656174653759f801f803fc056576656e74fc0a73746172745f74696d65ff051893456000",
+  "notes": "buildCallLinkNode('video', 1893456000): <call to=\"@call\"><link_create media=\"video\"><event start_time=\"1893456000\"/></link_create></call>."
+}
+```
+
+```json
+{
+  "name": "call-link-create-audio",
+  "shape": "call link creation (recorded)",
+  "bytes": "00f8046411fc054063616c6cf801f803fc0b6c696e6b5f63726561746537a1",
+  "notes": "buildCallLinkNode('audio'): <call to=\"@call\"><link_create media=\"audio\"/></call>."
+}
+```
+
+### Mesin keadaan panggilan lokal (Batch C 3.0.6, LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | local call state machine (local) |
+| Kunci konten publik | (bukan kunci konten) — kelas `VoipSignalingService` (method `callState` / `callHistory`, event bus `call.state`, tipe `TrackedCall` / `CallPhase`) + helper wiring `registerCallServices` di `src/services/voip.ts` |
+| Bentuk proto | Tidak ada — mesin keadaan LOKAL di atas parse tercatat: korelasi per call-id; fase `ringing` → `accepted` (accept) / `rejected` (reject, termasuk reject keluar yang tercatat) / `missed` (terminate/timeout sebelum dijawab, atau jendela dering kedaluwarsa) / `ended` (terminate/timeout sesudah dijawab) |
+| Aturan generate | Stempel lokal `startedAt`/`answeredAt`/`endedAt` + `durationMs` (endedAt − answeredAt, atau − startedAt bila tak pernah dijawab) dari jam suntikan (non-finite → jam dinding). Timer missed-call per panggilan berdering: dimiliki service, dibersihkan saat fase terminal / eviksi registry / dispose (dispose → 0 timer); jendela bawaan 60.000 ms (LOKAL, dapat diatur, 0 = mati). Riwayat transisi per panggilan terbatas 16 entri; riwayat panggilan berakhir terbatas 100 (keduanya invarian A). Transisi terlambat untuk panggilan terminal dicatat di riwayat tanpa membangkitkan fase/timer; offer baru atas id yang sama memulai record baru. Event `call.state` ternormalisasi di bus opsional sesudah setiap transisi teraplikasi |
+| Peringatan render | Fase/durasi/timer adalah pembukuan lokal v3 untuk host; ia BUKAN klaim protokol — satu-satunya bentuk wire di permukaan ini tetap parse tercatat + stanza reject tercatat |
+| Status vektor | Terverifikasi oleh uji state machine di `test/fix306-voip.test.mjs` (tanpa vektor byte — tidak ada bentuk byte lokal) |
+
 ### Registry panggilan + kontrak port relay/feeder/mesin media (LOKAL)
 
 | Kolom | Isi |
@@ -2697,6 +2848,7 @@ membawa anak `<video/>`):
 | Bentuk proto | TIDAK ADA — tidak tercatat: (1) konstruksi stanza offer/accept/terminate keluar; (2) protokol wire relay transport (alamat, handshake, format paket); (3) format frame audio/video dan negosiasi codec; (4) implementasi mesin media (wasm-engine yang dinamai recon adalah nama komponen donor, bukan fakta wire) |
 | Aturan generate | Method keluar yang belum tercatat selalu melempar error terstruktur; tidak ada stanza yang dikarang |
 | Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+| Status Batch C (3.0.6) | Yang kini TERBANGUN di atas fakta tercatat dan TIDAK lagi deferred: parse transisi diperkaya + normalisasi status, ACK stanza panggilan, pembuatan link panggilan, dan mesin keadaan panggilan lokal (lihat empat entri di atas). Yang TETAP deferred persis seperti sebelumnya: stanza offer/accept/terminate keluar, protokol wire relay, format frame + negosiasi codec, implementasi mesin media — media plane tetap port suntikan host |
 
 ---
 
@@ -3112,6 +3264,70 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
   berisi byte proto pesan (`buildChannelStatusPublishNode` +
   `NewsletterStatusSender.publishChannelStatus`); sisi terima
   di-decode `parseChannelStatusNode` (bentuk CB:status yang sama).
+
+### D-1704-C — Sisi terima terpasang (Batch D 3.0.6)
+
+- Wiring terima yang sebelumnya hilang kini dibangun:
+  `ChannelStatusReceiver` (`src/services/newsletter-status.ts`)
+  berlangganan stanza top-level `<status>` pada port sesi; stanza
+  yang ter-decode sebagai status channel di-emit sebagai event
+  `newsletter.channel-status` (payload `{ status }` pada peta event
+  milik receiver, `ChannelStatusEventMap`); stanza `<status>` yang
+  BUKAN status channel dijawab ack `buildChannelStatusAckNode`
+  (bentuk ack tercatat pohon: `<ack class="status" id to>` + echo
+  type/participant/recipient) supaya tidak tertelan maupun
+  terkirim-ulang selamanya. Sisi FETCH status tetap walled — tidak
+  dibangun.
+
+### D-1715-B — Enumerasi kunci resend PDO (Batch D 3.0.6)
+
+- Klasifikasi proto-wall 3.0.5 untuk item ini KELIRU: tidak ada
+  celah wire — yang tercatat adalah logika lokal murni, kini
+  dibangun sebagai `buildPdoResendKeys` (`src/services/pdo-resend.ts`).
+  Kandidat kunci: basis, varian participant-alt, varian remoteJid-alt,
+  varian kedua alt (urutan stabil, duplikat runtuh). Arah `fromMe`
+  dihitung dari participant terhadap identitas sendiri (PN + LID,
+  sufiks device diabaikan); `fallbackParticipant` konteks quoted
+  ikut dalam hitungan itu (delta tercatat D-1715-B); bila arah TIDAK
+  pasti (pemanggil tidak memberi `fromMe`), enumerasi menambah
+  kunci arah-berlawanan: kunci basis terbalik + varian remoteJid-alt
+  terbalik dengan participant asal. Bentuk alt dapat dipasok
+  pemanggil atau lewat callback resolver; resolver yang melempar
+  terdegradasi ke "tanpa bentuk alt".
+
+### D-1721-A — Repacketize Opus code-3 (Batch D 3.0.6)
+
+- Util murni `repacketizeOggOpusToCode3` + parser minimal
+  `parseOggOpusPackets` (`src/services/ogg-opus.ts`), dibangun dari
+  algoritma tercatat di diff donor terfarm: paket code-0 (satu frame
+  per paket) digrup ulang menjadi paket code-3 (bawaan 3 frame =
+  3x20 ms) supaya voice note PTT terbaca di iOS. Grup hanya menyatukan
+  frame berurutan berkonfigurasi sama (maks `framesPerPacket`,
+  sah 1–48, di luar itu `media/invalid-frames-per-packet`); halaman
+  OpusHead/OpusTags dipertahankan sebagai dua halaman pertama;
+  granule halaman audio = preSkip + sampel kumulatif (durasi frame
+  per konfigurasi TOC sesuai tabel tercatat); halaman terakhir
+  bertanda EOS; CRC Ogg (polinomial 0x04c11db7) dihitung ulang per
+  halaman. Input yang bukan stream OGG/Opus code-0 dikembalikan
+  utuh byte-per-byte. Util ini SENGAJA belum dihubungkan ke jalur
+  kirim media — ia permukaan lokal murni sesuai fakta tercatat.
+
+### D-1722-A — Parse `bot_product` + `encryption_keys` (Batch D 3.0.6)
+
+- Sisi PARSE dibangun di `parseGroupNode` (`src/services/groups.ts`)
+  dari definisi tercatat di diff skema: atribut participant
+  `bot_product` muncul sebagai `GroupParticipant.botProduct` HANYA
+  untuk nilai tercatat (`GROUP_BOT_PRODUCTS`: 11 nilai `1p_*`/`3p_*`);
+  nilai di luar set tercatat tidak dimunculkan. Node anak grup
+  `<encryption_keys>` (pengganti node `light_e2ee` yang dihapus)
+  muncul sebagai `GroupMetadata.encryptionKeys`: child wajib
+  `group_encryption_key` + child opsional `membership_form_key`,
+  masing-masing `{ keyId, keyUpdateTime, key }` dari atribut
+  `key_id`/`key_update_time` + konten byte mentah; child tanpa
+  konten byte tidak menghasilkan material kunci. Salinan metadata
+  dari cache menyalin byte kunci (isolasi mutasi HB-794). Sisi
+  encode/keluar tetap deferred — tidak ada bentuk keluar tercatat
+  yang dibangun di sini.
 
 ### D-1704-K — `deviceIndex` pada patch app-state
 

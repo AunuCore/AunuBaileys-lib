@@ -29,7 +29,7 @@
 // Every malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'newsletter-status/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
+exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.ChannelStatusReceiver = exports.buildChannelStatusAckNode = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
@@ -174,6 +174,100 @@ const parseChannelStatusNode = (node) => {
     };
 };
 exports.parseChannelStatusNode = parseChannelStatusNode;
+/**
+ * Build the ACK answering one <status> stanza that is not a channel
+ * status, following the tree's recorded ack shape (the notification
+ * ack pattern with the stanza's own class): <ack class="status" id
+ * to>, echoing the stanza's type/participant/recipient when present.
+ * A stanza without a sender or an id cannot be acked and yields
+ * undefined.
+ */
+const buildChannelStatusAckNode = (node) => {
+    if (!node || typeof node !== 'object' || node.tag !== 'status') {
+        return undefined;
+    }
+    const stanza = node;
+    const from = (0, iq_js_1.attrOf)(stanza, 'from');
+    const id = (0, iq_js_1.attrOf)(stanza, 'id');
+    if (!from || !id) {
+        return undefined;
+    }
+    const attrs = { class: 'status', id, to: from };
+    const type = (0, iq_js_1.attrOf)(stanza, 'type');
+    if (type) {
+        attrs['type'] = type;
+    }
+    const participant = (0, iq_js_1.attrOf)(stanza, 'participant');
+    if (participant) {
+        attrs['participant'] = participant;
+    }
+    const recipient = (0, iq_js_1.attrOf)(stanza, 'recipient');
+    if (recipient) {
+        attrs['recipient'] = recipient;
+    }
+    return { tag: 'ack', attrs };
+};
+exports.buildChannelStatusAckNode = buildChannelStatusAckNode;
+/**
+ * Receive-side wiring for channel statuses (D-1704-C): subscribes to
+ * top-level <status> stanzas on the session port, decodes channel
+ * statuses through parseChannelStatusNode and emits them as
+ * 'newsletter.channel-status', and acks every <status> stanza that is
+ * not a decodable channel status. Owns exactly one port subscription;
+ * dispose() releases it. Peer data never breaks the receive loop: a
+ * malformed stanza degrades to the ack path, and a failed ack send is
+ * a missed redelivery guard, never a crash.
+ */
+class ChannelStatusReceiver {
+    port;
+    bus;
+    name = 'newsletter-status';
+    unsubscribe;
+    constructor(port, bus) {
+        this.port = port;
+        this.bus = bus;
+    }
+    start() {
+        if (this.unsubscribe) {
+            return;
+        }
+        this.unsubscribe = this.port.onNode('status', (node) => {
+            try {
+                this.handleStatusNode(node);
+            }
+            catch {
+                // Peer data must never break the receive loop.
+            }
+        });
+    }
+    dispose() {
+        this.unsubscribe?.();
+        this.unsubscribe = undefined;
+    }
+    handleStatusNode(node) {
+        let received;
+        try {
+            received = (0, exports.parseChannelStatusNode)(node);
+        }
+        catch {
+            received = undefined;
+        }
+        if (received !== undefined) {
+            this.bus?.emit('newsletter.channel-status', { status: received });
+            return;
+        }
+        const ack = (0, exports.buildChannelStatusAckNode)(node);
+        if (ack !== undefined) {
+            try {
+                this.port.sendNode(ack);
+            }
+            catch {
+                // A failed ack is a missed redelivery guard, never a crash.
+            }
+        }
+    }
+}
+exports.ChannelStatusReceiver = ChannelStatusReceiver;
 /**
  * Parse a status ack node: the id / server_id attributes are read
  * back, and an error carried by the node (an <error> child or an

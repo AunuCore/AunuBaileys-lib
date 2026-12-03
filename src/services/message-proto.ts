@@ -265,6 +265,8 @@ export interface StickerInput extends MediaInput {
 	width?: number
 	isAnimated?: boolean
 	isAvatar?: boolean
+	/** Lottie sticker flag (D-1076-A): sticker message field 21, recorded in the reference protobuf schema. */
+	isLottie?: boolean
 	emojis?: string
 }
 
@@ -302,6 +304,29 @@ export interface PollVoteInput {
 export interface PollResultInput extends Contextual {
 	name: string
 	votes: { optionName: string; count: number }[]
+}
+
+/**
+ * Scheduled call creation (schema-recorded): the sub-message rides
+ * Message field 61 and carries the scheduled timestamp in ms
+ * (field 1), the call type (field 2: voice 1, video 2) and an
+ * optional title (field 3). The schema names no contextInfo field
+ * for this shape, so it does not extend Contextual.
+ */
+export interface ScheduledCallCreationInput {
+	scheduledTimestampMs: number
+	callType?: 'voice' | 'video'
+	title?: string
+}
+
+/**
+ * Scheduled call edit (schema-recorded): Message field 65, carrying
+ * the target message key (field 1) and the edit type (field 2:
+ * cancel 1 — the only edit the schema names).
+ */
+export interface ScheduledCallEditInput {
+	key: MessageKeyInput
+	editType?: 'cancel'
 }
 
 export interface AlbumInput extends Contextual {
@@ -639,6 +664,8 @@ export type ContentInput =
 	| { pollCreation: PollCreationInput }
 	| { pollVote: PollVoteInput }
 	| { pollResult: PollResultInput }
+	| { scheduledCallCreation: ScheduledCallCreationInput }
+	| { scheduledCallEdit: ScheduledCallEditInput }
 	| { album: AlbumInput }
 	| { contacts: ContactsInput }
 	| { location: LocationInput }
@@ -682,6 +709,8 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'pollCreation',
 	'pollVote',
 	'pollResult',
+	'scheduledCallCreation',
+	'scheduledCallEdit',
 	'album',
 	'contacts',
 	'location',
@@ -1784,6 +1813,10 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.boolField(19, true)
 			}
 
+			if (optBool(input.isLottie, 'sticker.isLottie') === true) {
+				inner.boolField(21, true)
+			}
+
 			const emojis = optString(input.emojis, 'sticker.emojis')
 			if (emojis !== undefined) {
 				inner.stringField(25, emojis)
@@ -1942,6 +1975,50 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 			withContext(inner, 3, input, forwardPatch, depth)
 			writer.bytesField(88, inner.finish())
+			return writer.finish()
+		}
+		case 'scheduledCallCreation': {
+			const input = (content as { scheduledCallCreation: ScheduledCallCreationInput }).scheduledCallCreation
+			const record = reqRecord(input, 'scheduledCallCreation')
+			const inner = new ProtoWriter()
+			// Schema fields, exactly as recorded: 1 = scheduled
+			// timestamp (ms, int64), 2 = call type enum, 3 = title.
+			inner.varintField(1, BigInt(reqCount(record['scheduledTimestampMs'], 'scheduledCallCreation.scheduledTimestampMs')))
+			const callType = record['callType']
+			if (callType !== undefined) {
+				if (callType !== 'voice' && callType !== 'video') {
+					fail('invalid-scheduled-call', 'scheduledCallCreation.callType must be "voice" or "video" when present', {
+						callType: String(callType)
+					})
+				}
+
+				inner.varintField(2, callType === 'video' ? 2 : 1)
+			}
+
+			const title = optString(record['title'], 'scheduledCallCreation.title')
+			if (title !== undefined) {
+				inner.stringField(3, title)
+			}
+
+			writer.bytesField(61, inner.finish())
+			return writer.finish()
+		}
+		case 'scheduledCallEdit': {
+			const input = (content as { scheduledCallEdit: ScheduledCallEditInput }).scheduledCallEdit
+			const record = reqRecord(input, 'scheduledCallEdit')
+			const inner = new ProtoWriter().bytesField(1, buildMessageKey(record['key'], 'scheduledCallEdit.key'))
+			const editType = record['editType']
+			if (editType !== undefined) {
+				if (editType !== 'cancel') {
+					fail('invalid-scheduled-call', 'scheduledCallEdit.editType must be "cancel" when present (the only edit the schema names)', {
+						editType: String(editType)
+					})
+				}
+
+				inner.varintField(2, 1)
+			}
+
+			writer.bytesField(65, inner.finish())
 			return writer.finish()
 		}
 		case 'album': {
@@ -3278,6 +3355,10 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.isAvatar = true
 		}
 
+		if (fBool(inner, 21) === true) {
+			parsed.isLottie = true
+		}
+
 		const emojis = fString(inner, 25)
 		if (emojis !== undefined) {
 			parsed.emojis = emojis
@@ -3615,6 +3696,43 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const requestPhone = present(54)
 	if (requestPhone !== undefined) {
 		result.content = { requestPhoneNumber: true }
+		return result
+	}
+
+	const scheduledCreation = present(61)
+	if (scheduledCreation !== undefined) {
+		const inner = readProtoFields(scheduledCreation)
+		const parsed: ScheduledCallCreationInput = {
+			scheduledTimestampMs: fNum(inner, 1) ?? 0
+		}
+		const callType = fNum(inner, 2)
+		if (callType === 1) {
+			parsed.callType = 'voice'
+		} else if (callType === 2) {
+			parsed.callType = 'video'
+		}
+
+		const title = fString(inner, 3)
+		if (title !== undefined) {
+			parsed.title = title
+		}
+
+		result.content = { scheduledCallCreation: parsed }
+		return result
+	}
+
+	const scheduledEdit = present(65)
+	if (scheduledEdit !== undefined) {
+		const inner = readProtoFields(scheduledEdit)
+		const keyBytes = fBytes(inner, 1)
+		const parsed: ScheduledCallEditInput = {
+			key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
+		}
+		if (fNum(inner, 2) === 1) {
+			parsed.editType = 'cancel'
+		}
+
+		result.content = { scheduledCallEdit: parsed }
 		return result
 	}
 

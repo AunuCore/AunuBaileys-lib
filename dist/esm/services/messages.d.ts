@@ -498,6 +498,21 @@ export declare class MessagesService implements DomainService {
     private clearServiceTimer;
     constructor(port: SessionPort, bus: TypedBus<MessagesEventMap>, options?: MessagesServiceOptions);
     get messageStore(): MessageStore;
+    /**
+     * Read the port's credentials without letting a throwing host
+     * accessor escape (HB-790 addendum 1). The constructor check
+     * (HB-790) proves creds() EXISTS; it cannot prove the call
+     * itself succeeds — a host creds() can throw when called (a
+     * credential-store read failure inside the host), and every
+     * bare deref in this service sat outside a try, so the throw
+     * escaped into whichever catch-all was nearest: on the receive
+     * path that meant every inbound stanza died with no event at
+     * all. A throw therefore degrades to the "no credentials
+     * known" result every call site already handles for an
+     * undefined return — the same degradation the bot-msmsg path
+     * always applied around its own creds() read.
+     */
+    private portCreds;
     deadLetters(): DeadLetterEntry[];
     start(): void;
     dispose(): void;
@@ -525,6 +540,17 @@ export declare class MessagesService implements DomainService {
      * here; callers route it through their normal failure path.
      */
     private sleepOrStructured;
+    /**
+     * The HB-737 duplicate-id guard, shared by send() (before the
+     * lock) and sendOnce (inside the lock, HB-737 addendum 2): a
+     * caller-supplied id already committed as an OUTBOUND message
+     * with DIFFERENT content is refused as
+     * 'messages/duplicate-message-id'; the same id with IDENTICAL
+     * content is the HB-533 legitimate re-send and passes. A store
+     * read that fails degrades to "no record" — the guard must never
+     * fabricate a refusal from a broken store.
+     */
+    private assertNoConflictingCommittedId;
     private sendWithRetry;
     private sendOnce;
     /**
