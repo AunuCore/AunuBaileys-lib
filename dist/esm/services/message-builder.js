@@ -44,9 +44,9 @@ const buildForBuilder = (holder, content, deferred) => {
     const outgoing = buildOutgoing(content, {
         ...(holder.pinnedSecret !== undefined ? { messageSecret: holder.pinnedSecret } : {}),
         // Builders construct the shape they document: a classic-button build stays a
-        // legacy buttons value here (its golden vector pins those bytes). Conversion
-        // to native flow is a send-path decision the sender applies when it rebuilds
-        // for delivery, not a construction step.
+        // legacy buttons value here (its golden vector pins those bytes). sendVia
+        // forwards legacyInteractive + mentionFormat 'keep' so the sender's
+        // rebuild preserves exactly this shape and these mentions (HB-743/745).
         legacyInteractive: true
     });
     if (outgoing.messageSecret !== undefined) {
@@ -92,7 +92,27 @@ const sendVia = async (sender, jidInput, built) => {
     if (sender === undefined) {
         return fail('builder-no-sender', 'this builder was created without a sender port; call build() and deliver the content yourself');
     }
-    return sender.send(jid, built.content, built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : undefined);
+    // A malformed sender port is refused structurally too (sweep
+    // fix, rich/sticker): a non-object sender, or one without a
+    // send() method, would otherwise throw a raw TypeError out of
+    // every builder's send().
+    if (typeof sender !== 'object' || sender === null || typeof sender.send !== 'function') {
+        return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
+    }
+    // Parity options (HB-743 / HB-745): build() built this content
+    // with the legacy shape kept and mentions unreconciled, so the
+    // sender is told to rebuild it exactly that way — the messages
+    // service's default rebuild converts a legacy buttons shape to
+    // the native card (HB-743) and reconciles @digits mentions
+    // through its identity map (HB-745), and either rewrite made
+    // the delivered bytes differ from build()'s protoBytes despite
+    // the shared secret. With both options forwarded, the bytes
+    // that leave are the bytes build() returned (invariant D).
+    return sender.send(jid, built.content, {
+        legacyInteractive: true,
+        mentionFormat: 'keep',
+        ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+    });
 };
 /**
  * Fluent rich-response builder. Text primitives compile through the

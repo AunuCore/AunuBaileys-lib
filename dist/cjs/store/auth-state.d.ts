@@ -44,6 +44,13 @@ export interface AuthStateOptions {
      * discovered a lost session or pre-key on a later failure. A
      * throwing hook is swallowed: eviction bookkeeping never breaks
      * a save.
+     *
+     * Notifications for one save are delivered after that save's
+     * eviction deletions complete, and evictions caused by the hook's
+     * own re-entrant saves are counted in `evictionCounts()` but not
+     * themselves notified (HB-759) — a hook that writes an evicted
+     * record back cannot cascade evictions without bound. Notification
+     * resumes once a later save fits within its collection's cap.
      */
     onEvict?: (eviction: AuthStoreEviction) => void;
 }
@@ -57,34 +64,43 @@ export interface AuthState {
     evictionCounts(): Record<AuthStoreEvictionKind, number>;
     /** Deletes every record in this namespace (creds, pairing window and all signal keys). Other namespaces are untouched. */
     clearAll(): Promise<void>;
-    /** Closes this auth state (and the backend's own dispose, when it has one). Later operations fail with `auth-state/closed`. */
+    /**
+     * Closes this auth state. Later operations fail with
+     * `auth-state/closed`. A backend the host supplied through
+     * `makeAuthStateFromStore` is NOT disposed — the host owns it and
+     * may share it with sibling namespaces (HB-756); only a backend a
+     * `use*AuthState` factory created itself is disposed with its
+     * auth state.
+     */
     dispose(): void;
 }
 /**
- * Generic adapter (recorded name: `auth-store` / makeAuthStateFromStore).
- * Maps the tree's CredsStore + SignalStore contracts onto any
- * AuthKeyValueStore under `<namespace>:`.
+ * Build an auth state over a host-supplied backend. The backend
+ * stays the host's property: `dispose()` on the returned auth state
+ * closes the auth state only, never the backend (HB-756).
  */
 export declare const makeAuthStateFromStore: (store: AuthKeyValueStore, options?: AuthStateOptions) => AuthState;
-/**
- * Single-file JSON backend (recorded name: `use-single-file-auth-state`).
- * The whole store is one JSON document; every mutation rewrites it
- * atomically — write a temp file in the same directory, then rename
- * over the target — and writes are serialized on an instance-owned
- * promise chain, so concurrent saves can never interleave a torn file.
- * A corrupt or wrong-shaped file fails with `auth-state/corrupt-file`
- * on first use, never as silently-empty state (which would read as
- * "logged out" and trigger a fresh pairing over a healthy account).
- */
 export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private readonly path;
     private cache;
     private loading;
+    private fileStamp;
+    private stampKnown;
     private tail;
     private writeCounter;
+    private readonly instanceId;
     private closed;
     constructor(path: string);
     private assertOpen;
+    /**
+     * Stat the backing file: a FileStamp when it exists, null when it
+     * does not, undefined when stat itself failed — in which case the
+     * caller keeps trusting the cache rather than failing the
+     * operation on a stat error the read/write paths would not hit.
+     */
+    private statStamp;
+    /** Record the backing file's current stamp; an unstat-able file disables freshness checks instead of failing loads. */
+    private refreshStamp;
     private loadMap;
     /**
      * Serialized persist-then-commit (HB-626). Each queued write
@@ -98,7 +114,24 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
      * keeps concurrent writers from snapshotting the same base and
      * losing each other's changes.
      */
+    /**
+     * Cross-instance write lock (HB-755 addendum 1): the per-instance
+     * `tail` chain serializes one instance's writes, but the
+     * load-snapshot → write-temp → rename sequence must also be
+     * atomic against OTHER instances on the same path — a stamp
+     * re-check just before the rename cannot close the race, because
+     * two writers in one process proceed in lockstep and can both sit
+     * between the check and the rename, the later rename clobbering
+     * the earlier one. So the whole persist runs under an advisory
+     * lock file claimed atomically with O_EXCL create; the lock is
+     * the file's existence, released by unlink in a finally on every
+     * exit path. A lock older than FILE_LOCK_STALE_MS is stolen (see
+     * the constant). The retry timer is owned by this awaited
+     * operation and always fires before it settles.
+     */
+    private acquireFileLock;
     private enqueueWrite;
+    private persistWrite;
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;

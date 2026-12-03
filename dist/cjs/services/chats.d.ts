@@ -1,6 +1,7 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import { AppStatePatcher } from './appstate.js';
+import { type ChatThemeInput, type ContentInput } from './message-proto.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 export interface ChatModification {
@@ -44,6 +45,15 @@ export declare class ChatsService implements DomainService {
     addToFavorites(jids: string[]): Promise<void>;
     removeFromFavorites(jids: string[]): Promise<void>;
     private favoritesPatch;
+    /**
+     * D-1698-B / D-1704-J: build the recorded direct-chat theme
+     * content (a protocol message of type CHAT_THEME_SETTING carrying
+     * the theme setting) for a host to send through the messages
+     * service. The input is validated by running it through the one
+     * shared content builder, so a malformed theme fails here with
+     * the builder's structured error, not at send time.
+     */
+    buildDirectChatThemeContent(input: ChatThemeInput): ContentInput;
     setDirectChatWallpaper(jid: string, imageBytes?: Uint8Array): Promise<never>;
     resetDirectChatWallpaper(jid: string): Promise<never>;
     setDirectChatColorScheme(jid: string, scheme: string): Promise<never>;

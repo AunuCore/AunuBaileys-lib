@@ -111,6 +111,7 @@ export interface ClientOptions {
     credsStore?: CredsStore;
     /** Seed credentials; when present they win over the store contents. Normalized through the single boundary. */
     initialCreds?: RawCredentials;
+    /** Signal provider override. A host-supplied provider must be seeded from the same credentials the client loads (identity + registrationId), or its pre-key bundles will diverge from the identity the ClientHello advertises (HB-733); the DEFAULT provider is seeded from the loaded creds by the client itself. */
     signalProvider?: SignalProvider;
     transportFactory?: (url: string) => Transport;
     routingInfo?: Uint8Array;

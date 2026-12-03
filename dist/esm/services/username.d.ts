@@ -65,6 +65,8 @@ export declare class UsernameService implements DomainService {
      * silently left unchecked.
      */
     queryUsernames(jids: string[]): Promise<UsernameLookupResult[]>;
+    /** The reply's entries exactly as parsed, with no per-jid accounting applied. */
+    private queryUsernamesRaw;
     /** Look up one user's username; undefined when the reply carried no entry for it. */
     queryUsername(jid: string): Promise<UsernameLookupResult | undefined>;
     /**

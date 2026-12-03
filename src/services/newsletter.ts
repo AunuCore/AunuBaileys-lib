@@ -28,7 +28,9 @@ const QUERY_IDS = {
 	unfollow: '9767147403369991',
 	mute: '29766401636284406',
 	unmute: '9864994326891137',
-	delete: '30062808666639665'
+	delete: '30062808666639665',
+	/** D-1698-C: the subscribed-list query id, recorded from the donor. */
+	subscribed: '6388546374527196'
 } as const
 
 /**
@@ -59,7 +61,9 @@ const DATA_PATHS = {
 	/** Pending-admin-invite answers live under the admin data path (recorded fact, D-0671-D1). */
 	pendingInvites: 'xwa2_newsletter_admin',
 	/** Insights answers follow the recorded newsletter data-path naming family (D-0671-D1; see the catalog entry for its status). */
-	insights: 'xwa2_newsletter_insights'
+	insights: 'xwa2_newsletter_insights',
+	/** D-1698-C: the subscribed-list data path, recorded from the donor. */
+	subscribed: 'xwa2_newsletter_subscribed'
 } as const
 
 export interface NewsletterMetadata {
@@ -364,6 +368,41 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 	})
 }
 
+export type NewsletterBatchAction = 'follow' | 'unfollow' | 'mute' | 'unmute' | 'delete'
+
+export interface NewsletterBatchOutcome {
+	jid: string
+	ok: boolean
+	/** Structured error code when the per-channel action failed. */
+	errorCode?: string
+}
+
+/** Cap on channels in one batch action (recorded donor bound, D-1698-C). */
+export const MAX_NEWSLETTER_BATCH = 100
+
+/** Default delay between batch actions in ms (recorded donor default, D-1698-C). */
+export const NEWSLETTER_BATCH_DEFAULT_DELAY_MS = 550
+
+/** Cap on entries taken from one subscribed-list answer (invariant A). */
+const MAX_SUBSCRIBED_ENTRIES = 1024
+
+/**
+ * Normalise a subscribed-list answer (D-1698-C): the payload is
+ * either an array of channel metadata entries or an object carrying
+ * that array under `newsletters` / `subscribed`. Each entry is
+ * normalised by the same metadata parser as every other channel
+ * answer, so a malformed entry is a structured refusal.
+ */
+export const parseNewsletterSubscribedList = (raw: unknown): NewsletterMetadata[] => {
+	const list: unknown =
+		isRecord(raw) && Array.isArray(raw.newsletters) ? raw.newsletters : isRecord(raw) && Array.isArray(raw.subscribed) ? raw.subscribed : raw
+	if (!Array.isArray(list)) {
+		throw new KernelError('service/invalid-response', 'newsletter subscribed payload was not a list', {})
+	}
+
+	return list.slice(0, MAX_SUBSCRIBED_ENTRIES).map((entry: unknown) => parseNewsletterMetadata(entry))
+}
+
 export class NewsletterService implements DomainService {
 	readonly name = 'newsletter'
 	private readonly iq: IqClient
@@ -484,6 +523,79 @@ export class NewsletterService implements DomainService {
 		this.bus?.emit('newsletter.status', { jid, status: 'deleted' })
 	}
 
+	/** D-1698-C: fetch every channel the account is subscribed to, via the recorded subscribed-list Mex query. */
+	async fetchSubscribedNewsletters(): Promise<NewsletterMetadata[]> {
+		const raw = await this.iq.queryMex<unknown>({}, QUERY_IDS.subscribed, DATA_PATHS.subscribed)
+		return parseNewsletterSubscribedList(raw)
+	}
+
+	/**
+	 * D-1698-C: run one recorded single-channel action over a batch
+	 * of channels (at most MAX_NEWSLETTER_BATCH), sequentially with
+	 * the recorded inter-action delay. A per-channel failure is
+	 * reported in that channel's outcome and never aborts the batch.
+	 */
+	async newsletterBatchAction(
+		action: NewsletterBatchAction,
+		jids: string[],
+		options?: { delayMs?: number; sleep?: (ms: number) => Promise<void> }
+	): Promise<NewsletterBatchOutcome[]> {
+		if (!Array.isArray(jids) || jids.length === 0) {
+			throw new KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {})
+		}
+
+		if (jids.length > MAX_NEWSLETTER_BATCH) {
+			throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jids.length}`, {
+				count: jids.length,
+				max: MAX_NEWSLETTER_BATCH
+			})
+		}
+
+		for (const jid of jids) {
+			if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
+				throw new KernelError('service/invalid-request', 'newsletterBatchAction entries must be channel JIDs', {})
+			}
+		}
+
+		const delayMs =
+			options?.delayMs === undefined
+				? NEWSLETTER_BATCH_DEFAULT_DELAY_MS
+				: Number.isFinite(options.delayMs) && options.delayMs >= 0
+					? Math.trunc(options.delayMs)
+					: NEWSLETTER_BATCH_DEFAULT_DELAY_MS
+		const sleep = options?.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)))
+		const runOne = async (jid: string): Promise<void> => {
+			switch (action) {
+				case 'follow':
+					return this.followNewsletter(jid)
+				case 'unfollow':
+					return this.unfollowNewsletter(jid)
+				case 'mute':
+					return this.muteNewsletter(jid)
+				case 'unmute':
+					return this.unmuteNewsletter(jid)
+				case 'delete':
+					return this.deleteNewsletter(jid)
+			}
+		}
+
+		const outcomes: NewsletterBatchOutcome[] = []
+		for (const [index, jid] of jids.entries()) {
+			if (index > 0 && delayMs > 0) {
+				await sleep(delayMs)
+			}
+
+			try {
+				await runOne(jid)
+				outcomes.push({ jid, ok: true })
+			} catch (error) {
+				outcomes.push({ jid, ok: false, errorCode: error instanceof KernelError ? error.code : 'service/batch-action-failed' })
+			}
+		}
+
+		return outcomes
+	}
+
 	private async updateNewsletter(jid: string, updates: Record<string, unknown>): Promise<void> {
 		await this.iq.queryMex(
 			{ newsletter_id: jid, updates: { ...updates, settings: null } },
@@ -545,6 +657,24 @@ export class NewsletterService implements DomainService {
 	}
 
 	async reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void> {
+		// Shape validation at the boundary (HB-765): an empty or
+		// non-string messageId would be sent as a missing/empty
+		// server_id attr (the encoder drops non-string attrs
+		// silently) and reported as success, and a non-string
+		// reaction rides the same hole — reject both structurally
+		// before anything is sent or emitted.
+		if (typeof messageId !== 'string' || messageId.length === 0) {
+			throw new KernelError('service/invalid-request', 'reactToMessage requires a non-empty string messageId', {
+				received: messageId === null ? 'null' : typeof messageId
+			})
+		}
+
+		if (reaction !== undefined && typeof reaction !== 'string') {
+			throw new KernelError('service/invalid-request', 'reactToMessage reaction must be a string when present', {
+				received: reaction === null ? 'null' : typeof reaction
+			})
+		}
+
 		const result = await this.port.query({
 			tag: 'message',
 			attrs: {

@@ -13,7 +13,11 @@
 // follows that pattern exactly.
 //
 // NOT recorded, and therefore NOT invented as wire claims: the exact
-// server stanza shape for posting or revoking a newsletter status.
+// server stanza shape for revoking a newsletter status. (The POSTING
+// shape was recorded later by D-1704-C addendum 1 — a top-level
+// <status> stanza with a <plaintext> child; see
+// buildChannelStatusPublishNode below. The older sendStatus node
+// stays the LOCAL layout it always was.)
 // The status and revoke nodes are this module's own LOCAL node layout
 // (a <message> addressed to the newsletter jid whose child carries the
 // tree-encoded content bytes / a bare <revoke> child), clearly marked
@@ -25,7 +29,7 @@
 // Every malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'newsletter-status/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
+exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
@@ -114,6 +118,62 @@ const buildNewsletterStatusRevokeNode = (input) => {
     };
 };
 exports.buildNewsletterStatusRevokeNode = buildNewsletterStatusRevokeNode;
+/** Build the recorded channel-status publish stanza (D-1704-C addendum 1). */
+const buildChannelStatusPublishNode = (input) => {
+    const record = reqRecord(input, 'channel status publish input');
+    const jid = reqNewsletterJid(record['jid']);
+    const id = reqString(record['id'], 'channel status id');
+    if (record['content'] === undefined) {
+        fail('invalid-input', 'a channel status needs content');
+    }
+    const type = record['type'] !== undefined ? reqString(record['type'], 'channel status type') : 'text';
+    const protoBytes = (0, message_proto_js_1.buildMessageProto)(record['content']);
+    return {
+        tag: 'status',
+        attrs: { to: jid, id, type },
+        content: [{ tag: 'plaintext', attrs: {}, content: protoBytes }]
+    };
+};
+exports.buildChannelStatusPublishNode = buildChannelStatusPublishNode;
+/**
+ * Decode an incoming channel-status stanza (D-1704-C addendum 1):
+ * a top-level <status> node whose <plaintext> child carries the
+ * message proto bytes. Anything else is a structured refusal.
+ */
+const parseChannelStatusNode = (node) => {
+    if (!isRecord(node) || node.tag !== 'status') {
+        fail('invalid-status-node', 'a channel status must arrive as a top-level <status> stanza');
+    }
+    const statusNode = node;
+    const attrs = isRecord(statusNode.attrs) ? statusNode.attrs : {};
+    const channelJid = typeof attrs['from'] === 'string' ? attrs['from'] : undefined;
+    if (channelJid === undefined || (0, identity_js_1.classifyAddress)(channelJid) !== 'newsletter') {
+        return fail('invalid-status-node', 'a channel status stanza must be addressed from a newsletter channel', {});
+    }
+    const id = typeof attrs['server_id'] === 'string' && attrs['server_id'].length > 0
+        ? attrs['server_id']
+        : typeof attrs['id'] === 'string' && attrs['id'].length > 0
+            ? attrs['id']
+            : undefined;
+    if (id === undefined) {
+        return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id');
+    }
+    const children = Array.isArray(statusNode.content) ? statusNode.content : [];
+    const plain = children.find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array);
+    if (plain === undefined) {
+        return fail('invalid-status-node', 'a channel status stanza carries no <plaintext> message payload');
+    }
+    const parsed = (0, message_proto_js_1.parseMessageProto)(plain.content).content;
+    const tAttr = typeof attrs['t'] === 'string' ? Number(attrs['t']) : Number.NaN;
+    return {
+        id,
+        channelJid,
+        ...(typeof attrs['type'] === 'string' ? { type: attrs['type'] } : {}),
+        ...(Number.isFinite(tAttr) && tAttr > 0 ? { messageTimestamp: Math.trunc(tAttr) * 1000 } : {}),
+        content: parsed
+    };
+};
+exports.parseChannelStatusNode = parseChannelStatusNode;
 /**
  * Parse a status ack node: the id / server_id attributes are read
  * back, and an error carried by the node (an <error> child or an
@@ -171,6 +231,11 @@ const makeNewsletterStatusSender = (port) => {
         },
         revokeStatus(input) {
             const node = (0, exports.buildNewsletterStatusRevokeNode)(input);
+            port.sendNode(node);
+            return node;
+        },
+        publishChannelStatus(input) {
+            const node = (0, exports.buildChannelStatusPublishNode)(input);
             port.sendNode(node);
             return node;
         }

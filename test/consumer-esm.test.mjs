@@ -10,8 +10,8 @@ import {
 	UnconnectedSignalProvider,
 	decodeNode,
 	encodeNode
-} from '@aunucore/baileys'
-import { decodeNode as decodeViaSubpath, encodeNode as encodeViaSubpath } from '@aunucore/baileys/codec'
+} from 'aunucore-v3'
+import { decodeNode as decodeViaSubpath, encodeNode as encodeViaSubpath } from 'aunucore-v3/codec'
 
 test('esm consumer: main entry exposes the kernel surface', () => {
 	const node = { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } }

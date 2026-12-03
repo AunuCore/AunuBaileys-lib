@@ -259,7 +259,7 @@ export class SendQueue {
 						continue
 					}
 
-					const startedAt = this.now()
+					const startedAt = this.safeNow()
 					this.lastGlobalStartAt = startedAt
 					this.lastChatStartAt.set(entry.chatId, startedAt)
 					// Start times are recorded ONLY when a per-minute cap
@@ -292,10 +292,24 @@ export class SendQueue {
 		}
 	}
 
+	/**
+	 * The injected clock's value, sanitised at the point of use
+	 * (HB-676 addendum 3): a host clock returning NaN or Infinity
+	 * passes the constructor's typeof check, and the raw value used
+	 * to spin waitForSlot forever (waitMs NaN is never <= 0, and
+	 * sleep(NaN) resolves in ~1 ms) with the caller's promise never
+	 * settling. A non-finite reading falls back to the wall clock,
+	 * the pattern content.ts already uses for its injected clock.
+	 */
+	private safeNow(): number {
+		const value = this.now()
+		return Number.isFinite(value) ? value : Date.now()
+	}
+
 	/** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
 	private async waitForSlot(chatId: string): Promise<void> {
 		for (;;) {
-			const now = this.now()
+			const now = this.safeNow()
 			let waitMs = 0
 			if (this.lastGlobalStartAt !== undefined) {
 				waitMs = Math.max(waitMs, this.lastGlobalStartAt + this.minDelayMs - now)
@@ -316,7 +330,10 @@ export class SendQueue {
 				}
 			}
 
-			if (waitMs <= 0) {
+			// `!(waitMs > 0)` rather than `waitMs <= 0` (HB-676
+			// addendum 3): a NaN wait — from a poisoned start stamp —
+			// also ends the wait instead of spinning on sleep(NaN).
+			if (!(waitMs > 0)) {
 				return
 			}
 

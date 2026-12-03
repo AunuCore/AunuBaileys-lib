@@ -167,6 +167,15 @@ interface DecodeState {
 	interopCandidates: number[]
 	/** Nodes decoded so far in this attempt, bounded by MAX_TOTAL_NODES. */
 	nodeCount: number
+	/**
+	 * True when this attempt actually consumed at least one interop
+	 * value's server greedily. A retry can only change the outcome when
+	 * a greedy consumption happened: a candidate whose server read
+	 * already failed (and rewound) parsed server-less on this attempt,
+	 * so forcing it server-less on a retry replays the identical parse
+	 * (HB-749).
+	 */
+	usedGreedyInterop: boolean
 }
 
 /** How many server-less retries one frame gets before its first error stands. */
@@ -241,6 +250,9 @@ const readString = (reader: ByteReader, tag: number, depth: number, state: Decod
 			const before = reader.position
 			try {
 				server = readString(reader, reader.byte(), depth + 1, state)
+				if (server) {
+					state.usedGreedyInterop = true
+				}
 			} catch {
 				reader.position = before
 			}
@@ -370,7 +382,7 @@ export const decodeNode = (frame: Uint8Array): BinaryNode => {
 	// server-less: its "server" bytes were really the following strings.
 	const serverlessInterop = new Set<number>()
 	for (let attempt = 0; ; attempt++) {
-		const state: DecodeState = { serverlessInterop, interopCandidates: [], nodeCount: 0 }
+		const state: DecodeState = { serverlessInterop, interopCandidates: [], nodeCount: 0, usedGreedyInterop: false }
 		const reader = new ByteReader(payload)
 		try {
 			const node = readNode(reader, 0, state)
@@ -386,6 +398,16 @@ export const decodeNode = (frame: Uint8Array): BinaryNode => {
 			return node
 		} catch (err) {
 			if (!(err instanceof CodecError) || attempt >= MAX_INTEROP_RETRIES) {
+				throw err
+			}
+
+			// HB-749: retrying is only meaningful when this attempt
+			// consumed a greedy interop server — otherwise the failure
+			// is unrelated to interop ambiguity (e.g. trailing bytes)
+			// and every retry would re-parse the whole frame into the
+			// identical error, multiplying one parse's cost by the
+			// retry count for no possible gain.
+			if (!state.usedGreedyInterop) {
 				throw err
 			}
 

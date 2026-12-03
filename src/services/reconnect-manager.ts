@@ -112,6 +112,34 @@ const sanitizeAttempts = (value: unknown): number | undefined => {
 	return value as number
 }
 
+/**
+ * The shape a factory result must have before the manager may store,
+ * subscribe to, or end it (HB-791): an object carrying an
+ * `events.on` function and a `connect` function. Anything else
+ * (null, `{}`, undefined) is a failed attempt, never a socket.
+ */
+const hasSocketShape = (value: unknown): value is ReconnectSocket => {
+	if (value === null || typeof value !== 'object') {
+		return false
+	}
+
+	const events = (value as { events?: unknown }).events
+	if (events === null || typeof events !== 'object') {
+		return false
+	}
+
+	return typeof (events as { on?: unknown }).on === 'function' && typeof (value as { connect?: unknown }).connect === 'function'
+}
+
+/** A thenable is any object/function with a callable `then` — the minimum an injected sleep must return for `await` to actually wait (HB-676 add. 6). */
+const isThenable = (value: unknown): value is PromiseLike<unknown> => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	return typeof (value as { then?: unknown }).then === 'function'
+}
+
 const sanitizeVersion = (value: unknown): number[] | undefined => {
 	if (value === undefined) {
 		return undefined
@@ -162,6 +190,10 @@ class ReconnectManagerImpl implements ReconnectManager {
 	constructor(options: ReconnectManagerOptions) {
 		if (!options || typeof options !== 'object' || typeof options.connect !== 'function') {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
+		}
+
+		if (options.sleep !== undefined && typeof options.sleep !== 'function') {
+			fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof options.sleep })
 		}
 
 		this.options = options
@@ -315,6 +347,15 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return { kind: 'failed', closeInfo: undefined }
 		}
 
+		if (!hasSocketShape(socket)) {
+			// A factory that resolves to a non-socket (HB-791) is a
+			// failed attempt, exactly like a factory that throws: the
+			// raw value is never stored, dereferenced, or handed to
+			// the ended-socket WeakSet, and the loop retries (and
+			// eventually gives up) instead of dying on a TypeError.
+			return { kind: 'failed', closeInfo: undefined }
+		}
+
 		if (!this.running || generation !== this.generation) {
 			// Disposed or superseded while the factory was in flight:
 			// the fresh socket is ended, never left running alongside.
@@ -349,10 +390,17 @@ class ReconnectManagerImpl implements ReconnectManager {
 		try {
 			await socket.connect()
 		} catch {
+			// The failed socket is ended like every other dropped
+			// socket (HB-671 addendum 1 / HB-738): a Client whose
+			// connect() rejected keeps its internal reconnect armed,
+			// and leaving it live would run a second, unmanaged
+			// reconnect driver on the same identity alongside the
+			// replacement this manager builds next.
 			if (this.socket === socket) {
 				this.teardownSocket()
 			}
 
+			await this.endQuietly(socket)
 			return { kind: 'failed', closeInfo }
 		}
 
@@ -433,7 +481,15 @@ class ReconnectManagerImpl implements ReconnectManager {
 
 		const generation = this.generation
 		const delay = Math.min(backoffDelay(this.attemptCount - 1, { baseMs: RECONNECT_BASE_DELAY_MS, factor: 2, maxMs: RECONNECT_MAX_DELAY_MS }), MAX_TIMER_MS)
-		await this.wait(delay)
+		if (!(await this.wait(delay))) {
+			// The injected sleep broke the backoff contract (HB-676
+			// add. 6): surface it as a give-up instead of letting the
+			// loop die silently on the throw or spin hot on a wait
+			// that never actually waited.
+			this.giveUp(closeCode)
+			return false
+		}
+
 		return this.running && generation === this.generation
 	}
 
@@ -451,12 +507,38 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 	}
 
-	private wait(ms: number): Promise<void> {
+	/**
+	 * Wait one backoff delay. Returns false when an injected sleep
+	 * misbehaves — throws, rejects, or returns a non-thenable (which
+	 * `await` would pass instantly, collapsing the backoff to 0 ms) —
+	 * so the caller can surface the failure instead of the loop dying
+	 * silently or spinning hot (HB-676 add. 6). The default timer
+	 * path always waits (dispose cancels it, which still counts as
+	 * waited; the caller's running/generation check stops the loop).
+	 */
+	private async wait(ms: number): Promise<boolean> {
 		if (this.options.sleep !== undefined) {
-			return this.options.sleep(ms)
+			let pending: unknown
+			try {
+				pending = this.options.sleep(ms)
+			} catch {
+				return false
+			}
+
+			if (!isThenable(pending)) {
+				return false
+			}
+
+			try {
+				await pending
+			} catch {
+				return false
+			}
+
+			return true
 		}
 
-		return new Promise<void>((resolve) => {
+		await new Promise<void>((resolve) => {
 			const timer = setTimeout(() => {
 				this.cancelWait = undefined
 				resolve()
@@ -466,6 +548,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 				resolve()
 			}
 		})
+		return true
 	}
 
 	private teardownSocket(): void {
@@ -483,6 +566,16 @@ class ReconnectManagerImpl implements ReconnectManager {
 	}
 
 	private async endQuietly(socket: ReconnectSocket): Promise<void> {
+		const candidate: unknown = socket
+		if (candidate === null || (typeof candidate !== 'object' && typeof candidate !== 'function')) {
+			// A non-object can never enter the ended-socket WeakSet
+			// (HB-791): WeakSet.add(null) throws a raw TypeError,
+			// which would break dispose()'s clean no-op contract.
+			// Factory results are shape-validated before they can be
+			// stored, so this guard is defence in depth.
+			return
+		}
+
 		if (this.endedSockets.has(socket)) {
 			return
 		}

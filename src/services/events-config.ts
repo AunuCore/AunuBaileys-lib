@@ -94,7 +94,7 @@ export type ServiceEventMap = {
 	'labels.association': { association: unknown; type?: string }
 	'newsletter.reaction': { jid: string; messageId?: string; reaction?: string }
 	'newsletter.view': { jid: string; count?: number }
-	'newsletter-participants.update': { jid: string; action?: string }
+	'newsletter-participants.update': { jid: string; action?: string; user?: string; author?: string; new_role?: string }
 	'newsletter-settings.update': { jid: string; settings?: Record<string, unknown> }
 	'newsletter.status': { jid: string; status?: string }
 	'message-capping.update': { cap?: number }
@@ -105,9 +105,12 @@ export type ServiceEventMap = {
 }
 
 /**
- * The v3 client configuration surface (45 options carried over; the
+ * The v3 client configuration surface (options carried over; the
  * excluded ones live in EXCLUDED_CONFIG_OPTIONS with their reasons).
  * Every field is optional; defaults are noted per field.
+ * HB-768: autoJoinChannels / autoJoinLimit / cachedGroupMetadata
+ * were removed — they were declared with no runtime consumer and no
+ * path from ClientOptions, so setting them silently did nothing.
  */
 export interface ClientConfigOptions {
 	/** WebSocket endpoint URL. Default: the production endpoint. */
@@ -160,10 +163,6 @@ export interface ClientConfigOptions {
 	msgRetryCounterCache?: unknown
 	/** Cap for the sent-message cache. Default: 1000. */
 	sentMessagesCacheSize?: number
-	/** Channel jids to auto-join on connect (opt-in). Default: []. */
-	autoJoinChannels?: string[]
-	/** Cap on auto-joined channels per connect. Default: 10. */
-	autoJoinLimit?: number
 	/** Session watchdog options, or false to disable. Default: disabled. */
 	sessionWatchdog?: false | { intervalMs?: number }
 	/** Ban-sentinel options, or false to disable. Default: disabled. */
@@ -196,8 +195,6 @@ export interface ClientConfigOptions {
 	options?: Record<string, unknown>
 	/** Host callback resolving a stored message by key (for retries). Default: none. */
 	getMessage?: (key: unknown) => Promise<unknown>
-	/** Host-provided group metadata cache reader. Default: none. */
-	cachedGroupMetadata?: (jid: string) => Promise<unknown>
 	/** Factory for the signal repository. Default: the built-in repository. */
 	makeSignalRepository?: (auth: unknown) => unknown
 }

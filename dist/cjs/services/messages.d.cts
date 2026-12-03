@@ -1,5 +1,6 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
+import type { BinaryNode } from '../kernel/codec/index.js';
 import type { PeerPreKeyBundle } from '../signal/provider.js';
 import type { MentionFormat } from './content.js';
 import type { DomainService } from './host.js';
@@ -144,6 +145,30 @@ export type MessagesEventMap = {
         messageId: string;
         code: string;
     };
+    /**
+     * The store lookup inside readMessages threw for one id
+     * (HB-703 addendum 1 / HB-760): that id was skipped, the rest
+     * of the batch was still receipted, and the partial count was
+     * returned — the throw no longer aborts the batch or escapes
+     * to the caller as a raw store error.
+     */
+    'messages.read-store-failed': {
+        chatId: string;
+        id: string;
+        code: string;
+    };
+    /**
+     * An incoming stanza was dropped because its sender's receive
+     * queue is at its depth cap (HB-742): the drop is observable
+     * here, never silent — the server redelivers dropped stanzas
+     * that were never receipted, so a transient flood loses
+     * nothing permanently.
+     */
+    'messages.receive-queue-overflow': {
+        chatId: string;
+        id: string;
+        code: string;
+    };
     'messages.lock-watchdog': {
         chatId: string;
         waitedMs: number;
@@ -272,6 +297,19 @@ export interface MessagesServiceOptions {
 }
 /** Generate one message id: 16 random bytes as upper-case hex (this layer's own generator). */
 export declare const generateMessageId: () => string;
+/**
+ * Build the <biz> companion node (D-1767-A enriched form): the bare
+ * attribute node this tree used to send left interactive stanzas
+ * accepted-but-unrendered on the recipient. The recorded enriched
+ * shape always carries a <quality_control> child (a fresh 20-byte
+ * hex decision id, decision_source 'df'); a named-flow interactive
+ * carries an <interactive> child at v2 with the flow name, a generic
+ * interactive one at v9 named 'mixed', a list a <list> child at v2
+ * named 'product_list', and a review_and_pay / payment_info button
+ * stamps the flow name onto the biz node itself as native_flow_name
+ * (review_and_pay maps to 'order_details').
+ */
+export declare const buildBizCompanionNode: (content: ContentInput, privacyModeTs: string) => BinaryNode;
 /** The signal peer id for a JID: its user part, device-stripped. */
 export declare const peerIdFromJid: (jid: string) => string;
 export declare class MessagesService implements DomainService {
@@ -327,6 +365,26 @@ export declare class MessagesService implements DomainService {
     private readonly distributionDelivered;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
     private readonly retryCounts;
+    /**
+     * Per-peer retry-receipt BUNDLE injection counts (HB-614
+     * addendum 6), keyed by canonical peer id: injecting a bundle
+     * rebuilds a session (X3DH + signature verify + store write),
+     * so it carries its own budget, separate from the re-send cap
+     * — a receipt the cap or the group gate will reject must not
+     * be able to force unbounded session rebuilds.
+     */
+    private readonly retryBundleInjections;
+    /**
+     * Serial chain for retry-receipt handling (HB-614 addendum 5):
+     * the cap is charged synchronously in the handler but refunded
+     * when the re-send settles, so concurrent receipts for one
+     * peer raced charge against refund and a blind snapshot
+     * restore left the counter at N-1 after a burst of pre-send
+     * failures. Handling receipts one at a time — with the 1:1
+     * re-send awaited inside the handler — makes every charge and
+     * its refund atomic with respect to the next receipt.
+     */
+    private retryReceiptChain;
     /**
      * Dedup keys whose receipt actually left (HB-561): a committed
      * message whose receipt send failed is NOT in here, so a
@@ -424,6 +482,16 @@ export declare class MessagesService implements DomainService {
      * and its throttle table is bounded.
      */
     private readonly mentionReconciler;
+    /**
+     * The injected clock's value, sanitised at the point of use
+     * (HB-676 addendum 3): a host clock returning NaN or Infinity
+     * passes the constructor's typeof check, and the raw value used
+     * to reach the wire (`t='NaN'` on read receipts, a NaN
+     * privacy_mode_ts) and the store (timestamp: NaN). A
+     * non-finite reading falls back to the wall clock, the pattern
+     * content.ts already uses for its injected clock.
+     */
+    private safeNow;
     /** Arm a service-owned timer; it unregisters itself when it fires and is cleared by dispose(). */
     private setServiceTimer;
     /** Disarm a service-owned timer (a no-op once it fired or dispose() cleared it). */
@@ -447,6 +515,16 @@ export declare class MessagesService implements DomainService {
      * fire-and-forget by design and never feed a delivery record.
      */
     private sendStanza;
+    /**
+     * The retry backoff wait, guarded (HB-676 addendum 5): an
+     * injected sleep that throws when called used to escape the
+     * backoff sites raw — the constructor's typeof check cannot
+     * see a call-time throw — bypassing the dead-letter record in
+     * sendWithRetry and reaching the caller as an un-coded error.
+     * A throwing sleep degrades to the structured backoff failure
+     * here; callers route it through their normal failure path.
+     */
+    private sleepOrStructured;
     private sendWithRetry;
     private sendOnce;
     /**
@@ -518,6 +596,15 @@ export declare class MessagesService implements DomainService {
     private canonicalJid;
     /** The signal peer id of a JID's canonical form (HB-549 addenda 3–4): sessions are keyed under the canonical peer, never under a linked alternate form. */
     private canonicalPeerId;
+    /**
+     * The OTHER linked address form of a JID, when the identity map
+     * knows one (HB-549 addendum 5): records written before a
+     * LID<->PN link was learned sit under the form in use at the
+     * time, so a lookup that only consults the canonical form
+     * misses them once the link lands. Malformed forms never widen
+     * the lookup.
+     */
+    private alternateFormsOf;
     private buildReceiptNode;
     /**
      * Every dedup key form of one incoming message (Bagian 5 +
@@ -755,6 +842,17 @@ export declare class MessagesService implements DomainService {
      */
     private emitMediaRetryUpdate;
     private handleRetryReceipt;
+    /**
+     * Consume one bundle-injection budget unit for a peer (HB-614
+     * addendum 6): true while the peer is under
+     * MAX_RETRY_BUNDLE_INJECTIONS. The budget is deliberately
+     * separate from the re-send cap — the addendum-1 rule (inject
+     * before the store lookup, because distribution ids are never
+     * in the store) still holds; what changes is that a flood of
+     * bundle-carrying receipts can no longer rebuild the session
+     * without bound.
+     */
+    private tryConsumeBundleInjection;
     /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */
     private restoreRetryCount;
     /**

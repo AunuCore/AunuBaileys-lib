@@ -32,12 +32,14 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly sessions;
     private readonly peerIdentities;
     private readonly senderKeyStates;
+    private readonly retiredSenderKeyIds;
     constructor(options?: InMemorySignalStoreOptions);
     /**
      * Capacity evictions so far, per collection kind. A read-only
      * snapshot for hosts that poll instead of registering a hook.
      */
     evictionCounts(): Record<SignalStoreEvictionKind, number>;
+    private notifyingEvictions;
     private noteEviction;
     loadIdentity(): Promise<StoredIdentityKeyPair | undefined>;
     saveIdentity(identity: StoredIdentityKeyPair): Promise<void>;
@@ -59,5 +61,7 @@ export declare class InMemorySignalStore implements SignalStore {
     savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
+    loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined>;
+    saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void>;
 }
 //# sourceMappingURL=memory-store.d.ts.map

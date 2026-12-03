@@ -24,7 +24,7 @@
 // test/phase2-runtime.test.mjs. Every test fails without its fix.
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { after } from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
 import { createReconnectManager } from '../dist/esm/services/reconnect-manager.js'
@@ -62,6 +62,19 @@ const waitFor = async (condition, timeoutMs = 4000) => {
 
 	throw new Error('waitFor timed out')
 }
+
+// CI keepalive (Node 20 runner): the library's creds-load/save
+// timeout timers are deliberately unref'd (client withStoreTimeout
+// and the save race, PairingCodeManager's default setTimer), so
+// while a test awaits only such a timer the event loop holds no
+// ref'd handle and the Node 20 runner cancels the pending test
+// ("Promise resolution is still pending but the event loop has
+// already resolved"). Node 24's runner waits instead, which is why
+// this file passes locally. This ref'd interval keeps the loop
+// alive for this file only and is cleared by the after() hook below;
+// it changes no library behaviour.
+const keepalive = setInterval(() => {}, 1000)
+after(() => clearInterval(keepalive))
 
 // ---- client rig ------------------------------------------------------------
 

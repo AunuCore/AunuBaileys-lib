@@ -33,16 +33,36 @@ export interface ParticipantOutcome {
 export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export declare const parseGroupNode: (group: BinaryNode | undefined) => GroupMetadata;
+export interface GroupsServiceOptions {
+    /**
+     * D-1703-C: bound of the built-in group-metadata cache (LRU).
+     * Concurrent fetches for one group coalesce onto a single query;
+     * the service's own mutating methods invalidate the entry, and
+     * hosts can invalidate explicitly via invalidateGroupMetadata.
+     * Default 256; 0 disables the cache.
+     */
+    metadataCacheSize?: number;
+}
 export declare class GroupsService implements DomainService {
     private readonly port;
     private readonly bus?;
     readonly name = "groups";
     private readonly iq;
-    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    private readonly metadataCache;
+    private readonly metadataInFlight;
+    /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
+    private readonly metadataFetchTicket;
+    private readonly metadataCacheSize;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: GroupsServiceOptions);
     start(): void;
     dispose(): void;
+    /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
+    invalidateGroupMetadata(jid?: string): void;
+    private cacheMetadata;
     private groupQuery;
-    getGroupMetadata(jid: string): Promise<GroupMetadata>;
+    getGroupMetadata(jid: string, options?: {
+        fresh?: boolean;
+    }): Promise<GroupMetadata>;
     createGroup(subject: string, participants: string[]): Promise<GroupMetadata>;
     leaveGroup(jid: string): Promise<void>;
     updateSubject(jid: string, subject: string): Promise<void>;

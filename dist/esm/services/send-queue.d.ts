@@ -52,6 +52,16 @@ export declare class SendQueue {
     /** Reject every waiting entry and stop the queue. An in-flight send settles on its own. */
     dispose(): void;
     private pump;
+    /**
+     * The injected clock's value, sanitised at the point of use
+     * (HB-676 addendum 3): a host clock returning NaN or Infinity
+     * passes the constructor's typeof check, and the raw value used
+     * to spin waitForSlot forever (waitMs NaN is never <= 0, and
+     * sleep(NaN) resolves in ~1 ms) with the caller's promise never
+     * settling. A non-finite reading falls back to the wall clock,
+     * the pattern content.ts already uses for its injected clock.
+     */
+    private safeNow;
     /** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
     private waitForSlot;
     private notifyIdle;

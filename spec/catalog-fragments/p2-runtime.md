@@ -186,3 +186,31 @@ selectableCount 1, dari `buildMessageProto` pohon):
 | Peringatan render | Kegagalan port unduh diteruskan apa adanya (error terstruktur permukaan media) |
 | Aturan pengalamatan | Mengikuti chat pesan |
 | Status vektor | Terverifikasi oleh uji ekstraksi + port di `test/phase2-runtime.test.mjs` (tanpa vektor byte) |
+
+## D-1709-A — Pemulihan kredensial view-once dari byte mentah + recent-message LRU (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | view-once credential recovery (local) |
+| Kunci konten publik | (bukan kunci konten) — `RecentMessageStore`, `extractViewOnceFromRawMessage`, `hasUsableMediaCredentials`, metode `ViewOnceDownloader.downloadViewOnceFromRaw` di `src/services/view-once-download.ts` |
+| Bentuk proto | Tidak ada bentuk keluar baru: byte mentah didekode parser pesan pohon sendiri (`parseMessageProto`, yang sudah membuka amplop view-once + `deviceSentMessage`); tidak ada nomor field baru yang dikarang |
+| Aturan generate | Store LRU pesan-terkini: kapasitas bawaan 3000 pesan, TTL 24 jam, eviksi LRU + kedaluwarsa malas (tanpa timer). Unduhan yang salinan langsungnya kehilangan `mediaKey` memulihkan kredensial dari salinan teringat dengan id+chat yang sama sebelum gagal `runtime/view-once-key-missing`. Addendum: `onPlaceholderResend` mengingat pesan hasil pemulihan placeholder ke store yang sama (amplop `deviceSentMessage` dibuka di tingkat record lebih dulu) |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/fix305-features2.test.mjs` (tanpa vektor byte baru; dekode byte memakai parser yang vektornya sudah ada) |
+
+## D-1715-A — Gate kecukupan pesan tersimpan view-once (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | stored-message sufficiency gate (local) |
+| Kunci konten publik | (bukan kunci konten) — `isSufficientStoredMessage` + opsi `getMessage` pada `ViewOnceDownloader` |
+| Aturan generate | Pesan cached yang placeholder (konten tanpa muatan apa pun) atau membawa slot media tanpa kredensial yang dapat dipakai DITOLAK sebagai tidak-cukup di titik lookup unduhan view-once: dicoba ulang lewat port `getMessage` bila terpasang, lalu fallback `direct \|\| fromRecent` (salinan teringat di `RecentMessageStore`) |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/fix305-features2.test.mjs` |
+
+## D-1710-A — Unduhan media terenkripsi yang bisa di-resume (permukaan lokal)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | resumable encrypted download (local) |
+| Kunci konten publik | (bukan kunci konten) — perilaku `MediaService.downloadMedia` di `src/services/media.ts` |
+| Aturan generate | Badan yang terpotong (stream gagal di tengah baca, atau berakhir di bawah panjang yang diiklankan header `content-length`/`content-range`) dilanjutkan dengan header `Range: bytes=<diterima>-`; balasan 206 ditambahkan, balasan 200 mengulang dari nol; total percobaan fetch ≤8 per unduhan. Batas byte + timeout per-baca tetap berlaku atas seluruh badan gabungan. Kegagalan HTTP dan penolakan fetch mentah tetap satu-percobaan `service/download-failed` (jalur failover host tidak berubah). Validasi padding PKCS#7 sudah ada lewat jalur dekripsi AES-CBC pohon (`decipher.final()` → `service/media-decrypt-failed`) |
+| Status vektor | Terverifikasi oleh uji perilaku di `test/fix305-features2.test.mjs` (fetch palsu offline) |

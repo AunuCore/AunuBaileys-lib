@@ -124,16 +124,31 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	return out
 }
 
-/** Sets a map entry, evicting oldest entries while the cap is exceeded. */
+/**
+ * Sets a map entry, evicting oldest entries while the cap is
+ * exceeded. Victims are collected first and the hook is notified
+ * only AFTER the eviction loop completes (HB-759 site 2, mirroring
+ * BoundedMap and the auth-state adapter): calling the hook from
+ * inside the loop let a hook that writes an evicted entry back
+ * re-enter the loop mid-flight and cascade through thousands of
+ * recursive evictions, losing the entry that was just inserted.
+ * The store's own notification guard (noteEviction) suppresses
+ * hook delivery for evictions caused by those re-entrant writes.
+ */
 const setBounded = <K, V>(map: Map<K, V>, cap: number, key: K, value: V, onEvict?: (key: K) => void): void => {
 	map.delete(key)
 	map.set(key, value)
+	const evicted: K[] = []
 	while (map.size > cap) {
 		const oldest = map.keys().next()
 		if (oldest.done) break
 		const evictedKey = oldest.value
 		map.delete(evictedKey)
-		if (onEvict !== undefined) {
+		evicted.push(evictedKey)
+	}
+
+	if (onEvict !== undefined) {
+		for (const evictedKey of evicted) {
 			try {
 				onEvict(evictedKey)
 			} catch {
@@ -179,8 +194,18 @@ export class InMemorySignalStore implements SignalStore {
 	private readonly sessions = new Map<string, string>()
 	private readonly peerIdentities = new Map<string, Uint8Array>()
 	private readonly senderKeyStates = new Map<string, SenderKeyState>()
+	private readonly retiredSenderKeyIds = new Map<string, number[]>()
 
 	constructor(options: InMemorySignalStoreOptions = {}) {
+		// HB-774: the default parameter only covers `undefined`; a
+		// null (or otherwise non-object) options value would deref
+		// into a raw TypeError below, before the onEvict guard runs.
+		if (options === null || typeof options !== 'object') {
+			throw new ConfigError('invalid-options', 'InMemorySignalStore options must be an object', {
+				received: options === null ? 'null' : typeof options
+			})
+		}
+
 		if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
 			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict must be a function', {
 				received: typeof options.onEvict
@@ -204,14 +229,24 @@ export class InMemorySignalStore implements SignalStore {
 		}
 	}
 
+	private notifyingEvictions = false
+
 	private noteEviction(kind: SignalStoreEvictionKind, key: string | number): void {
 		this.evictionCountsByKind.set(kind, (this.evictionCountsByKind.get(kind) ?? 0) + 1)
-		if (this.onEvict !== undefined) {
+		// Re-entrancy guard (HB-759 site 2): while a notification is
+		// being delivered, evictions caused by the hook's own
+		// re-entrant writes are counted but NOT notified — otherwise
+		// a rescue/pin hook that writes an evicted entry back would
+		// ping-pong evictions without bound.
+		if (this.onEvict !== undefined && !this.notifyingEvictions) {
+			this.notifyingEvictions = true
 			try {
 				this.onEvict({ kind, key })
 			} catch {
 				// The count above already recorded the eviction; a
 				// failing hook must not break the save in progress.
+			} finally {
+				this.notifyingEvictions = false
 			}
 		}
 	}
@@ -358,8 +393,36 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void> {
+		// HB-625 addendum 4: the state key itself is a save-boundary
+		// value too — a non-string or empty key would be stored
+		// silently under a key no engine path can ever look up (the
+		// auth-state adapter rejects the same shapes with
+		// `auth-state/invalid-id`), so reject it here like every
+		// other malformed save parameter.
+		if (typeof stateKey !== 'string' || stateKey.length === 0) {
+			throw new SignalError('invalid-record', 'a sender-key state key must be a non-empty string')
+		}
+
 		setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, stateKey, copySenderKeyState(state), (key) =>
 			this.noteEviction('senderKey', key)
 		)
+	}
+
+	async loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined> {
+		const ids = this.retiredSenderKeyIds.get(stateKey)
+		return ids ? [...ids] : undefined
+	}
+
+	async saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void> {
+		if (typeof stateKey !== 'string' || stateKey.length === 0) {
+			throw new SignalError('invalid-record', 'a retired sender-key state key must be a non-empty string')
+		}
+
+		if (!Array.isArray(keyIds)) {
+			throw new SignalError('invalid-record', 'retired sender-key ids must be an array')
+		}
+
+		const copied = keyIds.map((id) => reqId(id, 'retired sender-key id'))
+		setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, stateKey, copied)
 	}
 }

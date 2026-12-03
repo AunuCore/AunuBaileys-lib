@@ -94,6 +94,25 @@ export declare const parseNewsletterInsights: (raw: unknown) => NewsletterInsigh
  * structured refusal; string fields are taken only when present.
  */
 export declare const parseNewsletterPendingInvites: (raw: unknown) => NewsletterPendingInvite[];
+export type NewsletterBatchAction = 'follow' | 'unfollow' | 'mute' | 'unmute' | 'delete';
+export interface NewsletterBatchOutcome {
+    jid: string;
+    ok: boolean;
+    /** Structured error code when the per-channel action failed. */
+    errorCode?: string;
+}
+/** Cap on channels in one batch action (recorded donor bound, D-1698-C). */
+export declare const MAX_NEWSLETTER_BATCH = 100;
+/** Default delay between batch actions in ms (recorded donor default, D-1698-C). */
+export declare const NEWSLETTER_BATCH_DEFAULT_DELAY_MS = 550;
+/**
+ * Normalise a subscribed-list answer (D-1698-C): the payload is
+ * either an array of channel metadata entries or an object carrying
+ * that array under `newsletters` / `subscribed`. Each entry is
+ * normalised by the same metadata parser as every other channel
+ * answer, so a malformed entry is a structured refusal.
+ */
+export declare const parseNewsletterSubscribedList: (raw: unknown) => NewsletterMetadata[];
 export declare class NewsletterService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -121,6 +140,18 @@ export declare class NewsletterService implements DomainService {
     fetchPendingInvites(userId: string, country: string, limit?: number): Promise<NewsletterPendingInvite[]>;
     createNewsletter(name: string, description?: string): Promise<NewsletterMetadata>;
     deleteNewsletter(jid: string): Promise<void>;
+    /** D-1698-C: fetch every channel the account is subscribed to, via the recorded subscribed-list Mex query. */
+    fetchSubscribedNewsletters(): Promise<NewsletterMetadata[]>;
+    /**
+     * D-1698-C: run one recorded single-channel action over a batch
+     * of channels (at most MAX_NEWSLETTER_BATCH), sequentially with
+     * the recorded inter-action delay. A per-channel failure is
+     * reported in that channel's outcome and never aborts the batch.
+     */
+    newsletterBatchAction(action: NewsletterBatchAction, jids: string[], options?: {
+        delayMs?: number;
+        sleep?: (ms: number) => Promise<void>;
+    }): Promise<NewsletterBatchOutcome[]>;
     private updateNewsletter;
     updateNewsletterName(jid: string, name: string): Promise<void>;
     updateNewsletterDescription(jid: string, description: string): Promise<void>;

@@ -17,6 +17,18 @@ import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js'
+import {
+	buildBusinessQueryElement,
+	buildBusinessUserElement,
+	buildFeatureQueryElement,
+	buildSidelistQueryElement,
+	parseBusinessUser,
+	parseFeatureUser,
+	parseSidelistUser,
+	type BusinessInfo,
+	type FeatureInfo,
+	type SidelistInfo
+} from './usync-protocols.js'
 
 export interface ContactStatus {
 	jid: string
@@ -166,6 +178,24 @@ export class ContactsService implements DomainService {
 		}
 
 		return results
+	}
+
+	/** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
+	async fetchBusinessInfo(jid: string): Promise<BusinessInfo> {
+		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })])
+		return parseBusinessUser(childrenNamed(list, 'user')[0])
+	}
+
+	/** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
+	async fetchSidelistInfo(jid: string): Promise<SidelistInfo> {
+		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }])
+		return parseSidelistUser(childrenNamed(list, 'user')[0])
+	}
+
+	/** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
+	async fetchDeviceFeatures(jid: string): Promise<FeatureInfo> {
+		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }])
+		return parseFeatureUser(childrenNamed(list, 'user')[0])
 	}
 
 	async profilePictureUrl(jid: string, type: 'preview' | 'image' = 'preview'): Promise<string | undefined> {

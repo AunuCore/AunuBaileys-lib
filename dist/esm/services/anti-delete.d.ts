@@ -31,6 +31,7 @@ export declare class AntiDeleteWatcher {
     private readonly store;
     private readonly handler;
     private readonly previous;
+    private readonly hook;
     private readonly messages;
     private stopped;
     constructor(messages: MessagesService, handler: AntiDeleteHandler, options?: AntiDeleteOptions);

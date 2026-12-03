@@ -544,6 +544,128 @@ const convertList = (input) => {
     copyLegacyContext(record, interactive);
     return interactive;
 };
+// ---- button vocabulary registry (D-1710-B / D-1767-D + addendum 1) -------------
+//
+// The native-flow mechanism itself is the recorded interactive shape;
+// what the farm deltas add is the button NAME vocabulary on top of it
+// (data-level, no new wire shape): D-1710-B recorded 11 names,
+// D-1767-D 13 more (two already in D-1710-B), and its addendum 1 a
+// further 17 from a second donor registry, together with the
+// web-supported flow set, the per-name button limits and the mixing
+// rule. Names are validated against this registry by
+// checkNativeFlowButtons; an unrecorded name is a structured
+// rejection, never a silent pass-through.
+/** Button names this tree already carried before the farm deltas. */
+export const NATIVE_FLOW_BASE_BUTTON_NAMES = ['quick_reply', 'single_select', 'cta_url', 'cta_copy', 'review_and_pay'];
+/** D-1710-B: 11 additional native-flow button variants. */
+export const NATIVE_FLOW_D1710B_BUTTON_NAMES = [
+    'flow',
+    'cta_reminder',
+    'cta_cancel_reminder',
+    'send_location',
+    'address_message',
+    'catalog_message',
+    'review_order',
+    'order_details',
+    'payment_status',
+    'transaction_details',
+    'cta_open_webview'
+];
+/** D-1767-D: names beyond the base set and D-1710-B (the donor listed 13; 11 overlapped). */
+export const NATIVE_FLOW_D1767D_BUTTON_NAMES = ['cta_call', 'payment_info'];
+/** D-1767-D addendum 1: 17 further registry names from the second donor. */
+export const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES = [
+    'booking_confirmation',
+    'order_status',
+    'payment_method',
+    'payment_reminder',
+    'message_with_link',
+    'message_with_link_status',
+    'cta_catalog',
+    'galaxy_message',
+    'cta_app',
+    'call_permission_request',
+    'payment_request',
+    'api_signup',
+    'inapp_signup',
+    'form_message',
+    'menu_options',
+    'a2ui_reply_action',
+    'mpm'
+];
+/** The full recorded native-flow button vocabulary. */
+export const NATIVE_FLOW_BUTTON_NAMES = new Set([
+    ...NATIVE_FLOW_BASE_BUTTON_NAMES,
+    ...NATIVE_FLOW_D1710B_BUTTON_NAMES,
+    ...NATIVE_FLOW_D1767D_BUTTON_NAMES,
+    ...NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES
+]);
+/** Flows the donor registry records as rendered by the web client (D-1767-D addendum 1); any other recorded name renders on Android only. */
+export const WEB_SUPPORTED_INTERACTIVE_FLOWS = new Set([
+    'quick_reply',
+    'cta_call',
+    'cta_url',
+    'cta_catalog',
+    'catalog_message',
+    'cta_copy',
+    'galaxy_message',
+    'order_status',
+    'payment_reminder',
+    'booking_confirmation',
+    'payment_request',
+    'api_signup',
+    'inapp_signup',
+    'cta_app',
+    'form_message'
+]);
+/** Recorded button-name → flow-name mappings (D-1767-D addendum 1, donor registry examples). */
+export const NATIVE_FLOW_BUTTON_TO_FLOW = new Map([
+    ['review_and_pay', 'order_details'],
+    ['review_order', 'order_status'],
+    ['open_webview', 'message_with_link']
+]);
+/** Recorded per-name button limits (D-1767-D addendum 1): quick_reply carries at most 10, every other name at most 3. */
+export const NATIVE_FLOW_BUTTON_LIMITS = { quickReply: 10, other: 3 };
+/**
+ * Validate a native-flow button list against the recorded vocabulary
+ * (D-1710-B / D-1767-D + addendum 1): every name must be in the
+ * registry, the per-name limits hold, and quick_reply buttons are
+ * never mixed with another button kind. Returns the checked names
+ * plus the Android-only subset; malformed input is a structured
+ * 'content/*' rejection.
+ */
+export const checkNativeFlowButtons = (buttons) => {
+    if (!Array.isArray(buttons) || buttons.length === 0) {
+        fail('native-flow-invalid-button', 'a native-flow button list must be a non-empty array', {});
+    }
+    const names = [];
+    const counts = new Map();
+    for (const [index, raw] of buttons.entries()) {
+        const button = reqRecord(raw, 'native-flow-invalid-button', `buttons[${index}]`);
+        const name = reqText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`);
+        if (!NATIVE_FLOW_BUTTON_NAMES.has(name)) {
+            fail('native-flow-unknown-button', `native-flow button name "${name}" is not in the recorded vocabulary`, { name });
+        }
+        names.push(name);
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    for (const [name, count] of counts) {
+        const limit = name === 'quick_reply' ? NATIVE_FLOW_BUTTON_LIMITS.quickReply : NATIVE_FLOW_BUTTON_LIMITS.other;
+        if (count > limit) {
+            fail('native-flow-button-limit', `native-flow carries at most ${limit} "${name}" buttons, got ${count}`, { name, count, limit });
+        }
+    }
+    if (counts.has('quick_reply') && counts.size > 1) {
+        fail('native-flow-button-mixing', 'quick_reply buttons must not be mixed with other native-flow button kinds', {});
+    }
+    const androidOnlyNames = [];
+    for (const name of names) {
+        if (!WEB_SUPPORTED_INTERACTIVE_FLOWS.has(name) && !androidOnlyNames.includes(name)) {
+            androidOnlyNames.push(name);
+        }
+    }
+    return { names, androidOnlyNames };
+};
 /**
  * Convert a legacy buttons/list content value to the equivalent
  * native-flow interactive card. Any other kind passes through

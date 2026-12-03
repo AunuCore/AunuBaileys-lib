@@ -44,6 +44,14 @@ const validateSecret = (secret) => {
  * implementations of this card are known for.
  */
 export const buildOutgoing = (content, options = {}) => {
+    // The `= {}` default only covers undefined: a null (or otherwise
+    // non-object) options value from a JS host would dereference
+    // into a raw TypeError below (sweep fix, rich).
+    if (!options || typeof options !== 'object') {
+        throw new KernelError('content/invalid-options', 'buildOutgoing options must be an object when supplied', {
+            received: options === null ? 'null' : typeof options
+        });
+    }
     // Send-path shims, in order: a legacy shape is converted first so its
     // mentions ride the converted card, then mentions are reconciled.
     // Builders and relay pass legacyInteractive: true and no reconciler, so
@@ -89,6 +97,12 @@ export const buildOutgoing = (content, options = {}) => {
  * stamp is preserved unless the caller supplies a replacement.
  */
 export const relayOutgoing = (existingProtoBytes, options = {}) => {
+    // Same options guard as buildOutgoing (sweep fix, rich).
+    if (!options || typeof options !== 'object') {
+        throw new KernelError('content/invalid-options', 'relayOutgoing options must be an object when supplied', {
+            received: options === null ? 'null' : typeof options
+        });
+    }
     const parsed = parseMessageProto(existingProtoBytes);
     const merged = {};
     const secret = options.messageSecret ?? parsed.messageSecret;
@@ -171,6 +185,12 @@ export const mediaSpoilerOf = (content) => {
  * the LID form hoping it renders, unless the caller explicitly opted in.
  */
 export const assertAddressable = (contentKind, address, options = {}) => {
+    // Same options guard as buildOutgoing (sweep fix, rich).
+    if (!options || typeof options !== 'object') {
+        throw new KernelError('content/invalid-options', 'assertAddressable options must be an object when supplied', {
+            received: options === null ? 'null' : typeof options
+        });
+    }
     let alternate = options.alternateAddress;
     if (alternate === undefined && options.identity !== undefined && typeof address === 'string') {
         alternate = options.identity.pnFor(address);

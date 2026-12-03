@@ -73,10 +73,35 @@ export const MAX_BROADCAST_JIDS = 256
  */
 export interface RelaySendOptions {
 	messageSecret?: Uint8Array
+	/**
+	 * Parity options (HB-740 / HB-743 / HB-745): the relay's own
+	 * validation build is made with the legacy shape kept and
+	 * mentions unreconciled, so a sender that rebuilds for delivery
+	 * (the messages service) must be told to build the same way —
+	 * otherwise the bytes that leave are a converted/reconciled
+	 * rebuild and the returned protoBytes are not what was sent.
+	 */
+	legacyInteractive?: boolean
+	mentionFormat?: 'pn' | 'lid' | 'keep'
 }
 
 export interface BroadcastRelaySender {
 	send: (chatJid: string, content: ContentInput, opts?: RelaySendOptions) => Promise<unknown>
+}
+
+/**
+ * Caller options for one broadcast relay (HB-753): the catalog rule
+ * is that a relay preserves the legacy buttons/list shape unless
+ * asked otherwise, so `legacyInteractive` defaults to true (the
+ * HB-740 parity behaviour). Passing false asks for the send path's
+ * legacy-to-native conversion instead — the relay's single shared
+ * build is then made WITH the conversion and every per-JID send is
+ * told to convert the same way, so the returned protoBytes are the
+ * converted bytes actually sent, never the legacy build nobody
+ * received (or vice versa).
+ */
+export interface BroadcastRelayOptions {
+	legacyInteractive?: boolean
 }
 
 export interface BroadcastRelayFailure {
@@ -138,11 +163,29 @@ export const validateBroadcastJidList = (input: unknown): string[] => {
 export class BroadcastRelay {
 	constructor(private readonly sender?: BroadcastRelaySender) {}
 
-	async relay(jidListInput: unknown, content: ContentInput): Promise<BroadcastRelayResult> {
+	async relay(jidListInput: unknown, content: ContentInput, optionsInput?: BroadcastRelayOptions): Promise<BroadcastRelayResult> {
 		const jids = validateBroadcastJidList(jidListInput)
+		// The relay options are shape-validated at the boundary
+		// (HB-753): a JS host supplying a non-object options value, or
+		// a non-boolean legacyInteractive, is refused structurally
+		// instead of being silently read as the default.
+		if (optionsInput !== undefined && !isRecord(optionsInput)) {
+			return serviceFail('invalid-request', 'broadcast relay options must be an object when supplied')
+		}
+
+		const legacyOption = (optionsInput as Record<string, unknown> | undefined)?.['legacyInteractive']
+		if (legacyOption !== undefined && typeof legacyOption !== 'boolean') {
+			return serviceFail('invalid-request', 'broadcast relay legacyInteractive must be a boolean when supplied')
+		}
+
+		const legacyInteractive = legacyOption !== false
 		// Built once through the shared outgoing builder: an unencodable
-		// content fails here, before any per-JID send is attempted.
-		const built = buildOutgoing(content)
+		// content fails here, before any per-JID send is attempted. The
+		// build carries the caller's legacy decision (HB-753): with
+		// conversion requested it is made with legacyInteractive: false,
+		// exactly the build the per-JID send path performs, so the
+		// returned protoBytes are the bytes that leave.
+		const built = buildOutgoing(content, { legacyInteractive })
 		if (this.sender === undefined) {
 			return serviceFail(
 				'broadcast-no-sender',
@@ -161,8 +204,19 @@ export class BroadcastRelay {
 				// returned protoBytes / messageSecret matched nothing
 				// that was ever sent. With it, every send stamps the
 				// one shared secret and the returned build IS the build
-				// each recipient received.
-				await sender.send(jid, content, built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+				// each recipient received. The parity options ride
+				// along too (HB-740 / HB-753): the validation build
+				// was made with the caller's legacy decision and the
+				// caller's mention forms, so the sender is told to
+				// build the same way — its default rebuild converts
+				// the shape and reconciles mentions through its
+				// identity map, and the returned protoBytes then
+				// named bytes no recipient ever received.
+				await sender.send(jid, content, {
+					legacyInteractive,
+					mentionFormat: 'keep',
+					...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+				})
 				delivered.push(jid)
 			} catch (error) {
 				failures.push({
@@ -192,9 +246,10 @@ export class BroadcastRelay {
 export const broadcastJidList = async (
 	sender: BroadcastRelaySender,
 	jidList: unknown,
-	content: ContentInput
+	content: ContentInput,
+	options?: BroadcastRelayOptions
 ): Promise<BroadcastRelayResult> => {
-	return new BroadcastRelay(sender).relay(jidList, content)
+	return new BroadcastRelay(sender).relay(jidList, content, options)
 }
 
 // ---- M: audio loudness normalisation (port-based, PARTIAL) -------------------------
@@ -512,13 +567,28 @@ export const sendLocationButtonCard = async (
 	jidInput: unknown,
 	spec: LocationButtonCardSpec
 ): Promise<BuiltLocationButtonCard> => {
+	// The sender port is shape-guarded (S-1849): a null sender used
+	// to throw a raw TypeError reading 'send' on the first send out
+	// of this public API, instead of the structured refusal the
+	// module's sibling surfaces give for a missing port.
+	if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+		return serviceFail('location-card-no-sender', 'sendLocationButtonCard requires a sender port with a send() method')
+	}
+
 	const jid = reqJid(jidInput, 'jid')
 	const built = buildLocationButtonCard(spec)
 	const locationBuild = buildOutgoing(built.location)
 	const cardBuild = buildOutgoing(built.card)
-	const locationResult = await sender.send(jid, built.location)
+	// The parity options ride along on both sends (HB-740, second
+	// site): these builds keep the caller's mention forms, so the
+	// sender must not reconcile them away on its rebuild.
+	const locationResult = await sender.send(jid, built.location, { legacyInteractive: true, mentionFormat: 'keep' })
 	try {
-		await sender.send(jid, built.card, cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+		await sender.send(jid, built.card, {
+			legacyInteractive: true,
+			mentionFormat: 'keep',
+			...(cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+		})
 	} catch (err) {
 		// The location is already in the chat (HB-664): a bare sender
 		// error here leaves the caller unable to tell a half-sent
@@ -590,6 +660,14 @@ export const sendViewOnceText = async (
 	text: unknown,
 	version?: unknown
 ): Promise<BuiltViewOnceText> => {
+	// The sender port is shape-guarded (HB-781): a null/non-function
+	// sender used to throw a raw TypeError out of this public API;
+	// the module's sibling surfaces already refuse a missing port
+	// structurally (broadcast-no-sender, keep-in-chat-no-port).
+	if (typeof sender !== 'function') {
+		return serviceFail('view-once-no-sender', 'sendViewOnceText requires a sender function to deliver the view-once proto bytes')
+	}
+
 	const jid = reqJid(jidInput, 'jid')
 	const built = buildViewOnceText(text, version)
 	await sender(jid, built.protoBytes)
@@ -643,6 +721,14 @@ export const sendStickerReaction = async (
 	text: unknown,
 	senderTimestampMs?: unknown
 ): Promise<BuiltStickerReaction> => {
+	// The sender port is shape-guarded (S-1849): a null sender used
+	// to throw a raw TypeError reading 'send' out of this public
+	// API; the module's sibling surfaces refuse a missing port
+	// structurally (broadcast-no-sender, view-once-no-sender).
+	if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+		return serviceFail('sticker-reaction-no-sender', 'sendStickerReaction requires a sender port with a send() method')
+	}
+
 	const jid = reqJid(jidInput, 'jid')
 	const built = buildStickerReaction(key, text, senderTimestampMs)
 	await sender.send(jid, built.content)

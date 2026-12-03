@@ -1,3 +1,4 @@
+import type { BinaryNode } from '../kernel/codec/node.js';
 import type { PollCreationInput } from './message-proto.js';
 import { type PollManager, type PollResults } from './poll.js';
 export interface QuizPollInput {
@@ -61,4 +62,23 @@ export declare class QuizPollTracker {
      */
     grade(pollId: string, voter: string): QuizGrade;
 }
+/** The recorded polltype for a quiz poll stanza (D-1767-B). */
+export declare const QUIZ_POLTYPE = "quiz_creation";
+/** The recorded polltype for an ordinary poll stanza. */
+export declare const POLL_POLTYPE_CREATION = "creation";
+export interface QuizPollSendPlan {
+    /** The descriptor (its pollCreation is the content to send). */
+    descriptor: QuizPollDescriptor;
+    /** The <meta polltype="quiz_creation"> stanza child. */
+    metaNode: BinaryNode;
+    /** The recorded stanza contenttype for a newsletter quiz poll. */
+    contenttype: 'text';
+}
+/**
+ * Build the recorded quiz send plan for one target (D-1767-B): a
+ * quiz poll may only be planned for a newsletter target — any other
+ * target is a structured 'runtime/quiz-newsletter-only' refusal,
+ * mirroring the donor's 400.
+ */
+export declare const buildQuizPollSendPlan: (input: QuizPollInput, targetJid: string) => QuizPollSendPlan;
 //# sourceMappingURL=quiz-poll.d.ts.map

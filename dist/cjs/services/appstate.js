@@ -121,6 +121,13 @@ class AppStatePatcher {
     constructor(port, keysProvider) {
         this.port = port;
         this.keysProvider = keysProvider;
+        // HB-785: a null port used to be stored verbatim and surface
+        // as a raw TypeError on the first applyPatch (port.query), so
+        // refuse it at construction with a structured error instead
+        // (mirrors HB-776 GroupsService).
+        if (typeof port !== 'object' || port === null) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'AppStatePatcher requires a session port', {});
+        }
     }
     start() { }
     dispose() {
@@ -285,13 +292,19 @@ class AppStatePatcher {
             .bytesField(3, keyIdMessage)
             .finish();
         const mutation = new proto_js_1.ProtoWriter().varintField(1, OPERATION_VALUE[spec.operation]).bytesField(2, record).finish();
-        const patch = new proto_js_1.ProtoWriter()
+        const patchWriter = new proto_js_1.ProtoWriter()
             .bytesField(1, new proto_js_1.ProtoWriter().varintField(1, version).finish())
             .bytesField(2, mutation)
             .bytesField(4, snapshotMac)
             .bytesField(5, patchMac)
-            .bytesField(6, keyIdMessage)
-            .finish();
+            .bytesField(6, keyIdMessage);
+        if (spec.deviceIndex !== undefined) {
+            if (!Number.isSafeInteger(spec.deviceIndex) || spec.deviceIndex < 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'app-state deviceIndex must be a non-negative safe integer when present', {});
+            }
+            patchWriter.varintField(8, spec.deviceIndex);
+        }
+        const patch = patchWriter.finish();
         return {
             node: {
                 tag: 'iq',

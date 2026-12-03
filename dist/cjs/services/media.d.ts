@@ -3,6 +3,18 @@ import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video' | 'group-history';
+/**
+ * D-1703-B: newsletter (channel) upload paths, recorded apart from
+ * the regular /mms/ paths. The four recorded media kinds have a
+ * newsletter path; a newsletter upload also carries the recorded
+ * `server_thumb_gen=1` query flag. The sticker entry is DERIVED
+ * (D-1768-A): in the regular /mms/ table stickers upload through
+ * the image path ('/mms/image') because a sticker's upload
+ * descriptor is identical to an image's, so the newsletter sticker
+ * path is the recorded newsletter image path — no new URL pattern
+ * is introduced.
+ */
+export declare const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>>;
 export interface MediaFetchResponse {
     ok: boolean;
     status: number;
@@ -15,6 +27,16 @@ export interface MediaFetchResponse {
      * a body fall back to arrayBuffer() with a post-hoc length check.
      */
     body?: ReadableStream<Uint8Array> | null;
+    /**
+     * Response headers when the fetch implementation provides them.
+     * The resumable download (D-1710-A) reads content-length /
+     * content-range from here to detect a truncated body; fetches
+     * without headers simply never report an expected length, and
+     * truncation is then detected only from a failed body read.
+     */
+    headers?: {
+        get(name: string): string | null;
+    };
 }
 export type MediaFetch = (url: string, init: {
     method: string;
@@ -119,10 +141,28 @@ export declare class MediaService implements DomainService {
     uploadMedia(bytes: Uint8Array, options: {
         mediaType: MediaType;
         mediaKey?: Uint8Array;
+        newsletter?: boolean;
     }): Promise<UploadResult>;
     downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
-    /** One download attempt against one resolved url. */
+    /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
     private fetchDownload;
+    /**
+     * Fetch a download body, resuming when it arrives incomplete
+     * (D-1710-A). A body is incomplete when its stream fails
+     * mid-read or when it ends short of the length its headers
+     * advertised; the next fetch then carries
+     * `Range: bytes=<received>-` and a 206 reply is appended, while
+     * a 200 reply means the host ignored the range and the body
+     * restarts from that reply. At most
+     * MAX_DOWNLOAD_RESUME_ATTEMPTS fetches are made. Everything
+     * else keeps the established discipline: HTTP failures and raw
+     * fetch rejections are single-attempt 'service/download-failed'
+     * (HB-710, so host failover still sees them), and structured
+     * body errors (byte cap, timeout) propagate with their own
+     * codes — the cap is enforced across the whole resumed body,
+     * not per segment.
+     */
+    private fetchDownloadBytes;
     /**
      * Download a directPath with the same failover discipline as the
      * upload loop (HB-552): the media connection is consulted (and

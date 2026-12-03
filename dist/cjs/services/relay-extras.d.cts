@@ -17,9 +17,33 @@ export declare const MAX_BROADCAST_JIDS = 256;
  */
 export interface RelaySendOptions {
     messageSecret?: Uint8Array;
+    /**
+     * Parity options (HB-740 / HB-743 / HB-745): the relay's own
+     * validation build is made with the legacy shape kept and
+     * mentions unreconciled, so a sender that rebuilds for delivery
+     * (the messages service) must be told to build the same way —
+     * otherwise the bytes that leave are a converted/reconciled
+     * rebuild and the returned protoBytes are not what was sent.
+     */
+    legacyInteractive?: boolean;
+    mentionFormat?: 'pn' | 'lid' | 'keep';
 }
 export interface BroadcastRelaySender {
     send: (chatJid: string, content: ContentInput, opts?: RelaySendOptions) => Promise<unknown>;
+}
+/**
+ * Caller options for one broadcast relay (HB-753): the catalog rule
+ * is that a relay preserves the legacy buttons/list shape unless
+ * asked otherwise, so `legacyInteractive` defaults to true (the
+ * HB-740 parity behaviour). Passing false asks for the send path's
+ * legacy-to-native conversion instead — the relay's single shared
+ * build is then made WITH the conversion and every per-JID send is
+ * told to convert the same way, so the returned protoBytes are the
+ * converted bytes actually sent, never the legacy build nobody
+ * received (or vice versa).
+ */
+export interface BroadcastRelayOptions {
+    legacyInteractive?: boolean;
 }
 export interface BroadcastRelayFailure {
     jid: string;
@@ -48,10 +72,10 @@ export declare const validateBroadcastJidList: (input: unknown) => string[];
 export declare class BroadcastRelay {
     private readonly sender?;
     constructor(sender?: BroadcastRelaySender | undefined);
-    relay(jidListInput: unknown, content: ContentInput): Promise<BroadcastRelayResult>;
+    relay(jidListInput: unknown, content: ContentInput, optionsInput?: BroadcastRelayOptions): Promise<BroadcastRelayResult>;
 }
 /** Convenience: relay one content value to a broadcast JID list through a sender port. */
-export declare const broadcastJidList: (sender: BroadcastRelaySender, jidList: unknown, content: ContentInput) => Promise<BroadcastRelayResult>;
+export declare const broadcastJidList: (sender: BroadcastRelaySender, jidList: unknown, content: ContentInput, options?: BroadcastRelayOptions) => Promise<BroadcastRelayResult>;
 export interface AudioNormalizeParams {
     /** Integrated loudness target in LUFS. Local v3 contract: default -16, range -60..0. */
     targetLufs?: number;

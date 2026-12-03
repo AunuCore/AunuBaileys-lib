@@ -3,6 +3,7 @@ import type { SessionPort } from '../client/client.js';
 import { AppStatePatcher } from './appstate.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
+import { type BusinessInfo, type FeatureInfo, type SidelistInfo } from './usync-protocols.js';
 export interface ContactStatus {
     jid: string;
     status: string | null;
@@ -32,6 +33,12 @@ export declare class ContactsService implements DomainService {
     private usync;
     fetchStatus(jid: string): Promise<ContactStatus>;
     onWhatsApp(numbers: string[]): Promise<OnWhatsAppResult[]>;
+    /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
+    fetchBusinessInfo(jid: string): Promise<BusinessInfo>;
+    /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
+    fetchSidelistInfo(jid: string): Promise<SidelistInfo>;
+    /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
+    fetchDeviceFeatures(jid: string): Promise<FeatureInfo>;
     profilePictureUrl(jid: string, type?: 'preview' | 'image'): Promise<string | undefined>;
     fetchBlocklist(): Promise<string[]>;
     updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void>;

@@ -16,6 +16,7 @@ class BoundedMap {
     maxEntries;
     ttlMs;
     onEvict;
+    notifyingEvictions = false;
     constructor(options) {
         if (!options || typeof options !== 'object') {
             throw new errors_js_1.ConfigError('invalid-options', 'BoundedMap requires an options object', {
@@ -83,19 +84,47 @@ class BoundedMap {
         }
         this.entries.delete(key);
         this.entries.set(key, entry);
+        // Collect the victims first and notify only after the loop
+        // (HB-759): calling the hook from inside the loop let a hook
+        // that writes back into this map re-enter the loop recursively,
+        // cascading evictions until the stack gave out — and the entry
+        // this set() inserted could itself be evicted by the cascade.
+        const evicted = [];
         while (this.entries.size > this.maxEntries) {
             const oldestKey = this.entries.keys().next().value;
             const oldest = this.entries.get(oldestKey);
             this.entries.delete(oldestKey);
-            if (oldest && this.onEvict) {
+            if (oldest) {
+                evicted.push({ key: oldestKey, value: oldest.value });
+            }
+        }
+        this.notifyEvictions(evicted);
+    }
+    /**
+     * Deliver capacity-eviction notifications for one completed
+     * eviction loop. While delivery is in progress, evictions caused
+     * by re-entrant writes from the hook are applied but not notified
+     * (HB-759) — otherwise a rescue/pin hook that writes an evicted
+     * entry back would ping-pong evictions without bound.
+     */
+    notifyEvictions(evicted) {
+        if (!this.onEvict || evicted.length === 0 || this.notifyingEvictions) {
+            return;
+        }
+        this.notifyingEvictions = true;
+        try {
+            for (const entry of evicted) {
                 try {
-                    this.onEvict(oldestKey, oldest.value);
+                    this.onEvict(entry.key, entry.value);
                 }
                 catch {
                     // Eviction already happened; a failing hook must not
                     // break insertion or leave the map over its cap.
                 }
             }
+        }
+        finally {
+            this.notifyingEvictions = false;
         }
     }
     has(key) {

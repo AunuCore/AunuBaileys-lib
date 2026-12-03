@@ -145,6 +145,8 @@ export declare class PairingCodeManager {
     private requestInFlight;
     /** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
     private requestCancelled;
+    /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
+    private inFlightRequest;
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
@@ -164,7 +166,16 @@ export declare class PairingCodeManager {
     cancelPairingCode(): Promise<boolean>;
     /** Pairing completed through the normal completion path: the pending state ends without rollback. */
     markPairingCompleted(): void;
-    /** Client shutdown: a still-pending pairing is cancelled with rollback, and its timer is cleared. */
+    /**
+     * Client shutdown: a still-pending pairing is cancelled with
+     * rollback, and its timer is cleared. A request still IN FLIGHT is
+     * awaited until its own rollback settles (HB-731 / HB-677 add. 2):
+     * flagging the cancellation and returning at once would let the
+     * rollback save land after shutdown — and overwrite whatever a
+     * successor client already stored in a shared store. The request's
+     * rejection is its caller's to observe; dispose only waits for the
+     * rollback inside it to finish.
+     */
     dispose(): Promise<void>;
     /**
      * Route one incoming stanza through the companion handler. Recorded

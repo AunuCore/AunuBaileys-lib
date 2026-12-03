@@ -52,6 +52,11 @@ export class WsTransport {
     lastActivityAt = 0;
     constructor(options) {
         this.options = options;
+        if (!options || typeof options !== 'object') {
+            // A null/undefined options object from a JS host is a
+            // configuration failure, not a TypeError (HB-772).
+            throw new TransportError('bad-options', 'WsTransport requires an options object with a url');
+        }
         if (options.reconnect) {
             this.reconnectTimer = new ReconnectTimer(options.reconnect, () => {
                 void this.connect().catch(() => {

@@ -17,6 +17,13 @@ export interface BoundedMapOptions<K, V> {
 	 * The entry is already removed when the hook runs, so the hook may
 	 * safely interact with the map. A throwing hook is ignored: eviction
 	 * bookkeeping must never break insertion.
+	 *
+	 * Notifications are delivered AFTER the eviction loop of the
+	 * triggering insert completes, never from inside it, and evictions
+	 * caused by re-entrant writes the hook itself makes are NOT
+	 * notified (HB-759): a hook that writes an evicted entry back used
+	 * to re-enter the loop mid-flight and cascade through thousands of
+	 * recursive evictions, losing the entry that was just inserted.
 	 */
 	onEvict?: (key: K, value: V) => void
 }
@@ -37,6 +44,7 @@ export class BoundedMap<K, V> {
 	private readonly maxEntries: number
 	private readonly ttlMs: number | undefined
 	private readonly onEvict: ((key: K, value: V) => void) | undefined
+	private notifyingEvictions = false
 
 	constructor(options: BoundedMapOptions<K, V>) {
 		if (!options || typeof options !== 'object') {
@@ -122,18 +130,48 @@ export class BoundedMap<K, V> {
 
 		this.entries.delete(key)
 		this.entries.set(key, entry)
+		// Collect the victims first and notify only after the loop
+		// (HB-759): calling the hook from inside the loop let a hook
+		// that writes back into this map re-enter the loop recursively,
+		// cascading evictions until the stack gave out — and the entry
+		// this set() inserted could itself be evicted by the cascade.
+		const evicted: Array<{ key: K; value: V }> = []
 		while (this.entries.size > this.maxEntries) {
 			const oldestKey = this.entries.keys().next().value as K
 			const oldest = this.entries.get(oldestKey)
 			this.entries.delete(oldestKey)
-			if (oldest && this.onEvict) {
+			if (oldest) {
+				evicted.push({ key: oldestKey, value: oldest.value })
+			}
+		}
+
+		this.notifyEvictions(evicted)
+	}
+
+	/**
+	 * Deliver capacity-eviction notifications for one completed
+	 * eviction loop. While delivery is in progress, evictions caused
+	 * by re-entrant writes from the hook are applied but not notified
+	 * (HB-759) — otherwise a rescue/pin hook that writes an evicted
+	 * entry back would ping-pong evictions without bound.
+	 */
+	private notifyEvictions(evicted: Array<{ key: K; value: V }>): void {
+		if (!this.onEvict || evicted.length === 0 || this.notifyingEvictions) {
+			return
+		}
+
+		this.notifyingEvictions = true
+		try {
+			for (const entry of evicted) {
 				try {
-					this.onEvict(oldestKey, oldest.value)
+					this.onEvict(entry.key, entry.value)
 				} catch {
 					// Eviction already happened; a failing hook must not
 					// break insertion or leave the map over its cap.
 				}
 			}
+		} finally {
+			this.notifyingEvictions = false
 		}
 	}
 

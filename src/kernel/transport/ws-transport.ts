@@ -84,6 +84,12 @@ export class WsTransport implements Transport {
 	private lastActivityAt = 0
 
 	constructor(private readonly options: WsTransportOptions) {
+		if (!options || typeof options !== 'object') {
+			// A null/undefined options object from a JS host is a
+			// configuration failure, not a TypeError (HB-772).
+			throw new TransportError('bad-options', 'WsTransport requires an options object with a url')
+		}
+
 		if (options.reconnect) {
 			this.reconnectTimer = new ReconnectTimer(options.reconnect, () => {
 				void this.connect().catch(() => {

@@ -529,7 +529,48 @@ export interface LimitSharingInput {
 	initiatedByMe?: boolean
 }
 
-export interface StickerAudioInput {
+/**
+ * One wallpaper arm of a direct-chat theme setting (D-1698-B /
+ * D-1704-J). Field numbers follow the recorded theme proto layout:
+ * default = field 10, solidColor = 11, stockImage = 12,
+ * customImage = 13, animated = 14 of the theme setting message.
+ */
+export interface ChatThemeWallpaperInput {
+	kind: 'default' | 'solidColor' | 'stockImage' | 'customImage' | 'animated'
+	/** default / solidColor arms. */
+	isDoodleEnabled?: boolean
+	/** solidColor arm: ARGB colours, carried as fixed32. */
+	backgroundLightArgb?: number
+	backgroundDarkArgb?: number
+	doodleLightArgb?: number
+	doodleDarkArgb?: number
+	/** stockImage arm. */
+	stockImageId?: string
+	/** animated arm. */
+	animatedWallpaperId?: string
+	/** stockImage / animated / customImage arms: dim level, carried as float32. */
+	dimLevel?: number
+	/** customImage arm: uploaded wallpaper media reference. */
+	directPath?: string
+	mediaKey?: Uint8Array
+	fileEncSha256?: Uint8Array
+	fileSha256?: Uint8Array
+}
+
+/**
+ * Direct-chat theme setting (D-1698-B / D-1704-J): a protocol
+ * message of type CHAT_THEME_SETTING (34) whose field 30 carries the
+ * theme setting. The same builder serves generate and relay
+ * (invariant D).
+ */
+export interface ChatThemeInput {
+	settingTimestampMs?: number
+	clearTheme?: boolean
+	colorSchemeId?: string
+	wallpaper?: ChatThemeWallpaperInput
+}
+
+export interface StickerAudioInput extends Contextual {
 	sticker: StickerInput
 	audio: AudioInput
 	/** Hex SHA-256 of the audio, recorded by callers that pre-stamp the sticker payload; validated as 64 hex chars. */
@@ -615,6 +656,7 @@ export type ContentInput =
 	| { delete: DeleteInput }
 	| { disappearingSetting: DisappearingSettingInput }
 	| { limitSharing: LimitSharingInput }
+	| { chatTheme: ChatThemeInput }
 	| { stickerAudio: StickerAudioInput }
 	| { stickerPack: StickerPackInput }
 	| { interactive: InteractiveInput }
@@ -657,6 +699,7 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'delete',
 	'disappearingSetting',
 	'limitSharing',
+	'chatTheme',
 	'stickerAudio',
 	'stickerPack',
 	'interactive',
@@ -716,6 +759,274 @@ const fixed64Field = (field: number, value: number): Uint8Array => {
 	const body = new Uint8Array(8)
 	new DataView(body.buffer).setFloat64(0, value, true)
 	return joinBytes([tag, body])
+}
+
+/** 32-bit fixed field (wire type 5), used for the ARGB colours of the chat-theme shape (D-1698-B). */
+const fixed32Field = (field: number, value: number): Uint8Array => {
+	const tag = varintChunk((field << 3) | 5)
+	const body = new Uint8Array(4)
+	new DataView(body.buffer).setUint32(0, value >>> 0, true)
+	return joinBytes([tag, body])
+}
+
+/** Float field: a float32 carried in a wire-type-5 field (chat-theme dim levels, D-1698-B). */
+const floatField = (field: number, value: number): Uint8Array => {
+	const body = new Uint8Array(4)
+	const view = new DataView(body.buffer)
+	view.setFloat32(0, value, true)
+	return fixed32Field(field, view.getUint32(0, true))
+}
+
+const fFixed32 = (fields: ProtoField[], field: number): number | undefined => {
+	const bytes = fBytes(fields, field)
+	if (bytes === undefined || bytes.length !== 4) {
+		return undefined
+	}
+
+	return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
+}
+
+const fFloat = (fields: ProtoField[], field: number): number | undefined => {
+	const bytes = fBytes(fields, field)
+	if (bytes === undefined || bytes.length !== 4) {
+		return undefined
+	}
+
+	return new DataView(bytes.buffer, bytes.byteOffset, 4).getFloat32(0, true)
+}
+
+// ---- chat theme setting (D-1698-B / D-1704-J) --------------------------------
+
+const CHAT_THEME_WALLPAPER_FIELD: Record<ChatThemeWallpaperInput['kind'], number> = {
+	default: 10,
+	solidColor: 11,
+	stockImage: 12,
+	customImage: 13,
+	animated: 14
+}
+
+const optArgb = (value: unknown, what: string): number | undefined => {
+	const result = optCount(value, what)
+	if (result !== undefined && result > 0xff_ff_ff_ff) {
+		fail('invalid-chat-theme', `${what} must fit in an unsigned 32-bit ARGB value`, { what })
+	}
+
+	return result
+}
+
+const buildChatThemeWallpaperBytes = (value: unknown): { field: number; bytes: Uint8Array } => {
+	const wallpaper = reqRecord(value, 'chatTheme.wallpaper')
+	const kind = wallpaper['kind']
+	if (kind !== 'default' && kind !== 'solidColor' && kind !== 'stockImage' && kind !== 'customImage' && kind !== 'animated') {
+		fail('invalid-chat-theme', 'chatTheme.wallpaper.kind must name a recorded wallpaper arm', {})
+	}
+
+	const field = CHAT_THEME_WALLPAPER_FIELD[kind as ChatThemeWallpaperInput['kind']]
+	if (kind === 'default') {
+		const inner = new ProtoWriter()
+		const doodle = optBool(wallpaper['isDoodleEnabled'], 'chatTheme.wallpaper.isDoodleEnabled')
+		if (doodle !== undefined) {
+			inner.boolField(1, doodle)
+		}
+
+		return { field, bytes: inner.finish() }
+	}
+
+	if (kind === 'solidColor') {
+		const chunks: Uint8Array[] = []
+		const light = optArgb(wallpaper['backgroundLightArgb'], 'chatTheme.wallpaper.backgroundLightArgb')
+		if (light !== undefined) {
+			chunks.push(fixed32Field(1, light))
+		}
+
+		const dark = optArgb(wallpaper['backgroundDarkArgb'], 'chatTheme.wallpaper.backgroundDarkArgb')
+		if (dark !== undefined) {
+			chunks.push(fixed32Field(2, dark))
+		}
+
+		const doodle = optBool(wallpaper['isDoodleEnabled'], 'chatTheme.wallpaper.isDoodleEnabled')
+		if (doodle !== undefined) {
+			chunks.push(new ProtoWriter().boolField(3, doodle).finish())
+		}
+
+		const doodleLight = optArgb(wallpaper['doodleLightArgb'], 'chatTheme.wallpaper.doodleLightArgb')
+		if (doodleLight !== undefined) {
+			chunks.push(fixed32Field(4, doodleLight))
+		}
+
+		const doodleDark = optArgb(wallpaper['doodleDarkArgb'], 'chatTheme.wallpaper.doodleDarkArgb')
+		if (doodleDark !== undefined) {
+			chunks.push(fixed32Field(5, doodleDark))
+		}
+
+		return { field, bytes: joinBytes(chunks) }
+	}
+
+	if (kind === 'stockImage' || kind === 'animated') {
+		const idField = kind === 'stockImage' ? 'stockImageId' : 'animatedWallpaperId'
+		const inner = new ProtoWriter().stringField(1, reqString(wallpaper[idField], `chatTheme.wallpaper.${idField}`))
+		const chunks: Uint8Array[] = [inner.finish()]
+		const dim = optFinite(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel')
+		if (dim !== undefined) {
+			chunks.push(floatField(2, dim))
+		}
+
+		return { field, bytes: joinBytes(chunks) }
+	}
+
+	// customImage
+	const inner = new ProtoWriter().stringField(1, reqString(wallpaper['directPath'], 'chatTheme.wallpaper.directPath'))
+	const mediaKey = optBytes(wallpaper['mediaKey'], 'chatTheme.wallpaper.mediaKey', 32)
+	if (mediaKey !== undefined) {
+		inner.bytesField(2, mediaKey)
+	}
+
+	const fileEncSha256 = optBytes(wallpaper['fileEncSha256'], 'chatTheme.wallpaper.fileEncSha256', 32)
+	if (fileEncSha256 !== undefined) {
+		inner.bytesField(3, fileEncSha256)
+	}
+
+	const fileSha256 = optBytes(wallpaper['fileSha256'], 'chatTheme.wallpaper.fileSha256', 32)
+	if (fileSha256 !== undefined) {
+		inner.bytesField(4, fileSha256)
+	}
+
+	const chunks: Uint8Array[] = [inner.finish()]
+	const dim = optFinite(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel')
+	if (dim !== undefined) {
+		chunks.push(floatField(5, dim))
+	}
+
+	return { field, bytes: joinBytes(chunks) }
+}
+
+const buildChatThemeSettingBytes = (record: Record<string, unknown>): Uint8Array => {
+	const inner = new ProtoWriter()
+	const timestamp = optCount(record['settingTimestampMs'], 'chatTheme.settingTimestampMs')
+	if (timestamp !== undefined) {
+		inner.varintField(1, BigInt(timestamp))
+	}
+
+	const clear = optBool(record['clearTheme'], 'chatTheme.clearTheme')
+	if (clear !== undefined) {
+		inner.boolField(2, clear)
+	}
+
+	const scheme = optString(record['colorSchemeId'], 'chatTheme.colorSchemeId')
+	if (scheme !== undefined) {
+		inner.stringField(3, scheme)
+	}
+
+	if (record['wallpaper'] !== undefined) {
+		const wallpaper = buildChatThemeWallpaperBytes(record['wallpaper'])
+		inner.bytesField(wallpaper.field, wallpaper.bytes)
+	}
+
+	return inner.finish()
+}
+
+const parseChatThemeSetting = (bytes: Uint8Array): ChatThemeInput => {
+	const fields = readProtoFields(bytes)
+	const parsed: ChatThemeInput = {}
+	const timestamp = fNum(fields, 1)
+	if (timestamp !== undefined) {
+		parsed.settingTimestampMs = timestamp
+	}
+
+	const clear = fBool(fields, 2)
+	if (clear !== undefined) {
+		parsed.clearTheme = clear
+	}
+
+	const scheme = fString(fields, 3)
+	if (scheme !== undefined) {
+		parsed.colorSchemeId = scheme
+	}
+
+	for (const [kind, field] of Object.entries(CHAT_THEME_WALLPAPER_FIELD) as [ChatThemeWallpaperInput['kind'], number][]) {
+		const armBytes = fBytes(fields, field)
+		if (armBytes === undefined) {
+			continue
+		}
+
+		const arm = readProtoFields(armBytes)
+		const wallpaper: ChatThemeWallpaperInput = { kind }
+		if (kind === 'default') {
+			const doodle = fBool(arm, 1)
+			if (doodle !== undefined) {
+				wallpaper.isDoodleEnabled = doodle
+			}
+		} else if (kind === 'solidColor') {
+			const light = fFixed32(arm, 1)
+			if (light !== undefined) {
+				wallpaper.backgroundLightArgb = light
+			}
+
+			const dark = fFixed32(arm, 2)
+			if (dark !== undefined) {
+				wallpaper.backgroundDarkArgb = dark
+			}
+
+			const doodle = fBool(arm, 3)
+			if (doodle !== undefined) {
+				wallpaper.isDoodleEnabled = doodle
+			}
+
+			const doodleLight = fFixed32(arm, 4)
+			if (doodleLight !== undefined) {
+				wallpaper.doodleLightArgb = doodleLight
+			}
+
+			const doodleDark = fFixed32(arm, 5)
+			if (doodleDark !== undefined) {
+				wallpaper.doodleDarkArgb = doodleDark
+			}
+		} else if (kind === 'stockImage' || kind === 'animated') {
+			const id = fString(arm, 1)
+			if (id !== undefined) {
+				if (kind === 'stockImage') {
+					wallpaper.stockImageId = id
+				} else {
+					wallpaper.animatedWallpaperId = id
+				}
+			}
+
+			const dim = fFloat(arm, 2)
+			if (dim !== undefined) {
+				wallpaper.dimLevel = dim
+			}
+		} else {
+			const directPath = fString(arm, 1)
+			if (directPath !== undefined) {
+				wallpaper.directPath = directPath
+			}
+
+			const mediaKey = fBytes(arm, 2)
+			if (mediaKey !== undefined) {
+				wallpaper.mediaKey = mediaKey
+			}
+
+			const fileEncSha256 = fBytes(arm, 3)
+			if (fileEncSha256 !== undefined) {
+				wallpaper.fileEncSha256 = fileEncSha256
+			}
+
+			const fileSha256 = fBytes(arm, 4)
+			if (fileSha256 !== undefined) {
+				wallpaper.fileSha256 = fileSha256
+			}
+
+			const dim = fFloat(arm, 5)
+			if (dim !== undefined) {
+				wallpaper.dimLevel = dim
+			}
+		}
+
+		parsed.wallpaper = wallpaper
+		break
+	}
+
+	return parsed
 }
 
 const fBytes = (fields: ProtoField[], field: number): Uint8Array | undefined =>
@@ -2037,6 +2348,13 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			writer.bytesField(12, inner.finish())
 			return writer.finish()
 		}
+		case 'chatTheme': {
+			const input = (content as { chatTheme: ChatThemeInput }).chatTheme
+			const record = reqRecord(input, 'chatTheme')
+			const inner = new ProtoWriter().varintField(2, 34).bytesField(30, buildChatThemeSettingBytes(record))
+			writer.bytesField(12, inner.finish())
+			return writer.finish()
+		}
 		case 'stickerAudio': {
 			const input = (content as { stickerAudio: StickerAudioInput }).stickerAudio
 			const record = reqRecord(input, 'stickerAudio')
@@ -2061,6 +2379,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				audioWriter.boolField(6, true)
 			}
 
+			withContext(inner, 17, input, forwardPatch, depth)
 			inner.bytesField(26, audioWriter.finish())
 			writer.bytesField(26, inner.finish())
 			return writer.finish()
@@ -2448,6 +2767,15 @@ export const unwrapMessageRecord = (input: unknown): UnwrappedMessageRecord => {
 }
 
 export const buildMessageProto = (content: ContentInput, options: MessageBuildOptions = {}, depth = 0): Uint8Array => {
+	// The `= {}` default only covers undefined: a null (or otherwise
+	// non-object) options value from a JS host would dereference
+	// into a raw TypeError below (sweep fix, message/rich).
+	if (!options || typeof options !== 'object') {
+		fail('invalid-options', 'buildMessageProto options must be an object when supplied', {
+			received: options === null ? 'null' : typeof options
+		})
+	}
+
 	checkDepth(depth)
 	let bytes = encodeShape(content, undefined, depth)
 	const secret = options.messageSecret
@@ -2847,6 +3175,16 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			return result
 		}
 
+		if (type === 34) {
+			const themeBytes = fBytes(inner, 30)
+			if (themeBytes === undefined) {
+				fail('unknown-shape', 'protocol message type 34 (chat theme) carried no theme setting payload')
+			}
+
+			result.content = { chatTheme: parseChatThemeSetting(themeBytes as Uint8Array) }
+			return result
+		}
+
 		fail('unknown-shape', `protocol message type ${type} has no content shape in this layer`)
 	}
 
@@ -2913,7 +3251,9 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				audioParsed.ptt = true
 			}
 
-			result.content = { stickerAudio: { sticker: stickerParsed, audio: audioParsed } }
+			const parsed: StickerAudioInput = { sticker: stickerParsed, audio: audioParsed }
+			applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
+			result.content = { stickerAudio: parsed }
 			return result
 		}
 

@@ -1,6 +1,6 @@
 import { SignalError } from '../kernel/errors.js';
 import type { CiphertextKind, OwnPreKeyBundle, PeerPreKeyBundle, PreKeyRecord, SignalProvider, SignedPreKeyRecord } from './provider.js';
-import type { SignalStore } from './signal-store.js';
+import type { SignalStore, StoredIdentityKeyPair } from './signal-store.js';
 export interface EngineSignalProviderOptions {
     /** Bound per serialised operation and for identity bootstrap, in ms. Default: 30000. */
     operationTimeoutMs?: number;
@@ -45,10 +45,16 @@ export declare class EngineSignalProvider implements SignalProvider {
      * backlog copy of a chain the sender has abandoned; accepting it
      * would roll the receiver back off the live chain. Bounded to
      * the last few ids per state key and to the sender-key state
-     * budget overall. In-memory only: a restart forgets retired ids,
-     * which narrows — but does not eliminate — the protection.
+     * budget overall. The list is also persisted through the
+     * store's optional retired-ids slot whenever the store offers
+     * one (HB-695 addendum 2) and hydrated back on first use per
+     * state key, so a provider restart over the same store does
+     * not forget it; with a store that omits the slot the list is
+     * in-memory only and a restart narrows the protection.
      */
     private readonly retiredSenderKeyIds;
+    /** State keys whose retired list has been hydrated from the store's durable slot. */
+    private readonly retiredHydrated;
     /**
      * Highest one-time pre-key id this provider has minted or observed
      * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -155,6 +161,22 @@ export declare class EngineSignalProvider implements SignalProvider {
      * stay re-mintable.
      */
     private persistPreKeyHighWater;
+    /**
+     * Seed the identity and registrationId from an external authority
+     * (the client's loaded credentials, HB-733) BEFORE the provider
+     * bootstraps its own. The seed only fills EMPTY store slots: a
+     * store that already holds an identity or registrationId keeps it,
+     * and a bootstrap already in flight is left alone — its attempt
+     * owns the store until it settles. Without this, a provider
+     * created with an empty store generates a random identity that
+     * diverges from the identity the session's credentials advertise
+     * (the migration path derives the signal identity from the creds;
+     * the native path must agree with it).
+     */
+    seedIdentity(seed: {
+        identity: StoredIdentityKeyPair;
+        registrationId: number;
+    }): Promise<void>;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
     identityKeyPair(): Promise<{
@@ -196,8 +218,17 @@ export declare class EngineSignalProvider implements SignalProvider {
     private encryptForPeerLocked;
     decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>;
     private decryptFromPeerLocked;
-    /** Best-effort read of the raw stored session record; undefined when absent or unreadable. */
+    /**
+     * Best-effort read of the raw stored session record; undefined
+     * when absent or unreadable. A failed read is retried once and
+     * then surfaced on the host seam (HB-712 addendum 2): a silent
+     * skip leaves the live session's collateral ratchet damage in
+     * place with no trace, exactly as if no snapshot had existed.
+     * The read still never throws — the plaintext was already won.
+     */
     private snapshotSession;
+    /** Surface a restore failure on the host seam without ever throwing (HB-712 addendum 2, JSON.parse facet). */
+    private noteRestoreFailure;
     /**
      * Undo the collateral ratchet damage a multi-session decrypt
      * leaves behind (HB-712): every stored session except the one
@@ -225,8 +256,26 @@ export declare class EngineSignalProvider implements SignalProvider {
         keyId: number;
     }>;
     private createGroupSessionLocked;
+    /**
+     * Load a sender-key state with the HB-702 wrapping: the group
+     * paths below reach the store without an `ensureIdentity()`
+     * first, so a store that throws — or no store at all, whose
+     * deref throws in place (HB-702 addendum 3) — surfaces as a
+     * structured `signal/store-failed`, never a raw host error.
+     */
+    private loadSenderKeyStateWrapped;
     processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
     private processGroupDistributionLocked;
+    /**
+     * The retired sender-key ids for a state key, hydrated from
+     * the store's durable slot on first use (HB-695 addendum 2).
+     * Load-side shape validation mirrors the pre-key slots
+     * (HB-625 addendum 3): a host store returning strings or other
+     * shapes is rejected here, before the values feed a membership
+     * check, and store failures surface as structured SignalErrors
+     * (HB-702), never raw host errors.
+     */
+    private retiredSenderKeyIdsFor;
     /** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
     private noteRetiredSenderKeyId;
     /** One sender-key chain step: message key for the current position, then advance. */

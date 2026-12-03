@@ -366,7 +366,7 @@ test('HB-672: newsletter view / participant / update children emit their events'
 	await flush()
 	assert.deepEqual(events, [
 		{ name: 'newsletter.view', payload: { jid: CHANNEL, count: 42 } },
-		{ name: 'newsletter-participants.update', payload: { jid: CHANNEL, action: 'join' } },
+		{ name: 'newsletter-participants.update', payload: { jid: CHANNEL, action: 'join', user: ACTOR } },
 		{ name: 'newsletter-settings.update', payload: { jid: CHANNEL, settings: { name: 'New Name', description: 'New Desc' } } }
 	])
 })

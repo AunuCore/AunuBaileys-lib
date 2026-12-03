@@ -10,6 +10,7 @@ import { KernelError } from '../kernel/errors.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
 import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js';
 import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js';
+import { buildBusinessQueryElement, buildBusinessUserElement, buildFeatureQueryElement, buildSidelistQueryElement, parseBusinessUser, parseFeatureUser, parseSidelistUser } from './usync-protocols.js';
 const MAX_USYNC_USERS = 256;
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096;
@@ -127,6 +128,21 @@ export class ContactsService {
             }
         }
         return results;
+    }
+    /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
+    async fetchBusinessInfo(jid) {
+        const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })]);
+        return parseBusinessUser(childrenNamed(list, 'user')[0]);
+    }
+    /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
+    async fetchSidelistInfo(jid) {
+        const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }]);
+        return parseSidelistUser(childrenNamed(list, 'user')[0]);
+    }
+    /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
+    async fetchDeviceFeatures(jid) {
+        const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }]);
+        return parseFeatureUser(childrenNamed(list, 'user')[0]);
     }
     async profilePictureUrl(jid, type = 'preview') {
         const result = await this.iq.queryIq({

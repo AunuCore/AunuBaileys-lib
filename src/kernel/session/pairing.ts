@@ -79,7 +79,14 @@ export const PAIRING_TRANSITIONS: readonly PairingTransition[] = [
 	{ from: 'awaiting-scan', event: 'transport-lost', to: 'recovering', note: 'scan state is server-side; re-enter awaiting-scan after reconnect' },
 	{ from: 'awaiting-code', event: 'transport-lost', to: 'recovering', note: 'code may need re-entry after reconnect' },
 	{ from: 'validating', event: 'transport-lost', to: 'recovering', note: 'validation is idempotent; re-validate after reconnect' },
+	{ from: 'registered', event: 'transport-lost', to: 'recovering', note: 'a registered session is not open until the reconnect handshake re-validates it; the drop itself spends no budget — a failed reconnect is charged as attempt-failed (HB-721 add. 1)' },
 	{ from: 'connecting', event: 'attempt-failed', to: 'recovering', note: 'bounded retry with backoff' },
+	// A registered session whose RECONNECT attempt fails spends budget
+	// too (HB-721 add. 1): without this edge the registered reconnect
+	// loop never counted an attempt, never reached `failed`, and the
+	// resetPairing() escape stayed unreachable for exactly the session
+	// that needed it (a mid-life server version bump).
+	{ from: 'registered', event: 'attempt-failed', to: 'recovering', note: 'a failed reconnect of a registered session consumes one attempt from the same window' },
 	{ from: 'handshake', event: 'attempt-failed', to: 'recovering', note: 'bounded retry with backoff' },
 	{ from: 'awaiting-scan', event: 'attempt-failed', to: 'recovering', note: 'e.g. QR expired — issue a fresh code on retry' },
 	{ from: 'awaiting-code', event: 'attempt-failed', to: 'recovering', note: 'e.g. wrong code — the user may re-enter' },
@@ -154,6 +161,13 @@ export class PairingMachine {
 	private readonly now: () => number
 
 	constructor(options: PairingMachineOptions = {}) {
+		if (!options || typeof options !== 'object') {
+			// The `= {}` default only covers undefined; a null options
+			// object from a JS host must fail with the same structured
+			// config error as any other bad pairing config (S-1850).
+			throw new SessionError('bad-pairing-config', 'PairingMachine options must be an object')
+		}
+
 		this.maxAttempts = options.maxAttempts ?? 5
 		if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
 			throw new SessionError('bad-pairing-config', `maxAttempts must be a positive integer, got ${String(options.maxAttempts)}`)
@@ -168,7 +182,21 @@ export class PairingMachine {
 			throw new SessionError('bad-pairing-config', 'the pairing clock override must be a function')
 		}
 
-		this.now = options.now ?? (() => Date.now())
+		// The injected clock's RETURN value is sanitized at this
+		// boundary too (HB-676 add. 4): a clock returning NaN makes
+		// every window comparison false and one returning Infinity
+		// poisons the stored window start (Infinity - Infinity = NaN),
+		// either way the attempt window never shifts and `failed`
+		// becomes the permanent latch spec Bagian 10 forbids — and a
+		// NaN window start would be persisted into the attempt-window
+		// snapshot. Non-finite readings degrade to the wall clock.
+		const hostNow = options.now
+		this.now = hostNow
+			? () => {
+					const value = hostNow()
+					return Number.isFinite(value) ? value : Date.now()
+				}
+			: () => Date.now()
 	}
 
 	get state(): PairingState {
@@ -333,6 +361,9 @@ export class PairingMachine {
 		// pre-open failure instead of looping forever. transport-lost
 		// from connecting/handshake does not count — that failure is
 		// reported separately as attempt-failed by the connect path.
+		// transport-lost from registered does not count either: the
+		// reconnect attempt it triggers is the charged unit, via the
+		// registered attempt-failed edge (HB-721 add. 1).
 		if (
 			event === 'attempt-failed' ||
 			(event === 'transport-lost' &&

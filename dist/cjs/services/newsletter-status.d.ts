@@ -39,6 +39,35 @@ export interface NewsletterStatusRevokeInput {
  * recorded, so this is a validated local surface, not a wire claim.
  */
 export declare const buildNewsletterStatusRevokeNode: (input: NewsletterStatusRevokeInput) => BinaryNode;
+export interface ChannelStatusPublishInput {
+    jid: string;
+    /** Message id stamped on the stanza (the donor generates it from the own JID). */
+    id: string;
+    /** Status content: any content value the tree message encoder supports. */
+    content: ContentInput;
+    /** Stanza type attribute; the recorded example is 'text'. Defaults to 'text'. */
+    type?: string;
+}
+/** Build the recorded channel-status publish stanza (D-1704-C addendum 1). */
+export declare const buildChannelStatusPublishNode: (input: ChannelStatusPublishInput) => BinaryNode;
+export interface ChannelStatusReceived {
+    /** Message id: the stanza id, or its server_id when present. */
+    id: string;
+    /** The channel the status belongs to (the stanza sender). */
+    channelJid: string;
+    /** Stanza type attribute, when present. */
+    type?: string;
+    /** Message timestamp in ms, from the stanza `t` attribute (seconds) when present. */
+    messageTimestamp?: number;
+    /** The decoded message content. */
+    content: ContentInput;
+}
+/**
+ * Decode an incoming channel-status stanza (D-1704-C addendum 1):
+ * a top-level <status> node whose <plaintext> child carries the
+ * message proto bytes. Anything else is a structured refusal.
+ */
+export declare const parseChannelStatusNode: (node: unknown) => ChannelStatusReceived;
 export interface NewsletterStatusAck {
     id?: string;
     serverId?: string;
@@ -58,6 +87,8 @@ export interface NewsletterStatusSender {
     reactToStatus(input: NewsletterStatusReactionInput): Promise<NewsletterStatusAck>;
     /** Build the local revoke node and hand it to the port. Returns the node that was sent. */
     revokeStatus(input: NewsletterStatusRevokeInput): BinaryNode;
+    /** Build the recorded channel-status publish stanza (D-1704-C addendum 1) and hand it to the port. Returns the node that was sent. */
+    publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode;
 }
 /**
  * Create a newsletter status sender bound to one session port. The

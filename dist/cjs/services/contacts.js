@@ -13,6 +13,7 @@ const errors_js_1 = require("../kernel/errors.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const appstate_js_1 = require("./appstate.js");
 const iq_js_1 = require("./iq.js");
+const usync_protocols_js_1 = require("./usync-protocols.js");
 const MAX_USYNC_USERS = 256;
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096;
@@ -130,6 +131,21 @@ class ContactsService {
             }
         }
         return results;
+    }
+    /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
+    async fetchBusinessInfo(jid) {
+        const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid })]);
+        return (0, usync_protocols_js_1.parseBusinessUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
+    }
+    /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
+    async fetchSidelistInfo(jid) {
+        const list = await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
+        return (0, usync_protocols_js_1.parseSidelistUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
+    }
+    /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
+    async fetchDeviceFeatures(jid) {
+        const list = await this.usync('feature', (0, usync_protocols_js_1.buildFeatureQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
+        return (0, usync_protocols_js_1.parseFeatureUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
     async profilePictureUrl(jid, type = 'preview') {
         const result = await this.iq.queryIq({

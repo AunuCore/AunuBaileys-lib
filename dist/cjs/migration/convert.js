@@ -54,25 +54,42 @@ const isRecord = (value) => typeof value === 'object' && value !== null && !Arra
 const isByteArray = (value) => Array.isArray(value) &&
     value.every((entry) => typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 255);
 const BASE64_SHAPE = /^[A-Za-z0-9+/]*={0,2}$/;
+/** Decode a base64 (or base64url) string with shape validation; undefined when the spelling is not well-formed base64. */
+const bytesFromBase64String = (value) => {
+    const compact = value.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (!BASE64_SHAPE.test(compact) || compact.length % 4 !== 0) {
+        return undefined;
+    }
+    return Buffer.from(compact, 'base64');
+};
 /**
  * Decode one JSON-carried byte value: a base64 (or base64url) string,
- * a serialized-Buffer object (`{ type: 'Buffer', data: [...] }`), or a
- * plain byte array. Returns undefined for anything else — callers turn
- * that into a structured rejection, never a coercion.
+ * a serialized-Buffer object (`{ type: 'Buffer', data: [...] }` or
+ * `{ type: 'Buffer', data: '<base64>' }`), or a plain byte array.
+ * Returns undefined for anything else — callers turn that into a
+ * structured rejection, never a coercion.
  */
 const bytesFromJsonValue = (value) => {
     if (typeof value === 'string') {
-        const compact = value.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-        if (!BASE64_SHAPE.test(compact) || compact.length % 4 !== 0) {
-            return undefined;
-        }
-        return Buffer.from(compact, 'base64');
+        return bytesFromBase64String(value);
     }
     if (isByteArray(value)) {
         return Buffer.from(value);
     }
     if (isRecord(value) && isByteArray(value['data'])) {
         return Buffer.from(value['data']);
+    }
+    // The canonical on-disk BufferJSON shape (HB-739): the legacy
+    // writer serialized EVERY byte field as
+    // `{ type: 'Buffer', data: '<base64 string>' }`, so real legacy
+    // directories carry creds key pairs, pre-key pairs and sender-key
+    // seeds exclusively in this form. Without this branch the decoder
+    // returned undefined for all of them and the migration failed on
+    // the very first component (creds) of any real directory. The
+    // base64 payload goes through the same shape validation as the
+    // plain-string branch.
+    if (isRecord(value) && value['type'] === 'Buffer' && typeof value['data'] === 'string') {
+        return bytesFromBase64String(value['data']);
     }
     return undefined;
 };

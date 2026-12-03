@@ -1,0 +1,133 @@
+// USync protocols beyond status/contact (D-1741-B/C/D): business,
+// sidelist and feature. The query-element shapes and parser outputs
+// are the donor-recorded facts; parsing is defensive in this layer's
+// style — a field is read only from the node the donor names, and an
+// absent field stays absent instead of being fabricated.
+//
+// These builders/parsers are pure; ContactsService runs them over
+// its recorded USync transport.
+import { KernelError } from '../kernel/errors.js';
+import { attrOf, childOf, textOf } from './iq.js';
+/** Query element: <business> with <verified_name/> + <profile v='2'/>. */
+export const buildBusinessQueryElement = (profileVersion = '2') => ({
+    tag: 'business',
+    attrs: {},
+    content: [
+        { tag: 'verified_name', attrs: {} },
+        { tag: 'profile', attrs: { v: profileVersion } }
+    ]
+});
+/** User element: a <user> wrapping <business> with the recorded serial/tag children when present. */
+export const buildBusinessUserElement = (user) => {
+    const businessChildren = [];
+    if (user.verifiedNameSerial !== undefined) {
+        businessChildren.push({ tag: 'verified_name', attrs: { serial: user.verifiedNameSerial } });
+    }
+    if (user.profileTag !== undefined) {
+        businessChildren.push({ tag: 'profile', attrs: { tag: user.profileTag } });
+    }
+    return { tag: 'user', attrs: { jid: user.jid }, content: [{ tag: 'business', attrs: {}, content: businessChildren }] };
+};
+/** Parse one <user>'s <business> answer into the recorded result shape. */
+export const parseBusinessUser = (user) => {
+    if (!user) {
+        throw new KernelError('service/invalid-response', 'usync business response carried no user node', {});
+    }
+    const business = childOf(user, 'business');
+    if (!business) {
+        throw new KernelError('service/invalid-response', 'usync business response carried no business node', {});
+    }
+    const verifiedNameNode = childOf(business, 'verified_name');
+    const profileNode = childOf(business, 'profile');
+    const info = {};
+    const verifiedName = verifiedNameNode ? (textOf(verifiedNameNode) ?? attrOf(verifiedNameNode, 'name')) : undefined;
+    if (verifiedName !== undefined && verifiedName.length > 0) {
+        info.verifiedName = verifiedName;
+    }
+    const verifiedLevel = verifiedNameNode ? (attrOf(verifiedNameNode, 'level') ?? attrOf(business, 'verified_level')) : undefined;
+    if (verifiedLevel !== undefined) {
+        info.verifiedLevel = verifiedLevel;
+    }
+    const profileTag = profileNode ? attrOf(profileNode, 'tag') : undefined;
+    if (profileTag !== undefined) {
+        info.profileTag = profileTag;
+    }
+    const pnJid = attrOf(user, 'jid');
+    if (pnJid !== undefined) {
+        info.pnJid = pnJid;
+    }
+    return info;
+};
+/** Query element: <sidelist addressing_mode='lid'/> (LID addressing is the recorded default). */
+export const buildSidelistQueryElement = (lidAddressing = true) => ({
+    tag: 'sidelist',
+    attrs: lidAddressing ? { addressing_mode: 'lid' } : {}
+});
+/** User element for a sidelist deletion: a <user> wrapping <sidelist type='delete'/>. */
+export const buildSidelistDeleteUserElement = (jid) => ({
+    tag: 'user',
+    attrs: { jid },
+    content: [{ tag: 'sidelist', attrs: { type: 'delete' } }]
+});
+/** Parse one <user>'s sidelist answer; both the `sidelist` and `side_list` tags are recorded. */
+export const parseSidelistUser = (user) => {
+    if (!user) {
+        throw new KernelError('service/invalid-response', 'usync sidelist response carried no user node', {});
+    }
+    const node = childOf(user, 'sidelist') ?? childOf(user, 'side_list');
+    if (!node) {
+        throw new KernelError('service/invalid-response', 'usync sidelist response carried no sidelist node', {});
+    }
+    const type = attrOf(node, 'type');
+    return { ...(type !== undefined ? { type } : {}) };
+};
+// ---- feature (D-1741-D) ------------------------------------------------------------
+/** The recorded USync feature names, in donor order. */
+export const USYNC_FEATURES = [
+    'document',
+    'encrypt',
+    'encrypt_blist',
+    'encrypt_contact',
+    'encrypt_group_gen2',
+    'encrypt_image',
+    'encrypt_location',
+    'encrypt_url',
+    'encrypt_v2',
+    'voip',
+    'multi_agent'
+];
+/** Query element: <feature> with one child element per recorded feature. */
+export const buildFeatureQueryElement = (features = USYNC_FEATURES) => ({
+    tag: 'feature',
+    attrs: {},
+    content: features.map((feature) => ({ tag: feature, attrs: {} }))
+});
+/** Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape). */
+export const parseFeatureUser = (user) => {
+    if (!user) {
+        throw new KernelError('service/invalid-response', 'usync feature response carried no user node', {});
+    }
+    const featureNode = childOf(user, 'feature');
+    if (!featureNode) {
+        throw new KernelError('service/invalid-response', 'usync feature response carried no feature node', {});
+    }
+    const errorNode = childOf(featureNode, 'error');
+    if (errorNode) {
+        const errorCode = attrOf(errorNode, 'code');
+        const errorText = textOf(errorNode);
+        return {
+            features: {},
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            ...(errorText !== undefined ? { errorText } : {})
+        };
+    }
+    const features = {};
+    for (const child of Array.isArray(featureNode.content) ? featureNode.content : []) {
+        if (child === null || typeof child !== 'object') {
+            continue;
+        }
+        features[child.tag] = attrOf(child, 'value') ?? textOf(child) ?? '';
+    }
+    return { features };
+};
+//# sourceMappingURL=usync-protocols.js.map

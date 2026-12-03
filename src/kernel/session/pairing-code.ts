@@ -446,8 +446,28 @@ export class PairingCodeManager {
 	private requestInFlight = false
 	/** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
 	private requestCancelled = false
+	/** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
+	private inFlightRequest: Promise<string> | undefined
 
 	constructor(options: PairingCodeManagerOptions) {
+		if (!options || typeof options !== 'object') {
+			// A null options object from a JS host is a configuration
+			// failure, not a raw TypeError (HB-783).
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host')
+		}
+
+		// Injected function options are validated at construction
+		// (sweep fix, session): a non-function clock or timer would
+		// otherwise escape a public pairing request as a raw
+		// TypeError when first called, mid-request.
+		for (const name of ['now', 'setTimer', 'clearTimer'] as const) {
+			if (options[name] !== undefined && typeof options[name] !== 'function') {
+				throw new SessionError('bad-pairing-code-options', `PairingCodeManager option "${name}" must be a function when supplied`, {
+					received: typeof options[name]
+				})
+			}
+		}
+
 		this.port = options.port
 		this.host = options.host
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_PAIRING_CODE_TIMEOUT_MS
@@ -501,10 +521,15 @@ export class PairingCodeManager {
 
 		this.requestInFlight = true
 		this.requestCancelled = false
+		const request = this.performRequestPairingCode(phoneInput, customCode)
+		this.inFlightRequest = request
 		try {
-			return await this.performRequestPairingCode(phoneInput, customCode)
+			return await request
 		} finally {
 			this.requestInFlight = false
+			if (this.inFlightRequest === request) {
+				this.inFlightRequest = undefined
+			}
 		}
 	}
 
@@ -646,9 +671,26 @@ export class PairingCodeManager {
 		}
 	}
 
-	/** Client shutdown: a still-pending pairing is cancelled with rollback, and its timer is cleared. */
+	/**
+	 * Client shutdown: a still-pending pairing is cancelled with
+	 * rollback, and its timer is cleared. A request still IN FLIGHT is
+	 * awaited until its own rollback settles (HB-731 / HB-677 add. 2):
+	 * flagging the cancellation and returning at once would let the
+	 * rollback save land after shutdown — and overwrite whatever a
+	 * successor client already stored in a shared store. The request's
+	 * rejection is its caller's to observe; dispose only waits for the
+	 * rollback inside it to finish.
+	 */
 	async dispose(): Promise<void> {
 		await this.cancelPairingCode()
+		const inFlight = this.inFlightRequest
+		if (inFlight) {
+			await inFlight.catch(() => {
+				// The request's failure (including the cancellation
+				// rejection) belongs to its caller; dispose waits only
+				// for the rollback to land.
+			})
+		}
 	}
 
 	/**
@@ -726,6 +768,15 @@ export class PairingCodeManager {
 		}
 
 		this.clearPending(pending)
+		if (this.host.isRegistered()) {
+			// A completion is already in place (HB-750 add. 2): the
+			// current credentials carry a server-issued `me` with no
+			// provisional markers, so the pending state is simply over
+			// — rolling back to the pre-request snapshot here would
+			// strip a live registration out from under the machine.
+			return
+		}
+
 		await this.rollbackTo(pending.snapshot)
 	}
 

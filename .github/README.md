@@ -1,15 +1,41 @@
 # @aunucore/baileys
 
-
 AunuCore's third-generation WhatsApp Web protocol library: written
 independently from a behavioural protocol specification, with a layered
 kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.3.** The design
+**Status: released as `@aunucore/baileys` 3.0.5.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.5
+
+The full post-3.0.4 maintenance queue in one release: over 110
+verified fixes and addenda across the session, message, group,
+media, Signal and auth-state surfaces — every finding filed up to
+the moment of release is in. Host-supplied nulls are now rejected
+with structured errors at every public boundary instead of escaping
+as raw `TypeError`s — null ports, stores, buses and senders across
+the app-state patcher, notifications, messages, media, pairing and
+noise machines, and the Signal provider's peer reset. Group Signal
+paths wrap store failures as `signal/store-failed` end-to-end, and
+retired sender-key ids are now persisted across restarts instead of
+living only in memory. Sound stickers graduate to a full production
+pipeline (`buildSoundSticker` / `sendSoundSticker`) with the
+`sound-sha256` WebP EXIF stamp byte-compatible with the 2.x line,
+and `stickerAudio` content keeps its mentions and quotes instead of
+dropping them. Channels reach full send parity with chats: buttons
+(including the native `cta_url` / `cta_copy` actions), rich
+responses and tag cards, stickers and sticker packs, polls, and
+sound stickers can now all be published to a newsletter channel.
+New surface: chat themes as a content kind,
+newsletter channel-status publishing, resumable media downloads,
+the native-flow button registry (35 names), a status store, and a
+recent-message cache with placeholder resend. The regression suite
+also stays green on Node 20 CI again. Test suite: 1633 tests, all
+passing offline.
 
 ## What's new in 3.0.4
 

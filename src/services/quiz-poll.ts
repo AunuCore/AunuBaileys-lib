@@ -16,7 +16,10 @@
 // are never encoded onto the wire; the wire part of a quiz poll is
 // exactly the tree-verified pollCreation shape (see the fragment's
 // golden vector). Encoding them stays DEFERRED until field facts are
-// recorded.
+// recorded. (D-1767-B later recorded the STANZA-level quiz marker —
+// <meta polltype="quiz_creation"> + the newsletter-only guard —
+// which lives at the bottom of this module; the three descriptor
+// facts themselves remain unencoded.)
 //
 // The tracker wraps the tree's PollManager: aggregation, vote
 // decryption and the cross-chat vote guard (HB-606) stay the poll
@@ -24,6 +27,8 @@
 // hidden-voter result rule (counts without voter identities), and
 // grading against the descriptor's correct answer.
 
+import { classifyAddress } from '../identity/identity.js'
+import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import type { PollCreationInput } from './message-proto.js'
@@ -219,5 +224,48 @@ export class QuizPollTracker {
 
 		const correctHash = sha256HexOf(descriptor.values[descriptor.correctAnswerIndex] as string)
 		return selection.length === 1 && (selection[0] as string).toLowerCase() === correctHash ? 'correct' : 'incorrect'
+	}
+}
+
+// ---- quiz wire marker (D-1767-B) -------------------------------------------------
+//
+// The donor recorded the stanza-level facts the local surface above
+// was waiting for: a quiz poll sent to a newsletter carries a
+// <meta polltype="quiz_creation"> node (a plain poll carries
+// "creation") plus contenttype 'text', and a quiz sent anywhere else
+// is refused ("Quiz are only allowed for newsletter", donor Boom
+// 400). The plan below is the recorded send shape: the tree-verified
+// pollCreation content plus that meta node, gated to newsletters.
+
+/** The recorded polltype for a quiz poll stanza (D-1767-B). */
+export const QUIZ_POLTYPE = 'quiz_creation'
+
+/** The recorded polltype for an ordinary poll stanza. */
+export const POLL_POLTYPE_CREATION = 'creation'
+
+export interface QuizPollSendPlan {
+	/** The descriptor (its pollCreation is the content to send). */
+	descriptor: QuizPollDescriptor
+	/** The <meta polltype="quiz_creation"> stanza child. */
+	metaNode: BinaryNode
+	/** The recorded stanza contenttype for a newsletter quiz poll. */
+	contenttype: 'text'
+}
+
+/**
+ * Build the recorded quiz send plan for one target (D-1767-B): a
+ * quiz poll may only be planned for a newsletter target — any other
+ * target is a structured 'runtime/quiz-newsletter-only' refusal,
+ * mirroring the donor's 400.
+ */
+export const buildQuizPollSendPlan = (input: QuizPollInput, targetJid: string): QuizPollSendPlan => {
+	if (typeof targetJid !== 'string' || classifyAddress(targetJid) !== 'newsletter') {
+		fail('quiz-newsletter-only', 'quiz polls are only allowed for newsletter targets', { target: String(targetJid) })
+	}
+
+	return {
+		descriptor: buildQuizPoll(input),
+		metaNode: { tag: 'meta', attrs: { polltype: QUIZ_POLTYPE } },
+		contenttype: 'text'
 	}
 }

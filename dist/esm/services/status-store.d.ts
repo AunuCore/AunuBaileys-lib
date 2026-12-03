@@ -1,0 +1,33 @@
+import type { ContentInput } from './message-proto.js';
+import type { StoredMessage } from './messages.js';
+export declare const STATUS_BROADCAST_JID = "status@broadcast";
+export interface StatusEntry {
+    id: string;
+    /** The status author (the stored message's sender). */
+    author: string;
+    timestamp: number;
+    content: ContentInput;
+}
+/**
+ * Extract a status entry from a stored message (D-1709-B): only a
+ * message committed in the broadcast status chat is a status post;
+ * anything else extracts to undefined.
+ */
+export declare const extractStatusEntry: (message: StoredMessage) => StatusEntry | undefined;
+export interface StatusStore {
+    /** Save one entry (or a stored message, extracted first). Returns the entry, or undefined when the message is not a status post. */
+    saveStatus(input: StatusEntry | StoredMessage): StatusEntry | undefined;
+    /** All stored entries, newest first; optionally only one author's. */
+    getStatuses(author?: string): StatusEntry[];
+    /** Pull a batch of stored messages through the extractor into the store; returns the entries saved. */
+    fetchStatuses(messages: Iterable<StoredMessage>): StatusEntry[];
+    readonly size: number;
+    clear(): void;
+}
+/** Default entry bound for the status store (invariant A: every collection is bounded). */
+export declare const MAX_STATUS_ENTRIES = 1000;
+/** Create a bounded status store (D-1709-B): the oldest entries are evicted past the bound. */
+export declare const makeStatusStore: (options?: {
+    maxEntries?: number;
+}) => StatusStore;
+//# sourceMappingURL=status-store.d.ts.map

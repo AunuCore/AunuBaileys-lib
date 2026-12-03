@@ -10,12 +10,12 @@ import {
 	encodeNode,
 	type BinaryNode,
 	type SignalProvider
-} from '@aunucore/baileys'
-import { decodeNode as codecDecode } from '@aunucore/baileys/codec'
-import { backoffDelay } from '@aunucore/baileys/transport'
-import { PairingMachine } from '@aunucore/baileys/session'
-import { BlackBoxRecorder, type BlackBoxSnapshot } from '@aunucore/baileys/diagnostics'
-import { convertLegacyAuthState, type MigrationResult } from '@aunucore/baileys/migration'
+} from 'aunucore-v3'
+import { decodeNode as codecDecode } from 'aunucore-v3/codec'
+import { backoffDelay } from 'aunucore-v3/transport'
+import { PairingMachine } from 'aunucore-v3/session'
+import { BlackBoxRecorder, type BlackBoxSnapshot } from 'aunucore-v3/diagnostics'
+import { convertLegacyAuthState, type MigrationResult } from 'aunucore-v3/migration'
 
 const node: BinaryNode = { tag: 'a', attrs: { zz: '1@s.whatsapp.net' } }
 const frameBytes: Uint8Array = encodeNode(node)

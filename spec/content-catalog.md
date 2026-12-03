@@ -921,7 +921,7 @@ Vektor:
 | Syarat kutipan dan sebutan | contextInfo mengikuti bentuk stiker |
 | Peringatan render | Hash suara pada WebP wajib pada jalur unggah media (di luar encoder ini) |
 | Aturan pengalamatan | Mengikuti mode chat |
-| Status vektor | Terverifikasi — vektor `sticker-audio-basic` |
+| Status vektor | Terverifikasi — vektor `sticker-audio-basic` + `sticker-audio-mentioned-basic` |
 
 Vektor:
 
@@ -931,6 +931,15 @@ Vektor:
   "shape": "Stiker bersuara (sound sticker)",
   "bytes": "d201dc020a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa066801d201b3010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162631216617564696f2f6f67673b20636f646563733d6f7075731a20111111111111111111111111111111111111111111111111111111111111111120d2093a203333333333333333333333333333333333333333333333333333333333333333422022222222222222222222222222222222222222222222222222222222222222224a062f6d2f6162635080e2cfaa0628033001",
   "notes": "Stiker animasi + audio ptt bersarang, soundSha256 uji 64×a."
+}
+```
+
+```json
+{
+  "name": "sticker-audio-mentioned-basic",
+  "shape": "Stiker bersuara (sound sticker)",
+  "bytes": "d201f6020a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa0668018a01177a1536323833333340732e77686174736170702e6e6574d201b3010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162631216617564696f2f6f67673b20636f646563733d6f7075731a20111111111111111111111111111111111111111111111111111111111111111120d2093a203333333333333333333333333333333333333333333333333333333333333333422022222222222222222222222222222222222222222222222222222222222222224a062f6d2f6162635080e2cfaa0628033001",
+  "notes": "Seperti sticker-audio-basic, ditambah contextInfo field 17 pada stiker dengan satu sebutan (628333@s.whatsapp.net) — contextInfo mengikuti bentuk stiker."
 }
 ```
 
@@ -2953,3 +2962,265 @@ Vektor (record tetap → hasil unwrap/klasifikasi tetap):
   "notes": "Permintaan membawa user id + country + limit persis; jawaban tetap satu entri terparse."
 }
 ```
+
+## Batch 3.0.5 — delta fitur farm (wave-2)
+
+Entri spec-first untuk delta yang diadopsi pada batch 3.0.5.
+Bentuk yang tidak punya fakta wire tercatat TIDAK ditulis di sini
+sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
+
+### D-1698-B / D-1704-J — Tema chat langsung (`chatTheme`)
+
+- Bentuk: pesan protokol (field pesan 12) tipe `CHAT_THEME_SETTING`
+  (34), payload tema di field protokol 30. Layout payload mengikuti
+  fakta proto tercatat: field 1 `settingTimestampMs` (int64),
+  field 2 `clearTheme` (bool), field 3 `colorSchemeId` (string),
+  oneof wallpaper: field 10 default (`isDoodleEnabled` bool 1),
+  field 11 solidColor (fixed32 ARGB light 1 / dark 2, bool doodle 3,
+  fixed32 doodle light 4 / dark 5), field 12 stockImage (string id 1,
+  float dim 2), field 13 customImage (string directPath 1, bytes
+  mediaKey 2 / fileEncSha256 3 / fileSha256 4, float dim 5),
+  field 14 animated (string id 1, float dim 2).
+- Generate dan relay memakai SATU builder (`buildMessageProto` /
+  `parseMessageProto` di `src/services/message-proto.ts`) — paritas
+  invarian D. `ChatsService.buildDirectChatThemeContent` membangun
+  nilai kontennya; tiga metode tema legacy di ChatsService tetap
+  'service/unsupported' (layanan itu tidak punya port relay).
+
+```json
+{
+  "name": "chat-theme-solid-basic",
+  "shape": "chatTheme",
+  "bytes": "62241022f2011f0880d095ffbc311a08736368656d652d315a0c0d332211ff15665544ff1801",
+  "notes": "Tema warna solid: timestamp 1700000000000, colorSchemeId 'scheme-1', ARGB light 0xFF112233 / dark 0xFF445566, doodle aktif."
+}
+```
+
+```json
+{
+  "name": "chat-theme-clear-basic",
+  "shape": "chatTheme",
+  "bytes": "62071022f201021001",
+  "notes": "Hapus tema: hanya clearTheme=true pada payload tipe 34."
+}
+```
+
+```json
+{
+  "name": "chat-theme-stock-basic",
+  "shape": "chatTheme",
+  "bytes": "62151022f20110620e0a0773746f636b2d37150000003f",
+  "notes": "Wallpaper stok: stockImageId 'stock-7', dimLevel 0.5 (float32)."
+}
+```
+
+### D-1710-B / D-1767-D (+ addendum 1) — Kosakata tombol native-flow
+
+- Bukan bentuk konten baru: nama tombol pada bentuk interaktif yang
+  sudah terkatalog (`interactive-card-biz-basic`). Registry nama
+  tercatat di `src/services/native-flow.ts`: basis 5 nama +
+  D-1710-B 11 nama (`flow`, `cta_reminder`, `cta_cancel_reminder`,
+  `send_location`, `address_message`, `catalog_message`,
+  `review_order`, `order_details`, `payment_status`,
+  `transaction_details`, `cta_open_webview`) + D-1767-D 2 nama baru
+  (`cta_call`, `payment_info`; 11 nama donor lainnya tumpang tindih)
+  + addendum 1 17 nama (`booking_confirmation`, `order_status`,
+  `payment_method`, `payment_reminder`, `message_with_link`,
+  `message_with_link_status`, `cta_catalog`, `galaxy_message`,
+  `cta_app`, `call_permission_request`, `payment_request`,
+  `api_signup`, `inapp_signup`, `form_message`, `menu_options`,
+  `a2ui_reply_action`, `mpm`).
+- Fakta pendukung tercatat: set flow yang dirender web (15 nama,
+  `WEB_SUPPORTED_INTERACTIVE_FLOWS`), pemetaan nama→flow
+  (`review_and_pay`→`order_details`, `review_order`→`order_status`,
+  `open_webview`→`message_with_link`), batas tombol (quick_reply
+  maks 10, nama lain maks 3), dan aturan quick_reply tidak dicampur
+  jenis lain — semuanya ditegakkan `checkNativeFlowButtons`.
+
+```json
+{
+  "name": "interactive-cta-call-basic",
+  "shape": "interactive",
+  "bytes": "ea024a120e0a0c487562756e6769206b616d6932380a340a086374615f63616c6c12287b22646973706c61795f74657874223a2254656c65706f6e222c226964223a2263616c6c2d31227d1801",
+  "notes": "Kartu interaktif dengan tombol nama D-1767-D 'cta_call' — membuktikan nama kosakata baru lolos encoder bentuk interaktif yang sama (paritas generate/relay invarian D)."
+}
+```
+
+### D-1767-A — Node `<biz>` diperkaya
+
+- Node pendamping `<biz>` pada stanza interaktif kini selalu membawa
+  child `quality_control` (`decision_id` hex 20 byte acak,
+  `decision_source` 'df'); flow bernama (mpm, cta_catalog,
+  send_location, call_permission_request,
+  wa_payment_transaction_details,
+  automated_greeting_message_view_catalog) membawa child
+  `interactive` v2 + `native_flow_name`; interaktif generik v9
+  'mixed'; list membawa child `list` v2 'product_list';
+  review_and_pay / payment_info mencap `native_flow_name` pada node
+  biz (`order_details` / `payment_info`). Builder tunggal:
+  `buildBizCompanionNode` di `src/services/messages.ts`.
+
+### D-1767-B — Poll kuis: penanda wire + gerbang newsletter
+
+- Fakta stanza tercatat: poll kuis ke newsletter membawa
+  `<meta polltype="quiz_creation">` (poll biasa: `creation`) +
+  contenttype `text`; kuis di luar newsletter ditolak.
+  `buildQuizPollSendPlan` di `src/services/quiz-poll.ts`
+  menegakkannya ('runtime/quiz-newsletter-only'). Tiga fakta
+  deskriptor (correctAnswer/hideVoter/canAddOption) tetap lokal —
+  tidak ada nomor field proto tercatat untuk mereka.
+
+### D-1698-C — Newsletter: daftar langganan + aksi batch
+
+- Query Mex tercatat: id `6388546374527196`, path
+  `xwa2_newsletter_subscribed` (`NewsletterService.fetchSubscribedNewsletters`,
+  jawaban dinormalisasi parser metadata yang sama).
+- Aksi batch tercatat: follow/unfollow/mute/unmute/delete atas
+  maks 100 channel, sekuensial, jeda default 550 ms
+  (`newsletterBatchAction`); kegagalan per channel dilaporkan per
+  hasil, tidak membatalkan batch.
+
+### D-1703-A — Terima channel plaintext
+
+- Stanza `<message>` dari channel dengan child `<plaintext>`
+  (proto pesan polos, bukan ciphertext Signal) di-decode parser
+  bersama, di-commit ke store dan diumumkan sebagai
+  `messages.upsert`; stanza channel tanpa child itu tetap ditolak
+  'messages/unsupported-chat' (HB-691). Tidak ada receipt ke channel
+  (tidak ada bentuk receipt channel tercatat).
+
+### D-1703-B — Path upload media newsletter
+
+- Path tercatat terpisah dari `/mms/`: `/newsletter/newsletter-image`,
+  `/newsletter/newsletter-video`, `/newsletter/newsletter-document`,
+  `/newsletter/newsletter-audio` (+ flag query `server_thumb_gen=1`),
+  dipilih opsi `newsletter: true` pada `MediaService.uploadMedia`;
+  peta diekspor sebagai `NEWSLETTER_MEDIA_PATH`.
+
+### D-1703-C — Cache metadata grup bawaan
+
+- Permukaan lokal: `GroupsService` kini membawa cache LRU metadata
+  grup terbatas (default 256, opsi `metadataCacheSize`, 0 = mati) +
+  coalescing request sejenis yang bersamaan; metode mutasi milik
+  layanan sendiri menginvalidasi entri; `dispose()` mengosongkan;
+  invalidasi manual via `invalidateGroupMetadata`.
+
+### D-1704-C addendum 1 — Publish status channel
+
+- Bentuk wire tercatat: stanza TOP-LEVEL `<status to=<channel>
+  id=<message id> type="text">` dengan satu child `<plaintext>`
+  berisi byte proto pesan (`buildChannelStatusPublishNode` +
+  `NewsletterStatusSender.publishChannelStatus`); sisi terima
+  di-decode `parseChannelStatusNode` (bentuk CB:status yang sama).
+
+### D-1704-K — `deviceIndex` pada patch app-state
+
+- Fakta proto tercatat: `SyncdPatch` field 8 adalah `deviceIndex`
+  (uint32). `AppStatePatchSpec.deviceIndex` (opsional, disanitasi
+  bilangan bulat aman non-negatif) dicap ke field 8 oleh
+  `AppStatePatcher` bila hadir; tanpa nilai, patch byte-identik
+  dengan sebelumnya.
+
+### D-1709-B — Status store (permukaan lokal)
+
+- `extractStatusEntry` / `makeStatusStore` / `saveStatus` /
+  `getStatuses` / `fetchStatuses` di `src/services/status-store.ts`:
+  pesan tersimpan di chat `status@broadcast` terekstrak menjadi
+  entri status; store terbatas (default 1000, eviksi tertua).
+
+### D-1741-A — BugLogs (permukaan diagnostik lokal)
+
+- `createBugLogs` di `src/diagnostics/bug-logs.ts`: membungkus
+  metode publik objek socket-like; rejection/throw dicatat (nama
+  metode + ringkasan argumen 60 char + status code + stack opsional)
+  ke buffer cincin 50 entri, controller on/off runtime, error selalu
+  di-rethrow apa adanya.
+
+### D-1741-B/C/D — Protokol USync business / sidelist / feature
+
+- Bentuk query tercatat: business = `<business>` berisi
+  `<verified_name/>` + `<profile v='2'/>`, parser →
+  `{ verifiedName, verifiedLevel, profileTag, pnJid }`; sidelist =
+  `<sidelist addressing_mode='lid'/>`, elemen user delete
+  `<sidelist type='delete'/>`, parser menerima tag `sidelist` /
+  `side_list` → `{ type }`; feature = `<feature>` berisi satu elemen
+  per nama di `USYNC_FEATURES` (11 nama tercatat), parser → peta
+  `{ fitur: value }` atau `{ errorCode, errorText }` bila ada child
+  `<error/>`. Builder/parser murni di
+  `src/services/usync-protocols.ts`; transportnya USync tercatat
+  milik `ContactsService` (`fetchBusinessInfo` / `fetchSidelistInfo`
+  / `fetchDeviceFeatures`).
+
+### D-1768-A — Kirim pesan ke channel (newsletter send parity)
+
+- Keputusan (perintah Aunu): semua yang dapat dikirim ke chat biasa
+  WAJIB dapat dikirim ke channel (`*@newsletter`) — termasuk tombol
+  (interaktif native-flow beserta `cta_url`/`cta_copy`, tombol dan
+  daftar warisan, a2ui), seluruh bentuk kaya (respons kaya AI, kartu
+  tag kaya), seluruh stiker (stiker biasa, paket stiker), dan stiker
+  bersuara (sound sticker, yang sebelumnya mustahil).
+- Bentuk stanza tercatat (diturunkan dari dua preseden tercatat di
+  pohon ini, bukan karangan): stanza `<message>` dengan attrs
+  `{ to: <channel JID>, id: <message id>, type: stanzaTypeFor(kind) }`
+  dan SATU child `<plaintext>` (attrs kosong) berisi byte proto pesan
+  persis hasil `buildOutgoing` — preseden sisi terima D-1703-A
+  (channel `<message>` dengan child `<plaintext>` di-decode
+  `parseMessageProto`) dan preseden publish D-1704-C addendum 1
+  (`buildChannelStatusPublishNode`: `<plaintext>` membawa byte proto
+  pada stanza channel). `type` mengikuti pemetaan stanza yang sudah
+  ada (`stanzaTypeFor`): media/stiker/stickerAudio/stickerPack =
+  `media`, poll = `poll`, interaktif/tombol/daftar/kaya = `text`.
+- TANPA enkripsi Signal: channel tidak pernah membangun sesi Signal
+  dengan pengikut (premis HB-691/HB-746), jadi cabang channel di
+  `MessagesService.sendOnce` adalah cabang KETIGA di samping grup
+  dan 1:1 — ia tidak memanggil `encryptForGroup`/`encryptForPeer`
+  sama sekali. Gerbang penolakan menyeluruh HB-746 di `send()`
+  DICABUT oleh entri ini: penolakan itu ada karena target channel
+  dulu jatuh ke cabang enkripsi 1:1 dan memproduksi dead letter
+  permanen `messages/no-session`; dengan cabang plaintext khusus,
+  alasan itu hilang. Commit store + dedup outbound tetap berjalan,
+  dikunci pada JID channel, persis jalur lain (invarian C).
+- Keputusan `<biz>` (DICATAT SADAR): apakah `<biz>` wajib pada stanza
+  channel plaintext TIDAK tercatat di mana pun. Keputusan entri ini:
+  bila `buildOutgoing` menandai `requiresBiz` (keluarga interaktif),
+  sibling `buildBizCompanionNode` yang sama DIPASANG, mencerminkan
+  `sendOnce` pada jalur Signal — `messageSecret` yang memicu syarat
+  itu berjalan di dalam proto, sehingga tetap berfungsi di atas
+  plaintext. Tanpa sibling itu risiko render-nya sama dengan yang
+  terbukti pada katalog 4.3 (diterima server, tidak di-render).
+- Paritas generate↔relay tetap SATU fungsi (invarian D):
+  `content.ts`/`message-proto.ts` buta-tujuan menurut desain — tidak
+  ada flag newsletter di keduanya; paritas channel datang murni dari
+  pemakaian ulang `buildOutgoing` di cabang baru. Byte proto untuk
+  channel WAJIB byte-identik dengan byte generate chat untuk konten
+  yang sama; hanya pembungkus stanza yang berbeda.
+- Derivasi path upload stiker newsletter (DICATAT): tabel tercatat
+  D-1703-B punya image/video/document/audio(+ptt) tetapi tidak punya
+  stiker. Pada tabel reguler `/mms/`, stiker memakai path GAMBAR
+  (`sticker: '/mms/image'` — stiker diunggah sebagai gambar, field
+  deskriptornya identik dengan gambar). Menerapkan struktur yang
+  sama pada tabel newsletter: stiker newsletter =
+  `/newsletter/newsletter-image` (path gambar newsletter tercatat).
+  Ini derivasi dari struktur tabel tercatat, BUKAN pola URL baru.
+- Sound sticker ke channel: port unggah `SoundStickerUploadPort`
+  diperluas minimal dan kompatibel-mundur dengan parameter opsi
+  opsional ketiga `{ newsletter?: boolean }`; bila target
+  `sendSoundSticker` terklasifikasi newsletter, KEDUA unggahan
+  (stiker 'sticker' + audio 'audio'/'ptt') membawa flag newsletter.
+  Target chat tidak berubah perilakunya (tanpa flag).
+- Aturan pengalamatan: target adalah alamat channel itu sendiri;
+  set PN-only (`PN_ONLY_CONTENT_KINDS`) tidak menahan alamat
+  newsletter (hanya alamat `user-lid` yang ditahan) — terverifikasi
+  pada `assertAddressable`, jadi kind PN-only (interaktif dkk.)
+  tetap dapat dikirim ke channel.
+- Status vektor: terverifikasi dengan memakai ulang vektor per-kind
+  yang sudah ada — byte proto channel harus sama persis dengan
+  vektor generate kind-nya: `text-conversation-basic` (teks),
+  `interactive-card-biz-basic` (tombol native URL/copy-code, plus
+  bukti sibling `<biz>`), `ai-rich-basic` (respons kaya AI),
+  `rich-tag-card-basic` (kartu tag kaya), `sticker-basic` (stiker),
+  `sticker-pack-basic` (paket stiker), `sticker-audio-basic`
+  (stiker bersuara). Uji pembuktiannya di
+  `test/fix305-fold2-channel.test.mjs` (plaintext child deepEqual
+  `buildOutgoing(content).protoBytes`, encryptCalls === 0, commit
+  store di bawah JID channel, nol dead letter).

@@ -126,6 +126,16 @@ const CASES = [
 		}
 	],
 	[
+		'sticker-audio-mentioned-basic',
+		{
+			stickerAudio: {
+				sticker: { ...media, mimetype: 'image/webp' },
+				audio: { ...media, mimetype: 'audio/ogg; codecs=opus', seconds: 3, ptt: true },
+				mentions: ['628333@s.whatsapp.net']
+			}
+		}
+	],
+	[
 		'sticker-pack-basic',
 		{
 			stickerPack: {
@@ -175,7 +185,23 @@ const CASES = [
 			}
 		}
 	],
-	['a2ui-basic', { a2ui: { uuid: 'uuid-1', data: '{"type":"im_a2ui","components":[]}', type: 'im_a2ui', fallback: 'Widget', text: 'Widget untukmu' } }]
+	['a2ui-basic', { a2ui: { uuid: 'uuid-1', data: '{"type":"im_a2ui","components":[]}', type: 'im_a2ui', fallback: 'Widget', text: 'Widget untukmu' } }],
+	[
+		'chat-theme-solid-basic',
+		{
+			chatTheme: {
+				settingTimestampMs: 1700000000000,
+				colorSchemeId: 'scheme-1',
+				wallpaper: { kind: 'solidColor', backgroundLightArgb: 0xff112233, backgroundDarkArgb: 0xff445566, isDoodleEnabled: true }
+			}
+		}
+	],
+	['chat-theme-clear-basic', { chatTheme: { clearTheme: true } }],
+	['chat-theme-stock-basic', { chatTheme: { wallpaper: { kind: 'stockImage', stockImageId: 'stock-7', dimLevel: 0.5 } } }],
+	[
+		'interactive-cta-call-basic',
+		{ interactive: { bodyText: 'Hubungi kami', buttons: [{ name: 'cta_call', paramsJson: '{"display_text":"Telepon","id":"call-1"}' }] } }
+	]
 ]
 
 const specText = readFileSync(new URL('../spec/content-catalog.md', import.meta.url), 'utf8')
@@ -290,6 +316,34 @@ test('validation rejects malformed inputs with structured content/* errors', () 
 	assert.throws(() => buildMessageProto({ document: { ...media, mimetype: 'application/pdf', fileName: '' } }), isContentError('content/invalid-string'))
 	assert.throws(() => buildMessageProto({}), isContentError('content/invalid-content'))
 	assert.throws(() => parseMessageProto(new Uint8Array(0)), isContentError('content/empty-message'))
+})
+
+test('stickerAudio soundSha256 validation fails with content/invalid-sound-sticker', () => {
+	const stickerAudio = {
+		sticker: { ...media, mimetype: 'image/webp' },
+		audio: { ...media, mimetype: 'audio/ogg; codecs=opus', seconds: 3, ptt: true }
+	}
+	assert.throws(
+		() => buildMessageProto({ stickerAudio: { ...stickerAudio, soundSha256: 'abc123' } }),
+		isContentError('content/invalid-sound-sticker')
+	)
+	assert.throws(
+		() => buildMessageProto({ stickerAudio: { ...stickerAudio, soundSha256: 'z'.repeat(64) } }),
+		isContentError('content/invalid-sound-sticker')
+	)
+	// A well-formed 64-hex hash is accepted (it is a caller-side record, not a proto field).
+	assert.doesNotThrow(() => buildMessageProto({ stickerAudio: { ...stickerAudio, soundSha256: 'a'.repeat(64) } }))
+})
+
+test('relay of a parsed stickerAudio re-encodes byte-identically (generate/relay parity)', () => {
+	for (const name of ['sticker-audio-basic', 'sticker-audio-mentioned-basic']) {
+		const content = new Map(CASES).get(name)
+		const bytes = buildMessageProto(content)
+		const parsed = parseMessageProto(bytes)
+		assert.deepEqual(parsed.content, content, `${name} parse`)
+		const relayed = relayOutgoing(bytes)
+		assert.equal(hex(relayed.protoBytes), hex(bytes), `${name} relay bytes`)
+	}
 })
 
 test('fix: a media key that is not exactly 32 bytes is rejected at the encode boundary (HB-523)', () => {

@@ -15,6 +15,18 @@ const MAX_PARTICIPATING_GROUPS = 2048;
 /** Longest disappearing-message duration the server offers (90 days). */
 const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000;
 const newKey = () => randomBytes(10).toString('hex');
+/** One normalization for group ids: a bare id keys as the full @g.us jid everywhere (HB-793). */
+const normalizeGroupId = (id) => (id.includes('@') ? id : `${id}@g.us`);
+/**
+ * HB-794: callers never receive the cached object itself — a host that
+ * mutates a returned metadata would otherwise poison the cache for
+ * every later fetch. GroupMetadata is a flat record plus a flat
+ * participant list, so a two-level copy is a complete copy.
+ */
+const copyGroupMetadata = (metadata) => ({
+    ...metadata,
+    participants: metadata.participants.map((participant) => ({ ...participant }))
+});
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export const parseGroupNode = (group) => {
     if (!group) {
@@ -24,7 +36,7 @@ export const parseGroupNode = (group) => {
     if (!rawId) {
         throw new KernelError('groups/invalid-response', 'group node carried no id', {});
     }
-    const id = rawId.includes('@') ? rawId : `${rawId}@g.us`;
+    const id = normalizeGroupId(rawId);
     const descNode = childOf(group, 'description');
     const participants = [];
     for (const entry of childrenNamed(group, 'participant').slice(0, MAX_PARTICIPANTS)) {
@@ -89,24 +101,108 @@ export const parseGroupNode = (group) => {
 const parseMetadataResponse = (result) => {
     return parseGroupNode(childOf(result, 'group'));
 };
+const DEFAULT_METADATA_CACHE_SIZE = 256;
 export class GroupsService {
     port;
     bus;
     name = 'groups';
     iq;
-    constructor(port, bus) {
+    metadataCache = new Map();
+    metadataInFlight = new Map();
+    /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
+    metadataFetchTicket = new Map();
+    metadataCacheSize;
+    constructor(port, bus, options) {
         this.port = port;
         this.bus = bus;
+        // HB-776: a null port used to be stored verbatim and surface
+        // as a raw TypeError on the first method call; refuse it at
+        // construction with a structured error instead.
+        if (typeof port !== 'object' || port === null) {
+            throw new KernelError('service/invalid-request', 'GroupsService requires a session port', {});
+        }
+        const size = options?.metadataCacheSize;
+        this.metadataCacheSize =
+            size === undefined ? DEFAULT_METADATA_CACHE_SIZE : Number.isSafeInteger(size) && size >= 0 ? size : DEFAULT_METADATA_CACHE_SIZE;
         this.iq = new IqClient(port);
     }
     start() { }
-    dispose() { }
+    dispose() {
+        this.metadataCache.clear();
+        this.metadataInFlight.clear();
+        this.metadataFetchTicket.clear();
+    }
+    /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
+    invalidateGroupMetadata(jid) {
+        if (jid === undefined) {
+            this.metadataCache.clear();
+            return;
+        }
+        this.metadataCache.delete(normalizeGroupId(jid));
+    }
+    cacheMetadata(metadata) {
+        if (this.metadataCacheSize === 0) {
+            return;
+        }
+        this.metadataCache.delete(metadata.id);
+        this.metadataCache.set(metadata.id, metadata);
+        while (this.metadataCache.size > this.metadataCacheSize) {
+            const oldest = this.metadataCache.keys().next().value;
+            this.metadataCache.delete(oldest);
+        }
+    }
     groupQuery(jid, type, children) {
         return this.iq.queryIq({ to: jid, xmlns: 'w:g2', type, children });
     }
-    async getGroupMetadata(jid) {
-        const result = await this.groupQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
-        return parseMetadataResponse(result);
+    async getGroupMetadata(jid, options) {
+        // HB-793: the cache is keyed by the normalized id parseGroupNode
+        // produces, so lookups, coalescing and the query itself must use
+        // that form — a bare caller id otherwise never hits the cache.
+        const key = normalizeGroupId(jid);
+        if (options?.fresh !== true) {
+            const cached = this.metadataCache.get(key);
+            if (cached !== undefined) {
+                // LRU touch: a hit makes the entry the most recent.
+                this.metadataCache.delete(key);
+                this.metadataCache.set(key, cached);
+                return copyGroupMetadata(cached);
+            }
+            const inFlight = this.metadataInFlight.get(key);
+            if (inFlight !== undefined) {
+                return inFlight.then((metadata) => copyGroupMetadata(metadata));
+            }
+        }
+        // HB-795: only the newest fetch for a key may write the cache.
+        // A fetch that resolves after a fresher one started keeps its
+        // own result for its caller but must not overwrite fresher
+        // cache state.
+        const ticket = {};
+        this.metadataFetchTicket.set(key, ticket);
+        const fetch = (async () => {
+            const result = await this.groupQuery(key, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
+            const metadata = parseMetadataResponse(result);
+            if (this.metadataFetchTicket.get(key) === ticket) {
+                this.cacheMetadata(metadata);
+            }
+            return metadata;
+        })();
+        if (options?.fresh !== true) {
+            this.metadataInFlight.set(key, fetch);
+        }
+        void fetch.then(() => {
+            if (this.metadataInFlight.get(key) === fetch)
+                this.metadataInFlight.delete(key);
+            if (this.metadataFetchTicket.get(key) === ticket)
+                this.metadataFetchTicket.delete(key);
+        }, () => {
+            if (this.metadataInFlight.get(key) === fetch)
+                this.metadataInFlight.delete(key);
+            if (this.metadataFetchTicket.get(key) === ticket)
+                this.metadataFetchTicket.delete(key);
+        });
+        // HB-794: even the fetching caller receives a copy, so the
+        // object held by the cache is never reachable from outside.
+        return fetch.then((metadata) => copyGroupMetadata(metadata));
     }
     async createGroup(subject, participants) {
         // A create is a single stanza that makes a single group, so an
@@ -124,6 +220,9 @@ export class GroupsService {
             }
         ]);
         const metadata = parseMetadataResponse(result);
+        // HB-794: the cache holds a copy — the returned/emitted object
+        // stays reachable by the host and its listeners.
+        this.cacheMetadata(copyGroupMetadata(metadata));
         this.bus?.emit('groups.upsert', { groups: [metadata] });
         return metadata;
     }
@@ -131,9 +230,11 @@ export class GroupsService {
         await this.groupQuery(GROUP_SERVER_JID, 'set', [
             { tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id: jid } }] }
         ]);
+        this.invalidateGroupMetadata(jid);
     }
     async updateSubject(jid, subject) {
         await this.groupQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }]);
+        this.invalidateGroupMetadata(jid);
         this.bus?.emit('groups.update', { groups: [{ id: jid, subject }] });
     }
     async updateDescription(jid, description) {
@@ -151,6 +252,7 @@ export class GroupsService {
                     : {})
             }
         ]);
+        this.invalidateGroupMetadata(jid);
         this.bus?.emit('groups.update', { groups: [{ id: jid, ...(description !== undefined ? { description } : {}) }] });
     }
     async participantsUpdate(jid, participants, action) {
@@ -193,6 +295,7 @@ export class GroupsService {
                 action
             });
         }
+        this.invalidateGroupMetadata(jid);
         return outcomes;
     }
     async inviteCode(jid) {
@@ -250,11 +353,20 @@ export class GroupsService {
         // opposite wire value ('false' -> announcement, 0 -> unlocked).
         // Refuse it at the boundary instead of sending a command that
         // contradicts the caller's intent.
+        if (typeof setting !== 'object' || setting === null) {
+            throw new KernelError('service/invalid-request', 'group settingUpdate requires a setting object', {});
+        }
         if (setting.announce !== undefined && typeof setting.announce !== 'boolean') {
             throw new KernelError('service/invalid-request', 'group settingUpdate announce must be a boolean when present', {});
         }
         if (setting.restrict !== undefined && typeof setting.restrict !== 'boolean') {
             throw new KernelError('service/invalid-request', 'group settingUpdate restrict must be a boolean when present', {});
+        }
+        // HB-729 add. 4: an empty setting (or one whose keys are all
+        // undefined) used to resolve as a success while sending
+        // nothing; refuse it like chatModify refuses an empty mod.
+        if (setting.announce === undefined && setting.restrict === undefined) {
+            throw new KernelError('service/invalid-request', 'group settingUpdate requires at least one defined setting', {});
         }
         if (setting.announce !== undefined) {
             await this.groupQuery(jid, 'set', [{ tag: setting.announce ? 'announcement' : 'not_announcement', attrs: {} }]);
@@ -263,6 +375,7 @@ export class GroupsService {
             await this.groupQuery(jid, 'set', [{ tag: setting.restrict ? 'locked' : 'unlocked', attrs: {} }]);
         }
         if (setting.announce !== undefined || setting.restrict !== undefined) {
+            this.invalidateGroupMetadata(jid);
             this.bus?.emit('groups.update', {
                 groups: [
                     {
@@ -290,6 +403,7 @@ export class GroupsService {
         const duration = durationSeconds;
         const child = duration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(duration) } } : { tag: 'not_ephemeral', attrs: {} };
         await this.groupQuery(jid, 'set', [child]);
+        this.invalidateGroupMetadata(jid);
         this.bus?.emit('groups.update', { groups: [{ id: jid, ephemeralDuration: duration }] });
     }
     async joinApprovalMode(jid, on) {
@@ -304,6 +418,7 @@ export class GroupsService {
                 content: [{ tag: 'group_join', attrs: { state: on ? 'on' : 'off' } }]
             }
         ]);
+        this.invalidateGroupMetadata(jid);
         this.bus?.emit('groups.update', { groups: [{ id: jid, joinApprovalMode: on }] });
     }
     async memberAddMode(jid, mode) {
@@ -314,6 +429,7 @@ export class GroupsService {
         await this.groupQuery(jid, 'set', [
             { tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
         ]);
+        this.invalidateGroupMetadata(jid);
         this.bus?.emit('groups.update', { groups: [{ id: jid, memberAddMode: mode }] });
     }
     async fetchAllParticipating() {
@@ -339,6 +455,13 @@ export class GroupsService {
             try {
                 const meta = parseGroupNode(groupNode);
                 data[meta.id] = meta;
+                // HB-795: this bulk result is newer than any single fetch
+                // still in flight for the group, so that fetch must not
+                // overwrite it when it resolves.
+                this.metadataFetchTicket.delete(meta.id);
+                // HB-794: the cache holds a copy, not the object handed
+                // back to the caller and emitted on the bus.
+                this.cacheMetadata(copyGroupMetadata(meta));
             }
             catch {
                 // One malformed group node must not kill the whole fetch.

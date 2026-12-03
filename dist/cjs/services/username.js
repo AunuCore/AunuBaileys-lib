@@ -168,6 +168,17 @@ class UsernameService {
      */
     async queryUsernames(jids) {
         const users = reqJids(jids);
+        const results = await this.queryUsernamesRaw(users);
+        // Per-jid accounting (HB-591 addendum 4): every requested
+        // user the reply did not answer is accounted for with an
+        // explicit username: null entry, in request order — a user
+        // the server omitted must not vanish silently, and a foreign
+        // entry in the reply must never be attributed to them.
+        const answered = new Map(results.map((entry) => [entry.jid, entry]));
+        return users.map((jid) => answered.get(jid) ?? { jid, username: null });
+    }
+    /** The reply's entries exactly as parsed, with no per-jid accounting applied. */
+    async queryUsernamesRaw(users) {
         const results = [];
         for (let offset = 0; offset < users.length; offset += exports.MAX_USERNAME_QUERY_USERS) {
             const batch = users.slice(offset, offset + exports.MAX_USERNAME_QUERY_USERS);
@@ -191,8 +202,14 @@ class UsernameService {
     /** Look up one user's username; undefined when the reply carried no entry for it. */
     async queryUsername(jid) {
         const target = reqJid(jid, 'username query jid');
-        const results = await this.queryUsernames([target]);
-        return results.find((entry) => entry.jid === target) ?? results[0];
+        // The RAW reply entries, not the accounted list (HB-591
+        // addendum 4): the old `?? results[0]` fallback returned a
+        // foreign user's entry for an unanswered target, and the
+        // accounted list's synthesized null entry would masquerade
+        // as an answer — an unanswered target is undefined here,
+        // exactly as documented.
+        const results = await this.queryUsernamesRaw([target]);
+        return results.find((entry) => entry.jid === target);
     }
     /**
      * DEFERRED: the stanza that sets or claims a username is not

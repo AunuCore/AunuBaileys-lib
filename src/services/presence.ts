@@ -114,11 +114,17 @@ export class PresenceService implements DomainService {
 		}
 
 		// A group chatstate is addressed from the group JID, but the
-		// peer actually typing is named by the participant attribute;
-		// without it the typing state would be attributed to the group
-		// itself and the typer lost.
+		// peer actually typing is named by the participant attribute.
+		// HB-752: without a participant there is no typer to name, so
+		// the stanza is dropped instead of attributing the typing
+		// state to the group itself. The 1:1 fallback to `from` stays.
 		const participant = node.attrs?.participant
-		const actor = typeof participant === 'string' && participant.length > 0 ? participant : from
+		const hasParticipant = typeof participant === 'string' && participant.length > 0
+		if (from.endsWith('@g.us') && !hasParticipant) {
+			return
+		}
+
+		const actor = hasParticipant ? participant : from
 		for (const child of node.content) {
 			const mapped = chatstatePresence(child)
 			if (mapped !== undefined) {
@@ -153,6 +159,13 @@ export class PresenceService implements DomainService {
 			})
 			this.bus?.emit('presence.update', { id: me.id, presences: {} })
 			return
+		}
+
+		// HB-761: only the recorded chatstate types may reach the
+		// wire; any other value (a JS caller's 'typing', 'online' or
+		// a number) used to be forwarded verbatim as the child tag.
+		if (type !== 'composing' && type !== 'recording' && type !== 'paused') {
+			throw new KernelError('service/invalid-request', `presence type "${String(type)}" is not a recorded presence or chatstate type`, {})
 		}
 
 		if (!jid) {

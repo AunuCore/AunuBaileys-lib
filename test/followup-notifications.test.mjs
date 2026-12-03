@@ -233,10 +233,9 @@ test('malformed stanzas never throw: bad content is skipped, ack still sent when
 		acks.map((ack) => ack.attrs.id),
 		['N-bad-1', 'N-bad-2']
 	)
-	// The add with no usable participant jids still reports the action, with an empty list.
-	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [], action: 'add' } }
-	])
+	// HB-682 add. 1: an add with no usable participant jids names
+	// nobody, so it emits nothing — the ack assertions above stand.
+	assert.deepEqual(events, [])
 })
 
 test('after dispose the subscription is gone and notifications are no longer handled', async () => {

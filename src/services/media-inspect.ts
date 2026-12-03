@@ -273,11 +273,16 @@ const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: bool
 		media.mimetype = mimetype
 	}
 
-	if (record['fileSha256'] instanceof Uint8Array) {
+	// The hashes must be exactly 32 bytes too (HB-633 addendum 3):
+	// the downloader rejects any other length, so returning a
+	// shorter or longer digest would earn a 'ready' verdict the
+	// returned media cannot fulfil — a wrong-length hash is not
+	// returned, like the string key in HB-633 proper.
+	if (record['fileSha256'] instanceof Uint8Array && record['fileSha256'].byteLength === 32) {
 		media.fileSha256 = record['fileSha256']
 	}
 
-	if (record['fileEncSha256'] instanceof Uint8Array) {
+	if (record['fileEncSha256'] instanceof Uint8Array && record['fileEncSha256'].byteLength === 32) {
 		media.fileEncSha256 = record['fileEncSha256']
 	}
 

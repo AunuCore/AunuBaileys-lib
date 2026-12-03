@@ -41,6 +41,11 @@ const sanitizePositive = (value, fallback, what) => {
     return Math.floor(value);
 };
 const storeKey = (chat, id) => `${chat}\u0000${id}`;
+// Each watcher tags its own wrapper with a back-reference to itself so
+// stop() can recognise (and skip over) wrappers whose watcher already
+// stopped — see the chain walk in stop(). A pure symbol constant, not
+// shared state: the tag lives on each watcher's own function object.
+const HOOK_OWNER = Symbol('anti-delete-hook-owner');
 /**
  * Watch a MessagesService for deletions and report them with the
  * retained copy of the deleted message. Construction starts the
@@ -52,6 +57,7 @@ export class AntiDeleteWatcher {
     store;
     handler;
     previous;
+    hook;
     messages;
     stopped = false;
     constructor(messages, handler, options = {}) {
@@ -70,10 +76,13 @@ export class AntiDeleteWatcher {
         });
         this.previous = messages.onContent;
         const previous = this.previous;
-        messages.onContent = (info) => {
+        const hook = (info) => {
             previous?.(info);
             this.handleContent(info);
         };
+        hook[HOOK_OWNER] = this;
+        this.hook = hook;
+        messages.onContent = this.hook;
     }
     /** Number of messages currently retained. */
     get size() {
@@ -92,11 +101,30 @@ export class AntiDeleteWatcher {
             return;
         }
         this.stopped = true;
-        if (this.messages.onContent !== undefined && this.previous !== undefined) {
-            this.messages.onContent = this.previous;
-        }
-        else if (this.previous === undefined) {
-            this.messages.onContent = undefined;
+        // Restore the previous hook ONLY when the current hook is
+        // still this watcher's own wrapper (HB-744): when a later
+        // watcher (or PollManager) chained on top of this one, the
+        // current hook is theirs — restoring `previous` here would
+        // detach the still-active chain above. Leaving the chain in
+        // place is safe: this watcher's wrapper stays inert because
+        // handleContent checks `stopped` first.
+        if (this.messages.onContent === this.hook) {
+            // Collapse the chain past any watchers that already
+            // stopped out of order: their wrappers are inert, and
+            // restoring one would leave a dead wrapper installed as
+            // the hook after every watcher has stopped. The walk
+            // ends at the first live wrapper, a foreign hook (e.g.
+            // PollManager's, which carries no owner tag), or
+            // undefined — the empty hook.
+            let restored = this.previous;
+            while (restored !== undefined) {
+                const owner = restored[HOOK_OWNER];
+                if (owner === undefined || !owner.stopped) {
+                    break;
+                }
+                restored = owner.previous;
+            }
+            this.messages.onContent = restored;
         }
         this.store.clear();
     }

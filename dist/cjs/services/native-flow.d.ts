@@ -99,6 +99,40 @@ export declare const buildReviewAndPayMessage: (input: ReviewAndPayInput) => Rev
 export declare const sendReviewAndPay: (sender: NativeFlowSender, chatJid: string, input: ReviewAndPayInput) => Promise<unknown>;
 /** True when the content is a legacy shape the send path converts to a native-flow card. */
 export declare const isLegacyInteractiveContent: (content: ContentInput) => boolean;
+/** Button names this tree already carried before the farm deltas. */
+export declare const NATIVE_FLOW_BASE_BUTTON_NAMES: readonly string[];
+/** D-1710-B: 11 additional native-flow button variants. */
+export declare const NATIVE_FLOW_D1710B_BUTTON_NAMES: readonly string[];
+/** D-1767-D: names beyond the base set and D-1710-B (the donor listed 13; 11 overlapped). */
+export declare const NATIVE_FLOW_D1767D_BUTTON_NAMES: readonly string[];
+/** D-1767-D addendum 1: 17 further registry names from the second donor. */
+export declare const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES: readonly string[];
+/** The full recorded native-flow button vocabulary. */
+export declare const NATIVE_FLOW_BUTTON_NAMES: ReadonlySet<string>;
+/** Flows the donor registry records as rendered by the web client (D-1767-D addendum 1); any other recorded name renders on Android only. */
+export declare const WEB_SUPPORTED_INTERACTIVE_FLOWS: ReadonlySet<string>;
+/** Recorded button-name → flow-name mappings (D-1767-D addendum 1, donor registry examples). */
+export declare const NATIVE_FLOW_BUTTON_TO_FLOW: ReadonlyMap<string, string>;
+/** Recorded per-name button limits (D-1767-D addendum 1): quick_reply carries at most 10, every other name at most 3. */
+export declare const NATIVE_FLOW_BUTTON_LIMITS: {
+    readonly quickReply: 10;
+    readonly other: 3;
+};
+export interface NativeFlowButtonCheck {
+    /** Every button name, in order. */
+    names: string[];
+    /** Names outside the web-supported set (Android-only rendering), in order of first appearance. */
+    androidOnlyNames: string[];
+}
+/**
+ * Validate a native-flow button list against the recorded vocabulary
+ * (D-1710-B / D-1767-D + addendum 1): every name must be in the
+ * registry, the per-name limits hold, and quick_reply buttons are
+ * never mixed with another button kind. Returns the checked names
+ * plus the Android-only subset; malformed input is a structured
+ * 'content/*' rejection.
+ */
+export declare const checkNativeFlowButtons: (buttons: unknown) => NativeFlowButtonCheck;
 /**
  * Convert a legacy buttons/list content value to the equivalent
  * native-flow interactive card. Any other kind passes through

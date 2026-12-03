@@ -322,6 +322,25 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 
 	async savePairingWindow(window: PairingAttemptWindow): Promise<void> {
 		assertPairingWindowShape(window)
+		// Monotonic guard (HB-732), mirroring the auth-state adapter:
+		// window writes are issued fire-and-forget and can land out of
+		// order on an async backend, so a stale write — an earlier
+		// window start, or a lower attempt count within the same
+		// window — must not overwrite a newer stored window and refund
+		// pairing attempts after a restart. The cleared state
+		// (windowStartedAt 0, written by reset/validation) is never
+		// stale: it carries no window to be older than.
+		const current = this.pairingWindow
+		if (
+			window.windowStartedAt !== 0 &&
+			current !== undefined &&
+			current.windowStartedAt !== 0 &&
+			(window.windowStartedAt < current.windowStartedAt ||
+				(window.windowStartedAt === current.windowStartedAt && window.attempts < current.attempts))
+		) {
+			return
+		}
+
 		this.pairingWindow = { attempts: window.attempts, windowStartedAt: window.windowStartedAt }
 	}
 

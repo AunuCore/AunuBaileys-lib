@@ -13,7 +13,7 @@
 // is testable offline; the media connection (hosts + auth + ttl) comes
 // from the 'w:m' iq and is cached only until its ttl lapses.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MediaService = void 0;
+exports.MediaService = exports.NEWSLETTER_MEDIA_PATH = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
@@ -44,7 +44,33 @@ const MEDIA_PATH = {
     gif: '/mms/video',
     ptt: '/mms/audio'
 };
+/**
+ * D-1703-B: newsletter (channel) upload paths, recorded apart from
+ * the regular /mms/ paths. The four recorded media kinds have a
+ * newsletter path; a newsletter upload also carries the recorded
+ * `server_thumb_gen=1` query flag. The sticker entry is DERIVED
+ * (D-1768-A): in the regular /mms/ table stickers upload through
+ * the image path ('/mms/image') because a sticker's upload
+ * descriptor is identical to an image's, so the newsletter sticker
+ * path is the recorded newsletter image path — no new URL pattern
+ * is introduced.
+ */
+exports.NEWSLETTER_MEDIA_PATH = {
+    image: '/newsletter/newsletter-image',
+    video: '/newsletter/newsletter-video',
+    document: '/newsletter/newsletter-document',
+    audio: '/newsletter/newsletter-audio',
+    ptt: '/newsletter/newsletter-audio',
+    sticker: '/newsletter/newsletter-image'
+};
 const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net';
+/**
+ * Placeholder host some messages carry in their download url
+ * (D-1698-A): it does not resolve, but the path it carries is a
+ * valid direct path, so the download must be re-pointed at the
+ * default media host instead of being fetched from it verbatim.
+ */
+const PLACEHOLDER_MEDIA_HOST = 'a.whatsapp.net';
 const MAC_LENGTH = 10;
 /** Default download cap: generous for legitimate media, but a fixed bound against hostile blobs. */
 const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
@@ -150,6 +176,14 @@ const MAX_UPLOAD_ATTEMPTS = 8;
 const MAX_UPLOAD_RESPONSE_BYTES = 1 * 1024 * 1024;
 /** Download failover shares the upload attempt budget (HB-538 / HB-552): the same handful-of-hosts reasoning applies in both directions. */
 const MAX_DOWNLOAD_ATTEMPTS = 8;
+/**
+ * Total fetch attempts one download makes when a body arrives
+ * truncated or its stream fails mid-read (D-1710-A): the download
+ * resumes from the last received byte with a Range request instead
+ * of restarting, and gives up after this many fetches so a host
+ * that keeps cutting the body cannot loop the caller forever.
+ */
+const MAX_DOWNLOAD_RESUME_ATTEMPTS = 8;
 /** Largest delay a 32-bit timer accepts; larger values overflow and fire immediately. */
 const MAX_TIMER_MS = 2_147_483_647;
 /**
@@ -210,6 +244,38 @@ const isDownloadFailoverError = (error) => {
         return true;
     }
     return error.code === 'service/download-failed' || error.code === 'service/media-timeout';
+};
+/** Parse a content-length header value; anything malformed or negative is treated as unreported. */
+const parseContentLength = (response) => {
+    const raw = response.headers?.get('content-length');
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const value = Number(raw.trim());
+    return Number.isInteger(value) && value >= 0 ? value : undefined;
+};
+/**
+ * The total blob length a ranged (206) response describes: the
+ * total in its content-range header when present, else the range
+ * start plus its content-length. Unreported when neither parses.
+ */
+const parseRangedTotal = (response, rangeStart) => {
+    const range = response.headers?.get('content-range');
+    if (typeof range === 'string') {
+        const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range.trim());
+        if (match) {
+            return Number(match[3]);
+        }
+    }
+    const length = parseContentLength(response);
+    return length === undefined ? undefined : rangeStart + length;
+};
+/** Concatenate two byte arrays into a fresh buffer (the resume path appends a ranged segment to the bytes already held). */
+const concatBytes = (head, tail) => {
+    const joined = new Uint8Array(head.length + tail.length);
+    joined.set(head);
+    joined.set(tail, head.length);
+    return joined;
 };
 /**
  * Whether a download request describes unencrypted media (HB-724):
@@ -283,7 +349,8 @@ const defaultFetch = async (url, init) => {
         status: response.status,
         json: () => response.json(),
         arrayBuffer: () => response.arrayBuffer(),
-        body: response.body
+        body: response.body,
+        headers: { get: (name) => response.headers.get(name) }
     };
 };
 const mediaTimeoutError = (timeoutMs) => new errors_js_1.KernelError('service/media-timeout', `media fetch timed out after ${timeoutMs} ms`, { timeoutMs });
@@ -301,14 +368,43 @@ class MediaService {
     constructor(port, bus, options = {}) {
         this.port = port;
         this.bus = bus;
+        // The port is dereferenced by every method through the iq
+        // client, so a missing or malformed port is rejected here
+        // with a structured error instead of surfacing as a raw
+        // TypeError on the first call (HB-777).
+        if (!port || typeof port.query !== 'function') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'MediaService requires a session port with a query method', {});
+        }
+        // The default parameter only covers `undefined`: a null (or
+        // otherwise non-object) options value would be dereferenced
+        // below into a raw TypeError from a public constructor
+        // (HB-769).
+        if (options === null || typeof options !== 'object') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {});
+        }
         this.iq = new iq_js_1.IqClient(port);
         this.fetchFn = options.fetch ?? defaultFetch;
+        // The injected clock is validated like every other injected
+        // function in this batch (HB-676 addendum 1): a non-function
+        // `now` would otherwise escape refreshMediaConn/uploadMedia
+        // as a raw TypeError with no code.
+        if (options.now !== undefined && typeof options.now !== 'function') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'MediaService now must be a function when supplied', {
+                received: typeof options.now
+            });
+        }
         this.now = options.now ?? Date.now;
         const configuredCap = options.maxDownloadBytes;
-        this.maxDownloadBytes =
-            configuredCap !== undefined && Number.isInteger(configuredCap) && configuredCap > 0
-                ? configuredCap
-                : DEFAULT_MAX_DOWNLOAD_BYTES;
+        // An invalid cap is a host misconfiguration of a security
+        // bound: it is rejected with the same structured discipline
+        // timeoutMs gets below, never silently replaced by the
+        // default, which would fail open at 256 MiB (HB-747).
+        if (configuredCap !== undefined && (!Number.isInteger(configuredCap) || configuredCap <= 0)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'maxDownloadBytes must be a positive integer number of bytes', {
+                maxDownloadBytes: configuredCap
+            });
+        }
+        this.maxDownloadBytes = configuredCap ?? DEFAULT_MAX_DOWNLOAD_BYTES;
         const configuredTimeout = options.timeoutMs;
         if (configuredTimeout !== undefined && (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'timeoutMs must be a finite positive number of milliseconds', {
@@ -486,11 +582,10 @@ class MediaService {
         // guard: a plain record lookup would resolve prototype-inherited
         // names ('toString', 'constructor', '__proto__', ...) to truthy
         // values and bypass the unsupported rejection below (HB-592).
-        const path = Object.prototype.hasOwnProperty.call(MEDIA_PATH, options.mediaType)
-            ? MEDIA_PATH[options.mediaType]
-            : undefined;
+        const pathMap = options.newsletter === true ? exports.NEWSLETTER_MEDIA_PATH : MEDIA_PATH;
+        const path = Object.prototype.hasOwnProperty.call(pathMap, options.mediaType) ? pathMap[options.mediaType] : undefined;
         if (!path) {
-            throw new errors_js_1.KernelError('service/unsupported', `media type "${options.mediaType}" has no recorded upload path`, {
+            throw new errors_js_1.KernelError('service/unsupported', `media type "${options.mediaType}" has no recorded ${options.newsletter === true ? 'newsletter ' : ''}upload path`, {
                 mediaType: options.mediaType
             });
         }
@@ -557,7 +652,7 @@ class MediaService {
             tried.add(host);
             lastHost = host;
             attempted = true;
-            const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}`;
+            const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}${options.newsletter === true ? '&server_thumb_gen=1' : ''}`;
             try {
                 const timed = await this.fetchWithTimeout(url, {
                     method: 'POST',
@@ -660,6 +755,15 @@ class MediaService {
         if (!request || typeof request !== 'object') {
             throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a download request', {});
         }
+        // A non-string directPath is truthy host data that would
+        // otherwise reach `startsWith` in resolveDownloadUrl and
+        // escape as a raw TypeError (HB-757); reject its shape here,
+        // alongside the other request fields validated below.
+        if (request.directPath !== undefined && typeof request.directPath !== 'string') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires directPath to be a string when supplied', {
+                field: 'directPath'
+            });
+        }
         // Hash fields are wire/caller data: when present they must be
         // real 32-byte digests before any equality verdict is trusted.
         for (const field of ['fileSha256', 'fileEncSha256']) {
@@ -694,29 +798,10 @@ class MediaService {
         }
         return this.downloadWithFailover(request);
     }
-    /** One download attempt against one resolved url. */
+    /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
     async fetchDownload(request, url) {
-        // The fetch itself runs inside the guard (HB-710): a raw
-        // fetch rejection on the single-attempt paths (caller url, or
-        // mediaHost + directPath) must surface as the structured
-        // 'service/download-failed', exactly as the failover path
-        // wraps it, never as an untyped platform error.
-        let timed;
+        const blob = await this.fetchDownloadBytes(url);
         try {
-            timed = await this.fetchWithTimeout(url, { method: 'GET' });
-        }
-        catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
-                throw error;
-            }
-            throw new errors_js_1.KernelError('service/download-failed', 'media download fetch failed', {});
-        }
-        try {
-            const response = timed.response;
-            if (!response.ok) {
-                throw new errors_js_1.KernelError('service/download-failed', `media download failed with HTTP ${response.status}`, { status: response.status });
-            }
-            const blob = await this.readBoundedBody(response, timed.signal);
             if (isPlaintextDownload(request)) {
                 // HB-724: the blob is the plaintext itself — return
                 // it without media-key decryption, but only after
@@ -748,9 +833,98 @@ class MediaService {
             }
             throw new errors_js_1.KernelError('service/download-failed', 'media download body failed', {});
         }
-        finally {
-            timed.finish();
+    }
+    /**
+     * Fetch a download body, resuming when it arrives incomplete
+     * (D-1710-A). A body is incomplete when its stream fails
+     * mid-read or when it ends short of the length its headers
+     * advertised; the next fetch then carries
+     * `Range: bytes=<received>-` and a 206 reply is appended, while
+     * a 200 reply means the host ignored the range and the body
+     * restarts from that reply. At most
+     * MAX_DOWNLOAD_RESUME_ATTEMPTS fetches are made. Everything
+     * else keeps the established discipline: HTTP failures and raw
+     * fetch rejections are single-attempt 'service/download-failed'
+     * (HB-710, so host failover still sees them), and structured
+     * body errors (byte cap, timeout) propagate with their own
+     * codes — the cap is enforced across the whole resumed body,
+     * not per segment.
+     */
+    async fetchDownloadBytes(url) {
+        const limit = this.downloadLimitBytes();
+        let accumulated = new Uint8Array(0);
+        let expectedTotal;
+        for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
+            const offset = accumulated.length;
+            let timed;
+            try {
+                timed = await this.fetchWithTimeout(url, {
+                    method: 'GET',
+                    ...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {})
+                });
+            }
+            catch (error) {
+                if (error instanceof errors_js_1.KernelError) {
+                    throw error;
+                }
+                throw new errors_js_1.KernelError('service/download-failed', 'media download fetch failed', {});
+            }
+            try {
+                const response = timed.response;
+                if (!response.ok && response.status !== 206) {
+                    throw new errors_js_1.KernelError('service/download-failed', `media download failed with HTTP ${response.status}`, { status: response.status });
+                }
+                // A 200 reply to a ranged request means the host
+                // ignored the range: this reply is the whole body
+                // from byte zero, so what was accumulated is dropped.
+                const ranged = offset > 0 && response.status === 206;
+                const base = ranged ? offset : 0;
+                expectedTotal = ranged ? parseRangedTotal(response, offset) : parseContentLength(response);
+                const segmentLimit = limit - base;
+                if (segmentLimit <= 0) {
+                    throw new errors_js_1.KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit });
+                }
+                const partial = { bytes: new Uint8Array(0) };
+                let segment;
+                try {
+                    segment = await this.readBoundedBody(response, timed.signal, segmentLimit, 'media download', partial);
+                }
+                catch (error) {
+                    if (error instanceof errors_js_1.KernelError) {
+                        throw error;
+                    }
+                    // The stream failed mid-read: keep the bytes
+                    // that arrived and resume from them, unless
+                    // the attempt budget is spent.
+                    segment = partial.bytes;
+                    if (segment.length === 0 && attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download body failed', {});
+                    }
+                    accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment;
+                    if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download body failed', {});
+                    }
+                    continue;
+                }
+                accumulated = ranged ? concatBytes(accumulated, segment) : segment;
+                if (expectedTotal !== undefined && accumulated.length < expectedTotal) {
+                    // The stream ended cleanly but short of the
+                    // advertised length: truncated — resume.
+                    if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download body was truncated and could not be resumed to completion', {
+                            received: accumulated.length,
+                            expected: expectedTotal
+                        });
+                    }
+                    continue;
+                }
+                return accumulated;
+            }
+            finally {
+                timed.finish();
+            }
         }
+        throw new errors_js_1.KernelError('service/download-failed', 'media download body could not be completed', {});
     }
     /**
      * Download a directPath with the same failover discipline as the
@@ -836,6 +1010,11 @@ class MediaService {
      */
     resolveDownloadUrl(request) {
         if (request.directPath) {
+            if (typeof request.directPath !== 'string') {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires directPath to be a string when supplied', {
+                    field: 'directPath'
+                });
+            }
             if (!request.directPath.startsWith('/') || request.directPath.split('/').includes('..')) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'directPath must be an absolute path without parent segments', {});
             }
@@ -867,6 +1046,21 @@ class MediaService {
                     host: parsed.hostname
                 });
             }
+            if (parsed.hostname === PLACEHOLDER_MEDIA_HOST) {
+                // D-1698-A: the placeholder host does not resolve, but
+                // the path the url carries is a valid direct path, so
+                // the download falls back to the default media host —
+                // preferring an explicit well-formed directPath when
+                // the request carries one, and otherwise keeping the
+                // url's own path and query under the default host.
+                if (typeof request.directPath === 'string' &&
+                    request.directPath.startsWith('/') &&
+                    !request.directPath.split('/').includes('..')) {
+                    return `https://${DEFAULT_MEDIA_HOST}${request.directPath}`;
+                }
+                parsed.hostname = DEFAULT_MEDIA_HOST;
+                return parsed.toString();
+            }
             return parsed.toString();
         }
         throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
@@ -888,11 +1082,19 @@ class MediaService {
      * smaller body (the upload response, HB-638) pass their own limit
      * and label.
      */
-    async readBoundedBody(response, signal, limit = this.downloadLimitBytes(), label = 'media download') {
+    async readBoundedBody(response, signal, limit = this.downloadLimitBytes(), label = 'media download', partial) {
         const body = response.body;
         if (body && typeof body.getReader === 'function') {
             const reader = body.getReader();
-            const chunks = [];
+            // Chunks are accumulated into ONE running buffer with
+            // geometric growth, never kept as a list of per-chunk
+            // objects: a hostile stream yielding 1-byte chunks would
+            // otherwise amplify heap use by the per-chunk object
+            // overhead (~400–500x the byte total) and OOM the process
+            // long before the byte cap or the timeout could trip
+            // (HB-764). Retained memory here stays within a small
+            // constant factor of the bytes actually received.
+            let out = new Uint8Array(8192);
             let total = 0;
             try {
                 for (;;) {
@@ -908,25 +1110,40 @@ class MediaService {
                         if (total > limit) {
                             throw new errors_js_1.KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit });
                         }
-                        chunks.push(new Uint8Array(value));
+                        if (total > out.byteLength) {
+                            const grown = new Uint8Array(Math.max(out.byteLength * 2, total));
+                            grown.set(out.subarray(0, total - value.byteLength));
+                            out = grown;
+                        }
+                        out.set(value, total - value.byteLength);
                     }
                 }
             }
+            catch (error) {
+                // D-1710-A: a caller resuming a download needs the
+                // bytes that DID arrive before the stream failed, so
+                // they are handed back through the partial holder
+                // before the error propagates unchanged.
+                if (partial !== undefined) {
+                    partial.bytes = out.slice(0, total);
+                }
+                throw error;
+            }
             finally {
+                // Cancellation is fire-and-forget (HB-530 addendum,
+                // facet 3): awaiting it here would let a stream whose
+                // cancel() never settles swallow the timeout error
+                // that was already decided above and hang the caller
+                // forever. The rejection handler keeps it from ever
+                // becoming an orphan rejection.
                 try {
-                    await reader.cancel();
+                    void reader.cancel().catch(() => { });
                 }
                 catch {
-                    // The reader may already be closed; cancellation is best-effort.
+                    // A synchronously throwing cancel is equally best-effort.
                 }
             }
-            const out = new Uint8Array(total);
-            let offset = 0;
-            for (const chunk of chunks) {
-                out.set(chunk, offset);
-                offset += chunk.byteLength;
-            }
-            return out;
+            return out.slice(0, total);
         }
         const buffered = new Uint8Array(await this.bodyWithTimeout(signal, () => response.arrayBuffer()));
         if (buffered.byteLength > limit) {

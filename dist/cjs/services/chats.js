@@ -4,19 +4,34 @@
 // app-state keys the patcher throws 'service/requires-app-state-keys'
 // and nothing is fabricated.
 //
-// Direct-chat theme: the only published wire shape for this feature
-// rides the message relay pipeline as a protocol message (a theme
-// setting payload), which the SessionPort contract does not expose —
-// this layer has no relay. The three theme methods therefore throw
-// 'service/unsupported' with the recorded reason; that is a debt, not
-// a silent stub.
+// Direct-chat theme: the wire shape for this feature rides the
+// message relay pipeline as a protocol message (a theme setting
+// payload, D-1698-B), which the SessionPort contract does not
+// expose — this layer has no relay. The three legacy theme methods
+// therefore still throw 'service/unsupported'; the recorded shape
+// itself is available as a content value via
+// buildDirectChatThemeContent below, which a host sends through the
+// messages service like any other content.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ChatsService = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const appstate_js_1 = require("./appstate.js");
+const message_proto_js_1 = require("./message-proto.js");
 const iq_js_1 = require("./iq.js");
 const textEncoder = new TextEncoder();
+/**
+ * HB-729 add. 1 / HB-754: a present modification key must carry a real
+ * boolean. A wrong-typed truthy value ('false') used to coerce into
+ * the opposite wire action, and an explicit undefined used to count
+ * as present and apply the falsy action; both are refused here.
+ */
+const requireBoolean = (value, field) => {
+    if (typeof value !== 'boolean') {
+        throw new errors_js_1.KernelError('service/invalid-request', `chatModify ${field} must be a boolean when present`, {});
+    }
+    return value;
+};
 /** One favorites patch carries at most this many chat entries. */
 const MAX_FAVORITES_PER_PATCH = 256;
 class ChatsService {
@@ -42,42 +57,46 @@ class ChatsService {
         // fixed order. Returning after the first key would silently drop
         // the rest while the call resolves as a full success.
         let applied = false;
-        if ('archive' in mod) {
+        if (mod.archive !== undefined) {
+            const archive = requireBoolean(mod.archive, 'archive');
             await this.apply({
                 collection: 'regular_low',
                 index: ['archive', jid],
                 apiVersion: 3,
                 operation: 'SET',
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.archive,
-                actionInner: (0, appstate_js_1.boolAction)(!!mod.archive)
+                actionInner: (0, appstate_js_1.boolAction)(archive)
             });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, archived: !!mod.archive }] });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, archived: archive }] });
             applied = true;
         }
-        if ('pin' in mod) {
+        if (mod.pin !== undefined) {
+            const pin = requireBoolean(mod.pin, 'pin');
             await this.apply({
                 collection: 'regular_low',
                 index: ['pin_v1', jid],
                 apiVersion: 5,
                 operation: 'SET',
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.pin,
-                actionInner: (0, appstate_js_1.boolAction)(!!mod.pin)
+                actionInner: (0, appstate_js_1.boolAction)(pin)
             });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: !!mod.pin }] });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: pin }] });
             applied = true;
         }
-        if ('mute' in mod) {
-            // HB-707 (+ add. 1) / HB-673: mute is null (unmute) or a
-            // positive safe-integer end timestamp. Anything else —
+        if (mod.mute !== undefined) {
+            // HB-707 (+ add. 1, add. 2) / HB-673: mute is null (unmute)
+            // or a positive safe-integer end timestamp. Anything else —
             // 0, NaN, non-finite, fractional, or a wrong-typed truthy
             // value the proto writer would silently coerce — used to
             // encode as mute-ON with no end while the event reported
-            // the raw value; refuse it at the boundary instead.
+            // the raw value; refuse it at the boundary instead. An
+            // explicit undefined never reaches here (the gate above),
+            // so it can no longer masquerade as an unmute.
             const mute = mod.mute;
-            if (mute !== null && mute !== undefined && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
+            if (mute !== null && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds', {});
             }
-            const writer = new proto_js_1.ProtoWriter().boolField(1, mute !== null && mute !== undefined);
+            const writer = new proto_js_1.ProtoWriter().boolField(1, mute !== null);
             if (mute) {
                 writer.varintField(2, mute);
             }
@@ -92,19 +111,20 @@ class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mute ?? null }] });
             applied = true;
         }
-        if ('markRead' in mod) {
+        if (mod.markRead !== undefined) {
+            const markRead = requireBoolean(mod.markRead, 'markRead');
             await this.apply({
                 collection: 'regular_low',
                 index: ['markChatAsRead', jid],
                 apiVersion: 3,
                 operation: 'SET',
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.markRead,
-                actionInner: (0, appstate_js_1.boolAction)(!!mod.markRead)
+                actionInner: (0, appstate_js_1.boolAction)(markRead)
             });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, markRead: !!mod.markRead }] });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, markRead }] });
             applied = true;
         }
-        if ('delete' in mod && mod.delete) {
+        if (mod.delete !== undefined && requireBoolean(mod.delete, 'delete')) {
             await this.apply({
                 collection: 'regular_high',
                 index: ['deleteChat', jid, '1'],
@@ -118,7 +138,7 @@ class ChatsService {
             this.bus?.emit('chats.delete', { ids: [jid] });
             applied = true;
         }
-        if ('clear' in mod && mod.clear) {
+        if (mod.clear !== undefined && requireBoolean(mod.clear, 'clear')) {
             await this.apply({
                 collection: 'regular_high',
                 index: ['clearChat', jid, '1', '0'],
@@ -130,14 +150,29 @@ class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, cleared: true }] });
             applied = true;
         }
-        if ('star' in mod && mod.star) {
+        if (mod.star !== undefined) {
+            // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
+            // validated at the boundary — a malformed payload used to
+            // send a patch whose index carried a null / non-string /
+            // empty message id, a missing `starred` silently encoded
+            // as an unstar, and a wrong-typed truthy `fromMe` claimed
+            // the message was sent by the account owner.
+            const star = mod.star;
+            if (typeof star !== 'object' || star === null) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {});
+            }
+            if (typeof star.messageId !== 'string' || star.messageId.length === 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'chatModify star.messageId must be a non-empty string', {});
+            }
+            const starred = requireBoolean(star.starred, 'star.starred');
+            const fromMe = star.fromMe !== undefined ? requireBoolean(star.fromMe, 'star.fromMe') : false;
             await this.apply({
                 collection: 'regular_low',
-                index: ['star', jid, mod.star.messageId, mod.star.fromMe ? '1' : '0', '0'],
+                index: ['star', jid, star.messageId, fromMe ? '1' : '0', '0'],
                 apiVersion: 2,
                 operation: 'SET',
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.star,
-                actionInner: (0, appstate_js_1.boolAction)(mod.star.starred)
+                actionInner: (0, appstate_js_1.boolAction)(starred)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid }] });
             applied = true;
@@ -206,6 +241,19 @@ class ChatsService {
             });
             this.bus?.emit('chats.update', { chats: batch.map((id) => ({ id })) });
         }
+    }
+    /**
+     * D-1698-B / D-1704-J: build the recorded direct-chat theme
+     * content (a protocol message of type CHAT_THEME_SETTING carrying
+     * the theme setting) for a host to send through the messages
+     * service. The input is validated by running it through the one
+     * shared content builder, so a malformed theme fails here with
+     * the builder's structured error, not at send time.
+     */
+    buildDirectChatThemeContent(input) {
+        const content = { chatTheme: input };
+        (0, message_proto_js_1.buildMessageProto)(content);
+        return content;
     }
     // ---- direct-chat theme (unsupported: see the file header) ---------------
     async setDirectChatWallpaper(jid, imageBytes) {

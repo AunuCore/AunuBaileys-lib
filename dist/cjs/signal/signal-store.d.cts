@@ -95,6 +95,21 @@ export interface SignalStore {
      */
     loadPreKeyHighWater?(): Promise<number | undefined>;
     savePreKeyHighWater?(mark: number): Promise<void>;
+    /**
+     * Optional durable slot for retired group sender-key ids
+     * (HB-695 addendum 2): the key ids a (group, sender) chain has
+     * already rotated away from, keyed by the provider's sender-key
+     * state key. The provider rejects a later distribution carrying
+     * a retired id as a stale backlog copy; keeping that list only
+     * in provider memory means a restart forgets it, accepts the
+     * stale chain, and then retires the LIVE id in its place — a
+     * self-sealing wedge. A store that persists this slot keeps the
+     * protection across provider restarts; a store that omits it
+     * gets the in-memory list only. The provider bounds the list to
+     * the last few ids per state key before saving.
+     */
+    loadRetiredSenderKeyIds?(stateKey: string): Promise<number[] | undefined>;
+    saveRetiredSenderKeyIds?(stateKey: string, keyIds: number[]): Promise<void>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
 }

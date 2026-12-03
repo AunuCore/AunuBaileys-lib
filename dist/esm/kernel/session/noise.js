@@ -116,6 +116,11 @@ export class FrameReassembler {
     expiredError;
     disposed = false;
     constructor(options = {}) {
+        if (!options || typeof options !== 'object') {
+            // The `= {}` default only covers undefined; a null options
+            // object from a JS host is a structured failure (S-1850).
+            throw new SessionError('bad-frame-options', 'FrameReassembler options must be an object');
+        }
         this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs);
         this.onPartialFrameTimeout = options.onPartialFrameTimeout;
     }
@@ -358,6 +363,14 @@ export class TransportCipher {
     constructor(sendKey, recvKey, initialCounters = {}) {
         this.sendKey = sendKey;
         this.recvKey = recvKey;
+        // The `= {}` default only covers undefined: a null (or
+        // otherwise non-object) counters value from a JS host would
+        // dereference into a raw TypeError here (sweep fix, session).
+        if (!initialCounters || typeof initialCounters !== 'object') {
+            throw new SessionError('bad-counter', 'transport initial counters must be an object when supplied', {
+                received: initialCounters === null ? 'null' : typeof initialCounters
+            });
+        }
         this.sendCounter = requireCounterStart(initialCounters.send ?? 0, 'send');
         this.recvCounter = requireCounterStart(initialCounters.receive ?? 0, 'receive');
     }
@@ -473,6 +486,11 @@ export class NoiseInitiator {
     stage = 'start';
     constructor(options) {
         this.options = options;
+        if (!options || typeof options !== 'object') {
+            // A null options object from a JS host is a structured
+            // failure, not a raw TypeError (S-1850).
+            throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload');
+        }
         this.ephemeral = options.ephemeral ?? generateX25519KeyPair();
         this.core = new NoiseCore(options.prologue);
         this.core.authenticate(this.ephemeral.publicKey);
@@ -556,6 +574,11 @@ export class NoiseResponder {
     stage = 'start';
     constructor(options) {
         this.options = options;
+        if (!options || typeof options !== 'object') {
+            // A null options object from a JS host is a structured
+            // failure, not a raw TypeError (S-1850).
+            throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain');
+        }
         this.ephemeral = options.ephemeral ?? generateX25519KeyPair();
         this.core = new NoiseCore(options.prologue);
     }

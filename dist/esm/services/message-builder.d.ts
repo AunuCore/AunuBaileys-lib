@@ -13,6 +13,8 @@ export declare const MAX_CAROUSEL_CARDS = 32;
 export interface BuilderSender {
     send: (chatJid: string, content: ContentInput, options?: {
         messageSecret?: Uint8Array;
+        legacyInteractive?: boolean;
+        mentionFormat?: 'pn' | 'lid' | 'keep';
     }) => Promise<unknown>;
 }
 export interface BuiltBuilderMessage {

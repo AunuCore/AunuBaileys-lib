@@ -26,6 +26,7 @@
 import { KernelError } from '../kernel/errors.js'
 import type { DownloadRequest, MediaType } from './media.js'
 import type { StoredMessage } from './messages.js'
+import { parseMessageProto, unwrapMessageRecord } from './message-proto.js'
 import type { ImageInput, VideoInput, ViewOnceVersion } from './message-proto.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
@@ -91,15 +92,93 @@ const isMarkedViewOnce = (message: StoredMessage, found: ViewOnceMedia): boolean
 	return found.media.viewOnce === true
 }
 
+export interface ViewOnceDownloaderOptions {
+	/** Recent-message store used as the credential-recovery source (D-1709-A). A default store is owned when none is injected. */
+	recentMessages?: RecentMessageStore
+	/**
+	 * Re-fetch port for the sufficiency gate (D-1715-A): when a
+	 * stored message is not sufficient, it is looked up again
+	 * through this port before the recent store is consulted.
+	 */
+	getMessage?: (key: { chatId: string; id: string }) => Promise<StoredMessage | undefined> | StoredMessage | undefined
+}
+
 /**
  * Downloads view-once media through an injected media port. One
  * instance, no module-level state.
  */
 export class ViewOnceDownloader {
-	constructor(private readonly download: ViewOnceDownloadPort) {
+	/** The recent-message store this downloader recovers credentials from (D-1709-A); owned by the instance. */
+	readonly recentMessages: RecentMessageStore
+	private readonly getMessage: ViewOnceDownloaderOptions['getMessage']
+
+	constructor(
+		private readonly download: ViewOnceDownloadPort,
+		options: ViewOnceDownloaderOptions = {}
+	) {
 		if (typeof download !== 'function') {
 			fail('view-once-invalid-options', 'ViewOnceDownloader requires a download port function')
 		}
+
+		if (options === null || typeof options !== 'object') {
+			fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied')
+		}
+
+		if (options.recentMessages !== undefined && !(options.recentMessages instanceof RecentMessageStore)) {
+			fail('view-once-invalid-options', 'ViewOnceDownloader recentMessages must be a RecentMessageStore when supplied')
+		}
+
+		if (options.getMessage !== undefined && typeof options.getMessage !== 'function') {
+			fail('view-once-invalid-options', 'ViewOnceDownloader getMessage must be a function when supplied')
+		}
+
+		this.recentMessages = options.recentMessages ?? new RecentMessageStore()
+		this.getMessage = options.getMessage
+	}
+
+	/**
+	 * Placeholder-resend recovery hook (D-1709-A addendum): a
+	 * message recovered from a placeholder resend is remembered
+	 * into the recent store, so a later download can recover its
+	 * credentials from there. A recovered message still wrapped in
+	 * a deviceSentMessage envelope is unwrapped first, at the
+	 * record level, exactly as the message parser unwraps it.
+	 * Returns how many messages were remembered.
+	 */
+	onPlaceholderResend(recovered: StoredMessage | readonly StoredMessage[]): number {
+		const list = Array.isArray(recovered) ? recovered : [recovered]
+		let remembered = 0
+		for (const message of list) {
+			let candidate = message
+			if (isRecord(message) && isRecord(message.content) && 'deviceSentMessage' in message.content) {
+				const unwrapped = unwrapMessageRecord(message.content)
+				if (unwrapped.envelopes.includes('deviceSentMessage')) {
+					candidate = { ...message, content: unwrapped.record as StoredMessage['content'] }
+				}
+			}
+
+			this.recentMessages.remember(candidate)
+			remembered += 1
+		}
+
+		return remembered
+	}
+
+	/**
+	 * Download view-once media recovered from raw message-proto
+	 * bytes (D-1709-A): the recovered message is remembered into
+	 * the recent store and then downloaded through the normal
+	 * path. Bytes that recover no view-once media fail with
+	 * 'runtime/view-once-no-media'.
+	 */
+	async downloadViewOnceFromRaw(rawBytes: unknown, base: RawMessageBase): Promise<ViewOnceDownloadResult> {
+		const recovered = extractViewOnceFromRawMessage(rawBytes, base)
+		if (recovered === undefined) {
+			fail('view-once-no-media', 'the raw bytes carry no view-once media to download')
+		}
+
+		this.recentMessages.remember(recovered as StoredMessage)
+		return this.downloadViewOnce(recovered as StoredMessage)
 	}
 
 	/**
@@ -114,15 +193,67 @@ export class ViewOnceDownloader {
 			fail('view-once-invalid-input', 'downloadViewOnce requires a stored message')
 		}
 
-		const direct = mediaOf(message)
-		if (direct !== undefined && isMarkedViewOnce(message, direct)) {
-			return this.downloadMedia(message, direct)
+		// The quoted message is validated up front with the same
+		// guard as the message itself (HB-632 addendum 2): it used
+		// to be checked only for `!== undefined`, so a host passing
+		// `quoted: null` — the shape a failed store lookup commonly
+		// returns — fell through to mediaOf(quoted), whose first
+		// dereference of null.content threw a raw TypeError with no
+		// code out of this public API. Any other wrong-typed quoted
+		// value (a primitive, an array, a record without a content
+		// object) is refused the same structured way, before the
+		// direct message's early return can hide it.
+		if (
+			quoted !== undefined &&
+			(!quoted || typeof quoted !== 'object' || Array.isArray(quoted) || !quoted.content || typeof quoted.content !== 'object')
+		) {
+			fail('view-once-invalid-input', 'downloadViewOnce requires the quoted message, when supplied, to be a stored message')
 		}
 
+		// Every message this surface sees is remembered into the
+		// recent store (D-1709-A): it is the credential-recovery
+		// source when a later copy of the same message arrives
+		// with its key already gone.
+		this.rememberIfUseful(message)
 		if (quoted !== undefined) {
-			const quotedMedia = mediaOf(quoted)
-			if (quotedMedia !== undefined && isMarkedViewOnce(quoted, quotedMedia)) {
-				return this.downloadMedia(quoted, quotedMedia)
+			this.rememberIfUseful(quoted)
+		}
+
+		// Sufficiency gate (D-1715-A): a stored message that is a
+		// placeholder stub or carries media without usable
+		// credentials is not hydrated as if whole — it is re-fetched
+		// through the getMessage port when one is wired, and the
+		// recent store is the fallback after that.
+		const resolvedMessage = await this.resolveSufficient(message)
+		const resolvedQuoted = quoted !== undefined ? await this.resolveSufficient(quoted) : undefined
+
+		const direct = mediaOf(resolvedMessage)
+		if (direct !== undefined && isMarkedViewOnce(resolvedMessage, direct)) {
+			return this.downloadMedia(resolvedMessage, direct)
+		}
+
+		if (resolvedQuoted !== undefined) {
+			const quotedMedia = mediaOf(resolvedQuoted)
+			if (quotedMedia !== undefined && isMarkedViewOnce(resolvedQuoted, quotedMedia)) {
+				return this.downloadMedia(resolvedQuoted, quotedMedia)
+			}
+		}
+
+		// Fallback `direct || fromRecent` (D-1715-A): when neither
+		// the direct nor the quoted copy yields view-once media, a
+		// remembered copy of either — recovered earlier with its
+		// credentials intact — is tried before giving up.
+		for (const candidate of [resolvedMessage, resolvedQuoted]) {
+			if (candidate === undefined) {
+				continue
+			}
+
+			const recent = this.recentCopy(candidate)
+			if (recent !== undefined && recent !== candidate) {
+				const recentMedia = mediaOf(recent)
+				if (recentMedia !== undefined && isMarkedViewOnce(recent, recentMedia)) {
+					return this.downloadMedia(recent, recentMedia)
+				}
 			}
 		}
 
@@ -133,13 +264,13 @@ export class ViewOnceDownloader {
 		// quoted message, when supplied) with media present and
 		// NOTHING marked earns not-view-once.
 		const marked =
-			isEnvelopeMarkedViewOnce(message) || (quoted !== undefined && isEnvelopeMarkedViewOnce(quoted))
+			isEnvelopeMarkedViewOnce(resolvedMessage) || (resolvedQuoted !== undefined && isEnvelopeMarkedViewOnce(resolvedQuoted))
 		if (
 			!marked &&
 			(direct !== undefined ||
-				(quoted !== undefined && mediaOf(quoted) !== undefined) ||
-				hasMediaSlot(message) ||
-				(quoted !== undefined && hasMediaSlot(quoted)))
+				(resolvedQuoted !== undefined && mediaOf(resolvedQuoted) !== undefined) ||
+				hasMediaSlot(resolvedMessage) ||
+				(resolvedQuoted !== undefined && hasMediaSlot(resolvedQuoted)))
 		) {
 			fail('not-view-once', 'the message (and its quoted message, when supplied) is not marked view-once')
 		}
@@ -147,8 +278,62 @@ export class ViewOnceDownloader {
 		return fail('view-once-no-media', 'the message carries no image or video media to download')
 	}
 
+	/** Remember a message unless a remembered copy already carries usable credentials this copy lacks. */
+	private rememberIfUseful(message: StoredMessage): void {
+		const existing = this.recentMessages.get(message.chatId, message.id)
+		if (existing !== undefined && hasUsableMediaCredentials(existing) && !hasUsableMediaCredentials(message)) {
+			return
+		}
+
+		this.recentMessages.remember(message)
+	}
+
+	/** The remembered copy of a message, when the store holds one. */
+	private recentCopy(message: StoredMessage): StoredMessage | undefined {
+		if (typeof message.chatId !== 'string' || typeof message.id !== 'string') {
+			return undefined
+		}
+
+		return this.recentMessages.get(message.chatId, message.id)
+	}
+
+	/**
+	 * Apply the sufficiency gate (D-1715-A) to one stored message:
+	 * sufficient messages pass through untouched; an insufficient
+	 * one is re-fetched through the getMessage port when wired,
+	 * and the re-fetched copy wins only when it is itself a valid
+	 * stored message.
+	 */
+	private async resolveSufficient(message: StoredMessage): Promise<StoredMessage> {
+		if (this.getMessage === undefined || isSufficientStoredMessage(message)) {
+			return message
+		}
+
+		const refetched = await this.getMessage({ chatId: message.chatId, id: message.id })
+		if (isRecord(refetched) && isRecord(refetched.content)) {
+			this.rememberIfUseful(refetched)
+			return refetched
+		}
+
+		return message
+	}
+
 	private async downloadMedia(message: StoredMessage, found: ViewOnceMedia): Promise<ViewOnceDownloadResult> {
-		const media = found.media
+		let media = found.media
+		if (!(media.mediaKey instanceof Uint8Array) || media.mediaKey.length === 0) {
+			// Credential recovery (D-1709-A): before declaring the
+			// key gone, consult the recent store — a remembered copy
+			// of this same message may still carry the credentials
+			// this copy lost.
+			const recent = this.recentCopy(message)
+			if (recent !== undefined && recent !== message && hasUsableMediaCredentials(recent)) {
+				const recovered = mediaOf(recent)
+				if (recovered !== undefined && recovered.kind === found.kind) {
+					media = recovered.media
+				}
+			}
+		}
+
 		if (!(media.mediaKey instanceof Uint8Array) || media.mediaKey.length === 0) {
 			// The recorded clear error: the media key is gone, so the
 			// media can never be decrypted — say so, do not guess.
@@ -186,6 +371,228 @@ export class ViewOnceDownloader {
 
 		return result
 	}
+}
+
+/**
+ * True when a stored message's media slot carries credentials a
+ * download can actually use: a non-empty media key plus a url or
+ * directPath locator (D-1709-A's recorded usability predicate).
+ * Malformed shapes are simply not usable — this is a predicate,
+ * not a validator, so it never throws.
+ */
+export const hasUsableMediaCredentials = (message: unknown): boolean => {
+	if (!isRecord(message) || !isRecord(message.content)) {
+		return false
+	}
+
+	const found = mediaOf(message as unknown as StoredMessage)
+	if (found === undefined) {
+		return false
+	}
+
+	const media = found.media
+	return (
+		media.mediaKey instanceof Uint8Array &&
+		media.mediaKey.length > 0 &&
+		(typeof media.url === 'string' || typeof media.directPath === 'string')
+	)
+}
+
+/**
+ * The sufficiency gate for a stored-message lookup (D-1715-A): a
+ * cached message is NOT sufficient when it is a placeholder stub
+ * (its content carries no payload at all) or when it carries a
+ * media slot whose credentials cannot be used — such a message
+ * must be re-fetched rather than hydrated as if it were whole.
+ * Messages with real non-media content, and media messages with
+ * usable credentials, are sufficient. Never throws.
+ */
+export const isSufficientStoredMessage = (message: unknown): boolean => {
+	if (!isRecord(message) || !isRecord(message.content)) {
+		return false
+	}
+
+	if (Object.keys(message.content).length === 0) {
+		return false
+	}
+
+	if (hasMediaSlot(message as unknown as StoredMessage)) {
+		return hasUsableMediaCredentials(message)
+	}
+
+	return true
+}
+
+export interface RecentMessageStoreOptions {
+	/** Maximum remembered messages; oldest are evicted first. Defaults to 3000 (D-1709-A). */
+	capacity?: number
+	/** How long a remembered message stays recoverable, in ms. Defaults to 24 hours (D-1709-A). */
+	ttlMs?: number
+	now?: () => number
+}
+
+const DEFAULT_RECENT_CAPACITY = 3000
+const DEFAULT_RECENT_TTL_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Recent-message LRU store (D-1709-A): the credential-recovery
+ * source for view-once downloads. Bounded by capacity with
+ * least-recently-used eviction and a per-entry TTL, both checked
+ * lazily on access — the store owns no timers or listeners, and
+ * `dispose()` empties it (invariant A). One instance, no
+ * module-level state.
+ */
+export class RecentMessageStore {
+	private readonly entries = new Map<string, { message: StoredMessage; storedAt: number }>()
+	private readonly capacity: number
+	private readonly ttlMs: number
+	private readonly now: () => number
+
+	constructor(options: RecentMessageStoreOptions = {}) {
+		if (options === null || typeof options !== 'object') {
+			fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied')
+		}
+
+		const capacity = options.capacity ?? DEFAULT_RECENT_CAPACITY
+		if (!Number.isInteger(capacity) || capacity <= 0) {
+			fail('recent-store-invalid-options', 'RecentMessageStore capacity must be a positive integer', { capacity })
+		}
+
+		const ttlMs = options.ttlMs ?? DEFAULT_RECENT_TTL_MS
+		if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+			fail('recent-store-invalid-options', 'RecentMessageStore ttlMs must be a positive finite number of milliseconds', { ttlMs })
+		}
+
+		if (options.now !== undefined && typeof options.now !== 'function') {
+			fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied')
+		}
+
+		this.capacity = capacity
+		this.ttlMs = ttlMs
+		this.now = options.now ?? Date.now
+	}
+
+	/** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
+	remember(message: StoredMessage): void {
+		if (
+			!isRecord(message) ||
+			typeof message.id !== 'string' ||
+			message.id.length === 0 ||
+			typeof message.chatId !== 'string' ||
+			message.chatId.length === 0 ||
+			!isRecord(message.content)
+		) {
+			fail('recent-store-invalid-message', 'RecentMessageStore.remember requires a stored message with id, chatId and content')
+		}
+
+		const key = RecentMessageStore.keyOf(message.chatId, message.id)
+		this.entries.delete(key)
+		this.entries.set(key, { message, storedAt: this.now() })
+		this.prune()
+	}
+
+	/** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */
+	get(chatId: string, id: string): StoredMessage | undefined {
+		const key = RecentMessageStore.keyOf(chatId, id)
+		const entry = this.entries.get(key)
+		if (entry === undefined) {
+			return undefined
+		}
+
+		if (this.now() - entry.storedAt > this.ttlMs) {
+			this.entries.delete(key)
+			return undefined
+		}
+
+		this.entries.delete(key)
+		this.entries.set(key, entry)
+		return entry.message
+	}
+
+	get size(): number {
+		return this.entries.size
+	}
+
+	clear(): void {
+		this.entries.clear()
+	}
+
+	dispose(): void {
+		this.clear()
+	}
+
+	private prune(): void {
+		const now = this.now()
+		for (const [key, entry] of this.entries) {
+			if (now - entry.storedAt > this.ttlMs) {
+				this.entries.delete(key)
+			}
+		}
+
+		while (this.entries.size > this.capacity) {
+			const oldest = this.entries.keys().next()
+			if (oldest.done) {
+				break
+			}
+
+			this.entries.delete(oldest.value)
+		}
+	}
+
+	private static keyOf(chatId: string, id: string): string {
+		return `${chatId}\n${id}`
+	}
+}
+
+/** Identity fields a raw-bytes recovery needs from the caller, since the stanza bytes do not carry them in this layer. */
+export interface RawMessageBase {
+	id: string
+	chatId: string
+	from: string
+	fromMe: boolean
+	timestamp: number
+}
+
+/**
+ * Recover a view-once message from raw message-proto bytes
+ * (D-1709-A): the bytes are decoded with this tree's own message
+ * parser — which already unwraps the view-once and
+ * deviceSentMessage envelopes — and a stored message is rebuilt
+ * when the decoded content is view-once media. Bytes that do not
+ * decode, or decode to something that is not view-once media,
+ * recover nothing and yield undefined.
+ */
+export const extractViewOnceFromRawMessage = (rawBytes: unknown, base: RawMessageBase): StoredMessage | undefined => {
+	if (!(rawBytes instanceof Uint8Array) || rawBytes.length === 0) {
+		return undefined
+	}
+
+	if (!isRecord(base) || typeof base.id !== 'string' || typeof base.chatId !== 'string') {
+		return undefined
+	}
+
+	let parsed: ReturnType<typeof parseMessageProto>
+	try {
+		parsed = parseMessageProto(rawBytes)
+	} catch {
+		return undefined
+	}
+
+	const recovered: StoredMessage = {
+		id: base.id,
+		chatId: base.chatId,
+		from: typeof base.from === 'string' ? base.from : '',
+		fromMe: base.fromMe === true,
+		timestamp: typeof base.timestamp === 'number' && Number.isFinite(base.timestamp) ? base.timestamp : 0,
+		content: parsed.content,
+		...(parsed.viewOnce !== undefined ? { viewOnce: parsed.viewOnce } : {})
+	}
+	const found = mediaOf(recovered)
+	if (found === undefined || !isMarkedViewOnce(recovered, found)) {
+		return undefined
+	}
+
+	return recovered
 }
 
 /** Recorded one-call surface: download a view-once message's media through a download port. */

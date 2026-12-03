@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto'
 import { TypedBus } from '../bus/bus.js'
 import { IdentityMap } from '../identity/identity.js'
 import { decodeNode, encodeNode, type BinaryNode } from '../kernel/codec/index.js'
-import { ConfigError, KernelError, SessionError } from '../kernel/errors.js'
+import { ConfigError, KernelError, SessionError, TransportError } from '../kernel/errors.js'
 import {
 	MemoryCredsStore,
 	normalizeCredentials,
@@ -185,6 +185,7 @@ export interface ClientOptions {
 	credsStore?: CredsStore
 	/** Seed credentials; when present they win over the store contents. Normalized through the single boundary. */
 	initialCreds?: RawCredentials
+	/** Signal provider override. A host-supplied provider must be seeded from the same credentials the client loads (identity + registrationId), or its pre-key bundles will diverge from the identity the ClientHello advertises (HB-733); the DEFAULT provider is seeded from the loaded creds by the client itself. */
 	signalProvider?: SignalProvider
 	transportFactory?: (url: string) => Transport
 	routingInfo?: Uint8Array
@@ -317,6 +318,8 @@ const MAX_QUERY_TIMEOUT_MS = 120_000
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000
 const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000
 const EARLY_FRAME_LIMIT = 64
+/** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
+const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024
 /** Server JID the pre-key iq namespace is addressed to (wire fact, same value the codec token table carries). */
 const SERVER_JID = 's.whatsapp.net'
 const DEFAULT_KEEP_ALIVE_MS = 25_000
@@ -479,6 +482,7 @@ class ClientFacade implements Client, SessionPort {
 	private cipher: TransportCipher | undefined
 	private reassembler = this.createReassembler()
 	private earlyFrames: Uint8Array[] = []
+	private earlyFramesBytes = 0
 	private frameWaiter: { resolve: (frame: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | undefined
 	private currentCreds: Credentials | undefined
 	private credsLoaded = false
@@ -518,6 +522,12 @@ class ClientFacade implements Client, SessionPort {
 	// close event that never arrives cannot poison the next transport.
 	private failureClose = false
 	private connectInFlight: Promise<void> | undefined
+	/** Serializes pairing-window writes so they land in issue order (HB-732); the chain never rejects. */
+	private pairingWindowWriteChain: Promise<void> = Promise.resolve()
+	/** The default signal provider this client created (and may therefore seed from the loaded creds, HB-733); undefined when the host supplied its own provider. */
+	private readonly ownedSignalProvider: EngineSignalProvider | undefined
+	/** True when currentCreds carry a server-issued registration whose store save FAILED in finishPairing (HB-750 addendum): the identity exists only in memory, so a reconnect must persist it before it may promote the session to registered. */
+	private unpersistedRegistration = false
 	/** A signed pre-key rotation minted a new key while the transport was down: the key is stored locally but was never published, so the next replenishment pass must upload even when the server count looks sufficient (HB-705). */
 	private unpublishedSignedRotation = false
 
@@ -529,14 +539,31 @@ class ClientFacade implements Client, SessionPort {
 		this.url = options.url
 		this.credsStore = options.credsStore ?? new MemoryCredsStore()
 		this.initialCreds = options.initialCreds
-		this.signal = options.signalProvider ?? new EngineSignalProvider()
+		if (options.signalProvider) {
+			this.signal = options.signalProvider
+			this.ownedSignalProvider = undefined
+		} else {
+			// The default provider is OURS, so the client owns its
+			// identity seeding (HB-733): left unseeded it would
+			// generate its own identity and registrationId, diverging
+			// from the credentials the ClientHello advertises.
+			const provider = new EngineSignalProvider()
+			this.signal = provider
+			this.ownedSignalProvider = provider
+		}
 		this.transportFactory =
 			options.transportFactory ??
 			((url) =>
 				new WsTransport({
 					url,
 					keepAliveMs: this.keepAliveIntervalMs,
-					...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {})
+					...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
+					// The host's partial-frame deadline must reach BOTH
+					// enforcement layers (HB-527 add. 2): without this
+					// pass-through the transport's stall timer kept its
+					// own 30 s default and silently capped any larger
+					// configured deadline at 30 s.
+					...(this.partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs: this.partialFrameTimeoutMs } : {})
 				}))
 		this.routingInfo = options.routingInfo
 		this.payloadOptions = options.payloadOptions ?? {}
@@ -691,6 +718,10 @@ class ClientFacade implements Client, SessionPort {
 	query(node: BinaryNode, timeoutMs: number = DEFAULT_QUERY_TIMEOUT_MS): Promise<BinaryNode> {
 		if (!this.isOpen || !this.cipher || !this.transport) {
 			return Promise.reject(new SessionError('not-open', `cannot query while the session is ${this.machine.state}`))
+		}
+
+		if (!node || typeof node !== 'object') {
+			return Promise.reject(new SessionError('bad-query-node', 'query requires a binary node object'))
 		}
 
 		const timeout =
@@ -864,11 +895,23 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.ended = true
+		// HB-734: parked pre-handshake frames are released at end(),
+		// not retained on a client the host may hold indefinitely.
+		this.earlyFrames = []
+		this.earlyFramesBytes = 0
 		// HB-726: no reassembler timer may outlive the client — a
 		// deadline armed on a partial frame would otherwise fire
 		// during/after shutdown and close a transport that is
 		// already gone (or, on a later reuse, a live one).
 		this.reassembler.dispose()
+		// Settle the session's outstanding queries FIRST (HB-731 /
+		// HB-677 add. 2): a pairing-code request in flight is parked
+		// on one of these queries, and the manager dispose below now
+		// awaits that request's rollback — rejecting the queries here
+		// is what lets the rollback run (and land) before end()
+		// returns, instead of after it.
+		this.rejectFrameWaiter(new SessionError('client-closed', 'the client was closed during the handshake'))
+		this.rejectAllPending(new SessionError('client-closed', 'the client was closed with queries still pending'))
 		// A still-pending pairing-code request is cancelled with
 		// snapshot rollback as part of shutdown (recorded semantics:
 		// rollback on expiry, cancel, and end).
@@ -1005,6 +1048,13 @@ class ClientFacade implements Client, SessionPort {
 
 		const normalized = normalizeCredentials(rawCreds)
 		this.currentCreds = normalized
+		// The pending pairing-code state ends BEFORE the save starts
+		// (HB-750 add. 2): its expiry timer must never fire mid-save
+		// and roll the just-issued credentials back to the pre-request
+		// snapshot while this completion is still in flight. A failed
+		// save keeps the retry path below — the machine stays in
+		// validating and completePairing may be called again.
+		this.pairingCodeManager.markPairingCompleted()
 		try {
 			// Snapshot through the store boundary: the store contract is
 			// atomic persistence; the 'creds' event below may only fire
@@ -1013,20 +1063,60 @@ class ClientFacade implements Client, SessionPort {
 			// path (HB-685 add.1): a store that never settles must fail
 			// this completion instead of parking it forever.
 			await this.saveCredsBounded(normalized)
+			this.unpersistedRegistration = false
 		} catch (err) {
 			// Write failed after the server accepted: keep the working
 			// snapshot in memory, stay in validating, and let the caller
 			// retry completePairing — success is never announced early.
+			// The credentials are marked unpersisted (HB-750 addendum):
+			// if the transport drops before the retry, the reconnect
+			// path must persist them before it may promote the session
+			// to registered, or the identity would live only in memory.
 			this.currentCreds = normalized
+			this.unpersistedRegistration = true
 			throw new SessionError('creds-save-failed', `credentials could not be persisted: ${err instanceof Error ? err.message : String(err)}`)
 		}
 
-		if (this.machine.state !== 'validating') {
+		if (this.currentCreds !== normalized) {
+			// A rollback (cancel/expiry on a still-live pending, or a
+			// shutdown restore) replaced the credentials while the save
+			// was in flight: the saved set is no longer the live one,
+			// so announcing it would contradict creds() and the store.
+			throw new SessionError('pairing-cancelled', 'the pairing credentials were rolled back while the completion save was in flight', {
+				state: this.machine.state
+			})
+		}
+
+		if (this.ended || this.machine.state === 'closed' || this.machine.state === 'failed') {
 			// end() (or another lifecycle step) moved the machine while
 			// the store write was in flight: the credentials are saved,
 			// but announcing them or registering on a closed client
 			// would resurrect a session the host already shut down.
 			throw new SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state })
+		}
+
+		if (this.machine.state === 'registered') {
+			// A transport drop mid-save already promoted the session
+			// through the reconnect handshake (HB-750): the client was
+			// never closed, so the completion stands — announce the
+			// credentials and end the pending pairing instead of
+			// throwing a misleading client-closed and leaving the
+			// pending expiry to roll registered credentials back.
+			this.events.emit('creds', { creds: publicCredsView(normalized) })
+			this.pairingCodeManager.markPairingCompleted()
+			this.onRegistered()
+			return
+		}
+
+		if (this.machine.state !== 'validating') {
+			// The transport dropped mid-save and the reconnect is still
+			// in flight (recovering/connecting/handshake): the saved
+			// credentials stand and the pending pairing is over; the
+			// reconnect's post-handshake path performs the promotion
+			// to registered (and onRegistered) when it lands.
+			this.events.emit('creds', { creds: publicCredsView(normalized) })
+			this.pairingCodeManager.markPairingCompleted()
+			return
 		}
 
 		this.events.emit('creds', { creds: publicCredsView(normalized) })
@@ -1364,6 +1454,7 @@ class ClientFacade implements Client, SessionPort {
 			this.reassembler.dispose()
 			this.reassembler = this.createReassembler()
 			this.earlyFrames = []
+			this.earlyFramesBytes = 0
 			this.transportOffs = [
 				transport.onData((data) => this.onTransportData(data)),
 				transport.onClose((info) => this.onTransportClosed(info)),
@@ -1373,7 +1464,18 @@ class ClientFacade implements Client, SessionPort {
 				})
 			]
 
-			await transport.connect()
+			// A host transport whose connect() never settles must not
+			// park connect() forever (HB-771): the default transport
+			// bounds itself, but an injected factory's transport is
+			// raced against the same connect budget here.
+			await this.raceWithBound(
+				transport.connect(),
+				this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+				new TransportError(
+					'connect-timeout',
+					`the transport did not connect within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`
+				)
+			)
 			if (this.ended) {
 				// end() ran while the transport was still connecting: it
 				// already closed and disposed this transport, so the
@@ -1404,6 +1506,21 @@ class ClientFacade implements Client, SessionPort {
 
 			if (this.machine.state === 'handshake') {
 				if (this.currentCreds?.me && !hasProvisionalPairingMarkers(this.currentCreds)) {
+					if (this.unpersistedRegistration) {
+						// HB-750 addendum: these credentials are a
+						// server-issued registration whose finishPairing
+						// save FAILED — they exist only in memory, and
+						// no public API could persist them after a
+						// promotion. Persist BEFORE promoting: a failed
+						// save fails this attempt (and charges it)
+						// instead of registering an identity the next
+						// restart would lose.
+						await this.saveCredsBounded(snapshotCredentials(this.currentCreds))
+						this.unpersistedRegistration = false
+						this.events.emit('creds', { creds: publicCredsView(this.currentCreds) })
+						this.pairingCodeManager.markPairingCompleted()
+					}
+
 					// Spec Bagian 5: handshake finished, prior session
 					// acknowledged — straight to registered. A `me`
 					// carrying provisional pairing-code markers is NOT
@@ -1426,7 +1543,19 @@ class ClientFacade implements Client, SessionPort {
 		} catch (err) {
 			this.cleanupFailedAttempt()
 			let exhausted = false
-			if (this.machine.state === 'connecting' || this.machine.state === 'handshake') {
+			if (
+				!this.ended &&
+				(this.machine.state === 'connecting' || this.machine.state === 'handshake' || this.machine.state === 'registered')
+			) {
+				// The `ended` guard mirrors the pre-attempt branch below
+				// (HB-567 facet 3): a failure caused by end() itself —
+				// its client-closed rejection of the frame waiter — is
+				// a host abort, not a pairing attempt, and must not
+				// spend budget or persist a spent window. The
+				// `registered` arm is HB-721 add. 1: a registered
+				// session's failed reconnect counts against the same
+				// budget, so its loop can reach `failed` (and the
+				// resetPairing() escape) instead of retrying forever.
 				try {
 					// transition() drives the machine on to failed itself
 					// when this failure spends the attempt budget.
@@ -1502,6 +1631,7 @@ class ClientFacade implements Client, SessionPort {
 		if (this.initialCreds) {
 			this.currentCreds = normalizeCredentials(this.initialCreds)
 			await this.restorePairingWindow()
+			await this.seedSignalIdentityFromCreds(this.currentCreds)
 			this.credsLoaded = true
 			return
 		}
@@ -1514,6 +1644,7 @@ class ClientFacade implements Client, SessionPort {
 			// a misattributed handshake failure later.
 			this.currentCreds = normalizeLoadedCreds(stored)
 			await this.restorePairingWindow()
+			await this.seedSignalIdentityFromCreds(this.currentCreds)
 			this.credsLoaded = true
 			return
 		}
@@ -1526,7 +1657,35 @@ class ClientFacade implements Client, SessionPort {
 			registrationId: Math.floor(Math.random() * 16384)
 		})
 		await this.restorePairingWindow()
+		await this.seedSignalIdentityFromCreds(this.currentCreds)
 		this.credsLoaded = true
+	}
+
+	/**
+	 * Seed the default signal provider's identity from the loaded
+	 * credentials (HB-733): the ClientHello's eIdent is
+	 * creds.identityKey, so the provider that builds pre-key bundles
+	 * must hold the SAME identity and registrationId — the migration
+	 * path already derives them from the creds, and the native path
+	 * must not diverge from its own contrast. Host-supplied providers
+	 * are the host's to seed; only the provider this client created
+	 * is seeded here. Representation translation at the boundary:
+	 * creds hold the identity public key as 32 raw bytes, the signal
+	 * store holds the 33-byte 0x05-prefixed form.
+	 */
+	private async seedSignalIdentityFromCreds(creds: Credentials): Promise<void> {
+		const provider = this.ownedSignalProvider
+		if (!provider) {
+			return
+		}
+
+		const publicKey = new Uint8Array(33)
+		publicKey[0] = 0x05
+		publicKey.set(creds.identityKey.publicKey, 1)
+		await provider.seedIdentity({
+			identity: { publicKey, privateKey: new Uint8Array(creds.identityKey.privateKey) },
+			registrationId: creds.registrationId
+		})
 	}
 
 	/**
@@ -1583,6 +1742,32 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	/**
+	 * Race one host-port promise against a bound (HB-748 / HB-767 /
+	 * HB-771): an injected port that never settles — version fetch,
+	 * signal provider, transport connect — must fail its caller with a
+	 * structured error instead of parking it forever. The timer is
+	 * owned here and always cleared; the losing promise keeps the
+	 * race's handlers, so a late settlement can never surface as an
+	 * orphan rejection.
+	 */
+	private async raceWithBound<T>(promise: Promise<T>, timeoutMs: number, error: Error): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				promise,
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => reject(error), timeoutMs)
+					timer.unref?.()
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
+	}
+
+	/**
 	 * Race one credential-store read against the configured load
 	 * timeout (HB-685): a host store that never settles (locked file,
 	 * wedged network store) must fail the connect attempt with a
@@ -1625,32 +1810,29 @@ class ClientFacade implements Client, SessionPort {
 	 */
 	private persistPairingWindow(): void {
 		const store = this.credsStore as CredsStore & Partial<PairingWindowStore>
-		if (typeof store.savePairingWindow !== 'function') {
+		const savePairingWindow = store.savePairingWindow
+		if (typeof savePairingWindow !== 'function') {
 			return
 		}
 
 		const snapshot = this.machine.snapshotAttemptWindow()
-		let write: Promise<void>
-		try {
-			write = store.savePairingWindow(snapshot)
-		} catch {
-			// A store whose savePairingWindow throws SYNCHRONOUSLY must
-			// degrade exactly like an async rejection (HB-701): the
-			// .catch() below only sees rejections, so without this
-			// guard the raw throw escaped transition() after the
-			// machine had already dispatched — breaking completePairing,
-			// resetPairing and the post-handshake path while their
-			// state changes stood.
-			return
-		}
-
-		if (!write || typeof write.catch !== 'function') {
-			return
-		}
-
-		void write.catch(() => {
-			// A store that cannot persist the window degrades the budget
-			// to in-memory for this process; the transition stands.
+		// Serialize the writes on one per-client chain (HB-732): two
+		// transitions in quick succession issue window writes in
+		// machine order, but an async store without its own
+		// serialization could LAND them out of order — the stale
+		// write then refunds pairing attempts (or cancels a reset)
+		// after a restart. Chaining means write N+1 does not start
+		// until write N has settled. The chain itself never rejects:
+		// a failed write degrades the budget to in-memory for this
+		// process and the transition stands — and a store whose
+		// savePairingWindow throws SYNCHRONOUSLY degrades exactly
+		// like an async rejection (HB-701), because the call now
+		// happens inside the chain's callback, never inside
+		// transition() itself.
+		const write = this.pairingWindowWriteChain.then(() => savePairingWindow.call(store, snapshot))
+		this.pairingWindowWriteChain = write.catch(() => {
+			// See the note above: window persistence must never break
+			// a pairing transition, and no promise is left orphaned.
 		})
 	}
 
@@ -1725,20 +1907,46 @@ class ClientFacade implements Client, SessionPort {
 	 * resolution entirely. Resolution is cached per client instance
 	 * and can never throw: the resolver degrades to the bundled floor.
 	 */
-	private resolvePayloadOptions(): Promise<ClientPayloadOptions> {
+	private async resolvePayloadOptions(): Promise<ClientPayloadOptions> {
 		if (this.payloadOptions.appVersion !== undefined) {
-			return Promise.resolve(this.payloadOptions)
+			return this.payloadOptions
 		}
 
-		this.versionResolution ??= this.versionResolver.resolve().then((version) => ({
+		const memo = (this.versionResolution ??= this.versionResolver.resolve().then((version) => ({
 			...this.payloadOptions,
 			appVersion: {
 				primary: version[0] ?? BUNDLED_WA_VERSION[0] ?? 0,
 				secondary: version[1] ?? BUNDLED_WA_VERSION[1] ?? 0,
 				tertiary: version[2] ?? BUNDLED_WA_VERSION[2] ?? 0
 			}
-		}))
-		return this.versionResolution
+		})))
+		try {
+			// A host fetchLatestVersion that never settles must not
+			// park the handshake forever (HB-748): the resolution races
+			// the credential-store budget, and a timeout degrades to
+			// the bundled floor exactly like a failed fetch — the
+			// documented "resolution can never fail the connect"
+			// contract. The memo is dropped so the next attempt
+			// re-resolves instead of re-joining the wedged promise.
+			return await this.raceWithBound(
+				memo,
+				this.credsLoadTimeoutMs,
+				new SessionError('version-resolve-timeout', `resolving the latest wire version did not settle within ${this.credsLoadTimeoutMs}ms`)
+			)
+		} catch {
+			if (this.versionResolution === memo) {
+				this.versionResolution = undefined
+			}
+
+			return {
+				...this.payloadOptions,
+				appVersion: {
+					primary: BUNDLED_WA_VERSION[0] ?? 0,
+					secondary: BUNDLED_WA_VERSION[1] ?? 0,
+					tertiary: BUNDLED_WA_VERSION[2] ?? 0
+				}
+			}
+		}
 	}
 
 	private async runHandshake(transport: Transport): Promise<void> {
@@ -1754,7 +1962,18 @@ class ClientFacade implements Client, SessionPort {
 			// built from the account's current signed pre-key (HB-715).
 			// Without the bundle there is no valid registration payload,
 			// so a provider failure here fails the handshake loudly.
-			const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: 0 })
+			// An injected provider whose bundle never settles is raced
+			// against the connect budget (HB-767): the default provider
+			// bounds itself, an injected one must not park connect()
+			// forever before the first flight is even sent.
+			const bundle = await this.raceWithBound(
+				this.signal.ownPreKeyBundle({ oneTimeCount: 0 }),
+				this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+				new SessionError(
+					'prekey-bundle-timeout',
+					`the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`
+				)
+			)
 			registration = {
 				signedPreKey: {
 					keyId: bundle.signedPreKey.keyId,
@@ -1793,6 +2012,7 @@ class ClientFacade implements Client, SessionPort {
 		// transport frames now that the cipher exists.
 		const early = this.earlyFrames
 		this.earlyFrames = []
+		this.earlyFramesBytes = 0
 		let earlyFailed = false
 		for (const frame of early) {
 			if (!this.onEncryptedFrame(frame)) {
@@ -1829,6 +2049,7 @@ class ClientFacade implements Client, SessionPort {
 		// in arrival order, ahead of any newly arriving frame.
 		const buffered = this.earlyFrames.shift()
 		if (buffered !== undefined) {
+			this.earlyFramesBytes -= buffered.byteLength
 			return Promise.resolve(buffered)
 		}
 
@@ -1927,8 +2148,12 @@ class ClientFacade implements Client, SessionPort {
 					this.frameWaiter = undefined
 					clearTimeout(waiter.timer)
 					waiter.resolve(frame)
-				} else if (this.earlyFrames.length < EARLY_FRAME_LIMIT) {
+				} else if (
+					this.earlyFrames.length < EARLY_FRAME_LIMIT &&
+					this.earlyFramesBytes + frame.byteLength <= EARLY_FRAME_MAX_BYTES
+				) {
 					this.earlyFrames.push(frame)
+					this.earlyFramesBytes += frame.byteLength
 				}
 
 				continue
@@ -2041,6 +2266,16 @@ class ClientFacade implements Client, SessionPort {
 
 	private onTransportClosed(info: TransportCloseInfo): void {
 		const wasOpen = this.isOpen
+		if (this.machine.state === 'registered') {
+			// HB-721 add. 1: a registered session's reconnect must
+			// re-resolve the wire version — the memo from the first
+			// connect would otherwise pin the client to a stale
+			// version for its whole process life, wedging it when the
+			// server raises the version mid-life (the HB-718 shape).
+			// Unregistered pairing cycles keep the memo (HB-721's
+			// resetPairing invalidation covers their escape).
+			this.versionResolution = undefined
+		}
 		// A close the failure sites requested is unexpected even though
 		// the transport reports it as expected (close() marks it so);
 		// only a close the host asked for via end() counts as clean.
@@ -2077,19 +2312,25 @@ class ClientFacade implements Client, SessionPort {
 		this.rejectAllPending(new SessionError('transport-closed', 'the transport closed with queries still pending'))
 		if (wasOpen) {
 			// Spec pairing Bagian 5/9: losing the transport mid-validation
-			// or mid-challenge enters recovering; a registered session
-			// keeps its state and only the transport is rebuilt. The
-			// machine counts each such post-open drop cycle as one
-			// pairing attempt in the same window (Bagian 10), so a peer
-			// that drops every post-handshake connection burns the
-			// 5-per-window budget and the loop reaches `failed` instead
-			// of running forever; when the budget is spent, transition()
-			// has already driven the machine to failed and the
-			// scheduling below stays off.
+			// or mid-challenge enters recovering — and so does losing it
+			// while registered. A registered session whose transport is
+			// gone is NOT open: it must not keep reporting `registered`
+			// while the reconnect (which re-resolves the wire version
+			// and re-handshakes, HB-721 add. 1) is still in flight, or
+			// state() would claim a session that query() refuses as
+			// not-open. The drop itself spends no budget for a
+			// registered session — a failed reconnect is charged by
+			// doConnect's attempt-failed dispatch instead, so a peer
+			// that drops every post-handshake connection still burns
+			// the 5-per-window budget and the loop reaches `failed`
+			// instead of running forever; when the budget is spent,
+			// transition() has already driven the machine to failed and
+			// the scheduling below stays off.
 			if (
 				this.machine.state === 'awaiting-scan' ||
 				this.machine.state === 'awaiting-code' ||
-				this.machine.state === 'validating'
+				this.machine.state === 'validating' ||
+				this.machine.state === 'registered'
 			) {
 				try {
 					this.transition('transport-lost')

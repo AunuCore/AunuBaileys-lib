@@ -12,7 +12,11 @@
 // follows that pattern exactly.
 //
 // NOT recorded, and therefore NOT invented as wire claims: the exact
-// server stanza shape for posting or revoking a newsletter status.
+// server stanza shape for revoking a newsletter status. (The POSTING
+// shape was recorded later by D-1704-C addendum 1 — a top-level
+// <status> stanza with a <plaintext> child; see
+// buildChannelStatusPublishNode below. The older sendStatus node
+// stays the LOCAL layout it always was.)
 // The status and revoke nodes are this module's own LOCAL node layout
 // (a <message> addressed to the newsletter jid whose child carries the
 // tree-encoded content bytes / a bare <revoke> child), clearly marked
@@ -29,7 +33,7 @@ import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
 import { assertIqOk, stanzaErrorOf } from './iq.js'
-import { buildMessageProto, type ContentInput } from './message-proto.js'
+import { buildMessageProto, parseMessageProto, type ContentInput } from './message-proto.js'
 
 // ---- guards -----------------------------------------------------------------
 
@@ -148,6 +152,103 @@ export const buildNewsletterStatusRevokeNode = (input: NewsletterStatusRevokeInp
 	}
 }
 
+// ---- channel status publish + receive (D-1704-C addendum 1) -------------------------
+//
+// The donor commit recorded the wire shape the local layout above
+// was waiting for: publishing a channel status sends a TOP-LEVEL
+// <status> stanza (not a <message>) addressed to the channel, with
+// the message id and a type attribute, carrying ONE <plaintext>
+// child with the encoded message proto bytes. Incoming channel
+// statuses arrive on the same top-level shape (the CB:status wiring)
+// and decode through the same plaintext child.
+
+export interface ChannelStatusPublishInput {
+	jid: string
+	/** Message id stamped on the stanza (the donor generates it from the own JID). */
+	id: string
+	/** Status content: any content value the tree message encoder supports. */
+	content: ContentInput
+	/** Stanza type attribute; the recorded example is 'text'. Defaults to 'text'. */
+	type?: string
+}
+
+/** Build the recorded channel-status publish stanza (D-1704-C addendum 1). */
+export const buildChannelStatusPublishNode = (input: ChannelStatusPublishInput): BinaryNode => {
+	const record = reqRecord(input, 'channel status publish input')
+	const jid = reqNewsletterJid(record['jid'])
+	const id = reqString(record['id'], 'channel status id')
+	if (record['content'] === undefined) {
+		fail('invalid-input', 'a channel status needs content')
+	}
+
+	const type = record['type'] !== undefined ? reqString(record['type'], 'channel status type') : 'text'
+	const protoBytes = buildMessageProto(record['content'] as ContentInput)
+	return {
+		tag: 'status',
+		attrs: { to: jid, id, type },
+		content: [{ tag: 'plaintext', attrs: {}, content: protoBytes }]
+	}
+}
+
+export interface ChannelStatusReceived {
+	/** Message id: the stanza id, or its server_id when present. */
+	id: string
+	/** The channel the status belongs to (the stanza sender). */
+	channelJid: string
+	/** Stanza type attribute, when present. */
+	type?: string
+	/** Message timestamp in ms, from the stanza `t` attribute (seconds) when present. */
+	messageTimestamp?: number
+	/** The decoded message content. */
+	content: ContentInput
+}
+
+/**
+ * Decode an incoming channel-status stanza (D-1704-C addendum 1):
+ * a top-level <status> node whose <plaintext> child carries the
+ * message proto bytes. Anything else is a structured refusal.
+ */
+export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => {
+	if (!isRecord(node) || (node as { tag?: unknown }).tag !== 'status') {
+		fail('invalid-status-node', 'a channel status must arrive as a top-level <status> stanza')
+	}
+
+	const statusNode = node as unknown as BinaryNode
+	const attrs = isRecord(statusNode.attrs) ? statusNode.attrs : {}
+	const channelJid = typeof attrs['from'] === 'string' ? (attrs['from'] as string) : undefined
+	if (channelJid === undefined || classifyAddress(channelJid) !== 'newsletter') {
+		return fail('invalid-status-node', 'a channel status stanza must be addressed from a newsletter channel', {})
+	}
+
+	const id =
+		typeof attrs['server_id'] === 'string' && (attrs['server_id'] as string).length > 0
+			? (attrs['server_id'] as string)
+			: typeof attrs['id'] === 'string' && (attrs['id'] as string).length > 0
+				? (attrs['id'] as string)
+				: undefined
+	if (id === undefined) {
+		return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id')
+	}
+
+	const children = Array.isArray(statusNode.content) ? statusNode.content : []
+	const plain = children.find(
+		(child) => child !== null && typeof child === 'object' && (child as BinaryNode).tag === 'plaintext' && (child as BinaryNode).content instanceof Uint8Array
+	) as BinaryNode | undefined
+	if (plain === undefined) {
+		return fail('invalid-status-node', 'a channel status stanza carries no <plaintext> message payload')
+	}
+
+	const parsed = parseMessageProto(plain.content as Uint8Array).content
+	const tAttr = typeof attrs['t'] === 'string' ? Number(attrs['t']) : Number.NaN
+	return {
+		id,
+		channelJid,
+		...(typeof attrs['type'] === 'string' ? { type: attrs['type'] as string } : {}),
+		...(Number.isFinite(tAttr) && tAttr > 0 ? { messageTimestamp: Math.trunc(tAttr) * 1000 } : {}),
+		content: parsed
+	}
+}
+
 // ---- ack parsing ------------------------------------------------------------------
 
 export interface NewsletterStatusAck {
@@ -199,6 +300,8 @@ export interface NewsletterStatusSender {
 	reactToStatus(input: NewsletterStatusReactionInput): Promise<NewsletterStatusAck>
 	/** Build the local revoke node and hand it to the port. Returns the node that was sent. */
 	revokeStatus(input: NewsletterStatusRevokeInput): BinaryNode
+	/** Build the recorded channel-status publish stanza (D-1704-C addendum 1) and hand it to the port. Returns the node that was sent. */
+	publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode
 }
 
 /**
@@ -228,6 +331,11 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 		},
 		revokeStatus(input: NewsletterStatusRevokeInput): BinaryNode {
 			const node = buildNewsletterStatusRevokeNode(input)
+			port.sendNode(node)
+			return node
+		},
+		publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode {
+			const node = buildChannelStatusPublishNode(input)
 			port.sendNode(node)
 			return node
 		}

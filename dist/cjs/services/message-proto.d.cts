@@ -241,7 +241,46 @@ export interface LimitSharingInput {
     trigger?: number;
     initiatedByMe?: boolean;
 }
-export interface StickerAudioInput {
+/**
+ * One wallpaper arm of a direct-chat theme setting (D-1698-B /
+ * D-1704-J). Field numbers follow the recorded theme proto layout:
+ * default = field 10, solidColor = 11, stockImage = 12,
+ * customImage = 13, animated = 14 of the theme setting message.
+ */
+export interface ChatThemeWallpaperInput {
+    kind: 'default' | 'solidColor' | 'stockImage' | 'customImage' | 'animated';
+    /** default / solidColor arms. */
+    isDoodleEnabled?: boolean;
+    /** solidColor arm: ARGB colours, carried as fixed32. */
+    backgroundLightArgb?: number;
+    backgroundDarkArgb?: number;
+    doodleLightArgb?: number;
+    doodleDarkArgb?: number;
+    /** stockImage arm. */
+    stockImageId?: string;
+    /** animated arm. */
+    animatedWallpaperId?: string;
+    /** stockImage / animated / customImage arms: dim level, carried as float32. */
+    dimLevel?: number;
+    /** customImage arm: uploaded wallpaper media reference. */
+    directPath?: string;
+    mediaKey?: Uint8Array;
+    fileEncSha256?: Uint8Array;
+    fileSha256?: Uint8Array;
+}
+/**
+ * Direct-chat theme setting (D-1698-B / D-1704-J): a protocol
+ * message of type CHAT_THEME_SETTING (34) whose field 30 carries the
+ * theme setting. The same builder serves generate and relay
+ * (invariant D).
+ */
+export interface ChatThemeInput {
+    settingTimestampMs?: number;
+    clearTheme?: boolean;
+    colorSchemeId?: string;
+    wallpaper?: ChatThemeWallpaperInput;
+}
+export interface StickerAudioInput extends Contextual {
     sticker: StickerInput;
     audio: AudioInput;
     /** Hex SHA-256 of the audio, recorded by callers that pre-stamp the sticker payload; validated as 64 hex chars. */
@@ -361,6 +400,8 @@ export type ContentInput = {
     disappearingSetting: DisappearingSettingInput;
 } | {
     limitSharing: LimitSharingInput;
+} | {
+    chatTheme: ChatThemeInput;
 } | {
     stickerAudio: StickerAudioInput;
 } | {

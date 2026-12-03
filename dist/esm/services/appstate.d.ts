@@ -49,6 +49,13 @@ export interface AppStatePatchSpec {
     actionInner: Uint8Array;
     /** Action timestamp in ms; defaults to now. */
     timestampMs?: number;
+    /**
+     * D-1704-K: the sending device's index, stamped as SyncdPatch
+     * field 8 when present. The donor derives it from the own JID's
+     * device part; this layer takes it from the caller because the
+     * patcher holds no own-JID state.
+     */
+    deviceIndex?: number;
 }
 export declare class AppStatePatcher implements DomainService {
     private readonly port;

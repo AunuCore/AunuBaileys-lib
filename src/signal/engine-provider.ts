@@ -651,10 +651,16 @@ export class EngineSignalProvider implements SignalProvider {
 	 * backlog copy of a chain the sender has abandoned; accepting it
 	 * would roll the receiver back off the live chain. Bounded to
 	 * the last few ids per state key and to the sender-key state
-	 * budget overall. In-memory only: a restart forgets retired ids,
-	 * which narrows — but does not eliminate — the protection.
+	 * budget overall. The list is also persisted through the
+	 * store's optional retired-ids slot whenever the store offers
+	 * one (HB-695 addendum 2) and hydrated back on first use per
+	 * state key, so a provider restart over the same store does
+	 * not forget it; with a store that omits the slot the list is
+	 * in-memory only and a restart narrows the protection.
 	 */
 	private readonly retiredSenderKeyIds = new Map<string, number[]>()
+	/** State keys whose retired list has been hydrated from the store's durable slot. */
+	private readonly retiredHydrated = new Set<string>()
 	/**
 	 * Highest one-time pre-key id this provider has minted or observed
 	 * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -701,6 +707,15 @@ export class EngineSignalProvider implements SignalProvider {
 	// exists, and BlackBox is host-attached). The default path still
 	// counts every eviction, readable via evictionCounts().
 	constructor(store: SignalStore = new InMemorySignalStore(), options: EngineSignalProviderOptions = {}) {
+		// HB-773: the default parameter only covers `undefined`; a
+		// null (or otherwise non-object) options value would deref
+		// into a raw TypeError on the reads below, without a `code`.
+		if (options === null || typeof options !== 'object') {
+			throw new SignalError('invalid-argument', 'EngineSignalProvider options must be an object', {
+				received: options === null ? 'null' : typeof options
+			})
+		}
+
 		this.store = store
 		this.storage = new EngineStorageAdapter(store, () => this.ensureIdentity())
 		const configured = options.operationTimeoutMs
@@ -959,6 +974,44 @@ export class EngineSignalProvider implements SignalProvider {
 		await this.saveValidatedPreKeyHighWater(this.publishedPreKeyHighWater)
 	}
 
+	/**
+	 * Seed the identity and registrationId from an external authority
+	 * (the client's loaded credentials, HB-733) BEFORE the provider
+	 * bootstraps its own. The seed only fills EMPTY store slots: a
+	 * store that already holds an identity or registrationId keeps it,
+	 * and a bootstrap already in flight is left alone — its attempt
+	 * owns the store until it settles. Without this, a provider
+	 * created with an empty store generates a random identity that
+	 * diverges from the identity the session's credentials advertise
+	 * (the migration path derives the signal identity from the creds;
+	 * the native path must agree with it).
+	 */
+	async seedIdentity(seed: { identity: StoredIdentityKeyPair; registrationId: number }): Promise<void> {
+		assertStoredIdentity(seed?.identity)
+		assertStoredRegistrationId(seed?.registrationId)
+		if (this.identityReady) {
+			return
+		}
+
+		try {
+			const existingIdentity = await this.store.loadIdentity()
+			if (!existingIdentity) {
+				await this.store.saveIdentity({
+					publicKey: new Uint8Array(seed.identity.publicKey),
+					privateKey: new Uint8Array(seed.identity.privateKey)
+				})
+			}
+
+			const existingRegistrationId = await this.store.loadRegistrationId()
+			if (existingRegistrationId === undefined) {
+				await this.store.saveRegistrationId(seed.registrationId)
+			}
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('store-failed', `failed to seed signal identity: ${describe(err)}`)
+		}
+	}
+
 	/** Identity material is generated once, through the store, then reused. */
 	private ensureIdentity(): Promise<{ identity: StoredIdentityKeyPair; registrationId: number }> {
 		if (!this.identityReady) {
@@ -1076,6 +1129,24 @@ export class EngineSignalProvider implements SignalProvider {
 		if (persisted !== undefined && persisted > this.publishedPreKeyHighWater) {
 			this.publishedPreKeyHighWater = persisted
 		}
+		// HB-619 addendum 2: a store WITHOUT the high-water slot has
+		// nothing to seed from, so the mark stays at its initial
+		// value and the overlap check below would be skipped whole —
+		// yet the ids a previous life published are still visible in
+		// the store itself. Ids above the bootstrap seed range only
+		// ever enter the store through a publishing path (bootstrap
+		// mints exactly the seed range and nothing else), so the
+		// highest stored id above that range is a sound floor for
+		// the published mark when no persisted mark exists.
+		let storedIds: Set<number> | undefined
+		if (persisted === undefined) {
+			storedIds = new Set(await this.loadValidatedPreKeyIds())
+			for (const id of storedIds) {
+				if (id >= INITIAL_PRE_KEY_START_ID + INITIAL_PRE_KEY_COUNT && id > this.publishedPreKeyHighWater) {
+					this.publishedPreKeyHighWater = id
+				}
+			}
+		}
 		// Never re-mint an already-published id whose private key is
 		// still in the store (HB-619): a peer holding the earlier
 		// bundle would encrypt to material this call just overwrote,
@@ -1084,7 +1155,7 @@ export class EngineSignalProvider implements SignalProvider {
 		// stays unguarded for bootstrap and bundle assembly, which
 		// allocate strictly above the total high-water mark.
 		if (startId <= this.publishedPreKeyHighWater) {
-			const storedIds = new Set(await this.loadValidatedPreKeyIds())
+			storedIds ??= new Set(await this.loadValidatedPreKeyIds())
 			const overlapEnd = Math.min(startId + count - 1, this.publishedPreKeyHighWater)
 			for (let id = startId; id <= overlapEnd; id += 1) {
 				if (storedIds.has(id)) {
@@ -1175,7 +1246,18 @@ export class EngineSignalProvider implements SignalProvider {
 			)
 		}
 		const { identity } = await this.ensureIdentity()
-		let current = await this.store.loadSignedPreKey()
+		// The bundle's first store read is a store call like any
+		// other (HB-702 addendum 2): a throwing host store — or no
+		// store at all — surfaces as a structured SignalError, never
+		// a raw host error escaping ownPreKeyBundle.
+		let current: SignedPreKeyRecord | undefined
+		try {
+			current = await this.store.loadSignedPreKey()
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('store-failed', `failed to load the signed pre-key: ${describe(err)}`)
+		}
+
 		if (!current) {
 			// ensureIdentity bootstraps a signed pre-key, so reaching
 			// this means the store lost it in between — a loud failure,
@@ -1409,7 +1491,15 @@ export class EngineSignalProvider implements SignalProvider {
 	}
 
 	private async resetPeerLocked(address: string): Promise<void> {
-		if (typeof this.store.removeSession !== 'function' || typeof this.store.removePeerIdentity !== 'function') {
+		// HB-784: the capability check itself derefs the store, and
+		// the constructor default only covers `undefined` — a null
+		// store escaped here as a raw TypeError before the
+		// structured error below could fire.
+		if (
+			this.store === null ||
+			typeof this.store.removeSession !== 'function' ||
+			typeof this.store.removePeerIdentity !== 'function'
+		) {
 			throw new SignalError(
 				'reset-unsupported',
 				'resetPeer: the configured signal store does not implement removeSession/removePeerIdentity, so peer recovery is unavailable',
@@ -1418,8 +1508,15 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		try {
 			this.storage.discardPendingPeerIdentity(address)
-			await this.store.removeSession(address)
+			// Pin first, session second (HB-570 addendum): the pin is
+			// the record that locks the peer out — if its removal is
+			// the one that fails, nothing has changed and a retry
+			// starts from the intact pre-reset state. Removing the
+			// session first would leave a half-reset peer (session
+			// gone, stale pin still rejecting the peer's new
+			// identity) whenever the second removal failed.
 			await this.store.removePeerIdentity(address)
+			await this.store.removeSession(address)
 		} catch (err) {
 			if (err instanceof SignalError) throw err
 			throw new SignalError('reset-failed', `failed to reset peer state: ${describe(err)}`, { peerId: address })
@@ -1671,12 +1768,44 @@ export class EngineSignalProvider implements SignalProvider {
 		return plaintext
 	}
 
-	/** Best-effort read of the raw stored session record; undefined when absent or unreadable. */
+	/**
+	 * Best-effort read of the raw stored session record; undefined
+	 * when absent or unreadable. A failed read is retried once and
+	 * then surfaced on the host seam (HB-712 addendum 2): a silent
+	 * skip leaves the live session's collateral ratchet damage in
+	 * place with no trace, exactly as if no snapshot had existed.
+	 * The read still never throws — the plaintext was already won.
+	 */
 	private async snapshotSession(address: string): Promise<string | undefined> {
 		try {
 			return await this.store.loadSession(address)
+		} catch (firstError) {
+			try {
+				return await this.store.loadSession(address)
+			} catch {
+				try {
+					this.onStoreFailure?.(
+						new SignalError('store-failed', `session snapshot load failed after one retry: ${describe(firstError)}`, {
+							peerId: address
+						})
+					)
+				} catch {
+					// The plaintext won; a host callback never takes it back.
+				}
+
+				return undefined
+			}
+		}
+	}
+
+	/** Surface a restore failure on the host seam without ever throwing (HB-712 addendum 2, JSON.parse facet). */
+	private noteRestoreFailure(error: unknown, address: string): void {
+		try {
+			this.onStoreFailure?.(
+				new SignalError('store-failed', `session restore failed: ${describe(error)}`, { peerId: address })
+			)
 		} catch {
-			return undefined
+			// The plaintext won; a host callback never takes it back.
 		}
 	}
 
@@ -1705,8 +1834,19 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			const currentRaw = await this.store.loadSession(address)
 			if (!currentRaw || currentRaw === snapshotRaw) return
-			const snapshot: unknown = JSON.parse(snapshotRaw)
-			const current: unknown = JSON.parse(currentRaw)
+			// A corrupt snapshot or current record skips the restore
+			// like any other failure, but not silently (HB-712
+			// addendum 2, folded JSON.parse facet): the host is told
+			// the live session may still carry the collateral damage.
+			let snapshot: unknown
+			let current: unknown
+			try {
+				snapshot = JSON.parse(snapshotRaw)
+				current = JSON.parse(currentRaw)
+			} catch (parseError) {
+				this.noteRestoreFailure(parseError, address)
+				return
+			}
 			if (!isRecord(snapshot) || !isRecord(current)) return
 			const snapshotSessions = snapshot['_sessions']
 			const currentSessions = current['_sessions']
@@ -1748,10 +1888,24 @@ export class EngineSignalProvider implements SignalProvider {
 				}
 			}
 			if (changed) {
-				await this.store.saveSession(address, JSON.stringify(current))
+				// The restore save gets the same discipline as every
+				// other post-decrypt write (HB-712 addendum 1): one
+				// retry via retryStoreWrite, and a still-failing save
+				// surfaces on the host seam as signal/store-failed
+				// instead of leaving the mutated live session in
+				// place with no trace.
+				const payload = JSON.stringify(current)
+				try {
+					await this.store.saveSession(address, payload)
+				} catch (saveError) {
+					await this.retryStoreWrite(() => this.store.saveSession(address, payload), saveError, { peerId: address })
+				}
 			}
-		} catch {
-			// Best-effort restore; see the doc comment above.
+		} catch (restoreError) {
+			// Best-effort restore; see the doc comment above. The
+			// failure is surfaced on the host seam (HB-712 add. 2),
+			// never thrown — the plaintext was already won.
+			this.noteRestoreFailure(restoreError, address)
 		}
 	}
 
@@ -1787,7 +1941,12 @@ export class EngineSignalProvider implements SignalProvider {
 		if (!isIntegerInRange(parsed['keyId'], 0, 0xffffffff)) {
 			throw new SignalError('invalid-distribution', 'group distribution keyId is out of range')
 		}
-		if (!isIntegerInRange(parsed['iteration'], 0, MAX_KEY_ID)) {
+		// HB-751: iteration == MAX_KEY_ID is rejected, not merely
+		// out-of-range values — a chain parked at MAX can never
+		// advance, because the first decrypt past it would persist
+		// MAX + 1, a value the state loader itself refuses, bricking
+		// the (group, sender) chain with no in-API recovery.
+		if (!isIntegerInRange(parsed['iteration'], 0, MAX_KEY_ID - 1)) {
 			throw new SignalError('invalid-distribution', 'group distribution iteration is out of range')
 		}
 		const chainKey = decodeBase64Field(parsed['chainKey'], 32, 'chainKey')
@@ -1818,7 +1977,11 @@ export class EngineSignalProvider implements SignalProvider {
 	): Promise<{ distributionMessage: Uint8Array; keyId: number }> {
 		await this.ensureIdentity()
 		const stateKey = this.ownSenderKeyId(group)
-		const existing = await this.store.loadSenderKeyState(stateKey)
+		// HB-702 addendum 2 (completion): the create path's load and
+		// save carry the same wrapping as the other group paths — a
+		// throwing host store surfaces as signal/store-failed, never
+		// a raw host error.
+		const existing = await this.loadSenderKeyStateWrapped(stateKey)
 		if (existing) {
 			assertSenderKeyState(existing, stateKey)
 		}
@@ -1844,9 +2007,30 @@ export class EngineSignalProvider implements SignalProvider {
 			skippedMessageKeys: []
 		}
 		state.distributionMessage = this.encodeDistribution(state)
-		await this.store.saveSenderKeyState(stateKey, state)
+		try {
+			await this.store.saveSenderKeyState(stateKey, state)
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('store-failed', `failed to persist the sender-key state: ${describe(err)}`, { stateKey })
+		}
 		// A copy, never the saved snapshot object itself (HB-559 facet).
 		return { distributionMessage: new Uint8Array(state.distributionMessage), keyId: state.keyId }
+	}
+
+	/**
+	 * Load a sender-key state with the HB-702 wrapping: the group
+	 * paths below reach the store without an `ensureIdentity()`
+	 * first, so a store that throws — or no store at all, whose
+	 * deref throws in place (HB-702 addendum 3) — surfaces as a
+	 * structured `signal/store-failed`, never a raw host error.
+	 */
+	private async loadSenderKeyStateWrapped(stateKey: string): Promise<SenderKeyState | undefined> {
+		try {
+			return await this.store.loadSenderKeyState(stateKey)
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('store-failed', `failed to load the sender-key state: ${describe(err)}`, { stateKey })
+		}
 	}
 
 	async processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void> {
@@ -1868,7 +2052,22 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		const state = this.decodeDistribution(distributionMessage)
 		const stateKey = this.peerSenderKeyId(group, sender.address)
-		const existing = await this.store.loadSenderKeyState(stateKey)
+		const existing = await this.loadSenderKeyStateWrapped(stateKey)
+		// HB-695 addendum 1: the retired check runs BEFORE the
+		// stored-state branch, not only inside its rotation arm —
+		// when the stored state is gone (evicted at the store cap
+		// while this provider lived on) the rotation arm is never
+		// reached, and a stale distribution would be saved as if it
+		// were a fresh chain. The live chain's own id is exempt: it
+		// is by definition not retired.
+		const retiredIds = await this.retiredSenderKeyIdsFor(stateKey)
+		if (retiredIds.includes(state.keyId) && !(existing && existing.keyId === state.keyId)) {
+			throw new SignalError(
+				'distribution-stale',
+				'group distribution uses a sender key id that was already replaced by a rotation',
+				{ groupId: group, senderId, keyId: state.keyId }
+			)
+		}
 		if (existing) {
 			assertSenderKeyState(existing, stateKey)
 			if (existing.keyId === state.keyId) {
@@ -1955,22 +2154,92 @@ export class EngineSignalProvider implements SignalProvider {
 				// authenticated 1:1 session (MessagesService rejects a
 				// distribution that arrives in the clear and never
 				// passes it here).
-				const retired = this.retiredSenderKeyIds.get(stateKey)
-				if (retired !== undefined && retired.includes(state.keyId)) {
+				if (retiredIds.includes(state.keyId)) {
 					throw new SignalError(
 						'distribution-stale',
 						'group distribution uses a sender key id that was already replaced by a rotation',
 						{ groupId: group, senderId, keyId: state.keyId }
 					)
 				}
-				this.noteRetiredSenderKeyId(stateKey, existing.keyId)
+				// HB-751 addendum: a rotation landing within one
+				// chain-jump window of the iteration ceiling parks
+				// the new chain at the edge of the same brick — its
+				// remaining decrypts walk it to MAX, and the next
+				// one would persist MAX + 1, which the state loader
+				// refuses. A chain that close to the ceiling can
+				// never advance usefully, so it is refused here.
+				if (state.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
+					throw new SignalError(
+						'invalid-distribution',
+						'group distribution rotation iteration is too close to the maximum chain iteration',
+						{ groupId: group, senderId, iteration: state.iteration }
+					)
+				}
+				await this.noteRetiredSenderKeyId(stateKey, existing.keyId)
 			}
 		}
-		await this.store.saveSenderKeyState(stateKey, state)
+		// Same HB-702 wrapping as the load above: a failing persist
+		// surfaces as signal/store-failed, never a raw host error.
+		try {
+			await this.store.saveSenderKeyState(stateKey, state)
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('store-failed', `failed to persist the sender-key state: ${describe(err)}`, { stateKey })
+		}
+	}
+
+	/**
+	 * The retired sender-key ids for a state key, hydrated from
+	 * the store's durable slot on first use (HB-695 addendum 2).
+	 * Load-side shape validation mirrors the pre-key slots
+	 * (HB-625 addendum 3): a host store returning strings or other
+	 * shapes is rejected here, before the values feed a membership
+	 * check, and store failures surface as structured SignalErrors
+	 * (HB-702), never raw host errors.
+	 */
+	private async retiredSenderKeyIdsFor(stateKey: string): Promise<number[]> {
+		if (!this.retiredHydrated.has(stateKey)) {
+			if (this.retiredHydrated.size >= 1_000) {
+				const oldest = this.retiredHydrated.values().next()
+				if (!oldest.done) this.retiredHydrated.delete(oldest.value)
+			}
+			this.retiredHydrated.add(stateKey)
+			if (typeof this.store.loadRetiredSenderKeyIds === 'function') {
+				let raw: unknown
+				try {
+					raw = await this.store.loadRetiredSenderKeyIds(stateKey)
+				} catch (err) {
+					if (err instanceof SignalError) throw err
+					throw new SignalError('store-failed', `failed to load the retired sender-key ids: ${describe(err)}`, {
+						stateKey
+					})
+				}
+				if (raw !== undefined) {
+					if (!Array.isArray(raw) || raw.some((id) => !isIntegerInRange(id, 0, 0xffffffff))) {
+						throw new SignalError('corrupt-sender-key-state', 'the store returned an invalid retired sender-key id list', {
+							stateKey
+						})
+					}
+					const merged = [...(this.retiredSenderKeyIds.get(stateKey) ?? [])]
+					for (const id of raw as number[]) {
+						if (!merged.includes(id)) merged.push(id)
+					}
+					while (merged.length > 8) {
+						merged.shift()
+					}
+					this.retiredSenderKeyIds.set(stateKey, merged)
+				}
+			}
+		}
+		return this.retiredSenderKeyIds.get(stateKey) ?? []
 	}
 
 	/** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
-	private noteRetiredSenderKeyId(stateKey: string, keyId: number): void {
+	private async noteRetiredSenderKeyId(stateKey: string, keyId: number): Promise<void> {
+		// Hydrate first, so the persisted write below carries the
+		// merged list instead of clobbering ids a previous life
+		// recorded (HB-695 addendum 2).
+		await this.retiredSenderKeyIdsFor(stateKey)
 		let retired = this.retiredSenderKeyIds.get(stateKey)
 		if (retired === undefined) {
 			if (this.retiredSenderKeyIds.size >= 1_000) {
@@ -1984,6 +2253,16 @@ export class EngineSignalProvider implements SignalProvider {
 			retired.push(keyId)
 			while (retired.length > 8) {
 				retired.shift()
+			}
+		}
+		if (typeof this.store.saveRetiredSenderKeyIds === 'function') {
+			try {
+				await this.store.saveRetiredSenderKeyIds(stateKey, [...retired])
+			} catch (err) {
+				if (err instanceof SignalError) throw err
+				throw new SignalError('store-failed', `failed to persist the retired sender-key ids: ${describe(err)}`, {
+					stateKey
+				})
 			}
 		}
 	}
@@ -2015,7 +2294,7 @@ export class EngineSignalProvider implements SignalProvider {
 	private async encryptForGroupLocked(group: string, plaintext: Uint8Array): Promise<Uint8Array> {
 		const data = validatePlaintext(plaintext, 'encryptForGroup')
 		const stateKey = this.ownSenderKeyId(group)
-		const loaded = await this.store.loadSenderKeyState(stateKey)
+		const loaded = await this.loadSenderKeyStateWrapped(stateKey)
 		if (loaded) {
 			assertSenderKeyState(loaded, stateKey)
 		}
@@ -2072,7 +2351,10 @@ export class EngineSignalProvider implements SignalProvider {
 		if (!isRecord(parsed) || parsed['v'] !== 1) fail('unsupported shape or version')
 		const record = parsed as Record<string, unknown>
 		if (!isIntegerInRange(record['keyId'], 0, 0xffffffff)) fail('keyId is out of range')
-		if (!isIntegerInRange(record['iteration'], 0, MAX_KEY_ID)) fail('iteration is out of range')
+		// HB-751: same bound as the distribution decode — an
+		// envelope at MAX_KEY_ID would advance the stored chain to
+		// MAX + 1, which the state loader refuses forever after.
+		if (!isIntegerInRange(record['iteration'], 0, MAX_KEY_ID - 1)) fail('iteration is out of range')
 		const ciphertextField = record['ciphertext']
 		const signatureField = record['signature']
 		if (typeof ciphertextField !== 'string' || !BASE64_PATTERN.test(ciphertextField)) fail('ciphertext is not base64')
@@ -2102,7 +2384,7 @@ export class EngineSignalProvider implements SignalProvider {
 		const data = validateCiphertextBody(body, 'decryptFromGroup')
 		const envelope = this.decodeGroupMessage(data)
 		const stateKey = this.peerSenderKeyId(group, sender.address)
-		const loaded = await this.store.loadSenderKeyState(stateKey)
+		const loaded = await this.loadSenderKeyStateWrapped(stateKey)
 		if (loaded) {
 			assertSenderKeyState(loaded, stateKey)
 		}

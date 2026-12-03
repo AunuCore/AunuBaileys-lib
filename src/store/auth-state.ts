@@ -14,7 +14,8 @@
 // node:fs and writes atomically (temp file in the same directory,
 // then rename), as the CredsStore contract requires.
 
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 import { ConfigError, KernelError } from '../kernel/errors.js'
@@ -433,6 +434,13 @@ export interface AuthStateOptions {
 	 * discovered a lost session or pre-key on a later failure. A
 	 * throwing hook is swallowed: eviction bookkeeping never breaks
 	 * a save.
+	 *
+	 * Notifications for one save are delivered after that save's
+	 * eviction deletions complete, and evictions caused by the hook's
+	 * own re-entrant saves are counted in `evictionCounts()` but not
+	 * themselves notified (HB-759) — a hook that writes an evicted
+	 * record back cannot cascade evictions without bound. Notification
+	 * resumes once a later save fits within its collection's cap.
 	 */
 	onEvict?: (eviction: AuthStoreEviction) => void
 }
@@ -447,7 +455,14 @@ export interface AuthState {
 	evictionCounts(): Record<AuthStoreEvictionKind, number>
 	/** Deletes every record in this namespace (creds, pairing window and all signal keys). Other namespaces are untouched. */
 	clearAll(): Promise<void>
-	/** Closes this auth state (and the backend's own dispose, when it has one). Later operations fail with `auth-state/closed`. */
+	/**
+	 * Closes this auth state. Later operations fail with
+	 * `auth-state/closed`. A backend the host supplied through
+	 * `makeAuthStateFromStore` is NOT disposed — the host owns it and
+	 * may share it with sibling namespaces (HB-756); only a backend a
+	 * `use*AuthState` factory created itself is disposed with its
+	 * auth state.
+	 */
 	dispose(): void
 }
 
@@ -480,7 +495,7 @@ const checkStoreShape = (store: AuthKeyValueStore): void => {
  * Maps the tree's CredsStore + SignalStore contracts onto any
  * AuthKeyValueStore under `<namespace>:`.
  */
-export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthStateOptions = {}): AuthState => {
+const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, ownsStore: boolean): AuthState => {
 	checkStoreShape(store)
 	if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
 		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof options.onEvict })
@@ -490,15 +505,43 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 	const evictionCountsByKind = new Map<AuthStoreEvictionKind, number>()
 	const namespace = resolveNamespace(options)
 	const prefix = `${namespace}:`
-	const noteEviction = (kind: AuthStoreEvictionKind, fullKey: string): void => {
-		evictionCountsByKind.set(kind, (evictionCountsByKind.get(kind) ?? 0) + 1)
-		if (onEvict !== undefined) {
-			try {
-				onEvict({ kind, key: fullKey.slice(prefix.length) })
-			} catch {
-				// The count above already recorded the eviction; a
-				// failing hook must not break the save in progress.
+	// HB-759: eviction notifications are delivered only after the
+	// eviction loop that produced them has finished deleting, and
+	// evictions caused by a hook that saves back into this same auth
+	// state are counted but NOT notified. Notifying from inside the
+	// loop let a rescue/pin hook re-enter the save path recursively —
+	// for this async adapter each cycle starts a fresh stack, so the
+	// ping-pong never even hit a stack limit and the save never
+	// settled. The suppression is sticky, not just a during-delivery
+	// flag: an async hook's save lands AFTER delivery returns, so a
+	// flag alone would already be cleared when its eviction arrives.
+	// Suppression therefore holds until a later save fits within its
+	// collection's cap (see enforceCap), which a ping-pong chain —
+	// every hop over cap by construction — never produces.
+	let notifyingEvictions = false
+	let evictionNoticeSuppressed = false
+	const noteEvictions = (kind: AuthStoreEvictionKind, fullKeys: readonly string[]): void => {
+		for (const fullKey of fullKeys) {
+			evictionCountsByKind.set(kind, (evictionCountsByKind.get(kind) ?? 0) + 1)
+		}
+
+		if (onEvict === undefined || fullKeys.length === 0 || notifyingEvictions || evictionNoticeSuppressed) {
+			return
+		}
+
+		notifyingEvictions = true
+		try {
+			for (const fullKey of fullKeys) {
+				try {
+					onEvict({ kind, key: fullKey.slice(prefix.length) })
+				} catch {
+					// The count above already recorded the eviction; a
+					// failing hook must not break the save in progress.
+				}
 			}
+		} finally {
+			notifyingEvictions = false
+			evictionNoticeSuppressed = true
 		}
 	}
 	let closed = false
@@ -533,17 +576,46 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 	// implementations must not diverge in how much state they retain.
 	// Eviction policy: after each save, while a collection exceeds
 	// its cap the excess keys are deleted through the KV contract's
-	// own list + delete, in a deterministic order — numeric-aware
-	// ascending for the id-keyed collections (pre-keys, signed
-	// pre-keys), so the SMALLEST ids are evicted first, and plain
-	// lexicographic order for the address/key-string collections
-	// (sessions, sender-key states, peer identities). The KV contract
-	// carries no insertion order, so key order is the eviction order.
+	// own list + delete. Victims are chosen oldest-written first,
+	// mirroring the in-memory store's oldest-inserted eviction: keys
+	// this instance has never written (pre-existing backend state —
+	// the KV contract carries no insertion order to consult for them)
+	// go first, then keys in the order this instance wrote them.
+	// Among keys of equal write age the order is deterministic —
+	// numeric-aware ascending for the id-keyed collections (pre-keys,
+	// signed pre-keys), so the SMALLEST ids are evicted first, and
+	// plain lexicographic order for the address/key-string
+	// collections (sessions, sender-key states, peer identities).
 	const MAX_ADAPTER_PRE_KEYS = 10_000
 	const MAX_ADAPTER_SIGNED_PRE_KEYS = 1_000
 	const MAX_ADAPTER_SESSIONS = 2_000
 	const MAX_ADAPTER_SENDER_KEY_STATES = 1_000
 	const MAX_ADAPTER_PEER_IDENTITIES = 10_000
+	// HB-788: the retired sender-key id collection is bounded by the
+	// same 1,000-state-key budget the in-memory store applies to its
+	// retiredSenderKeyIds map (MAX_SENDER_KEY_STATES there) — the cap
+	// counts STATE KEYS, not ids; the per-state-key id list stays
+	// bounded by the provider, exactly as in the in-memory store.
+	const MAX_ADAPTER_RETIRED_SENDER_KEY_STATES = 1_000
+	// Write-order tracking for eviction (HB-725 addendum 1): a
+	// per-collection map from full key to the sequence number of this
+	// instance's most recent write of that key. Instance state only —
+	// the KV contract carries no insertion order, and module-level
+	// state is forbidden by the dual-package rule. Entries are pruned
+	// to the live key set on every trim (see enforceCap), and the
+	// outer map's only keys are the six collection prefixes, so the
+	// tracking is bounded by the collections' own sizes.
+	const writeOrderByCollection = new Map<string, Map<string, number>>()
+	let writeSequence = 0
+	const writeOrderFor = (innerPrefix: string): Map<string, number> => {
+		let order = writeOrderByCollection.get(innerPrefix)
+		if (order === undefined) {
+			order = new Map<string, number>()
+			writeOrderByCollection.set(innerPrefix, order)
+		}
+
+		return order
+	}
 	// HB-725: eviction runs AFTER the save it belongs to, so it must
 	// never turn that successful save into a failure, and it must
 	// never evict the record that was just saved. The deterministic
@@ -552,7 +624,7 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 	// pre-key id), and a backend throw mid-eviction would reject a
 	// save whose record is already durably stored. So: the
 	// just-saved full key is excluded from the victim candidates of
-	// this call, every eviction is surfaced through noteEviction,
+	// this call, every eviction is surfaced through noteEvictions,
 	// and any eviction failure is swallowed here — the collection
 	// may stay over its cap until the next save retries the trim.
 	const enforceCap = async (
@@ -563,8 +635,36 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 		protectedFullKey: string
 	): Promise<void> => {
 		try {
+			// HB-725 addendum 1, second half: stamp the just-saved key
+			// with this instance's write order BEFORE victims are
+			// chosen. Serialization (serializeCollection) stops two
+			// trims from working off overlapping snapshots, but on its
+			// own it does not save the earlier record: the later save's
+			// trim lists fresh state in which the earlier save's key
+			// may sort FIRST, and key order alone would pick it as the
+			// victim even though its save already resolved. Oldest-
+			// written-first victim order (see the policy above) makes
+			// a record this instance just wrote the LAST candidate,
+			// behind every pre-existing and older-written key.
+			const writeOrder = writeOrderFor(innerPrefix)
+			writeSequence += 1
+			writeOrder.set(protectedFullKey, writeSequence)
 			const keys = await listInner(innerPrefix)
+			// Prune the write-order tracking to the keys that actually
+			// exist, so it stays bounded by the collection's own size
+			// (invariant A) no matter how many distinct keys a
+			// long-lived instance writes over its lifetime.
+			const present = new Set(keys)
+			for (const tracked of writeOrder.keys()) {
+				if (!present.has(tracked)) {
+					writeOrder.delete(tracked)
+				}
+			}
+
 			if (keys.length <= cap) {
+				// A save that fits breaks any eviction ping-pong chain
+				// (HB-759): eviction notification suppression lifts.
+				evictionNoticeSuppressed = false
 				return
 			}
 
@@ -586,18 +686,57 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 
 				return a < b ? -1 : a > b ? 1 : 0
 			})
+			// Oldest-written first: Array.prototype.sort is stable,
+			// so this reorders the deterministic key order above by
+			// write age while keeping key order among keys of equal
+			// age (in particular among never-written keys, age 0).
+			sorted.sort((a, b) => (writeOrder.get(a) ?? 0) - (writeOrder.get(b) ?? 0))
 			const excess = keys.length - cap
 			const victims = sorted.filter((candidate) => candidate !== protectedFullKey).slice(0, excess)
+			// Delete every victim BEFORE any hook runs (HB-759): the
+			// hook observes the collection already trimmed, and its own
+			// writes cannot interleave with this loop's deletions.
 			for (const victim of victims) {
 				assertOpen()
 				await store.delete(victim)
-				noteEviction(kind, victim)
 			}
+
+			noteEvictions(kind, victims)
 		} catch {
 			// Eviction is bookkeeping after a successful save (HB-725):
 			// its failure is reported through the missing trim, never
 			// by rejecting the save whose record is already stored.
 		}
+	}
+
+	// HB-725 addendum 1: a save and its cap trim must be atomic with
+	// respect to other saves of the SAME collection. The HB-725 fix
+	// protected only the calling save's own key, so two concurrent
+	// saves trimmed from overlapping snapshots: one call's trim could
+	// delete the record another in-flight save had just written (and
+	// that save still resolved successfully), and the overlapping
+	// trims counted the same victim twice. Serializing set+trim per
+	// collection makes each trim list exactly the state its
+	// predecessors left behind, and the write-order victim selection
+	// in enforceCap keeps that later trim from picking a
+	// predecessor's just-written record as its victim. The stored
+	// chain tail swallows a
+	// failed save so it cannot poison later saves of the collection;
+	// the caller still receives its own rejection through the
+	// returned promise. The chain map is bounded by construction —
+	// its only keys are the six collection prefixes.
+	const collectionTails = new Map<string, Promise<void>>()
+	const serializeCollection = <T>(innerPrefix: string, task: () => Promise<T>): Promise<T> => {
+		const previous = collectionTails.get(innerPrefix) ?? Promise.resolve()
+		const result = previous.then(task)
+		collectionTails.set(
+			innerPrefix,
+			result.then(
+				() => undefined,
+				() => undefined
+			)
+		)
+		return result
 	}
 
 	const credsStore: CredsStore & PairingWindowStore = {
@@ -636,6 +775,44 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 				window.windowStartedAt < 0
 			) {
 				fail('invalid-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt')
+			}
+
+			// Monotonic guard (HB-732), the same discipline the pre-key
+			// high-water mark below already follows: the client persists
+			// the window fire-and-forget, so two writes issued in order
+			// can LAND out of order on an async backend, and the stale
+			// one would silently refund pairing attempts (or cancel a
+			// reset) after a restart. A write is stale when its window
+			// started earlier than the stored one, or — same window —
+			// its attempt count is lower. The cleared state
+			// (windowStartedAt 0, written by reset/validation) is never
+			// stale: it carries no window to be older than.
+			if (window.windowStartedAt !== 0) {
+				const currentText = await get('pairing-window')
+				if (currentText !== undefined) {
+					let current: PairingAttemptWindow | undefined
+					try {
+						const record = parseJsonRecord(currentText, 'pairing window')
+						const attempts = record['attempts']
+						const startedAt = record['windowStartedAt']
+						if (typeof attempts === 'number' && Number.isInteger(attempts) && attempts >= 0 && typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt >= 0) {
+							current = { attempts, windowStartedAt: startedAt }
+						}
+					} catch {
+						// A corrupt stored window is loadPairingWindow's
+						// error to report; a save must not be blocked by
+						// it — overwriting is the recovery.
+						current = undefined
+					}
+
+					if (
+						current !== undefined &&
+						current.windowStartedAt !== 0 &&
+						(window.windowStartedAt < current.windowStartedAt || (window.windowStartedAt === current.windowStartedAt && window.attempts < current.attempts))
+					) {
+						return
+					}
+				}
 			}
 
 			await set('pairing-window', JSON.stringify({ attempts: window.attempts, windowStartedAt: window.windowStartedAt }))
@@ -680,8 +857,10 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 		},
 		async savePreKey(record: PreKeyRecord): Promise<void> {
 			const inner = `pre-key:${reqId(record?.keyId, 'pre-key id')}`
-			await set(inner, encodePreKey(record, false))
-			await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner))
+			await serializeCollection('pre-key:', async () => {
+				await set(inner, encodePreKey(record, false))
+				await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner))
+			})
 		},
 		async removePreKey(keyId: number): Promise<void> {
 			await del(`pre-key:${reqId(keyId, 'pre-key id')}`)
@@ -729,8 +908,10 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 		},
 		async saveSignedPreKey(record: SignedPreKeyRecord): Promise<void> {
 			const inner = `signed-pre-key:${reqId(record?.keyId, 'signed pre-key id')}`
-			await set(inner, encodePreKey(record, true))
-			await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner))
+			await serializeCollection('signed-pre-key:', async () => {
+				await set(inner, encodePreKey(record, true))
+				await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner))
+			})
 		},
 		async loadSession(address: string): Promise<string | undefined> {
 			if (typeof address !== 'string' || address.length === 0) {
@@ -744,8 +925,10 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 				fail('invalid-record', 'a session save needs a non-empty address and a serialized string')
 			}
 
-			await set(`session:${address}`, serialized)
-			await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`))
+			await serializeCollection('session:', async () => {
+				await set(`session:${address}`, serialized)
+				await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`))
+			})
 		},
 		async removeSession(address: string): Promise<void> {
 			await del(`session:${address}`)
@@ -762,8 +945,10 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 				fail('invalid-record', 'a peer identity save needs a non-empty identifier and a non-empty byte-array key')
 			}
 
-			await set(`peer-identity:${identifier}`, encodeB64(identityKey))
-			await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`))
+			await serializeCollection('peer-identity:', async () => {
+				await set(`peer-identity:${identifier}`, encodeB64(identityKey))
+				await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`))
+			})
 		},
 		async removePeerIdentity(identifier: string): Promise<void> {
 			await del(`peer-identity:${identifier}`)
@@ -800,8 +985,65 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 				fail('invalid-id', 'a sender-key state key must be a non-empty string')
 			}
 
-			await set(`sender-key:${stateKey}`, encodeSenderKeyState(state))
-			await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`))
+			await serializeCollection('sender-key:', async () => {
+				await set(`sender-key:${stateKey}`, encodeSenderKeyState(state))
+				await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`))
+			})
+		},
+		// HB-695 addendum 2 (adapter facet): the optional durable slot
+		// for retired sender-key ids, persisted under the adapter's own
+		// key discipline like every other slot — without it the
+		// provider's retired-id protection on this backend was
+		// in-memory only and a restart forgot every retired id. The
+		// provider bounds the list per state key before saving; the
+		// adapter validates and persists it verbatim.
+		async loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined> {
+			const text = await get(`retired-sender-key-ids:${stateKey}`)
+			if (text === undefined) {
+				return undefined
+			}
+
+			let parsed: unknown
+			try {
+				parsed = JSON.parse(text)
+			} catch {
+				fail('corrupt-record', 'a stored retired sender-key id list is not valid JSON')
+			}
+
+			if (!Array.isArray(parsed)) {
+				fail('corrupt-record', 'a stored retired sender-key id list must be a JSON array of ids')
+			}
+
+			return (parsed as unknown[]).map((id) => {
+				if (typeof id !== 'number' || !Number.isSafeInteger(id) || (id as number) < 0) {
+					fail('corrupt-record', 'a stored retired sender-key id list carries an id that is not a non-negative integer')
+				}
+
+				return id as number
+			})
+		},
+		async saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void> {
+			if (typeof stateKey !== 'string' || stateKey.length === 0) {
+				fail('invalid-id', 'a retired sender-key state key must be a non-empty string')
+			}
+
+			if (!Array.isArray(keyIds)) {
+				fail('invalid-record', 'retired sender-key ids must be an array')
+			}
+
+			const ids = keyIds.map((id) => reqId(id, 'retired sender-key id'))
+			// HB-788: this save used to be a bare set — the sixth
+			// signal collection grew without bound (1,001 state keys
+			// persisted, zero evictions) while the in-memory store
+			// caps the same collection at 1,000, and two concurrent
+			// saves could interleave their trims. Serialize + cap it
+			// like every other collection; evictions are reported
+			// under the existing 'senderKey' kind, the collection's
+			// family in both stores' eviction vocabularies.
+			await serializeCollection('retired-sender-key-ids:', async () => {
+				await set(`retired-sender-key-ids:${stateKey}`, JSON.stringify(ids))
+				await enforceCap('retired-sender-key-ids:', MAX_ADAPTER_RETIRED_SENDER_KEY_STATES, false, 'senderKey', key(`retired-sender-key-ids:${stateKey}`))
+			})
 		}
 	}
 
@@ -830,14 +1072,35 @@ export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthSt
 		},
 		dispose(): void {
 			closed = true
-			store.dispose?.()
+			// HB-756: only a backend this factory created (ownsStore)
+			// is disposed here. Disposing a host-supplied backend that
+			// sibling namespaces share killed every sibling with
+			// `auth-state/closed` when ONE namespace logged out.
+			if (ownsStore) {
+				store.dispose?.()
+			}
 		}
 	}
 }
 
+/**
+ * Build an auth state over a host-supplied backend. The backend
+ * stays the host's property: `dispose()` on the returned auth state
+ * closes the auth state only, never the backend (HB-756).
+ */
+export const makeAuthStateFromStore = (store: AuthKeyValueStore, options: AuthStateOptions = {}): AuthState => buildAuthState(store, options, false)
+
 // ---- single-file backend ---------------------------------------------------------
 
 const FILE_FORMAT_VERSION = 1
+
+// HB-755 addendum 1: a write lock older than this is treated as the
+// residue of a crashed holder and stolen. A single write holds the
+// lock for milliseconds (one temp write + fsync + rename), so 30 s
+// is far beyond any live hold; without stealing, one crashed writer
+// would wedge every later writer on the file forever.
+const FILE_LOCK_STALE_MS = 30_000
+const FILE_LOCK_RETRY_MS = 10
 
 /**
  * Single-file JSON backend (recorded name: `use-single-file-auth-state`).
@@ -849,12 +1112,33 @@ const FILE_FORMAT_VERSION = 1
  * on first use, never as silently-empty state (which would read as
  * "logged out" and trigger a fresh pairing over a healthy account).
  */
+/** Identity of the on-disk file the cache was loaded from; a change in any field means another writer replaced the file. */
+interface FileStamp {
+	ino: number
+	size: number
+	mtimeMs: number
+	ctimeMs: number
+}
+
+const sameStamp = (a: FileStamp | undefined, b: FileStamp | undefined): boolean =>
+	a !== undefined && b !== undefined && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs
+
 export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	private readonly path: string
 	private cache: Map<string, string> | undefined
 	private loading: Promise<Map<string, string>> | undefined
+	private fileStamp: FileStamp | null | undefined
+	private stampKnown = false
 	private tail: Promise<void> = Promise.resolve()
 	private writeCounter = 0
+	// HB-787: the temp-file name carries this per-instance random
+	// component because the write counter alone is per-instance too —
+	// two instances on one path in one process counted in lockstep
+	// and so shared every temp name, and the loser's rename failed
+	// with a raw ENOENT after the winner renamed the shared temp
+	// away (its record never landed). Distinct temp names keep the
+	// atomic tmp+rename design collision-free across instances.
+	private readonly instanceId = randomBytes(6).toString('hex')
 	private closed = false
 
 	constructor(path: string) {
@@ -871,23 +1155,74 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 		}
 	}
 
+	/**
+	 * Stat the backing file: a FileStamp when it exists, null when it
+	 * does not, undefined when stat itself failed — in which case the
+	 * caller keeps trusting the cache rather than failing the
+	 * operation on a stat error the read/write paths would not hit.
+	 */
+	private async statStamp(): Promise<FileStamp | null | undefined> {
+		try {
+			const info = await stat(this.path)
+			return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+		}
+	}
+
+	/** Record the backing file's current stamp; an unstat-able file disables freshness checks instead of failing loads. */
+	private async refreshStamp(): Promise<void> {
+		const stamp = await this.statStamp()
+		if (stamp === undefined) {
+			this.fileStamp = undefined
+			this.stampKnown = false
+			return
+		}
+
+		this.fileStamp = stamp
+		this.stampKnown = true
+	}
+
 	private async loadMap(): Promise<Map<string, string>> {
 		this.assertOpen()
 		if (this.cache) {
-			return this.cache
+			// Cross-instance coherence (HB-755): the cache is only as
+			// fresh as the file it was loaded from. Two stores on one
+			// path each cached the file at load time and rewrote the
+			// WHOLE file from their stale snapshot, silently dropping
+			// the other instance's records. Re-stat before trusting
+			// the cache; a changed stamp (or a file that appeared /
+			// vanished) invalidates it and the file is re-read.
+			if (this.stampKnown) {
+				const now = await this.statStamp()
+				const changed =
+					now !== undefined &&
+					((now === null) !== (this.fileStamp === null) || (now !== null && this.fileStamp !== null && !sameStamp(now, this.fileStamp)))
+				if (changed) {
+					this.cache = undefined
+					this.loading = undefined
+					this.fileStamp = undefined
+					this.stampKnown = false
+				}
+			}
+
+			if (this.cache) {
+				return this.cache
+			}
 		}
 
 		if (this.loading) {
 			return this.loading
 		}
 
-		this.loading = (async (): Promise<Map<string, string>> => {
+		const pending = (async (): Promise<Map<string, string>> => {
 			let text: string
 			try {
 				text = await readFile(this.path, 'utf8')
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 					this.cache = new Map()
+					await this.refreshStamp()
 					return this.cache
 				}
 
@@ -916,9 +1251,27 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			}
 
 			this.cache = entries
+			await this.refreshStamp()
 			return entries
 		})()
-		return this.loading
+		this.loading = pending
+		// A rejected load must not wedge the store for its whole
+		// lifetime (HB-730): the first read can fail for a transient,
+		// non-content reason (the path is momentarily a directory,
+		// EMFILE, EIO) and every later operation used to re-await the
+		// SAME rejected promise without ever re-reading the file.
+		// Clear the cached promise on rejection so the next operation
+		// retries the read; the caller of THIS attempt still receives
+		// the rejection through `pending`, and a file that STAYS
+		// corrupt still fails every attempt with corrupt-file. This
+		// branch only resets the cache and always resolves, so it is
+		// not an orphan promise.
+		pending.catch(() => {
+			if (this.loading === pending) {
+				this.loading = undefined
+			}
+		})
+		return pending
 	}
 
 	/**
@@ -933,33 +1286,57 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	 * keeps concurrent writers from snapshotting the same base and
 	 * losing each other's changes.
 	 */
+	/**
+	 * Cross-instance write lock (HB-755 addendum 1): the per-instance
+	 * `tail` chain serializes one instance's writes, but the
+	 * load-snapshot → write-temp → rename sequence must also be
+	 * atomic against OTHER instances on the same path — a stamp
+	 * re-check just before the rename cannot close the race, because
+	 * two writers in one process proceed in lockstep and can both sit
+	 * between the check and the rename, the later rename clobbering
+	 * the earlier one. So the whole persist runs under an advisory
+	 * lock file claimed atomically with O_EXCL create; the lock is
+	 * the file's existence, released by unlink in a finally on every
+	 * exit path. A lock older than FILE_LOCK_STALE_MS is stolen (see
+	 * the constant). The retry timer is owned by this awaited
+	 * operation and always fires before it settles.
+	 */
+	private async acquireFileLock(): Promise<() => Promise<void>> {
+		const lockPath = `${this.path}.lock`
+		for (;;) {
+			try {
+				const handle = await open(lockPath, 'wx', 0o600)
+				await handle.close()
+				return async (): Promise<void> => {
+					await unlink(lockPath).catch(() => undefined)
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+					throw error
+				}
+			}
+
+			const info = await stat(lockPath).catch(() => undefined)
+			if (info !== undefined && Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS) {
+				await unlink(lockPath).catch(() => undefined)
+				continue
+			}
+
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, FILE_LOCK_RETRY_MS)
+			})
+		}
+	}
+
 	private enqueueWrite(mutate: (next: Map<string, string>) => boolean): Promise<void> {
 		const run = async (): Promise<void> => {
-			const current = await this.loadMap()
-			const next = new Map(current)
-			if (!mutate(next)) {
-				return
-			}
-
-			const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) })
 			await mkdir(dirname(this.path), { recursive: true })
-			this.writeCounter += 1
-			const tempPath = `${this.path}.tmp-${process.pid}-${this.writeCounter}`
-			// The file holds private key material, so it is created
-			// owner-only (HB-646 / SCAN-S2) instead of inheriting the
-			// process umask, and the rename target is chmodded as well
-			// so a file that pre-exists with looser permissions is
-			// tightened on the first write. chmod is best-effort:
-			// platforms without POSIX modes must not fail the save.
-			await writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 })
-			await rename(tempPath, this.path)
+			const release = await this.acquireFileLock()
 			try {
-				await chmod(this.path, 0o600)
-			} catch {
-				// Permission modes are not supported on every platform.
+				await this.persistWrite(mutate)
+			} finally {
+				await release()
 			}
-
-			this.cache = next
 		}
 		const task = this.tail.then(run)
 		// The chain tail swallows a failed write so one failure does not
@@ -967,6 +1344,108 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 		// through `task`, which it awaits — no orphan promise.
 		this.tail = task.catch(() => undefined)
 		return task
+	}
+
+	private async persistWrite(mutate: (next: Map<string, string>) => boolean): Promise<void> {
+		this.writeCounter += 1
+		const tempPath = `${this.path}.tmp-${process.pid}-${this.instanceId}-${this.writeCounter}`
+		let next = new Map<string, string>()
+		let tempWritten = false
+		// HB-755 addendum 1: the HB-755 stamp check in loadMap()
+		// and the use of the snapshot it returns were not atomic —
+		// a sibling instance could rename its own write in between
+		// (this instance stats, sees the old stamp, trusts its
+		// stale cache; the sibling renames; this instance then
+		// renames a whole-file snapshot that lacks the sibling's
+		// keys, and BOTH writes resolve while keys are lost). So
+		// the stamp the snapshot was loaded under is re-checked
+		// immediately before the rename: if the file changed since
+		// the snapshot, the write reloads (loadMap's own stamp
+		// check now invalidates the stale cache) and re-applies
+		// the mutation on the fresh state instead of clobbering
+		// it. The loop only repeats when another writer actually
+		// landed a rename during this write, so it terminates as
+		// soon as this write wins a quiet window. An unknown stamp
+		// (stat failed at load) skips the check, matching
+		// loadMap's keep-trusting-the-cache fallback.
+		for (;;) {
+			const current = await this.loadMap()
+			const loadedStamp = this.stampKnown ? this.fileStamp : undefined
+			const candidate = new Map(current)
+			if (!mutate(candidate)) {
+				if (tempWritten) {
+					// An earlier pass of this write persisted a temp
+					// file the reload made unnecessary (the mutation
+					// is already reflected on disk); remove it
+					// best-effort rather than littering the directory.
+					await unlink(tempPath).catch(() => undefined)
+				}
+
+				return
+			}
+
+			next = candidate
+			const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) })
+			// The file holds private key material, so it is created
+			// owner-only (HB-646 / SCAN-S2) instead of inheriting the
+			// process umask, and the rename target is chmodded as well
+			// so a file that pre-exists with looser permissions is
+			// tightened on the first write. chmod is best-effort:
+			// platforms without POSIX modes must not fail the save.
+			//
+			// Durability (HB-365 addendum, faset v3): tmp+rename is
+			// atomic against a PROCESS crash but not against an OS
+			// crash or power loss — without fsync the rename can land
+			// while the payload never reached the disk, leaving a torn
+			// or stale creds file. So the temp file's fd is synced
+			// BEFORE the rename (a sync failure fails the write, and
+			// persist-then-commit keeps the old cache), and the
+			// containing directory is synced after it so the rename
+			// itself is durable. The directory sync is best-effort:
+			// platforms that cannot sync a directory handle must not
+			// fail the save.
+			const handle = await open(tempPath, 'w', 0o600)
+			try {
+				await handle.writeFile(payload, 'utf8')
+				await handle.sync()
+			} finally {
+				await handle.close()
+			}
+
+			tempWritten = true
+			if (loadedStamp !== undefined) {
+				const now = await this.statStamp()
+				const changed =
+					now !== undefined &&
+					((now === null) !== (loadedStamp === null) || (now !== null && loadedStamp !== null && !sameStamp(now, loadedStamp)))
+				if (changed) {
+					continue
+				}
+			}
+
+			await rename(tempPath, this.path)
+			break
+		}
+		try {
+			await chmod(this.path, 0o600)
+		} catch {
+			// Permission modes are not supported on every platform.
+		}
+
+		try {
+			const dirHandle = await open(dirname(this.path), 'r')
+			try {
+				await dirHandle.sync()
+			} finally {
+				await dirHandle.close()
+			}
+		} catch {
+			// Directory handles / directory fsync are not supported
+			// on every platform; the file fsync above already ran.
+		}
+
+		this.cache = next
+		await this.refreshStamp()
 	}
 
 	async get(key: string): Promise<string | undefined> {
@@ -1002,7 +1481,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 }
 
 export const useSingleFileAuthState = (path: string, options: AuthStateOptions = {}): AuthState => {
-	return makeAuthStateFromStore(new SingleFileKeyValueStore(path), options)
+	return buildAuthState(new SingleFileKeyValueStore(path), options, true)
 }
 
 // ---- SQL backends (sqlite / mysql / postgres) --------------------------------------
@@ -1114,7 +1593,7 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 }
 
 const makeSqlAuthState = (client: SqlAuthClient, dialect: SqlDialect, options: SqlAuthStateOptions): AuthState => {
-	return makeAuthStateFromStore(new SqlKeyValueStore(client, dialect, options.table ?? 'auth_state'), options)
+	return buildAuthState(new SqlKeyValueStore(client, dialect, options.table ?? 'auth_state'), options, true)
 }
 
 export const useSqliteAuthState = (client: SqlAuthClient, options: SqlAuthStateOptions = {}): AuthState => makeSqlAuthState(client, 'sqlite', options)
@@ -1184,7 +1663,7 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 }
 
 export const useMongoAuthState = (collection: MongoAuthCollection, options: AuthStateOptions = {}): AuthState => {
-	return makeAuthStateFromStore(new MongoKeyValueStore(collection), options)
+	return buildAuthState(new MongoKeyValueStore(collection), options, true)
 }
 
 // ---- redis backend --------------------------------------------------------------------
@@ -1245,5 +1724,5 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 }
 
 export const useRedisAuthState = (client: RedisAuthClient, options: RedisAuthStateOptions = {}): AuthState => {
-	return makeAuthStateFromStore(new RedisKeyValueStore(client, options.keyPrefix ?? 'auth:'), options)
+	return buildAuthState(new RedisKeyValueStore(client, options.keyPrefix ?? 'auth:'), options, true)
 }

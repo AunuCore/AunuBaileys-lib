@@ -64,10 +64,14 @@ const sanitizePositiveMs = (value: number | undefined, fallback: number): number
 export const backoffDelay = (attempt: number, options: BackoffOptions = {}): number => {
 	// Options come from host config, so every field is sanitized at this
 	// boundary: a NaN/negative/zero base, a sub-1 factor, or a NaN cap must
-	// degrade to the defaults, never to a NaN or negative timer delay.
-	const base = sanitizePositiveMs(options.baseMs, 1000)
-	const factor = options.factor !== undefined && Number.isFinite(options.factor) && options.factor >= 1 ? options.factor : 2
-	const cap = sanitizePositiveMs(options.maxMs, 60_000)
+	// degrade to the defaults, never to a NaN or negative timer delay. A
+	// null options object from a JS host degrades to the defaults too —
+	// the `= {}` default only covers undefined, and dereferencing null
+	// would leak a raw TypeError out of a public function (HB-782).
+	const opts: BackoffOptions = options && typeof options === 'object' ? options : {}
+	const base = sanitizePositiveMs(opts.baseMs, 1000)
+	const factor = opts.factor !== undefined && Number.isFinite(opts.factor) && opts.factor >= 1 ? opts.factor : 2
+	const cap = sanitizePositiveMs(opts.maxMs, 60_000)
 	if (!Number.isFinite(attempt) || attempt < 0) {
 		return base
 	}

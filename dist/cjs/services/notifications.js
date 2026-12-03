@@ -13,6 +13,7 @@
 // nothing in the parse path may throw out of the handler.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.NotificationsService = void 0;
+const errors_js_1 = require("../kernel/errors.js");
 const groups_js_1 = require("./groups.js");
 const iq_js_1 = require("./iq.js");
 /** Bounded fan-out: one stanza never produces unbounded work. */
@@ -49,6 +50,21 @@ class NotificationsService {
         this.port = port;
         this.bus = bus;
         this.options = options;
+        // HB-786: a null port used to be stored verbatim and surface
+        // as a raw TypeError on the first start() (port.onNode), so
+        // refuse it at construction with a structured error instead
+        // (mirrors HB-776 GroupsService).
+        if (typeof port !== 'object' || port === null) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'NotificationsService requires a session port', {});
+        }
+        // HB-775: a null options object used to be stored verbatim
+        // (the default only covers undefined) and its first callback
+        // deref threw a raw TypeError that handle() swallowed while
+        // still acking the stanza — the host's callbacks vanished
+        // silently. Refuse it at construction instead.
+        if (typeof options !== 'object' || options === null) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'NotificationsService options must be an object when provided', {});
+        }
     }
     start() {
         if (this.offs.length > 0) {
@@ -157,7 +173,12 @@ class NotificationsService {
                         participants.push(participantId);
                     }
                 }
-                this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag });
+                // HB-682 add. 1: an action naming no participant is not a
+                // participant change — emitting an empty list would report
+                // a change with nobody in it (same guard as HB-682).
+                if (participants.length > 0) {
+                    this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag });
+                }
             }
             else if (child.tag === 'modify') {
                 // A participant changed number: same payload shape as the
@@ -169,7 +190,11 @@ class NotificationsService {
                         participants.push(participantId);
                     }
                 }
-                this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify' });
+                // HB-682 add. 1: same empty-participants guard as the
+                // participant-action branch above.
+                if (participants.length > 0) {
+                    this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify' });
+                }
             }
             else if (child.tag === 'create') {
                 // The <group> child carries the new group's metadata in
@@ -358,8 +383,21 @@ class NotificationsService {
                 });
             }
             else if (child.tag === 'participant') {
+                // HB-672 add. 1: carry WHO changed (the child's jid),
+                // their new role, and the stanza's author — emitting
+                // only { jid, action } lost the participant's identity
+                // permanently once the stanza was acked.
                 const action = (0, iq_js_1.attrOf)(child, 'action');
-                this.bus?.emit('newsletter-participants.update', { jid: from, ...(action ? { action } : {}) });
+                const user = (0, iq_js_1.attrOf)(child, 'jid');
+                const role = (0, iq_js_1.attrOf)(child, 'role');
+                const author = (0, iq_js_1.attrOf)(node, 'participant');
+                this.bus?.emit('newsletter-participants.update', {
+                    jid: from,
+                    ...(action ? { action } : {}),
+                    ...(user ? { user } : {}),
+                    ...(role ? { new_role: role } : {}),
+                    ...(author ? { author } : {})
+                });
             }
             else if (child.tag === 'update') {
                 const settingsNode = (0, iq_js_1.childOf)(child, 'settings');
@@ -373,7 +411,13 @@ class NotificationsService {
                     if (description !== undefined) {
                         settings['description'] = description;
                     }
-                    this.bus?.emit('newsletter-settings.update', { jid: from, settings });
+                    // HB-672 add. 2: an <update> whose <settings/> parsed
+                    // no fields is not a settings change — emitting an
+                    // empty settings object would report a change that
+                    // never happened.
+                    if (Object.keys(settings).length > 0) {
+                        this.bus?.emit('newsletter-settings.update', { jid: from, settings });
+                    }
                 }
             }
             // A <message> child carries proto-encoded channel content:
