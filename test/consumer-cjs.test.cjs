@@ -4,8 +4,12 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 
-const lib = require('aunucore-v3')
-const codec = require('aunucore-v3/codec')
+// The package is consumed by the name its own package.json declares:
+// 'aunucore-v3' in the development tree, '@aunucore/baileys' in the
+// published package — the exports map is identical either way.
+const packageName = require('../package.json').name
+const lib = require(packageName)
+const codec = require(packageName + '/codec')
 
 test('cjs consumer: main entry exposes the kernel surface', () => {
 	const node = { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } }
