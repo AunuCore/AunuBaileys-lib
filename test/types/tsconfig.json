@@ -1,1 +1,29 @@
-{"compilerOptions":{"forceConsistentCasingInFileNames":true,"lib":["ES2022"],"module":"Node16","moduleResolution":"Node16","noEmit":true,"skipLibCheck":false,"strict":true,"target":"ES2022","types":["node"]},"include":["consumer.ts","consumer.cts"]}
+{
+	// The consumers import the package by its development codename
+	// 'aunucore-v3'; the published package is named '@aunucore/baileys',
+	// so self-reference by name only resolves in the tree. These paths
+	// pin the codename to the built CJS declarations (the single target
+	// both the ESM and the CJS consumer can share) so the type check
+	// passes identically in the tree and in the published package.
+	"compilerOptions": {
+		"baseUrl": ".",
+		"forceConsistentCasingInFileNames": true,
+		"lib": ["ES2022"],
+		"module": "Node16",
+		"moduleResolution": "Node16",
+		"noEmit": true,
+		"paths": {
+			"aunucore-v3": ["../../dist/cjs/index.d.cts"],
+			"aunucore-v3/codec": ["../../dist/cjs/kernel/codec/index.d.cts"],
+			"aunucore-v3/diagnostics": ["../../dist/cjs/diagnostics/index.d.cts"],
+			"aunucore-v3/migration": ["../../dist/cjs/migration/index.d.cts"],
+			"aunucore-v3/session": ["../../dist/cjs/kernel/session/index.d.cts"],
+			"aunucore-v3/transport": ["../../dist/cjs/kernel/transport/index.d.cts"]
+		},
+		"skipLibCheck": false,
+		"strict": true,
+		"target": "ES2022",
+		"types": ["node"]
+	},
+	"include": ["consumer.ts", "consumer.cts"]
+}
