@@ -181,6 +181,23 @@ const hasTransportShape = (value) => {
         typeof candidate.onClose === 'function' &&
         typeof candidate.onError === 'function');
 };
+/**
+ * The shape a host-supplied creds store must have before the
+ * client may store it (HB-845): an object carrying the two
+ * function members the connect path dereferences — `load` is
+ * invoked while its result is being passed INTO the timeout
+ * race, so a shapeless store used to throw a raw TypeError out
+ * of connect() before any structured path could run. The
+ * optional pairing-window members are NOT required: they are
+ * typeof-checked at their use sites already.
+ */
+const hasCredsStoreShape = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    const candidate = value;
+    return typeof candidate.load === 'function' && typeof candidate.save === 'function';
+};
 class ClientFacade {
     events = new TypedBus();
     signal;
@@ -283,6 +300,13 @@ class ClientFacade {
             throw new ConfigError('bad-client-options', 'createClient requires a non-empty url');
         }
         this.url = options.url;
+        if (options.credsStore !== undefined && !hasCredsStoreShape(options.credsStore)) {
+            // HB-845: validated at construction, mirroring the
+            // transport factory's shape discipline (HB-797) — a
+            // shapeless store is a configuration failure here, not
+            // a raw TypeError out of the first connect().
+            throw new ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions');
+        }
         this.credsStore = options.credsStore ?? new MemoryCredsStore();
         this.initialCreds = options.initialCreds;
         if (options.signalProvider) {
@@ -743,6 +767,18 @@ class ClientFacade {
         }
         const normalized = normalizeCredentials(rawCreds);
         this.currentCreds = normalized;
+        // HB-820: the credentials the server just issued may carry
+        // a DIFFERENT identity than the set loaded at connect time
+        // (a host that rebuilds its raw creds per pairing attempt
+        // does exactly that). The owned provider was seeded from
+        // the loaded set, and a plain seed only fills empty slots —
+        // so without a re-seed here the provider would keep
+        // publishing bundles signed by the load-time identity while
+        // the handshake advertises the new one. The re-seed is a
+        // no-op when the identity already matches.
+        if (this.ownedSignalProvider) {
+            await this.ownedSignalProvider.reseedIdentity(signalSeedOf(normalized));
+        }
         // The pending pairing-code state ends BEFORE the save starts
         // (HB-750 add. 2): its expiry timer must never fire mid-save
         // and roll the just-issued credentials back to the pre-request
@@ -844,9 +880,9 @@ class ClientFacade {
     async rotateSignedPreKey() {
         await this.runPreKeyPass(async () => {
             try {
-                const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true });
+                const bundle = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }), 'ownPreKeyBundle');
                 if (this.isOpen) {
-                    await this.uploadPreKeyBundle(bundle);
+                    await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
                     this.unpublishedSignedRotation = false;
                     this.events.emit('prekeys.upload', { status: 'uploaded', uploaded: bundle.preKeys.length });
                 }
@@ -881,6 +917,24 @@ class ClientFacade {
         this.preKeyPassChain = run.then(() => undefined, () => undefined);
         return run;
     }
+    /**
+     * Race one signal-provider call on the pre-key path against
+     * the connect budget (HB-846): the handshake already bounds
+     * its bundle call (HB-767), but the upload/rotation path used
+     * to await the provider bare — an injected provider that
+     * never settles parked the shared pass chain forever, so no
+     * replenishment and no rotation could ever run again (not
+     * even after end()). The bound fails the pass with a
+     * structured error; the failure surfaces on the
+     * 'prekeys.upload' event like every other pass failure.
+     */
+    async boundPreKeyCall(promise, operation) {
+        return this.raceWithBound(promise, this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-call-timeout', `the signal provider did not answer "${operation}" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`, { operation }));
+    }
+    /** The upload half of a pre-key pass, bounded the same way (HB-846): its provider reads ride the same chain. */
+    async boundPreKeyUpload(promise) {
+        return this.raceWithBound(promise, this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-upload-timeout', `uploading the pre-key bundle did not settle within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+    }
     /** Registered-state entry point: start the rotation timer and kick one deduplicated replenishment pass. */
     onRegistered() {
         this.startSignedPreKeyRotation();
@@ -911,7 +965,7 @@ class ClientFacade {
         try {
             // Pass one mints no one-time keys: it only guarantees a local
             // signed pre-key exists and reports whether it changed.
-            const initial = await this.signal.ownPreKeyBundle({ oneTimeCount: 0 });
+            const initial = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'ownPreKeyBundle');
             const serverCount = await this.queryServerPreKeyCount();
             if (serverCount !== undefined &&
                 serverCount >= PREKEY_SUFFICIENT_COUNT &&
@@ -920,8 +974,8 @@ class ClientFacade {
                 this.events.emit('prekeys.upload', { status: 'sufficient', serverCount });
                 return;
             }
-            const bundle = await this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT });
-            await this.uploadPreKeyBundle(bundle);
+            const bundle = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT }), 'ownPreKeyBundle');
+            await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
             this.unpublishedSignedRotation = false;
             this.events.emit('prekeys.upload', {
                 status: 'uploaded',
@@ -1188,6 +1242,27 @@ class ClientFacade {
                         // instead of registering an identity the next
                         // restart would lose.
                         await this.saveCredsBounded(snapshotCredentials(this.currentCreds));
+                        // HB-827 (+ add. 1): the save above is an
+                        // await — the transport may have dropped, or
+                        // end() may have run, while it was in flight.
+                        // Promoting (or emitting 'creds') from here
+                        // would announce a registration over a dead
+                        // transport, or after 'close'. Mirror
+                        // finishPairing's post-save liveness guard:
+                        // fail the attempt instead, so the ordinary
+                        // attempt-failed + reconnect path owns what
+                        // happens next — and leave
+                        // unpersistedRegistration set, so the next
+                        // attempt retries the persist before it may
+                        // promote.
+                        if (this.ended) {
+                            throw new SessionError('client-closed', 'the client was closed while the recovered registration was being persisted', {
+                                state: this.machine.state
+                            });
+                        }
+                        if (!this.transport || this.machine.state !== 'handshake') {
+                            throw new SessionError('transport-closed', 'the transport was lost while the recovered registration was being persisted', { state: this.machine.state });
+                        }
                         this.unpersistedRegistration = false;
                         this.events.emit('creds', { creds: publicCredsView(this.currentCreds) });
                         this.pairingCodeManager.markPairingCompleted();
@@ -1347,13 +1422,7 @@ class ClientFacade {
         if (!provider) {
             return;
         }
-        const publicKey = new Uint8Array(33);
-        publicKey[0] = 0x05;
-        publicKey.set(creds.identityKey.publicKey, 1);
-        await provider.seedIdentity({
-            identity: { publicKey, privateKey: new Uint8Array(creds.identityKey.privateKey) },
-            registrationId: creds.registrationId
-        });
+        await provider.seedIdentity(signalSeedOf(creds));
     }
     /**
      * Restore the persisted pairing attempt window (spec Bagian 9/10),
@@ -1776,7 +1845,17 @@ class ClientFacade {
                 }
                 continue;
             }
-            this.onEncryptedFrame(frame);
+            if (!this.onEncryptedFrame(frame)) {
+                // The frame failed to decrypt and the transport is
+                // being closed (HB-813): the remaining frames in this
+                // chunk belong to the same dead cipher, and each one
+                // would call transport.close() again — one close (and
+                // on a real transport, one listener + force-timer)
+                // per garbage frame. Stop the chunk here; the
+                // handshake's early-frame loop already stops the
+                // same way.
+                break;
+            }
         }
     }
     /** Returns true when the frame decrypted, decoded and was routed; false when it failed and the session is being torn down. */
@@ -1901,8 +1980,20 @@ class ClientFacade {
             // (a transport-level reconnect would reopen a socket no
             // handler listens to: one ghost per drop, HB-692). Dispose
             // is idempotent, so this is safe alongside the dispose
-            // calls in end() and cleanupFailedAttempt().
-            released.dispose();
+            // calls in end() and cleanupFailedAttempt(). It is NOT
+            // guaranteed non-throwing, though (HB-812): a host
+            // dispose that throws must not abort the rest of this
+            // close path — the frame waiter, the 'close' event, the
+            // pending-send settlement and the reconnect scheduling
+            // below are all still owed. Guarded exactly as in end().
+            if (typeof released.dispose === 'function') {
+                try {
+                    released.dispose();
+                }
+                catch {
+                    // The close path continues; see the note above.
+                }
+            }
         }
         this.rejectFrameWaiter(new SessionError('transport-closed', 'the transport closed during the handshake'));
         this.events.emit('close', {
@@ -2029,6 +2120,20 @@ class ClientFacade {
 }
 const pairOf = (pair) => {
     return { public: pair.publicKey, private: pair.privateKey };
+};
+/**
+ * Translate credentials into the signal provider's seed shape
+ * (HB-733): creds hold the identity public key as 32 raw bytes,
+ * the signal store holds the 33-byte 0x05-prefixed form.
+ */
+const signalSeedOf = (creds) => {
+    const publicKey = new Uint8Array(33);
+    publicKey[0] = 0x05;
+    publicKey.set(creds.identityKey.publicKey, 1);
+    return {
+        identity: { publicKey, privateKey: new Uint8Array(creds.identityKey.privateKey) },
+        registrationId: creds.registrationId
+    };
 };
 /** Create a client facade. See ClientOptions for the wiring knobs. */
 export const createClient = (options) => {

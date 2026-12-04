@@ -169,6 +169,13 @@ class RichMenuBuilder {
         if (this.sender === undefined) {
             return fail('rich-menu-no-sender', 'this rich menu builder was created without a sender port; call build() and deliver the content yourself');
         }
+        // HB-843: a malformed sender port is refused structurally
+        // too (mirrors sendVia in message-builder): a null sender,
+        // or one without a send() method, would otherwise throw a
+        // raw TypeError out of send().
+        if (typeof this.sender !== 'object' || this.sender === null || typeof this.sender.send !== 'function') {
+            return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
+        }
         const built = this.build();
         return this.sender.send(jid, built.content);
     }
@@ -176,6 +183,16 @@ class RichMenuBuilder {
 exports.RichMenuBuilder = RichMenuBuilder;
 /** One-call recorded surface shape: build a rich menu from a spec and deliver it through a sender port. */
 const sendRichMenu = async (sender, jid, spec) => {
+    // HB-844: the sender port is validated at the boundary
+    // (mirrors sendVia in message-builder) — a missing or
+    // malformed sender used to throw a raw TypeError at the send
+    // call below.
+    if (sender === undefined) {
+        fail('rich-menu-no-sender', 'sendRichMenu requires a sender port; build the menu and deliver the content yourself');
+    }
+    if (typeof sender !== 'object' || sender === null || typeof sender.send !== 'function') {
+        fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
+    }
     const built = (0, exports.buildRichMenu)(spec);
     if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
         fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });

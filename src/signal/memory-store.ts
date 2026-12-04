@@ -423,6 +423,10 @@ export class InMemorySignalStore implements SignalStore {
 		}
 
 		const copied = keyIds.map((id) => reqId(id, 'retired sender-key id'))
-		setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, stateKey, copied)
+		// HB-788 add. 1: the eviction hook rides along, exactly as
+		// saveSenderKeyState above — a retired-id eviction used to
+		// be silent here (no count, no hook) while the auth-state
+		// adapter counts the same collection's evictions.
+		setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, stateKey, copied, (key) => this.noteEviction('senderKey', key))
 	}
 }

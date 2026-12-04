@@ -239,6 +239,12 @@ export class ReactionTapWatcher {
         if (!source || typeof source.onReaction !== 'function' || typeof handler !== 'function') {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler');
         }
+        // HB-831: the options argument is validated like the source
+        // and handler — null used to throw a raw TypeError reading
+        // .now below (the default only covers undefined).
+        if (!options || typeof options !== 'object') {
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher options must be an object when present');
+        }
         this.options = options;
         this.now = options.now ?? Date.now;
         this.unsubscribe = source.onReaction((event) => {

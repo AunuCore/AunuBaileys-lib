@@ -31,6 +31,19 @@ const MAX_GROUP_ID_LENGTH = 256;
 const MAX_SKIPPED_MESSAGE_KEYS = 200;
 const MAX_CHAIN_JUMP = 1_000;
 /**
+ * How many replaced sender-key ids are remembered per
+ * (group, sender) state key (HB-695 addendum 3): the retired list
+ * is the only thing standing between a delayed backlog
+ * distribution and a rollback onto an abandoned chain, so it must
+ * outlast any plausible rotation burst — a sender reinstalling
+ * nine times in a row already overflowed the original eight, and
+ * the ninth rotation forgot the first id permanently, in memory
+ * AND in the persisted slot. Sixty-four stays small next to the
+ * 1_000 state-key budget of the maps holding the lists, so the
+ * total footprint stays bounded (invariant A).
+ */
+const MAX_RETIRED_SENDER_KEY_IDS = 64;
+/**
  * Bound on one serialised signal operation and on the identity
  * bootstrap (HB-577): the same 30s default the per-chat locks and
  * the handshake use elsewhere in this tree. A host store call that
@@ -172,7 +185,25 @@ class EngineStorageAdapter {
         this.pendingPeerIdentities.delete(canonical);
     }
     async loadSession(id) {
-        const serialized = await this.store.loadSession(id);
+        let serialized;
+        try {
+            serialized = await this.store.loadSession(id);
+        }
+        catch (err) {
+            // A host store that throws on the read is an
+            // infrastructure failure (HB-660 addendum 6): surface
+            // it as signal/store-failed, which the message layer
+            // does not count toward session escalation — folding
+            // it into a decrypt failure would punish a healthy
+            // session for a store flake. A record that loads fine
+            // but does not parse keeps the corrupt-session
+            // diagnosis below.
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('store-failed', `failed to load the stored session: ${describe(err)}`, {
+                address: id
+            });
+        }
         if (serialized === undefined)
             return null;
         let parsed;
@@ -236,7 +267,31 @@ class EngineStorageAdapter {
         // session operation succeeds (HB-550 facet) — while a staged
         // pin already answers later checks within the same operation.
         const canonical = canonicalPeerIdentifier(identifier, deviceHint);
-        const stored = await this.store.loadPeerIdentity(canonical);
+        let stored;
+        try {
+            stored = await this.store.loadPeerIdentity(canonical);
+        }
+        catch (err) {
+            // A trust-check READ that fails is a store failure,
+            // not a trust verdict and not a decrypt failure
+            // (HB-660 addendum 5): the SignalError propagates
+            // through the engine untouched on both the
+            // provider-driven ratchet path — where the decrypt
+            // has already succeeded by the time the engine asks —
+            // and the engine-driven pre-key path, so neither
+            // reports it as signal/decrypt-failed or counts it
+            // toward session escalation. No pin is staged on a
+            // guess: without the stored record there is no
+            // verdict to give, and the delivery that hit the
+            // flake is recoverable by redelivery once the store
+            // answers again — the session record is only stored
+            // after this check passes.
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('store-failed', `failed to load the peer identity for the trust check: ${describe(err)}`, {
+                peerId: canonical
+            });
+        }
         const known = stored ?? this.pendingPeerIdentities.get(canonical);
         if (known === undefined) {
             if (this.pendingPeerIdentities.size >= MAX_PENDING_PEER_IDENTITIES) {
@@ -255,21 +310,59 @@ class EngineStorageAdapter {
         const keyId = typeof id === 'string' ? Number.parseInt(id, 10) : id;
         if (!Number.isInteger(keyId))
             return undefined;
-        const record = await this.store.loadPreKey(keyId);
+        let record;
+        try {
+            record = await this.store.loadPreKey(keyId);
+        }
+        catch (err) {
+            // Host store throw on the read: an infrastructure
+            // failure, reported as signal/store-failed
+            // (HB-660 addendum 6) — never folded into the
+            // decrypt failure the engine caller would
+            // otherwise misreport it as.
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('store-failed', `failed to load the stored pre-key: ${describe(err)}`, { keyId });
+        }
         if (!record)
             return undefined;
+        // The record is shape-validated before its key pair is
+        // dereferenced (HB-800 addendum 1): a malformed record
+        // must fail with the corrupt-record diagnosis, not a
+        // raw TypeError inside the engine's session build.
+        assertStoredPreKey(record);
         return { privKey: Buffer.from(record.keyPair.privateKey), pubKey: Buffer.from(record.keyPair.publicKey) };
     }
     async removePreKey(id) {
         await this.store.removePreKey(id);
     }
     async loadSignedPreKey(id) {
-        const record = await this.store.loadSignedPreKey(id);
+        let record;
+        try {
+            record = await this.store.loadSignedPreKey(id);
+        }
+        catch (err) {
+            // Host store throw on the read: an infrastructure
+            // failure, reported as signal/store-failed
+            // (HB-660 addendum 6). A record that is simply
+            // absent keeps the missing-signed-pre-key
+            // diagnosis below.
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('store-failed', `failed to load the stored signed pre-key: ${describe(err)}`, {
+                keyId: id ?? null
+            });
+        }
         if (!record) {
             throw new errors_js_1.SignalError('missing-signed-pre-key', 'no signed pre-key is stored for this identity', {
                 keyId: id ?? null
             });
         }
+        // The record is shape-validated before its key pair is
+        // dereferenced (HB-800 addendum 1): a malformed record
+        // must fail with the corrupt-record diagnosis, not a
+        // raw TypeError inside the engine's session build.
+        assertStoredSignedPreKey(record);
         return { privKey: Buffer.from(record.keyPair.privateKey), pubKey: Buffer.from(record.keyPair.publicKey) };
     }
     async getOurRegistrationId() {
@@ -459,6 +552,26 @@ const assertStoredRegistrationId = (registrationId) => {
     }
 };
 /**
+ * Shape guard for a one-time pre-key record loaded from a host
+ * store (HB-800 addendum 1): the engine storage adapter hands the
+ * record's key pair straight to the engine's session build, so a
+ * damaged record — missing key pair, a private key stored as a
+ * string — must fail here with a structured error instead of a raw
+ * TypeError the caller then misreports as a decrypt failure.
+ */
+const assertStoredPreKey = (record) => {
+    if (!isRecord(record) ||
+        !isIntegerInRange(record.keyId, 0, MAX_KEY_ID) ||
+        !isRecord(record.keyPair) ||
+        !isPublicKey(record.keyPair.publicKey) ||
+        !isBytes(record.keyPair.privateKey) ||
+        record.keyPair.privateKey.byteLength !== 32) {
+        throw new errors_js_1.SignalError('corrupt-pre-key', 'stored pre-key record is malformed', {
+            keyId: isRecord(record) ? record.keyId : null
+        });
+    }
+};
+/**
  * Shape guard for a signed pre-key record loaded from a host store,
  * shared by every path that consumes one (HB-800): the record is key
  * material a bundle will publish verbatim or a caller will trust, so
@@ -479,6 +592,28 @@ const assertStoredSignedPreKey = (record) => {
         throw new errors_js_1.SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
             keyId: isRecord(record) ? record.keyId : null
         });
+    }
+};
+/**
+ * Consistency companion to the shape guard (HB-577 addendum): a
+ * stored signed pre-key whose signature does not verify against
+ * the CURRENT stored identity is a corrupt pair — the two halves
+ * landed from different bootstrap attempts — and every path that
+ * hands the record out must refuse it, not only the bundle path:
+ * publishing the pair hands peers a bundle every one of them
+ * rejects. Runs after the shape guard, so the fields it reads are
+ * known to be well-formed bytes.
+ */
+const assertStoredSignedPreKeySignature = (record, identity) => {
+    let valid = false;
+    try {
+        valid = engine_api_js_1.engine.curve.verifySignature(Buffer.from(identity.publicKey), Buffer.from(record.keyPair.publicKey), Buffer.from(record.signature));
+    }
+    catch {
+        valid = false;
+    }
+    if (!valid) {
+        throw new errors_js_1.SignalError('corrupt-signed-pre-key', 'stored signed pre-key signature does not verify against the stored identity key', { keyId: record.keyId });
     }
 };
 /**
@@ -967,6 +1102,125 @@ class EngineSignalProvider {
             throw new errors_js_1.SignalError('store-failed', `failed to seed signal identity: ${describe(err)}`);
         }
     }
+    /**
+     * Replace the held identity outright (HB-820): seedIdentity
+     * only fills EMPTY slots, which is the right discipline at
+     * load time — but a pairing completion can legitimately
+     * deliver credentials whose identity differs from the loaded
+     * set (a host that rebuilds its raw creds per attempt), and
+     * then the provider must follow the NEW credentials, or every
+     * bundle it publishes keeps being signed by the load-time
+     * identity while the handshake advertises the new one. The
+     * replacement is a no-op when the seed already matches, mints
+     * a fresh signed pre-key under the new identity (the stored
+     * record is signed by the old one and would fail the bundle's
+     * own signature check), and frees the bootstrap memo so the
+     * next identity read re-loads from the store.
+     */
+    async reseedIdentity(seed) {
+        assertStoredIdentity(seed?.identity);
+        assertStoredRegistrationId(seed?.registrationId);
+        // Same capture discipline as seedIdentity: an attempt in
+        // flight is queued ahead of this call on the identity
+        // chain, so awaiting it inside the locked body is safe.
+        const inFlight = this.identityReady;
+        return this.serializeOp('identity', () => this.reseedIdentityLocked(seed, inFlight));
+    }
+    async reseedIdentityLocked(seed, inFlight) {
+        if (inFlight) {
+            await inFlight.then(() => undefined, () => undefined);
+        }
+        try {
+            const existingIdentity = await this.store.loadIdentity();
+            const existingRegistrationId = await this.store.loadRegistrationId();
+            const sameIdentity = existingIdentity !== undefined &&
+                existingIdentity.publicKey.length === seed.identity.publicKey.length &&
+                existingIdentity.publicKey.every((byte, index) => byte === seed.identity.publicKey[index]) &&
+                existingIdentity.privateKey.length === seed.identity.privateKey.length &&
+                existingIdentity.privateKey.every((byte, index) => byte === seed.identity.privateKey[index]);
+            if (sameIdentity && existingRegistrationId === seed.registrationId) {
+                return;
+            }
+            const identity = {
+                publicKey: new Uint8Array(seed.identity.publicKey),
+                privateKey: new Uint8Array(seed.identity.privateKey)
+            };
+            await this.store.saveIdentity(identity);
+            await this.store.saveRegistrationId(seed.registrationId);
+            // The stored signed pre-key is signed by the previous
+            // identity: mint a fresh one under the new identity at
+            // the next id, so the "current" record (the highest id)
+            // verifies against the identity now advertised.
+            const currentSignedPreKey = await this.store.loadSignedPreKey();
+            await this.createSignedPreKeyRaw(identity, (currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1) + 1);
+            // HB-861: the mint above only covers the NEXT id — every
+            // older signed pre-key is still signed by the previous
+            // identity, and generateSignedPreKey(id) verifies the
+            // stored record against the CURRENT identity, so each of
+            // those ids was wedged forever by the HB-668/HB-708
+            // idempotency rule ("a stored id is never re-minted").
+            // Re-mint each of them under the new identity too, so
+            // the old ids stay usable (the e2e rig asks for id 1
+            // by name after a pairing reseed).
+            if (existingIdentity !== undefined && currentSignedPreKey !== undefined) {
+                await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
+            }
+            // The bootstrap memo still holds the previous identity:
+            // free it so the next identity read re-loads from the
+            // store instead of serving the replaced set.
+            this.identityReady = undefined;
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.SignalError)
+                throw err;
+            throw new errors_js_1.SignalError('store-failed', `failed to reseed signal identity: ${describe(err)}`);
+        }
+    }
+    /**
+     * Re-mint, under `newIdentity`, every stored signed pre-key id
+     * up to `highestOldId` that is signed by `oldIdentity`
+     * (HB-861). Signed pre-key ids are minted monotonically from
+     * INITIAL_SIGNED_PRE_KEY_ID, so the whole stale set lives in
+     * 1..highestOldId and is found by probing — the store
+     * interface has no id enumeration. Only records that verify
+     * under the replaced identity are touched: a foreign or
+     * malformed record must keep being refused (HB-577 add. 2 /
+     * HB-800), never silently healed — and the freshly minted
+     * next id is outside the probed range, so the idempotency
+     * invariant still holds for everything current. Best-effort
+     * per id: a throwing store read or a failed re-mint leaves
+     * that id wedged exactly as it was before the reseed, and
+     * must not fail the reseed itself (the new identity, the
+     * registration id and the fresh signed pre-key are already
+     * saved by then).
+     */
+    async invalidateSupersededSignedPreKeys(oldIdentity, newIdentity, highestOldId) {
+        for (let keyId = INITIAL_SIGNED_PRE_KEY_ID; keyId <= highestOldId; keyId += 1) {
+            let record;
+            try {
+                record = await this.store.loadSignedPreKey(keyId);
+            }
+            catch {
+                continue;
+            }
+            if (!record) {
+                continue;
+            }
+            try {
+                assertStoredSignedPreKeySignature(record, oldIdentity);
+            }
+            catch {
+                // Not verifiably ours under the replaced identity.
+                continue;
+            }
+            try {
+                await this.createSignedPreKeyRaw(newIdentity, keyId);
+            }
+            catch {
+                // Best-effort: this id stays wedged, as before.
+            }
+        }
+    }
     /** Identity material is generated once, through the store, then reused. */
     ensureIdentity() {
         if (!this.identityReady) {
@@ -1174,6 +1428,13 @@ class EngineSignalProvider {
             // either deref into a raw TypeError or hand back as if
             // it were valid.
             assertStoredSignedPreKey(existing);
+            // Shape is not consistency (HB-577 addendum 2): the
+            // record is also verified against the current
+            // identity before it is handed back, exactly as the
+            // bundle path refuses it — a host assembling its own
+            // bundle from this return value must not publish a
+            // signed pre-key every peer will reject.
+            assertStoredSignedPreKeySignature(existing, identity);
             return copySignedPreKeyRecord(existing);
         }
         return this.createSignedPreKeyRaw(identity, keyId);
@@ -1226,16 +1487,7 @@ class EngineSignalProvider {
         // from different attempts, and publishing the pair would hand
         // peers a bundle every one of them rejects. Fail loudly here
         // instead of shipping the corrupt pair.
-        let storedSignatureValid = false;
-        try {
-            storedSignatureValid = engine_api_js_1.engine.curve.verifySignature(Buffer.from(identity.publicKey), Buffer.from(current.keyPair.publicKey), Buffer.from(current.signature));
-        }
-        catch {
-            storedSignatureValid = false;
-        }
-        if (!storedSignatureValid) {
-            throw new errors_js_1.SignalError('corrupt-signed-pre-key', 'stored signed pre-key signature does not verify against the stored identity key', { keyId: current.keyId });
-        }
+        assertStoredSignedPreKeySignature(current, identity);
         let signedPreKeyChanged = false;
         if (options.rotateSignedPreKey) {
             const nextKeyId = current.keyId + 1;
@@ -2068,12 +2320,6 @@ class EngineSignalProvider {
      */
     async retiredSenderKeyIdsFor(stateKey) {
         if (!this.retiredHydrated.has(stateKey)) {
-            if (this.retiredHydrated.size >= 1_000) {
-                const oldest = this.retiredHydrated.values().next();
-                if (!oldest.done)
-                    this.retiredHydrated.delete(oldest.value);
-            }
-            this.retiredHydrated.add(stateKey);
             if (typeof this.store.loadRetiredSenderKeyIds === 'function') {
                 let raw;
                 try {
@@ -2097,12 +2343,30 @@ class EngineSignalProvider {
                         if (!merged.includes(id))
                             merged.push(id);
                     }
-                    while (merged.length > 8) {
+                    while (merged.length > MAX_RETIRED_SENDER_KEY_IDS) {
                         merged.shift();
                     }
                     this.retiredSenderKeyIds.set(stateKey, merged);
                 }
             }
+            // The state key is marked hydrated ONLY once the
+            // durable slot has actually been read (HB-695
+            // addendum 4): the memo used to be written before the
+            // load, so one transient load failure poisoned it for
+            // the provider's whole lifetime — every later call
+            // skipped the hydration and consulted an in-memory
+            // list that had never seen the persisted ids, and
+            // the retirement guard went blind to everything a
+            // previous life had recorded. A failed load now
+            // leaves the key un-hydrated, so the next call
+            // retries the read instead of trusting the empty
+            // list.
+            if (this.retiredHydrated.size >= 1_000) {
+                const oldest = this.retiredHydrated.values().next();
+                if (!oldest.done)
+                    this.retiredHydrated.delete(oldest.value);
+            }
+            this.retiredHydrated.add(stateKey);
         }
         return this.retiredSenderKeyIds.get(stateKey) ?? [];
     }
@@ -2124,7 +2388,7 @@ class EngineSignalProvider {
         }
         if (!retired.includes(keyId)) {
             retired.push(keyId);
-            while (retired.length > 8) {
+            while (retired.length > MAX_RETIRED_SENDER_KEY_IDS) {
                 retired.shift();
             }
         }

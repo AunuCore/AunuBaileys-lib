@@ -102,6 +102,17 @@ export type MessagesEventMap = {
     'messages.dead-letter-evicted': {
         entry: DeadLetterEntry;
     };
+    /**
+     * A dead-letter entry that had already been announced on
+     * 'messages.dead-letter' was retracted by a retry-receipt
+     * rollback (HB-614 addendum 9): the list and the event stream
+     * stay consistent — a host that heard the first event and then
+     * reads the list learns here why the entry is gone, instead of
+     * chasing a ghost entry that never existed in the list it sees.
+     */
+    'messages.dead-letter-retracted': {
+        entry: DeadLetterEntry;
+    };
     'messages.receipt-failed': {
         chatId: string;
         id: string;
@@ -193,11 +204,23 @@ export type MessagesEventMap = {
         member: string;
         code: string;
     };
-    /** A 1:1 retry receipt could not be answered: the message is not in the store, or the per-message re-send budget is exhausted. */
+    /** A 1:1 retry receipt could not be answered: the message is not in the store, or the per-message re-send budget is exhausted. A group retry receipt whose distribution record is gone answers with 'distribution-record-missing' (HB-811) instead of vanishing in silence like it used to. */
     'messages.retry-not-found': {
         chatId: string;
         messageId: string;
-        reason: 'not-in-store' | 'retry-limit';
+        reason: 'not-in-store' | 'retry-limit' | 'distribution-record-missing';
+    };
+    /**
+     * A peer's retry-receipt bundle-injection budget
+     * (MAX_RETRY_BUNDLE_INJECTIONS) is exhausted and a fresh bundle
+     * was refused (HB-614 addendum 7): the refusal is observable
+     * here — the group branch used to surface only a misleading
+     * 'distribution-failed' no-session, and the 1:1 branch only
+     * 'retry-unresolvable', neither naming the spent budget. Emitted
+     * once per exhaustion episode, not per refused receipt.
+     */
+    'messages.retry-bundle-budget-exhausted': {
+        peerId: string;
     };
     /**
      * A 1:1 retry receipt could not be answered because we hold no
@@ -331,6 +354,18 @@ export declare class MessagesService implements DomainService {
     private readonly lockTimeoutMs;
     private readonly lockAbandonMs;
     private readonly now;
+    /**
+     * Second retention tier for the bounded bookkeeping maps below
+     * (HB-825, HB-826, HB-609 addendum 9, HB-614 addendum 10): a
+     * capacity eviction from a primary map lands here instead of
+     * vanishing, and every read consults both tiers, so a flood of
+     * newer entries can no longer reset a retry cap, a bundle
+     * budget, an escalation strike count, a parse-failure record or
+     * a dedup key merely by outnumbering it. Each tier keeps its own
+     * cap, so the total bound per collection is twice its documented
+     * cap (invariant A) — eviction still happens, one tier later.
+     */
+    private readonly dedupEvicted;
     private readonly dedup;
     private readonly deadLetterList;
     private readonly locks;
@@ -364,6 +399,7 @@ export declare class MessagesService implements DomainService {
      */
     private readonly distributionDelivered;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
+    private readonly retryCountsEvicted;
     private readonly retryCounts;
     /**
      * Per-peer retry-receipt BUNDLE injection counts (HB-614
@@ -373,7 +409,10 @@ export declare class MessagesService implements DomainService {
      * — a receipt the cap or the group gate will reject must not
      * be able to force unbounded session rebuilds.
      */
+    private readonly retryBundleInjectionsEvicted;
     private readonly retryBundleInjections;
+    /** Peers whose bundle-budget exhaustion was already announced (HB-614 addendum 7): one event per episode. */
+    private readonly bundleBudgetExhaustedNotified;
     /**
      * Serial chain for retry-receipt handling (HB-614 addendum 5):
      * the cap is charged synchronously in the handler but refunded
@@ -400,6 +439,7 @@ export declare class MessagesService implements DomainService {
      * consume the other's recovery); reset by the next successful
      * decrypt on the same (chat, peer) pair.
      */
+    private readonly decryptFailuresEvicted;
     private readonly decryptFailures;
     /**
      * Ids of messages that DECRYPTED but failed to parse (HB-609
@@ -412,7 +452,11 @@ export declare class MessagesService implements DomainService {
      * layer simply cannot read. Bounded with oldest-first eviction
      * (invariant A): an evicted id's redelivery counts again, which
      * is safe — eviction needs a thousand newer parse failures.
+     * The eviction itself lands in the second retention tier
+     * (HB-609 addendum 9), so the thousand-entry flood that used to
+     * reopen this hole now has to fill both tiers first.
      */
+    private readonly parseFailedIdsEvicted;
     private readonly parseFailedIds;
     /**
      * Ids of messages that DECRYPTED and parsed but whose store
@@ -868,6 +912,35 @@ export declare class MessagesService implements DomainService {
      */
     private emitMediaRetryUpdate;
     private handleRetryReceipt;
+    /** Dedup membership across both tiers (HB-826). */
+    private dedupHas;
+    /** Record a dedup key in the primary tier, superseding any evicted-tier copy. */
+    private dedupSet;
+    /** Parse-failure record membership across both tiers (HB-609 addendum 9). */
+    private parseFailedHas;
+    /** Record a parse-failed id in the primary tier, superseding any evicted-tier copy. */
+    private parseFailedSet;
+    /** Decrypt-failure strike count across both tiers (HB-609 addendum 9). */
+    private decryptFailureCountOf;
+    private setDecryptFailureCount;
+    private deleteDecryptFailureCount;
+    /** Retry re-send count across both tiers (HB-825). */
+    private retryCountOf;
+    private setRetryCount;
+    private deleteRetryCount;
+    /** Bundle-injection budget consumption across both tiers (HB-614 addendum 10). */
+    private bundleInjectionCountOf;
+    private setBundleInjectionCount;
+    private deleteBundleInjectionCount;
+    /**
+     * Return one bundle-injection budget unit to a peer (HB-614
+     * addendum 7): a counted unit is returned when the re-send the
+     * injection enabled SUCCEEDED, so a peer whose session keeps
+     * being rebuilt by successful recoveries never runs dry over a
+     * long service lifetime. Refunding also re-arms the exhaustion
+     * announcement for the next episode.
+     */
+    private refundBundleInjection;
     /**
      * Consume one bundle-injection budget unit for a peer (HB-614
      * addendum 6): true while the peer is under
@@ -876,7 +949,8 @@ export declare class MessagesService implements DomainService {
      * before the store lookup, because distribution ids are never
      * in the store) still holds; what changes is that a flood of
      * bundle-carrying receipts can no longer rebuild the session
-     * without bound.
+     * without bound. A refusal is announced once per episode
+     * (HB-614 addendum 7).
      */
     private tryConsumeBundleInjection;
     /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */

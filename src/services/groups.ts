@@ -104,8 +104,20 @@ const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
 
 const newKey = (): string => randomBytes(10).toString('hex')
 
-/** One normalization for group ids: a bare id keys as the full @g.us jid everywhere (HB-793). */
-const normalizeGroupId = (id: string): string => (id.includes('@') ? id : `${id}@g.us`)
+/**
+ * One normalization for group ids: a bare id keys as the full @g.us
+ * jid everywhere (HB-793). HB-804: a non-string id used to throw a
+ * raw TypeError from `.includes` here — for leaveGroup only after
+ * its query had already departed — so refuse it at this choke
+ * point with a structured error instead.
+ */
+const normalizeGroupId = (id: string): string => {
+	if (typeof id !== 'string') {
+		throw new KernelError('service/invalid-request', 'a group id must be a string', {})
+	}
+
+	return id.includes('@') ? id : `${id}@g.us`
+}
 
 /**
  * HB-794: callers never receive the cached object itself — a host that
@@ -335,7 +347,15 @@ export class GroupsService implements DomainService {
 	}
 
 	private groupQuery(jid: string, type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
-		return this.iq.queryIq({ to: jid, xmlns: 'w:g2', type, children })
+		// HB-849 (+ add. 1): the id used to be passed through raw as
+		// the query's `to` — a non-string went out with no valid
+		// address at all (its failure only surfaced later, in a
+		// method's tail call), and a bare string id addressed a
+		// non-group jid on write paths while the read path
+		// normalized the same id. Normalize at this choke point so
+		// every group method addresses the wire the same way, and a
+		// non-string is refused before anything is sent.
+		return this.iq.queryIq({ to: normalizeGroupId(jid), xmlns: 'w:g2', type, children })
 	}
 
 	async getGroupMetadata(jid: string, options?: { fresh?: boolean }): Promise<GroupMetadata> {
@@ -393,6 +413,31 @@ export class GroupsService implements DomainService {
 	}
 
 	async createGroup(subject: string, participants: string[]): Promise<GroupMetadata> {
+		// HB-805: a non-string subject used to be dropped by the
+		// encoder, so the group was created without the requested
+		// subject while the call resolved as a success.
+		if (typeof subject !== 'string' || subject.length === 0) {
+			throw new KernelError('service/invalid-request', 'createGroup requires a non-empty string subject', {})
+		}
+
+		// HB-803: a non-array participants value (a string or number
+		// carries a length too) used to pass the cap check below and
+		// then throw a raw TypeError from .map; a null value threw
+		// on the length read itself.
+		if (!Array.isArray(participants)) {
+			throw new KernelError('service/invalid-request', 'createGroup requires an array of participant jids', {})
+		}
+
+		// HB-851 (+ add. 1): an element that is not a non-empty
+		// string used to go out as a <participant> whose jid the
+		// encoder dropped (or an empty jid verbatim), so the group
+		// was created without that member while the call resolved.
+		for (const participant of participants) {
+			if (typeof participant !== 'string' || participant.length === 0) {
+				throw new KernelError('service/invalid-request', 'createGroup participants must be non-empty string jids', {})
+			}
+		}
+
 		// A create is a single stanza that makes a single group, so an
 		// oversize participant list cannot be batched the way list-shaped
 		// calls are: splitting it would create several groups, or one
@@ -421,19 +466,45 @@ export class GroupsService implements DomainService {
 	}
 
 	async leaveGroup(jid: string): Promise<void> {
-		await this.groupQuery(GROUP_SERVER_JID, 'set', [
-			{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id: jid } }] }
-		])
+		// HB-849 add. 1: the <group id> child is the other wire
+		// surface carrying the caller's id (the query itself is
+		// addressed to the group server) — a bare id used to ride
+		// here verbatim while the read path normalized it. The
+		// normalization also refuses a non-string id before the
+		// query departs (HB-804's departed-then-failed facet).
+		const id = normalizeGroupId(jid)
+		await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id } }] }])
 		this.invalidateGroupMetadata(jid)
 	}
 
 	async updateSubject(jid: string, subject: string): Promise<void> {
+		// HB-847: TextEncoder.encode stringifies almost anything
+		// (42 -> "42", null -> "null", {} -> "[object Object]",
+		// undefined -> ""), so a wrong-typed subject used to be
+		// written to the group verbatim; the one input that did
+		// throw (a Symbol) threw a raw TypeError. Refuse a
+		// wrong-typed or empty subject at the boundary instead.
+		if (typeof subject !== 'string' || subject.length === 0) {
+			throw new KernelError('service/invalid-request', 'updateSubject requires a non-empty string subject', {})
+		}
+
 		await this.groupQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }])
 		this.invalidateGroupMetadata(jid)
 		this.bus?.emit('groups.update', { groups: [{ id: jid, subject }] })
 	}
 
 	async updateDescription(jid: string, description?: string): Promise<void> {
+		// HB-848: a wrong-typed description used to be stringified
+		// into the body when truthy (5 -> "5", true -> "true") and
+		// to silently DELETE the description when falsy (0, null) —
+		// while the emit echoed the raw wrong-typed value. Only a
+		// string (set) or undefined (the explicit delete) is
+		// meaningful, so the emit below only ever carries a
+		// validated value.
+		if (description !== undefined && typeof description !== 'string') {
+			throw new KernelError('service/invalid-request', 'updateDescription description must be a string when present', {})
+		}
+
 		const metadata = await this.getGroupMetadata(jid)
 		const prev = metadata.descriptionId
 		await this.groupQuery(jid, 'set', [
@@ -455,6 +526,20 @@ export class GroupsService implements DomainService {
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
 		if (!Array.isArray(participants) || participants.length === 0) {
 			throw new KernelError('service/invalid-request', 'participantsUpdate requires at least one participant', {})
+		}
+
+		// HB-852 (+ add. 1): an element that is not a non-empty
+		// string used to go out as a <participant> whose jid the
+		// encoder dropped (or an empty jid verbatim); the guarded
+		// response side then produced no outcome for it, so the
+		// call resolved as if the participant had been processed —
+		// and a batch of only such elements still emitted a
+		// group-participants.update naming nobody. Validate the
+		// whole list before any stanza is sent.
+		for (const participant of participants) {
+			if (typeof participant !== 'string' || participant.length === 0) {
+				throw new KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {})
+			}
 		}
 
 		// One stanza carries at most MAX_PARTICIPANTS participants: send
@@ -490,11 +575,17 @@ export class GroupsService implements DomainService {
 			}
 
 			outcomes.push(...batchOutcomes)
-			this.bus?.emit('group-participants.update', {
-				id: jid,
-				participants: batchOutcomes.map((entry) => entry.jid),
-				action
-			})
+			// HB-852 add. 1, layered with the element guard above
+			// (mirroring HB-682 add. 1 on the inbound side): a batch
+			// the server answered without naming any participant
+			// changed nobody, so it earns no update event.
+			if (batchOutcomes.length > 0) {
+				this.bus?.emit('group-participants.update', {
+					id: jid,
+					participants: batchOutcomes.map((entry) => entry.jid),
+					action
+				})
+			}
 		}
 
 		this.invalidateGroupMetadata(jid)
@@ -668,6 +759,14 @@ export class GroupsService implements DomainService {
 	}
 
 	async fetchAllParticipating(): Promise<Record<string, GroupMetadata>> {
+		// HB-795 add. 1: snapshot the fetch tickets as the bulk
+		// query is sent. A ticket already in this snapshot belongs
+		// to a single fetch that started before the query, so the
+		// bulk result is newer than it; a ticket created after the
+		// snapshot belongs to a fetch that started after the query
+		// was sent and reflects server state at least as new, so
+		// the bulk pass must not delete it (see the loop below).
+		const ticketsAtSend = new Map(this.metadataFetchTicket)
 		const result = await this.iq.queryIq({
 			to: GROUP_SERVER_JID,
 			xmlns: 'w:g2',
@@ -691,10 +790,18 @@ export class GroupsService implements DomainService {
 			try {
 				const meta = parseGroupNode(groupNode)
 				data[meta.id] = meta
-				// HB-795: this bulk result is newer than any single fetch
-				// still in flight for the group, so that fetch must not
-				// overwrite it when it resolves.
-				this.metadataFetchTicket.delete(meta.id)
+				// HB-795: this bulk result is newer than a single
+				// fetch that was already in flight when the bulk
+				// query was sent, so that fetch must not overwrite
+				// it when it resolves — retire its ticket. A ticket
+				// created after the query was sent (HB-795 add. 1)
+				// belongs to the newer fetch and is left alone: it
+				// keeps its right to write the cache when it
+				// resolves.
+				const sentTicket = ticketsAtSend.get(meta.id)
+				if (sentTicket !== undefined && this.metadataFetchTicket.get(meta.id) === sentTicket) {
+					this.metadataFetchTicket.delete(meta.id)
+				}
 				// HB-794: the cache holds a copy, not the object handed
 				// back to the caller and emitted on the bus.
 				this.cacheMetadata(copyGroupMetadata(meta))

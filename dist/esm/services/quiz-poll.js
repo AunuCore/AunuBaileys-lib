@@ -107,6 +107,12 @@ export class QuizPollTracker {
     descriptors = new BoundedMap({ maxEntries: MAX_QUIZ_DESCRIPTORS });
     constructor(polls) {
         this.polls = polls;
+        // HB-829: refuse a missing poll manager at construction
+        // with a structured error instead of letting the first
+        // getResults call throw a raw TypeError.
+        if (!polls || typeof polls !== 'object') {
+            fail('quiz-invalid-input', 'QuizPollTracker requires a poll manager');
+        }
     }
     /** Bind a descriptor to a poll id (the id returned when the poll was created). */
     register(pollId, descriptor) {

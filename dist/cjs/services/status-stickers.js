@@ -184,7 +184,10 @@ exports.parseMusicUrlHost = parseMusicUrlHost;
  * 'evil-example.test' does not match the entry 'example.test'.
  */
 const isMusicHostAllowed = (rawUrl, allowedHosts) => {
-    if (allowedHosts === undefined || allowedHosts.length === 0) {
+    // HB-836: a null allowlist reads as "no allowlist" (fail
+    // closed, per the contract above) — it used to throw a raw
+    // TypeError reading .length.
+    if (!allowedHosts || allowedHosts.length === 0) {
         return false;
     }
     let allowlist;
@@ -222,12 +225,22 @@ const validateMusicTrack = (value, kind, what, allowedHosts) => {
 // ---- builders: validate, then deferred refusal, per constructor ---------------------
 const buildMusicMessage = (input, options = {}) => {
     const kind = 'music-message';
+    // HB-817: the options argument is validated at the boundary —
+    // null used to throw a raw TypeError reading .allowedHosts
+    // (the default only covers undefined).
+    if (options === null || typeof options !== 'object') {
+        fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
+    }
     validateMusicTrack(input, kind, 'music', options.allowedHosts);
     return deferred(kind);
 };
 exports.buildMusicMessage = buildMusicMessage;
 const buildMusicSticker = (input, options = {}) => {
     const kind = 'music-sticker';
+    // HB-817: same options guard as buildMusicMessage.
+    if (options === null || typeof options !== 'object') {
+        fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
+    }
     const record = reqRecord(input, kind, 'musicSticker');
     reqText(record['stickerRef'], kind, 'musicSticker.stickerRef');
     validateMusicTrack(record['music'], kind, 'musicSticker.music', options.allowedHosts);

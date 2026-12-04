@@ -117,7 +117,16 @@ const fileStorage = (file: string): VersionStorage => ({
 
 const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
 	if (options.storage !== undefined) {
-		return options.storage
+		// HB-802: an injected storage port is shape-validated at
+		// construction, exactly like fetchLatest below — a null or
+		// method-less port used to pass construction and throw a
+		// raw TypeError on the first remembered()/resolve() call.
+		const storage = options.storage
+		if (!storage || typeof storage !== 'object' || typeof storage.read !== 'function' || typeof storage.write !== 'function') {
+			fail('version-invalid-options', 'storage must be a port with read/write functions when present')
+		}
+
+		return storage
 	}
 
 	if (typeof options.file === 'string' && options.file.length > 0) {

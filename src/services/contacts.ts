@@ -118,6 +118,12 @@ export class ContactsService implements DomainService {
 	}
 
 	async onWhatsApp(numbers: string[]): Promise<OnWhatsAppResult[]> {
+		// HB-822: the argument shape is validated at the boundary —
+		// a non-array used to throw a raw TypeError out of .filter.
+		if (!Array.isArray(numbers)) {
+			throw new KernelError('service/invalid-request', 'onWhatsApp requires an array of phone numbers', {})
+		}
+
 		const cleaned = numbers.filter((entry) => typeof entry === 'string' && entry.length > 0)
 		// One usync query carries at most MAX_USYNC_USERS users: query a
 		// larger list as successive batches and merge the results, so no

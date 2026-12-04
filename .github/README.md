@@ -6,9 +6,44 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.6.** The design
+**Status: released as `@aunucore/baileys` 3.0.7.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.7
+
+The full post-3.0.6 verified maintenance queue: 87 findings
+across the message, Signal, session, group, media and auth-state
+surfaces. On the message path, pre-send validation failures are
+no longer recorded as dead letters, retry and decrypt-failure
+state survives bounded-map eviction through a two-tier retention
+scheme, and disposed services no longer emit events or receipts.
+In the Signal engine, host-store read failures now surface as
+`signal/store-failed` instead of being misreported as decrypt
+failures, the retired sender-key list cap rises from 8 to 64,
+and an identity re-seed at pairing completion re-mints the
+signed pre-keys the old identity signed, so previously issued
+key ids stay usable instead of failing as corrupt.
+
+Boundary validation is now uniform across the domain services:
+constructors and options that used to throw raw `TypeError`s
+deep inside a call — the IQ client and the services built on it,
+presence, polls, chats, groups, contacts, the status and version
+stores, the auth-state factories and the SQL key-value store —
+fail up front with structured errors. Group ids are normalized
+at one choke point on read and write paths alike, and a bulk
+group fetch no longer discards a newer single-fetch cache
+ticket. View-once downloads recover from corrupt or incomplete
+stored media credentials through the recent-message store, OGG
+pages split correctly past 255 segments, the sticker size cap
+is re-checked after EXIF stamping, and server-supplied counters
+(MEX quota, disappearing mode) are parsed strictly instead of
+collapsing into fabricated zeros. Pairing-code requests can no
+longer overwrite credentials registered by a completed QR
+pairing, pre-key uploads are bounded so a never-settling host
+callback cannot wedge the pipeline, pairing timeouts are
+clamped against timer overflow, and a corrupt pre-key
+high-water mark now heals itself on save.
 
 ## What's new in 3.0.6
 

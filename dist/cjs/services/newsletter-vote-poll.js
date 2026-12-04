@@ -34,7 +34,10 @@ class NewsletterVotePoll {
     now;
     constructor(sendVote, options = {}) {
         this.sendVote = sendVote;
-        this.now = options.now ?? Date.now;
+        // HB-830: a null options argument is treated like an
+        // omitted one (the default only covers undefined, so null
+        // used to throw a raw TypeError reading .now).
+        this.now = options?.now ?? Date.now;
     }
     /** Validate and cast one vote on a newsletter poll message. */
     async vote(jid, input) {

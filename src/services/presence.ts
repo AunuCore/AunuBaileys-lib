@@ -50,7 +50,14 @@ export class PresenceService implements DomainService {
 	constructor(
 		private readonly port: SessionPort,
 		private readonly bus?: TypedBus<ServiceEventMap>
-	) {}
+	) {
+		// HB-814: refuse a missing port at construction with a
+		// structured error instead of letting start() throw a raw
+		// TypeError (mirrors the HB-776/HB-785 service guards).
+		if (typeof port !== 'object' || port === null) {
+			throw new KernelError('service/invalid-request', 'PresenceService requires a session port', {})
+		}
+	}
 
 	start(): void {
 		if (this.presenceUnsubscribe !== undefined) {

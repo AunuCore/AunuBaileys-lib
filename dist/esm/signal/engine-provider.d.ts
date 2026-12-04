@@ -202,6 +202,45 @@ export declare class EngineSignalProvider implements SignalProvider {
         registrationId: number;
     }): Promise<void>;
     private seedIdentityLocked;
+    /**
+     * Replace the held identity outright (HB-820): seedIdentity
+     * only fills EMPTY slots, which is the right discipline at
+     * load time — but a pairing completion can legitimately
+     * deliver credentials whose identity differs from the loaded
+     * set (a host that rebuilds its raw creds per attempt), and
+     * then the provider must follow the NEW credentials, or every
+     * bundle it publishes keeps being signed by the load-time
+     * identity while the handshake advertises the new one. The
+     * replacement is a no-op when the seed already matches, mints
+     * a fresh signed pre-key under the new identity (the stored
+     * record is signed by the old one and would fail the bundle's
+     * own signature check), and frees the bootstrap memo so the
+     * next identity read re-loads from the store.
+     */
+    reseedIdentity(seed: {
+        identity: StoredIdentityKeyPair;
+        registrationId: number;
+    }): Promise<void>;
+    private reseedIdentityLocked;
+    /**
+     * Re-mint, under `newIdentity`, every stored signed pre-key id
+     * up to `highestOldId` that is signed by `oldIdentity`
+     * (HB-861). Signed pre-key ids are minted monotonically from
+     * INITIAL_SIGNED_PRE_KEY_ID, so the whole stale set lives in
+     * 1..highestOldId and is found by probing — the store
+     * interface has no id enumeration. Only records that verify
+     * under the replaced identity are touched: a foreign or
+     * malformed record must keep being refused (HB-577 add. 2 /
+     * HB-800), never silently healed — and the freshly minted
+     * next id is outside the probed range, so the idempotency
+     * invariant still holds for everything current. Best-effort
+     * per id: a throwing store read or a failed re-mint leaves
+     * that id wedged exactly as it was before the reseed, and
+     * must not fail the reseed itself (the new identity, the
+     * registration id and the fresh signed pre-key are already
+     * saved by then).
+     */
+    private invalidateSupersededSignedPreKeys;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
     identityKeyPair(): Promise<{

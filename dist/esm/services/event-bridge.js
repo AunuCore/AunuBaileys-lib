@@ -11,6 +11,7 @@
 //
 // The bridge holds no state beyond its subscriptions; dispose()
 // removes every one of them, so a disposed bridge forwards nothing.
+import { KernelError } from '../kernel/errors.js';
 export class ClientEventBridge {
     clientBus;
     serviceBus;
@@ -19,6 +20,15 @@ export class ClientEventBridge {
     constructor(clientBus, serviceBus) {
         this.clientBus = clientBus;
         this.serviceBus = serviceBus;
+        // HB-832: refuse missing buses at construction with a
+        // structured error instead of letting start() throw a raw
+        // TypeError on the first subscription.
+        if (!clientBus || typeof clientBus !== 'object' || typeof clientBus.on !== 'function') {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
+        }
+        if (!serviceBus || typeof serviceBus !== 'object' || typeof serviceBus.emit !== 'function') {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
+        }
     }
     start() {
         if (this.offs.length > 0) {

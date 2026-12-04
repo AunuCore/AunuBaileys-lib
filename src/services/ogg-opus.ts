@@ -115,6 +115,14 @@ const concatBytes = (parts: readonly Uint8Array[]): Uint8Array => {
  * simply ends the walk.
  */
 export const parseOggOpusPackets = (input: Uint8Array): OggOpusParse => {
+	// HB-837: a non-bytes input is refused structurally at the
+	// boundary — null/undefined used to throw a raw TypeError
+	// reading .length (mirrors the instanceof guard in
+	// repacketizeOggOpusToCode3 below).
+	if (!(input instanceof Uint8Array)) {
+		fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {})
+	}
+
 	const packets: Uint8Array[] = []
 	let current: Uint8Array[] = []
 	let offset = 0
@@ -166,7 +174,10 @@ const encodeOpusFrameLength = (length: number): number[] => {
 	return [first, Math.floor((length - first) / 4)]
 }
 
-const buildOggPage = (headerType: number, granule: number, serial: number, sequence: number, packet: Uint8Array): Uint8Array => {
+/** Largest segment count one page header can carry (the count field is a single byte). */
+const MAX_SEGMENTS_PER_PAGE = 255
+
+const buildOggPage = (headerType: number, granule: number, serial: number, sequence: number, packet: Uint8Array): Uint8Array[] => {
 	const segments: number[] = []
 	let remaining = packet.length
 	while (remaining >= 255) {
@@ -175,27 +186,51 @@ const buildOggPage = (headerType: number, granule: number, serial: number, seque
 	}
 
 	segments.push(remaining)
-	const page = new Uint8Array(27 + segments.length + packet.length)
-	page[0] = 0x4f // 'O'
-	page[1] = 0x67 // 'g'
-	page[2] = 0x67 // 'g'
-	page[3] = 0x53 // 'S'
-	page[4] = 0
-	page[5] = headerType
-	const granuleView = new DataView(page.buffer, page.byteOffset, page.byteLength)
-	granuleView.setBigUint64(6, BigInt(granule), true)
-	granuleView.setUint32(14, serial >>> 0, true)
-	granuleView.setUint32(18, sequence >>> 0, true)
-	page[26] = segments.length
-	for (let i = 0; i < segments.length; i++) {
-		page[27 + i] = segments[i] as number
+
+	// HB-801: a packet needing more than 255 segments cannot fit
+	// one page — the segment count is a single byte, so writing it
+	// truncated the count mod 256 and corrupted the page (a 70 KB
+	// frame emerged with a nonsense length). Such a packet is
+	// split across pages instead: continuation pages (header type
+	// 0x01) carry granule -1 because no packet completes there,
+	// and only the page that completes the packet carries the
+	// granule and any end-of-stream flag.
+	const pages: Uint8Array[] = []
+	let segmentOffset = 0
+	let dataOffset = 0
+	let pageIndex = 0
+	while (segmentOffset < segments.length) {
+		const pageSegments = segments.slice(segmentOffset, segmentOffset + MAX_SEGMENTS_PER_PAGE)
+		const completes = segmentOffset + pageSegments.length >= segments.length
+		const pageDataLength = pageSegments.reduce((sum, length) => sum + length, 0)
+		const pageHeaderType = pageIndex === 0 ? (headerType & ~0x04) | (completes ? headerType & 0x04 : 0) : 0x01 | (completes ? headerType & 0x04 : 0)
+		const page = new Uint8Array(27 + pageSegments.length + pageDataLength)
+		page[0] = 0x4f // 'O'
+		page[1] = 0x67 // 'g'
+		page[2] = 0x67 // 'g'
+		page[3] = 0x53 // 'S'
+		page[4] = 0
+		page[5] = pageHeaderType
+		const granuleView = new DataView(page.buffer, page.byteOffset, page.byteLength)
+		granuleView.setBigUint64(6, BigInt(completes ? granule : -1), true)
+		granuleView.setUint32(14, serial >>> 0, true)
+		granuleView.setUint32(18, (sequence + pageIndex) >>> 0, true)
+		page[26] = pageSegments.length
+		for (let i = 0; i < pageSegments.length; i++) {
+			page[27 + i] = pageSegments[i] as number
+		}
+
+		page.set(packet.subarray(dataOffset, dataOffset + pageDataLength), 27 + pageSegments.length)
+		// The CRC covers the whole page with its own field zeroed, so it is
+		// computed last, over the assembled page, and written at offset 22.
+		granuleView.setUint32(22, oggPageCrc(page), true)
+		pages.push(page)
+		segmentOffset += pageSegments.length
+		dataOffset += pageDataLength
+		pageIndex += 1
 	}
 
-	page.set(packet, 27 + segments.length)
-	// The CRC covers the whole page with its own field zeroed, so it is
-	// computed last, over the assembled page, and written at offset 22.
-	granuleView.setUint32(22, oggPageCrc(page), true)
-	return page
+	return pages
 }
 
 /**
@@ -237,11 +272,14 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 		samples: opusFrameSamples48k((packet[0] as number) >> 3),
 		data: packet.subarray(1)
 	}))
-	const pages: Uint8Array[] = [
-		buildOggPage(0x02, 0, serial, 0, packets[0] as Uint8Array),
-		buildOggPage(0x00, 0, serial, 1, packets[1] as Uint8Array)
-	]
-	let sequence = 2
+	const pages: Uint8Array[] = []
+	let sequence = 0
+	const headPages = buildOggPage(0x02, 0, serial, sequence, packets[0] as Uint8Array)
+	pages.push(...headPages)
+	sequence += headPages.length
+	const tagsPages = buildOggPage(0x00, 0, serial, sequence, packets[1] as Uint8Array)
+	pages.push(...tagsPages)
+	sequence += tagsPages.length
 	let samplesDone = 0
 	let index = 0
 	while (index < frames.length) {
@@ -264,8 +302,9 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 		}
 
 		const packet = concatBytes([new Uint8Array([toc, frameCountByte, ...lengths]), ...group])
-		pages.push(buildOggPage(index >= frames.length ? 0x04 : 0x00, preSkip + samplesDone, serial, sequence, packet))
-		sequence += 1
+		const audioPages = buildOggPage(index >= frames.length ? 0x04 : 0x00, preSkip + samplesDone, serial, sequence, packet)
+		pages.push(...audioPages)
+		sequence += audioPages.length
 	}
 
 	return concatBytes(pages)

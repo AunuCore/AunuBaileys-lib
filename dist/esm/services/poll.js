@@ -33,6 +33,12 @@ export class PollManager {
     messages;
     polls = new BoundedMap({ maxEntries: MAX_POLLS });
     constructor(messages) {
+        // HB-828: refuse a missing messages service at construction
+        // with a structured error instead of throwing a raw
+        // TypeError while wiring the content hook.
+        if (!messages || typeof messages !== 'object') {
+            throw new KernelError('service/invalid-request', 'PollManager requires a messages service', {});
+        }
         this.messages = messages;
         const previous = messages.onContent;
         messages.onContent = (info) => {

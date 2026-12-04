@@ -14,6 +14,7 @@
 // removes every one of them, so a disposed bridge forwards nothing.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ClientEventBridge = void 0;
+const errors_js_1 = require("../kernel/errors.js");
 class ClientEventBridge {
     clientBus;
     serviceBus;
@@ -22,6 +23,15 @@ class ClientEventBridge {
     constructor(clientBus, serviceBus) {
         this.clientBus = clientBus;
         this.serviceBus = serviceBus;
+        // HB-832: refuse missing buses at construction with a
+        // structured error instead of letting start() throw a raw
+        // TypeError on the first subscription.
+        if (!clientBus || typeof clientBus !== 'object' || typeof clientBus.on !== 'function') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
+        }
+        if (!serviceBus || typeof serviceBus !== 'object' || typeof serviceBus.emit !== 'function') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
+        }
     }
     start() {
         if (this.offs.length > 0) {

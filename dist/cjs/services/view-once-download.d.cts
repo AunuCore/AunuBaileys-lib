@@ -72,8 +72,13 @@ export declare class ViewOnceDownloader {
 }
 /**
  * True when a stored message's media slot carries credentials a
- * download can actually use: a non-empty media key plus a url or
- * directPath locator (D-1709-A's recorded usability predicate).
+ * download can actually use: a full-length media key plus a url
+ * or directPath locator (D-1709-A's recorded usability
+ * predicate). HB-853: the key must be exactly 32 bytes — a
+ * truncated/corrupt key (e.g. 16 bytes) is NOT usable: treating
+ * it as usable let it evict the intact copy from the recent
+ * store, pass the sufficiency gate, and suppress the credential
+ * recovery, leaving the media permanently undownloadable.
  * Malformed shapes are simply not usable — this is a predicate,
  * not a validator, so it never throws.
  */

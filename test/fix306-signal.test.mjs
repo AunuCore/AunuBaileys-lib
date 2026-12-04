@@ -198,7 +198,7 @@ test('HB-800 C3: a stored record without a signature rejects with signal/corrupt
 	await assert.rejects(() => provider.generateSignedPreKey(5), hasCode('signal/corrupt-signed-pre-key'))
 })
 
-test('HB-800 C4: the engine decrypt path with a malformed stored signed pre-key stays structured (signal/decrypt-failed)', async () => {
+test('HB-800 C4: the engine decrypt path with a malformed stored signed pre-key reports the corrupt record (signal/corrupt-signed-pre-key)', async () => {
 	const baseB = new InMemorySignalStore()
 	const storeB = wrapStore(baseB, {
 		loadSignedPreKey: async (id) => (id === undefined ? baseB.loadSignedPreKey() : { keyId: id })
@@ -220,8 +220,12 @@ test('HB-800 C4: the engine decrypt path with a malformed stored signed pre-key 
 	}
 	await providerA.processPeerBundle('bob.1', peerBundle)
 	const cipher = await providerA.encryptForPeer('bob.1', new TextEncoder().encode('hello C4'))
+	// HB-800 addendum 1 (3.0.7 Batch B): the adapter load now runs
+	// the shared shape guard, so the malformed record is diagnosed
+	// as corrupt instead of being folded into a misleading
+	// signal/decrypt-failed by the raw TypeError it used to cause.
 	await assert.rejects(
 		() => providerB.decryptFromPeer('alice.1', cipher.kind, cipher.body),
-		hasCode('signal/decrypt-failed')
+		hasCode('signal/corrupt-signed-pre-key')
 	)
 })

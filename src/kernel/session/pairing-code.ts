@@ -47,6 +47,9 @@ export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000
 const MAX_PAIRING_REF_BYTES = 4096
 const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
+/** Node's timer ceiling: a delay above this overflows setTimeout to ~1 ms (the HB-547 family). */
+const MAX_TIMER_MS = 2_147_483_647
+
 /** Clamp a host-supplied pairing timeout into the recorded 30–180 s range; non-finite input degrades to the default. */
 export const sanitizePairingCodeTimeoutMs = (value: number | undefined): number => {
 	if (value === undefined || !Number.isFinite(value)) {
@@ -408,7 +411,7 @@ export interface PairingCodeCredsHost {
 export interface PairingCodeManagerOptions {
 	port: PairingCodePort
 	host: PairingCodeCredsHost
-	/** Already sanitized by the caller into the recorded 30–180 s range. */
+	/** Clamped by the manager into the recorded 30–180 s range (HB-547 add. 1); callers may pass a raw value. */
 	timeoutMs?: number
 	/** Bound on credential-save awaits (HB-685 P3); sanitized to a positive finite value, default 10 s. */
 	saveTimeoutMs?: number
@@ -468,12 +471,42 @@ export class PairingCodeManager {
 			}
 		}
 
-		this.port = options.port
-		this.host = options.host
-		this.timeoutMs = options.timeoutMs ?? DEFAULT_PAIRING_CODE_TIMEOUT_MS
+		// The port and the creds host are validated with the same
+		// discipline (HB-840): a missing or method-less port/host
+		// used to pass construction and throw a raw TypeError on
+		// first use, deep inside a pairing request.
+		const port = options.port as PairingCodePort | undefined
+		if (!port || typeof port !== 'object' || typeof port.query !== 'function' || typeof port.sendNode !== 'function') {
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions')
+		}
+
+		const host = options.host as PairingCodeCredsHost | undefined
+		if (
+			!host ||
+			typeof host !== 'object' ||
+			typeof host.getCreds !== 'function' ||
+			typeof host.setCreds !== 'function' ||
+			typeof host.saveCreds !== 'function' ||
+			typeof host.isRegistered !== 'function'
+		) {
+			throw new SessionError(
+				'bad-pairing-code-options',
+				'PairingCodeManager requires a creds host with getCreds/setCreds/saveCreds/isRegistered functions'
+			)
+		}
+
+		this.port = port
+		this.host = host
+		// HB-547 add. 1: the timeout is sanitized HERE, not trusted
+		// to the caller — a raw value above Node's timer ceiling
+		// (or NaN/Infinity) used to overflow the pending expiry
+		// timer to ~1 ms for direct users of this public export.
+		// The client's own path was already sanitized upstream;
+		// the clamp is idempotent for it.
+		this.timeoutMs = sanitizePairingCodeTimeoutMs(options.timeoutMs)
 		this.saveTimeoutMs =
 			options.saveTimeoutMs !== undefined && Number.isFinite(options.saveTimeoutMs) && options.saveTimeoutMs > 0
-				? Math.round(options.saveTimeoutMs)
+				? Math.min(Math.round(options.saveTimeoutMs), MAX_TIMER_MS)
 				: DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS
 		this.now = options.now ?? (() => Date.now())
 		this.setTimer =
@@ -565,7 +598,7 @@ export class PairingCodeManager {
 				this.timeoutMs
 			)
 		} catch (err) {
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			// A thrown error carrying stanza attrs goes through the same
 			// classifier as a returned error node (D-1484-A).
 			const classified = classifyNodeError(err)
@@ -576,13 +609,23 @@ export class PairingCodeManager {
 			throw err
 		}
 
+		if (this.registrationIntervened(code)) {
+			// A QR pairing completed while the companion-hello query
+			// was in flight (HB-819): the live credentials are the
+			// server-issued registered ones. The provisional set this
+			// request staged must not be saved over them, no pending
+			// state may be created, and there is nothing of this
+			// request's to roll back — refuse the request as-is.
+			throw new PairingConflictError('this client is already registered; a pairing code cannot be requested', { reason: 'registered' })
+		}
+
 		if (this.requestCancelled) {
 			// Cancelled while the companion-hello query was in flight
 			// (HB-677): the server answered, but the host already
 			// cancelled — roll the provisional credentials back and
 			// refuse the request instead of creating a pending pairing
 			// the host believes is dead.
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight')
 		}
 
@@ -591,13 +634,13 @@ export class PairingCodeManager {
 			// Rate-limited or otherwise refused: provisional credentials
 			// are rolled back and the error surfaces as-is — this layer
 			// never auto-retries a pairing-code request.
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			throw classified
 		}
 
 		const ref = extractPairingReference(response)
 		if (!ref) {
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference')
 		}
 
@@ -609,8 +652,28 @@ export class PairingCodeManager {
 		try {
 			await this.saveCredsBounded(snapshotCredentials(withRef))
 		} catch (err) {
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${err instanceof Error ? err.message : String(err)}`)
+		}
+
+		if (this.registrationIntervened(code)) {
+			// Registration intervened while the provisional
+			// credentials were being persisted (HB-819): the save
+			// above may have landed over the registered set in the
+			// store, so persist the live (registered) credentials
+			// back before refusing — and never create the pending
+			// state for a pairing that has already completed.
+			const live = this.host.getCreds()
+			if (live) {
+				try {
+					await this.saveCredsBounded(snapshotCredentials(live))
+				} catch {
+					// The refusal below stands either way; the store
+					// repair is best-effort.
+				}
+			}
+
+			throw new PairingConflictError('this client is already registered; a pairing code cannot be requested', { reason: 'registered' })
 		}
 
 		if (this.requestCancelled) {
@@ -618,7 +681,7 @@ export class PairingCodeManager {
 			// persisted (HB-677): the last await before the pending
 			// state exists, so this is the final gate — never create
 			// the pending state for a cancelled request.
-			await this.rollbackTo(snapshot)
+			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight')
 		}
 
@@ -635,7 +698,12 @@ export class PairingCodeManager {
 			cancelled: false
 		}
 		pending.timer = this.setTimer(() => {
-			void this.expirePending(pending)
+			void this.expirePending(pending).catch(() => {
+				// Expiry is timer-driven housekeeping: expirePending
+				// guards each of its own steps (HB-841), and this
+				// catch is the final guarantee that nothing escapes
+				// the timer callback as an unhandled rejection.
+			})
 		}, this.timeoutMs)
 		this.pending = pending
 		return code
@@ -660,7 +728,7 @@ export class PairingCodeManager {
 		}
 
 		this.clearPending(pending)
-		await this.rollbackTo(pending.snapshot)
+		await this.rollbackUnlessRegistered(pending.snapshot, pending.code)
 		return true
 	}
 
@@ -767,8 +835,34 @@ export class PairingCodeManager {
 			return
 		}
 
-		this.clearPending(pending)
-		if (this.host.isRegistered()) {
+		// The registration probe runs BEFORE the pending state is
+		// cleared (HB-841): it used to run after clearPending, so a
+		// host callback that threw during expiry (the probe itself,
+		// or the injected clearTimer inside clearPending) left the
+		// provisional credentials stranded — pending gone, rollback
+		// never run — and escaped the timer as an unhandled
+		// rejection. A throwing probe cannot prove a registration
+		// intervened, so the rollback below still runs.
+		let registered = false
+		try {
+			registered = this.host.isRegistered()
+		} catch {
+			registered = false
+		}
+
+		try {
+			this.clearPending(pending)
+		} catch {
+			// A throwing injected clearTimer must not strand the
+			// pending state either: finish the detach by hand.
+			pending.cancelled = true
+			pending.timer = undefined
+			if (this.pending === pending) {
+				this.pending = undefined
+			}
+		}
+
+		if (registered) {
 			// A completion is already in place (HB-750 add. 2): the
 			// current credentials carry a server-issued `me` with no
 			// provisional markers, so the pending state is simply over
@@ -826,6 +920,55 @@ export class PairingCodeManager {
 				this.clearTimer(timer)
 			}
 		}
+	}
+
+	/**
+	 * Roll back to the pre-request snapshot UNLESS a registration
+	 * has intervened since the request started (HB-819): a QR
+	 * pairing that completed while this request was in flight
+	 * replaced the credentials with server-issued ones, and
+	 * restoring the snapshot over them — in memory or in the
+	 * store — would strip a live registration. Mirrors the guard
+	 * expirePending carries (HB-750 add. 2). A throwing probe is
+	 * NOT swallowed here: at the request's own failure gates the
+	 * caller must see its failure, and an unproven registration
+	 * means the rollback is owed.
+	 */
+	private async rollbackUnlessRegistered(snapshot: Credentials | undefined, stagedCode: string): Promise<void> {
+		if (this.registrationIntervened(stagedCode)) {
+			return
+		}
+
+		await this.rollbackTo(snapshot)
+	}
+
+	/**
+	 * Did a registration replace the credentials this request
+	 * staged, while the request was awaiting something (HB-819)?
+	 * The evidence is the request's own staging record, NOT the
+	 * host's isRegistered(): a host may answer that from a bare
+	 * `me !== undefined` check, and the staged provisional set
+	 * carries a `me` of its own — so a naive host reports
+	 * "registered" for the very credentials this request just
+	 * staged, and an isRegistered()-based gate would refuse every
+	 * request for such a host (the fixr2 HB-611-addendum rig
+	 * caught exactly this). An intervening registration replaces
+	 * the whole creds object, markers included — so the live set
+	 * is foreign exactly when it no longer carries this request's
+	 * pairing code AND it looks registered (a `me` with no
+	 * provisional marker beside it). Anything else — the staged
+	 * set intact, or no live creds at all — is not an
+	 * intervention, and the request proceeds / rolls back as
+	 * before.
+	 */
+	private registrationIntervened(stagedCode: string): boolean {
+		const live = this.host.getCreds()
+		return (
+			live !== undefined &&
+			live.pairingCode !== stagedCode &&
+			live.me !== undefined &&
+			!hasProvisionalPairingMarkers(live)
+		)
 	}
 
 	/**

@@ -336,7 +336,23 @@ const checkStoreShape = (store) => {
  * Maps the tree's CredsStore + SignalStore contracts onto any
  * AuthKeyValueStore under `<namespace>:`.
  */
+/**
+ * Every auth-state factory takes an options object; the default
+ * parameter only covers `undefined` (HB-808). An explicit `null`
+ * from a JS host (a parsed config, a conditional spread) used to
+ * sail past the default and throw a raw TypeError on the first
+ * dereference inside the factory — refuse it up front with the
+ * same structured shape the sibling factories use for bad input.
+ */
+const checkOptionsShape = (options) => {
+    if (!options || typeof options !== 'object') {
+        throw new ConfigError('invalid-options', 'auth-state options must be an object when supplied', {
+            received: options === null ? 'null' : typeof options
+        });
+    }
+};
 const buildAuthState = (store, options, ownsStore) => {
+    checkOptionsShape(options);
     checkStoreShape(store);
     if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
         throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof options.onEvict });
@@ -768,7 +784,18 @@ const buildAuthState = (store, options, ownsStore) => {
         async savePreKeyHighWater(mark) {
             const value = reqId(mark, 'pre-key high-water mark');
             const currentText = await get('pre-key-high-water');
-            const current = currentText === undefined ? undefined : Number(currentText);
+            // HB-860: a stored mark that fails the load validation
+            // (the same three checks loadPreKeyHighWater applies)
+            // used to be read as NaN — or as an unreachable 1e21 —
+            // so `value > current` was always false and the save
+            // "succeeded" without writing: a corrupt mark locked
+            // itself in permanently, and every later load failed.
+            // Treat an unparseable stored mark as absent instead
+            // (the pairing-window save overwrites a corrupt window
+            // the same way), so the new mark is written and a later
+            // load reads it back.
+            const parsed = currentText === undefined ? undefined : Number(currentText);
+            const current = parsed === undefined || !Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== currentText ? undefined : parsed;
             // Monotonic, matching the in-memory store: a stale writer
             // never moves the mark backwards.
             if (current === undefined || value > current) {
@@ -1287,8 +1314,17 @@ export class SqlKeyValueStore {
     ready;
     constructor(client, dialect, table = 'auth_state') {
         checkSqlClient(client, 'SqlKeyValueStore');
-        if (!TABLE_SHAPE.test(table)) {
+        // HB-824: the shape test alone is not a type check —
+        // RegExp.test coerces its argument, so null/true/['a'] all
+        // "passed" as the identifiers "null"/"true"/"a" and were
+        // interpolated into SQL. The dialect is validated with the
+        // same strictness: an unknown one used to fall silently
+        // into the sqlite placeholder/upsert branches.
+        if (typeof table !== 'string' || !TABLE_SHAPE.test(table)) {
             throw new ConfigError('invalid-table', 'auth-state table must be a plain SQL identifier of at most 64 characters', { table });
+        }
+        if (dialect !== 'sqlite' && dialect !== 'mysql' && dialect !== 'postgres') {
+            throw new ConfigError('invalid-dialect', 'auth-state dialect must be one of sqlite, mysql, postgres', { dialect });
         }
         this.client = client;
         this.dialect = dialect;
@@ -1348,6 +1384,9 @@ export class SqlKeyValueStore {
     }
 }
 const makeSqlAuthState = (client, dialect, options) => {
+    // HB-808: options.table is dereferenced here, before
+    // buildAuthState's own guard can run.
+    checkOptionsShape(options);
     return buildAuthState(new SqlKeyValueStore(client, dialect, options.table ?? 'auth_state'), options, true);
 };
 export const useSqliteAuthState = (client, options = {}) => makeSqlAuthState(client, 'sqlite', options);
@@ -1422,6 +1461,9 @@ export class RedisKeyValueStore {
     }
 }
 export const useRedisAuthState = (client, options = {}) => {
+    // HB-808: options.keyPrefix is dereferenced here, before
+    // buildAuthState's own guard can run.
+    checkOptionsShape(options);
     return buildAuthState(new RedisKeyValueStore(client, options.keyPrefix ?? 'auth:'), options, true);
 };
 //# sourceMappingURL=auth-state.js.map

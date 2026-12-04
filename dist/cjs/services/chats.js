@@ -49,6 +49,14 @@ class ChatsService {
     }
     /** Apply one chat modification: every key present is applied, in the order below. */
     async chatModify(jid, mod) {
+        // HB-858: the chat JID is validated at the head — an empty
+        // (or non-string) JID used to flow raw into every patch
+        // index, so an empty-id patch was sent and reported as a
+        // success. Every derived method (archive/pin/mute/
+        // markRead/delete/clear/star) shares this one guard.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {});
+        }
         if (!mod || typeof mod !== 'object') {
             throw new errors_js_1.KernelError('service/invalid-request', 'chatModify requires a modification object', {});
         }
@@ -218,6 +226,15 @@ class ChatsService {
     async favoritesPatch(jids, operation) {
         if (!Array.isArray(jids) || jids.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'favorites requires at least one chat id', {});
+        }
+        // HB-857: every element is validated before any patch is
+        // built — an empty-string id used to pass the proto
+        // writer's string gate, so an empty-id favorite patch was
+        // sent, resolved, and emitted as a chats.update.
+        for (const jid of jids) {
+            if (typeof jid !== 'string' || jid.length === 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {});
+            }
         }
         // One patch carries at most 256 entries: send a larger set as
         // successive patches and emit one update per batch that actually

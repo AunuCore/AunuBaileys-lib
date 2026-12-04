@@ -226,6 +226,13 @@ class ChannelStatusReceiver {
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
+        // HB-821: refuse a missing port at construction with a
+        // structured error instead of letting start() throw a raw
+        // TypeError (mirrors the guarded makeNewsletterStatusSender
+        // in this same module).
+        if (!port || typeof port !== 'object' || typeof port.onNode !== 'function') {
+            fail('invalid-port', 'ChannelStatusReceiver requires a session port with onNode');
+        }
     }
     start() {
         if (this.unsubscribe) {

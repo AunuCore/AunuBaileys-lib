@@ -14,7 +14,7 @@ import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
-import { TransportError } from '../dist/esm/kernel/errors.js'
+import { KernelError, TransportError } from '../dist/esm/kernel/errors.js'
 import { buildOutgoing } from '../dist/esm/services/content.js'
 import { MessagesService } from '../dist/esm/services/messages.js'
 import { PrivacyService } from '../dist/esm/services/privacy.js'
@@ -384,8 +384,16 @@ test('HB-534: readMessages follows the readreceipts setting shared over the bus'
 	await deliver('IN-READ-4', 'empat')
 	service.dispose()
 	await privacy.setReadReceiptsPrivacy('none')
-	assert.equal(service.readMessages(A_JID, ['IN-READ-4']), 1)
-	assert.equal(readTypeFor('IN-READ-4'), 'read', 'a disposed service no longer tracks settings updates')
+	// HB-698 addendum 10 supersedes the old post-dispose behaviour
+	// this test used to pin: a disposed service sends nothing, so
+	// readMessages now refuses with 'messages/disposed' and no
+	// receipt frame leaves for IN-READ-4 (the settings update after
+	// dispose is likewise inert — the service is gone).
+	assert.throws(
+		() => service.readMessages(A_JID, ['IN-READ-4']),
+		(err) => err instanceof KernelError && err.code === 'messages/disposed'
+	)
+	assert.equal(readTypeFor('IN-READ-4'), undefined, 'no receipt was sent after dispose')
 })
 
 test('HB-534: the initial cache option applies before any settings event', async () => {

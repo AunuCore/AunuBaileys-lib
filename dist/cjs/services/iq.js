@@ -153,6 +153,14 @@ class IqClient {
     port;
     constructor(port) {
         this.port = port;
+        // HB-850: refuse a missing port at construction with a
+        // structured error instead of letting the first query throw
+        // a raw TypeError (mirrors the HB-776/HB-785 service guards).
+        // Every service that builds its client here (newsletter,
+        // mex-transport, privacy, business, …) inherits the guard.
+        if (typeof port !== 'object' || port === null) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'IqClient requires a session port', {});
+        }
     }
     /** Build one iq stanza, send it through the port, and validate the reply. */
     async queryIq(request) {

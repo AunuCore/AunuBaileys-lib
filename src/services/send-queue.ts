@@ -137,6 +137,13 @@ export class SendQueue {
 			fail('send-queue-invalid-options', 'SendQueue requires a send port function')
 		}
 
+		// HB-842: the options argument is validated like the port —
+		// null used to throw a raw TypeError reading .minDelayMs
+		// below (the default only covers undefined).
+		if (!options || typeof options !== 'object') {
+			fail('send-queue-invalid-options', 'SendQueue options must be an object when present')
+		}
+
 		this.port = port
 		this.minDelayMs = sanitizeGap(options.minDelayMs, 'minDelayMs')
 		this.perChatDelayMs = sanitizeGap(options.perChatDelayMs, 'perChatDelayMs')

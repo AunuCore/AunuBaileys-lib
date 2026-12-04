@@ -123,7 +123,7 @@ export interface PairingCodeCredsHost {
 export interface PairingCodeManagerOptions {
     port: PairingCodePort;
     host: PairingCodeCredsHost;
-    /** Already sanitized by the caller into the recorded 30–180 s range. */
+    /** Clamped by the manager into the recorded 30–180 s range (HB-547 add. 1); callers may pass a raw value. */
     timeoutMs?: number;
     /** Bound on credential-save awaits (HB-685 P3); sanitized to a positive finite value, default 10 s. */
     saveTimeoutMs?: number;
@@ -203,6 +203,39 @@ export declare class PairingCodeManager {
      * late settlement can never surface as an orphan rejection.
      */
     private saveCredsBounded;
+    /**
+     * Roll back to the pre-request snapshot UNLESS a registration
+     * has intervened since the request started (HB-819): a QR
+     * pairing that completed while this request was in flight
+     * replaced the credentials with server-issued ones, and
+     * restoring the snapshot over them — in memory or in the
+     * store — would strip a live registration. Mirrors the guard
+     * expirePending carries (HB-750 add. 2). A throwing probe is
+     * NOT swallowed here: at the request's own failure gates the
+     * caller must see its failure, and an unproven registration
+     * means the rollback is owed.
+     */
+    private rollbackUnlessRegistered;
+    /**
+     * Did a registration replace the credentials this request
+     * staged, while the request was awaiting something (HB-819)?
+     * The evidence is the request's own staging record, NOT the
+     * host's isRegistered(): a host may answer that from a bare
+     * `me !== undefined` check, and the staged provisional set
+     * carries a `me` of its own — so a naive host reports
+     * "registered" for the very credentials this request just
+     * staged, and an isRegistered()-based gate would refuse every
+     * request for such a host (the fixr2 HB-611-addendum rig
+     * caught exactly this). An intervening registration replaces
+     * the whole creds object, markers included — so the live set
+     * is foreign exactly when it no longer carries this request's
+     * pairing code AND it looks registered (a `me` with no
+     * provisional marker beside it). Anything else — the staged
+     * set intact, or no live creds at all — is not an
+     * intervention, and the request proceeds / rolls back as
+     * before.
+     */
+    private registrationIntervened;
     /**
      * Rollback is always a whole-snapshot restore (invariant B): the
      * in-memory creds are replaced by the snapshot and the snapshot is

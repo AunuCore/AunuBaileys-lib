@@ -70,6 +70,13 @@ class AntiDeleteWatcher {
         if (typeof handler !== 'function') {
             fail('anti-delete-invalid-options', 'AntiDeleteWatcher requires a handler function');
         }
+        // HB-833: the options argument is validated like the
+        // messages service and handler — null used to throw a raw
+        // TypeError reading .maxMessages below (the default only
+        // covers undefined).
+        if (!options || typeof options !== 'object') {
+            fail('anti-delete-invalid-options', 'AntiDeleteWatcher options must be an object when present');
+        }
         this.messages = messages;
         this.handler = handler;
         this.store = new bounded_map_js_1.BoundedMap({

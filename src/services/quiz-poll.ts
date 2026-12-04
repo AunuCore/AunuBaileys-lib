@@ -156,7 +156,14 @@ export type QuizGrade = 'correct' | 'incorrect' | 'no-vote' | 'ungraded'
 export class QuizPollTracker {
 	private readonly descriptors = new BoundedMap<string, QuizPollDescriptor>({ maxEntries: MAX_QUIZ_DESCRIPTORS })
 
-	constructor(private readonly polls: PollManager) {}
+	constructor(private readonly polls: PollManager) {
+		// HB-829: refuse a missing poll manager at construction
+		// with a structured error instead of letting the first
+		// getResults call throw a raw TypeError.
+		if (!polls || typeof polls !== 'object') {
+			fail('quiz-invalid-input', 'QuizPollTracker requires a poll manager')
+		}
+	}
 
 	/** Bind a descriptor to a poll id (the id returned when the poll was created). */
 	register(pollId: string, descriptor: QuizPollDescriptor): void {

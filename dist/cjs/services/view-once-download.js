@@ -240,7 +240,21 @@ class ViewOnceDownloader {
         if (this.getMessage === undefined || (0, exports.isSufficientStoredMessage)(message)) {
             return message;
         }
-        const refetched = await this.getMessage({ chatId: message.chatId, id: message.id });
+        let refetched;
+        try {
+            refetched = await this.getMessage({ chatId: message.chatId, id: message.id });
+        }
+        catch (error) {
+            // HB-823: a structured port failure keeps its own code;
+            // a raw rejection is wrapped — a port failure must not
+            // escape this API without a code.
+            if (error instanceof errors_js_1.KernelError) {
+                throw error;
+            }
+            fail('view-once-refetch-failed', 'the view-once re-fetch port failed', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
         if (isRecord(refetched) && isRecord(refetched.content)) {
             this.rememberIfUseful(refetched);
             return refetched;
@@ -249,11 +263,16 @@ class ViewOnceDownloader {
     }
     async downloadMedia(message, found) {
         let media = found.media;
-        if (!(media.mediaKey instanceof Uint8Array) || media.mediaKey.length === 0) {
+        if (!(0, exports.hasUsableMediaCredentials)(message)) {
             // Credential recovery (D-1709-A): before declaring the
-            // key gone, consult the recent store — a remembered copy
-            // of this same message may still carry the credentials
-            // this copy lost.
+            // download impossible, consult the recent store — a
+            // remembered copy of this same message may still carry
+            // the credentials this copy lost. The consult runs
+            // whenever this copy's credentials are not usable as
+            // they stand: HB-853 (a key that is present but not
+            // exactly 32 bytes is corrupt, not usable) and HB-854
+            // (the locator is gone even though the key survived)
+            // both used to skip the consult and fail outright.
             const recent = this.recentCopy(message);
             if (recent !== undefined && recent !== message && (0, exports.hasUsableMediaCredentials)(recent)) {
                 const recovered = mediaOf(recent);
@@ -285,7 +304,17 @@ class ViewOnceDownloader {
             ...(typeof media.url === 'string' ? { url: media.url } : {}),
             ...(typeof media.directPath === 'string' ? { directPath: media.directPath } : {})
         };
-        const data = await this.download(request);
+        // HB-823: a structured port failure keeps its own code; a
+        // raw rejection is wrapped — a port failure must not escape
+        // this API without a code.
+        const data = await this.download(request).catch((error) => {
+            if (error instanceof errors_js_1.KernelError) {
+                throw error;
+            }
+            return fail('view-once-download-failed', 'the view-once download port failed', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        });
         if (!(data instanceof Uint8Array)) {
             fail('view-once-invalid-response', 'the download port did not return bytes');
         }
@@ -299,8 +328,13 @@ class ViewOnceDownloader {
 exports.ViewOnceDownloader = ViewOnceDownloader;
 /**
  * True when a stored message's media slot carries credentials a
- * download can actually use: a non-empty media key plus a url or
- * directPath locator (D-1709-A's recorded usability predicate).
+ * download can actually use: a full-length media key plus a url
+ * or directPath locator (D-1709-A's recorded usability
+ * predicate). HB-853: the key must be exactly 32 bytes — a
+ * truncated/corrupt key (e.g. 16 bytes) is NOT usable: treating
+ * it as usable let it evict the intact copy from the recent
+ * store, pass the sufficiency gate, and suppress the credential
+ * recovery, leaving the media permanently undownloadable.
  * Malformed shapes are simply not usable — this is a predicate,
  * not a validator, so it never throws.
  */
@@ -314,7 +348,7 @@ const hasUsableMediaCredentials = (message) => {
     }
     const media = found.media;
     return (media.mediaKey instanceof Uint8Array &&
-        media.mediaKey.length > 0 &&
+        media.mediaKey.length === 32 &&
         (typeof media.url === 'string' || typeof media.directPath === 'string'));
 };
 exports.hasUsableMediaCredentials = hasUsableMediaCredentials;

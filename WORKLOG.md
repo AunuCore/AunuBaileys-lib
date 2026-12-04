@@ -1631,3 +1631,694 @@ regresi dua arah: terhadap build pra-fix tepat 3 tes skenario
 inti gagal (P1/P2/P3 — metode resolve, bukan reject), 3 kontrol
 lolos; sesudah fix 6/6 lolos. Tidak ada publish, bump versi, atau
 sentuhan repo/npm/salinan publish pada sesi ini.
+
+## Batch A rilis 3.0.7 (subagent builder, 4 Des 2026) — 17 perbaikan di src/services/messages.ts
+
+HB-614 add. 7/8/9/10/11, HB-809 (+ add. 1, add. 2), HB-810, HB-811,
+HB-698 add. 9/10, HB-556 add. 4, HB-825, HB-826, HB-609 add. 9,
+HB-549 add. 9. Semua di `src/services/messages.ts` kecuali satu
+penyesuaian tes lama (di bawah).
+
+- Retensi dua-tingkat (HB-825/826, HB-609 add. 9, HB-614 add. 10):
+  tiap map berbatas (`dedup`, `retryCounts`, `retryBundleInjections`,
+  `decryptFailures`, `parseFailedIds`) mendapat tier arsip
+  `…Evicted` ber-cap sama; `onEvict` primer menulis ke arsip;
+  helper baca dua-tingkat `dedupHas/dedupSet` (:3889),
+  `parseFailedHas/parseFailedSet` (:3900), `decryptFailureCountOf`
+  (:3911), `retryCountOf` (:3926), `bundleInjectionCountOf` (:3941).
+  Batas total per koleksi = 2× cap terdokumentasi; banjir di atas
+  itu masih bisa mengusir (residual, didokumentasikan).
+- Anggaran injeksi bundle (HB-614 add. 7/8/10): `tryConsumeBundleInjection`
+  (:3989) kini mengumumkan kehabisan sekali per episode lewat event
+  baru `messages.retry-bundle-budget-exhausted` (:273); `refundBundleInjection`
+  (:3963) hanya mengembalikan unit yang terhitung dan re-send-nya
+  berhasil. Urutan injeksi direstruktur di `handleRetryReceipt`
+  (1:1, `injectBundle` :3711) dan `handleGroupRetryReceipt` (grup,
+  :4140): lookup store / gate keanggotaan DULU, charge cap, lalu
+  injeksi — receipt yang tak terjawab tetap terhitung dan ter-cap
+  (add. 6), receipt yang akan dijawab tidak pernah ditolak karena
+  anggaran habis (bypass tak-terhitung, add. 8).
+- HB-614 add. 11: `'messages/backoff-failed'` masuk
+  `PRE_SEND_FAILURE_CODES` (:597) — kegagalan backoff saat re-send
+  receipt retry kini pra-frame: cap dikembalikan, dead letter
+  dihapus.
+- HB-614 add. 9: `dropDeadLetter` (:4099) meng-emit
+  `messages.dead-letter-retracted` (:4109) dengan entri yang
+  di-splice; event baru didaftarkan di map (:204).
+- HB-809 + add. 1 + add. 2: validasi upfront di `send()` —
+  `contentKindOf(content)` tanpa syarat (:1301), alternateAddress
+  non-string → `identity/invalid-outbound-input` (:1314), grup
+  tanpa groupMembers → `messages/group-members-required` (:1385)
+  — ketiganya SEBELUM lock/dead-letter. PENYIMPANGAN dari saran
+  ledger (daftar pengecualian dead-letter di `sendWithRetry`):
+  tes `messages.test.mjs` (e) menetapkan send `{text: ''}` tetap
+  reject `content/*` DAN dead-letter (attempts=1) — kegagalan itu
+  build-level di dalam `sendOnce`, bukan input pre-frame — jadi
+  pengecualian blanket `content/*` akan merusak semantik itu;
+  validasi upfront menutup ketiga pola probe yang diajukan tanpa
+  menyentuh semantik build-level.
+- HB-810: cabang 1:1 `handleRetryReceipt` menjawab `not-in-store`
+  SEBELUM charge cap (cermin cabang grup).
+- HB-811: gate grup tanpa record distribusi meng-emit
+  `messages.retry-not-found` reason baru
+  `distribution-record-missing` (:4180, union :263).
+- HB-698 add. 9: `noteValidationFailure` (:3308) diam saat
+  `this.disposed` (cermin `noteDecryptFailure`). Add. 10:
+  `readMessages()` throw `KernelError('messages/disposed')` di
+  awal (:4295). PENYESUAIAN TES LAMA: segmen pasca-dispose di
+  `test/followup-messages.test.mjs` (HB-534) yang menetapkan
+  readMessages tetap mengirim sesudah dispose diganti — perilaku
+  itu persis yang diklasifikasi add. 10 sebagai bug; tes kini
+  menegaskan throw + 0 frame.
+- HB-556 add. 4: helper `deviceStrippedJid` (:726); `send()`
+  menambahkan bentuk bare hasil strip-device tiap form ke
+  `lockForms` (:1506) — kirim device-form dan bare-form ke peer
+  yang sama kini serial.
+- HB-549 add. 9: lengan grup `fallbackApplies` (:2622) kini juga
+  mencakup `signal/decrypt-failed` di samping
+  `signal/no-sender-key`.
+
+Tes regresi baru (24 tes, deterministik + offline, gaya harness
+fix303/fix306): `test/fix307-a-send.test.mjs` (8),
+`test/fix307-a-retry.test.mjs` (10),
+`test/fix307-a-receive.test.mjs` (6). Dua jebakan tes yang
+diperbaiki saat verifikasi (bukan bug pohon): banjir receive
+harus per-burst ≤400 (cap antrean terima 500/pengirim,
+`MAX_RECEIVE_QUEUE_DEPTH`) dan banjir HB-825 dibagi 2 chat
+(cap store 1000/chat DAN 1000 chat — banjir 1 chat atau 1000
+chat mengusir record M-CAP dari store dan receipt akhir
+dijawab `not-in-store`); faset B HB-609 memakai nama event
+`messages.decrypt-failure-escalation` (bukan `decrypt-escalation`)
+dan field `peerId`, serta stub bundle recovery berbentuk
+provider asli agar `resetPeer` berjalan.
+
+Gerbang akhir: build 0 error; `npm test` PENUH
+**1762/1762 PASS** (1738 + 24 baru). Satu flake timing
+sementara di run pertama (HB-542 `connectTimeoutMs`, bukan
+sentuhan batch ini) lolos di rerun. Tidak ada publish, bump
+versi, atau sentuhan repo/npm/ledger/salinan publish pada
+sesi ini.
+
+## Batch B rilis 3.0.7 (subagent builder, 4 Des 2026) — 6 perbaikan di src/signal/engine-provider.ts
+
+HB-660 add. 5, HB-660 add. 6, HB-800 add. 1, HB-577 add. 2,
+HB-695 add. 3, HB-695 add. 4. Semua di
+`src/signal/engine-provider.ts`, kecuali satu penyesuaian tes
+lama (di bawah).
+
+- HB-660 add. 6 + HB-800 add. 1 (adapter `EngineStorageAdapter`):
+  ketiga load adapter kini membungkus throw host store sebagai
+  `signal/store-failed` — `loadSession` (:235), `loadPreKey`
+  (:352), `loadSignedPreKey` (:380) — cermin pola
+  `loadValidatedPreKeyHighWater`; jalur "missing"
+  (`missing-signed-pre-key`) dan "corrupt record"
+  (`corrupt-session`) tidak berubah. Sesudah load berhasil,
+  record divalidasi bentuknya sebelum key pair di-deref:
+  `loadSignedPreKey` memanggil `assertStoredSignedPreKey` yang
+  sudah ada, `loadPreKey` memanggil guard baru
+  `assertStoredPreKey` (:621) → `signal/corrupt-pre-key`.
+  Komposisi di fungsi yang sama: store melempar =
+  `store-failed`; record ter-load tapi rusak = kode corrupt.
+- HB-660 add. 5: `isTrustedIdentityWithHint` (:307) membungkus
+  gagal-BACA `loadPeerIdentity` sebagai `signal/store-failed`.
+  SignalError merambat utuh lewat engine di KEDUA jalur —
+  provider-driven (msg, dekripsi sudah menang sebelum trust
+  check) dan engine-driven (pkmsg, di dalam `initIncoming`) —
+  jadi tidak ada lagi yang dilipat menjadi
+  `signal/decrypt-failed` atau dihitung menuju eskalasi; pin
+  tidak di-stage atas tebakan, dan record sesi hanya disimpan
+  sesudah check lolos sehingga redelivery memulihkan pengiriman.
+  Jalur `!trusted` sejati tidak berubah (tetap penolakan trust).
+  Pilihan desain dari dua opsi ledger: gagal dengan kode store
+  (bukan mengembalikan plaintext tanpa verdict) — profil
+  konsekuensi sama dengan add. 6, redelivery pulih, tanpa
+  kehilangan permanen.
+- HB-577 add. 2: verifikasi tanda tangan SPK tersimpan terhadap
+  identitas saat ini diekstrak menjadi
+  `assertStoredSignedPreKeySignature` (:672);
+  `ownPreKeyBundleLocked` (:1503) memakainya (perilaku identik)
+  dan `generateSignedPreKeyLocked` (:1442) kini memanggilnya
+  juga sesudah shape guard — record SPK asing kini ditolak
+  `signal/corrupt-signed-pre-key` di kedua jalur konsumsi.
+- HB-695 add. 3: cap daftar keyId pensiun naik 8 → 64 per state
+  key (konstanta `MAX_RETIRED_SENDER_KEY_IDS` :54), dipakai di
+  kedua sisi — merge hidrasi di `retiredSenderKeyIdsFor`
+  (:2398) dan append di `noteRetiredSenderKeyId` (:2448); cap
+  total map (1.000 state key) tetap, jadi batas invarian A
+  utuh.
+- HB-695 add. 4: `retiredSenderKeyIdsFor` menandai
+  `retiredHydrated` hanya SESUDAH load slot persisten berhasil
+  (eviksi + `add` dipindah ke akhir blok hidrasi); gagal-load —
+  `store-failed` maupun `corrupt-sender-key-state` — kini
+  meninggalkan state key belum-terhidrasi sehingga panggilan
+  berikut mengulang baca, bukan memercayai daftar kosong
+  seumur provider.
+
+Tes regresi baru (13 tes, deterministik + offline, gaya harness
+fix303-signal): `test/fix307-b-store-failures.test.mjs` (9 —
+HB-660 add. 5 ×2, add. 6 ×3, HB-800 add. 1 ×4),
+`test/fix307-b-spk-retired.test.mjs` (4 — HB-577 add. 2 ×2,
+HB-695 add. 3, add. 4). Keenam kelompok fix diverifikasi
+gagal-tanpa-fix secara bergiliran (tiap fix dicabut sementara,
+tes sasarannya gagal persis, lalu dipulihkan): add. 5 → 2 tes,
+add. 6 → 3 tes, HB-800 add. 1 → 4 tes, HB-577 add. 2 → 1 tes,
+HB-695 add. 3 → 1 tes, add. 4 → 1 tes.
+
+PENYESUAIAN TES LAMA: `test/fix306-signal.test.mjs` HB-800 C4
+menetapkan jalur dekripsi engine dengan SPK tersimpan malformed
+menolak `signal/decrypt-failed` — perilaku itu persis yang
+diklasifikasi HB-800 add. 1 sebagai bug (kode menyesatkan);
+tes kini menegaskan `signal/corrupt-signed-pre-key`. Catatan
+perilaku: SPK tersimpan TANPA signature kini juga ditolak di
+batas engine (konsekuensi penerapan shape guard bersama di
+adapter load, sesuai saran ledger) — sebelumnya lolos karena
+engine tidak membaca signature.
+
+Gerbang akhir: build 0 error; `npm test` PENUH
+**1775/1775 PASS** (1762 + 13 baru), `test:types` bersih.
+Tidak ada publish, bump versi, atau sentuhan
+repo/npm/ledger/salinan publish pada sesi ini.
+
+## Batch C rilis 3.0.7 (subagent builder, 4 Des 2026) — 34 perbaikan di src/services/**
+
+Tema batch: guard konstruktor/argumen (TypeError mentah →
+KernelError terstruktur di batas), perbaikan perilaku view-once
+dan status store, serta parse ketat nilai server yang
+disampaikan ke host sebagai fakta. Rincian per item:
+
+- HB-850 (`iq.ts`): konstruktor `IqClient` menolak port
+  non-objek/null dengan `service/invalid-request` (pola
+  HB-776/HB-785). Guard satu ini sekaligus menutup HB-815
+  (NewsletterService), HB-816 (MexTransportService), HB-834
+  (PrivacyService), dan HB-835 (BusinessService) — keempatnya
+  membangun `IqClient` di konstruktor.
+- HB-814 (`presence.ts`): guard port yang sama di konstruktor
+  `PresenceService`.
+- HB-821 (`newsletter-status.ts`): konstruktor
+  `ChannelStatusReceiver` menolak port tanpa `onNode` dengan
+  `newsletter-status/invalid-port` (cermin guard
+  `makeNewsletterStatusSender` di file yang sama).
+- HB-822 (`contacts.ts`): `onWhatsApp` menolak argumen
+  non-array dengan `service/invalid-request` sebelum `.filter`.
+- HB-828 (`poll.ts`): konstruktor `PollManager` menolak
+  messages service non-objek/null (`service/invalid-request`).
+- HB-829 (`quiz-poll.ts`): konstruktor `QuizPollTracker`
+  menolak poll manager non-objek/null
+  (`runtime/quiz-invalid-input`, kode file yang sama dengan
+  `register`).
+- HB-830 (`newsletter-vote-poll.ts`): options `null` dibaca
+  seperti options absen (`options?.now ?? Date.now`) — default
+  `= {}` hanya menutup `undefined`.
+- HB-831 (`photo-reactions.ts`): konstruktor
+  `ReactionTapWatcher` memvalidasi options non-objek/null
+  dengan `runtime/reaction-tap-invalid-options` (kode yang sama
+  dengan guard source/handler yang sudah ada).
+- HB-832 (`event-bridge.ts`): konstruktor `ClientEventBridge`
+  menolak bus tanpa `on()`/`emit()` dengan
+  `service/invalid-request`.
+- HB-833 (`anti-delete.ts`): konstruktor `AntiDeleteWatcher`
+  memvalidasi options non-objek/null dengan
+  `runtime/anti-delete-invalid-options`.
+- HB-842 (`send-queue.ts`): konstruktor `SendQueue`
+  memvalidasi options non-objek/null dengan
+  `runtime/send-queue-invalid-options`.
+- HB-801 (`ogg-opus.ts`): `buildOggPage` kini mengembalikan
+  daftar halaman — paket yang butuh > 255 segmen dipecah ke
+  beberapa halaman: halaman lanjutan bertanda continuation
+  (0x01) dengan granule -1, hanya halaman yang menuntaskan
+  paket yang membawa granule + flag EOS; nomor sequence maju
+  per halaman. Sebelumnya hitungan segmen terpotong mod 256
+  dan halaman korup.
+- HB-837 (`ogg-opus.ts`): `parseOggOpusPackets` menolak input
+  non-`Uint8Array` dengan `media/invalid-input` (guard
+  `instanceof` seperti `repacketizeOggOpusToCode3`).
+- HB-806 (`pdo-resend.ts`): `buildPdoResendKeys` menolak
+  `ownJids` non-array dan `targetFromMe` non-boolean yang
+  hadir (non-null) dengan `pdo-resend/invalid-input`; `null`
+  tetap ditoleransi sebagai "absen" sesuai semantik
+  `??`/uncertain yang sudah ada.
+- HB-807 (`sticker.ts`): cap `STICKER_MAX_BYTES` dicek ulang
+  SESUDAH penempelan EXIF di `buildSticker` — sebelumnya hanya
+  byte sumber yang dicek, jadi nama pack besar mengunggah
+  stiker melewati cap-nya sendiri. Kode
+  `service/invalid-request` (helper `invalid` file ini).
+- HB-817 (`status-stickers.ts`): `buildMusicMessage` /
+  `buildMusicSticker` menolak options `null`/non-objek dengan
+  `content/sticker-invalid-input` — kode validasi yang sudah
+  dipakai seluruh file ini (helper `reqRecord`/`reqText`).
+- HB-836 (`status-stickers.ts`): `isMusicHostAllowed(url,
+  null)` kini membaca allowlist null sebagai "tidak ada
+  allowlist" → `false` (fail-closed sesuai kontrak fungsi);
+  faset `requireMusicHostAllowed` kini menghasilkan
+  `content/music-host-not-allowed` terstruktur.
+- HB-838 (`sticker-exif.ts`): `isWebPBuffer` diawali
+  `bytes instanceof Uint8Array &&` — satu guard menutup faset
+  `webpCanvasSize` dan `webpIsAnimated` yang memanggilnya.
+- HB-839 (`sticker-exif.ts`): `readWebpChunks` menolak input
+  non-`Uint8Array` dengan `service/invalid-request`.
+- HB-843 (`rich-menu.ts`): `RichMenuBuilder.send()` menolak
+  sender null/non-objek/tanpa `send()` dengan
+  `content/rich-menu-invalid-sender` (cermin `sendVia` di
+  message-builder); sender `undefined` tetap
+  `content/rich-menu-no-sender`.
+- HB-844 (`rich-menu.ts`): `sendRichMenu` mendapat guard
+  sender yang sama di kepalanya (`rich-menu-no-sender` untuk
+  `undefined`, `rich-menu-invalid-sender` untuk bentuk rusak).
+- HB-823 (`view-once-download.ts`): rejection mentah dari
+  kedua port injeksi dibungkus — port download →
+  `runtime/view-once-download-failed`, port re-fetch →
+  `runtime/view-once-refetch-failed`, alasan asli disimpan di
+  `context.reason`; KernelError dari port diteruskan apa
+  adanya (kodenya sendiri dipertahankan, tanpa bungkus ganda).
+  Awalan `runtime/` mengikuti konvensi file ini (seluruh kode
+  view-once lain `runtime/*`); ledger menyebut contoh berkode
+  `service/`.
+- HB-853 (`view-once-download.ts`):
+  `hasUsableMediaCredentials` kini mensyaratkan
+  `mediaKey.length === 32` (bukan `> 0`) — kunci korup 16-byte
+  tidak lagi mengusir salinan utuh dari recent store, tidak
+  lagi lolos gerbang kecukupan, dan tidak lagi menekan
+  recovery.
+- HB-854 (`view-once-download.ts`): konsultasi recovery di
+  `downloadMedia` kini berjalan setiap kali kredensial salinan
+  ini tidak usable menurut predikat yang sama (kunci korup
+  HB-853 maupun locator hilang HB-854), bukan hanya saat kunci
+  hilang/kosong.
+- HB-818 (`status-store.ts`): diskriminator `saveStatus`
+  hanya berjalan pada input objek — null/undefined/primitif
+  jatuh ke `extractStatusEntry` dan terbaca "bukan status
+  post" (`undefined`); `fetchStatuses` membaca batch
+  non-iterable sebagai batch kosong (`[]`), konsisten dengan
+  gaya total-function store ini.
+- HB-855 (`status-store.ts`): pada jalur entri langsung,
+  `content` wajib objek konten non-kosong, selain itu ditolak
+  `service/invalid-request` (kode yang disebut ledger);
+  sebelumnya entri `content: undefined` tersimpan verbatim
+  melanggar interface `StatusEntry`.
+- HB-856 (`notifications.ts`): helper baru
+  `strictNonNegativeInt` — `total_quota` number/string yang
+  tidak parse ke finite ≥ 0 kini MELEWATI emit
+  `message-capping.update` seluruhnya, bukan runtuh menjadi
+  `cap: 0` fabrikasi. Kuota absen/tipe-lain mempertahankan
+  emit kosong `{}` yang sudah tercatat (disposisi S-1907-A).
+- HB-859 (`notifications.ts`): cabang `disappearing_mode`
+  memakai parse ketat yang sama — duration/t malformed
+  melewati callback DAN emit; `t` absen mempertahankan
+  default tercatat 0.
+- HB-857 (`chats.ts`): `favoritesPatch` memvalidasi tiap
+  elemen `typeof jid === 'string' && jid.length > 0` →
+  `service/invalid-request` sebelum patch apa pun dibangun.
+- HB-858 (`chats.ts`): guard JID non-kosong yang sama di
+  kepala `chatModify` → `service/invalid-request`; satu guard
+  menutup semua metode turunan
+  (archive/pin/mute/markRead/delete/clear/star).
+
+Tes regresi baru (47 tes, deterministik + offline, gaya
+harness fix306/fix307-a/fix307-b):
+`test/fix307-c-guards.test.mjs` (15 — HB-814, 815, 816, 821,
+822, 828, 829, 830, 831, 832, 833, 834, 835, 842, 850),
+`test/fix307-c-media.test.mjs` (8 — HB-801 ×2, 807, 817, 836,
+837, 838, 839), `test/fix307-c-senders.test.mjs` (5 — HB-806
+×3, 843, 844), `test/fix307-c-viewonce.test.mjs` (10 —
+HB-823 ×3, 853 ×4, 854 ×3),
+`test/fix307-c-status-chats.test.mjs` (5 — HB-818 ×2, 855,
+857, 858), `test/fix307-c-notifications.test.mjs` (4 —
+HB-856 ×2, 859 ×2). Setiap kelompok fix diverifikasi
+gagal-tanpa-fix (fix dicabut sementara, tes sasarannya gagal,
+lalu dipulihkan): grup IqClient (850/815/816/834/835) → 5 tes;
+814/821/822/828/829/830/831/832/833/842 → masing-masing 1 tes;
+801+837 → 2; 807 → 1; 817+836 → 2; 838+839 → 2; 806 → 2;
+843+844 → 2; predikat 853 → 3; trigger recovery 854 → 2
+(termasuk faset recovery 853 yang berbagi mekanisme);
+pembungkusan 823 → 2; 818+855 → 3; 857+858 → 2; 856+859 → 2.
+
+PENYESUAIAN TES LAMA: tidak ada. Satu catatan perilaku yang
+berubah secara sengaja mengikuti brief: elemen favorites
+non-string (mis. `[null]`) kini ditolak
+`service/invalid-request` oleh guard HB-857 sebelum mencapai
+gerbang proto writer (sebelumnya `session/bad-protobuf-value`
+dari `ProtoWriter.stringField`) — tidak ada tes lama yang
+menetapkan kode lama itu untuk favorites.
+
+Gerbang akhir: build 0 error; `npm test` PENUH
+**1822/1822 PASS** (1775 + 47 baru), `test:types` bersih.
+Tidak ada publish, bump versi, atau sentuhan
+repo/npm/ledger/salinan publish pada sesi ini.
+
+## Batch D rilis 3.0.7 (subagent builder, 4 Des 2026) — 12 perbaikan di src/services/groups.ts
+
+Tema batch: guard batas di domain grup (TypeError mentah dan
+nilai salah-tipe yang lolos ke wire → KernelError terstruktur
+di choke point), normalisasi id grup yang seragam di jalur
+baca dan tulis, serta koreksi klaim kesegaran pada jalur bulk
+cache metadata. Rincian per item:
+
+- HB-804 (`groups.ts`, `normalizeGroupId`): guard
+  `typeof id !== 'string'` → `service/invalid-request` di
+  choke point normalisasi. Sebelumnya id non-string melempar
+  TypeError mentah dari `.includes` — untuk `leaveGroup` baru
+  sesudah query-nya berangkat.
+- HB-849 (`groups.ts`, `groupQuery`): `to` kini melewati
+  `normalizeGroupId(jid)` — sebelumnya jid diteruskan mentah,
+  sehingga query non-string berangkat tanpa alamat valid dan
+  kegagalannya baru muncul di panggilan ekor metode.
+- HB-849 add. 1 (`groups.ts`, `groupQuery` + `leaveGroup`):
+  jalur tulis kini menormalisasi id string telanjang seperti
+  jalur baca (`updateSubject('123')` → `to='123@g.us'`); id di
+  anak `<group id>` milik `leaveGroup` juga dinormalisasi
+  (permukaan wire kedua yang membawa id pemanggil; `to`-nya
+  sendiri adalah jid server grup). Emit tetap membawa jid
+  mentah pemanggil, sesuai saran entri.
+- HB-803 (`groups.ts`, `createGroup`): `!Array.isArray(participants)`
+  → `service/invalid-request` sebelum cek batas; nilai
+  non-array (string/number punya `length` juga) sebelumnya
+  lolos cek batas lalu TypeError mentah dari `.map`, dan
+  `null` TypeError saat membaca `.length`.
+- HB-805 (`groups.ts`, `createGroup`): subject non-string atau
+  kosong → `service/invalid-request`; sebelumnya encoder
+  membuang subject non-string diam-diam sehingga grup
+  terbentuk tanpa subject yang diminta sementara panggilan
+  RESOLVES. Array participants kosong tetap diterima
+  (disposisi di bawah bar run-1845 tidak berubah).
+- HB-851 + add. 1 (`groups.ts`, `createGroup`): guard per
+  elemen `typeof jid === 'string' && jid.length > 0` →
+  `service/invalid-request`; elemen non-string sebelumnya
+  berangkat sebagai `<participant>` tanpa jid (dibuang
+  encoder) dan elemen `''` sebagai `<participant jid="">`,
+  keduanya RESOLVES. Validasi berjalan sesudah cek subject/
+  wadah dan sebelum cek batas 1024.
+- HB-847 (`groups.ts`, `updateSubject`): guard subject
+  string non-kosong di kepala metode; sebelumnya subject
+  masuk `TextEncoder().encode()` mentah (42→"42",
+  null→"null", {}→"[object Object]", undefined→"") dan
+  Symbol melempar TypeError mentah.
+- HB-848 (`groups.ts`, `updateDescription`): guard
+  `description !== undefined && typeof description !== 'string'`
+  → `service/invalid-request` di kepala metode (sebelum fetch
+  metadata). Semantik lama dipertahankan: `undefined` → hapus,
+  `''` → hapus (disposisi K-1810-F/K-1824-F), string valid →
+  set; non-string (0/null/true/{}/5) kini ditolak, bukan
+  di-stringifikasi atau menghapus diam-diam sementara emit
+  menggemakan nilai mentah.
+- HB-852 + add. 1 (`groups.ts`, `participantsUpdate`):
+  validasi SELURUH elemen di muka (sebelum loop batch, agar
+  elemen buruk di batch akhir tidak meninggalkan batch awal
+  yang sudah terkirim) dengan guard yang sama seperti HB-851.
+  Pertahanan berlapis sesuai saran addendum: emit
+  `group-participants.update` dilewati bila
+  `batchOutcomes.length === 0` (cermin HB-682 add. 1) —
+  jawaban server yang tidak menyebut participant mana pun
+  tidak mengubah siapa pun.
+- HB-795 add. 1 (`groups.ts`, `fetchAllParticipating`):
+  snapshot `metadataFetchTicket` diambil SEBELUM query bulk
+  dikirim; di loop hasil, tiket hanya dihapus bila tiket saat
+  ini identik dengan tiket pada snapshot. Klaim komentar lama
+  ("bulk result is newer") salah untuk single fetch yang
+  dimulai SESUDAH query bulk dikirim — tiket fetch itu kini
+  bertahan sehingga hasil segarnya tetap menulis cache.
+  Niat asli HB-795 dipertahankan: fetch yang dimulai sebelum
+  query bulk tetap kehilangan tiketnya dan tidak menimpa
+  hasil bulk. Sisa jujur: single fetch yang SELESAI dan
+  menulis cache sebelum bulk resolve tetap bisa ditimpa
+  tulisan bulk — di luar mekanisme terbukti addendum maupun
+  perbaikan yang disarankannya.
+
+Tes regresi baru (23, gaya harness fix306/fix307-a/b/c):
+`test/fix307-d-guards.test.mjs` (20 — HB-803, 804 ×3, 805
+×2, 847 ×2, 848 ×3, 849, 849 add. 1 ×2, 851, 851 add. 1,
+852, 852 add. 1 ×2 + kontrol), `test/fix307-d-cache.test.mjs`
+(3 — HB-795 add. 1 + kontrol arah sebaliknya + kontrol bulk
+polos). Setiap kelompok fix diverifikasi gagal-tanpa-fix
+(fix dicabut sementara, tes sasarannya gagal, lalu
+dipulihkan): guard normalizeGroupId (804) → 3 tes (termasuk
+faset non-string HB-849 yang menumpang guard yang sama);
+normalisasi groupQuery+leaveGroup (849) → 4 tes (kedua tes
+add. 1 + faset non-string 849 + faset keberangkatan 804);
+guard createGroup (803/805/851) → 4 tes; 847 → 1 tes;
+848 → 1 tes; 852 (elemen + emit) → 3 tes; snapshot tiket
+795 add. 1 → 1 tes (kedua kontrol tetap lulus tanpa fix,
+membuktikan perilaku asli HB-795 utuh).
+
+PENYESUAIAN TES LAMA: tidak ada — tidak ada tes lama yang
+menetapkan perilaku yang diklasifikasi bug oleh batch ini
+(HB-543/HB-545 dan HB-793/794/795 lulus tanpa perubahan).
+
+Gerbang akhir: build 0 error; `npm test` PENUH
+**1845/1845 PASS** (1822 + 23 baru), `test:types` bersih.
+Tidak ada publish, bump versi, atau sentuhan
+repo/npm/ledger/salinan publish pada sesi ini.
+
+## Batch E rilis 3.0.7 (subagent builder, 4 Des 2026) — 16 perbaikan di client/session/store/pairing (batch terakhir)
+
+Cakupan awal 15 item (HB-802, 808, 812, 813, 819, 820, 824,
+827 + add. 1, 840, 841, 845, 846, 547 add. 1, 788 add. 1)
+ditambah dua temuan baru yang dilipat per aturan berdiri Aunu
+(3.0.7 belum rilis): HB-860 (run-1924) dan HB-861 (run-1925).
+
+- HB-802 (`src/services/version-store.ts:118-129`,
+  `resolveStorage`): port `storage` injeksi kini divalidasi
+  bentuknya di konstruktor (objek dengan `read`/`write`
+  fungsi) → `runtime/version-invalid-options`; sebelumnya
+  `null`/`{}`/`{read:'x'}` lolos dan melempar TypeError mentah
+  dari `remembered()`/`resolve()`.
+- HB-808 (`src/store/auth-state.ts:506`, helper baru
+  `checkOptionsShape`): ketujuh factory auth-state
+  (`makeAuthStateFromStore`, `useSingleFileAuthState`,
+  `useMongoAuthState`, `useSqliteAuthState`,
+  `useMysqlAuthState`, `usePostgresAuthState`,
+  `useRedisAuthState`) menolak `options: null` eksplisit
+  dengan `config/invalid-options`; sebelumnya default
+  parameter hanya menutup `undefined` dan deref pertama
+  melempar TypeError mentah. Dipanggil di kepala
+  `buildAuthState` plus sebelum deref `options.table`
+  (SQL) dan `options.keyPrefix` (Redis).
+- HB-824 (`src/store/auth-state.ts:1614-1618`,
+  konstruktor `SqlKeyValueStore`): `table` non-string kini
+  ditolak `config/invalid-table` SEBELUM `RegExp.test`
+  mengkoersinya (`null`→`"null"`, `true`→`"true"`,
+  `['a']`→`"a"`); `dialect` divalidasi terhadap
+  `'sqlite' | 'mysql' | 'postgres'` →
+  `config/invalid-dialect`. Penyimpangan dari saran ledger
+  (yang menyebut himpunan "sqlite/mysql"): postgres adalah
+  anggota union `SqlDialect` dan `usePostgresAuthState`
+  kelas satu di pohon ini, jadi ketiganya diterima.
+- HB-860 (`src/store/auth-state.ts:986`,
+  `savePreKeyHighWater`): `currentText` yang gagal tiga
+  validasi load (bukan safe-integer non-negatif, atau
+  `String(Number(text)) !== text`) diperlakukan sebagai
+  absen → mark baru ditulis; sebelumnya `'abc'` dibaca
+  NaN dan `'999999999999999999999'` sebagai 1e21 sehingga
+  `value > current` selalu false dan save "sukses" palsu
+  tanpa menulis, sementara load melempar
+  `auth-state/corrupt-record` untuk nilai yang sama (mark
+  korup mengunci permanen). Cermin `savePairingWindow`
+  yang menimpa korup. Monotonik atas mark valid utuh.
+- HB-788 add. 1 (`src/signal/memory-store.ts:430`,
+  `saveRetiredSenderKeyIds`): `setBounded` kini menerima
+  hook `(key) => this.noteEviction('senderKey', key)`,
+  persis seperti `saveSenderKeyState` — eviksi sender-key
+  pensiun kini terhitung di `evictionCounts()` dan
+  teramati lewat `onEvict`, bukan senyap.
+- HB-840 (`src/kernel/session/pairing-code.ts:480`,
+  konstruktor `PairingCodeManager`): `port` kini harus
+  objek dengan `query`/`sendNode` fungsi dan `host`
+  objek dengan `getCreds`/`setCreds`/`saveCreds`/
+  `isRegistered` fungsi → `session/bad-pairing-code-options`;
+  sebelumnya keduanya ditetapkan tanpa guard dan melempar
+  TypeError mentah saat pertama dipakai.
+- HB-547 add. 1 (`pairing-code.ts:506-510`): konstruktor
+  kini mensanitasi `timeoutMs` lewat
+  `sanitizePairingCodeTimeoutMs` (clamp [30 s, 180 s];
+  non-finite → default 120 s) dan `saveTimeoutMs`
+  di-clamp `Math.min(..., MAX_TIMER_MS)` dengan konstanta
+  lokal `MAX_TIMER_MS = 2_147_483_647` (pola per-berkas
+  yang sama seperti `noise.ts`/`transport.ts`); komentar
+  lama "Already sanitized by the caller" diperbarui.
+  Jalur klien aman (sudah disanitasi di `client.ts`).
+- HB-819 (`pairing-code.ts`, `performRequestPairingCode`):
+  helper baru `rollbackUnlessRegistered(snapshot,
+  stagedCode)` — melewati `rollbackTo` bila sebuah
+  registrasi menyela; keenam panggilan `rollbackTo` di
+  jalur request (catch query, kedua gerbang
+  `requestCancelled`, gerbang terklasifikasi, gerbang
+  tanpa-ref, gerbang gagal-save) dan `cancelPairingCode`
+  (dengan `pending.code`) kini memakainya; gerbang
+  registrasi baru tepat sesudah `await port.query(...)`
+  mengembalikan (bila terdaftar → tolak
+  `PairingConflictError` 'registered' tanpa menyentuh
+  creds/menyimpan/membuat pending) dan gerbang pasca-save
+  (bila terdaftar menyela selama save, creds terdaftar
+  yang hidup dipersist ulang best-effort, lalu tolak
+  yang sama). Perluasan dari saran ledger (yang hanya
+  menyebut gerbang pasca-await): jendela selama save
+  punya celah yang sama. KOREKSI SELAMA BATCH (tes lama
+  `fixr2-pairing` HB-611 addendum menangkapnya): versi
+  pertama gate memakai `host.isRegistered()` — tetapi
+  host boleh menjawab itu dari cek `me !== undefined`
+  mentah, dan set provisional yang di-stage request
+  ini membawa `me`-nya sendiri, sehingga gate menolak
+  SETIAP request untuk host naif. Gate kini memakai
+  helper `registrationIntervened(stagedCode)`: sebuah
+  registrasi menyela ⟺ creds hidup tak lagi membawa
+  kode pairing request ini DAN tampak terdaftar (`me`
+  ada tanpa marker provisional di sisinya). Penyelesaian
+  QR mengganti seluruh objek creds (marker termasuk),
+  jadi bukti itu tepat; set yang di-stage sendiri tak
+  pernah memicunya, untuk host naif maupun host yang
+  sadar-marker (klien).
+- HB-841 (`pairing-code.ts:701`, `expirePending`):
+  probe `isRegistered()` kini berjalan SEBELUM
+  `clearPending` (probe yang melempar tak bisa membuktikan
+  registrasi menyela, jadi rollback tetap jalan);
+  kegagalan `clearTimer()` di dalam expiry ditangani
+  detach manual (`cancelled = true`, timer dibersihkan,
+  `this.pending` dibersihkan); callback timer kini
+  `void this.expirePending(pending).catch(() => {})`
+  sebagai jaminan akhir terhadap unhandled rejection.
+  Kedua bentuk yang ditawarkan entri digabung.
+- HB-820 (`src/signal/engine-provider.ts:1236`,
+  `reseedIdentity` baru + `reseedIdentityLocked`, dan
+  `src/client/client.ts:1131`, `finishPairing`):
+  `finishPairing` kini memanggil
+  `provider.reseedIdentity(signalSeedOf(normalized))`
+  sesudah `normalizeCredentials` bila klien memiliki
+  provider sendiri; `reseedIdentity` no-op bila identitas
+  + registrationId sudah cocok, bila tidak menyimpan
+  identitas + registrationId baru, mencetak signed
+  pre-key segar di bawah identitas baru pada id
+  berikutnya (SPK tersimpan ditandatangani identitas
+  lama dan akan gagal cek tanda tangan bundle sendiri),
+  dan membebaskan memo `identityReady`. PERLUASAN
+  CAKUPAN yang disengaja dan didokumentasikan: store
+  dan memo bootstrap provider bersifat privat — re-seed
+  dari sisi klien saja mustahil — dan alternatif entri
+  (tolak terstruktur bila identitas berubah pasca-load)
+  akan mematahkan perilaku pairing yang di-pin pohon
+  sendiri (`test/client.test.mjs:421`,
+  `test/e2e.test.mjs:91/:158`: `connect()` pada klien
+  segar lalu `completePairing(registeredRaw())` dengan
+  identitas baru harus sukses + `registered`).
+- HB-861 (`src/signal/engine-provider.ts:1292` +
+  helper baru `invalidateSupersededSignedPreKeys`
+  :1323): `reseedIdentityLocked` kini, sesudah mencetak
+  SPK segar di id berikutnya, mencetak ulang SETIAP id
+  SPK lama yang ditandatangani identitas lama di bawah
+  identitas baru. Tanpa ini `generateSignedPreKey(id
+  lama)` melempar `signal/corrupt-signed-pre-key`
+  (cek tanda tangan terhadap identitas saat ini) dan
+  aturan idempotensi HB-668/HB-708 menjepit id itu
+  permanen — e2e (c)/(d)/(e) merah karena rig meminta
+  id 1. Id ditemukan dengan probe 1..id tertinggi lama
+  (id dicetak monotonik dari 1; antarmuka store tak
+  punya enumerasi id). Hanya record yang terverifikasi
+  di bawah identitas lama yang disentuh: record asing
+  atau malformed tetap ditolak seperti biasa (HB-577
+  add. 2 / HB-800), dan id yang sudah ditandatangani
+  identitas baru dibiarkan — invarian idempotensi utuh
+  untuk semua yang masih current. Per id best-effort
+  (baca/save yang melempar dilewati) agar kegagalan
+  invalidasi tak menggagalkan reseed itu sendiri.
+  Alternatif yang ditolak: mencetak ulang di
+  `generateSignedPreKeyLocked` pada sembarang
+  ketidakcocokan tanda tangan — tak bisa dibedakan dari
+  record asing, dan akan mematahkan tes HB-577 add. 2
+  yang mem-pin penolakan record asing.
+- HB-845 (`src/client/client.ts:596-601`, helper baru
+  `hasCredsStoreShape` :478): konstruktor menolak
+  `credsStore` yang ada tapi tak berbentuk (objek dengan
+  `load`/`save` fungsi) → `ConfigError`
+  `config/invalid-creds-store`. Penyimpangan dari saran
+  ledger (kode `client/invalid-creds-store`): tak ada
+  kelas error `client/` di pohon ini, dan preseden
+  konstruktor sendiri adalah
+  `ConfigError('bad-client-options')`.
+- HB-812 (`src/client/client.ts:2489`,
+  `onTransportClosed`): `released.dispose()` kini
+  di-guard persis seperti `end()` (`typeof dispose ===
+  'function'` + try/catch) sehingga dispose host yang
+  melempar tak lagi membatalkan penolakan frame-waiter,
+  event `'close'`, penyelesaian pending-send, atau
+  penjadwalan reconnect.
+- HB-813 (`src/client/client.ts`, loop frame
+  `onTransportData`): loop kini `break` ketika
+  `onEncryptedFrame(frame)` mengembalikan false
+  (kegagalan dekripsi), cermin loop early-frame
+  handshake — frame tersisa dalam chunk yang sama
+  berasal dari cipher yang sama-sama mati dan masing-
+  masing akan memanggil `transport.close()` lagi.
+  Target regresi entri: 2000 frame sampah dalam satu
+  chunk → `closeCalls ≤ 2`.
+- HB-827 + add. 1 (`src/client/client.ts:1688-1700`,
+  cabang pemulihan `unpersistedRegistration` di
+  `doConnect`): sesudah `await saveCredsBounded(...)`,
+  liveness dicek SEBELUM membersihkan flag / meng-emit
+  `'creds'` / promosi — bila `ended` → `SessionError`
+  `client-closed`; bila `!this.transport` atau state
+  bukan `'handshake'` → `SessionError`
+  `transport-closed`. Lemparan melewati catch `doConnect`
+  (attempt-failed + reconnect) dan
+  `unpersistedRegistration` tetap set sehingga attempt
+  berikutnya mencoba persist ulang. Cermin guard
+  pasca-save `finishPairing`. Satu catatan build: guard
+  awal membandingkan `this.machine.state === 'closed'`
+  di dalam blok yang sudah menyempitkan state ke
+  `'handshake'` (TS2367); bentuk akhir memeriksa
+  `this.ended` dulu lalu `state !== 'handshake'`.
+- HB-846 (`src/client/client.ts:1299-1324`, helper baru
+  `boundPreKeyCall` + `boundPreKeyUpload`): kedua
+  panggilan `ownPreKeyBundle` + panggilan
+  `uploadPreKeyBundle` di `executePreKeyUpload` dan
+  `rotateSignedPreKey` kini berlomba melawan
+  `connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS`
+  (30 s) lewat `raceWithBound`, seperti binding
+  `runHandshake` (HB-767). Kegagalan muncul di event
+  `'prekeys.upload'` seperti kegagalan pass lainnya.
+
+Tes regresi baru (38, gaya harness fix306/fix307-a/b/c/d,
+offline, deterministik, fake transport/store/server):
+`test/fix307-e-pairing-code.test.mjs` (13 — HB-840,
+HB-547 add. 1 ×3, HB-819 ×6 termasuk dua kasus host-naif,
+HB-841 ×3),
+`test/fix307-e-auth-state.test.mjs` (10 — HB-802 ×2,
+HB-808 ×2, HB-824 ×2, HB-860 ×3, HB-788 add. 1),
+`test/fix307-e-client.test.mjs` (15 — HB-845, HB-812 ×2,
+HB-813 ×2, HB-827 ×2, HB-820 ×2, HB-861 ×4, HB-846 ×2).
+
+Setiap kelompok fix diverifikasi gagal-tanpa-fix (fix
+dicabut sementara, tes sasarannya gagal, lalu dipulihkan
+dari backup dan diverifikasi byte-identik): version-store
+(HB-802) → 1 tes gagal; auth-state (HB-808/824/860) → 5
+tes gagal; memory-store (HB-788 add. 1) → 1 tes gagal;
+pairing-code (HB-840/547/819/841) → 8 tes gagal;
+client (HB-845/812/813/827/846) → 6 tes gagal;
+engine-provider (HB-820) → 2 tes gagal; engine-provider
+(HB-861, pencabutan panggilan invalidasi) → 2 tes gagal;
+gate HB-819 yang dikoreksi (helper
+`registrationIntervened` dibuat selalu-false) → 4 tes
+gagal (S/C/R + kasus host-naif N2), sementara kasus
+host-naif N dan semua kontrol tetap lulus. Total 29
+observasi gagal-tanpa-fix. Dalam setiap ronde, semua tes
+kontrol kelompok itu tetap lulus. Catatan verifikasi:
+upaya suite penuh pertama (pra-HB-861) menggantung di
+`test/e2e.test.mjs` — (c)/(d)/(e) yang gagal meninggalkan
+klien tanpa `end()` sehingga timer rotasi menahan event
+loop (proses anak 1 detik CPU dalam 20 menit, tanpa
+timeout karena `--test-timeout=0`) — dan dimatikan;
+bukti langsung pra-fix: `node --test test/e2e.test.mjs`
+dengan fix HB-861 dicabut → (a)/(b) lulus, (c)/(d)/(e)
+gagal, lalu menggantung saat exit (dibunuh timeout 60 s).
+Pasca-fix e2e 5/5 lulus dalam ~4 detik dan proses keluar
+bersih.
+
+PENYESUAIAN TES LAMA: satu — `test/fix305-sweep.test.mjs`
+membangun `new PairingCodeManager({ port: {}, host: {} })`
+dan menegaskan konstruktor TIDAK melempar; perilaku yang
+di-pin itu persis kasus probe T2 HB-840, jadi `base`
+tes itu diperbarui ke stub port/host minimal yang valid
+(niat tes tak berubah).
+
+Gerbang akhir: build 0 error; `npm test` PENUH
+**1883/1883 PASS** (1845 + 38 baru), `test:types` bersih.
+e2e 5/5 (termasuk (c)/(d)/(e) yang merah pra-HB-861).
+Tidak ada publish, bump versi, atau sentuhan
+repo/npm/ledger/salinan publish pada sesi ini.

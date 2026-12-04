@@ -45,6 +45,12 @@ export interface StickerExifData {
 
 /** RIFF/WEBP magic check: 'RIFF' at 0 and 'WEBP' at 8, at least the 12-byte header. */
 export const isWebPBuffer = (bytes: Uint8Array): boolean =>
+	// HB-838: a non-bytes input is simply not a WebP buffer — this
+	// predicate is the root guard for webpCanvasSize /
+	// webpIsAnimated, which used to inherit a raw TypeError on
+	// null from here (mirrors the instanceof checks the readers
+	// in this module already carry).
+	bytes instanceof Uint8Array &&
 	bytes.length >= 12 &&
 	bytes[0] === 0x52 &&
 	bytes[1] === 0x49 &&
@@ -87,6 +93,14 @@ export interface WebpChunk {
  * the writer-side behaviour; readers use their own guarded walk.
  */
 export const readWebpChunks = (webp: Uint8Array): WebpChunk[] => {
+	// HB-839: a non-bytes input is refused structurally at the
+	// boundary — null/undefined used to throw a raw TypeError
+	// reading .length (the guarded reader tryReadWebpChunks was
+	// already protected through isWebPBuffer).
+	if (!(webp instanceof Uint8Array)) {
+		return invalid('readWebpChunks requires the WebP bytes')
+	}
+
 	const chunks: WebpChunk[] = []
 	let offset = 12
 	while (offset + 8 <= webp.length) {

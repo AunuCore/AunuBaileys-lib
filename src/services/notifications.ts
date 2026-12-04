@@ -69,6 +69,32 @@ const isGroupNotificationSender = (node: BinaryNode, from: string): boolean => {
 const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'] as const
 type ParticipantAction = (typeof PARTICIPANT_ACTIONS)[number]
 
+/**
+ * Strict non-negative integer parse for server-supplied values
+ * that are surfaced to the host as facts (HB-856/HB-859): unlike
+ * sanitizeInt, which collapses garbage to its fallback, a value
+ * that is not a finite non-negative number (or a non-empty string
+ * that parses to one) is rejected as undefined, so the caller can
+ * skip the update entirely instead of surfacing a fabricated 0
+ * the server never sent.
+ */
+const strictNonNegativeInt = (value: unknown): number | undefined => {
+	if (typeof value !== 'number' && typeof value !== 'string') {
+		return undefined
+	}
+
+	if (typeof value === 'string' && value.trim().length === 0) {
+		return undefined
+	}
+
+	const parsed = typeof value === 'number' ? value : Number(value)
+	if (!Number.isFinite(parsed) || parsed < 0) {
+		return undefined
+	}
+
+	return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed))
+}
+
 const isParticipantAction = (tag: string): tag is ParticipantAction =>
 	(PARTICIPANT_ACTIONS as readonly string[]).includes(tag)
 
@@ -339,10 +365,16 @@ export class NotificationsService implements DomainService {
 				// HB-713: the account default disappearing mode changed.
 				// The registered creds.update shape carries only which
 				// fields changed; the values ride the dedicated callback.
-				const duration = attrOf(child, 'duration')
-				if (duration !== undefined) {
+				// HB-859: the values are surfaced as facts, so they are
+				// parsed strictly — a malformed duration or t skips the
+				// update entirely instead of fabricating (0, 0). An
+				// absent t keeps the recorded default of 0.
+				const duration = strictNonNegativeInt(attrOf(child, 'duration'))
+				const tAttr = attrOf(child, 't')
+				const t = tAttr === undefined ? 0 : strictNonNegativeInt(tAttr)
+				if (duration !== undefined && t !== undefined) {
 					this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] })
-					this.options.onDisappearingMode?.(sanitizeInt(duration, 0), sanitizeInt(attrOf(child, 't'), 0))
+					this.options.onDisappearingMode?.(duration, t)
 				}
 			} else if (child.tag === 'blocklist') {
 				// HB-713: per-item blocklist deltas, mirroring the
@@ -483,8 +515,22 @@ export class NotificationsService implements DomainService {
 		}
 
 		const quota = (payload as Record<string, unknown>)['total_quota']
-		const cap = typeof quota === 'number' || typeof quota === 'string' ? sanitizeInt(quota, 0) : undefined
-		this.bus?.emit('message-capping.update', { ...(cap !== undefined ? { cap } : {}) })
+		// HB-856: a quota present as a number or string that does
+		// not parse to a finite non-negative value must not
+		// collapse into a fabricated cap of 0 — the update is
+		// skipped entirely. An absent (or non-numeric-typed) quota
+		// keeps the recorded empty-update emit.
+		if (typeof quota === 'number' || typeof quota === 'string') {
+			const cap = strictNonNegativeInt(quota)
+			if (cap === undefined) {
+				return
+			}
+
+			this.bus?.emit('message-capping.update', { cap })
+			return
+		}
+
+		this.bus?.emit('message-capping.update', {})
 	}
 
 	/** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */

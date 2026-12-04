@@ -671,7 +671,14 @@ test('SWEEP session: TransportCipher rejects a null or non-object initialCounter
 })
 
 test('SWEEP session: PairingCodeManager rejects non-function now/setTimer/clearTimer at construction', () => {
-	const base = { port: {}, host: {} }
+	// HB-840: the base port/host must now be shape-valid — a
+	// method-less port/host is itself refused at construction,
+	// which is the behaviour this sweep's base previously pinned
+	// as acceptable.
+	const base = {
+		port: { query: async () => ({}), sendNode: () => {} },
+		host: { getCreds: () => undefined, setCreds: () => {}, saveCreds: async () => {}, isRegistered: () => false }
+	}
 	for (const bad of [{ now: 'x' }, { setTimer: 42 }, { clearTimer: null }]) {
 		assert.throws(
 			() => new PairingCodeManager({ ...base, ...bad }),

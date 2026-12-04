@@ -150,6 +150,13 @@ const buildSticker = async (upload, bytesInput, optionsInput, uploadOptions) => 
     const info = (0, exports.inspectStickerWebp)(bytesInput);
     const source = bytesInput;
     const bytes = options.pack !== undefined ? (0, sticker_exif_js_1.writeStickerExifToWebP)(source, options.pack) : source;
+    // HB-807: the size cap is re-checked AFTER the EXIF stamp —
+    // inspectStickerWebp only saw the source bytes, so a large
+    // pack name could push the stamped sticker past the cap and
+    // it was uploaded anyway.
+    if (bytes.length > exports.STICKER_MAX_BYTES) {
+        return invalid(`a sticker is capped at ${exports.STICKER_MAX_BYTES} bytes`, { length: bytes.length });
+    }
     let uploadedRaw;
     try {
         uploadedRaw = await upload(bytes, 'sticker', uploadOptions);

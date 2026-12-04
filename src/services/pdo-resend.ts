@@ -84,6 +84,20 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {})
 	}
 
+	// HB-806: the optional direction inputs are shape-checked at
+	// the boundary — a non-array ownJids used to throw a raw
+	// TypeError out of isParticipantMe, and a non-boolean
+	// targetFromMe leaked verbatim into every result key's fromMe.
+	// Null stays tolerated as "omitted", matching the existing
+	// ?? / uncertain semantics below.
+	if (input.ownJids !== undefined && input.ownJids !== null && !Array.isArray(input.ownJids)) {
+		throw new KernelError('pdo-resend/invalid-input', 'ownJids must be an array of JID strings when present', {})
+	}
+
+	if (input.targetFromMe !== undefined && input.targetFromMe !== null && typeof input.targetFromMe !== 'boolean') {
+		throw new KernelError('pdo-resend/invalid-input', 'targetFromMe must be a boolean when present', {})
+	}
+
 	const { targetId, targetRemoteJid, targetParticipant, fallbackParticipant } = input
 	const resolveAlt = (jid: string | undefined, supplied: string | undefined): string | undefined => {
 		if (supplied !== undefined && supplied.length > 0) {
