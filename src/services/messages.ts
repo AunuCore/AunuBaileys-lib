@@ -977,9 +977,20 @@ export class MessagesService implements DomainService {
 	 * redelivery reset a healthy 1:1 session over a store
 	 * problem, after which even healthy text failed. Bounded
 	 * with oldest-first eviction (invariant A), like its
-	 * parse-failure sibling.
+	 * parse-failure sibling. The eviction itself lands in the
+	 * second retention tier (HB-609 addendum 10): this map was
+	 * the one sibling addendum 9 left single-tier, so a flood of
+	 * a thousand newer commit failures evicted the record and a
+	 * redelivery of the evicted id counted towards escalation
+	 * again — the HB-700 hole reopening under cap pressure.
 	 */
-	private readonly commitFailedIds = new BoundedMap<string, true>({ maxEntries: UNCOMMITTED_MESSAGE_ID_LIMIT })
+	private readonly commitFailedIdsEvicted = new BoundedMap<string, true>({ maxEntries: UNCOMMITTED_MESSAGE_ID_LIMIT })
+	private readonly commitFailedIds = new BoundedMap<string, true>({
+		maxEntries: UNCOMMITTED_MESSAGE_ID_LIMIT,
+		onEvict: (key) => {
+			this.commitFailedIdsEvicted.set(key, true)
+		}
+	})
 	/** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
 	private readReceiptsPrivacy: string | undefined
 	/** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
@@ -1042,10 +1053,20 @@ export class MessagesService implements DomainService {
 	 * to reach the wire (`t='NaN'` on read receipts, a NaN
 	 * privacy_mode_ts) and the store (timestamp: NaN). A
 	 * non-finite reading falls back to the wall clock, the pattern
-	 * content.ts already uses for its injected clock.
+	 * content.ts already uses for its injected clock. A clock that
+	 * THROWS when called degrades the same way (HB-676 addendum
+	 * 9): safeNow sits under timer watchdog callbacks and the
+	 * receive queue, where a raw throw would escape uncaught or
+	 * wedge the queue behind a sync exception.
 	 */
 	private safeNow(): number {
-		const value = this.now()
+		let value: number
+		try {
+			value = this.now()
+		} catch {
+			return Date.now()
+		}
+
 		return Number.isFinite(value) ? value : Date.now()
 	}
 
@@ -1202,11 +1223,23 @@ export class MessagesService implements DomainService {
 			}
 		})
 		this.receiptUnsubscribe = this.port.onNode('receipt', (node) => {
-			// Receipts are handled one at a time (HB-614 addendum 5):
-			// the retry cap's charge and its refund must never
-			// interleave across receipts. The chain itself never
-			// rejects — a failed re-send is reported on the bus
-			// inside the handler.
+			// Only retry receipts serialise on the chain (HB-614
+			// addendum 5): the cap's charge and refund must never
+			// interleave across RETRY receipts. Plain and mediaretry
+			// receipts are pure bus emits that touch no shared
+			// bookkeeping, so chaining them behind a slow retry
+			// re-send delayed every delivery/read/mediaretry update
+			// behind one stall and let the backlog grow without
+			// bound (HB-885) — they are handled as they arrive. The
+			// handler's own disposed check (HB-698 addendum 8)
+			// still applies to them.
+			if (node.attrs?.['type'] !== 'retry') {
+				this.handleRetryReceipt(node).catch(() => {
+					// Nothing may escape as an orphaned rejection.
+				})
+				return
+			}
+
 			this.retryReceiptChain = this.retryReceiptChain
 				.then(() => {
 					// HB-698 addendum 8: a receipt queued before
@@ -1417,7 +1450,7 @@ export class MessagesService implements DomainService {
 		// before its frame is built or sent.
 		if (opts.messageId !== undefined) {
 			this.assertNoConflictingCommittedId(
-				new Set<string>([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]),
+				this.duplicateGuardCandidates([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]),
 				opts.messageId,
 				content
 			)
@@ -1725,14 +1758,44 @@ export class MessagesService implements DomainService {
 	}
 
 	/**
+	 * The candidate chat set for the duplicate-id guard: the forms
+	 * a send is addressed under PLUS each form's linked alternate
+	 * (HB-737 addendum 3). A record committed under the PN form
+	 * before the LID<->PN link was learned is invisible to a
+	 * LID-addressed send that only consults the forms it uses —
+	 * both frames then leave under one id and the store ends up
+	 * holding two records for it. The retry-receipt lookup already
+	 * widens its keys this way (alternateFormsOf); the guard now
+	 * consults the same space.
+	 */
+	private duplicateGuardCandidates(forms: Iterable<string>): Set<string> {
+		const candidates = new Set<string>()
+		for (const form of forms) {
+			candidates.add(form)
+			for (const alternate of this.alternateFormsOf(form)) {
+				candidates.add(alternate)
+			}
+		}
+
+		return candidates
+	}
+
+	/**
 	 * The HB-737 duplicate-id guard, shared by send() (before the
 	 * lock) and sendOnce (inside the lock, HB-737 addendum 2): a
 	 * caller-supplied id already committed as an OUTBOUND message
 	 * with DIFFERENT content is refused as
 	 * 'messages/duplicate-message-id'; the same id with IDENTICAL
-	 * content is the HB-533 legitimate re-send and passes. A store
-	 * read that fails degrades to "no record" — the guard must never
-	 * fabricate a refusal from a broken store.
+	 * content is the HB-533 legitimate re-send and passes. An id
+	 * already committed as an INBOUND message is refused too
+	 * (HB-737 addendum 4), under its own code: the store's get()
+	 * prefers the outbound record, so a colliding send would
+	 * shadow the peer's record and a later retry receipt for the
+	 * PEER's message would be answered with OUR content — the
+	 * exact reflection the receipt handler's fromMe check exists
+	 * to prevent. A store read that fails degrades to "no record"
+	 * — the guard must never fabricate a refusal from a broken
+	 * store.
 	 */
 	private assertNoConflictingCommittedId(candidates: Iterable<string>, messageId: string, content: ContentInput): void {
 		for (const candidate of candidates) {
@@ -1741,6 +1804,14 @@ export class MessagesService implements DomainService {
 				existing = this.store.get(candidate, messageId)
 			} catch {
 				existing = undefined
+			}
+
+			if (existing !== undefined && !existing.fromMe) {
+				throw new KernelError(
+					'messages/inbound-id-collision',
+					`message id ${messageId} is already committed for ${candidate} as an inbound message`,
+					{ chatId: candidate, messageId }
+				)
 			}
 
 			if (existing !== undefined && existing.fromMe && canonicalContentKey(existing.content) !== canonicalContentKey(content)) {
@@ -1801,12 +1872,18 @@ export class MessagesService implements DomainService {
 				// holds the structured error and may retry, so a
 				// record here would double-report a send whose frame
 				// never left. The same holds for the in-lock
-				// duplicate-id refusal (HB-737 addendum 2): the
-				// pre-lock check throws it without a dead letter, so
-				// the in-lock re-check stays observationally
+				// duplicate-id refusals (HB-737 addendum 2, and the
+				// inbound-collision refusal of addendum 4): the
+				// pre-lock check throws them without a dead letter,
+				// so the in-lock re-check stays observationally
 				// identical — a refused duplicate is a caller error,
 				// not a delivery failure.
-				if (!this.disposed && errorCodeOf(err) !== 'messages/disposed' && errorCodeOf(err) !== 'messages/duplicate-message-id') {
+				if (
+					!this.disposed &&
+					errorCodeOf(err) !== 'messages/disposed' &&
+					errorCodeOf(err) !== 'messages/duplicate-message-id' &&
+					errorCodeOf(err) !== 'messages/inbound-id-collision'
+				) {
 					this.recordDeadLetter(chatJid, content, err, attempts)
 				}
 
@@ -1847,7 +1924,7 @@ export class MessagesService implements DomainService {
 		// not exist yet (no attempt committed) or carry this send's
 		// own identical content.
 		if (opts.messageId !== undefined) {
-			this.assertNoConflictingCommittedId(new Set<string>([chatJid, target]), opts.messageId, content)
+			this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, target]), opts.messageId, content)
 		}
 
 		// Send-path shims (FIX303-EXT items 23/24): a legacy buttons/list
@@ -1924,9 +2001,32 @@ export class MessagesService implements DomainService {
 				// record a dead letter claiming no session existed.
 				if (isNoSessionSignalError(err) && opts.peerBundle !== undefined) {
 					await this.port.signal.processPeerBundle(peerId, opts.peerBundle)
-					const encrypted = await this.port.signal.encryptForPeer(peerId, built.protoBytes)
-					encType = encrypted.kind
-					ciphertext = encrypted.body
+					try {
+						const encrypted = await this.port.signal.encryptForPeer(peerId, built.protoBytes)
+						encType = encrypted.kind
+						ciphertext = encrypted.body
+					} catch (secondErr) {
+						// The mapping covers the SECOND encrypt too
+						// (HB-704 addendum 2): a bundle that still
+						// yields no session is the same permanent
+						// condition, so it becomes
+						// 'messages/no-session' here instead of
+						// escaping as a raw SignalError that
+						// sendWithRetry reads as transient and
+						// burns the whole budget re-processing the
+						// same bundle on. Any other second failure
+						// is rethrown as itself, exactly like the
+						// first.
+						if (isNoSessionSignalError(secondErr)) {
+							throw new KernelError(
+								'messages/no-session',
+								`no signal session exists for ${target} even after the supplied peer bundle was processed`,
+								{ chatId: target, cause: secondErr.code }
+							)
+						}
+
+						throw secondErr
+					}
 				} else if (isNoSessionSignalError(err)) {
 					throw new KernelError(
 						'messages/no-session',
@@ -2136,7 +2236,26 @@ export class MessagesService implements DomainService {
 						const bundle = bundles?.[peerId] ?? bundles?.[peerIdFromJid(member)]
 						if (bundle !== undefined) {
 							await this.port.signal.processPeerBundle(peerId, bundle)
-							encrypted = await this.port.signal.encryptForPeer(peerId, protoBytes)
+							try {
+								encrypted = await this.port.signal.encryptForPeer(peerId, protoBytes)
+							} catch (secondErr) {
+								// The mapping covers the SECOND encrypt
+								// too (HB-704 addendum 3, the mirror of
+								// addendum 2 at this site): a bundle that
+								// still yields no session is the same
+								// permanent condition, not a transient
+								// SignalError for this loop to retry
+								// while re-processing the same bundle.
+								if (isNoSessionSignalError(secondErr)) {
+									throw new KernelError(
+										'messages/no-session',
+										`no signal session exists for group member ${member} even after the supplied bundle was processed`,
+										{ chatId: groupId, cause: secondErr.code }
+									)
+								}
+
+								throw secondErr
+							}
 						} else {
 							throw new KernelError(
 								'messages/no-session',
@@ -2560,7 +2679,8 @@ export class MessagesService implements DomainService {
 			return
 		}
 
-		const encType = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : 'msg'
+		const encTypeAttr = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : undefined
+		const encType = encTypeAttr ?? 'msg'
 		// A sender-key distribution in the clear: the chain key inside
 		// would be visible to anyone routing the stanza, including the
 		// server. Refuse it outright — distributions only arrive
@@ -2582,6 +2702,24 @@ export class MessagesService implements DomainService {
 		}
 
 		if (parsed === undefined) {
+			// A 1:1 enc stanza with NO type attribute (HB-609
+			// addendum 12): the default above silently routes it as
+			// a ratchet ('msg') body, so a VALID pkmsg body fails
+			// decryption as a session failure and three such
+			// stanzas reset a healthy session. An absent kind is a
+			// pre-decrypt validation failure, exactly like an
+			// unknown kind (addendum 3): surfaced, never counted.
+			// The group path ignores the kind entirely, so it is
+			// exempt; an own-device echo stays silent, as on the
+			// decrypt-failure path below.
+			if (!isGroup && encTypeAttr === undefined) {
+				if (!fromSelf) {
+					this.noteValidationFailure(chatId, id, 'signal/unsupported-kind')
+				}
+
+				return
+			}
+
 			let plaintext: Uint8Array
 			try {
 				try {
@@ -2620,14 +2758,54 @@ export class MessagesService implements DomainService {
 						rawPeerId !== senderPeerId &&
 						((!isGroup && firstCode === 'signal/decrypt-failed') ||
 							(isGroup && (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed')))
-					if (!fallbackApplies) {
+					if (fallbackApplies) {
+						plaintext = isGroup
+							? await this.port.signal.decryptFromGroup(chatId, rawPeerId, encNode.content)
+							: await this.port.signal.decryptFromPeer(rawPeerId, encType as CiphertextKind, encNode.content)
+						senderPeerId = rawPeerId
+					} else if (
+						isGroup &&
+						rawPeerId === senderPeerId &&
+						(firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed')
+					) {
+						// HB-549 addendum 10: the stanza arrived under
+						// the CANONICAL form, so the raw-form fallback
+						// above can never open — but a sender-key
+						// rotation can leave the old chain alive under
+						// the sender's OTHER form in the identity map
+						// (the state split across both forms, the new
+						// chain canonical, the delayed old-chain
+						// message canonical-addressed). Try each
+						// linked alternate form before counting the
+						// failure, mirroring the alternate-form
+						// widening the dedup and retry-receipt lookups
+						// already apply.
+						let recovered: Uint8Array | undefined
+						let recoveredPeerId = senderPeerId
+						for (const form of this.alternateFormsOf(sender)) {
+							const alternatePeerId = peerIdFromJid(form)
+							if (alternatePeerId === senderPeerId) {
+								continue
+							}
+
+							try {
+								recovered = await this.port.signal.decryptFromGroup(chatId, alternatePeerId, encNode.content)
+								recoveredPeerId = alternatePeerId
+								break
+							} catch {
+								// Not this form either: try the next one.
+							}
+						}
+
+						if (recovered === undefined) {
+							throw firstErr
+						}
+
+						plaintext = recovered
+						senderPeerId = recoveredPeerId
+					} else {
 						throw firstErr
 					}
-
-					plaintext = isGroup
-						? await this.port.signal.decryptFromGroup(chatId, rawPeerId, encNode.content)
-						: await this.port.signal.decryptFromPeer(rawPeerId, encType as CiphertextKind, encNode.content)
-					senderPeerId = rawPeerId
 				}
 			} catch (err) {
 				// An own-device echo that does not decrypt is the
@@ -2669,7 +2847,7 @@ export class MessagesService implements DomainService {
 				// never count it towards escalation.
 				if (
 					this.parseFailedHas(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id)) ||
-					this.commitFailedIds.has(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id))
+					this.commitFailedHas(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id))
 				) {
 					this.noteValidationFailure(chatId, id, code)
 					return
@@ -2781,7 +2959,7 @@ export class MessagesService implements DomainService {
 				// and never count it towards escalation; without the
 				// record the third redelivery reset the sender's
 				// healthy 1:1 session over a group-state problem.
-				this.commitFailedIds.set(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id), true)
+				this.commitFailedSet(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id))
 				this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) })
 				return
 			}
@@ -2821,7 +2999,7 @@ export class MessagesService implements DomainService {
 			// a parse failure, HB-609 addendum 4) so the redelivery's
 			// decrypt failure is recognised at the decrypt site and
 			// never counted towards escalation either.
-			this.commitFailedIds.set(this.uncommittedMessageKeyOf(commitChatId, canonicalSenderJid, id), true)
+			this.commitFailedSet(this.uncommittedMessageKeyOf(commitChatId, canonicalSenderJid, id))
 			this.bus.emit('messages.commit-failed', {
 				chatId: commitChatId,
 				id,
@@ -3878,7 +4056,7 @@ export class MessagesService implements DomainService {
 		}
 	}
 
-	// ---- two-tier bookkeeping helpers (HB-825 / HB-826 / HB-609 add. 9 / HB-614 add. 10) ----
+	// ---- two-tier bookkeeping helpers (HB-825 / HB-826 / HB-609 add. 9 / HB-609 add. 10 / HB-614 add. 10) ----
 	//
 	// Every protected collection is read through both tiers and
 	// written through the primary tier (clearing the evicted tier's
@@ -3905,6 +4083,17 @@ export class MessagesService implements DomainService {
 	private parseFailedSet(key: string): void {
 		this.parseFailedIdsEvicted.delete(key)
 		this.parseFailedIds.set(key, true)
+	}
+
+	/** Commit-failure record membership across both tiers (HB-609 addendum 10). */
+	private commitFailedHas(key: string): boolean {
+		return this.commitFailedIds.has(key) || this.commitFailedIdsEvicted.has(key)
+	}
+
+	/** Record a commit-failed id in the primary tier, superseding any evicted-tier copy. */
+	private commitFailedSet(key: string): void {
+		this.commitFailedIdsEvicted.delete(key)
+		this.commitFailedIds.set(key, true)
 	}
 
 	/** Decrypt-failure strike count across both tiers (HB-609 addendum 9). */
@@ -4323,6 +4512,7 @@ export class MessagesService implements DomainService {
 		// Until the setting is known the default stays 'read'.
 		const type = this.readReceiptsPrivacy !== undefined && this.readReceiptsPrivacy !== 'all' ? 'read-self' : 'read'
 		const isGroupChat = classifyAddress(chatId) === 'group'
+		const isBroadcastChat = classifyAddress(chatId) === 'broadcast'
 		let sent = 0
 		for (const id of ids) {
 			// The store lookup is guarded per id (HB-703 addendum 1 /
@@ -4350,9 +4540,14 @@ export class MessagesService implements DomainService {
 			// groups; without it the author never learns the message
 			// was read. The `t` (unix seconds) rides along, as on
 			// every other read receipt shape. 1:1 receipts carry no
-			// participant.
+			// participant. A BROADCAST chat stamps it too
+			// (HB-696 addendum 1): the delivery path already treats
+			// broadcast like group here (sendReceipt's
+			// `isGroup || isBroadcast`), so a status read receipt
+			// without the participant left the poster unmarked
+			// while its own delivery receipt had carried it.
 			const attrs: Record<string, string> = { id, to: chatId, type, t: `${Math.floor(this.safeNow() / 1000)}` }
-			if (isGroupChat && !stored.fromMe && stored.from.length > 0) {
+			if ((isGroupChat || isBroadcastChat) && !stored.fromMe && stored.from.length > 0) {
 				attrs['participant'] = stored.from
 			}
 

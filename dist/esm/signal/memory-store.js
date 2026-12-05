@@ -264,6 +264,18 @@ export class InMemorySignalStore {
         const copied = copySignedPreKey(record);
         setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied, (key) => this.noteEviction('signedPreKey', key));
     }
+    /** HB-864: enumerate the stored signed pre-key ids instead of probing. */
+    async signedPreKeyIds() {
+        return [...this.signedPreKeys.keys()];
+    }
+    /** HB-890: enumerate the stored session addresses for a reseed sweep. */
+    async sessionAddresses() {
+        return [...this.sessions.keys()];
+    }
+    /** HB-890: enumerate the pinned peer identifiers for a reseed sweep. */
+    async peerIdentityIds() {
+        return [...this.peerIdentities.keys()];
+    }
     async loadPreKeyHighWater() {
         return this.preKeyHighWater;
     }

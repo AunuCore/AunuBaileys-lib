@@ -80,7 +80,24 @@ class ContactsService {
         if (!Array.isArray(numbers)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'onWhatsApp requires an array of phone numbers', {});
         }
-        const cleaned = numbers.filter((entry) => typeof entry === 'string' && entry.length > 0);
+        // Every element is validated at the boundary instead of
+        // filtered silently (HB-591 addendum 5): a non-string
+        // element, an empty string or a string with no digit used
+        // to vanish from the results entirely — the caller got a
+        // shorter list with no error, breaking the HB-591 contract
+        // that every requested number appears exactly once (the
+        // digit-less string used to fall through the unverified
+        // fallback's digits guard as well). Refuse loudly with
+        // 'service/invalid-request', the HB-851/852/857 shape.
+        for (const [index, entry] of numbers.entries()) {
+            if (typeof entry !== 'string' || entry.length === 0 || !/\d/.test(entry)) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'onWhatsApp entries must be non-empty strings containing at least one digit', {
+                    index,
+                    entryType: typeof entry
+                });
+            }
+        }
+        const cleaned = numbers;
         // One usync query carries at most MAX_USYNC_USERS users: query a
         // larger list as successive batches and merge the results, so no
         // requested number is silently left unchecked.

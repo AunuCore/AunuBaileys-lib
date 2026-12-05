@@ -99,9 +99,15 @@ test('HB-853: the sufficiency gate re-fetches a corrupt-key copy when a re-fetch
 	assert.equal(calls[0].mediaKey.length, 32)
 })
 
-test('HB-853 facet: with no intact copy anywhere, a corrupt key still fails noisily at the port', async () => {
+test('HB-853 facet: with no intact copy anywhere, a corrupt key still fails noisily', async () => {
 	const downloader = new ViewOnceDownloader(mediaLikePort)
-	await assert.rejects(() => downloader.downloadViewOnce(bad16Msg), hasCode('service/invalid-request'))
+	// HB-853 addendum 2 (3.0.8): the failure used to surface as
+	// the port's service/invalid-request; the downloadMedia gate
+	// now refuses a non-32-byte key itself with the module's
+	// recorded runtime/view-once-key-missing, before the port is
+	// ever called. The full addendum-2 matrix lives in
+	// test/fix308-d-viewonce.test.mjs.
+	await assert.rejects(() => downloader.downloadViewOnce(bad16Msg), hasCode('runtime/view-once-key-missing'))
 })
 
 // ---- HB-854: recovery also fires when only the locator is gone -----------------------

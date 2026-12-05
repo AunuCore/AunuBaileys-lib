@@ -527,6 +527,27 @@ export class PairingCodeManager {
 		return this.pending !== undefined
 	}
 
+	/**
+	 * The injected clock, hardened (HB-676 addendum 10): the
+	 * constructor can only typeof-check the clock — one that throws
+	 * when CALLED surfaces here as a structured SessionError instead
+	 * of the raw host error, and a non-finite reading degrades to
+	 * the wall clock, the PairingMachine boundary pattern
+	 * (HB-676 addendum 4).
+	 */
+	private nowOrThrow(): number {
+		let value: number
+		try {
+			value = this.now()
+		} catch (error) {
+			throw new SessionError('clock-failed', 'the injected pairing clock threw when called', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+
+		return Number.isFinite(value) ? value : Date.now()
+	}
+
 	/** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
 	get pendingCode(): string | undefined {
 		return this.pending?.code
@@ -644,7 +665,21 @@ export class PairingCodeManager {
 			throw new SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference')
 		}
 
-		const generatedAt = this.now()
+		// HB-676 addendum 10: a clock failure at this exact point
+		// used to strand the provisional credentials — they were
+		// staged in the host before the companion-hello query, and
+		// the raw throw left them in memory with no pending record,
+		// no expiry timer and no rollback. Roll back like every
+		// other pre-pending failure and surface the structured
+		// clock error.
+		let generatedAt: number
+		try {
+			generatedAt = this.nowOrThrow()
+		} catch (error) {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw error
+		}
+
 		const withRef = snapshotCredentials(provisional)
 		withRef.pairingCodeRef = Buffer.from(ref)
 		withRef.pairingCodeGeneratedAt = generatedAt
@@ -797,7 +832,7 @@ export class PairingCodeManager {
 			return false
 		}
 
-		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.now())) {
+		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.nowOrThrow())) {
 			return false
 		}
 

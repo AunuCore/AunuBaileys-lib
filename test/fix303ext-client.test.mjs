@@ -302,18 +302,21 @@ test('HB-721: resetPairing clears the memoized version resolution — the next c
 		assert.equal(client.session.state(), 'awaiting-scan')
 		assert.equal(fetchCalls, 1, 'the first connect resolves the version once')
 
-		// Burn the attempt budget with repeated drops: every reconnect
-		// reuses the memoized resolution (no new fetch), until the
-		// machine lands in failed.
+		// Burn the attempt budget with repeated drops. HB-721
+		// addendum 2 superseded the original memo-keeps clause for
+		// unregistered pairing cycles: every pairing transport drop
+		// now clears the memo, so each reconnect attempt re-resolves
+		// (a stale pin mid-pairing-window was the add. 2 wedge).
 		await waitFor(() => client.session.state() === 'failed')
-		assert.equal(fetchCalls, 1, 'reconnects inside one window reuse the memoized resolution')
+		assert.ok(fetchCalls > 1, 'each pairing reconnect re-resolves after its drop (HB-721 add. 2)')
+		const burnedFetches = fetchCalls
 
 		client.resetPairing()
 		assert.equal(client.session.state(), 'idle')
 
 		await client.connect()
 		assert.equal(client.session.state(), 'awaiting-scan')
-		assert.equal(fetchCalls, 2, 'a connect after resetPairing must re-resolve instead of reusing the stale memo')
+		assert.equal(fetchCalls, burnedFetches + 1, 'a connect after resetPairing must re-resolve instead of reusing the stale memo')
 	} finally {
 		clearInterval(dropper)
 		await client.end()

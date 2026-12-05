@@ -18,7 +18,7 @@ import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import { parseGroupNode } from './groups.js'
 import type { DomainService } from './host.js'
-import { SERVER_JID, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, sanitizeInt, textOf } from './iq.js'
+import { SERVER_JID, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, textOf } from './iq.js'
 
 export interface NotificationsOptions {
 	/** Called with the collection name when an app-state sync mark reports it dirty. */
@@ -68,6 +68,15 @@ const isGroupNotificationSender = (node: BinaryNode, from: string): boolean => {
 
 const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'] as const
 type ParticipantAction = (typeof PARTICIPANT_ACTIONS)[number]
+
+/**
+ * HB-875: the recorded device-change element tags of a devices
+ * notification. The first child used to be trusted as the change
+ * action whatever its tag, so a non-change child (an <error>, say)
+ * that carried <device> elements fired the host callback with a
+ * fabricated action.
+ */
+const DEVICE_CHANGE_TAGS = ['add', 'remove', 'update'] as const
 
 /**
  * Strict non-negative integer parse for server-supplied values
@@ -281,9 +290,17 @@ export class NotificationsService implements DomainService {
 				}
 			} else if (child.tag === 'description') {
 				const description = textOf(childOf(child, 'body')) ?? textOf(child) ?? attrOf(child, 'desc')
-				this.bus?.emit('groups.update', {
-					groups: [{ id: from, ...(description !== undefined ? { description } : {}) }]
-				})
+				// HB-672 addendum 3: a bare <description/> carries
+				// no description at all — emitting a groups.update
+				// naming only the id reports a change that did not
+				// happen (hosts refetch / record a no-op update).
+				// The sibling branches guard their emits the same
+				// way; skip the emit when there is nothing to say.
+				if (description !== undefined) {
+					this.bus?.emit('groups.update', {
+						groups: [{ id: from, description }]
+					})
+				}
 			} else if (
 				child.tag === 'request' ||
 				child.tag === 'membership_approval_request' ||
@@ -315,9 +332,16 @@ export class NotificationsService implements DomainService {
 			} else if (child.tag === 'ephemeral') {
 				// Without an expiration attribute the stanza states no
 				// duration; reporting 0 would fabricate "ephemeral off".
+				// HB-874: a garbage expiration collapsed to the same
+				// fabricated 0 through sanitizeInt — parse strictly
+				// and skip the update when the value is not a real
+				// non-negative duration.
 				const expiration = attrOf(child, 'expiration')
 				if (expiration !== undefined) {
-					this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: sanitizeInt(expiration, 0) }] })
+					const duration = strictNonNegativeInt(expiration)
+					if (duration !== undefined) {
+						this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration }] })
+					}
 				}
 			} else if (child.tag === 'not_ephemeral') {
 				this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0 }] })
@@ -430,10 +454,15 @@ export class NotificationsService implements DomainService {
 					...(code ? { reaction: code } : {})
 				})
 			} else if (child.tag === 'view') {
+				// HB-874: a garbage view count collapsed to a
+				// fabricated 0 through sanitizeInt — parse strictly
+				// and report the view without a count when the text
+				// is not a real non-negative number.
 				const countText = textOf(child)
+				const count = countText !== undefined ? strictNonNegativeInt(countText) : undefined
 				this.bus?.emit('newsletter.view', {
 					jid: from,
-					...(countText !== undefined ? { count: sanitizeInt(countText, 0) } : {})
+					...(count !== undefined ? { count } : {})
 				})
 			} else if (child.tag === 'participant') {
 				// HB-672 add. 1: carry WHO changed (the child's jid),
@@ -540,6 +569,15 @@ export class NotificationsService implements DomainService {
 			return
 		}
 
+		// HB-875: the first child's tag used to be trusted as the
+		// change action whatever it was, so an <error> child that
+		// happened to carry <device> elements fired the callback
+		// with action 'error' and the real device list. Only a
+		// recorded device-change element may name the action.
+		if (!(DEVICE_CHANGE_TAGS as readonly string[]).includes(change.tag)) {
+			return
+		}
+
 		const devices: string[] = []
 		for (const device of childrenNamed(change, 'device').slice(0, MAX_PARTICIPANTS)) {
 			const jid = attrOf(device, 'jid')
@@ -564,8 +602,13 @@ export class NotificationsService implements DomainService {
 			return
 		}
 
-		const count = sanitizeInt(value, 0)
-		if (count < MIN_PREKEY_COUNT) {
+		// HB-874: a garbage count collapsed to 0 through
+		// sanitizeInt, which is below the low threshold — so a
+		// stanza that stated no usable count still fired a
+		// spurious top-up request with 0. Parse strictly and stay
+		// silent when the value is not a real non-negative count.
+		const count = strictNonNegativeInt(value)
+		if (count !== undefined && count < MIN_PREKEY_COUNT) {
 			this.options.onPreKeyCountLow?.(count)
 		}
 	}

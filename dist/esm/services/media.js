@@ -230,6 +230,17 @@ const dedupHostnames = (conn) => {
     return hostnames;
 };
 /**
+ * The content-length limit one advertised host set for itself,
+ * when it advertised a usable one (a positive integer). Hosts
+ * that advertised none carry no per-host limit; the lookup matches
+ * on the plain-parsed hostname, the same normalisation the fetch
+ * URL is built from (SCAN-X2).
+ */
+const advertisedLimitIn = (hosts, hostname) => {
+    const advertised = hosts?.find((entry) => plainHostnameOrUndefined(entry.hostname) === hostname)?.maxContentLengthBytes;
+    return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined;
+};
+/**
  * Whether a failed download attempt is a property of the host (worth
  * failing over to the next one) rather than of the blob or the
  * request: an HTTP failure, a fetch-level timeout, or a raw fetch
@@ -251,18 +262,24 @@ const parseContentLength = (response) => {
     const value = Number(raw.trim());
     return Number.isInteger(value) && value >= 0 ? value : undefined;
 };
+/** Parse a content-range header into its start/end/total triple; unreported when absent or malformed. */
+const parseContentRange = (response) => {
+    const range = response.headers?.get('content-range');
+    if (typeof range !== 'string') {
+        return undefined;
+    }
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range.trim());
+    return match ? { start: Number(match[1]), end: Number(match[2]), total: Number(match[3]) } : undefined;
+};
 /**
  * The total blob length a ranged (206) response describes: the
  * total in its content-range header when present, else the range
  * start plus its content-length. Unreported when neither parses.
  */
 const parseRangedTotal = (response, rangeStart) => {
-    const range = response.headers?.get('content-range');
-    if (typeof range === 'string') {
-        const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range.trim());
-        if (match) {
-            return Number(match[3]);
-        }
+    const range = parseContentRange(response);
+    if (range) {
+        return range.total;
     }
     const length = parseContentLength(response);
     return length === undefined ? undefined : rangeStart + length;
@@ -335,11 +352,17 @@ const encodeForUpload = (bytes) => {
     return encodeURIComponent(Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
 };
 const defaultFetch = async (url, init) => {
+    // HB-878: redirects are handled explicitly by the service
+    // (fetchWithTimeout re-checks every hop against the media host
+    // allowlist) — the platform fetch must not follow them on its
+    // own, or a reply from an allowlisted host could land the
+    // transfer on any host the first server names.
     const response = await globalThis.fetch(url, {
         method: init.method,
         ...(init.headers ? { headers: init.headers } : {}),
         ...(init.body ? { body: Buffer.from(init.body) } : {}),
-        ...(init.signal ? { signal: init.signal } : {})
+        ...(init.signal ? { signal: init.signal } : {}),
+        redirect: 'manual'
     });
     return {
         ok: response.ok,
@@ -350,6 +373,15 @@ const defaultFetch = async (url, init) => {
         headers: { get: (name) => response.headers.get(name) }
     };
 };
+/** Redirect statuses a media fetch may be asked to follow. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/**
+ * Hard cap on redirect hops per media fetch (HB-878): real media
+ * redirects are a single hop between operator hosts; a chain
+ * longer than this is a loop or an attempt to walk the transfer
+ * somewhere else, and is refused rather than followed.
+ */
+const MAX_REDIRECT_HOPS = 5;
 const mediaTimeoutError = (timeoutMs) => new KernelError('service/media-timeout', `media fetch timed out after ${timeoutMs} ms`, { timeoutMs });
 export class MediaService {
     port;
@@ -380,6 +412,17 @@ export class MediaService {
             throw new KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {});
         }
         this.iq = new IqClient(port);
+        // The injected fetch is validated like the injected clock
+        // below (HB-676 addendum 12): a non-function fetch used to
+        // be accepted here and then burn the whole attempt budget,
+        // surfacing as misleading host-failure codes
+        // ('service/download-failed' / 'service/upload-failed')
+        // indistinguishable from a real outage.
+        if (options.fetch !== undefined && typeof options.fetch !== 'function') {
+            throw new KernelError('service/invalid-request', 'MediaService fetch must be a function when supplied', {
+                received: typeof options.fetch
+            });
+        }
         this.fetchFn = options.fetch ?? defaultFetch;
         // The injected clock is validated like every other injected
         // function in this batch (HB-676 addendum 1): a non-function
@@ -437,32 +480,48 @@ export class MediaService {
         const finish = () => {
             clearTimeout(timer);
         };
-        try {
-            // The fetch promise itself is raced against the abort, not
-            // merely signalled: a fetch implementation that ignores its
-            // AbortSignal and never settles would otherwise hang the
-            // call forever even after the timer fired (HB-530 addendum
-            // facet 2). Both handlers are attached unconditionally, so
-            // a fetch that loses the race and rejects later is consumed
-            // by the race — never an orphaned rejection.
-            const response = await new Promise((resolve, reject) => {
-                const onAbort = () => {
-                    reject(mediaTimeoutError(this.timeoutMs));
-                };
-                if (controller.signal.aborted) {
-                    onAbort();
-                    return;
-                }
-                controller.signal.addEventListener('abort', onAbort, { once: true });
-                this.fetchFn(url, { ...init, signal: controller.signal }).then((value) => {
-                    controller.signal.removeEventListener('abort', onAbort);
-                    resolve(value);
-                }, (error) => {
-                    controller.signal.removeEventListener('abort', onAbort);
-                    reject(error);
-                });
+        // The fetch promise itself is raced against the abort, not
+        // merely signalled: a fetch implementation that ignores its
+        // AbortSignal and never settles would otherwise hang the
+        // call forever even after the timer fired (HB-530 addendum
+        // facet 2). Both handlers are attached unconditionally, so
+        // a fetch that loses the race and rejects later is consumed
+        // by the race — never an orphaned rejection.
+        const raceFetch = (target, requestInit) => new Promise((resolve, reject) => {
+            const onAbort = () => {
+                reject(mediaTimeoutError(this.timeoutMs));
+            };
+            if (controller.signal.aborted) {
+                onAbort();
+                return;
+            }
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            this.fetchFn(target, { ...requestInit, signal: controller.signal }).then((value) => {
+                controller.signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            }, (error) => {
+                controller.signal.removeEventListener('abort', onAbort);
+                reject(error);
             });
-            return { response, signal: controller.signal, finish };
+        });
+        try {
+            // HB-878: redirects are followed explicitly, one hop at
+            // a time, under the same timeout — every hop target is
+            // re-checked against the media host allowlist before it
+            // is fetched, so a reply from an allowlisted host cannot
+            // walk the transfer to an unchecked host.
+            let currentUrl = url;
+            let currentInit = init;
+            for (let hop = 0;; hop += 1) {
+                const response = await raceFetch(currentUrl, currentInit);
+                const redirect = this.redirectTarget(response, currentUrl, currentInit, hop);
+                if (redirect === undefined) {
+                    this.assertFinalUrlAllowed(response, currentUrl);
+                    return { response, signal: controller.signal, finish };
+                }
+                currentUrl = redirect.url;
+                currentInit = redirect.init;
+            }
         }
         catch (error) {
             finish();
@@ -470,6 +529,91 @@ export class MediaService {
                 throw mediaTimeoutError(this.timeoutMs);
             }
             throw error;
+        }
+    }
+    /**
+     * Whether a hostname may receive a media fetch: the recorded
+     * media allowlist, or one of the hosts the media connection
+     * itself advertised (the failover path fetches those without a
+     * separate allowlist pass, so a redirect between two advertised
+     * hosts is the same trust the initial fetch already had).
+     */
+    isMediaRedirectHost(hostname) {
+        return isAllowedMediaHost(hostname) || dedupHostnames(this.cachedConn).includes(hostname.toLowerCase());
+    }
+    /**
+     * The next request a redirect response asks for, or undefined
+     * when the response is not a followable redirect (HB-878 +
+     * addendum 1). A redirect is followed only when its target is
+     * https on a host that passes the same check as the initial
+     * fetch; a target outside it is a structured refusal, never a
+     * silent landing. 307/308 replay the request verbatim; a
+     * 301/302/303 would rewrite a non-GET request into a GET —
+     * for an upload that rewrite is exactly the false success of
+     * HB-878 addendum 1 (the follow-up GET returns a success body
+     * for bytes that were never stored), so it is refused too.
+     */
+    redirectTarget(response, currentUrl, init, hop) {
+        if (!REDIRECT_STATUSES.has(response.status)) {
+            return undefined;
+        }
+        const location = response.headers?.get('location');
+        if (typeof location !== 'string' || location.length === 0) {
+            return undefined;
+        }
+        if (hop >= MAX_REDIRECT_HOPS) {
+            throw new KernelError('service/download-failed', `media fetch exceeded ${MAX_REDIRECT_HOPS} redirects`, {});
+        }
+        let target;
+        try {
+            target = new URL(location, currentUrl);
+        }
+        catch {
+            throw new KernelError('service/download-failed', 'media fetch redirect carried an unparseable location', {});
+        }
+        if (target.protocol !== 'https:' || !this.isMediaRedirectHost(target.hostname)) {
+            throw new KernelError('service/download-failed', 'media fetch redirect points outside the media host allowlist', {
+                host: target.hostname
+            });
+        }
+        if (response.status === 307 || response.status === 308) {
+            return { url: target.toString(), init };
+        }
+        if (init.method !== 'GET') {
+            throw new KernelError('service/download-failed', 'media fetch redirect would change the request method; refusing to follow', {
+                status: response.status
+            });
+        }
+        return { url: target.toString(), init: { method: 'GET', ...(init.headers ? { headers: init.headers } : {}) } };
+    }
+    /**
+     * HB-878: a fetch implementation that follows redirects
+     * internally never surfaces the hops, but it reports where it
+     * landed — a final URL on a different, unchecked host means
+     * the bytes came from somewhere the allowlist never approved,
+     * and the response is refused like a bad hop.
+     */
+    assertFinalUrlAllowed(response, requestUrl) {
+        const finalUrl = response.url;
+        if (typeof finalUrl !== 'string' || finalUrl.length === 0) {
+            return;
+        }
+        let parsed;
+        let requested;
+        try {
+            parsed = new URL(finalUrl);
+            requested = new URL(requestUrl);
+        }
+        catch {
+            return;
+        }
+        if (parsed.hostname === requested.hostname) {
+            return;
+        }
+        if (parsed.protocol !== 'https:' || !this.isMediaRedirectHost(parsed.hostname)) {
+            throw new KernelError('service/download-failed', 'media fetch landed on a host outside the media host allowlist', {
+                host: parsed.hostname
+            });
         }
     }
     /**
@@ -518,8 +662,24 @@ export class MediaService {
         }
         return hostnames;
     }
+    /**
+     * The injected clock, hardened (HB-676 addendum 8): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED must surface as a structured error at the call
+     * site, never as the raw host throw.
+     */
+    clockNow() {
+        try {
+            return this.now();
+        }
+        catch (error) {
+            throw new KernelError('service/clock-failed', 'the injected media clock threw when called', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
+    }
     async refreshMediaConn(force = false) {
-        if (!force && this.cachedConn && this.now() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
+        if (!force && this.cachedConn && this.clockNow() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
             return this.cachedConn;
         }
         const result = await this.iq.queryIq({
@@ -554,7 +714,7 @@ export class MediaService {
             hosts,
             auth,
             ttlSeconds: sanitizeInt(attrOf(connNode, 'ttl'), 3600, 60, 86_400),
-            fetchedAt: this.now()
+            fetchedAt: this.clockNow()
         };
         this.cachedConn = info;
         return info;
@@ -565,8 +725,7 @@ export class MediaService {
      * advertised limit and are never size-skipped.
      */
     uploadLimitFor(conn, hostname) {
-        const advertised = conn.hosts.find((entry) => plainHostnameOrUndefined(entry.hostname) === hostname)?.maxContentLengthBytes;
-        return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined;
+        return advertisedLimitIn(conn.hosts, hostname);
     }
     async uploadMedia(bytes, options) {
         if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
@@ -848,9 +1007,21 @@ export class MediaService {
      * not per segment.
      */
     async fetchDownloadBytes(url) {
-        const limit = this.downloadLimitBytes();
+        // HB-876: the cap follows the host this URL actually
+        // fetches from, not the first advertised host.
+        let fetchHostname;
+        try {
+            fetchHostname = new URL(url).hostname;
+        }
+        catch {
+            fetchHostname = undefined;
+        }
+        const limit = this.downloadLimitBytes(fetchHostname);
         let accumulated = new Uint8Array(0);
         let expectedTotal;
+        // The total an earlier attempt established; a later ranged
+        // reply must agree with it (HB-877 addendum 1).
+        let knownTotal;
         for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
             const offset = accumulated.length;
             let timed;
@@ -876,7 +1047,50 @@ export class MediaService {
                 // from byte zero, so what was accumulated is dropped.
                 const ranged = offset > 0 && response.status === 206;
                 const base = ranged ? offset : 0;
+                if (ranged) {
+                    // HB-877: the segment is appended at exactly the
+                    // offset already held, so the reply's
+                    // content-range must start there — a 206 that
+                    // answers a different range (or one whose range
+                    // cannot be parsed at all) would be appended at
+                    // the wrong offset and surface only downstream
+                    // as a misleading hash/MAC mismatch. Refuse it
+                    // here, before a byte is appended.
+                    const rangeHeader = response.headers?.get('content-range');
+                    const range = parseContentRange(response);
+                    if (typeof rangeHeader === 'string' && range === undefined) {
+                        throw new KernelError('service/download-failed', 'media download resume reply carried an unparseable content-range', {});
+                    }
+                    if (range !== undefined && range.start !== offset) {
+                        throw new KernelError('service/download-failed', 'media download resume reply starts at a different offset than requested', {
+                            requestedStart: offset,
+                            receivedStart: range.start
+                        });
+                    }
+                }
                 expectedTotal = ranged ? parseRangedTotal(response, offset) : parseContentLength(response);
+                if (expectedTotal !== undefined) {
+                    // HB-877 addendum 1: a ranged total that
+                    // contradicts the bytes already held, or the
+                    // total an earlier attempt established, means
+                    // the host is misreporting the blob — the
+                    // assembled body could otherwise be returned
+                    // as complete at the wrong length and fail
+                    // only as a downstream MAC mismatch.
+                    if (ranged && expectedTotal < offset) {
+                        throw new KernelError('service/download-failed', 'media download resume reply totals fewer bytes than already held', {
+                            held: offset,
+                            total: expectedTotal
+                        });
+                    }
+                    if (ranged && knownTotal !== undefined && expectedTotal !== knownTotal) {
+                        throw new KernelError('service/download-failed', 'media download resume reply changed the total length mid-download', {
+                            expected: knownTotal,
+                            received: expectedTotal
+                        });
+                    }
+                    knownTotal = expectedTotal;
+                }
                 const segmentLimit = limit - base;
                 if (segmentLimit <= 0) {
                     throw new KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit });
@@ -904,6 +1118,15 @@ export class MediaService {
                     continue;
                 }
                 accumulated = ranged ? concatBytes(accumulated, segment) : segment;
+                if (expectedTotal !== undefined && accumulated.length > expectedTotal) {
+                    // HB-877 addendum 1: more bytes than the
+                    // advertised total is the same misreport from
+                    // the other side — never a complete body.
+                    throw new KernelError('service/download-failed', 'media download body exceeded the total its headers advertised', {
+                        expected: expectedTotal,
+                        received: accumulated.length
+                    });
+                }
                 if (expectedTotal !== undefined && accumulated.length < expectedTotal) {
                     // The stream ended cleanly but short of the
                     // advertised length: truncated — resume.
@@ -971,7 +1194,20 @@ export class MediaService {
                 return await this.fetchDownload(request, `https://${host}${directPath}`);
             }
             catch (error) {
-                if (!isDownloadFailoverError(error)) {
+                // HB-876: an oversize verdict under a limit the
+                // tried host advertised for itself is a property
+                // of that host, not of the blob — a roomier
+                // advertised host may still serve the body, so it
+                // fails over like a fetch failure. An oversize
+                // verdict at the caller's own configured cap
+                // stays terminal: no host may exceed it.
+                const hostLimit = advertisedLimitIn(conn?.hosts, host);
+                const failoverable = isDownloadFailoverError(error) ||
+                    (error instanceof KernelError &&
+                        error.code === 'service/media-too-large' &&
+                        hostLimit !== undefined &&
+                        hostLimit < this.maxDownloadBytes);
+                if (!failoverable) {
                     throw error;
                 }
                 lastError = error;
@@ -989,7 +1225,7 @@ export class MediaService {
                 }
             }
         }
-        if (lastError instanceof KernelError && lastError.code === 'service/media-timeout') {
+        if (lastError instanceof KernelError && (lastError.code === 'service/media-timeout' || lastError.code === 'service/media-too-large')) {
             throw lastError;
         }
         throw new KernelError('service/download-failed', `media download failed on every host (last tried: ${lastHost})`, { host: lastHost });
@@ -1072,10 +1308,19 @@ export class MediaService {
         }
         throw new KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
     }
-    /** The download cap: the configured bound, tightened by the server-advertised per-host limit when present. */
-    downloadLimitBytes() {
-        const advertised = this.cachedConn?.hosts[0]?.maxContentLengthBytes;
-        if (advertised !== undefined && Number.isInteger(advertised) && advertised > 0) {
+    /**
+     * The download cap for one fetch: the configured bound,
+     * tightened by the limit the host actually being fetched
+     * advertised for itself (HB-876 — the per-host discipline the
+     * upload side has had since HB-546). The first advertised
+     * host's limit used to govern every fetch, so a small first
+     * host failed downloads a later, roomier host would have
+     * served; a host that advertised no limit is bounded by the
+     * configured cap alone.
+     */
+    downloadLimitBytes(hostname) {
+        const advertised = hostname === undefined ? undefined : advertisedLimitIn(this.cachedConn?.hosts, hostname);
+        if (advertised !== undefined) {
             return Math.min(this.maxDownloadBytes, advertised);
         }
         return this.maxDownloadBytes;

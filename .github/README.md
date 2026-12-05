@@ -6,9 +6,84 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.7.** The design
+**Status: released as `@aunucore/baileys` 3.0.8.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.8
+
+The full post-3.0.7 verified maintenance queue: 73 findings
+across the message, Signal, group, newsletter, media, client
+and store surfaces. On the message path, the retry-receipt
+chain is serialized only for genuine retry receipts, the
+duplicate guard now considers alternate id forms and rejects
+inbound id collisions explicitly, decrypt-failure state
+survives bounded-map eviction through a second retention
+tier, group sender-key decryption falls back across
+alternate address forms, a missing session on the second
+encrypt is re-mapped instead of failing, broadcast read
+receipts carry their participant again, and a media verdict
+bug that misclassified keyless plaintext media is fixed for
+real this time (it had been reported fixed in 3.0.7 without
+the code ever landing).
+
+In the Signal engine, the pre-decrypt validation mirror is
+completed: structurally valid pre-key envelopes that carry
+no message field, ratchet bodies with an incompatible
+version byte, and bodies too short to hold a MAC are now
+refused as validation failures instead of being counted as
+decrypt failures against a healthy session, and a ciphertext
+with no type attribute is a validation failure rather than
+a strike. An identity re-seed now drops the sessions and
+peer pins bound to the old identity, a failed re-seed rolls
+back cleanly and can be retried, superseded signed pre-keys
+are re-minted by enumeration instead of probing the whole
+id space (with the scan yielding to the event loop),
+pre-key id ranges are validated at both ends, a corrupt
+stored high-water mark heals through the provider mint
+paths, seed-range pre-key ids a previous process life handed
+out are never re-minted after a restart, and a delayed
+message on the oldest session of an over-cap record still
+repairs the live session.
+
+Group and chat services emit the normalized group id on
+every mutator event, a group that was created or joined
+successfully is no longer lost when the success response is
+malformed — the error now carries the facts needed to
+recover it — chat modification validates every key before
+applying any of them, a partially applied group setting
+update reports exactly the confirmed subset, batched
+participant updates carry the successful outcomes on the
+error when a later batch fails, notification counters are
+parsed strictly instead of collapsing into fabricated
+zeros, and device-change notifications only fire for real
+device changes. Newsletter message fetches validate the
+channel address up front, subscriber counts are parsed
+strictly, presence subscriptions are atomic and validate
+their address, and business catalog calls refuse non-array
+inputs with structured errors instead of raw `TypeError`s.
+
+Media downloads enforce the size limit per host instead of
+only against the first host, resumed downloads validate the
+206 range start and refuse a total that shrank below the
+bytes already held, and redirects are re-checked against
+the media host allowlist on both the download and upload
+paths. View-once downloads treat an empty-string locator as
+no locator and reject media keys of the wrong length with
+the correct error. On the client, a tracked send can no
+longer consume a Noise nonce for a frame that never reaches
+the transport, an expected transport close that is not an
+explicit end now rejects pending queries and recovers the
+session, a second concurrent `end()` shares the in-flight
+teardown, the pairing version memo is cleared on every
+transport drop, unrecognized pairing modes are refused at
+construction, and a reconnect loop whose socket throws
+while subscribing is treated as a failed attempt instead
+of dying silently. Injected host callbacks — sleep, clock
+and fetch functions supplied by the embedding application —
+are validated and their failures surface as structured
+errors across the media, newsletter, message and pairing
+paths.
 
 ## What's new in 3.0.7
 

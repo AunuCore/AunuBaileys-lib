@@ -61,33 +61,15 @@ export class ChatsService {
         // is its own app-state patch and its own event, applied in a
         // fixed order. Returning after the first key would silently drop
         // the rest while the call resolves as a full success.
-        let applied = false;
-        if (mod.archive !== undefined) {
-            const archive = requireBoolean(mod.archive, 'archive');
-            await this.apply({
-                collection: 'regular_low',
-                index: ['archive', jid],
-                apiVersion: 3,
-                operation: 'SET',
-                actionField: SYNC_ACTION_FIELD.archive,
-                actionInner: boolAction(archive)
-            });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, archived: archive }] });
-            applied = true;
-        }
-        if (mod.pin !== undefined) {
-            const pin = requireBoolean(mod.pin, 'pin');
-            await this.apply({
-                collection: 'regular_low',
-                index: ['pin_v1', jid],
-                apiVersion: 5,
-                operation: 'SET',
-                actionField: SYNC_ACTION_FIELD.pin,
-                actionInner: boolAction(pin)
-            });
-            this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: pin }] });
-            applied = true;
-        }
+        // HB-880: the VALUE of every present key is validated here, up
+        // front, before the first patch is applied or the first event
+        // emitted. Each validation used to sit inside its own apply
+        // branch, so a multi-key modification applied and announced
+        // its early keys and only then refused a later bad key — the
+        // caller saw a rejection for a call that had already taken
+        // effect in part.
+        const archive = mod.archive !== undefined ? requireBoolean(mod.archive, 'archive') : undefined;
+        const pin = mod.pin !== undefined ? requireBoolean(mod.pin, 'pin') : undefined;
         if (mod.mute !== undefined) {
             // HB-707 (+ add. 1, add. 2) / HB-673: mute is null (unmute)
             // or a positive safe-integer end timestamp. Anything else —
@@ -101,6 +83,58 @@ export class ChatsService {
             if (mute !== null && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
                 throw new KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds', {});
             }
+        }
+        const markRead = mod.markRead !== undefined ? requireBoolean(mod.markRead, 'markRead') : undefined;
+        const deleteValue = mod.delete !== undefined ? requireBoolean(mod.delete, 'delete') : undefined;
+        const clearValue = mod.clear !== undefined ? requireBoolean(mod.clear, 'clear') : undefined;
+        let star;
+        if (mod.star !== undefined) {
+            // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
+            // validated at the boundary — a malformed payload used to
+            // send a patch whose index carried a null / non-string /
+            // empty message id, a missing `starred` silently encoded
+            // as an unstar, and a wrong-typed truthy `fromMe` claimed
+            // the message was sent by the account owner.
+            const rawStar = mod.star;
+            if (typeof rawStar !== 'object' || rawStar === null) {
+                throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {});
+            }
+            if (typeof rawStar.messageId !== 'string' || rawStar.messageId.length === 0) {
+                throw new KernelError('service/invalid-request', 'chatModify star.messageId must be a non-empty string', {});
+            }
+            star = {
+                messageId: rawStar.messageId,
+                starred: requireBoolean(rawStar.starred, 'star.starred'),
+                fromMe: rawStar.fromMe !== undefined ? requireBoolean(rawStar.fromMe, 'star.fromMe') : false
+            };
+        }
+        let applied = false;
+        if (archive !== undefined) {
+            await this.apply({
+                collection: 'regular_low',
+                index: ['archive', jid],
+                apiVersion: 3,
+                operation: 'SET',
+                actionField: SYNC_ACTION_FIELD.archive,
+                actionInner: boolAction(archive)
+            });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, archived: archive }] });
+            applied = true;
+        }
+        if (pin !== undefined) {
+            await this.apply({
+                collection: 'regular_low',
+                index: ['pin_v1', jid],
+                apiVersion: 5,
+                operation: 'SET',
+                actionField: SYNC_ACTION_FIELD.pin,
+                actionInner: boolAction(pin)
+            });
+            this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: pin }] });
+            applied = true;
+        }
+        if (mod.mute !== undefined) {
+            const mute = mod.mute;
             const writer = new ProtoWriter().boolField(1, mute !== null);
             if (mute) {
                 writer.varintField(2, mute);
@@ -116,8 +150,7 @@ export class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mute ?? null }] });
             applied = true;
         }
-        if (mod.markRead !== undefined) {
-            const markRead = requireBoolean(mod.markRead, 'markRead');
+        if (markRead !== undefined) {
             await this.apply({
                 collection: 'regular_low',
                 index: ['markChatAsRead', jid],
@@ -129,7 +162,7 @@ export class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, markRead }] });
             applied = true;
         }
-        if (mod.delete !== undefined && requireBoolean(mod.delete, 'delete')) {
+        if (deleteValue) {
             await this.apply({
                 collection: 'regular_high',
                 index: ['deleteChat', jid, '1'],
@@ -143,7 +176,7 @@ export class ChatsService {
             this.bus?.emit('chats.delete', { ids: [jid] });
             applied = true;
         }
-        if (mod.clear !== undefined && requireBoolean(mod.clear, 'clear')) {
+        if (clearValue) {
             await this.apply({
                 collection: 'regular_high',
                 index: ['clearChat', jid, '1', '0'],
@@ -155,29 +188,14 @@ export class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, cleared: true }] });
             applied = true;
         }
-        if (mod.star !== undefined) {
-            // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
-            // validated at the boundary — a malformed payload used to
-            // send a patch whose index carried a null / non-string /
-            // empty message id, a missing `starred` silently encoded
-            // as an unstar, and a wrong-typed truthy `fromMe` claimed
-            // the message was sent by the account owner.
-            const star = mod.star;
-            if (typeof star !== 'object' || star === null) {
-                throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {});
-            }
-            if (typeof star.messageId !== 'string' || star.messageId.length === 0) {
-                throw new KernelError('service/invalid-request', 'chatModify star.messageId must be a non-empty string', {});
-            }
-            const starred = requireBoolean(star.starred, 'star.starred');
-            const fromMe = star.fromMe !== undefined ? requireBoolean(star.fromMe, 'star.fromMe') : false;
+        if (star !== undefined) {
             await this.apply({
                 collection: 'regular_low',
-                index: ['star', jid, star.messageId, fromMe ? '1' : '0', '0'],
+                index: ['star', jid, star.messageId, star.fromMe ? '1' : '0', '0'],
                 apiVersion: 2,
                 operation: 'SET',
                 actionField: SYNC_ACTION_FIELD.star,
-                actionInner: boolAction(starred)
+                actionInner: boolAction(star.starred)
             });
             this.bus?.emit('chats.update', { chats: [{ id: jid }] });
             applied = true;

@@ -89,6 +89,13 @@ const toProductNode = (productId, product) => {
     if (product.retailerId !== undefined) {
         content.push(textNode('retailer_id', product.retailerId));
     }
+    // HB-894: a non-array imageUrls (a lone URL string is the
+    // natural caller mistake) passed the length guard and then
+    // threw a raw TypeError from .map — refuse the wrong shape
+    // with a structured error instead.
+    if (product.imageUrls !== undefined && !Array.isArray(product.imageUrls)) {
+        throw new KernelError('service/invalid-request', 'product imageUrls must be an array of urls', {});
+    }
     if (product.imageUrls && product.imageUrls.length > 0) {
         content.push({
             tag: 'media',
@@ -206,6 +213,13 @@ export class BusinessService {
         return parseProductNode(productNode);
     }
     async deleteProduct(productIds) {
+        // HB-894: a non-array argument (a lone id string) reached
+        // the batch loop, whose .slice produced another string and
+        // whose .map then threw a raw TypeError — refuse the wrong
+        // shape at the boundary.
+        if (!Array.isArray(productIds)) {
+            throw new KernelError('service/invalid-request', 'deleteProduct requires an array of product ids', {});
+        }
         // One delete stanza carries at most MAX_PRODUCTS_PER_DELETE ids:
         // send a larger list as successive stanzas and sum the per-batch
         // counts, so no requested id is silently dropped. A later batch

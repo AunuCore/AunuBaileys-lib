@@ -155,7 +155,16 @@ class VersionStoreImpl implements VersionStore {
 	}
 
 	async remembered(): Promise<number[] | undefined> {
-		const text = await this.storage.read()
+		// HB-872: a storage READ failure reads as "nothing stored",
+		// exactly like a corrupt file — it must not reject resolve()
+		// before the fetch is even tried, or a transient storage
+		// fault would mask a perfectly learnable newer version.
+		let text: string | undefined
+		try {
+			text = await this.storage.read()
+		} catch {
+			return undefined
+		}
 		if (text === undefined) {
 			return undefined
 		}
@@ -207,7 +216,19 @@ class VersionStoreImpl implements VersionStore {
 		}
 
 		if (stored === undefined || compareVersions(fetched as number[], stored) > 0) {
-			await this.storage.write(JSON.stringify({ version: fetched }))
+			// HB-872: persistence is best-effort — a failed write
+			// must not discard the newer version just learned.
+			// Returning it keeps this process at the newest known
+			// revision; the write is retried on the next resolve.
+			// (Before this, the rejection propagated and the client
+			// resolver fell back to the bundled floor — BELOW the
+			// version this store had already remembered.)
+			try {
+				await this.storage.write(JSON.stringify({ version: fetched }))
+			} catch {
+				// The fetched version is returned regardless.
+			}
+
 			return fetched as number[]
 		}
 

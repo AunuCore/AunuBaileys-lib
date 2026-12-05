@@ -51,6 +51,12 @@ export declare class InMemorySignalStore implements SignalStore {
     preKeyIds(): Promise<number[]>;
     loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>;
     saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>;
+    /** HB-864: enumerate the stored signed pre-key ids instead of probing. */
+    signedPreKeyIds(): Promise<number[]>;
+    /** HB-890: enumerate the stored session addresses for a reseed sweep. */
+    sessionAddresses(): Promise<string[]>;
+    /** HB-890: enumerate the pinned peer identifiers for a reseed sweep. */
+    peerIdentityIds(): Promise<string[]>;
     loadPreKeyHighWater(): Promise<number | undefined>;
     savePreKeyHighWater(mark: number): Promise<void>;
     loadSession(address: string): Promise<string | undefined>;

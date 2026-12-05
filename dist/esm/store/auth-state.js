@@ -376,6 +376,19 @@ const buildAuthState = (store, options, ownsStore) => {
     // every hop over cap by construction — never produces.
     let notifyingEvictions = false;
     let evictionNoticeSuppressed = false;
+    // HB-759 addendum 1: the full keys of the most recently
+    // DELIVERED eviction batch. The sticky suppression above was
+    // designed for one chain — a hook rescuing its own evicted
+    // keys — but it also swallowed every later batch for as long
+    // as the collection stayed over cap, so during a prolonged
+    // eviction stream (a host rotating thousands of sessions)
+    // the hook heard only the first batch and stayed blind while
+    // the counts kept climbing. Suppression now also lifts when
+    // an over-cap save's own key is not part of that last batch:
+    // such a save cannot be a hop of the rescue chain (a rescue
+    // writes back exactly a just-notified key), so its evictions
+    // are a fresh event the hook must hear. See enforceCap.
+    let lastNotifiedEvictedKeys = new Set();
     const noteEvictions = (kind, fullKeys) => {
         for (const fullKey of fullKeys) {
             evictionCountsByKind.set(kind, (evictionCountsByKind.get(kind) ?? 0) + 1);
@@ -398,6 +411,7 @@ const buildAuthState = (store, options, ownsStore) => {
         finally {
             notifyingEvictions = false;
             evictionNoticeSuppressed = true;
+            lastNotifiedEvictedKeys = new Set(fullKeys);
         }
     };
     let closed = false;
@@ -513,6 +527,16 @@ const buildAuthState = (store, options, ownsStore) => {
                 // (HB-759): eviction notification suppression lifts.
                 evictionNoticeSuppressed = false;
                 return;
+            }
+            // HB-759 addendum 1: an over-cap save whose own key was
+            // NOT in the last notified batch is not a hop of the
+            // hook's rescue chain — a rescue writes back a key the
+            // hook was just told about — so the suppression lifts
+            // for this save and its evictions are delivered. The
+            // chain itself stays suppressed: every rescue hop's
+            // protected key IS in the batch that provoked it.
+            if (evictionNoticeSuppressed && !lastNotifiedEvictedKeys.has(protectedFullKey)) {
+                evictionNoticeSuppressed = false;
             }
             const prefixLength = key(innerPrefix).length;
             const sorted = [...keys].sort((a, b) => {
@@ -733,6 +757,21 @@ const buildAuthState = (store, options, ownsStore) => {
                 await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner));
             });
         },
+        // HB-864: enumerate the stored signed pre-key ids (same
+        // suffix discipline as preKeyIds) so a reseed re-mints only
+        // the ids that actually exist instead of probing the whole
+        // id space up to the current one.
+        async signedPreKeyIds() {
+            const keys = await listInner('signed-pre-key:');
+            const ids = [];
+            for (const fullKey of keys) {
+                const suffix = fullKey.slice(key('signed-pre-key:').length);
+                if (/^\d+$/.test(suffix)) {
+                    ids.push(Number(suffix));
+                }
+            }
+            return ids.sort((a, b) => a - b);
+        },
         async loadSession(address) {
             if (typeof address !== 'string' || address.length === 0) {
                 fail('invalid-id', 'a session address must be a non-empty string');
@@ -769,6 +808,18 @@ const buildAuthState = (store, options, ownsStore) => {
         },
         async removePeerIdentity(identifier) {
             await del(`peer-identity:${identifier}`);
+        },
+        // HB-890: enumerate the stored session addresses and pinned
+        // peer identifiers so a reseed to a different identity can
+        // drop the state the old identity bound (the removals above
+        // do the deleting; these only list).
+        async sessionAddresses() {
+            const keys = await listInner('session:');
+            return keys.map((fullKey) => fullKey.slice(key('session:').length));
+        },
+        async peerIdentityIds() {
+            const keys = await listInner('peer-identity:');
+            return keys.map((fullKey) => fullKey.slice(key('peer-identity:').length));
         },
         async loadPreKeyHighWater() {
             const text = await get('pre-key-high-water');

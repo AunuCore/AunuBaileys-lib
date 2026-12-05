@@ -469,8 +469,14 @@ export declare class MessagesService implements DomainService {
      * redelivery reset a healthy 1:1 session over a store
      * problem, after which even healthy text failed. Bounded
      * with oldest-first eviction (invariant A), like its
-     * parse-failure sibling.
+     * parse-failure sibling. The eviction itself lands in the
+     * second retention tier (HB-609 addendum 10): this map was
+     * the one sibling addendum 9 left single-tier, so a flood of
+     * a thousand newer commit failures evicted the record and a
+     * redelivery of the evicted id counted towards escalation
+     * again — the HB-700 hole reopening under cap pressure.
      */
+    private readonly commitFailedIdsEvicted;
     private readonly commitFailedIds;
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     private readReceiptsPrivacy;
@@ -533,7 +539,11 @@ export declare class MessagesService implements DomainService {
      * to reach the wire (`t='NaN'` on read receipts, a NaN
      * privacy_mode_ts) and the store (timestamp: NaN). A
      * non-finite reading falls back to the wall clock, the pattern
-     * content.ts already uses for its injected clock.
+     * content.ts already uses for its injected clock. A clock that
+     * THROWS when called degrades the same way (HB-676 addendum
+     * 9): safeNow sits under timer watchdog callbacks and the
+     * receive queue, where a raw throw would escape uncaught or
+     * wedge the queue behind a sync exception.
      */
     private safeNow;
     /** Arm a service-owned timer; it unregisters itself when it fires and is cleared by dispose(). */
@@ -585,14 +595,33 @@ export declare class MessagesService implements DomainService {
      */
     private sleepOrStructured;
     /**
+     * The candidate chat set for the duplicate-id guard: the forms
+     * a send is addressed under PLUS each form's linked alternate
+     * (HB-737 addendum 3). A record committed under the PN form
+     * before the LID<->PN link was learned is invisible to a
+     * LID-addressed send that only consults the forms it uses —
+     * both frames then leave under one id and the store ends up
+     * holding two records for it. The retry-receipt lookup already
+     * widens its keys this way (alternateFormsOf); the guard now
+     * consults the same space.
+     */
+    private duplicateGuardCandidates;
+    /**
      * The HB-737 duplicate-id guard, shared by send() (before the
      * lock) and sendOnce (inside the lock, HB-737 addendum 2): a
      * caller-supplied id already committed as an OUTBOUND message
      * with DIFFERENT content is refused as
      * 'messages/duplicate-message-id'; the same id with IDENTICAL
-     * content is the HB-533 legitimate re-send and passes. A store
-     * read that fails degrades to "no record" — the guard must never
-     * fabricate a refusal from a broken store.
+     * content is the HB-533 legitimate re-send and passes. An id
+     * already committed as an INBOUND message is refused too
+     * (HB-737 addendum 4), under its own code: the store's get()
+     * prefers the outbound record, so a colliding send would
+     * shadow the peer's record and a later retry receipt for the
+     * PEER's message would be answered with OUR content — the
+     * exact reflection the receipt handler's fromMe check exists
+     * to prevent. A store read that fails degrades to "no record"
+     * — the guard must never fabricate a refusal from a broken
+     * store.
      */
     private assertNoConflictingCommittedId;
     private sendWithRetry;
@@ -920,6 +949,10 @@ export declare class MessagesService implements DomainService {
     private parseFailedHas;
     /** Record a parse-failed id in the primary tier, superseding any evicted-tier copy. */
     private parseFailedSet;
+    /** Commit-failure record membership across both tiers (HB-609 addendum 10). */
+    private commitFailedHas;
+    /** Record a commit-failed id in the primary tier, superseding any evicted-tier copy. */
+    private commitFailedSet;
     /** Decrypt-failure strike count across both tiers (HB-609 addendum 9). */
     private decryptFailureCountOf;
     private setDecryptFailureCount;

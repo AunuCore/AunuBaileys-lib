@@ -79,6 +79,11 @@ export declare class ViewOnceDownloader {
  * it as usable let it evict the intact copy from the recent
  * store, pass the sufficiency gate, and suppress the credential
  * recovery, leaving the media permanently undownloadable.
+ * HB-853 addendum 1: the locator half has the same shape — an
+ * EMPTY-string url/directPath is a string, so it counted as
+ * usable and did the same eviction/gate/recovery damage, while
+ * the media inspector in this same tree already treats '' as
+ * no location. A usable locator must be a non-empty string.
  * Malformed shapes are simply not usable — this is a predicate,
  * not a validator, so it never throws.
  */
@@ -114,6 +119,13 @@ export declare class RecentMessageStore {
     private readonly ttlMs;
     private readonly now;
     constructor(options?: RecentMessageStoreOptions);
+    /**
+     * The injected clock, hardened (HB-676 addendum 8): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED must surface as a structured error at the call
+     * site, never as the raw host throw.
+     */
+    private clockNow;
     /** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
     remember(message: StoredMessage): void;
     /** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */

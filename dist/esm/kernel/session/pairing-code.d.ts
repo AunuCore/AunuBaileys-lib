@@ -149,6 +149,15 @@ export declare class PairingCodeManager {
     private inFlightRequest;
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
+    /**
+     * The injected clock, hardened (HB-676 addendum 10): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED surfaces here as a structured SessionError instead
+     * of the raw host error, and a non-finite reading degrades to
+     * the wall clock, the PairingMachine boundary pattern
+     * (HB-676 addendum 4).
+     */
+    private nowOrThrow;
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
     get pendingCode(): string | undefined;
     get companionFinishAttempts(): number;

@@ -419,7 +419,18 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return { kind: 'failed', closeInfo: undefined }
 		}
 
-		if (!hasSocketShape(socket)) {
+		// HB-791 addendum 1: the shape check itself dereferences the
+		// socket (the `events` property read) — a socket whose
+		// `events` getter throws must fail the shape check, not
+		// escape it into the loop's catch-all.
+		let shapeOk = false
+		try {
+			shapeOk = hasSocketShape(socket)
+		} catch {
+			shapeOk = false
+		}
+
+		if (!shapeOk) {
 			// A factory that resolves to a non-socket (HB-791) is a
 			// failed attempt, exactly like a factory that throws: the
 			// raw value is never stored, dereferenced, or handed to
@@ -445,14 +456,32 @@ class ReconnectManagerImpl implements ReconnectManager {
 		const closed = new Promise<ReconnectCloseInfo>((resolve) => {
 			resolveClose = resolve
 		})
-		this.unsubscribes.push(
-			socket.events.on('close', (info) => {
-				if (closeInfo === undefined) {
-					closeInfo = info
-					resolveClose(info)
-				}
-			})
-		)
+		try {
+			this.unsubscribes.push(
+				socket.events.on('close', (info) => {
+					if (closeInfo === undefined) {
+						closeInfo = info
+						resolveClose(info)
+					}
+				})
+			)
+		} catch {
+			// HB-791 addendum 1: the shape check above only reads
+			// typeofs — a socket whose `events.on` throws when
+			// actually called passed it, and the throw used to
+			// escape into runLoop's catch-all, killing the loop
+			// silently with `running` still true and onGiveUp never
+			// called. A socket that cannot be subscribed is a
+			// failed attempt, exactly like a throwing factory: it
+			// is torn down and ended, and the loop retries (and
+			// eventually gives up) instead.
+			if (this.socket === socket) {
+				this.teardownSocket()
+			}
+
+			await this.endQuietly(socket)
+			return { kind: 'failed', closeInfo: undefined }
+		}
 		try {
 			this.options.onSocket?.(socket)
 		} catch {

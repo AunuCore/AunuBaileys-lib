@@ -134,6 +134,29 @@ export const buildForwardChannelContent = (content, info) => {
 const isRecord = (value) => {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 };
+/**
+ * Strict non-negative integer parse for server-supplied values
+ * that are surfaced to the host as facts (HB-888, mirroring the
+ * HB-856/HB-859 helper in notifications.ts): unlike sanitizeInt,
+ * which collapses garbage to its fallback, a value that is not a
+ * finite non-negative number (or a non-empty string that parses
+ * to one) is rejected as undefined, so the caller can refuse the
+ * payload instead of surfacing a fabricated 0 the server never
+ * sent.
+ */
+const strictNonNegativeInt = (value) => {
+    if (typeof value !== 'number' && typeof value !== 'string') {
+        return undefined;
+    }
+    if (typeof value === 'string' && value.trim().length === 0) {
+        return undefined;
+    }
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+        return undefined;
+    }
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed));
+};
 const stringField = (record, key) => {
     const value = record[key];
     return typeof value === 'string' && value.length > 0 ? value : undefined;
@@ -412,6 +435,13 @@ export class NewsletterService {
                 throw new KernelError('service/invalid-request', 'newsletterBatchAction entries must be channel JIDs', {});
             }
         }
+        // HB-676 addendum 11: the injected sleep is validated like
+        // every other boundary input in this method — a non-function
+        // sleep used to pass this head and throw a raw TypeError out
+        // of the batch loop, discarding every outcome collected.
+        if (options?.sleep !== undefined && typeof options.sleep !== 'function') {
+            throw new KernelError('service/invalid-request', 'newsletterBatchAction sleep must be a function when supplied', {});
+        }
         const delayMs = options?.delayMs === undefined
             ? NEWSLETTER_BATCH_DEFAULT_DELAY_MS
             : Number.isFinite(options.delayMs) && options.delayMs >= 0
@@ -440,7 +470,20 @@ export class NewsletterService {
         const outcomes = [];
         for (const [index, jid] of jids.entries()) {
             if (index > 0 && delayMs > 0) {
-                await sleep(delayMs);
+                // HB-676 addendum 11: the inter-action delay sits
+                // between channels, outside runOne's per-item guard —
+                // a sleep port that throws or rejects must not abort
+                // the batch or discard the outcomes already
+                // collected. The channel whose delay failed carries
+                // the failure as its own outcome and the batch
+                // continues, per this method's contract.
+                try {
+                    await sleep(delayMs);
+                }
+                catch (error) {
+                    outcomes.push({ jid, ok: false, errorCode: error instanceof KernelError ? error.code : 'service/batch-sleep-failed' });
+                    continue;
+                }
             }
             try {
                 await runOne(jid);
@@ -504,6 +547,16 @@ export class NewsletterService {
         // silently) and reported as success, and a non-string
         // reaction rides the same hole — reject both structurally
         // before anything is sent or emitted.
+        // HB-765 addendum 1: the jid rode the same hole — it went
+        // into the stanza's `to` attr unvalidated, so a non-string
+        // jid produced an untargeted reaction stanza that still
+        // resolved and emitted as a success. It is validated with
+        // the same guard, first.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'reactToMessage requires a non-empty string jid', {
+                received: jid === null ? 'null' : typeof jid
+            });
+        }
         if (typeof messageId !== 'string' || messageId.length === 0) {
             throw new KernelError('service/invalid-request', 'reactToMessage requires a non-empty string messageId', {
                 received: messageId === null ? 'null' : typeof messageId
@@ -536,6 +589,15 @@ export class NewsletterService {
         });
     }
     async fetchMessages(jid, count) {
+        // HB-887: the jid went out verbatim as the query's `to` —
+        // the encoder drops a non-string attribute and forwards an
+        // empty string untouched, so a malformed address departed
+        // as an iq with no target (or an empty one) instead of
+        // failing at this boundary like the sibling channel
+        // operations.
+        if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
+            throw new KernelError('service/invalid-request', 'fetchMessages requires a channel JID', {});
+        }
         const result = await this.iq.queryIq({
             to: jid,
             xmlns: 'newsletter',
@@ -606,7 +668,16 @@ export class NewsletterService {
         if (!isRecord(raw) || raw.subscribers === undefined) {
             throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried no count', {});
         }
-        return { subscribers: sanitizeInt(raw.subscribers, 0) };
+        // HB-888: sanitizeInt collapsed a present-but-garbage count
+        // ("abc", -5, null) to its 0 fallback, surfacing a
+        // fabricated "this channel has 0 subscribers" fact. A
+        // count that is not a finite non-negative number refuses
+        // the payload instead.
+        const subscribers = strictNonNegativeInt(raw.subscribers);
+        if (subscribers === undefined) {
+            throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried an unusable count', {});
+        }
+        return { subscribers };
     }
 }
 //# sourceMappingURL=newsletter.js.map

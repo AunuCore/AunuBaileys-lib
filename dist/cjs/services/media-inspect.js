@@ -213,6 +213,23 @@ const extractMedia = (record) => {
     }
     return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined };
 };
+/**
+ * Whether the extracted media describes a plaintext blob (HB-633
+ * addendum 4, mirroring the downloader's HB-724 rule in media.ts):
+ * the encrypted-blob hash equalling the plaintext hash means the
+ * blob was stored unencrypted, so the downloader fetches it
+ * without a media key — the inspector must not demand one either.
+ * Both hashes reach this helper only when extractMedia found
+ * them to be exactly 32 bytes.
+ */
+const isPlaintextMedia = (media) => {
+    const plain = media.fileSha256;
+    const enc = media.fileEncSha256;
+    if (plain === undefined || enc === undefined || plain.byteLength !== enc.byteLength) {
+        return false;
+    }
+    return plain.every((byte, index) => byte === enc[index]);
+};
 const inspectMediaDownload = (input) => {
     const wrappers = [];
     let viewOnce = false;
@@ -258,7 +275,13 @@ const inspectMediaDownload = (input) => {
                 spoiler = true;
             }
             const { media, hasKey, hasLocation } = extractMedia(found.record);
-            if (!hasKey) {
+            // The plaintext exception (HB-633 addendum 4): a blob
+            // whose hashes prove it was stored unencrypted downloads
+            // fine with NO media key (MediaService.downloadMedia),
+            // so reporting it 'missing-media-key' here contradicted
+            // the downloader and made hosts skip media that would
+            // have downloaded.
+            if (!hasKey && !isPlaintextMedia(media)) {
                 return unavailable('missing-media-key', found.mediaType);
             }
             if (!hasLocation) {

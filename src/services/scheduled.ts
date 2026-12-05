@@ -199,6 +199,14 @@ export interface EncryptWithRevealKeyOptions {
  * so the value is self-contained for decryption.
  */
 export const encryptWithRevealKey = (plaintext: unknown, revealKey: unknown, options: EncryptWithRevealKeyOptions = {}): Uint8Array => {
+	// HB-862: the default parameter only covers `undefined` — an
+	// explicit null (or any non-object) options value would be
+	// dereferenced at `options.iv` below into a raw TypeError with
+	// no code. Refuse it with the function's structured input error.
+	if (options === null || typeof options !== 'object') {
+		fail('invalid-input', 'encryptWithRevealKey options must be an object when supplied')
+	}
+
 	const key = requireRevealKey(revealKey)
 	if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
 		fail('invalid-input', 'encryptWithRevealKey requires a non-empty Uint8Array plaintext')

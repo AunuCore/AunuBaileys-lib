@@ -48,7 +48,14 @@ export class PresenceService {
         if (this.presenceUnsubscribe !== undefined) {
             return;
         }
-        this.presenceUnsubscribe = this.port.onNode('presence', (node) => {
+        // HB-889: subscribe into locals and commit only when BOTH
+        // subscriptions exist — when the chatstate subscription
+        // threw, the presence handle used to stay assigned, so the
+        // idempotency guard above read the half-started service as
+        // started and a retry returned normally without ever
+        // subscribing chatstate. On failure the first subscription
+        // is rolled back and a retry starts from zero.
+        const presenceUnsubscribe = this.port.onNode('presence', (node) => {
             try {
                 this.handlePresence(node);
             }
@@ -57,14 +64,23 @@ export class PresenceService {
                 // that cannot be read is dropped, not thrown.
             }
         });
-        this.chatstateUnsubscribe = this.port.onNode('chatstate', (node) => {
-            try {
-                this.handleChatstate(node);
-            }
-            catch {
-                // See above.
-            }
-        });
+        let chatstateUnsubscribe;
+        try {
+            chatstateUnsubscribe = this.port.onNode('chatstate', (node) => {
+                try {
+                    this.handleChatstate(node);
+                }
+                catch {
+                    // See above.
+                }
+            });
+        }
+        catch (error) {
+            presenceUnsubscribe();
+            throw error;
+        }
+        this.presenceUnsubscribe = presenceUnsubscribe;
+        this.chatstateUnsubscribe = chatstateUnsubscribe;
     }
     dispose() {
         this.presenceUnsubscribe?.();
@@ -148,7 +164,12 @@ export class PresenceService {
         if (type !== 'composing' && type !== 'recording' && type !== 'paused') {
             throw new KernelError('service/invalid-request', `presence type "${String(type)}" is not a recorded presence or chatstate type`, {});
         }
-        if (!jid) {
+        // HB-867: the guard must refuse every jid that is not a
+        // non-empty string, not just the falsy ones — a truthy
+        // non-string (42, {}) passed `!jid`, and the encoder then
+        // dropped the `to` attribute, so an untargeted chatstate
+        // departed while the call resolved as a success.
+        if (typeof jid !== 'string' || jid.length === 0) {
             throw new KernelError('service/invalid-request', `presence type "${type}" is a chatstate and requires a target jid`, { type });
         }
         const meId = this.port.creds()?.me?.id;
@@ -167,6 +188,14 @@ export class PresenceService {
         });
     }
     async presenceSubscribe(jid) {
+        // HB-867: this fire-and-forget send has no response that
+        // could fail loudly, so an unguarded jid went out with its
+        // `to` dropped by the encoder (non-string) or empty
+        // verbatim — and the call still resolved as a success.
+        // Refuse anything but a non-empty string at the boundary.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'presenceSubscribe requires a non-empty string jid', {});
+        }
         this.port.sendNode({
             tag: 'presence',
             attrs: { to: jid, type: 'subscribe' }

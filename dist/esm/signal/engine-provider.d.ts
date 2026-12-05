@@ -88,6 +88,16 @@ export declare class EngineSignalProvider implements SignalProvider {
      * may be minted again: no live bundle can still reference it.
      */
     private publishedPreKeyHighWater;
+    /**
+     * True when THIS instance minted the bootstrap seed batch
+     * (HB-619 addendum 3): proof the store held no pre-keys when
+     * the instance started, so no earlier life can have published
+     * an id that is still stored — the seed range is then this
+     * instance's own unpublished inventory and the slot-absent
+     * floor in `generatePreKeysLocked` must not treat it as
+     * previously published material.
+     */
+    private seedPreKeysMinted;
     private readonly operationTimeoutMs;
     private readonly onStoreFailure;
     constructor(store?: SignalStore, options?: EngineSignalProviderOptions);
@@ -138,6 +148,15 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private loadValidatedPreKeyIds;
     private loadValidatedPreKeyHighWater;
+    /**
+     * Load-side validation of the signed pre-key id enumeration
+     * (HB-864): mirrors `loadValidatedPreKeyIds` — a host store's
+     * ids are untrusted shape until checked here, and store
+     * failures wrap as structured SignalErrors (HB-702). Returns
+     * undefined when the store offers no enumeration, so the
+     * caller can fall back to probing.
+     */
+    private loadValidatedSignedPreKeyIds;
     private saveValidatedPreKeyHighWater;
     /**
      * Queue `operation` after every previously queued operation for
@@ -223,22 +242,42 @@ export declare class EngineSignalProvider implements SignalProvider {
     }): Promise<void>;
     private reseedIdentityLocked;
     /**
+     * Drop every stored 1:1 session record and peer identity pin
+     * after a reseed replaced the identity (HB-890). Best-effort
+     * per record and only where the store offers BOTH the
+     * enumeration and the matching removal — the same capability
+     * split as `resetPeer`, except a reseed is a pairing
+     * side-effect rather than an explicit host request, so a store
+     * without the surface keeps its (dead) records instead of
+     * failing the reseed. A removal that throws is surfaced on the
+     * host seam as `signal/store-failed` and the sweep continues:
+     * the reseed itself has already landed by this point.
+     */
+    private invalidateIdentityBoundState;
+    /** Surface a reseed sweep failure on the host seam; never throws (HB-890). */
+    private noteReseedSweepFailure;
+    /**
      * Re-mint, under `newIdentity`, every stored signed pre-key id
      * up to `highestOldId` that is signed by `oldIdentity`
      * (HB-861). Signed pre-key ids are minted monotonically from
      * INITIAL_SIGNED_PRE_KEY_ID, so the whole stale set lives in
-     * 1..highestOldId and is found by probing — the store
-     * interface has no id enumeration. Only records that verify
-     * under the replaced identity are touched: a foreign or
-     * malformed record must keep being refused (HB-577 add. 2 /
-     * HB-800), never silently healed — and the freshly minted
-     * next id is outside the probed range, so the idempotency
-     * invariant still holds for everything current. Best-effort
-     * per id: a throwing store read or a failed re-mint leaves
-     * that id wedged exactly as it was before the reseed, and
-     * must not fail the reseed itself (the new identity, the
-     * registration id and the fresh signed pre-key are already
-     * saved by then).
+     * 1..highestOldId. HB-864: the candidate ids come from the
+     * store's enumeration when it offers one — probing the whole
+     * range cost one store read per id ever used, however sparse
+     * the stored set (a store holding only ids 1 and 100 paid 100
+     * reads); probing remains only as the fallback for stores
+     * without the enumeration, and a failing enumeration falls
+     * back to it too rather than failing the reseed. Only records
+     * that verify under the replaced identity are touched: a
+     * foreign or malformed record must keep being refused
+     * (HB-577 add. 2 / HB-800), never silently healed — and the
+     * freshly minted next id is outside the candidate range, so
+     * the idempotency invariant still holds for everything
+     * current. Best-effort per id: a throwing store read or a
+     * failed re-mint leaves that id wedged exactly as it was
+     * before the reseed, and must not fail the reseed itself (the
+     * new identity, the registration id and the fresh signed
+     * pre-key are already saved by then).
      */
     private invalidateSupersededSignedPreKeys;
     /** Identity material is generated once, through the store, then reused. */

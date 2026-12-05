@@ -124,9 +124,14 @@ test('negative: corrupt body, session-less third party, malformed bundle, bad pe
 	const corrupt = new Uint8Array(message.body)
 	corrupt[10] = (corrupt[10] ?? 0) ^ 0xff
 	await assert.rejects(() => b.decryptFromPeer(A_ID, message.kind, corrupt), isSignalError)
+	// HB-609 addendum 14: a msg body whose version byte is
+	// incompatible (0x09: current 0, minimum 9) is refused by the
+	// pre-decrypt mirror as 'signal/invalid-ciphertext', symmetric
+	// with the pkmsg branch — it no longer lands as the escalation
+	// strike 'signal/decrypt-failed'.
 	await assert.rejects(
 		() => b.decryptFromPeer(A_ID, 'msg', new Uint8Array(24).fill(9)),
-		(err) => isSignalError(err) && err.code === 'signal/decrypt-failed'
+		(err) => isSignalError(err) && err.code === 'signal/invalid-ciphertext'
 	)
 
 	const stranger = new EngineSignalProvider()

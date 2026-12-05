@@ -406,6 +406,26 @@ class PairingCodeManager {
     get hasPendingPairing() {
         return this.pending !== undefined;
     }
+    /**
+     * The injected clock, hardened (HB-676 addendum 10): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED surfaces here as a structured SessionError instead
+     * of the raw host error, and a non-finite reading degrades to
+     * the wall clock, the PairingMachine boundary pattern
+     * (HB-676 addendum 4).
+     */
+    nowOrThrow() {
+        let value;
+        try {
+            value = this.now();
+        }
+        catch (error) {
+            throw new errors_js_1.SessionError('clock-failed', 'the injected pairing clock threw when called', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
+        return Number.isFinite(value) ? value : Date.now();
+    }
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
     get pendingCode() {
         return this.pending?.code;
@@ -506,7 +526,21 @@ class PairingCodeManager {
             await this.rollbackUnlessRegistered(snapshot, code);
             throw new errors_js_1.SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference');
         }
-        const generatedAt = this.now();
+        // HB-676 addendum 10: a clock failure at this exact point
+        // used to strand the provisional credentials — they were
+        // staged in the host before the companion-hello query, and
+        // the raw throw left them in memory with no pending record,
+        // no expiry timer and no rollback. Roll back like every
+        // other pre-pending failure and surface the structured
+        // clock error.
+        let generatedAt;
+        try {
+            generatedAt = this.nowOrThrow();
+        }
+        catch (error) {
+            await this.rollbackUnlessRegistered(snapshot, code);
+            throw error;
+        }
         const withRef = (0, creds_js_1.snapshotCredentials)(provisional);
         withRef.pairingCodeRef = Buffer.from(ref);
         withRef.pairingCodeGeneratedAt = generatedAt;
@@ -648,7 +682,7 @@ class PairingCodeManager {
             // budget is spent only on a notification echoing a ref.
             return false;
         }
-        if (!(0, exports.isValidPairingRef)(echoedRef, pending.ref, pending.generatedAt, this.now())) {
+        if (!(0, exports.isValidPairingRef)(echoedRef, pending.ref, pending.generatedAt, this.nowOrThrow())) {
             return false;
         }
         pending.finishAttempts += 1;

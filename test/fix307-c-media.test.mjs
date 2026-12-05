@@ -2,11 +2,14 @@
 // surfaces (src/services/ogg-opus.ts, sticker.ts, sticker-exif.ts,
 // status-stickers.ts).
 //
-// HB-801: a grouped code-3 packet needing more than 255 Ogg
-//   segments had its segment count truncated mod 256 into the
-//   one-byte page field, corrupting the page (a 48-frame packet
-//   of 3800-byte frames emerged unreadable). Oversize packets
-//   are now split across continuation pages.
+// HB-801: a packet needing more than 255 Ogg segments had its
+//   segment count truncated mod 256 into the one-byte page
+//   field, corrupting the page. Oversize packets are now split
+//   across continuation pages. (The oversize packet rides the
+//   tags slot: since HB-801 add. 1 in fix308-c2-media, audio
+//   frames over 1275 bytes are returned untouched instead of
+//   regrouped, so a >255-segment packet can no longer be built
+//   from audio frames.)
 // HB-807: buildSticker checked the 5 MiB cap only on the SOURCE
 //   bytes; the EXIF stamp could push the uploaded sticker past
 //   the cap (26 B source + 6 MiB pack name uploaded 6,291,558 B).
@@ -149,32 +152,87 @@ const expectedCode3Packet = (packets) => {
 
 // ---- HB-801: oversize packets split across pages -----------------------------------
 
-test('HB-801: a code-3 packet over 255 segments is split across continuation pages, byte-exact', () => {
-	const frames = Array.from({ length: 48 }, (_, index) => code0Packet(index, 3799))
-	const output = repacketizeOggOpusToCode3(code0Stream(frames), 48)
+/** A page built from an explicit segment list (fixture builder for packets spanning pages). */
+const rawPage = (headerType, granule, serial, sequence, segments, data) => {
+	const page = new Uint8Array(27 + segments.length + data.length)
+	page.set([0x4f, 0x67, 0x67, 0x53, 0, headerType], 0)
+	const view = new DataView(page.buffer)
+	view.setBigUint64(6, BigInt(granule), true)
+	view.setUint32(14, serial, true)
+	view.setUint32(18, sequence, true)
+	page[26] = segments.length
+	page.set(segments, 27)
+	page.set(data, 27 + segments.length)
+	return page
+}
+
+/** Carry one packet across pages of at most 255 full segments (a real stream's shape for an oversize packet). */
+const spannedPacketPages = (packet, granule, serial, sequenceStart) => {
+	const pages = []
+	let offset = 0
+	let sequence = sequenceStart
+	for (;;) {
+		const remaining = packet.length - offset
+		const isLast = remaining <= 255 * 255
+		const take = isLast ? remaining : 255 * 255
+		const segments = []
+		let left = take
+		while (left >= 255) {
+			segments.push(255)
+			left -= 255
+		}
+
+		if (isLast) {
+			segments.push(left)
+		}
+
+		pages.push(rawPage(pages.length === 0 ? 0x00 : 0x01, isLast ? granule : -1, serial, sequence, segments, packet.subarray(offset, offset + take)))
+		offset += take
+		sequence += 1
+		if (isLast) {
+			return pages
+		}
+	}
+}
+
+// ---- HB-801: oversize packets split across pages -----------------------------------
+
+test('HB-801: a packet over 255 segments is split across continuation pages, byte-exact', () => {
+	// The oversize packet rides the tags slot: since HB-801
+	// add. 1, audio frames over 1275 bytes are returned
+	// untouched instead of regrouped, so a >255-segment packet
+	// can no longer be built from audio frames — the page
+	// splitter in buildOggPage is shared by every packet slot.
+	const bigTags = concat([new TextEncoder().encode('OpusTags'), new Uint8Array(70_000)])
+	const frames = [code0Packet(0, 100), code0Packet(1, 100), code0Packet(2, 100)]
+	const input = concat([
+		fixturePage(0x02, 0, 7, 0, OPUS_HEAD),
+		...spannedPacketPages(bigTags, 0, 7, 1),
+		...frames.map((packet, index) => fixturePage(index === frames.length - 1 ? 0x04 : 0x00, 312 + (index + 1) * 960, 7, 3 + index, packet))
+	])
+	const output = repacketizeOggOpusToCode3(input)
 	const pages = walkPages(output)
-	// Head + tags + the audio packet split over ceil(716 / 255) = 3 pages.
-	assert.equal(pages.length, 5)
+	// Head + the tags packet split over 2 pages + one audio page.
+	assert.equal(pages.length, 4)
 	for (const [index, page] of pages.entries()) {
 		assert.equal(page.sequence, index, 'page sequences are consecutive')
 		assert.ok(page.segmentCount <= 255, 'no page carries more than 255 segments')
 	}
 
-	const audioPages = pages.slice(2)
-	assert.equal(audioPages[0].headerType & 0x01, 0, 'the first audio page is not a continuation')
-	assert.equal(audioPages[1].headerType & 0x01, 0x01, 'the middle audio page is a continuation')
-	assert.equal(audioPages[2].headerType & 0x01, 0x01, 'the last audio page is a continuation')
-	assert.equal(audioPages[0].granule, -1n, 'a non-completing page carries granule -1')
-	assert.equal(audioPages[1].granule, -1n, 'a non-completing page carries granule -1')
-	assert.equal(audioPages[2].granule, BigInt(312 + 48 * 960), 'the completing page carries the granule')
-	assert.equal(audioPages[2].headerType & 0x04, 0x04, 'the completing page carries EOS')
-	assert.equal(audioPages[0].headerType & 0x04, 0, 'no early EOS')
+	const tagsPages = pages.slice(1, 3)
+	assert.equal(tagsPages[0].headerType & 0x01, 0, 'the first tags page is not a continuation')
+	assert.equal(tagsPages[1].headerType & 0x01, 0x01, 'the second tags page is a continuation')
+	assert.equal(tagsPages[0].granule, -1n, 'a non-completing page carries granule -1')
+	assert.equal(tagsPages[1].granule, 0n, 'the completing page carries the granule')
+	assert.equal(tagsPages[0].headerType & 0x04, 0, 'no early EOS')
+	assert.equal(pages[3].granule, BigInt(312 + 3 * 960), 'the audio page carries its granule')
+	assert.equal(pages[3].headerType & 0x04, 0x04, 'the audio page carries EOS')
 
 	// The module's own parser reassembles exactly the packets that went in.
 	const parsed = parseOggOpusPackets(output)
 	assert.equal(parsed.packets.length, 3)
 	assert.deepEqual(parsed.packets[0], OPUS_HEAD)
-	assert.deepEqual(parsed.packets[1], OPUS_TAGS)
+	assert.deepEqual(parsed.packets[1], bigTags)
 	assert.deepEqual(parsed.packets[2], expectedCode3Packet(frames))
 })
 

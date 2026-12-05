@@ -37,6 +37,14 @@ export interface MediaFetchResponse {
     headers?: {
         get(name: string): string | null;
     };
+    /**
+     * The URL the response ultimately came from, when the fetch
+     * implementation reports one. A fetch that follows redirects
+     * internally lands wherever the first server sent it; the
+     * reported final URL is the only evidence of that landing, and
+     * it is checked against the media host allowlist (HB-878).
+     */
+    url?: string;
 }
 export type MediaFetch = (url: string, init: {
     method: string;
@@ -114,6 +122,35 @@ export declare class MediaService implements DomainService {
      */
     private fetchWithTimeout;
     /**
+     * Whether a hostname may receive a media fetch: the recorded
+     * media allowlist, or one of the hosts the media connection
+     * itself advertised (the failover path fetches those without a
+     * separate allowlist pass, so a redirect between two advertised
+     * hosts is the same trust the initial fetch already had).
+     */
+    private isMediaRedirectHost;
+    /**
+     * The next request a redirect response asks for, or undefined
+     * when the response is not a followable redirect (HB-878 +
+     * addendum 1). A redirect is followed only when its target is
+     * https on a host that passes the same check as the initial
+     * fetch; a target outside it is a structured refusal, never a
+     * silent landing. 307/308 replay the request verbatim; a
+     * 301/302/303 would rewrite a non-GET request into a GET —
+     * for an upload that rewrite is exactly the false success of
+     * HB-878 addendum 1 (the follow-up GET returns a success body
+     * for bytes that were never stored), so it is refused too.
+     */
+    private redirectTarget;
+    /**
+     * HB-878: a fetch implementation that follows redirects
+     * internally never surfaces the hops, but it reports where it
+     * landed — a final URL on a different, unchecked host means
+     * the bytes came from somewhere the allowlist never approved,
+     * and the response is refused like a bad hop.
+     */
+    private assertFinalUrlAllowed;
+    /**
      * Await one body-phase operation under the same timeout that
      * bounded the fetch: when the abort fires first, the wait rejects
      * with 'service/media-timeout' even if the underlying promise
@@ -131,6 +168,13 @@ export declare class MediaService implements DomainService {
      * metacharacters would leak it to an unintended host.
      */
     private uploadHostnames;
+    /**
+     * The injected clock, hardened (HB-676 addendum 8): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED must surface as a structured error at the call
+     * site, never as the raw host throw.
+     */
+    private clockNow;
     refreshMediaConn(force?: boolean): Promise<MediaConnInfo>;
     /**
      * The size limit one upload host advertised for itself, when it
@@ -187,7 +231,16 @@ export declare class MediaService implements DomainService {
      * default host when it carries metacharacters (SCAN-X2).
      */
     private resolveDownloadUrl;
-    /** The download cap: the configured bound, tightened by the server-advertised per-host limit when present. */
+    /**
+     * The download cap for one fetch: the configured bound,
+     * tightened by the limit the host actually being fetched
+     * advertised for itself (HB-876 — the per-host discipline the
+     * upload side has had since HB-546). The first advertised
+     * host's limit used to govern every fetch, so a small first
+     * host failed downloads a later, roomier host would have
+     * served; a host that advertised no limit is bounded by the
+     * configured cap alone.
+     */
     private downloadLimitBytes;
     /**
      * Read a response body without letting it grow past the cap. A

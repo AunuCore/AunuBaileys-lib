@@ -149,6 +149,21 @@ export interface PairingChallenge {
 }
 
 /**
+ * Settlement controls for one tracked send (HB-891): the send is
+ * registered synchronously with the call (HB-526), while its
+ * encrypt+handoff dispatch is serialized behind earlier sends.
+ * `settledSignal` lets a dispatch parked on a never-settling write
+ * release the serialization chain when the close path or end()
+ * settles the send from outside.
+ */
+interface TrackedSendControls {
+	isSettled(): boolean
+	readonly settledSignal: Promise<void>
+	resolve(): void
+	reject(error: Error): void
+}
+
+/**
  * The port domain services use once the session is open. Sending before
  * `registered` is a structured SessionError, never a silent drop.
  */
@@ -577,6 +592,20 @@ class ClientFacade implements Client, SessionPort {
 	// onTransportClosed; also cleared when a fresh attempt starts, so a
 	// close event that never arrives cannot poison the next transport.
 	private failureClose = false
+	/** The in-flight end() teardown, shared by concurrent end() callers (HB-886); cleared when it settles. */
+	private endInFlight: Promise<void> | undefined
+	/** Serializes tracked sends so a frame is encrypted only after the previous frame's handoff settles (HB-891); the chain never rejects. */
+	private trackedSendChain: Promise<void> = Promise.resolve()
+	/**
+	 * Set when a send's handoff failed after its frame was encrypted
+	 * (HB-891): the Noise send counter advanced past a frame the peer
+	 * never received, so every further send on this cipher would fail
+	 * AEAD at the peer while appearing to succeed here. Sends refuse
+	 * while it stands; onTransportClosed and each fresh attempt clear
+	 * it, and the poison path closes the transport so the close path
+	 * re-handshakes on a fresh cipher.
+	 */
+	private sendPoisoned = false
 	private connectInFlight: Promise<void> | undefined
 	/** Serializes pairing-window writes so they land in issue order (HB-732); the chain never rejects. */
 	private pairingWindowWriteChain: Promise<void> = Promise.resolve()
@@ -634,6 +663,15 @@ class ClientFacade implements Client, SessionPort {
 		this.versionResolver = createConnectVersionResolver(
 			options.fetchLatestVersion !== undefined ? { fetchLatest: options.fetchLatestVersion } : {}
 		)
+		// HB-881: the declared union type is the only policing a
+		// plain-JS caller gets — an unrecognized mode used to fall
+		// through to the QR branch at handshake time and silently
+		// behave as 'scan'. Refuse it at construction, the same
+		// discipline switchPairingChannel applies to its channel.
+		if (options.pairingMode !== undefined && options.pairingMode !== 'scan' && options.pairingMode !== 'code') {
+			throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${String(options.pairingMode)}`)
+		}
+
 		this.pairingMode = options.pairingMode ?? 'scan'
 		this.connectTimeoutMs = sanitizePositiveMs(options.connectTimeoutMs)
 		this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs)
@@ -711,13 +749,124 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`)
 		}
 
+		if (this.sendPoisoned) {
+			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
+		}
+
+		const transport = this.transport
 		const bytes = encodeNode(node)
-		this.transport.send(frameMessage(this.cipher.encrypt(bytes)))
+		try {
+			transport.send(frameMessage(this.cipher.encrypt(bytes)))
+		} catch (err) {
+			// HB-891: the frame was encrypted — its nonce is spent —
+			// but the handoff threw, so the peer never receives it
+			// and its receive counter rejects every later frame on
+			// this cipher. Poison the session so the close path
+			// re-handshakes instead of letting later sends appear
+			// to succeed into a dead stream.
+			this.poisonAfterFailedSend(transport)
+			throw err
+		}
 	}
 
 	async sendNodeTracked(node: BinaryNode): Promise<void> {
 		if (!this.isOpen || !this.cipher || !this.transport) {
 			throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`)
+		}
+
+		if (this.sendPoisoned) {
+			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
+		}
+
+		// The send is registered until its write settles: a transport
+		// close (or end()) rejects it with 'session/transport-closed'
+		// instead of letting the caller believe a dead socket took the
+		// frame (HB-526). The registration happens synchronously with
+		// this call, so a close racing the call still settles it —
+		// even though the dispatch itself is serialized (HB-891
+		// below). Settling removes the registration, so the set only
+		// ever holds genuinely in-flight writes.
+		let resolveSend: () => void = () => {}
+		let rejectSend: (error: Error) => void = () => {}
+		const promise = new Promise<void>((resolve, reject) => {
+			resolveSend = resolve
+			rejectSend = reject
+		})
+		let signalSettled: () => void = () => {}
+		const settledSignal = new Promise<void>((resolve) => {
+			signalSettled = resolve
+		})
+		let settled = false
+		const settle = (): boolean => {
+			if (settled) {
+				return false
+			}
+
+			settled = true
+			this.pendingSends.delete(rejectPending)
+			signalSettled()
+			return true
+		}
+		const rejectPending = (error: Error) => {
+			if (settle()) {
+				rejectSend(error)
+			}
+		}
+		this.pendingSends.add(rejectPending)
+		const controls: TrackedSendControls = {
+			isSettled: () => settled,
+			settledSignal,
+			resolve: () => {
+				if (settle()) {
+					resolveSend()
+				}
+			},
+			reject: (error: Error) => {
+				if (settle()) {
+					rejectSend(error)
+				}
+			}
+		}
+
+		// HB-891: encryption and handoff are serialized through one
+		// chain — a frame is encrypted only once the previous frame's
+		// tracked write has settled. The Noise send counter is
+		// sequential and the nonce is never transmitted, so encrypting
+		// ahead of a handoff that then hangs or is lost spends a nonce
+		// the peer never sees: the next delivered frame fails AEAD at
+		// the peer, which drops the session, while this client would
+		// have reported that next send as a success.
+		const run = this.trackedSendChain.then(() =>
+			this.dispatchTrackedSend(node, controls).catch((err: unknown) => {
+				// A dispatch that throws outside its guarded paths
+				// (encoding, encryption) still settles the send —
+				// the caller must never hang on a leaked dispatch.
+				controls.reject(err instanceof Error ? err : new SessionError('send-failed', 'the tracked send failed'))
+			})
+		)
+		this.trackedSendChain = run.then(
+			() => undefined,
+			() => undefined
+		)
+		return promise
+	}
+
+	private async dispatchTrackedSend(node: BinaryNode, controls: TrackedSendControls): Promise<void> {
+		if (controls.isSettled()) {
+			// The close path (or end()) settled this send while it
+			// waited for its dispatch turn: it must never be
+			// encrypted or handed off now.
+			return
+		}
+
+		if (!this.isOpen || !this.cipher || !this.transport) {
+			controls.reject(new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`))
+			return
+		}
+
+		if (this.sendPoisoned) {
+			controls.reject(new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established'))
+			return
 		}
 
 		const transport = this.transport
@@ -727,55 +876,101 @@ class ClientFacade implements Client, SessionPort {
 			// can only hand the frame to the socket synchronously, so
 			// the promise resolves at handoff — exactly sendNode's
 			// semantics — instead of pretending a confirmation exists.
-			transport.send(bytes)
+			try {
+				transport.send(bytes)
+			} catch (err) {
+				// Settle with the real failure BEFORE poisoning:
+				// the poison closes the transport, and a transport
+				// whose close event lands synchronously would
+				// otherwise settle this send as 'transport-closed'
+				// and mask the actual send failure (HB-891).
+				controls.reject(err instanceof Error ? err : new SessionError('send-failed', 'the tracked send failed'))
+				this.poisonAfterFailedSend(transport)
+				return
+			}
+
+			controls.resolve()
 			return
 		}
 
-		// The send is registered until its write settles: a transport
-		// close (or end()) rejects it with 'session/transport-closed'
-		// instead of letting the caller believe a dead socket took the
-		// frame (HB-526). Settling removes the registration, so the set
-		// only ever holds genuinely in-flight writes.
-		await new Promise<void>((resolve, reject) => {
-			const rejectPending = (error: Error) => {
-				reject(error)
-			}
-			this.pendingSends.add(rejectPending)
-			const settle = () => {
-				this.pendingSends.delete(rejectPending)
-			}
-			let tracked: Promise<void>
-			try {
-				tracked = transport.sendTracked(bytes)
-			} catch (err) {
-				// A transport that throws synchronously instead of
-				// rejecting still settles the send here: the registration
-				// must leave the set, not linger until close/end.
-				settle()
-				reject(err instanceof Error ? err : new SessionError('send-failed', 'the tracked send failed'))
-				return
-			}
+		let tracked: Promise<void>
+		try {
+			tracked = transport.sendTracked(bytes)
+		} catch (err) {
+			// A transport that throws synchronously instead of
+			// rejecting still settles the send here (HB-526) —
+			// with the real failure, before the poison's close
+			// can settle it as 'transport-closed' (HB-891).
+			controls.reject(err instanceof Error ? err : new SessionError('send-failed', 'the tracked send failed'))
+			this.poisonAfterFailedSend(transport)
+			return
+		}
 
-			if (!tracked || typeof tracked.then !== 'function') {
-				// A transport that answers with a non-promise has not
-				// confirmed anything: settle the registration and fail
-				// with a structured error instead of crashing on the
-				// missing .then and leaking the pending-send entry.
-				settle()
-				reject(new SessionError('send-failed', 'the tracked send did not return a promise'))
-				return
-			}
+		if (!tracked || typeof tracked.then !== 'function') {
+			// A transport that answers with a non-promise has not
+			// confirmed anything: settle the send with a structured
+			// error instead of crashing on the missing .then and
+			// leaking the pending-send entry (HB-526).
+			controls.reject(new SessionError('send-failed', 'the tracked send did not return a promise'))
+			this.poisonAfterFailedSend(transport)
+			return
+		}
 
+		// Settle with the write itself — or with the external
+		// settlement (close path / end()), whichever lands first:
+		// a write that never settles on a dead transport must not
+		// park the serialization chain past the reconnect.
+		let trackedFailed = false
+		let trackedError: unknown
+		await Promise.race([
 			tracked.then(
-				() => {
-					settle()
-					resolve()
-				},
+				() => undefined,
 				(err: unknown) => {
-					settle()
-					reject(err instanceof Error ? err : new SessionError('send-failed', 'the tracked send failed'))
+					trackedFailed = true
+					trackedError = err
 				}
-			)
+			),
+			controls.settledSignal
+		])
+		if (controls.isSettled()) {
+			// Settled from outside while the write was in flight:
+			// the caller already has its answer.
+			return
+		}
+
+		if (trackedFailed) {
+			controls.reject(trackedError instanceof Error ? trackedError : new SessionError('send-failed', 'the tracked send failed'))
+			this.poisonAfterFailedSend(transport)
+			return
+		}
+
+		controls.resolve()
+	}
+
+	/**
+	 * HB-891: a handoff that failed after its frame was encrypted
+	 * leaves the Noise send counter ahead of the peer's receive
+	 * counter — the session is desynchronized and no later frame on
+	 * this cipher can ever decrypt at the peer. Mark the session
+	 * poisoned (further sends refuse) and close the transport as a
+	 * failure close so the close path runs the re-handshake recovery
+	 * instead of treating the drop as clean. A failure reported for
+	 * a transport that is no longer current (its close path already
+	 * ran, or a fresh attempt replaced it) poisons nothing.
+	 */
+	private poisonAfterFailedSend(transport: Transport): void {
+		if (this.transport !== transport) {
+			return
+		}
+
+		this.sendPoisoned = true
+		if (!this.isOpen) {
+			return
+		}
+
+		this.failureClose = true
+		void transport.close().catch(() => {
+			// the close handler owns the fallout
 		})
 	}
 
@@ -954,10 +1149,33 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	async end(): Promise<void> {
+		// HB-886: a concurrent second call shares the in-flight
+		// teardown instead of resolving immediately — the first
+		// call's async steps (the pairing rollback save, the bounded
+		// transport close) must have completed before ANY caller's
+		// end() resolves, or a late rollback save can land after a
+		// successor client has taken over the shared store. The
+		// connectInFlight dedupe pattern, applied to teardown.
+		if (this.endInFlight) {
+			return this.endInFlight
+		}
+
 		if (this.ended) {
 			return
 		}
 
+		const teardown = this.performEnd()
+		this.endInFlight = teardown
+		try {
+			await teardown
+		} finally {
+			if (this.endInFlight === teardown) {
+				this.endInFlight = undefined
+			}
+		}
+	}
+
+	private async performEnd(): Promise<void> {
 		this.ended = true
 		// HB-734: parked pre-handshake frames are released at end(),
 		// not retained on a client the host may hold indefinitely.
@@ -1603,6 +1821,7 @@ class ClientFacade implements Client, SessionPort {
 			const transport = this.buildTransport()
 			this.transport = transport
 			this.failureClose = false
+			this.sendPoisoned = false
 			// HB-726: the old reassembler owns a deadline timer that
 			// must not outlive it — replacing it without disposing
 			// lets the stale timer fire later and close this fresh,
@@ -2194,6 +2413,13 @@ class ClientFacade implements Client, SessionPort {
 		for (const frame of early) {
 			if (!this.onEncryptedFrame(frame)) {
 				earlyFailed = true
+				// HB-813 addendum 1: stop at the first failed frame,
+				// exactly like onTransportData — the remaining frames
+				// belong to the same dead cipher, and each one would
+				// call transport.close() again (one close, and on a
+				// real transport one listener + force-timer, per
+				// garbage frame).
+				break
 			}
 		}
 
@@ -2343,8 +2569,8 @@ class ClientFacade implements Client, SessionPort {
 				// would call transport.close() again — one close (and
 				// on a real transport, one listener + force-timer)
 				// per garbage frame. Stop the chunk here; the
-				// handshake's early-frame loop already stops the
-				// same way.
+				// handshake's early-frame loop stops the same way
+				// (HB-813 addendum 1).
 				break
 			}
 		}
@@ -2453,21 +2679,22 @@ class ClientFacade implements Client, SessionPort {
 
 	private onTransportClosed(info: TransportCloseInfo): void {
 		const wasOpen = this.isOpen
-		if (this.machine.state === 'registered') {
-			// HB-721 add. 1: a registered session's reconnect must
-			// re-resolve the wire version — the memo from the first
-			// connect would otherwise pin the client to a stale
-			// version for its whole process life, wedging it when the
-			// server raises the version mid-life (the HB-718 shape).
-			// Unregistered pairing cycles keep the memo (HB-721's
-			// resetPairing invalidation covers their escape).
-			this.versionResolution = undefined
-		}
+		// HB-721 add. 1 + add. 2: ANY transport drop clears the
+		// version memo. A registered session's reconnect must
+		// re-resolve the wire version — the memo from the first
+		// connect would otherwise pin the client to a stale version
+		// for its whole process life, wedging it when the server
+		// raises the version mid-life (the HB-718 shape, add. 1).
+		// An unregistered pairing client must not stay pinned
+		// either (add. 2): its only other escape was resetPairing(),
+		// which costs a whole pairing cycle to fix a version pin.
+		this.versionResolution = undefined
 		// A close the failure sites requested is unexpected even though
 		// the transport reports it as expected (close() marks it so);
 		// only a close the host asked for via end() counts as clean.
 		const failureClose = this.failureClose
 		this.failureClose = false
+		this.sendPoisoned = false
 		const unexpected = info.unexpected || failureClose
 		this.isOpen = false
 		this.cipher = undefined
@@ -2503,7 +2730,14 @@ class ClientFacade implements Client, SessionPort {
 		// A tracked send can never complete once its transport is gone,
 		// expected close or not: settle every one of them here (HB-526).
 		this.rejectAllPendingSends(new SessionError('transport-closed', 'the transport closed with tracked sends still pending'))
-		if (this.ended || !unexpected) {
+		// HB-525 addendum 1: only end() gates the recovery below.
+		// An expected close that did NOT come from end() — the host
+		// closed the transport directly, or a custom transport maps
+		// a clean close to expected — is still a dead session:
+		// pending queries must be rejected and recovery scheduled,
+		// not left hanging until their timeouts on a session the
+		// machine still calls registered.
+		if (this.ended) {
 			return
 		}
 

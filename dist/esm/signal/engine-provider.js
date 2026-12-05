@@ -15,7 +15,8 @@
 // the sender's signing key. Distribution messages and group ciphertext
 // framing are this layer's own JSON envelope (version field `v: 1`).
 import { randomBytes, randomInt } from 'node:crypto';
-import { SignalError } from '../kernel/errors.js';
+import { KernelError, SignalError } from '../kernel/errors.js';
+import { readProtoFields } from '../kernel/session/proto.js';
 import { engine } from './engine-api.js';
 import { InMemorySignalStore } from './memory-store.js';
 const MAX_REGISTRATION_ID = 0x3fff;
@@ -56,6 +57,17 @@ const isIntegerInRange = (value, min, max) => typeof value === 'number' && Numbe
 /** Engine public keys are 33 bytes: a 0x05 type prefix plus 32 key bytes. */
 const isPublicKey = (value) => isBytes(value) && value.byteLength === 33 && value[0] === 0x05;
 const describe = (err) => (err instanceof Error ? err.message : String(err));
+/**
+ * Yield to the macrotask queue (HB-864 addendum 1). A long scan
+ * over a store whose reads resolve synchronously never yields on
+ * its own — every await continues on a microtask — so timers
+ * (including this provider's own operation timeout) starve for
+ * the scan's whole duration. The timer is one-shot and fires
+ * immediately, so it owns itself and leaves nothing to dispose.
+ */
+const yieldToEventLoop = () => new Promise((resolve) => {
+    setTimeout(resolve, 0);
+});
 function invalidBundle(reason) {
     throw new SignalError('invalid-bundle', `peer pre-key bundle is invalid: ${reason}`);
 }
@@ -768,6 +780,16 @@ export class EngineSignalProvider {
      * may be minted again: no live bundle can still reference it.
      */
     publishedPreKeyHighWater = INITIAL_PRE_KEY_START_ID - 1;
+    /**
+     * True when THIS instance minted the bootstrap seed batch
+     * (HB-619 addendum 3): proof the store held no pre-keys when
+     * the instance started, so no earlier life can have published
+     * an id that is still stored — the seed range is then this
+     * instance's own unpublished inventory and the slot-absent
+     * floor in `generatePreKeysLocked` must not treat it as
+     * previously published material.
+     */
+    seedPreKeysMinted = false;
     operationTimeoutMs;
     onStoreFailure;
     // The default store carries no onEvict hook by design: eviction
@@ -903,6 +925,21 @@ export class EngineSignalProvider {
         catch (err) {
             if (err instanceof SignalError)
                 throw err;
+            // HB-860 addendum 1: the bundled adapter's load throws
+            // `auth-state/corrupt-record` when the STORED TEXT is
+            // unparseable — and both minting paths call this load
+            // before any save, so wrapping it as a failure locked
+            // replenishment forever: the HB-860 save-side heal
+            // (treat a corrupt stored mark as absent and overwrite
+            // it) could never be reached. Treat the corrupt mark as
+            // absent here too: the callers seed from the stored ids
+            // and the next persist overwrites the corrupt text with
+            // a valid mark. Only this exact adapter code is healed —
+            // a store that RETURNS a wrong-shaped value still hits
+            // the validation below (HB-625 addendum 3), and every
+            // other load failure keeps the HB-702 wrap.
+            if (err instanceof KernelError && err.code === 'auth-state/corrupt-record')
+                return undefined;
             throw new SignalError('prekey-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
         }
         if (raw === undefined)
@@ -911,6 +948,38 @@ export class EngineSignalProvider {
             throw new SignalError('corrupt-pre-key', `the stored pre-key high-water mark is invalid: ${String(raw)}`, {
                 mark: String(raw)
             });
+        }
+        return raw;
+    }
+    /**
+     * Load-side validation of the signed pre-key id enumeration
+     * (HB-864): mirrors `loadValidatedPreKeyIds` — a host store's
+     * ids are untrusted shape until checked here, and store
+     * failures wrap as structured SignalErrors (HB-702). Returns
+     * undefined when the store offers no enumeration, so the
+     * caller can fall back to probing.
+     */
+    async loadValidatedSignedPreKeyIds() {
+        if (typeof this.store.signedPreKeyIds !== 'function')
+            return undefined;
+        let raw;
+        try {
+            raw = await this.store.signedPreKeyIds();
+        }
+        catch (err) {
+            if (err instanceof SignalError)
+                throw err;
+            throw new SignalError('prekey-failed', `failed to read the stored signed pre-key ids: ${describe(err)}`);
+        }
+        if (!Array.isArray(raw)) {
+            throw new SignalError('corrupt-signed-pre-key', 'the store returned a non-array signed pre-key id list');
+        }
+        for (const id of raw) {
+            if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
+                throw new SignalError('corrupt-signed-pre-key', `the store returned an invalid signed pre-key id: ${String(id)}`, {
+                    keyId: String(id)
+                });
+            }
         }
         return raw;
     }
@@ -962,6 +1031,19 @@ export class EngineSignalProvider {
      * promise from within would deadlock.
      */
     async createSignedPreKeyRaw(identity, keyId) {
+        // HB-873: validate the id HERE, at the raw mint every path
+        // funnels through. The public generator checks its own
+        // argument, but the reseed path computes its next id as
+        // (current + 1) with no check — at the top of the id space
+        // that minted a record under 2^31, an id no engine lookup
+        // can ever serve, and the poisoned record then became the
+        // "current" signed pre-key whose own bundle check failed
+        // forever. Reject before anything is generated or saved.
+        if (!isIntegerInRange(keyId, 0, MAX_KEY_ID)) {
+            throw new SignalError('invalid-argument', `signed pre-key id must be an integer in [0, ${MAX_KEY_ID}]: ${keyId}`, {
+                keyId
+            });
+        }
         try {
             const generated = engine.keyhelper.generateSignedPreKey({ pubKey: Buffer.from(identity.publicKey), privKey: Buffer.from(identity.privateKey) }, keyId);
             const record = {
@@ -1142,24 +1224,74 @@ export class EngineSignalProvider {
                 privateKey: new Uint8Array(seed.identity.privateKey)
             };
             await this.store.saveIdentity(identity);
-            await this.store.saveRegistrationId(seed.registrationId);
-            // The stored signed pre-key is signed by the previous
-            // identity: mint a fresh one under the new identity at
-            // the next id, so the "current" record (the highest id)
-            // verifies against the identity now advertised.
-            const currentSignedPreKey = await this.store.loadSignedPreKey();
-            await this.createSignedPreKeyRaw(identity, (currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1) + 1);
-            // HB-861: the mint above only covers the NEXT id — every
-            // older signed pre-key is still signed by the previous
-            // identity, and generateSignedPreKey(id) verifies the
-            // stored record against the CURRENT identity, so each of
-            // those ids was wedged forever by the HB-668/HB-708
-            // idempotency rule ("a stored id is never re-minted").
-            // Re-mint each of them under the new identity too, so
-            // the old ids stay usable (the e2e rig asks for id 1
-            // by name after a pairing reseed).
-            if (existingIdentity !== undefined && currentSignedPreKey !== undefined) {
-                await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
+            try {
+                await this.store.saveRegistrationId(seed.registrationId);
+                // The stored signed pre-key is signed by the previous
+                // identity: mint a fresh one under the new identity at
+                // the next id, so the "current" record (the highest id)
+                // verifies against the identity now advertised.
+                const currentSignedPreKey = await this.store.loadSignedPreKey();
+                await this.createSignedPreKeyRaw(identity, (currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1) + 1);
+                // HB-861: the mint above only covers the NEXT id — every
+                // older signed pre-key is still signed by the previous
+                // identity, and generateSignedPreKey(id) verifies the
+                // stored record against the CURRENT identity, so each of
+                // those ids was wedged forever by the HB-668/HB-708
+                // idempotency rule ("a stored id is never re-minted").
+                // Re-mint each of them under the new identity too, so
+                // the old ids stay usable (the e2e rig asks for id 1
+                // by name after a pairing reseed).
+                if (existingIdentity !== undefined && currentSignedPreKey !== undefined) {
+                    await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
+                }
+                // HB-890: the identity itself changed, so every 1:1
+                // session and peer pin in the store is bound to the
+                // replaced key — the ratchet MAC covers both parties'
+                // identity keys, so none of those records can ever
+                // decrypt again, and leaving them in place only sends
+                // every later message down the Bad MAC path until the
+                // strike-escalation machinery rebuilds the session.
+                // Drop them now; the next bundle or pre-key message
+                // re-establishes each session under the new identity.
+                // A registration-id-only reseed (sameIdentity) keeps
+                // its sessions: the MAC does not cover that value.
+                if (!sameIdentity) {
+                    await this.invalidateIdentityBoundState();
+                }
+            }
+            catch (reseedError) {
+                // HB-863: a reseed that fails partway must not leave
+                // the store half-replaced. The identity and
+                // registration id saves land BEFORE the signed
+                // pre-key mint, so a mint failure used to strand the
+                // new identity next to an old-identity signed pre-key
+                // — and a retry then early-returned as a no-op (the
+                // stored identity already matched the seed), sealing
+                // the wedge. Roll both values back to the pre-reseed
+                // set so a retry runs the whole reseed again and can
+                // complete it; the rollback is best-effort (its own
+                // failure must not mask the original error), and the
+                // bootstrap memo is freed either way so the next read
+                // re-loads whatever the store actually holds instead
+                // of serving a set the store may no longer have.
+                if (existingIdentity !== undefined) {
+                    try {
+                        await this.store.saveIdentity(existingIdentity);
+                    }
+                    catch {
+                        // Best-effort rollback; the original error stands.
+                    }
+                }
+                if (existingRegistrationId !== undefined) {
+                    try {
+                        await this.store.saveRegistrationId(existingRegistrationId);
+                    }
+                    catch {
+                        // Best-effort rollback; the original error stands.
+                    }
+                }
+                this.identityReady = undefined;
+                throw reseedError;
             }
             // The bootstrap memo still holds the previous identity:
             // free it so the next identity read re-loads from the
@@ -1173,25 +1305,132 @@ export class EngineSignalProvider {
         }
     }
     /**
+     * Drop every stored 1:1 session record and peer identity pin
+     * after a reseed replaced the identity (HB-890). Best-effort
+     * per record and only where the store offers BOTH the
+     * enumeration and the matching removal — the same capability
+     * split as `resetPeer`, except a reseed is a pairing
+     * side-effect rather than an explicit host request, so a store
+     * without the surface keeps its (dead) records instead of
+     * failing the reseed. A removal that throws is surfaced on the
+     * host seam as `signal/store-failed` and the sweep continues:
+     * the reseed itself has already landed by this point.
+     */
+    async invalidateIdentityBoundState() {
+        if (typeof this.store.sessionAddresses === 'function' && typeof this.store.removeSession === 'function') {
+            try {
+                const addresses = await this.store.sessionAddresses();
+                if (Array.isArray(addresses)) {
+                    for (const address of addresses) {
+                        if (typeof address !== 'string' || address.length === 0)
+                            continue;
+                        // A staged (uncommitted) pin for this address is
+                        // bound to the old identity too.
+                        this.storage.discardPendingPeerIdentity(address);
+                        try {
+                            await this.store.removeSession(address);
+                        }
+                        catch (removeError) {
+                            this.noteReseedSweepFailure(removeError, { peerId: address });
+                        }
+                    }
+                }
+            }
+            catch (sweepError) {
+                this.noteReseedSweepFailure(sweepError, {});
+            }
+        }
+        if (typeof this.store.peerIdentityIds === 'function' && typeof this.store.removePeerIdentity === 'function') {
+            try {
+                const identifiers = await this.store.peerIdentityIds();
+                if (Array.isArray(identifiers)) {
+                    for (const identifier of identifiers) {
+                        if (typeof identifier !== 'string' || identifier.length === 0)
+                            continue;
+                        this.storage.discardPendingPeerIdentity(identifier);
+                        try {
+                            await this.store.removePeerIdentity(identifier);
+                        }
+                        catch (removeError) {
+                            this.noteReseedSweepFailure(removeError, { peerId: identifier });
+                        }
+                    }
+                }
+            }
+            catch (sweepError) {
+                this.noteReseedSweepFailure(sweepError, {});
+            }
+        }
+    }
+    /** Surface a reseed sweep failure on the host seam; never throws (HB-890). */
+    noteReseedSweepFailure(err, context) {
+        try {
+            this.onStoreFailure?.(new SignalError('store-failed', `failed to drop identity-bound state during a reseed: ${describe(err)}`, context));
+        }
+        catch {
+            // A host callback must not fail the reseed either.
+        }
+    }
+    /**
      * Re-mint, under `newIdentity`, every stored signed pre-key id
      * up to `highestOldId` that is signed by `oldIdentity`
      * (HB-861). Signed pre-key ids are minted monotonically from
      * INITIAL_SIGNED_PRE_KEY_ID, so the whole stale set lives in
-     * 1..highestOldId and is found by probing — the store
-     * interface has no id enumeration. Only records that verify
-     * under the replaced identity are touched: a foreign or
-     * malformed record must keep being refused (HB-577 add. 2 /
-     * HB-800), never silently healed — and the freshly minted
-     * next id is outside the probed range, so the idempotency
-     * invariant still holds for everything current. Best-effort
-     * per id: a throwing store read or a failed re-mint leaves
-     * that id wedged exactly as it was before the reseed, and
-     * must not fail the reseed itself (the new identity, the
-     * registration id and the fresh signed pre-key are already
-     * saved by then).
+     * 1..highestOldId. HB-864: the candidate ids come from the
+     * store's enumeration when it offers one — probing the whole
+     * range cost one store read per id ever used, however sparse
+     * the stored set (a store holding only ids 1 and 100 paid 100
+     * reads); probing remains only as the fallback for stores
+     * without the enumeration, and a failing enumeration falls
+     * back to it too rather than failing the reseed. Only records
+     * that verify under the replaced identity are touched: a
+     * foreign or malformed record must keep being refused
+     * (HB-577 add. 2 / HB-800), never silently healed — and the
+     * freshly minted next id is outside the candidate range, so
+     * the idempotency invariant still holds for everything
+     * current. Best-effort per id: a throwing store read or a
+     * failed re-mint leaves that id wedged exactly as it was
+     * before the reseed, and must not fail the reseed itself (the
+     * new identity, the registration id and the fresh signed
+     * pre-key are already saved by then).
      */
     async invalidateSupersededSignedPreKeys(oldIdentity, newIdentity, highestOldId) {
-        for (let keyId = INITIAL_SIGNED_PRE_KEY_ID; keyId <= highestOldId; keyId += 1) {
+        let enumerated;
+        try {
+            enumerated = await this.loadValidatedSignedPreKeyIds();
+        }
+        catch {
+            // Best-effort: a store whose enumeration fails is probed
+            // instead — the reseed must not fail over this scan.
+            enumerated = undefined;
+        }
+        const candidateIds = [];
+        if (enumerated !== undefined) {
+            for (const keyId of enumerated) {
+                if (keyId >= INITIAL_SIGNED_PRE_KEY_ID && keyId <= highestOldId) {
+                    candidateIds.push(keyId);
+                }
+            }
+            candidateIds.sort((a, b) => a - b);
+        }
+        else {
+            for (let keyId = INITIAL_SIGNED_PRE_KEY_ID; keyId <= highestOldId; keyId += 1) {
+                candidateIds.push(keyId);
+            }
+        }
+        let sinceYield = 0;
+        for (const keyId of candidateIds) {
+            // HB-864 addendum 1: a store whose reads resolve
+            // synchronously turns this sequential scan into a pure
+            // microtask loop that starves every timer — including
+            // the operation timeout bounding the reseed itself —
+            // for the scan's whole duration. Yield to the macrotask
+            // queue periodically so timers keep firing.
+            sinceYield += 1;
+            if (sinceYield >= 32) {
+                sinceYield = 0;
+                await yieldToEventLoop();
+            }
             let record;
             try {
                 record = await this.store.loadSignedPreKey(keyId);
@@ -1261,6 +1500,9 @@ export class EngineSignalProvider {
                 const preKeyIds = await this.loadValidatedPreKeyIds();
                 if (preKeyIds.length === 0) {
                     await this.createPreKeysRaw(INITIAL_PRE_KEY_START_ID, INITIAL_PRE_KEY_COUNT);
+                    // HB-619 addendum 3: remember that the seed batch is
+                    // this instance's own mint (see the field comment).
+                    this.seedPreKeysMinted = true;
                 }
                 return { identity, registrationId };
             }).catch((err) => {
@@ -1302,8 +1544,13 @@ export class EngineSignalProvider {
         return registrationId;
     }
     async generatePreKeys(startId, count) {
-        if (!isIntegerInRange(startId, 0, MAX_KEY_ID)) {
-            throw new SignalError('invalid-argument', 'generatePreKeys: startId must be an integer in [0, 2147483647]', {
+        // HB-870: id 0 is rejected here — the engine treats a zero
+        // one-time pre-key id as "absent", so a key minted under it
+        // is never consumed after a decrypt (the same key is handed
+        // to the next sender too) and a bundle asking for it fails
+        // later with a misleading Bad MAC instead of naming the id.
+        if (!isIntegerInRange(startId, 1, MAX_KEY_ID)) {
+            throw new SignalError('invalid-argument', 'generatePreKeys: startId must be an integer in [1, 2147483647]', {
                 startId
             });
         }
@@ -1342,16 +1589,29 @@ export class EngineSignalProvider {
         // nothing to seed from, so the mark stays at its initial
         // value and the overlap check below would be skipped whole —
         // yet the ids a previous life published are still visible in
-        // the store itself. Ids above the bootstrap seed range only
-        // ever enter the store through a publishing path (bootstrap
-        // mints exactly the seed range and nothing else), so the
-        // highest stored id above that range is a sound floor for
-        // the published mark when no persisted mark exists.
+        // the store itself. HB-619 addendum 3: the original floor
+        // only counted stored ids at or above the end of the
+        // bootstrap seed range, on the premise that only publishing
+        // paths put ids in the store — false, because THIS public
+        // generator is itself a publishing path and accepts the
+        // seed range, so a previous life could hand out ids 1..30
+        // through it and a restarted provider re-minted them
+        // silently. The floor is therefore the highest stored id,
+        // whatever range it sits in; the overlap gate below still
+        // only refuses ids that are actually stored, so an id that
+        // was consumed (and so left the store) stays re-mintable.
+        // The one exception is this instance's OWN bootstrap seed
+        // batch: when this instance minted it, the store provably
+        // held no pre-keys at all when the instance started, so no
+        // earlier life can have published anything still stored —
+        // the seed ids are this instance's unpublished inventory,
+        // and everything this instance itself hands out is tracked
+        // by the in-memory mark.
         let storedIds;
-        if (persisted === undefined) {
+        if (persisted === undefined && !this.seedPreKeysMinted) {
             storedIds = new Set(await this.loadValidatedPreKeyIds());
             for (const id of storedIds) {
-                if (id >= INITIAL_PRE_KEY_START_ID + INITIAL_PRE_KEY_COUNT && id > this.publishedPreKeyHighWater) {
+                if (id > this.publishedPreKeyHighWater) {
                     this.publishedPreKeyHighWater = id;
                 }
             }
@@ -1592,7 +1852,14 @@ export class EngineSignalProvider {
             if (!isRecord(oneTimeRaw))
                 fail('oneTimePreKey must be an object');
             const oneTime = oneTimeRaw;
-            if (!isIntegerInRange(oneTime['keyId'], 0, MAX_KEY_ID))
+            // HB-870: a one-time pre-key id of 0 is invalid, not
+            // merely unusual — the engine reads it as "no one-time
+            // pre-key", so accepting the bundle would build a
+            // session that never consumes the key (it stays
+            // reusable by every later sender) and a peer whose key
+            // 0 is genuinely missing fails with Bad MAC instead of
+            // an error naming the id.
+            if (!isIntegerInRange(oneTime['keyId'], 1, MAX_KEY_ID))
                 fail('oneTimePreKey.keyId is out of range');
             if (!isPublicKey(oneTime['publicKey']))
                 fail('oneTimePreKey.publicKey must be a 33-byte prefixed curve public key');
@@ -1754,6 +2021,91 @@ export class EngineSignalProvider {
             });
         }
         const data = validateCiphertextBody(body, 'decryptFromPeer');
+        // Pre-decrypt body validation (HB-609 addendum 11): the
+        // engine checks the version byte and protobuf-decodes the
+        // body BEFORE any session state is touched, but its raw
+        // errors were wrapped as 'decrypt-failed' by the catch
+        // below and counted by the caller as session failures —
+        // three garbage stanzas reset a healthy session. Mirror
+        // both checks here so a body the engine could never even
+        // decode is refused as 'invalid-ciphertext' (a pre-decrypt
+        // validation code the caller never escalates on) instead.
+        // The version rule is the engine's own: the tuple byte
+        // (current, minimum) must satisfy current >= 3 and
+        // minimum <= 3.
+        const versionByte = data[0];
+        const versionCompatible = versionByte !== undefined && (versionByte >> 4) >= 3 && (versionByte & 0xf) <= 3;
+        const walkFields = (span) => {
+            try {
+                return readProtoFields(span);
+            }
+            catch {
+                return undefined;
+            }
+        };
+        if (kind === 'pkmsg') {
+            // On the pre-key path the engine runs the version
+            // check before its session queue and decodes the
+            // whole remainder as the pre-key envelope, so both
+            // checks are mirrored as pre-state validation.
+            if (!versionCompatible) {
+                throw new SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext carries an incompatible version byte', { peerId });
+            }
+            // The decode mirror walks the span past the version
+            // byte — the pre-key envelope carries no MAC of its
+            // own (the MAC belongs to the inner ratchet message
+            // inside the envelope's message field). The strict
+            // walker also trips on a corrupted trailing varint:
+            // the envelope's two scalar id fields sit AFTER the
+            // message field, and a genuine envelope whose final
+            // id byte is corrupt is the engine's failure to
+            // classify, not undecodable garbage (HB-660 addenda
+            // 2/3 controls). So when the full-span walk fails,
+            // retry with the tail trimmed by up to the size of
+            // those two trailing fields; a body is refused here
+            // only when no trim still yields the message field.
+            // The full-span walk is held to the same criterion
+            // (HB-609 addendum 13): a protobuf-valid envelope
+            // WITHOUT the message field is not a pre-key message
+            // at all — letting it through sent it to the engine,
+            // whose failure landed as an escalation strike
+            // ('decrypt-failed', or 'missing-signed-pre-key' for
+            // the empty-span 1-byte body) instead of this
+            // pre-decrypt refusal.
+            let fields = walkFields(data.subarray(1));
+            for (let trim = 1; fields === undefined && trim <= 12 && data.length - trim > 2; trim += 1) {
+                const trimmed = walkFields(data.subarray(1, data.length - trim));
+                if (trimmed !== undefined && trimmed.some((field) => field.field === 4)) {
+                    fields = trimmed;
+                }
+            }
+            if (fields === undefined || !fields.some((field) => field.field === 4)) {
+                throw new SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is not a decodable protobuf payload', { peerId });
+            }
+        }
+        else {
+            // On the ratchet path the engine checks the version
+            // byte and the body size as part of decoding the
+            // message, before any session state is touched — but
+            // a body failing either check used to surface through
+            // the per-session attempts as 'decrypt-failed', an
+            // escalation strike. Both checks are mirrored here,
+            // symmetric with the pre-key branch (HB-609 addendum
+            // 14): an incompatible version byte, or a body too
+            // short to carry even one field plus the trailing
+            // 8-byte MAC (a valid ratchet body is at least 10
+            // bytes), is refused as 'invalid-ciphertext'. A
+            // compatible body of decodable size is then walked
+            // over exactly the bytes the engine decodes: the span
+            // past the version byte, minus the trailing 8-byte
+            // MAC.
+            if (!versionCompatible || data.length <= 9) {
+                throw new SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is too short or carries an incompatible version byte', { peerId });
+            }
+            if (walkFields(data.subarray(1, data.length - 8)) === undefined) {
+                throw new SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is not a decodable protobuf payload', { peerId });
+            }
+        }
         await this.ensureIdentity();
         const { name, address } = parsePeerId(peerId);
         // Snapshot the stored session record before a ratchet-message
@@ -2026,7 +2378,18 @@ export class EngineSignalProvider {
                     return;
                 winner = advancedKeys[0];
             }
-            if (winner === undefined || currentSessions[winner] === undefined)
+            // HB-712 addendum 3: only an UNKNOWN winner stops the
+            // restore. When the winner is known but its entry is no
+            // longer in the stored record — a record over the
+            // engine's session cap is pruned at save time, and the
+            // oldest session, the one a delayed message arrives on,
+            // is the first to go — the non-winning sessions still
+            // carry the collateral ratchet step this restore exists
+            // to repair, and skipping them wedged the LIVE session
+            // permanently. The loop below already skips the winner's
+            // own key and any entry the current record no longer
+            // holds, so a pruned winner simply has nothing to skip.
+            if (winner === undefined)
                 return;
             let changed = false;
             for (const [key, snapshotEntry] of Object.entries(snapshotSessions)) {
@@ -2376,8 +2739,17 @@ export class EngineSignalProvider {
         if (retired === undefined) {
             if (this.retiredSenderKeyIds.size >= 1_000) {
                 const oldest = this.retiredSenderKeyIds.keys().next();
-                if (!oldest.done)
+                if (!oldest.done) {
                     this.retiredSenderKeyIds.delete(oldest.value);
+                    // HB-695 addendum 5: the evicted key must leave the
+                    // hydration memo too. While the memo kept it, the
+                    // next read served the (now empty) in-memory list
+                    // instead of re-reading the durable slot, so the
+                    // ids a previous life had retired were forgotten
+                    // and a stale distribution was accepted as a
+                    // rotation, rolling the chain back.
+                    this.retiredHydrated.delete(oldest.value);
+                }
             }
             retired = [];
             this.retiredSenderKeyIds.set(stateKey, retired);

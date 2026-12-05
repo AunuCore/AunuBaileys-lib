@@ -457,7 +457,30 @@ export class GroupsService implements DomainService {
 				content: participants.map((jid) => ({ tag: 'participant', attrs: { jid } }))
 			}
 		])
-		const metadata = parseMetadataResponse(result)
+		let metadata: GroupMetadata
+		try {
+			metadata = parseMetadataResponse(result)
+		} catch (error) {
+			// HB-882: the create stanza was already sent and the
+			// group may already exist on the server — only its
+			// identity is unrecoverable from a success response with
+			// no usable group node. A bare parse error invites a
+			// blind retry, which would create a SECOND group, so
+			// the error carries the create's own facts and the
+			// recovery route (reconcile via fetchAllParticipating)
+			// instead of empty context.
+			throw new KernelError(
+				'groups/invalid-response',
+				'create group response carried no usable group node; the group may already exist on the server',
+				{
+					subject,
+					participants: [...participants],
+					recovery: 'fetchAllParticipating',
+					parseError: error instanceof Error ? error.message : String(error)
+				}
+			)
+		}
+
 		// HB-794: the cache holds a copy — the returned/emitted object
 		// stays reachable by the host and its listeners.
 		this.cacheMetadata(copyGroupMetadata(metadata))
@@ -473,7 +496,17 @@ export class GroupsService implements DomainService {
 		// normalization also refuses a non-string id before the
 		// query departs (HB-804's departed-then-failed facet).
 		const id = normalizeGroupId(jid)
-		await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id } }] }])
+		try {
+			await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id } }] }])
+		} catch (error) {
+			// HB-865 add. 1: a failure here can mean the response was
+			// lost AFTER the server applied the leave, so the cached
+			// metadata must not keep claiming this account is still
+			// a member — drop it before the error propagates.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
 	}
 
@@ -488,9 +521,24 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'updateSubject requires a non-empty string subject', {})
 		}
 
-		await this.groupQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }])
+		// HB-871: the emit below carries the normalized id — the wire
+		// query and the metadata cache are keyed by that form, so
+		// echoing the caller's raw id made hosts keying by the
+		// normalized form silently miss the update.
+		const id = normalizeGroupId(jid)
+		try {
+			await this.groupQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }])
+		} catch (error) {
+			// HB-865 add. 1: the write may already be applied on the
+			// server (response lost after apply) — drop the cached
+			// metadata before the error propagates so no later read
+			// serves the pre-write subject as current.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
-		this.bus?.emit('groups.update', { groups: [{ id: jid, subject }] })
+		this.bus?.emit('groups.update', { groups: [{ id, subject }] })
 	}
 
 	async updateDescription(jid: string, description?: string): Promise<void> {
@@ -505,22 +553,35 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'updateDescription description must be a string when present', {})
 		}
 
+		// HB-871: the emit below carries the normalized id (see
+		// updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
 		const metadata = await this.getGroupMetadata(jid)
 		const prev = metadata.descriptionId
-		await this.groupQuery(jid, 'set', [
-			{
-				tag: 'description',
-				attrs: {
-					...(description ? { id: newKey() } : { delete: 'true' }),
-					...(prev ? { prev } : {})
-				},
-				...(description
-					? { content: [{ tag: 'body', attrs: {}, content: new TextEncoder().encode(description) }] as BinaryNode[] }
-					: {})
-			}
-		])
+		try {
+			await this.groupQuery(jid, 'set', [
+				{
+					tag: 'description',
+					attrs: {
+						...(description ? { id: newKey() } : { delete: 'true' }),
+						...(prev ? { prev } : {})
+					},
+					...(description
+						? { content: [{ tag: 'body', attrs: {}, content: new TextEncoder().encode(description) }] as BinaryNode[] }
+						: {})
+				}
+			])
+		} catch (error) {
+			// HB-865 add. 1: the write may already be applied on the
+			// server (response lost after apply) — and the metadata
+			// read above just refreshed the cache with pre-write
+			// state, so dropping it here matters doubly.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
-		this.bus?.emit('groups.update', { groups: [{ id: jid, ...(description !== undefined ? { description } : {}) }] })
+		this.bus?.emit('groups.update', { groups: [{ id, ...(description !== undefined ? { description } : {}) }] })
 	}
 
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
@@ -542,50 +603,68 @@ export class GroupsService implements DomainService {
 			}
 		}
 
+		// HB-871: the per-batch emit below carries the normalized id
+		// (see updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
+
 		// One stanza carries at most MAX_PARTICIPANTS participants: send
 		// a larger list as successive stanzas, merge the outcomes, and
 		// emit one update per batch that actually reached the server, so
 		// no requested participant is silently dropped.
 		const outcomes: ParticipantOutcome[] = []
-		for (let offset = 0; offset < participants.length; offset += MAX_PARTICIPANTS) {
-			const batch = participants.slice(offset, offset + MAX_PARTICIPANTS)
-			const result = await this.groupQuery(jid, 'set', [
-				{
-					tag: action,
-					attrs: {},
-					content: batch.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
-				}
-			])
-			const node = childOf(result, action)
-			if (!node) {
-				throw new KernelError('groups/invalid-response', `participants update response carried no <${action}> node`, { action })
-			}
-
-			// An entry without a jid names no participant, so it earns no
-			// outcome at all — reporting it with the default '200' would
-			// fabricate a success the server never stated.
-			const batchOutcomes: ParticipantOutcome[] = []
-			for (const entry of childrenNamed(node, 'participant')) {
-				const entryJid = attrOf(entry, 'jid')
-				if (!entryJid) {
-					continue
+		try {
+			for (let offset = 0; offset < participants.length; offset += MAX_PARTICIPANTS) {
+				const batch = participants.slice(offset, offset + MAX_PARTICIPANTS)
+				const result = await this.groupQuery(jid, 'set', [
+					{
+						tag: action,
+						attrs: {},
+						content: batch.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
+					}
+				])
+				const node = childOf(result, action)
+				if (!node) {
+					throw new KernelError('groups/invalid-response', `participants update response carried no <${action}> node`, { action })
 				}
 
-				batchOutcomes.push({ jid: entryJid, status: attrOf(entry, 'error') ?? '200' })
+				// An entry without a jid names no participant, so it earns no
+				// outcome at all — reporting it with the default '200' would
+				// fabricate a success the server never stated.
+				const batchOutcomes: ParticipantOutcome[] = []
+				for (const entry of childrenNamed(node, 'participant')) {
+					const entryJid = attrOf(entry, 'jid')
+					if (!entryJid) {
+						continue
+					}
+
+					batchOutcomes.push({ jid: entryJid, status: attrOf(entry, 'error') ?? '200' })
+				}
+
+				outcomes.push(...batchOutcomes)
+				// HB-852 add. 1, layered with the element guard above
+				// (mirroring HB-682 add. 1 on the inbound side): a batch
+				// the server answered without naming any participant
+				// changed nobody, so it earns no update event.
+				if (batchOutcomes.length > 0) {
+					this.bus?.emit('group-participants.update', {
+						id,
+						participants: batchOutcomes.map((entry) => entry.jid),
+						action
+					})
+				}
+			}
+		} catch (error) {
+			// HB-866: the batches before the failure DID reach the
+			// server (their events already went out), so the cached
+			// metadata is stale the moment this throws — drop it, and
+			// let the outcomes those batches earned ride the error's
+			// context instead of vanishing with the throw.
+			this.invalidateGroupMetadata(jid)
+			if (outcomes.length > 0 && error instanceof KernelError) {
+				throw new KernelError(error.code, error.message, { ...(error.context ?? {}), partialOutcomes: [...outcomes] })
 			}
 
-			outcomes.push(...batchOutcomes)
-			// HB-852 add. 1, layered with the element guard above
-			// (mirroring HB-682 add. 1 on the inbound side): a batch
-			// the server answered without naming any participant
-			// changed nobody, so it earns no update event.
-			if (batchOutcomes.length > 0) {
-				this.bus?.emit('group-participants.update', {
-					id: jid,
-					participants: batchOutcomes.map((entry) => entry.jid),
-					action
-				})
-			}
+			throw error
 		}
 
 		this.invalidateGroupMetadata(jid)
@@ -616,7 +695,18 @@ export class GroupsService implements DomainService {
 		const result = await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'invite', attrs: { code } }])
 		const joined = attrOf(childOf(result, 'group'), 'jid')
 		if (!joined) {
-			throw new KernelError('groups/invalid-response', 'accept invite response carried no group jid', {})
+			// HB-883: the invite was already consumed by the query
+			// above, so on the server this account has joined — a
+			// bare parse error would leave the host unable to name
+			// the group it now belongs to. The error carries the
+			// spent invite code and the recovery route (reconcile
+			// via fetchAllParticipating against the pre-join set)
+			// instead of empty context.
+			throw new KernelError(
+				'groups/invalid-response',
+				'accept invite response carried no group jid; the join may already have taken effect on the server',
+				{ inviteCode: code, recovery: 'fetchAllParticipating' }
+			)
 		}
 
 		return joined
@@ -678,25 +768,48 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'group settingUpdate requires at least one defined setting', {})
 		}
 
-		if (setting.announce !== undefined) {
-			await this.groupQuery(jid, 'set', [{ tag: setting.announce ? 'announcement' : 'not_announcement', attrs: {} }])
-		}
+		// HB-871: the emit below carries the normalized id (see
+		// updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
 
-		if (setting.restrict !== undefined) {
-			await this.groupQuery(jid, 'set', [{ tag: setting.restrict ? 'locked' : 'unlocked', attrs: {} }])
-		}
+		// HB-865 (+ add. 2): the two settings ride two separate
+		// queries, and a write the server confirmed stays applied
+		// even when the OTHER query fails afterwards. The applied
+		// subset is therefore invalidated + emitted from the finally
+		// block: a half-applied settingUpdate no longer leaves a
+		// stale cache and a silent bus behind, and the caller can
+		// tell "nothing applied" (no event) from "half applied"
+		// (an event naming only the applied key).
+		const applied: { announce?: boolean; restrict?: boolean } = {}
+		let attempted = false
+		try {
+			if (setting.announce !== undefined) {
+				attempted = true
+				await this.groupQuery(jid, 'set', [{ tag: setting.announce ? 'announcement' : 'not_announcement', attrs: {} }])
+				applied.announce = setting.announce
+			}
 
-		if (setting.announce !== undefined || setting.restrict !== undefined) {
-			this.invalidateGroupMetadata(jid)
-			this.bus?.emit('groups.update', {
-				groups: [
-					{
-						id: jid,
-						...(setting.announce !== undefined ? { announce: setting.announce } : {}),
-						...(setting.restrict !== undefined ? { restrict: setting.restrict } : {})
-					}
-				]
-			})
+			if (setting.restrict !== undefined) {
+				attempted = true
+				await this.groupQuery(jid, 'set', [{ tag: setting.restrict ? 'locked' : 'unlocked', attrs: {} }])
+				applied.restrict = setting.restrict
+			}
+		} finally {
+			if (attempted) {
+				this.invalidateGroupMetadata(jid)
+			}
+
+			if (applied.announce !== undefined || applied.restrict !== undefined) {
+				this.bus?.emit('groups.update', {
+					groups: [
+						{
+							id,
+							...(applied.announce !== undefined ? { announce: applied.announce } : {}),
+							...(applied.restrict !== undefined ? { restrict: applied.restrict } : {})
+						}
+					]
+				})
+			}
 		}
 	}
 
@@ -723,9 +836,21 @@ export class GroupsService implements DomainService {
 		const duration = durationSeconds
 		const child: BinaryNode =
 			duration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(duration) } } : { tag: 'not_ephemeral', attrs: {} }
-		await this.groupQuery(jid, 'set', [child])
+		// HB-871: the emit below carries the normalized id (see
+		// updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
+		try {
+			await this.groupQuery(jid, 'set', [child])
+		} catch (error) {
+			// HB-865 add. 1: the write may already be applied on the
+			// server (response lost after apply) — drop the cached
+			// metadata before the error propagates.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
-		this.bus?.emit('groups.update', { groups: [{ id: jid, ephemeralDuration: duration }] })
+		this.bus?.emit('groups.update', { groups: [{ id, ephemeralDuration: duration }] })
 	}
 
 	async joinApprovalMode(jid: string, on: boolean): Promise<void> {
@@ -734,15 +859,27 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'joinApprovalMode on must be a boolean', {})
 		}
 
-		await this.groupQuery(jid, 'set', [
-			{
-				tag: 'membership_approval_mode',
-				attrs: {},
-				content: [{ tag: 'group_join', attrs: { state: on ? 'on' : 'off' } }]
-			}
-		])
+		// HB-871: the emit below carries the normalized id (see
+		// updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
+		try {
+			await this.groupQuery(jid, 'set', [
+				{
+					tag: 'membership_approval_mode',
+					attrs: {},
+					content: [{ tag: 'group_join', attrs: { state: on ? 'on' : 'off' } }]
+				}
+			])
+		} catch (error) {
+			// HB-865 add. 1: the write may already be applied on the
+			// server (response lost after apply) — drop the cached
+			// metadata before the error propagates.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
-		this.bus?.emit('groups.update', { groups: [{ id: jid, joinApprovalMode: on }] })
+		this.bus?.emit('groups.update', { groups: [{ id, joinApprovalMode: on }] })
 	}
 
 	async memberAddMode(jid: string, mode: 'admin' | 'all_member'): Promise<void> {
@@ -751,11 +888,23 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', "memberAddMode mode must be 'admin' or 'all_member'", {})
 		}
 
-		await this.groupQuery(jid, 'set', [
-			{ tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
-		])
+		// HB-871: the emit below carries the normalized id (see
+		// updateSubject) — the wire and the cache use that form.
+		const id = normalizeGroupId(jid)
+		try {
+			await this.groupQuery(jid, 'set', [
+				{ tag: 'member_add_mode', attrs: {}, content: mode === 'all_member' ? 'all_member_add' : 'admin_add' }
+			])
+		} catch (error) {
+			// HB-865 add. 1: the write may already be applied on the
+			// server (response lost after apply) — drop the cached
+			// metadata before the error propagates.
+			this.invalidateGroupMetadata(jid)
+			throw error
+		}
+
 		this.invalidateGroupMetadata(jid)
-		this.bus?.emit('groups.update', { groups: [{ id: jid, memberAddMode: mode }] })
+		this.bus?.emit('groups.update', { groups: [{ id, memberAddMode: mode }] })
 	}
 
 	async fetchAllParticipating(): Promise<Record<string, GroupMetadata>> {

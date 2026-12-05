@@ -281,15 +281,27 @@ class ViewOnceDownloader {
                 }
             }
         }
-        if (!(media.mediaKey instanceof Uint8Array) || media.mediaKey.length === 0) {
+        if (!(media.mediaKey instanceof Uint8Array) || media.mediaKey.length !== 32) {
             // The recorded clear error: the media key is gone, so the
             // media can never be decrypted — say so, do not guess.
+            // HB-853 addendum 2: the gate used to refuse only a
+            // zero-length key, so a corrupt 16/33-byte key that
+            // survived recovery was handed to the media port and
+            // rejected across the layer boundary as
+            // service/invalid-request instead of this code. The
+            // predicate above already demands exactly 32 bytes;
+            // the gate now demands the same.
             fail('view-once-key-missing', 'the view-once media key is gone, so this media can no longer be downloaded', {
                 chatId: message.chatId,
                 id: message.id
             });
         }
-        if (typeof media.url !== 'string' && typeof media.directPath !== 'string') {
+        // HB-853 addendum 1: an empty-string locator is no locator
+        // (the predicate says the same) — it must fail here with
+        // the no-locator error, not ride to the port as url: ''.
+        const hasUrl = typeof media.url === 'string' && media.url.length > 0;
+        const hasDirectPath = typeof media.directPath === 'string' && media.directPath.length > 0;
+        if (!hasUrl && !hasDirectPath) {
             fail('view-once-no-locator', 'the view-once media carries neither a url nor a directPath', { chatId: message.chatId, id: message.id });
         }
         const request = {
@@ -301,13 +313,17 @@ class ViewOnceDownloader {
             // decryption it never needed.
             ...(media.fileSha256 instanceof Uint8Array ? { fileSha256: media.fileSha256 } : {}),
             ...(media.fileEncSha256 instanceof Uint8Array ? { fileEncSha256: media.fileEncSha256 } : {}),
-            ...(typeof media.url === 'string' ? { url: media.url } : {}),
-            ...(typeof media.directPath === 'string' ? { directPath: media.directPath } : {})
+            ...(typeof media.url === 'string' && media.url.length > 0 ? { url: media.url } : {}),
+            ...(typeof media.directPath === 'string' && media.directPath.length > 0 ? { directPath: media.directPath } : {})
         };
         // HB-823: a structured port failure keeps its own code; a
         // raw rejection is wrapped — a port failure must not escape
         // this API without a code.
-        const data = await this.download(request).catch((error) => {
+        // HB-823 add. 1: Promise.resolve(...) first — a port that
+        // returns a plain value instead of a promise used to throw
+        // a raw TypeError from the .catch call itself, before the
+        // wrapping below could run.
+        const data = await Promise.resolve(this.download(request)).catch((error) => {
             if (error instanceof errors_js_1.KernelError) {
                 throw error;
             }
@@ -335,6 +351,11 @@ exports.ViewOnceDownloader = ViewOnceDownloader;
  * it as usable let it evict the intact copy from the recent
  * store, pass the sufficiency gate, and suppress the credential
  * recovery, leaving the media permanently undownloadable.
+ * HB-853 addendum 1: the locator half has the same shape — an
+ * EMPTY-string url/directPath is a string, so it counted as
+ * usable and did the same eviction/gate/recovery damage, while
+ * the media inspector in this same tree already treats '' as
+ * no location. A usable locator must be a non-empty string.
  * Malformed shapes are simply not usable — this is a predicate,
  * not a validator, so it never throws.
  */
@@ -349,7 +370,7 @@ const hasUsableMediaCredentials = (message) => {
     const media = found.media;
     return (media.mediaKey instanceof Uint8Array &&
         media.mediaKey.length === 32 &&
-        (typeof media.url === 'string' || typeof media.directPath === 'string'));
+        ((typeof media.url === 'string' && media.url.length > 0) || (typeof media.directPath === 'string' && media.directPath.length > 0)));
 };
 exports.hasUsableMediaCredentials = hasUsableMediaCredentials;
 /**
@@ -408,6 +429,22 @@ class RecentMessageStore {
         this.ttlMs = ttlMs;
         this.now = options.now ?? Date.now;
     }
+    /**
+     * The injected clock, hardened (HB-676 addendum 8): the
+     * constructor can only typeof-check the clock — one that throws
+     * when CALLED must surface as a structured error at the call
+     * site, never as the raw host throw.
+     */
+    clockNow() {
+        try {
+            return this.now();
+        }
+        catch (error) {
+            return fail('recent-store-clock-failed', 'the RecentMessageStore clock threw when called', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
+    }
     /** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
     remember(message) {
         if (!isRecord(message) ||
@@ -420,7 +457,7 @@ class RecentMessageStore {
         }
         const key = RecentMessageStore.keyOf(message.chatId, message.id);
         this.entries.delete(key);
-        this.entries.set(key, { message, storedAt: this.now() });
+        this.entries.set(key, { message, storedAt: this.clockNow() });
         this.prune();
     }
     /** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */
@@ -430,7 +467,7 @@ class RecentMessageStore {
         if (entry === undefined) {
             return undefined;
         }
-        if (this.now() - entry.storedAt > this.ttlMs) {
+        if (this.clockNow() - entry.storedAt > this.ttlMs) {
             this.entries.delete(key);
             return undefined;
         }
@@ -448,7 +485,7 @@ class RecentMessageStore {
         this.clear();
     }
     prune() {
-        const now = this.now();
+        const now = this.clockNow();
         for (const [key, entry] of this.entries) {
             if (now - entry.storedAt > this.ttlMs) {
                 this.entries.delete(key);

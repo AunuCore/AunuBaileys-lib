@@ -126,6 +126,13 @@ export class PhotoReactions {
         if (!options || typeof options !== 'object' || typeof options.upload !== 'function' || typeof options.send !== 'function') {
             fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports');
         }
+        // HB-676 addendum 7: the injected sleep is validated like
+        // the upload/send ports — a truthy non-function sleep used
+        // to pass construction and escape the send loop as a raw
+        // "sleep is not a function" TypeError with no code.
+        if (options.sleep !== undefined && typeof options.sleep !== 'function') {
+            fail('photo-reaction-invalid-options', 'PhotoReactions sleep must be a function when supplied');
+        }
         this.options = options;
         this.uploadCache = new BoundedMap({
             maxEntries: MAX_UPLOAD_CACHE_ENTRIES,
@@ -146,6 +153,11 @@ export class PhotoReactions {
         if (this.disposed) {
             fail('photo-reaction-disposed', 'this PhotoReactions instance has been disposed');
         }
+        // HB-869: the {} default only covers undefined — an explicit
+        // null from a JS caller used to reach the opts.count deref
+        // below as a raw TypeError. Normalise it to the same empty
+        // options the default stands for.
+        const options = opts ?? {};
         const target = requireKey(key);
         const list = Array.isArray(stickers) ? stickers : [stickers];
         if (list.length === 0) {
@@ -175,8 +187,8 @@ export class PhotoReactions {
             });
         }
         const capped = distinct;
-        const count = sanitizeCount(opts.count, capped.length);
-        const delayMs = sanitizeDelay(opts.delayMs);
+        const count = sanitizeCount(options.count, capped.length);
+        const delayMs = sanitizeDelay(options.delayMs);
         const sleep = this.options.sleep ?? defaultSleep;
         const prepared = [];
         for (const bytes of capped) {
@@ -185,7 +197,18 @@ export class PhotoReactions {
         let sent = 0;
         for (let index = 0; index < count; index += 1) {
             if (index > 0 && delayMs > 0) {
-                await sleep(delayMs);
+                // HB-676 addendum 7: a sleep port that throws (or
+                // rejects) surfaces as a structured error, wrapped
+                // like the converter/upload port failures (HB-868) —
+                // never the raw host throw.
+                try {
+                    await sleep(delayMs);
+                }
+                catch (error) {
+                    throw new KernelError('service/photo-reaction-sleep-failed', 'the photo-reaction sleep port failed', {
+                        reason: error instanceof Error ? error.message : String(error)
+                    });
+                }
             }
             const sticker = prepared[index % prepared.length];
             await this.options.send(target.chat, { sticker });
@@ -209,12 +232,35 @@ export class PhotoReactions {
             if (this.options.convertToSticker === undefined) {
                 fail('photo-reaction-conversion-unavailable', 'the supplied buffer is not a webp sticker and no converter port is configured: photo/GIF/video conversion is not recorded in this tree and stays deferred');
             }
-            webp = await this.options.convertToSticker(bytes);
+            // HB-868: a converter port rejection used to escape as a
+            // raw Error with no code (the malformed-OUTPUT guard
+            // below was structured, the rejection was not). Wrap it
+            // like buildSticker wraps its upload failure, so callers
+            // can branch on the code.
+            try {
+                webp = await this.options.convertToSticker(bytes);
+            }
+            catch (error) {
+                throw new KernelError('service/sticker-conversion-failed', 'the sticker converter port failed', {
+                    reason: error instanceof Error ? error.message : String(error)
+                });
+            }
             if (!isWebp(webp)) {
                 fail('photo-reaction-conversion-failed', 'the converter port did not return webp bytes');
             }
         }
-        const uploaded = await this.options.upload(webp);
+        // HB-868: same wrap for the upload port — its rejection used
+        // to escape raw while a malformed upload RESULT was already
+        // guarded just below.
+        let uploaded;
+        try {
+            uploaded = await this.options.upload(webp);
+        }
+        catch (error) {
+            throw new KernelError('service/sticker-upload-failed', 'the sticker upload port failed', {
+                reason: error instanceof Error ? error.message : String(error)
+            });
+        }
         if (!uploaded || typeof uploaded !== 'object' || typeof uploaded.url !== 'string') {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input');
         }

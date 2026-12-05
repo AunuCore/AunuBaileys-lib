@@ -73,8 +73,39 @@ export interface SignalStore {
 	 */
 	loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>
 	saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>
+	/**
+	 * Optional enumeration surface (HB-864): ids of every signed
+	 * pre-key currently stored, in storage order. A reseed must
+	 * re-mint each superseded signed pre-key under the new
+	 * identity; without an enumeration the provider can only find
+	 * them by probing every id from 1 to the current one — one
+	 * store read per id in the whole id space ever used, however
+	 * sparse the stored set actually is. A store that omits this
+	 * keeps the probing fallback.
+	 */
+	signedPreKeyIds?(): Promise<number[]>
 	loadSession(address: string): Promise<string | undefined>
 	saveSession(address: string, serialized: string): Promise<void>
+	/**
+	 * Optional enumeration surface (HB-890): addresses of every
+	 * stored 1:1 session record, in storage order. A reseed to a
+	 * DIFFERENT identity invalidates every established session —
+	 * the ratchet's MAC binds both parties' identity keys, so the
+	 * records can never decrypt again — and the provider drops
+	 * them through `removeSession` so the next message rebuilds
+	 * from a fresh bundle instead of failing against a corpse.
+	 * Only meaningful together with `removeSession`; a store that
+	 * omits either keeps its sessions across a reseed.
+	 */
+	sessionAddresses?(): Promise<string[]>
+	/**
+	 * Optional enumeration surface (HB-890): canonical identifiers
+	 * of every pinned peer identity, in storage order. The pins
+	 * are keyed to the identity the reseed replaced, so they are
+	 * dropped together with the sessions (see `sessionAddresses`);
+	 * only meaningful together with `removePeerIdentity`.
+	 */
+	peerIdentityIds?(): Promise<string[]>
 	loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>
 	savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>
 	/**

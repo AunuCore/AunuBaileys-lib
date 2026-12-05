@@ -138,6 +138,11 @@ const encodeOpusFrameLength = (length) => {
     const first = 252 + (length % 4);
     return [first, Math.floor((length - first) / 4)];
 };
+/**
+ * Largest frame-data length the two-byte code-3 length form can
+ * represent: 255 + 4 * 255 (HB-801 add. 1).
+ */
+const MAX_CODE3_FRAME_DATA = 1275;
 /** Largest segment count one page header can carry (the count field is a single byte). */
 const MAX_SEGMENTS_PER_PAGE = 255;
 const buildOggPage = (headerType, granule, serial, sequence, packet) => {
@@ -226,6 +231,15 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
         samples: opusFrameSamples48k(packet[0] >> 3),
         data: packet.subarray(1)
     }));
+    // HB-801 add. 1: a frame longer than the two-byte length form
+    // can represent had its second length byte truncated mod 256
+    // by the packet's Uint8Array construction, so the regrouped
+    // packet's frame boundaries decoded wrong while looking like
+    // a valid stream. Like a non-code-0 stream, such a stream is
+    // returned untouched rather than mis-encoded.
+    if (frames.some((frame) => frame.data.length > MAX_CODE3_FRAME_DATA)) {
+        return input;
+    }
     const pages = [];
     let sequence = 0;
     const headPages = buildOggPage(0x02, 0, serial, sequence, packets[0]);

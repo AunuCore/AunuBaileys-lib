@@ -321,6 +321,21 @@ export class InMemorySignalStore implements SignalStore {
 		setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied, (key) => this.noteEviction('signedPreKey', key))
 	}
 
+	/** HB-864: enumerate the stored signed pre-key ids instead of probing. */
+	async signedPreKeyIds(): Promise<number[]> {
+		return [...this.signedPreKeys.keys()]
+	}
+
+	/** HB-890: enumerate the stored session addresses for a reseed sweep. */
+	async sessionAddresses(): Promise<string[]> {
+		return [...this.sessions.keys()]
+	}
+
+	/** HB-890: enumerate the pinned peer identifiers for a reseed sweep. */
+	async peerIdentityIds(): Promise<string[]> {
+		return [...this.peerIdentities.keys()]
+	}
+
 	async loadPreKeyHighWater(): Promise<number | undefined> {
 		return this.preKeyHighWater
 	}
