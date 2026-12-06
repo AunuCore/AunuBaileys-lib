@@ -6,9 +6,121 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.8.** The design
+**Status: released as `@aunucore/baileys` 3.0.9.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.9
+
+The full post-3.0.8 verified maintenance queue: 69 findings
+across the Signal mirror, message, client, media, group,
+newsletter, business and store surfaces. In the Signal
+engine, the pre-decrypt validation mirror is now unified:
+every required field is validated where it appears —
+duplicate fields are rejected outright, required bytes
+fields must be wire-type 2 and non-empty, key fields must
+pass the existing public-key check (33 bytes, 0x05
+prefix), and required scalar fields must be varints (with
+the pkmsg field 6 required non-zero); the inner pkmsg
+field 4 is now mirror-decoded as well, and two state-based
+pre-checks run before the engine touches a message — a
+pkmsg field 2 naming a session whose base key is ours is
+refused, and a message counter past the stored receiving
+chain plus 2000 is refused. Group key-id mismatches and
+chain jumps over the maximum now classify as
+`signal/no-sender-key` instead of decrypt failures. The
+group-distribution ceiling guard is now complete on all
+three arms: a fresh distribution, a rotation, and a
+same-keyId re-delivery parked within the jump window of
+the maximum iteration are all refused as invalid
+distributions instead of bricking one inbound chain.
+
+On the message path, each tracked send now has a
+per-send timeout (30 seconds by default, configurable
+via `sendTimeoutMs`); address changes are revalidated
+after the lock wait and immediately before the stanza
+leaves; the duplicate guard now covers device-stripped
+address forms on both the send and retry-receipt sides;
+the retry-receipt chain is bounded per peer (1,000
+chains, 500 receipts each, with an overflow event); a
+stale registration id resets the peer before the bundle
+is injected; a base-key collision resets the session at
+the retry cap; a successful group send resets the retry
+count for every member it carried; and restart-durable
+deduplication now consults the persistent message store
+after the in-memory check misses, so a redelivery after
+a restart is deduped instead of struck. The committed
+check and the send-side duplicate guard both read the
+inbound record explicitly now, so an id collision between
+our outbound record and a peer's inbound message can no
+longer hide the inbound side — while a retry receipt for
+a colliding id is still answered with a re-send of our
+message, and the retry-receipt lookup now scans every
+spelling of the peer chat until it finds our outbound
+record. A group send whose credentials cannot be read
+fails early with a structured `messages/no-credentials`
+instead of attempting a sender-key distribution to
+ourselves and dying with a misleading no-session dead
+letter.
+
+On the client, synchronous throws from host ports are
+now wrapped as structured session errors instead of
+escaping raw; the handshake revalidates that the
+transport is still attached after connect and after
+every handshake send; `detachTransport` snapshots its
+unsubscribe list and clears the slots before invoking
+them, so a throwing or missing unsubscribe can no
+longer abort a teardown; a close from a detached
+transport is ignored, so a ghost close can no longer
+kill the live session on the replacement transport.
+The Noise constructors validate their required fields
+up front, the pairing-code alphabet is now WhatsApp's
+Crockford Base32, an orphaned pairing window restores
+from the moment of restore instead of locking failed
+forever, and a second close during `end()` no longer
+emits a duplicate `'close'` event. A low pre-key count
+notification now triggers a mid-connection
+replenishment, and the pairing version memo is cleared
+on closeless handshake failures as well as on drops.
+
+Media downloads gained four resume validations — a 206
+without Content-Range is refused, a 200 restart whose
+total contradicts the known total is refused, a 206
+answering a request without Range is treated as a
+segment, and a same-host downgrade to http is refused —
+plus a wall-clock deadline that ends the bounded-body
+read hang on empty or valueless streams, a re-review of
+already-tried hosts after an auth-refreshing
+force-refresh, and a download cap that follows the
+serving host after a redirect, with the oversize
+verdict charged to the serving host so a roomy host is
+actually tried. View-once downloads resolve the quoted
+message lazily, only when the direct copy is not
+sufficient.
+
+Groups, newsletters, business and the store close the
+queue: newsletter metadata and insight values are
+parsed strictly instead of collapsing into fabricated
+zeros; unparseable group creation times, ephemeral
+durations and encryption keys are omitted instead of
+collapsing to zero; bare reaction and participant
+notifications are skipped; `settingUpdate` no longer
+drops `memberAddMode`; group metadata carries a
+per-key write sequence so a stale bulk result can no
+longer overwrite a fresher single fetch, roster and
+size stay fresh after add/remove notifications, and an
+invalidation or merge now retires the in-flight
+single-fetch ticket so a late fetch can no longer
+resurrect a dropped entry or overwrite a merged one.
+Business catalog calls validate every product field
+(including finite prices) instead of silently
+stringifying or dropping them; `profilePictureUrl`
+validates its jid up front; the single-file auth-state
+factory now forwards `fileLockTimeoutMs` (with a
+future-mtime lock-steal tolerance and a deadline on
+lock acquisition); and `persistWrite` cleans up its
+temp file on every exit path, with a cold-load sweep
+that only removes temps whose writer process is dead.
 
 ## What's new in 3.0.8
 
@@ -283,6 +395,7 @@ pairing-code flows mid-attempt, and a decrypt-failure escalation event
 (`messages.decrypt-failure-escalation`) after repeated failures from
 one peer.
 
+
 ## Consumption (dual package)
 
 The package builds as both ESM and CommonJS, with full type declarations
@@ -299,9 +412,8 @@ const { encodeNode, decodeNode } = require('@aunucore/baileys')
 ```
 
 Per-layer subpaths are also exposed: `@aunucore/baileys/codec`,
-`@aunucore/baileys/transport`, `@aunucore/baileys/session`,
-`@aunucore/baileys/signal`, `@aunucore/baileys/bus`,
-`@aunucore/baileys/diagnostics`, `@aunucore/baileys/migration`.
+`@aunucore/baileys/transport`, `@aunucore/baileys/session`, `@aunucore/baileys/signal`,
+`@aunucore/baileys/bus`, `@aunucore/baileys/diagnostics`, `@aunucore/baileys/migration`.
 
 Dual-package note: because Node can load the ESM and CJS copies in one
 process, this library keeps no module-level singleton state — all state

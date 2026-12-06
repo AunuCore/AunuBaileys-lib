@@ -80,6 +80,15 @@ export interface AuthState {
  * closes the auth state only, never the backend (HB-756).
  */
 export declare const makeAuthStateFromStore: (store: AuthKeyValueStore, options?: AuthStateOptions) => AuthState;
+export interface SingleFileKeyValueStoreOptions {
+    /**
+     * HB-755 add. 3: overall deadline in ms for acquiring the file
+     * lock. When the deadline passes without the lock, the write
+     * rejects with `auth-state/lock-timeout` instead of waiting
+     * forever. Default 60_000.
+     */
+    fileLockTimeoutMs?: number;
+}
 export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private readonly path;
     private cache;
@@ -90,7 +99,9 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private writeCounter;
     private readonly instanceId;
     private closed;
-    constructor(path: string);
+    /** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
+    private readonly fileLockTimeoutMs;
+    constructor(path: string, options?: SingleFileKeyValueStoreOptions);
     private assertOpen;
     /**
      * Stat the backing file: a FileStamp when it exists, null when it
@@ -101,6 +112,16 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private statStamp;
     /** Record the backing file's current stamp; an unstat-able file disables freshness checks instead of failing loads. */
     private refreshStamp;
+    /**
+     * HB-2026-1112-14 add. 3: sweep temp files orphaned by crashed
+     * writes. A temp is removed ONLY when its writer pid is dead
+     * AND its mtime is older than TEMP_STALE_MS — the AND rule can
+     * never delete a live writer's temp (add. 2's indiscriminate
+     * sweep broke a live writer's rename). Best-effort and never
+     * throwing: a missing directory or a failed stat/unlink must not
+     * fail the load that triggered the sweep.
+     */
+    private sweepStaleTemps;
     private loadMap;
     /**
      * Serialized persist-then-commit (HB-626). Each queued write
@@ -128,6 +149,13 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
      * exit path. A lock older than FILE_LOCK_STALE_MS is stolen (see
      * the constant). The retry timer is owned by this awaited
      * operation and always fires before it settles.
+     * HB-755 add. 3: the loop used to have no deadline — a lock
+     * whose mtime sits in the future was never stolen (its age stays
+     * negative forever), so a writer waited forever. A future mtime
+     * beyond FILE_LOCK_FUTURE_TOLERANCE_MS is now stolen like a stale
+     * one, and the wait is bounded by fileLockTimeoutMs: when the
+     * deadline passes the write rejects with `auth-state/lock-timeout`
+     * instead of hanging.
      */
     private acquireFileLock;
     private enqueueWrite;
@@ -138,7 +166,29 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     list(prefix: string): Promise<string[]>;
     dispose(): void;
 }
-export declare const useSingleFileAuthState: (path: string, options?: AuthStateOptions) => AuthState;
+/**
+ * Options for the single-file auth-state factory. Extends the
+ * shared auth-state options with the store option this factory
+ * owns: the file-lock deadline. The other factories build
+ * different store types and do not take this option, and a
+ * host-supplied store (makeAuthStateFromStore) is configured by
+ * its owner directly — only this factory ever builds a
+ * SingleFileKeyValueStore.
+ */
+export interface SingleFileAuthStateOptions extends AuthStateOptions {
+    /**
+     * HB-755 addendum 4: overall deadline in ms for acquiring
+     * the file lock. The store has carried fileLockTimeoutMs
+     * since HB-755 addendum 3, but the factory never forwarded
+     * it, so a host using the recorded-name factory could not
+     * shorten or lengthen the 60 s default wait on a stuck lock
+     * (a CLI that must fail fast, for example). Default 60_000
+     * (the store default); a non-finite or non-positive value
+     * falls back to the default, like a direct construction.
+     */
+    fileLockTimeoutMs?: number;
+}
+export declare const useSingleFileAuthState: (path: string, options?: SingleFileAuthStateOptions) => AuthState;
 /**
  * Minimal SQL client the host injects for the SQL backends. The host
  * adapts its own driver to these two methods; `query` must return rows

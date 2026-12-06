@@ -1245,7 +1245,14 @@ class EngineSignalProvider {
                 // Re-mint each of them under the new identity too, so
                 // the old ids stay usable (the e2e rig asks for id 1
                 // by name after a pairing reseed).
-                if (existingIdentity !== undefined && currentSignedPreKey !== undefined) {
+                // HB-861 add. 1: the re-mint below is only needed when the
+                // identity actually changed — it re-keys the stored signed
+                // pre-keys under the new identity and invalidates the ones
+                // minted under the old one. When the identity is unchanged,
+                // the stored records still verify against it, so re-minting
+                // only strands bundles peers already hold, with no benefit.
+                // Gate the whole step on the identity having changed.
+                if (existingIdentity !== undefined && currentSignedPreKey !== undefined && !sameIdentity) {
                     await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
                 }
                 // HB-890: the identity itself changed, so every 1:1
@@ -1944,6 +1951,66 @@ class EngineSignalProvider {
         const { address } = (0, exports.parsePeerId)(peerId);
         return this.serializeOp(`peer:${address}`, () => this.resetPeerLocked(address));
     }
+    /**
+     * HB-614 addendum 12 / HB-905 introspection — see the
+     * SignalProvider contract. Runs on the peer's serial chain so
+     * the read can never interleave with an in-flight bundle or
+     * decrypt that is rewriting the same record. The record is the
+     * engine's own serialization (the same shape the HB-609
+     * pre-checks read): `_sessions` keyed by base64 base key, each
+     * entry carrying its `registrationId` and an `indexInfo` whose
+     * `closed` is -1 for the open session and whose `used` stamp
+     * orders the archived ones. The open session wins; otherwise
+     * the most recently used one speaks for the peer. Any shape
+     * surprise answers undefined — the callers treat "unknown"
+     * as "no evidence", never as a mismatch.
+     */
+    async peerSessionInfo(peerId) {
+        const { address } = (0, exports.parsePeerId)(peerId);
+        return this.serializeOp(`peer:${address}`, async () => {
+            let serialized;
+            try {
+                serialized = await this.store.loadSession(address);
+            }
+            catch {
+                return undefined;
+            }
+            if (serialized === undefined) {
+                return undefined;
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(serialized);
+            }
+            catch {
+                return undefined;
+            }
+            if (!isRecord(parsed) || !isRecord(parsed['_sessions'])) {
+                return undefined;
+            }
+            let best;
+            for (const [baseKey, session] of Object.entries(parsed['_sessions'])) {
+                if (!isRecord(session)) {
+                    continue;
+                }
+                const registrationId = session['registrationId'];
+                if (typeof registrationId !== 'number' || !Number.isInteger(registrationId) || registrationId < 0) {
+                    continue;
+                }
+                const indexInfo = isRecord(session['indexInfo']) ? session['indexInfo'] : undefined;
+                const open = indexInfo !== undefined && indexInfo['closed'] === -1;
+                const used = indexInfo !== undefined && typeof indexInfo['used'] === 'number' && Number.isFinite(indexInfo['used'])
+                    ? indexInfo['used']
+                    : 0;
+                if (best === undefined ||
+                    (open && !best.open) ||
+                    (open === best.open && used > best.used)) {
+                    best = { registrationId, baseKey, open, used };
+                }
+            }
+            return best === undefined ? undefined : { registrationId: best.registrationId, baseKey: best.baseKey };
+        });
+    }
     async resetPeerLocked(address) {
         // HB-784: the capability check itself derefs the store, and
         // the constructor default only covers `undefined` — a null
@@ -2025,6 +2092,13 @@ class EngineSignalProvider {
             });
         }
         const data = validateCiphertextBody(body, 'decryptFromPeer');
+        // Values the post-mirror pre-checks below need (HB-609
+        // addenda 22 and 25): the pre-key envelope's base key and
+        // the ratchet message's ephemeral key + counter, captured
+        // while the mirror walks the body.
+        let pkBaseKey;
+        let msgEphemeralKey;
+        let msgCounter;
         // Pre-decrypt body validation (HB-609 addendum 11): the
         // engine checks the version byte and protobuf-decodes the
         // body BEFORE any session state is touched, but its raw
@@ -2046,6 +2120,61 @@ class EngineSignalProvider {
             catch {
                 return undefined;
             }
+        };
+        const mirrorViolation = (fields, rules) => {
+            for (const rule of rules) {
+                const occurrences = fields.filter((candidate) => candidate.field === rule.field);
+                if (occurrences.length > 1) {
+                    return `field ${rule.field} is duplicated`;
+                }
+                const occurrence = occurrences[0];
+                if (occurrence === undefined) {
+                    if (rule.required) {
+                        return `field ${rule.field} is missing`;
+                    }
+                    continue;
+                }
+                if (rule.kind === 'key' && !isPublicKey(occurrence.bytes)) {
+                    return `field ${rule.field} is not a 33-byte 0x05-prefixed public key`;
+                }
+                if (rule.kind === 'bytes' && (occurrence.wire !== 2 || occurrence.bytes === undefined || occurrence.bytes.byteLength === 0)) {
+                    return `field ${rule.field} is not a non-empty length-delimited field`;
+                }
+                if (rule.kind === 'varint' && (occurrence.wire !== 0 || occurrence.varint === undefined)) {
+                    return `field ${rule.field} is not a varint field`;
+                }
+                if (rule.kind === 'varint-nonzero' &&
+                    (occurrence.wire !== 0 || occurrence.varint === undefined || occurrence.varint === 0n)) {
+                    return `field ${rule.field} is not a non-zero varint field`;
+                }
+            }
+            return undefined;
+        };
+        // Inner ratchet-message validation (HB-609 addendum 18):
+        // the pre-key envelope's message field carries a whole
+        // ratchet message (version byte, fields, trailing 8-byte
+        // MAC) that the old mirror never decoded at all — inner
+        // garbage, an incompatible inner version, or a missing /
+        // empty inner key or ciphertext field passed straight to
+        // the engine and failed there as a strike.
+        const innerViolation = (messageBytes) => {
+            if (messageBytes.byteLength <= 9) {
+                return 'inner message is too short to carry a field plus its MAC';
+            }
+            const innerVersion = messageBytes[0];
+            if (innerVersion === undefined || (innerVersion >> 4) < 3 || (innerVersion & 0xf) > 3) {
+                return 'inner message carries an incompatible version byte';
+            }
+            const innerFields = walkFields(messageBytes.subarray(1, messageBytes.byteLength - 8));
+            if (innerFields === undefined) {
+                return 'inner message is not a decodable protobuf payload';
+            }
+            return mirrorViolation(innerFields, [
+                { field: 1, kind: 'key', required: true },
+                { field: 2, kind: 'varint', required: false },
+                { field: 3, kind: 'varint', required: false },
+                { field: 4, kind: 'bytes', required: true }
+            ]);
         };
         if (kind === 'pkmsg') {
             // On the pre-key path the engine runs the version
@@ -2077,15 +2206,47 @@ class EngineSignalProvider {
             // the empty-span 1-byte body) instead of this
             // pre-decrypt refusal.
             let fields = walkFields(data.subarray(1));
+            let strictFields = fields !== undefined;
             for (let trim = 1; fields === undefined && trim <= 12 && data.length - trim > 2; trim += 1) {
                 const trimmed = walkFields(data.subarray(1, data.length - trim));
                 if (trimmed !== undefined && trimmed.some((field) => field.field === 4)) {
                     fields = trimmed;
+                    strictFields = false;
                 }
             }
             if (fields === undefined || !fields.some((field) => field.field === 4)) {
                 throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is not a decodable protobuf payload', { peerId });
             }
+            // Full required-field validation on the untrimmed walk
+            // (HB-609 addenda 15-19, 21, 23): the base key and
+            // identity key must be genuine curve public keys, the
+            // signed pre-key id must be present and non-zero, and
+            // no required field may be duplicated. The trimmed
+            // fallback above stays on the legacy criterion — its
+            // tail fields may be cut off by the trim itself
+            // (HB-660 addenda 2/3), so presence is not required
+            // there; the inner message is validated either way.
+            if (strictFields) {
+                const violation = mirrorViolation(fields, [
+                    { field: 1, kind: 'varint', required: false },
+                    { field: 2, kind: 'key', required: true },
+                    { field: 3, kind: 'key', required: true },
+                    { field: 4, kind: 'bytes', required: true },
+                    { field: 5, kind: 'varint', required: false },
+                    { field: 6, kind: 'varint-nonzero', required: true }
+                ]);
+                if (violation !== undefined) {
+                    throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId });
+                }
+            }
+            const messageField = fields.filter((field) => field.field === 4).at(-1);
+            if (messageField?.bytes !== undefined) {
+                const violation = innerViolation(messageField.bytes);
+                if (violation !== undefined) {
+                    throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId });
+                }
+            }
+            pkBaseKey = fields.find((field) => field.field === 2)?.bytes;
         }
         else {
             // On the ratchet path the engine checks the version
@@ -2106,9 +2267,27 @@ class EngineSignalProvider {
             if (!versionCompatible || data.length <= 9) {
                 throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is too short or carries an incompatible version byte', { peerId });
             }
-            if (walkFields(data.subarray(1, data.length - 8)) === undefined) {
+            const msgFields = walkFields(data.subarray(1, data.length - 8));
+            if (msgFields === undefined) {
                 throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ciphertext body is not a decodable protobuf payload', { peerId });
             }
+            // Full required-field validation (HB-609 addenda 15-17,
+            // 19, 24): the ephemeral key must be a genuine curve
+            // public key, the counter must be present exactly once
+            // as a varint, and the ciphertext must be a non-empty
+            // length-delimited field; no required field may be
+            // duplicated.
+            const violation = mirrorViolation(msgFields, [
+                { field: 1, kind: 'key', required: true },
+                { field: 2, kind: 'varint', required: true },
+                { field: 3, kind: 'varint', required: false },
+                { field: 4, kind: 'bytes', required: true }
+            ]);
+            if (violation !== undefined) {
+                throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: ratchet message ${violation}`, { peerId });
+            }
+            msgEphemeralKey = msgFields.find((field) => field.field === 1)?.bytes;
+            msgCounter = msgFields.find((field) => field.field === 2)?.varint;
         }
         await this.ensureIdentity();
         const { name, address } = (0, exports.parsePeerId)(peerId);
@@ -2120,6 +2299,66 @@ class EngineSignalProvider {
         // mutated — broken — copy of the healthy open session. The
         // snapshot lets the non-winning sessions be restored below.
         const sessionSnapshot = kind === 'msg' ? await this.snapshotSession(address) : undefined;
+        // State-aware pre-checks the wire-only mirror cannot make
+        // (HB-609 addenda 22 and 25), run against the stored
+        // session record BEFORE the engine touches it. The record
+        // is the engine's own serialization: `_sessions` keyed by
+        // base key with an `indexInfo.baseKeyType` of 1 for
+        // sessions WE initiated, and per-session `_chains` keyed
+        // by the sender ratchet key with chainType 2 for receiving
+        // chains. Any shape surprise skips the pre-check and the
+        // engine classifies the body as before.
+        const recordForPreCheck = kind === 'msg' ? sessionSnapshot : await this.snapshotSession(address);
+        if (recordForPreCheck !== undefined) {
+            let parsedRecord;
+            try {
+                parsedRecord = JSON.parse(recordForPreCheck);
+            }
+            catch {
+                parsedRecord = undefined;
+            }
+            const sessions = isRecord(parsedRecord) && isRecord(parsedRecord['_sessions']) ? parsedRecord['_sessions'] : undefined;
+            if (sessions !== undefined) {
+                if (kind === 'pkmsg' && pkBaseKey !== undefined) {
+                    // Addendum 25: the engine's session lookup throws
+                    // 'Tried to lookup a session using our basekey'
+                    // when the envelope's base key names a session WE
+                    // initiated. Our base key is public (we send it in
+                    // our own envelopes), so an echo is never a
+                    // legitimate peer message.
+                    const baseKeyId = Buffer.from(pkBaseKey).toString('base64');
+                    const lookedUp = sessions[baseKeyId];
+                    if (isRecord(lookedUp) && isRecord(lookedUp['indexInfo']) && lookedUp['indexInfo']['baseKeyType'] === 1) {
+                        throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: pre-key envelope carries our own base key', { peerId });
+                    }
+                }
+                if (kind === 'msg' && msgEphemeralKey !== undefined && msgCounter !== undefined) {
+                    // Addendum 22: the engine refuses a counter more
+                    // than 2000 past the stored receiving chain
+                    // BEFORE the MAC check ('Over 2000 messages into
+                    // the future!'), and a fresh chain starts at
+                    // counter -1 — mirror both bounds here so the
+                    // refusal is a validation outcome, not a strike.
+                    const ephemeralId = Buffer.from(msgEphemeralKey).toString('base64');
+                    let matchedCounter;
+                    for (const session of Object.values(sessions)) {
+                        if (!isRecord(session) || !isRecord(session['_chains']))
+                            continue;
+                        const chain = session['_chains'][ephemeralId];
+                        if (isRecord(chain) && chain['chainType'] === 2 && isRecord(chain['chainKey'])) {
+                            const counter = chain['chainKey']['counter'];
+                            if (typeof counter === 'number' && Number.isInteger(counter)) {
+                                matchedCounter = counter;
+                            }
+                        }
+                    }
+                    const chainCounter = matchedCounter ?? -1;
+                    if (msgCounter - BigInt(chainCounter) > 2000n) {
+                        throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter is more than 2000 messages ahead of the stored chain', { peerId });
+                    }
+                }
+            }
+        }
         let plaintext;
         let winnerKey;
         // One-time pre-key removals that fail after a successful pkmsg
@@ -2215,7 +2454,24 @@ class EngineSignalProvider {
             this.storage.discardPendingPeerIdentity(address);
             if (err instanceof errors_js_1.SignalError)
                 throw err;
-            throw new errors_js_1.SignalError('decrypt-failed', `failed to decrypt message from peer: ${describe(err)}`, { peerId });
+            // Engine rejections that are really pre-decrypt
+            // validation outcomes (HB-609 addenda 22 and 25): a
+            // ratchet counter more than the engine's 2000-message
+            // window ahead of the stored chain is decided by the
+            // counter value alone, before the MAC is checked; and
+            // a pre-key envelope carrying OUR OWN base key makes
+            // the engine's session lookup throw before any
+            // cryptography — our base key is public (we send it in
+            // our own envelopes), so echoing it back is never a
+            // legitimate peer message. Neither says the stored
+            // session is broken, so neither may land as a
+            // 'decrypt-failed' escalation strike.
+            const engineMessage = describe(err);
+            if (engineMessage.includes('Over 2000 messages into the future') ||
+                engineMessage.includes('Tried to lookup a session using our basekey')) {
+                throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: ciphertext rejected before decryption: ${engineMessage}`, { peerId });
+            }
+            throw new errors_js_1.SignalError('decrypt-failed', `failed to decrypt message from peer: ${engineMessage}`, { peerId });
         }
         if (sessionSnapshot !== undefined) {
             await this.restoreNonWinningSessions(address, sessionSnapshot, winnerKey);
@@ -2593,6 +2849,22 @@ class EngineSignalProvider {
                         iteration: state.iteration
                     });
                 }
+                // HB-751 addendum 4: the rotation arm (below) and the
+                // fresh arm refuse a chain parked within one
+                // chain-jump window of the iteration ceiling, but a
+                // RE-DELIVERY had no such guard — a re-delivery
+                // jumping the stored chain to MAX - 1 was accepted,
+                // and one decrypt then walked it to MAX, locking
+                // the (group, sender) chain (the next decrypt would
+                // persist MAX + 1, which the state loader refuses,
+                // and the genuine re-distribution is stale). A chain
+                // that close to the ceiling can never advance
+                // usefully, so it is refused here — before the jump
+                // cap and the chain-key consistency check, which
+                // would otherwise accept a well-formed park.
+                if (state.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
+                    throw new errors_js_1.SignalError('invalid-distribution', 'group distribution re-delivery iteration is too close to the maximum chain iteration', { groupId: group, senderId, iteration: state.iteration });
+                }
                 // Same chain, iteration at or ahead: a re-delivery. Its
                 // (iteration, chainKey) pair must be CONSISTENT with the
                 // stored chain (HB-517 addendum 1 facet B, addendum 2,
@@ -2659,6 +2931,21 @@ class EngineSignalProvider {
                     throw new errors_js_1.SignalError('invalid-distribution', 'group distribution rotation iteration is too close to the maximum chain iteration', { groupId: group, senderId, iteration: state.iteration });
                 }
                 await this.noteRetiredSenderKeyId(stateKey, existing.keyId);
+            }
+        }
+        else {
+            // HB-751 addendum 3: the rotation arm above refuses a chain
+            // parked within one chain-jump window of the iteration
+            // ceiling, but a FRESH distribution had no such guard — a
+            // chain parked that close to the ceiling can never advance
+            // usefully (its remaining decrypts walk it to MAX, and the
+            // next one would persist MAX + 1, which the state loader
+            // refuses), so accepting it bricks the (group, sender)
+            // chain exactly like the rotation case. Legitimate senders
+            // always start a fresh chain at iteration 0, so a fresh
+            // distribution in this window has no legitimate origin.
+            if (state.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
+                throw new errors_js_1.SignalError('invalid-distribution', 'group distribution fresh iteration is too close to the maximum chain iteration', { groupId: group, senderId, iteration: state.iteration });
             }
         }
         // Same HB-702 wrapping as the load above: a failing persist
@@ -2903,7 +3190,14 @@ class EngineSignalProvider {
         // making the genuine message unretryable.
         const state = copySenderKeyState(loaded);
         if (envelope.keyId !== state.keyId) {
-            throw new errors_js_1.SignalError('decrypt-failed', 'group ciphertext was made under a different sender key than the stored one', {
+            // A ciphertext under a sender key we have not learned
+            // yet (rotation raced ahead of the distribution
+            // message) is a pre-decrypt validation outcome
+            // (HB-609 addendum 20): the sender-key state we hold
+            // is simply not the one this was made under, which
+            // says nothing about the peer's 1:1 session health —
+            // the same class as having no sender-key state at all.
+            throw new errors_js_1.SignalError('no-sender-key', 'group ciphertext was made under a different sender key than the stored one', {
                 groupId: group,
                 senderId
             });
@@ -2935,7 +3229,13 @@ class EngineSignalProvider {
             }
             else {
                 if (envelope.iteration - state.iteration > MAX_CHAIN_JUMP) {
-                    throw new errors_js_1.SignalError('decrypt-failed', 'group ciphertext iteration is too far ahead of the stored chain', {
+                    // Same classification as the key-id mismatch
+                    // above (HB-609 addendum 20): a chain jump past
+                    // the cap means the sender-key chain we hold is
+                    // not the one this ciphertext belongs to yet —
+                    // a pre-decrypt validation outcome, not evidence
+                    // the peer's 1:1 session is broken.
+                    throw new errors_js_1.SignalError('no-sender-key', 'group ciphertext iteration is too far ahead of the stored chain', {
                         groupId: group,
                         senderId,
                         iteration: envelope.iteration

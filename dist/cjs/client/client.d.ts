@@ -133,6 +133,8 @@ export interface ClientOptions {
     connectTimeoutMs?: number;
     /** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value; default 10000. */
     credsLoadTimeoutMs?: number;
+    /** Bound on one tracked send's confirmed write (HB-891 addendum 1): a transport `sendTracked` promise that never settles otherwise parks the serialized tracked-send chain — and with it every later tracked send in every chat — until the transport closes. On expiry the send fails with 'session/send-timeout' and the session is poisoned exactly like a failed handoff (the frame was encrypted, so its Noise nonce is spent), letting the close path re-handshake and the chain move on. Sanitized to a positive finite value; default 30000. */
+    sendTimeoutMs?: number;
     /** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
     keepAliveIntervalMs?: number;
     /**

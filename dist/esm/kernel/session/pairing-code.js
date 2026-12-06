@@ -16,7 +16,7 @@ import { generateX25519KeyPair } from './crypto.js';
 export const PAIRING_REF_TTL_MS = 180_000;
 /** Recorded fact: validation keeps a 30 s grace window past the TTL. */
 export const PAIRING_REF_GRACE_MS = 30_000;
-/** Recorded fact: a custom pairing code is exactly 8 alphanumeric characters. */
+/** Recorded fact: a pairing code is exactly 8 characters from the pairing alphabet below. */
 export const PAIRING_CODE_LENGTH = 8;
 /** Recorded fact: the companion-finish handler tries at most 3 times per pending pairing. */
 export const MAX_COMPANION_FINISH_ATTEMPTS = 3;
@@ -34,7 +34,15 @@ export const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000;
  */
 export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000;
 const MAX_PAIRING_REF_BYTES = 4096;
-const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+/**
+ * The pairing-code alphabet the server decodes (HB-906): Crockford
+ * Base32 — digits 1–9 and the uppercase letters except I, O and U.
+ * The earlier 36-symbol A–Z0–9 alphabet minted codes the server
+ * cannot decode (~61% of generated codes carried at least one of
+ * 0/I/O/U), and custom-code validation accepted the same symbols.
+ * Digits 1–9 and the letter L ARE valid members.
+ */
+const CODE_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTVWXYZ';
 /** Node's timer ceiling: a delay above this overflows setTimeout to ~1 ms (the HB-547 family). */
 const MAX_TIMER_MS = 2_147_483_647;
 /** Clamp a host-supplied pairing timeout into the recorded 30–180 s range; non-finite input degrades to the default. */
@@ -89,21 +97,33 @@ export const normalizePairingPhone = (input) => {
     }
     return digits;
 };
-/** Recorded fact: a caller-supplied custom code is exactly 8 alphanumeric characters. */
+/**
+ * A caller-supplied custom code is exactly 8 characters from the
+ * pairing alphabet (HB-906). Membership is checked case-folded —
+ * Crockford decoding is case-insensitive, so a lowercase spelling
+ * of an alphabet letter is the same symbol — and the caller's
+ * spelling is returned unchanged; the excluded symbols (0, I, O,
+ * U, in either case) are refused, because the server cannot
+ * decode them.
+ */
 export const validatePairingCustomCode = (input) => {
-    if (typeof input !== 'string' || !/^[A-Za-z0-9]{8}$/.test(input)) {
-        throw new SessionError('bad-pairing-code', 'a custom pairing code must be exactly 8 alphanumeric characters');
+    if (typeof input !== 'string' ||
+        input.length !== PAIRING_CODE_LENGTH ||
+        ![...input].every((ch) => CODE_ALPHABET.includes(ch.toUpperCase()))) {
+        throw new SessionError('bad-pairing-code', 'a custom pairing code must be exactly 8 characters from the pairing alphabet (123456789ABCDEFGHJKLMNPQRSTVWXYZ)');
     }
     return input;
 };
 /** Mint a code satisfying the same recorded shape as a validated custom code. */
 export const generatePairingCode = () => {
+    // Rejection sampling: the largest multiple of the alphabet size
+    // that fits in a byte (256 for the 32-symbol alphabet) keeps the
+    // mapping from accepted bytes onto the alphabet uniform.
+    const limit = 256 - (256 % CODE_ALPHABET.length);
     let code = '';
     while (code.length < PAIRING_CODE_LENGTH) {
         const byte = randomBytes(1)[0];
-        // Rejection sampling: 216 is the largest multiple of the alphabet
-        // size below 256, so accepted bytes map onto the alphabet evenly.
-        if (byte < 216) {
+        if (byte < limit) {
             code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
         }
     }

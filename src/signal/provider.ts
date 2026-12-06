@@ -89,6 +89,18 @@ export interface SignalProvider {
 	 * `signal/reset-unsupported`.
 	 */
 	resetPeer(peerId: string): Promise<void>
+	/**
+	 * Read-only introspection of the stored 1:1 session for a peer
+	 * (HB-614 addendum 12 / HB-905): the registration id the stored
+	 * session was established under and the session's base key (the
+	 * record's own key, base64) — the two facts the retry-receipt
+	 * recovery checks compare against what a receipt carries and
+	 * against earlier snapshots. Answers undefined when no session
+	 * is stored, when the record cannot be read, or when its shape
+	 * carries neither fact; it never throws for a missing or
+	 * malformed record and never mutates state.
+	 */
+	peerSessionInfo(peerId: string): Promise<{ registrationId: number; baseKey: string } | undefined>
 	encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{ kind: CiphertextKind; body: Uint8Array }>
 	decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>
 	createGroupSession(groupId: string): Promise<{ distributionMessage: Uint8Array; keyId: number }>
@@ -139,6 +151,10 @@ export class UnconnectedSignalProvider implements SignalProvider {
 
 	async resetPeer(): Promise<void> {
 		return this.fail('resetPeer')
+	}
+
+	async peerSessionInfo(): Promise<{ registrationId: number; baseKey: string } | undefined> {
+		return this.fail('peerSessionInfo')
 	}
 
 	async encryptForPeer(): Promise<{ kind: CiphertextKind; body: Uint8Array }> {

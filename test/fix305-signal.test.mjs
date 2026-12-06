@@ -300,8 +300,15 @@ test('HB-751: a distribution at iteration MAX_KEY_ID is rejected instead of bric
 		() => receiver.processGroupDistribution(GROUP, A_ID, encodeDistribution({ ...ownState, iteration: MAX_KEY_ID })),
 		hasCode('signal/invalid-distribution')
 	)
-	// Control: one below the ceiling is a usable chain head.
-	await receiver.processGroupDistribution(GROUP, A_ID, encodeDistribution({ ...ownState, iteration: MAX_KEY_ID - 1 }))
+	// Control: one below the ceiling used to be accepted as a usable
+	// chain head — HB-751 addendum 3 proved it is not (a chain parked
+	// there bricks every legitimate message, and the genuine
+	// re-distribution is stale), so the fresh arm now refuses the
+	// same ceiling window the rotation arm refuses.
+	await assert.rejects(
+		() => receiver.processGroupDistribution(GROUP, A_ID, encodeDistribution({ ...ownState, iteration: MAX_KEY_ID - 1 })),
+		hasCode('signal/invalid-distribution')
+	)
 	assert.ok(dist.keyId)
 })
 

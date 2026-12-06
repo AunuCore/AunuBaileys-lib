@@ -24,7 +24,8 @@ import { PairingCodeManager, hasProvisionalPairingMarkers, sanitizePairingCodeTi
 import { ReconnectTimer } from '../kernel/transport/transport.js';
 import { WsTransport } from '../kernel/transport/ws-transport.js';
 import { EngineSignalProvider } from '../signal/index.js';
-import { requireIqResult } from '../services/iq.js';
+import { attrOf, requireIqResult } from '../services/iq.js';
+import { lowPreKeyCountFromNotification } from '../services/notifications.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { composeClientPayload } from './payload.js';
 import { BUNDLED_WA_VERSION, createConnectVersionResolver } from './wa-version.js';
@@ -80,6 +81,8 @@ const DEFAULT_QUERY_TIMEOUT_MS = 10_000;
 const MAX_QUERY_TIMEOUT_MS = 120_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
 const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000;
+/** Default bound on one tracked send's confirmed write (HB-891 addendum 1); see the ClientOptions field. */
+const DEFAULT_SEND_TIMEOUT_MS = 30_000;
 const EARLY_FRAME_LIMIT = 64;
 /** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
 const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024;
@@ -214,6 +217,7 @@ class ClientFacade {
     connectTimeoutMs;
     partialFrameTimeoutMs;
     credsLoadTimeoutMs;
+    sendTimeoutMs;
     keepAliveIntervalMs;
     signedPreKeyRotationMs;
     prewarmDelayMs;
@@ -364,6 +368,7 @@ class ClientFacade {
         this.connectTimeoutMs = sanitizePositiveMs(options.connectTimeoutMs);
         this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs);
         this.credsLoadTimeoutMs = sanitizePositiveMs(options.credsLoadTimeoutMs) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS;
+        this.sendTimeoutMs = sanitizePositiveMs(options.sendTimeoutMs) ?? DEFAULT_SEND_TIMEOUT_MS;
         this.keepAliveIntervalMs = sanitizeKeepAliveMs(options.keepAliveIntervalMs);
         this.signedPreKeyRotationMs = sanitizeRotationMs(options.signedPreKeyRotationMs);
         this.prewarmDelayMs = sanitizePrewarmDelayMs(options.prewarmDelayMs);
@@ -405,6 +410,22 @@ class ClientFacade {
         // feed it; every other stanza passes through untouched.
         this.onNode('notification', (node) => {
             this.pairingCodeManager.handleLinkCodeNotification(node);
+            // HB-904: the server reports a low pre-key count mid-connection
+            // on this same route. NotificationsService is never constructed
+            // in-tree, so its onPreKeyCountLow callback has no consumer —
+            // read the count with the shared helper here and top the pool
+            // up directly. The pass is deduplicated with onRegistered's
+            // (ensurePreKeyUpload) and only runs while the session is open;
+            // a notification arriving before the session opens cannot
+            // upload anything yet, and onRegistered covers that window.
+            if (this.isOpen && lowPreKeyCountFromNotification(node, attrOf(node, 'from') ?? '') !== undefined) {
+                void this.ensurePreKeyUpload().catch(() => {
+                    // ensurePreKeyUpload reports failures on the
+                    // 'prekeys.upload' event and never throws by design;
+                    // this catch is the no-orphan guarantee should that
+                    // contract ever break.
+                });
+            }
         });
         this.onNode('link_code_companion_reg', (node) => {
             this.pairingCodeManager.handleLinkCodeNotification(node);
@@ -585,18 +606,55 @@ class ClientFacade {
         // settlement (close path / end()), whichever lands first:
         // a write that never settles on a dead transport must not
         // park the serialization chain past the reconnect.
+        //
+        // The write is also raced against a per-dispatch deadline
+        // (HB-891 addendum 1): the settledSignal only fires on
+        // close/end, so a transport whose sendTracked promise never
+        // settles AND never closes parked the chain — and every
+        // tracked send queued behind it, in every chat — for the
+        // life of the process. On expiry the send fails with
+        // 'session/send-timeout' and the session is poisoned like
+        // any failed handoff (the frame was encrypted above, so
+        // its Noise nonce is spent and no later frame on this
+        // cipher can be trusted to arrive in order); the poison's
+        // failure close runs the re-handshake recovery and the
+        // chain advances to the next send. The timer is local to
+        // this dispatch and always cleared when the race settles.
         let trackedFailed = false;
         let trackedError;
-        await Promise.race([
-            tracked.then(() => undefined, (err) => {
-                trackedFailed = true;
-                trackedError = err;
-            }),
-            controls.settledSignal
-        ]);
+        let timedOut = false;
+        let timeoutTimer;
+        const timeoutSignal = new Promise((resolve) => {
+            timeoutTimer = setTimeout(() => {
+                timedOut = true;
+                resolve();
+            }, this.sendTimeoutMs);
+        });
+        try {
+            await Promise.race([
+                tracked.then(() => undefined, (err) => {
+                    trackedFailed = true;
+                    trackedError = err;
+                }),
+                controls.settledSignal,
+                timeoutSignal
+            ]);
+        }
+        finally {
+            if (timeoutTimer !== undefined) {
+                clearTimeout(timeoutTimer);
+            }
+        }
         if (controls.isSettled()) {
             // Settled from outside while the write was in flight:
             // the caller already has its answer.
+            return;
+        }
+        if (timedOut) {
+            controls.reject(new SessionError('send-timeout', `the tracked send did not settle within ${this.sendTimeoutMs}ms`, {
+                timeoutMs: this.sendTimeoutMs
+            }));
+            this.poisonAfterFailedSend(transport);
             return;
         }
         if (trackedFailed) {
@@ -1064,7 +1122,7 @@ class ClientFacade {
     async rotateSignedPreKey() {
         await this.runPreKeyPass(async () => {
             try {
-                const bundle = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }), 'ownPreKeyBundle');
+                const bundle = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }), 'ownPreKeyBundle');
                 if (this.isOpen) {
                     await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
                     this.unpublishedSignedRotation = false;
@@ -1110,10 +1168,15 @@ class ClientFacade {
      * replenishment and no rotation could ever run again (not
      * even after end()). The bound fails the pass with a
      * structured error; the failure surfaces on the
-     * 'prekeys.upload' event like every other pass failure.
+     * 'prekeys.upload' event like every other pass failure. The
+     * call is passed as a thunk and invoked through hostCall
+     * (HB-895 add. 1): evaluated as a bare argument, a provider
+     * whose method throws SYNCHRONOUSLY escaped the race and the
+     * pass reported the failure with code 'unknown' instead of a
+     * structured code.
      */
-    async boundPreKeyCall(promise, operation) {
-        return this.raceWithBound(promise, this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-call-timeout', `the signal provider did not answer "${operation}" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`, { operation }));
+    async boundPreKeyCall(call, operation) {
+        return this.raceWithBound(this.hostCall(call, 'prekey-bundle-failed', `the signal provider call "${operation}" failed`), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-call-timeout', `the signal provider did not answer "${operation}" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`, { operation }));
     }
     /** The upload half of a pre-key pass, bounded the same way (HB-846): its provider reads ride the same chain. */
     async boundPreKeyUpload(promise) {
@@ -1149,7 +1212,7 @@ class ClientFacade {
         try {
             // Pass one mints no one-time keys: it only guarantees a local
             // signed pre-key exists and reports whether it changed.
-            const initial = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'ownPreKeyBundle');
+            const initial = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'ownPreKeyBundle');
             const serverCount = await this.queryServerPreKeyCount();
             if (serverCount !== undefined &&
                 serverCount >= PREKEY_SUFFICIENT_COUNT &&
@@ -1158,7 +1221,7 @@ class ClientFacade {
                 this.events.emit('prekeys.upload', { status: 'sufficient', serverCount });
                 return;
             }
-            const bundle = await this.boundPreKeyCall(this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT }), 'ownPreKeyBundle');
+            const bundle = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT }), 'ownPreKeyBundle');
             await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
             this.unpublishedSignedRotation = false;
             this.events.emit('prekeys.upload', {
@@ -1380,7 +1443,7 @@ class ClientFacade {
             this.earlyFramesBytes = 0;
             this.transportOffs = [
                 transport.onData((data) => this.onTransportData(data)),
-                transport.onClose((info) => this.onTransportClosed(info)),
+                transport.onClose((info) => this.onTransportClosed(transport, info)),
                 transport.onError(() => {
                     // Transport errors surface through the close path and the
                     // connect() rejection; no separate public channel exists.
@@ -1389,8 +1452,11 @@ class ClientFacade {
             // A host transport whose connect() never settles must not
             // park connect() forever (HB-771): the default transport
             // bounds itself, but an injected factory's transport is
-            // raced against the same connect budget here.
-            await this.raceWithBound(transport.connect(), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new TransportError('connect-timeout', `the transport did not connect within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+            // raced against the same connect budget here. The call
+            // itself goes through hostCall (HB-895 add. 1): evaluated
+            // as a bare race argument, a synchronous throw from the
+            // transport escaped before the race was even constructed.
+            await this.raceWithBound(this.hostCall(() => transport.connect(), 'connect-failed', 'the transport failed to connect'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new TransportError('connect-timeout', `the transport did not connect within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
             if (this.ended) {
                 // end() ran while the transport was still connecting: it
                 // already closed and disposed this transport, so the
@@ -1399,6 +1465,15 @@ class ClientFacade {
                 // waiter (and its timer) that end() can no longer reach.
                 throw new SessionError('client-closed', 'the client was closed while the transport was connecting');
             }
+            // HB-898 add. 1: a close that landed while connect() was
+            // in flight already ran onTransportClosed, which detached
+            // this transport and — the session never having opened —
+            // recorded nothing else. Without this re-check the
+            // attempt would announce 'transport-open' and start the
+            // handshake on a dead transport, tripping over it only
+            // at the first send (or parking until the handshake
+            // timeout when send() no-ops on a closed transport).
+            this.assertTransportAttached(transport);
             if (this.machine.state === 'connecting') {
                 this.transition('transport-open');
             }
@@ -1567,7 +1642,7 @@ class ClientFacade {
             this.credsLoaded = true;
             return;
         }
-        const stored = await this.withStoreTimeout('load', this.credsStore.load());
+        const stored = await this.withStoreTimeout('load', () => this.credsStore.load());
         if (stored) {
             // Store output passes the same single normalization point as
             // every other creds source (invariant B): a corrupt load is a
@@ -1617,10 +1692,11 @@ class ClientFacade {
      */
     async restorePairingWindow() {
         const store = this.credsStore;
-        if (typeof store.loadPairingWindow !== 'function') {
+        const loadPairingWindow = store.loadPairingWindow;
+        if (typeof loadPairingWindow !== 'function') {
             return;
         }
-        const snapshot = await this.withStoreTimeout('loadPairingWindow', store.loadPairingWindow());
+        const snapshot = await this.withStoreTimeout('loadPairingWindow', () => loadPairingWindow.call(store));
         if (snapshot) {
             this.machine.restoreAttemptWindow(snapshot);
         }
@@ -1631,15 +1707,20 @@ class ClientFacade {
      * races through its saveCredsBounded (the manager is wired with
      * saveTimeoutMs = credsLoadTimeoutMs). A host store that never
      * settles must fail the save with a structured error instead of
-     * parking its caller forever. The timer is owned here and always
-     * cleared; the losing store promise keeps the race's handlers, so
-     * a late settlement can never surface as an orphan rejection.
+     * parking its caller forever. The save is invoked through
+     * hostCall (HB-895): evaluated as a bare race argument, a store
+     * whose save() throws SYNCHRONOUSLY escaped the race entirely —
+     * on the unpersisted-registration branch of doConnect that raw
+     * error reached connect() with no code. The timer is owned here
+     * and always cleared; the losing store promise keeps the race's
+     * handlers, so a late settlement can never surface as an orphan
+     * rejection.
      */
     async saveCredsBounded(creds) {
         let timer;
         try {
             await Promise.race([
-                this.credsStore.save(snapshotCredentials(creds)),
+                this.hostCall(() => this.credsStore.save(snapshotCredentials(creds)), 'creds-save-failed', 'the credential store failed to save'),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
                         reject(new SessionError('creds-save-timeout', `the credential store did not answer "save" within ${this.credsLoadTimeoutMs}ms`, { operation: 'save', timeoutMs: this.credsLoadTimeoutMs }));
@@ -1652,6 +1733,52 @@ class ClientFacade {
             if (timer !== undefined) {
                 clearTimeout(timer);
             }
+        }
+    }
+    /**
+     * Invoke one host-port call so a SYNCHRONOUS throw cannot
+     * escape (HB-895 + add. 1): the call runs inside this method,
+     * so a sync throw is caught here and rethrown as the site's
+     * SessionError instead of bypassing every bound the caller
+     * built for it — the ports' methods used to be evaluated as
+     * race ARGUMENTS, so a sync throw left connect() holding a
+     * raw error with no `code` before the race even existed.
+     * Only the synchronous throw is wrapped: a promise the port
+     * returns is adopted untouched, so an ASYNC rejection keeps
+     * the port's own error and message exactly as before this
+     * helper existed (the HB-532 / HB-558 / HB-797 pins), and a
+     * structured KernelError — thrown or rejected — is never
+     * re-labelled either.
+     */
+    async hostCall(call, code, what) {
+        let pending;
+        try {
+            pending = call();
+        }
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            throw new SessionError(code, `${what}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return pending;
+    }
+    /**
+     * Re-validate that the attempt's transport is still the attached
+     * one (HB-898 + add. 1): a transport close can land at any await
+     * gap — or synchronously inside connect()/send() itself — and
+     * run onTransportClosed, which detaches the transport. A
+     * mid-handshake close cannot tell itself apart from a
+     * post-handshake one (the session never opened), so the close
+     * path transitions nothing and schedules nothing; the connect
+     * path must notice the detachment itself at each step, or it
+     * would resurrect a cipher over the dead transport and report
+     * a zombie-open session (HB-898 facet A), or park in
+     * waitForFrame for a hello that can never arrive (facet B).
+     */
+    assertTransportAttached(transport) {
+        if (this.transport !== transport) {
+            throw new SessionError('transport-closed', 'the transport closed during the connection attempt');
         }
     }
     /**
@@ -1686,7 +1813,11 @@ class ClientFacade {
      * wedged network store) must fail the connect attempt with a
      * structured error — feeding the ordinary attempt-budget path —
      * instead of parking connect() forever with no event, no
-     * rejection and no reconnect. The timer is owned here and always
+     * rejection and no reconnect. The read is passed as a thunk and
+     * invoked through hostCall (HB-895): evaluated as a bare race
+     * argument, a store method that throws SYNCHRONOUSLY escaped
+     * before the race was even constructed and left connect() with
+     * a raw, code-less error. The timer is owned here and always
      * cleared; the losing store promise keeps the race's handlers, so
      * a late settlement can never surface as an orphan rejection.
      */
@@ -1694,7 +1825,7 @@ class ClientFacade {
         let timer;
         try {
             return await Promise.race([
-                read,
+                this.hostCall(read, 'creds-load-failed', `the credential store failed to answer "${operation}"`),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
                         reject(new SessionError('creds-load-timeout', `the credential store did not answer "${operation}" within ${this.credsLoadTimeoutMs}ms`, { operation, timeoutMs: this.credsLoadTimeoutMs }));
@@ -1861,8 +1992,11 @@ class ClientFacade {
             // An injected provider whose bundle never settles is raced
             // against the connect budget (HB-767): the default provider
             // bounds itself, an injected one must not park connect()
-            // forever before the first flight is even sent.
-            const bundle = await this.raceWithBound(this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+            // forever before the first flight is even sent. The call
+            // goes through hostCall (HB-895 add. 1): evaluated as a
+            // bare race argument, a provider that throws SYNCHRONOUSLY
+            // escaped before the race was even constructed.
+            const bundle = await this.raceWithBound(this.hostCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
             registration = {
                 signedPreKey: {
                     keyId: bundle.signedPreKey.keyId,
@@ -1884,14 +2018,20 @@ class ClientFacade {
             ...(this.certRootSerial !== undefined ? { certRootSerial: this.certRootSerial } : {}),
             ...(this.certNowSeconds !== undefined ? { certNowSeconds: this.certNowSeconds } : {})
         });
+        // HB-898 add. 1: the awaits above (version resolution, the
+        // bundle race) are close windows too — a drop that landed in
+        // one of them detached the transport before the first flight
+        // was even built, and the sends below must not be attempted
+        // on it.
+        this.assertTransportAttached(transport);
         const hello = initiator.clientHello();
         const firstFlight = new Uint8Array(intro.length + 3 + hello.length);
         firstFlight.set(intro, 0);
         firstFlight.set(frameMessage(hello), intro.length);
-        transport.send(firstFlight);
+        this.sendHandshakeFrame(transport, firstFlight);
         const serverHello = await this.waitForFrame();
         const finish = initiator.acceptServerHello(serverHello);
-        transport.send(frameMessage(finish));
+        this.sendHandshakeFrame(transport, frameMessage(finish));
         this.cipher = initiator.transport();
         // Frames that arrived in the same chunk as the server hello are
         // transport frames now that the cipher exists.
@@ -1921,6 +2061,30 @@ class ClientFacade {
         if (earlyFailed || this.failureClose) {
             throw new SessionError('handshake-frame-failed', 'an encrypted frame received during the handshake could not be processed');
         }
+    }
+    /**
+     * Send one handshake flight with structured failure and a
+     * liveness re-check (HB-895 add. 2 + HB-898): unlike the race
+     * sites, send() here was never raced at all, so a synchronous
+     * throw from a host transport escaped runHandshake as a raw
+     * error with no `code` — the default transport throws
+     * TransportError, a hand-rolled one may throw anything. And a
+     * close the transport reports synchronously from inside send()
+     * (a legal close style) runs onTransportClosed mid-flight:
+     * the attachment assert after the send is what stops the
+     * handshake from carrying on over the detached transport.
+     */
+    sendHandshakeFrame(transport, frame) {
+        try {
+            transport.send(frame);
+        }
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            throw new SessionError('handshake-send-failed', `the transport threw while sending a handshake frame: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        this.assertTransportAttached(transport);
     }
     waitForFrame() {
         if (this.ended) {
@@ -2143,7 +2307,26 @@ class ClientFacade {
             }
         }
     }
-    onTransportClosed(info) {
+    onTransportClosed(transport, info) {
+        // HB-899 addendum 1: a close from a transport that is not the
+        // one currently attached is a ghost — its handler survived a
+        // detach whose unsubscribe was missing (a host transport that
+        // forgot to return one, HB-899) or a dispose that did not
+        // clear it. Running the close path for it would tear down
+        // the LIVE session built on the replacement transport:
+        // isOpen, cipher, the live transport itself, and the
+        // machine state. Only the attached transport may drive
+        // this path; a ghost close changes nothing — not even the
+        // version memo, which belongs to the live session (HB-721
+        // add. 1 + add. 2 clear it on a drop of the CURRENT
+        // transport). The same stale-event guard one level down,
+        // in WsTransport, is HB-571. This relies on the fresh
+        // transport per attempt the client already assumes (a
+        // released transport is never reused — see the dispose
+        // note below), so identity is the generation.
+        if (transport !== this.transport) {
+            return;
+        }
         const wasOpen = this.isOpen;
         // HB-721 add. 1 + add. 2: ANY transport drop clears the
         // version memo. A registered session's reconnect must
@@ -2189,11 +2372,25 @@ class ClientFacade {
             }
         }
         this.rejectFrameWaiter(new SessionError('transport-closed', 'the transport closed during the handshake'));
-        this.events.emit('close', {
-            unexpected,
-            ...(info.code !== undefined ? { code: info.code } : {}),
-            ...(info.reason !== undefined ? { reason: info.reason } : {})
-        });
+        // HB-525 add. 2: a close that lands after end() began belongs
+        // to the shutdown, and performEnd emits its own single clean
+        // 'close' when it finishes. Emitting here too would report
+        // the host's own clean end() twice — the first time as
+        // `unexpected: true`, an alarm over a drop the host itself
+        // requested, delivered before end() even resolves.
+        // Everything else in this path still runs (the memo clear
+        // above, the detach and dispose, the frame-waiter and
+        // pending-send settlement below): only the duplicate
+        // announcement is suppressed. The recovery gate further
+        // down already keys on `ended` (add. 1); the emit now does
+        // too.
+        if (!this.ended) {
+            this.events.emit('close', {
+                unexpected,
+                ...(info.code !== undefined ? { code: info.code } : {}),
+                ...(info.reason !== undefined ? { reason: info.reason } : {})
+            });
+        }
         // A tracked send can never complete once its transport is gone,
         // expected close or not: settle every one of them here (HB-526).
         this.rejectAllPendingSends(new SessionError('transport-closed', 'the transport closed with tracked sends still pending'));
@@ -2247,6 +2444,16 @@ class ClientFacade {
     cleanupFailedAttempt() {
         this.isOpen = false;
         this.cipher = undefined;
+        // HB-721 add. 3: a failed attempt must not keep the version
+        // memo. onTransportClosed clears it on every drop, but a
+        // handshake failure WITHOUT a close (a silent server, a
+        // malformed hello) never runs that path — and this cleanup
+        // detaches the transport BEFORE closing it, so the close
+        // the cleanup itself provokes cannot reach the handler
+        // either. Left standing, the stale memo pins every retry of
+        // this client to the version resolved for the failed
+        // attempt, defeating the runtime auto-catch.
+        this.versionResolution = undefined;
         this.rejectFrameWaiter(new SessionError('connect-failed', 'the connection attempt failed'));
         this.rejectAllPendingSends(new SessionError('transport-closed', 'the connection attempt failed with tracked sends still pending'));
         const transport = this.transport;
@@ -2280,11 +2487,30 @@ class ClientFacade {
         }
     }
     detachTransport() {
-        for (const off of this.transportOffs) {
-            off();
-        }
+        const offs = this.transportOffs;
+        // Clear the slots BEFORE invoking the unsubscribes (HB-899):
+        // a host transport that forgot to RETURN its unsubscribe
+        // stored `undefined` here, and one whose unsubscribe throws
+        // must not abort the teardown that owns this call — the
+        // shape check cannot validate return values without calling
+        // them, so detach trusts nothing it stored. performEnd,
+        // onTransportClosed and cleanupFailedAttempt all continue
+        // past this point (the bounded close, the 'close' event,
+        // reconnect scheduling); a wedged slot list would also
+        // re-throw on every later detach.
         this.transportOffs = [];
         this.transport = undefined;
+        for (const off of offs) {
+            if (typeof off !== 'function') {
+                continue;
+            }
+            try {
+                off();
+            }
+            catch {
+                // Teardown continues; see the note above.
+            }
+        }
     }
     dropPending(id) {
         const entry = this.pending.get(id);

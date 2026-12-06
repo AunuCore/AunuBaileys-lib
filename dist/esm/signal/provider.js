@@ -37,6 +37,9 @@ export class UnconnectedSignalProvider {
     async resetPeer() {
         return this.fail('resetPeer');
     }
+    async peerSessionInfo() {
+        return this.fail('peerSessionInfo');
+    }
     async encryptForPeer() {
         return this.fail('encryptForPeer');
     }

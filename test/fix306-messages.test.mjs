@@ -11,6 +11,13 @@
 //   known" case the sites already handle (the same degradation
 //   the bot-msmsg path always applied), so a well-formed stanza
 //   is processed exactly as with creds() returning undefined.
+//   HB-790 ADDENDUM 3 supersedes the addendum-1 GROUP case only:
+//   a group send is now refused early with
+//   messages/no-credentials while creds() cannot be read, because
+//   the self-filter in ensureGroupDistribution cannot prove self
+//   absent from the member list without a readable self JID. The
+//   receive path and the post-frame outbound send still degrade
+//   exactly as addendum 1 pins them.
 // - HB-698 ADDENDUM 8: the retry-receipt chain did not know
 //   dispose(): a receipt whose handler was already queued when
 //   dispose() landed still ran and EMITTED on the shared bus
@@ -209,7 +216,23 @@ test('HB-790 add.1: a throwing creds() does not fail an outbound send after the 
 	svc.dispose()
 })
 
-test('HB-790 add.1: a throwing creds() does not fail a group send in distribution', async () => {
+test('HB-790 add. 3: a throwing creds() now refuses a group send with messages/no-credentials (add. 1 proceed-on-throw superseded for group sends)', async () => {
+	// HB-790 addendum 3 supersedes the addendum-1 group case above:
+	// the portCreds degradation (throw -> undefined) is untouched —
+	// the receive path and the post-frame outbound send still
+	// degrade — but a group send cannot proceed without a readable
+	// self JID. The self-filter in ensureGroupDistribution is the
+	// only thing keeping our own JID out of the sender-key
+	// distribution, and the service cannot prove self is absent from
+	// the member list when creds() cannot be read. Proceeding would
+	// attempt a 1:1 session with ourselves and fail the whole send
+	// with a misleading messages/no-session dead letter. The send is
+	// now refused early with messages/no-credentials (no frame
+	// leaves, no dead letter), and the host retries once the
+	// credentials recover. This [PEER]-only list has no self in it,
+	// but the refusal is unconditional: without readable creds the
+	// service cannot tell a self-free list from one that includes
+	// self — SessionPort exposes no other self-identity source.
 	const h = makeHarness({
 		creds: () => {
 			throw new Error('creds boom')
@@ -217,9 +240,15 @@ test('HB-790 add.1: a throwing creds() does not fail a group send in distributio
 	})
 	const svc = new MessagesService(h.port, h.bus, { sleep: instantSleep, now: () => FIXED_NOW })
 	svc.start()
-	const stored = await svc.send(GROUP, { text: 'g' }, { messageId: 'MSG-GRP-T1', groupMembers: [PEER] })
-	assert.equal(stored.chatId, GROUP)
-	assert.ok(h.sent.some((entry) => entry.detail === 'message:MSG-GRP-T1'))
+	await assert.rejects(
+		svc.send(GROUP, { text: 'g' }, { messageId: 'MSG-GRP-T1', groupMembers: [PEER] }),
+		(err) => err.code === 'messages/no-credentials'
+	)
+	assert.equal(h.sent.length, 0, 'no frame left at all: the send was refused before any distribution or group frame')
+	assert.ok(
+		!h.bus.events.some((entry) => entry.event === 'messages.dead-letter'),
+		'no dead letter: the refusal is not a delivery failure'
+	)
 	svc.dispose()
 })
 

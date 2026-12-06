@@ -67,6 +67,25 @@ const MAX_RECEIVE_QUEUES = 1_000;
 const MAX_RECEIVE_QUEUE_DEPTH = 500;
 /** Per-peer budget of retry-receipt bundle injections (HB-614 addendum 6), separate from the re-send cap: see handleRetryReceipt. */
 const MAX_RETRY_BUNDLE_INJECTIONS = 5;
+/**
+ * Cap on distinct per-peer retry-receipt chains (HB-885 addendum 1),
+ * mirroring the receive-queue budget: peers beyond the cap share one
+ * overflow chain, so the map stays bounded while serialisation
+ * coarsens instead of disappearing (invariant A).
+ */
+const MAX_RETRY_RECEIPT_CHAINS = 1_000;
+/**
+ * Depth cap of ONE peer's retry-receipt chain (HB-885 addendum 1),
+ * mirroring the receive-queue depth cap: the chain-count cap alone
+ * left each chain's backlog unbounded, so one flooding peer parked
+ * every later receipt — including legitimate ones from OTHER peers
+ * queued behind it on the old single global chain — with no drop
+ * and no bound. Past the cap the receipt is dropped OBSERVABLY
+ * ('messages.retry-receipt-overflow'); a dropped retry receipt
+ * loses nothing permanently, because the peer re-asks on its next
+ * decrypt failure.
+ */
+const MAX_RETRY_RECEIPTS_PER_PEER = 500;
 /** In-memory store: per-chat bounded maps inside a bounded chat map. */
 class MemoryMessageStore {
     chats = new bounded_map_js_1.BoundedMap({ maxEntries: MAX_CHATS_IN_STORE });
@@ -93,6 +112,10 @@ class MemoryMessageStore {
         // The outbound record wins: retry receipts are answered from
         // it, and it is the record the id was minted for.
         return chat.get(`out:${id}`) ?? chat.get(`in:${id}`);
+    }
+    /** The inbound record only — the committed-check reads this side explicitly (HB-910). */
+    getInbound(chatId, id) {
+        return this.chats.get(chatId)?.get(`in:${id}`);
     }
 }
 exports.MemoryMessageStore = MemoryMessageStore;
@@ -173,6 +196,19 @@ const MAX_DISTRIBUTION_ATTEMPTS = 3;
 const MAX_DISTRIBUTION_GROUPS = 1_000;
 /** Per-message cap on 1:1 retry-receipt re-sends: a peer that keeps asking beyond this is answered with 'retry-limit', not another copy. */
 const MAX_MESSAGE_RETRY_RESENDS = 5;
+/**
+ * Retry count at which the base-key collision guard snapshots the
+ * stored session's base key (HB-905): a peer whose session was
+ * genuinely rebuilt answers later retries under a NEW base key, so
+ * a snapshot still matching at a higher count proves the ratchet
+ * never moved — the session is reset so the next retry can rebuild
+ * it instead of re-sending under the same broken state forever.
+ */
+const BASE_KEY_CHECK_RETRY = 2;
+/** Bound of the base-key snapshot cache (HB-905): bookkeeping only, capped like every other collection (invariant A). */
+const BASE_KEY_SNAPSHOT_LIMIT = 1_024;
+/** Lifetime of one base-key snapshot (HB-905): a retry series is a short-lived recovery episode; a stale snapshot must not condemn a much later, unrelated series. */
+const BASE_KEY_SNAPSHOT_TTL_MS = 15 * 60_000;
 /** The retry counter map is bookkeeping only, so it is capped like every other collection. */
 const RETRY_COUNT_LIMIT = 1_000;
 /** Id records of messages that were never committed (parse failure HB-609 addendum 4, commit failure HB-700) are bookkeeping only, capped like every other collection; eviction is oldest-first. */
@@ -315,7 +351,16 @@ const PRE_SEND_FAILURE_CODES = new Set([
     // frame, so it is pre-send by the definition above — leaving it
     // out burned one retry-cap unit and kept a dead letter for a
     // re-send that never ran.
-    'messages/backoff-failed'
+    'messages/backoff-failed',
+    // The addressing was refused because the target's address
+    // forms changed under the send (HB-556 addenda 3 + 5): no
+    // frame left, exactly like the lock-timeout refusal above.
+    'messages/address-changed',
+    // The group send was refused before any frame left because
+    // the host credentials could not be read (HB-790 addendum
+    // 3): no frame left either, so a retry-receipt re-send that
+    // fails this way must not consume the retry cap.
+    'messages/no-credentials'
 ]);
 const isPreSendFailure = (code) => PRE_SEND_FAILURE_CODES.has(code) || code.startsWith('content/');
 /** Encode a non-negative integer as `bytes` big-endian bytes (retry-receipt key ids and registration ids travel in this form). */
@@ -545,16 +590,37 @@ class MessagesService {
     /** Peers whose bundle-budget exhaustion was already announced (HB-614 addendum 7): one event per episode. */
     bundleBudgetExhaustedNotified = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
     /**
-     * Serial chain for retry-receipt handling (HB-614 addendum 5):
-     * the cap is charged synchronously in the handler but refunded
-     * when the re-send settles, so concurrent receipts for one
-     * peer raced charge against refund and a blind snapshot
-     * restore left the counter at N-1 after a burst of pre-send
-     * failures. Handling receipts one at a time — with the 1:1
-     * re-send awaited inside the handler — makes every charge and
-     * its refund atomic with respect to the next receipt.
+     * Serial chains for retry-receipt handling, ONE PER PEER
+     * (HB-614 addendum 5 + HB-885 addendum 1): the cap is charged
+     * synchronously in the handler but refunded when the re-send
+     * settles, so concurrent receipts for one peer raced charge
+     * against refund and a blind snapshot restore left the counter
+     * at N-1 after a burst of pre-send failures. Handling one
+     * peer's receipts one at a time — with the 1:1 re-send awaited
+     * inside the handler — makes every charge and its refund
+     * atomic with respect to that peer's next receipt. The chain
+     * used to be a single global one (HB-885 addendum 1): a flood
+     * of retry receipts from one peer then parked every other
+     * peer's legitimate receipt behind the whole backlog — at the
+     * re-send cap's worst-case cost per receipt, a delay of
+     * minutes for traffic that had nothing to do with the flood.
+     * Entries are deleted as soon as they drain; see
+     * MAX_RETRY_RECEIPT_CHAINS for the overflow rule.
      */
-    retryReceiptChain = Promise.resolve();
+    retryReceiptChains = new Map();
+    /** Shared chain for peers arriving while the chain map is at budget (HB-885 addendum 1). */
+    overflowRetryChain;
+    /**
+     * Base-key snapshots for the retry-receipt collision guard
+     * (HB-905), keyed `${peerChat}:${messageId}` like the retry
+     * counter: the stored session's base key captured at
+     * BASE_KEY_CHECK_RETRY, compared again at every higher count.
+     * Bounded and short-lived — see the constants.
+     */
+    retryBaseKeySnapshots = new bounded_map_js_1.BoundedMap({
+        maxEntries: BASE_KEY_SNAPSHOT_LIMIT,
+        ttlMs: BASE_KEY_SNAPSHOT_TTL_MS
+    });
     /**
      * Dedup keys whose receipt actually left (HB-561): a committed
      * message whose receipt send failed is NOT in here, so a
@@ -856,22 +922,7 @@ class MessagesService {
                 });
                 return;
             }
-            this.retryReceiptChain = this.retryReceiptChain
-                .then(() => {
-                // HB-698 addendum 8: a receipt queued before
-                // dispose() must not run its handler afterwards —
-                // the handler emits on the shared bus, so a dead
-                // service would announce receipt outcomes it no
-                // longer owns. The head check inside
-                // handleRetryReceipt is the second line.
-                if (this.disposed) {
-                    return;
-                }
-                return this.handleRetryReceipt(node);
-            })
-                .catch(() => {
-                // Nothing may escape as an orphaned rejection.
-            });
+            this.enqueueRetryReceipt(node);
         });
         // The host shares one bus across services: PrivacyService emits
         // 'settings.update' on that same bus, but the event is typed in
@@ -1042,13 +1093,18 @@ class MessagesService {
         // so sendOnce repeats the identical check inside the lock,
         // before its frame is built or sent.
         if (opts.messageId !== undefined) {
-            this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]), opts.messageId, content);
+            this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]), opts.messageId, content, opts.retryResend);
         }
         // One message id is pinned for the whole call (HB-557): a
         // retry re-sends the SAME message, so every attempt must carry
         // the id the first attempt used — regenerating per attempt
         // would deliver duplicates under different ids and defeat the
         // receiver's dedup. A caller-supplied id is honoured as-is.
+        // Whether the id came from the caller is recorded BEFORE
+        // pinning: sendOnce's post-encrypt revalidation (HB-556
+        // addendum 5) applies only to caller-supplied ids, and the
+        // pin below would erase the distinction.
+        const callerSuppliedMessageId = opts.messageId !== undefined;
         const pinnedOpts = { ...opts };
         if (pinnedOpts.messageId === undefined) {
             pinnedOpts.messageId = (0, exports.generateMessageId)();
@@ -1159,51 +1215,49 @@ class MessagesService {
         for (const handle of lockHandles) {
             handle.rearmHold?.();
         }
-        // A send whose entry resolution FAILED (HB-556 addendum 3)
-        // re-resolves here, after the lock wait: a LID<->PN link
+        // After the lock wait, EVERY send re-resolves and re-checks
+        // its target's forms against the locked set (HB-556
+        // addendum 3, extended by addendum 5): a LID<->PN link
         // learned DURING that wait (an inbound stanza is exactly
         // what teaches it) can rewrite the target to a form this
-        // send never locked. If the new target's forms are not all
-        // in the locked set, the send refuses with a structured
-        // error and the host retries through send() with a correct
-        // lock set — proceeding would run it concurrently with a
-        // pre-link send holding the other form's lock.
-        if (resolvedTarget === undefined) {
+        // send never locked. Addendum 3 ran this gate only when the
+        // ENTRY resolution had failed — but a send whose entry
+        // resolution SUCCEEDED under the pre-link form was just as
+        // exposed: two pre-link sends addressed under the two
+        // different forms of one peer each resolved successfully,
+        // took different locks, and ran concurrently once the link
+        // landed mid-flight, defeating the HB-737 duplicate-id
+        // guard (the same id left twice with different content).
+        // If the re-resolved target's CURRENT forms are not all in
+        // the locked set, the send refuses with a structured error
+        // and the host retries through send() with a correct lock
+        // set. A failed re-resolution changes nothing: a send that
+        // entered unresolved stays unresolved (sendOnce reproduces
+        // the failure inside the retry/dead-letter path), and a
+        // send that entered resolved keeps its pinned target.
+        {
+            let reresolved;
             try {
-                const reresolved = (0, content_js_1.assertAddressable)((0, message_proto_js_1.contentKindOf)(content), chatJid, {
+                reresolved = (0, content_js_1.assertAddressable)((0, message_proto_js_1.contentKindOf)(content), chatJid, {
                     ...(opts.alternateAddress !== undefined ? { alternateAddress: opts.alternateAddress } : {}),
                     ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
                     identity: this.port.identity
                 }).address;
-                const reresolvedForms = new Set([reresolved]);
-                try {
-                    const pn = this.port.identity.pnFor(reresolved);
-                    if (pn !== undefined && pn.length > 0) {
-                        reresolvedForms.add(pn);
-                    }
-                    const lid = this.port.identity.lidFor(reresolved);
-                    if (lid !== undefined && lid.length > 0) {
-                        reresolvedForms.add(lid);
-                    }
-                }
-                catch {
-                    // A malformed identity form never widens the set.
-                }
+            }
+            catch {
+                reresolved = undefined;
+            }
+            if (reresolved !== undefined) {
+                const reresolvedForms = this.addressFormsOf(reresolved);
                 if ([...reresolvedForms].some((form) => !lockForms.has(form))) {
                     for (const handle of lockHandles) {
                         handle.release();
                     }
                     throw new errors_js_1.KernelError('messages/address-changed', `the resolved target for ${chatJid} changed to ${reresolved} while waiting for the chat lock; retry the send so it locks the new address form`, { chatId: chatJid, resolvedTarget: reresolved });
                 }
-                resolvedTarget = reresolved;
-            }
-            catch (err) {
-                if (err instanceof errors_js_1.KernelError && err.code === 'messages/address-changed') {
-                    throw err;
+                if (resolvedTarget === undefined) {
+                    resolvedTarget = reresolved;
                 }
-                // Still unresolvable: sendOnce reproduces the failure
-                // inside the retry/dead-letter path, exactly as before.
-                resolvedTarget = undefined;
             }
         }
         const lock = {
@@ -1221,7 +1275,7 @@ class MessagesService {
         // the frame leaving must not revive the send under a
         // detached lock.
         const lockGenerations = lockHandles.map((handle) => handle.generation ?? this.generation);
-        const operation = this.sendWithRetry(chatJid, content, pinnedOpts, resolvedTarget, lockGenerations);
+        const operation = this.sendWithRetry(chatJid, content, pinnedOpts, resolvedTarget, lockGenerations, lockForms, callerSuppliedMessageId);
         let settled = false;
         const tracked = operation.then((result) => {
             settled = true;
@@ -1339,8 +1393,25 @@ class MessagesService {
         const candidates = new Set();
         for (const form of forms) {
             candidates.add(form);
+            // The device-stripped (bare) form of every form joins
+            // the set (HB-737 addendum 5): the lock set has keyed
+            // the bare form since HB-556 addendum 4 — a device form
+            // and its bare form are ONE peer — but the guard never
+            // consulted it, so a record committed under the bare
+            // form was invisible to a send addressed to the device
+            // form (and vice versa): the same caller id left twice
+            // under two spellings of one peer, with different
+            // content, and the store ended up holding both.
+            const bare = deviceStrippedJid(form);
+            if (bare !== undefined) {
+                candidates.add(bare);
+            }
             for (const alternate of this.alternateFormsOf(form)) {
                 candidates.add(alternate);
+                const alternateBare = deviceStrippedJid(alternate);
+                if (alternateBare !== undefined) {
+                    candidates.add(alternateBare);
+                }
             }
         }
         return candidates;
@@ -1353,25 +1424,40 @@ class MessagesService {
      * 'messages/duplicate-message-id'; the same id with IDENTICAL
      * content is the HB-533 legitimate re-send and passes. An id
      * already committed as an INBOUND message is refused too
-     * (HB-737 addendum 4), under its own code: the store's get()
-     * prefers the outbound record, so a colliding send would
-     * shadow the peer's record and a later retry receipt for the
-     * PEER's message would be answered with OUR content — the
-     * exact reflection the receipt handler's fromMe check exists
-     * to prevent. A store read that fails degrades to "no record"
-     * — the guard must never fabricate a refusal from a broken
-     * store.
+     * (HB-737 addendum 4), under its own code. The inbound record
+     * is read explicitly (HB-910 addendum 1): the store's get()
+     * prefers the outbound record, so when both records coexist
+     * under one id the peer's record would otherwise be shadowed
+     * there and a re-send with content identical to our outbound
+     * record would sail through — its frame leaving under an id
+     * the peer already used for their own message. A store read
+     * that fails degrades to "no record" — the guard must never
+     * fabricate a refusal from a broken store.
+     *
+     * A retry-receipt re-send (isRetryResend) is exempt from the
+     * inbound-collision branch only: it replays OUR OWN stored
+     * outbound message at the peer's explicit request, it does not
+     * mint a new send under the id, and the receipt by construction
+     * names our message (HB-694). The outbound different-content
+     * branch still applies to it.
      */
-    assertNoConflictingCommittedId(candidates, messageId, content) {
+    assertNoConflictingCommittedId(candidates, messageId, content, isRetryResend = false) {
         for (const candidate of candidates) {
             let existing;
+            let inbound;
             try {
                 existing = this.store.get(candidate, messageId);
+                // A host store without getInbound falls back to
+                // get() here — the old, shadow-blind behaviour for
+                // colliding ids only; the inbound-only case still
+                // refuses through the !fromMe check below.
+                inbound = typeof this.store.getInbound === 'function' ? this.store.getInbound(candidate, messageId) : existing;
             }
             catch {
                 existing = undefined;
+                inbound = undefined;
             }
-            if (existing !== undefined && !existing.fromMe) {
+            if (inbound !== undefined && !inbound.fromMe && !isRetryResend) {
                 throw new errors_js_1.KernelError('messages/inbound-id-collision', `message id ${messageId} is already committed for ${candidate} as an inbound message`, { chatId: candidate, messageId });
             }
             if (existing !== undefined && existing.fromMe && canonicalContentKey(existing.content) !== canonicalContentKey(content)) {
@@ -1382,7 +1468,7 @@ class MessagesService {
             }
         }
     }
-    async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = []) {
+    async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = [], lockForms, callerSuppliedMessageId) {
         let attempts = 0;
         for (;;) {
             // A send already in flight when the service is disposed
@@ -1397,7 +1483,7 @@ class MessagesService {
             }
             attempts += 1;
             try {
-                return await this.sendOnce(chatJid, content, opts, attempts, resolvedTarget, lockGenerations);
+                return await this.sendOnce(chatJid, content, opts, attempts, resolvedTarget, lockGenerations, lockForms, callerSuppliedMessageId);
             }
             catch (err) {
                 const retryable = !isPermanent(err) && isTransient(err) && attempts < MAX_SEND_ATTEMPTS;
@@ -1428,18 +1514,31 @@ class MessagesService {
                 // pre-lock check throws them without a dead letter,
                 // so the in-lock re-check stays observationally
                 // identical — a refused duplicate is a caller error,
-                // not a delivery failure.
+                // not a delivery failure. The address-changed
+                // refusal (HB-556 addenda 3 + 5) joins the same
+                // class: the post-wait gate throws it before
+                // sendWithRetry runs at all, so the pre-frame
+                // revalidation in sendOnce must not dead-letter
+                // either — the host retries with a correct lock set.
+                // The no-credentials refusal (HB-790 addendum 3)
+                // joins the same class: the group send is refused
+                // before any frame leaves because the host
+                // credentials could not be read — the caller
+                // already holds the structured error and retries
+                // once the credentials recover.
                 if (!this.disposed &&
                     errorCodeOf(err) !== 'messages/disposed' &&
                     errorCodeOf(err) !== 'messages/duplicate-message-id' &&
-                    errorCodeOf(err) !== 'messages/inbound-id-collision') {
+                    errorCodeOf(err) !== 'messages/inbound-id-collision' &&
+                    errorCodeOf(err) !== 'messages/address-changed' &&
+                    errorCodeOf(err) !== 'messages/no-credentials') {
                     this.recordDeadLetter(chatJid, content, err, attempts);
                 }
                 throw err;
             }
         }
     }
-    async sendOnce(chatJid, content, opts, _attempt, resolvedTarget, lockGenerations = []) {
+    async sendOnce(chatJid, content, opts, _attempt, resolvedTarget, lockGenerations = [], lockForms, callerSuppliedMessageId) {
         const kind = (0, message_proto_js_1.contentKindOf)(content);
         // The target is the address send() resolved and locked on
         // (HB-556 addendum 1), when that resolution succeeded; only a
@@ -1463,7 +1562,7 @@ class MessagesService {
         // not exist yet (no attempt committed) or carry this send's
         // own identical content.
         if (opts.messageId !== undefined) {
-            this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, target]), opts.messageId, content);
+            this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, target]), opts.messageId, content, opts.retryResend);
         }
         // Send-path shims (FIX303-EXT items 23/24): a legacy buttons/list
         // shape converts to the native interactive card, and mentions
@@ -1601,6 +1700,37 @@ class MessagesService {
                 chatId: chatJid
             });
         }
+        // The target's address forms are re-validated against the
+        // locked set one last time, after encryption, immediately
+        // before the frame leaves (HB-556 addendum 5): the post-wait
+        // gate in send() runs before encryption, but a LID<->PN link
+        // can land DURING a long encrypt — two pre-link sends to one
+        // peer, addressed under its two forms and holding two
+        // different locks, both passed every earlier check, and the
+        // link's arrival is exactly what makes them the same peer.
+        // Letting both frames leave defeats the HB-737 duplicate-id
+        // guard (same id, different content, committed under both
+        // forms); refusing here with 'messages/address-changed'
+        // keeps the invariant — the frame never left, the caller
+        // retries through send() and locks every form now known.
+        // The check runs ONLY for a caller-supplied message id (the
+        // flag is threaded from send(), where the id is pinned —
+        // the pin would erase the distinction): an auto-generated
+        // id is unique per call by construction, so it can never
+        // collide across forms, and a pre-link send holding a
+        // single-form lock is grandfathered to complete
+        // (HB-556 addendum 2 pins exactly that: the multi-form
+        // lock WAIT/HOLD fixtures are pre-link single-form sends
+        // that must finish). A caller-supplied id is a caller-
+        // asserted identity that may be retried and re-sent, so
+        // only it carries the cross-form collision hazard this
+        // revalidation exists to close.
+        if (lockForms !== undefined && !isGroup && !isNewsletter && callerSuppliedMessageId === true) {
+            const currentForms = this.addressFormsOf(target);
+            if ([...currentForms].some((form) => !lockForms.has(form))) {
+                throw new errors_js_1.KernelError('messages/address-changed', `the resolved target for ${chatJid} gained a new address form while the send was in flight; retry the send so it locks every form`, { chatId: chatJid, resolvedTarget: target });
+            }
+        }
         // Bagian 6.5: the commit below happens only once the send itself
         // has succeeded. With a tracked send that is the moment the frame
         // is flushed; a rejection is a structured transient failure, so it
@@ -1644,7 +1774,54 @@ class MessagesService {
                 code: err instanceof errors_js_1.KernelError ? err.code : 'messages/commit-failed'
             });
         }
+        // Mirror the commit under the target's device-stripped
+        // form (HB-737 addendum 5): the duplicate-id guard can
+        // only consult address forms it can COMPUTE — from a bare
+        // address the device suffix is unknowable, so a record
+        // committed only under a device form stayed invisible to
+        // a bare-addressed send (and the same id left twice with
+        // different content). Committing the same record under
+        // the bare form — the one spelling every addressing of
+        // this peer can compute, the same form the lock set has
+        // keyed since HB-556 addendum 4 — makes the record
+        // findable from both spellings. The record itself is
+        // shared, not copied, and its chatId keeps the addressed
+        // form. Best-effort: the primary commit above stands
+        // either way.
+        const bareTarget = deviceStrippedJid(target);
+        if (bareTarget !== undefined) {
+            try {
+                this.store.upsert(bareTarget, stored);
+            }
+            catch {
+                // The primary commit stands; the mirror is an
+                // index, not a second delivery record.
+            }
+        }
         this.dedupSet(`${target}|${stored.from}|out|${id}`);
+        // A successful group send resets the retry-receipt cap
+        // for every member it included (HB-555 facet 3, bounded
+        // form): the cap rations BURSTS — receipts arriving with
+        // no fresh group traffic between them — not a member's
+        // lifetime recoveries. A member who loses sender-key
+        // state, recovers via a retry receipt, and then keeps
+        // receiving group traffic has proven the recovery by
+        // staying in the conversation; the next loss starts from
+        // a fresh budget instead of spending a lifetime one.
+        // With no group send between receipts nothing resets, so
+        // a rapid burst still spends the cap exactly as HB-555 /
+        // MS-004 pin. The reset is bookkeeping only: a malformed
+        // member form never fails a send that already left.
+        if (isGroup && opts.groupMembers !== undefined) {
+            for (const member of opts.groupMembers) {
+                try {
+                    this.deleteRetryCount(`${target}:${this.canonicalPeerId(member)}`);
+                }
+                catch {
+                    // The frame already left; the reset is an index.
+                }
+            }
+        }
         return stored;
     }
     /**
@@ -1667,6 +1844,23 @@ class MessagesService {
         if (!members || members.length === 0) {
             throw new errors_js_1.KernelError('messages/group-members-required', 'a group send requires groupMembers: the sender-key distribution is encrypted per recipient and is never broadcast in the clear', { chatId: groupId });
         }
+        // HB-790 addendum 3: the self-filter below is the only thing
+        // keeping our own JID out of the sender-key distribution, and
+        // it needs a readable self JID. When the host credentials
+        // cannot be read, the service cannot prove self is absent from
+        // the member list, so distributing would attempt a 1:1 session
+        // with ourselves and fail the whole group send with a
+        // misleading messages/no-session dead letter. Fail the send
+        // early with a structured creds-unreadable code instead —
+        // before any session is created or frame leaves — so the host
+        // can retry once the credentials recover. (This supersedes the
+        // addendum-1 group case, where a throwing creds() let the send
+        // proceed: proceeding is only safe when self can be excluded,
+        // which is exactly what an unreadable creds() prevents.)
+        const selfJid = this.portCreds()?.me?.id;
+        if (selfJid === undefined) {
+            throw new errors_js_1.KernelError('messages/no-credentials', 'the group send cannot exclude our own JID from the sender-key distribution because the host credentials could not be read', { chatId: groupId });
+        }
         const { distributionMessage, keyId } = await this.port.signal.createGroupSession(groupId);
         let record = this.distributionDelivered.get(groupId);
         if (record && record.keyId !== keyId) {
@@ -1675,8 +1869,7 @@ class MessagesService {
             this.distributionDelivered.delete(groupId);
             record = undefined;
         }
-        const selfJid = this.portCreds()?.me?.id;
-        const selfId = selfJid !== undefined ? this.canonicalPeerId(selfJid) : undefined;
+        const selfId = this.canonicalPeerId(selfJid);
         const delivered = record?.members ?? new Set();
         const pending = members.filter((member) => {
             const peerId = this.canonicalPeerId(member);
@@ -2158,6 +2351,63 @@ class MessagesService {
             }
             return;
         }
+        // The in-memory dedup tiers are empty after a restart, but
+        // the COMMIT is durable (HB-627 addendum 1 + HB-621
+        // addendum 1 + HB-627 addendum 2): a message committed
+        // before the restart sits in the persistent store, so its
+        // post-restart redelivery is recognised here instead of
+        // falling through to a decrypt that must fail on the
+        // consumed key — a failure the old code counted as a
+        // strike, escalating at the threshold into a reset of a
+        // healthy session (1:1 msg and pkmsg alike; the group form
+        // drew spurious decrypt-failure and escalation events).
+        // Only an INBOUND record is evidence: the store shares one
+        // id namespace per chat, and a fromMe record under this id
+        // names OUR message, not this stanza. The lookup reads the
+        // inbound side explicitly (HB-910): get() answers retry
+        // receipts from the outbound record first, so a peer that
+        // reused one of our visible outbound ids (the HB-694
+        // premise) would shadow its own inbound record there and
+        // the redelivery would fall through to a decrypt that must
+        // fail on the consumed key. A store without getInbound
+        // falls back to get() — the old behaviour, shadow-blind
+        // for colliding ids only. A store read that throws
+        // degrades to "not committed" (the HB-703 precedent): the
+        // stanza takes the ordinary decrypt path rather than being
+        // dropped on a broken store. On a hit the dedup keys are
+        // re-recorded, so later redeliveries are caught by the
+        // in-memory tier again, and the delivery receipt is
+        // re-sent — the server redelivers precisely because it
+        // never saw one (HB-561).
+        if (!fromSelf) {
+            let committedInbound = false;
+            try {
+                const committedChats = new Set([commitChatId, ...this.alternateFormsOf(commitChatId)]);
+                for (const form of [...committedChats]) {
+                    const bare = deviceStrippedJid(form);
+                    if (bare !== undefined) {
+                        committedChats.add(bare);
+                    }
+                }
+                for (const chat of committedChats) {
+                    const stored = typeof this.store.getInbound === 'function' ? this.store.getInbound(chat, id) : this.store.get(chat, id);
+                    if (stored !== undefined && !stored.fromMe) {
+                        committedInbound = true;
+                        break;
+                    }
+                }
+            }
+            catch {
+                committedInbound = false;
+            }
+            if (committedInbound) {
+                for (const key of earlyDedupKeys) {
+                    this.dedupSet(key);
+                }
+                this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, earlyDedupKeys);
+                return;
+            }
+        }
         const encTypeAttr = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : undefined;
         const encType = encTypeAttr ?? 'msg';
         // A sender-key distribution in the clear: the chain key inside
@@ -2317,9 +2567,13 @@ class MessagesService {
                 // and drew no receipt, so this decrypt failure is
                 // the consumed ratchet key of a known-uncommitted
                 // message, not a session failure — surface it, but
-                // never count it towards escalation.
-                if (this.parseFailedHas(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id)) ||
-                    this.commitFailedHas(this.uncommittedMessageKeyOf(chatId, canonicalSenderJid, id))) {
+                // never count it towards escalation. The record is
+                // consulted under every linked address form (HB-609
+                // addendum 26): a LID<->PN link learned between the
+                // first delivery and this redelivery changes the
+                // canonical form, and a single-form lookup would
+                // miss the record and strike a healthy session.
+                if (this.uncommittedFailedHas(chatId, sender, canonicalSenderJid, id)) {
                     this.noteValidationFailure(chatId, id, code);
                     return;
                 }
@@ -2474,6 +2728,23 @@ class MessagesService {
             });
             return;
         }
+        // Mirror the commit under the chat's device-stripped form
+        // (HB-737 addendum 5, the receive-side half of the send
+        // path's mirror): a stanza that arrived from a device form
+        // commits under that spelling, and the bare form is the
+        // one spelling every later lookup — the duplicate-id
+        // guard's inbound-collision check, the restart-durable
+        // dedup consult above — can compute. Same record, shared
+        // not copied; best-effort like the send path's.
+        const bareCommitChat = deviceStrippedJid(commitChatId);
+        if (bareCommitChat !== undefined) {
+            try {
+                this.store.upsert(bareCommitChat, stored);
+            }
+            catch {
+                // The primary commit stands.
+            }
+        }
         for (const key of dedupKeys) {
             this.dedupSet(key);
         }
@@ -2570,6 +2841,39 @@ class MessagesService {
     /** The decrypt-failure counter key for one channel: chat + canonical sender (HB-630). */
     failureKeyOf(chatId, canonicalSenderJid) {
         return `${chatId}\n${canonicalSenderJid}`;
+    }
+    /**
+     * Every address form of one JID known RIGHT NOW (HB-556
+     * addenda 1 + 4 + 5): the JID itself, the identity map's
+     * linked forms of it, and the device-stripped form of each.
+     * This is the set the post-wait gate and the pre-frame
+     * revalidation compare against the forms a send actually
+     * locked — the identity map mutates at runtime, so the set is
+     * recomputed at each check, never cached. A malformed identity
+     * form never widens the set.
+     */
+    addressFormsOf(jid) {
+        const forms = new Set([jid]);
+        try {
+            const pn = this.port.identity.pnFor(jid);
+            if (pn !== undefined && pn.length > 0) {
+                forms.add(pn);
+            }
+            const lid = this.port.identity.lidFor(jid);
+            if (lid !== undefined && lid.length > 0) {
+                forms.add(lid);
+            }
+        }
+        catch {
+            // A malformed identity form never widens the set.
+        }
+        for (const form of [...forms]) {
+            const bare = deviceStrippedJid(form);
+            if (bare !== undefined) {
+                forms.add(bare);
+            }
+        }
+        return forms;
     }
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     canonicalJid(jid) {
@@ -2906,6 +3210,37 @@ class MessagesService {
         return `${chatId}\n${canonicalSenderJid}\n${id}`;
     }
     /**
+     * Every record key form of one never-committed message (HB-609
+     * addendum 26): the canonical sender form, the raw form the
+     * stanza arrived in, and the other linked form whenever the
+     * identity map links one. A first delivery recorded before the
+     * LID<->PN link was learned sits under the raw form; a
+     * redelivery after the link lands canonicalises differently,
+     * so the lookup must consult all of the forms — the record side
+     * alone cannot close this, because the linked form did not
+     * exist when the record was written. For a 1:1 chat the chat
+     * component is the sender form itself, so it varies with the
+     * sender form, exactly like dedupKeysFor; for a group the chat
+     * is fixed and only the sender component varies.
+     */
+    uncommittedMessageKeysFor(chatId, sender, canonicalSenderJid, id) {
+        const forms = new Set([canonicalSenderJid, sender]);
+        for (const form of this.alternateFormsOf(canonicalSenderJid)) {
+            forms.add(form);
+        }
+        for (const form of this.alternateFormsOf(sender)) {
+            forms.add(form);
+        }
+        if (chatId === sender || chatId === canonicalSenderJid) {
+            return [...forms].map((form) => this.uncommittedMessageKeyOf(form, form, id));
+        }
+        return [...forms].map((form) => this.uncommittedMessageKeyOf(chatId, form, id));
+    }
+    /** A parse- or commit-failure record exists under ANY linked form of this message (HB-609 addendum 26). */
+    uncommittedFailedHas(chatId, sender, canonicalSenderJid, id) {
+        return this.uncommittedMessageKeysFor(chatId, sender, canonicalSenderJid, id).some((key) => this.parseFailedHas(key) || this.commitFailedHas(key));
+    }
+    /**
      * A pre-decrypt VALIDATION failure (HB-609 addendum 3): the
      * engine rejected the stanza before touching session state
      * (unknown ciphertext kind, empty/non-bytes body). Like a parse
@@ -3217,6 +3552,93 @@ class MessagesService {
         }
         this.serviceBus().emit('messages.media-update', { updates: [update] });
     }
+    /**
+     * The chain key of one retry receipt (HB-885 addendum 1): the
+     * requesting peer. A 1:1 receipt names the peer in `from`; a
+     * group receipt names the group in `from` (or `to`) and the
+     * requesting member in `participant` — the member is the peer
+     * whose charge/refund bookkeeping serialises, so the member
+     * keys the chain, with the group as the fallback when no member
+     * is named. A receipt with no usable address at all shares the
+     * overflow chain.
+     */
+    retryChainKeyOf(node) {
+        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].length > 0 ? node.attrs['from'] : undefined;
+        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].length > 0 ? node.attrs['to'] : undefined;
+        const participant = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].length > 0 ? node.attrs['participant'] : undefined;
+        const groupJid = [toAttr, fromAttr].find((jid) => jid !== undefined && (0, identity_js_1.classifyAddress)(jid) === 'group');
+        if (groupJid !== undefined) {
+            return participant ?? groupJid;
+        }
+        return fromAttr ?? toAttr;
+    }
+    /**
+     * Queue one retry receipt on its peer's chain (HB-885
+     * addendum 1): receipts from the same peer run strictly in
+     * arrival order (the HB-614 addendum 5 atomicity), receipts
+     * from other peers are never delayed behind this peer's
+     * backlog. A peer whose chain is at its depth cap has the
+     * receipt dropped observably; peers arriving while the chain
+     * map itself is at budget share the overflow chain, exactly
+     * like the receive queues (HB-540 / HB-742) — and the shared
+     * overflow chain itself is capped at the same depth, with the
+     * same observable drop (HB-885 addendum 2).
+     */
+    enqueueRetryReceipt(node) {
+        const key = this.retryChainKeyOf(node);
+        let entry = key !== undefined ? this.retryReceiptChains.get(key) : undefined;
+        let isOverflow = false;
+        if (entry === undefined) {
+            if (key !== undefined && this.retryReceiptChains.size < MAX_RETRY_RECEIPT_CHAINS) {
+                entry = { tail: Promise.resolve(), pending: 0 };
+                this.retryReceiptChains.set(key, entry);
+            }
+            else {
+                if (this.overflowRetryChain === undefined) {
+                    this.overflowRetryChain = { tail: Promise.resolve(), pending: 0 };
+                }
+                entry = this.overflowRetryChain;
+                isOverflow = true;
+            }
+        }
+        // The depth cap applies to the overflow chain exactly as to
+        // a per-peer chain (HB-885 addendum 2): the overflow chain
+        // is the one queue the addendum 1 fix left unbounded — an
+        // address-less receipt, or one from the 1001st peer while
+        // the chain map is full, queued there without limit and
+        // without a signal. The receive path's overflow queue
+        // (HB-742) caps its overflow the same way; this mirrors it.
+        if (entry.pending >= MAX_RETRY_RECEIPTS_PER_PEER) {
+            const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
+            const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
+            this.bus.emit('messages.retry-receipt-overflow', { chatId, id, code: 'messages/retry-receipt-queue-full' });
+            return;
+        }
+        const chainEntry = entry;
+        chainEntry.pending += 1;
+        chainEntry.tail = chainEntry.tail
+            .then(() => {
+            // HB-698 addendum 8: a receipt queued before
+            // dispose() must not run its handler afterwards —
+            // the handler emits on the shared bus, so a dead
+            // service would announce receipt outcomes it no
+            // longer owns. The head check inside
+            // handleRetryReceipt is the second line.
+            if (this.disposed) {
+                return;
+            }
+            return this.handleRetryReceipt(node);
+        })
+            .catch(() => {
+            // Nothing may escape as an orphaned rejection.
+        })
+            .then(() => {
+            chainEntry.pending -= 1;
+            if (!isOverflow && chainEntry.pending <= 0 && key !== undefined && this.retryReceiptChains.get(key) === chainEntry) {
+                this.retryReceiptChains.delete(key);
+            }
+        });
+    }
     async handleRetryReceipt(node) {
         // HB-698 addendum 8: the handler emits on the shared bus
         // (receipt updates, media updates, failure events) and
@@ -3323,16 +3745,44 @@ class MessagesService {
         // alternate form is consulted on a canonical miss before
         // the receipt is answered not-in-store.
         let storedChat = peerChat;
+        // Whether an inbound record sits under this id in any
+        // spelling of the peer chat (HB-910 addendum 1).
         try {
-            stored = this.store.get(peerChat, messageId);
-            if (stored === undefined) {
-                for (const alternateChat of this.alternateFormsOf(peerChat)) {
-                    const alternateStored = this.store.get(alternateChat, messageId);
-                    if (alternateStored !== undefined) {
-                        stored = alternateStored;
-                        storedChat = alternateChat;
-                        break;
-                    }
+            // The lookup consults every spelling of the peer chat
+            // (HB-737 addendum 5): the canonical form, its linked
+            // alternates, and the device-stripped form of each — a
+            // record committed under the bare form must answer a
+            // receipt that arrives from the device form, exactly as
+            // the duplicate-id guard now consults the same space.
+            const lookupChats = new Set([peerChat, ...this.alternateFormsOf(peerChat)]);
+            for (const form of [...lookupChats]) {
+                const bare = deviceStrippedJid(form);
+                if (bare !== undefined) {
+                    lookupChats.add(bare);
+                }
+            }
+            for (const lookupChat of lookupChats) {
+                const found = this.store.get(lookupChat, messageId);
+                if (found === undefined) {
+                    continue;
+                }
+                // HB-910 addendum 2: the scan must not stop at an
+                // inbound record when another spelling of the peer
+                // chat still holds our outbound record for the same
+                // id — a receipt names OUR message (HB-694), so the
+                // scan keeps going until a fromMe record turns up.
+                // An inbound record is kept only as the fallback:
+                // when no outbound record exists under any
+                // spelling, the receipt is still answered
+                // not-in-store below.
+                if (found.fromMe) {
+                    stored = found;
+                    storedChat = lookupChat;
+                    break;
+                }
+                if (stored === undefined) {
+                    stored = found;
+                    storedChat = lookupChat;
                 }
             }
         }
@@ -3346,7 +3796,13 @@ class MessagesService {
             // answered for a message WE sent (MS-001 / HB-533 facet):
             // an id that names an INBOUND message is treated exactly
             // like an unknown id, never reflected back to the peer as
-            // our own outbound message under the same id.
+            // our own outbound message under the same id. That is
+            // the inbound-ONLY case: when our outbound record
+            // coexists under the same id (HB-910 addendum 1), the
+            // receipt still names OUR message — a peer never asks
+            // us to re-send a message it authored — so it is
+            // answered from the outbound record below (HB-694 pins
+            // the re-send). The fromMe check alone decides.
             //
             // This answer is given BEFORE the cap is charged
             // (HB-810): the charge used to run first, so five
@@ -3368,9 +3824,40 @@ class MessagesService {
         const retryCount = retryCountBefore + 1;
         this.setRetryCount(retryKey, retryCount);
         if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
+            // The loop is over: if the stored base key never
+            // changed since the check retry (HB-905), the
+            // session behind these re-sends never rebuilt — reset
+            // it now, so the next message to this peer starts
+            // fresh instead of re-using the diverged ratchet.
+            // (Resetting earlier would have failed the remaining
+            // re-sends with 'no-session' — v3 never fetches a
+            // bundle on the send path — so the reset waits for
+            // the cap; see the note above the snapshot call.)
+            await this.resetPeerOnStaleBaseKey(retryKey, bundlePeerKey);
             this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
             return;
         }
+        // Session-staleness checks that must run BEFORE the
+        // re-send (HB-614 addendum 12): a bundle-less receipt
+        // whose bare <registration> names a different
+        // registration id than the stored session's proves the
+        // peer reinstalled — the stale session is reset so the
+        // re-send below fails with the correct 'no-session'
+        // diagnosis instead of leaving under a session the peer
+        // can no longer decrypt. Best-effort and evidence-gated;
+        // see the helper. The base-key snapshot (HB-905) is
+        // taken here, at the check retry — but the reset it
+        // arms is DEFERRED to the retry-limit branch below:
+        // v3's send path never fetches a bundle from the server,
+        // so resetting mid-loop would fail every remaining
+        // re-send of this message with 'no-session' and strand
+        // the peer (HB-533 pins five re-sends, then
+        // retry-limit). The reset lands exactly when the loop
+        // is over anyway, so the NEXT message to this peer
+        // starts from a fresh session instead of the diverged
+        // ratchet.
+        await this.resetPeerOnStaleRegistration(node, bundle, bundlePeerKey);
+        await this.snapshotRetryBaseKey(retryKey, retryCount, bundlePeerKey);
         // The receipt will be answered: inject its bundle now, so
         // the re-send below runs under the rebuilt session. The
         // unit is charged when the budget has room; an exhausted
@@ -3395,6 +3882,7 @@ class MessagesService {
         let resendSucceeded = false;
         await this.send(storedChat, stored.content, {
             messageId,
+            retryResend: true,
             ...(stored.messageSecret !== undefined ? { messageSecret: stored.messageSecret } : {}),
             ...(stored.viewOnce !== undefined ? { viewOnce: stored.viewOnce } : {}),
             ...(stored.aiLabel !== undefined ? { aiLabel: stored.aiLabel } : {}),
@@ -3573,6 +4061,153 @@ class MessagesService {
         }
     }
     /**
+     * The registration id a retry receipt stamps as a bare
+     * `<registration>` child, outside any `<keys>` bundle
+     * (HB-614 addendum 12): the peer's registration id as
+     * big-endian bytes. Shape-guarded like the bundle parser —
+     * any malformation answers undefined; this never throws.
+     */
+    parseRetryReceiptRegistrationId(node) {
+        try {
+            const registrationNode = nodeChildrenOf(node).find((child) => child.tag === 'registration');
+            if (registrationNode === undefined) {
+                return undefined;
+            }
+            return uintFromBytesBE(registrationNode.content);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
+     * Read the stored session's introspection facts for a peer,
+     * guarded (HB-614 addendum 12 / HB-905): a signal provider
+     * that cannot answer (a throwing store read inside the
+     * engine, an unconnected provider) degrades to "no evidence"
+     * — the recovery checks below act only on positive evidence
+     * of staleness, never on a failed read.
+     */
+    async peerSessionInfoGuarded(peerKey) {
+        try {
+            return await this.port.signal.peerSessionInfo(peerKey);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
+     * Reset a peer's stored session when a bundle-less retry
+     * receipt proves it stale (HB-614 addendum 12): the receipt
+     * carries a bare `<registration>` — the peer reinstalled and
+     * stamps its NEW registration id — while the session we hold
+     * was established under a DIFFERENT, non-zero one. The donor
+     * behaviour is deleteSession on exactly this mismatch; the
+     * reset here is the v3 equivalent (session + identity pin,
+     * HB-570). A receipt WITH a bundle never reaches this check:
+     * the bundle path rebuilds the session itself. A stored
+     * registration of 0 (or no stored session at all) is no
+     * evidence — nothing is reset. The reset is best-effort: if
+     * it fails, the stale session stays and the caller's re-send
+     * runs under it exactly as before, so a broken reset surface
+     * never becomes a new failure mode for the receipt path.
+     *
+     * Deleting alone would lock the peer out (the architecture
+     * note on the entry): this service's send path never fetches
+     * a bundle from the server, so the re-send after a successful
+     * reset fails 'messages/no-session' — which the callers
+     * already roll back (the cap charge is restored) and surface
+     * as 'messages.retry-unresolvable', the correct diagnosis:
+     * the session is now CLEAN, and the next receipt the peer
+     * sends — carrying the bundle its reinstall minted — is
+     * answered by injecting that bundle and re-sending under the
+     * rebuilt session.
+     */
+    async resetPeerOnStaleRegistration(node, bundle, peerKey) {
+        if (bundle !== undefined) {
+            return;
+        }
+        const receiptRegistrationId = this.parseRetryReceiptRegistrationId(node);
+        if (receiptRegistrationId === undefined || receiptRegistrationId === 0) {
+            return;
+        }
+        const info = await this.peerSessionInfoGuarded(peerKey);
+        if (info === undefined || info.registrationId === 0 || info.registrationId === receiptRegistrationId) {
+            return;
+        }
+        try {
+            await this.port.signal.resetPeer(peerKey);
+        }
+        catch {
+            // Best-effort, per the contract above.
+        }
+    }
+    /**
+     * The base-key collision guard for 1:1 retry receipts
+     * (HB-905): at BASE_KEY_CHECK_RETRY the stored session's base
+     * key is snapshotted for this (peer, message) series; at
+     * every higher count the current base key is compared — a
+     * peer whose session was genuinely rebuilt in the meantime
+     * answers under a NEW base key, so a snapshot that still
+     * matches proves the ratchet never moved and every re-send
+     * went out under the same broken session state. The session
+     * is reset (and the snapshot dropped) so the NEXT retry can
+     * rebuild it — the current re-send still runs, exactly as
+     * the donor's deleteSession lets its own flow continue. A
+     * missing session or an unreadable record is no evidence and
+     * never resets.
+     */
+    /**
+     * Snapshot the stored session's base key at the check retry
+     * (HB-905, `BASE_KEY_CHECK_RETRY = 2` — the donor's check
+     * point): the reset itself is deferred to the retry-limit
+     * branch, but the evidence must be captured while the loop
+     * is still running — by the time the cap is spent the
+     * session may already be gone and there is nothing left to
+     * compare. A missing session reads as "no evidence" and
+     * snapshots nothing; this never throws.
+     */
+    async snapshotRetryBaseKey(retryKey, retryCount, peerKey) {
+        if (retryCount !== BASE_KEY_CHECK_RETRY) {
+            return;
+        }
+        const info = await this.peerSessionInfoGuarded(peerKey);
+        if (info === undefined) {
+            return;
+        }
+        this.retryBaseKeySnapshots.set(retryKey, info.baseKey);
+    }
+    /**
+     * Reset a session whose stored base key never changed across
+     * the retry loop (HB-905, deferred form): called only from
+     * the retry-limit branch, when the loop is over and no
+     * further re-send of this message will run. A snapshot that
+     * equals the current base key proves the ratchet never
+     * rebuilt across the whole series — the session is reset so
+     * the next message starts fresh; a changed base key, or no
+     * snapshot at all, means the session did rebuild (or was
+     * never observed stuck) and nothing is reset. The snapshot
+     * is deleted either way — one reset per loop, never more.
+     * Best-effort: a reset that throws leaves the session as
+     * it was.
+     */
+    async resetPeerOnStaleBaseKey(retryKey, peerKey) {
+        const snapshot = this.retryBaseKeySnapshots.get(retryKey);
+        this.retryBaseKeySnapshots.delete(retryKey);
+        if (snapshot === undefined) {
+            return;
+        }
+        const info = await this.peerSessionInfoGuarded(peerKey);
+        if (info === undefined || info.baseKey !== snapshot) {
+            return;
+        }
+        try {
+            await this.port.signal.resetPeer(peerKey);
+        }
+        catch {
+            // Best-effort: the loop is over either way.
+        }
+    }
+    /**
      * Parse the session bundle a 1:1 retry receipt may carry
      * (HB-614): a `<registration>` child (the peer's registration id
      * as big-endian bytes) and a `<keys>` child holding `identity`,
@@ -3743,6 +4378,16 @@ class MessagesService {
             this.bus.emit('messages.retry-not-found', { chatId: groupId, messageId: messageId ?? '', reason: 'retry-limit' });
             return;
         }
+        // The same bare-registration staleness check as the 1:1
+        // branch (HB-614 addendum 12): a member who reinstalled
+        // stamps their new registration id on the receipt, and a
+        // distribution re-encrypted under their stale 1:1 session
+        // can never be decrypted by them — reset it first, so the
+        // re-send below fails with the correct no-session
+        // diagnosis (and the cap charge is rolled back by the
+        // existing catch) instead of silently re-supplying an
+        // unusable chain.
+        await this.resetPeerOnStaleRegistration(node, bundle, bundlePeerKey);
         // The receipt will be answered: inject its bundle now, so
         // the distribution re-send below runs under the rebuilt
         // session. The unit is charged when the budget has room;
@@ -3803,6 +4448,20 @@ class MessagesService {
                 // unit, as the 1:1 branch does.
                 this.refundBundleInjection(bundlePeerKey);
             }
+            // NOTE (HB-555 facet 3): a successful distribution
+            // re-send does NOT refund the retry-cap unit here. A
+            // per-success refund made the cap unreachable for any
+            // burst — five rapid receipts, all answered, never
+            // spent a unit — which contradicts the cap the
+            // HB-555 / MS-004 tests pin. The bounded form lives
+            // at the group-send site instead (sendOnce): a group
+            // send that succeeds resets the cap for every member
+            // it included, so recoveries spaced by genuine group
+            // traffic never exhaust a lifetime budget, while a
+            // burst with no traffic between receipts still caps.
+            // (Failure paths keep the charge, or roll it back
+            // via restoreRetryCount in the catch below, exactly
+            // as before.)
         }
         catch (err) {
             // A distribution re-send that failed before any frame

@@ -79,6 +79,19 @@ export declare class GroupsService implements DomainService {
     private readonly metadataInFlight;
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     private readonly metadataFetchTicket;
+    /**
+     * HB-795 add. 2 / HB-912: per-key write sequence of the metadata
+     * cache. Every cache write, merge, or invalidation moves the
+     * sequence for its key, so a bulk result sent before the newer
+     * write can tell it is stale and must not overwrite the fresher
+     * entry (see fetchAllParticipating). The map is bounded by the
+     * cache itself — evicting an entry drops its sequence too.
+     */
+    private readonly metadataCacheSeq;
+    /** HB-912: unsubscribe handle for the groups.update merge listener. */
+    private readonly unsubscribeGroupsUpdate;
+    /** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
+    private readonly unsubscribeGroupParticipantsUpdate;
     private readonly metadataCacheSize;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: GroupsServiceOptions);
     start(): void;
@@ -86,6 +99,22 @@ export declare class GroupsService implements DomainService {
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
     invalidateGroupMetadata(jid?: string): void;
     private cacheMetadata;
+    /**
+     * HB-912: merge one partial groups.update into the cached entry.
+     * Only scalar fields the notifications and the service's own
+     * mutators actually change are merged, and only into an entry
+     * that is already cached — an uncached group refetches fresh on
+     * its next read. A full record (fetchAllParticipating) carries a
+     * participants array; it is owned by the cache-write path and its
+     * HB-795 add. 2 write sequence, so it never merges here — merging
+     * one would re-introduce the stale-bulk overwrite. Fields that
+     * are not part of GroupMetadata (pictureId, inviteCode) are
+     * ignored. The merge moves the key's write sequence whether or
+     * not a value visibly changed: the notification is a post-send
+     * server event, so any bulk result sent before it is older than
+     * the merged state.
+     */
+    private mergeGroupUpdate;
     private groupQuery;
     getGroupMetadata(jid: string, options?: {
         fresh?: boolean;
@@ -106,6 +135,7 @@ export declare class GroupsService implements DomainService {
     settingUpdate(jid: string, setting: {
         announce?: boolean;
         restrict?: boolean;
+        memberAddMode?: 'admin' | 'all_member';
     }): Promise<void>;
     toggleEphemeral(jid: string, durationSeconds: number): Promise<void>;
     joinApprovalMode(jid: string, on: boolean): Promise<void>;

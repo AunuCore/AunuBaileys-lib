@@ -598,6 +598,41 @@ export const verifyCertChain = (
 	return Buffer.from(leafDetails.key)
 }
 
+/**
+ * Shape of one required key-pair field (HB-901): an object whose
+ * public and private halves are both 32-byte arrays. The handshake
+ * dereferences these deep inside the flights, so a malformed pair
+ * from a JS host must be refused at the constructor boundary.
+ */
+const isKeyPairShape = (value: unknown): value is KeyPairBytes => {
+	if (!value || typeof value !== 'object') {
+		return false
+	}
+
+	const pair = value as { publicKey?: unknown; privateKey?: unknown }
+	return (
+		pair.publicKey instanceof Uint8Array &&
+		pair.publicKey.length === 32 &&
+		pair.privateKey instanceof Uint8Array &&
+		pair.privateKey.length === 32
+	)
+}
+
+/** Shape of the responder's certificate chain (HB-901): the same leaf/intermediate byte-carrier shape verifyCertChain demands. */
+const isCertChainShape = (value: unknown): value is CertChain => {
+	if (!value || typeof value !== 'object') {
+		return false
+	}
+
+	const chain = value as { leaf?: { details?: unknown; signature?: unknown }; intermediate?: { details?: unknown; signature?: unknown } }
+	return (
+		chain.leaf?.details instanceof Uint8Array &&
+		chain.leaf?.signature instanceof Uint8Array &&
+		chain.intermediate?.details instanceof Uint8Array &&
+		chain.intermediate?.signature instanceof Uint8Array
+	)
+}
+
 export interface InitiatorOptions {
 	identity: KeyPairBytes
 	ephemeral?: KeyPairBytes
@@ -625,6 +660,26 @@ export class NoiseInitiator {
 		if (!options || typeof options !== 'object') {
 			// A null options object from a JS host is a structured
 			// failure, not a raw TypeError (S-1850).
+			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
+		}
+
+		// The guard above names the required fields but never checked
+		// them (HB-901): a JS host handing in a malformed field got a
+		// raw TypeError from deep inside the handshake instead —
+		// Buffer.from on an undefined prologue in the NoiseCore
+		// constructor, a deref of identity.publicKey in
+		// acceptServerHello, payload.username in the payload encoder —
+		// and a STRING prologue was silently coerced into UTF-8 bytes
+		// it never meant, surfacing later as an inexplicable MAC
+		// failure. Every required field is shape-checked here, at
+		// the boundary, before any of it is touched.
+		if (
+			!isKeyPairShape(options.identity) ||
+			(options.ephemeral !== undefined && !isKeyPairShape(options.ephemeral)) ||
+			!(options.prologue instanceof Uint8Array) ||
+			!options.clientPayload ||
+			typeof options.clientPayload !== 'object'
+		) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
 
@@ -741,6 +796,19 @@ export class NoiseResponder {
 		if (!options || typeof options !== 'object') {
 			// A null options object from a JS host is a structured
 			// failure, not a raw TypeError (S-1850).
+			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
+		}
+
+		// Field-level validation, mirroring the initiator (HB-901):
+		// an undefined identity used to surface as a raw TypeError
+		// inside acceptClientHello, and a malformed certChain only
+		// failed when the chain encoder dereferenced it mid-flight.
+		if (
+			!isKeyPairShape(options.identity) ||
+			(options.ephemeral !== undefined && !isKeyPairShape(options.ephemeral)) ||
+			!(options.prologue instanceof Uint8Array) ||
+			!isCertChainShape(options.certChain)
+		) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 

@@ -12,7 +12,7 @@
 // before use, malformed shapes skip only the part they corrupt, and
 // nothing in the parse path may throw out of the handler.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.NotificationsService = void 0;
+exports.NotificationsService = exports.lowPreKeyCountFromNotification = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const groups_js_1 = require("./groups.js");
 const iq_js_1 = require("./iq.js");
@@ -70,6 +70,29 @@ const strictNonNegativeInt = (value) => {
     return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed));
 };
 const isParticipantAction = (tag) => PARTICIPANT_ACTIONS.includes(tag);
+/**
+ * HB-904: read a low pre-key count out of an `encrypt` notification
+ * stanza, or undefined when the stanza carries no usable low count.
+ * The session layer (Client) reuses this directly on its notification
+ * route: NotificationsService is never constructed in-tree, so its
+ * onPreKeyCountLow callback has no consumer — without this shared
+ * read, a mid-connection low-count report would never trigger a
+ * top-up. The stanza must come from the server, and the count must
+ * parse strictly (a garbage count collapsed to 0 used to fire a
+ * spurious top-up request, HB-874).
+ */
+const lowPreKeyCountFromNotification = (node, from) => {
+    if (from !== iq_js_1.SERVER_JID) {
+        return undefined;
+    }
+    const value = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(node, 'count'), 'value');
+    if (value === undefined) {
+        return undefined;
+    }
+    const count = strictNonNegativeInt(value);
+    return count !== undefined && count < MIN_PREKEY_COUNT ? count : undefined;
+};
+exports.lowPreKeyCountFromNotification = lowPreKeyCountFromNotification;
 class NotificationsService {
     port;
     bus;
@@ -420,6 +443,14 @@ class NotificationsService {
                 const reactionNode = (0, iq_js_1.childOf)(child, 'reaction');
                 const code = (0, iq_js_1.attrOf)(reactionNode, 'code') ?? (0, iq_js_1.textOf)(reactionNode);
                 const messageId = (0, iq_js_1.attrOf)(child, 'message_id');
+                // HB-672 add. 4: a bare <reaction/> names no message and
+                // no reaction — emitting { jid } alone reports a reaction
+                // that did not happen (same guard as the description
+                // branch in parseGroupNotification and the HB-672 add. 2
+                // settings guard below).
+                if (!messageId && !code) {
+                    continue;
+                }
                 this.bus?.emit('newsletter.reaction', {
                     jid: from,
                     ...(messageId ? { messageId } : {}),
@@ -447,6 +478,13 @@ class NotificationsService {
                 const user = (0, iq_js_1.attrOf)(child, 'jid');
                 const role = (0, iq_js_1.attrOf)(child, 'role');
                 const author = (0, iq_js_1.attrOf)(node, 'participant');
+                // HB-672 add. 4: a bare <participant/> names no action,
+                // no user, no role, and no author — emitting { jid }
+                // alone reports a participant change that did not
+                // happen (same guard as the reaction branch above).
+                if (!action && !user && !role && !author) {
+                    continue;
+                }
                 this.bus?.emit('newsletter-participants.update', {
                     jid: from,
                     ...(action ? { action } : {}),
@@ -553,20 +591,8 @@ class NotificationsService {
     }
     /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
     parseEncryptNotification(node, from) {
-        if (from !== iq_js_1.SERVER_JID) {
-            return;
-        }
-        const value = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(node, 'count'), 'value');
-        if (value === undefined) {
-            return;
-        }
-        // HB-874: a garbage count collapsed to 0 through
-        // sanitizeInt, which is below the low threshold — so a
-        // stanza that stated no usable count still fired a
-        // spurious top-up request with 0. Parse strictly and stay
-        // silent when the value is not a real non-negative count.
-        const count = strictNonNegativeInt(value);
-        if (count !== undefined && count < MIN_PREKEY_COUNT) {
+        const count = (0, exports.lowPreKeyCountFromNotification)(node, from);
+        if (count !== undefined) {
             this.options.onPreKeyCountLow?.(count);
         }
     }

@@ -126,6 +126,41 @@ const parseProductList = (nodes: BinaryNode[]): CatalogProduct[] => {
 }
 
 const toProductNode = (productId: string | undefined, product: ProductInput): BinaryNode => {
+	// HB-908: textNode and String() stringify almost anything (42 ->
+	// "42", {} -> "[object Object]"), so a wrong-typed product field
+	// used to ride the wire verbatim while create/update resolved as
+	// success, and a non-finite price was silently dropped instead.
+	// Every field is validated at this boundary — a wrong type or a
+	// non-finite price is a structured refusal, never a coerced wire
+	// value or a silent drop.
+	if (productId !== undefined && typeof productId !== 'string') {
+		throw new KernelError('service/invalid-request', 'product id must be a string when present', {})
+	}
+
+	if (product.name !== undefined && typeof product.name !== 'string') {
+		throw new KernelError('service/invalid-request', 'product name must be a string when present', {})
+	}
+
+	if (product.description !== undefined && typeof product.description !== 'string') {
+		throw new KernelError('service/invalid-request', 'product description must be a string when present', {})
+	}
+
+	if (product.retailerId !== undefined && typeof product.retailerId !== 'string') {
+		throw new KernelError('service/invalid-request', 'product retailerId must be a string when present', {})
+	}
+
+	if (product.currency !== undefined && typeof product.currency !== 'string') {
+		throw new KernelError('service/invalid-request', 'product currency must be a string when present', {})
+	}
+
+	if (product.url !== undefined && typeof product.url !== 'string') {
+		throw new KernelError('service/invalid-request', 'product url must be a string when present', {})
+	}
+
+	if (product.isHidden !== undefined && typeof product.isHidden !== 'boolean') {
+		throw new KernelError('service/invalid-request', 'product isHidden must be a boolean when present', {})
+	}
+
 	const content: BinaryNode[] = []
 	if (productId !== undefined) {
 		content.push(textNode('id', productId))
@@ -151,6 +186,16 @@ const toProductNode = (productId: string | undefined, product: ProductInput): Bi
 		throw new KernelError('service/invalid-request', 'product imageUrls must be an array of urls', {})
 	}
 
+	// HB-908: a non-string element (42, {}) used to be stringified
+	// into a <url> node verbatim; each element must be a string.
+	if (product.imageUrls !== undefined) {
+		for (const url of product.imageUrls) {
+			if (typeof url !== 'string') {
+				throw new KernelError('service/invalid-request', 'product imageUrls must contain only strings', {})
+			}
+		}
+	}
+
 	if (product.imageUrls && product.imageUrls.length > 0) {
 		content.push({
 			tag: 'media',
@@ -159,7 +204,14 @@ const toProductNode = (productId: string | undefined, product: ProductInput): Bi
 		})
 	}
 
-	if (product.price !== undefined && Number.isFinite(product.price)) {
+	// HB-908: a wrong-typed price ('15000') used to be dropped
+	// silently (Number.isFinite fails on a string) and a non-finite
+	// number (NaN, Infinity) the same way, while the call resolved
+	// as success with the price missing.
+	if (product.price !== undefined) {
+		if (typeof product.price !== 'number' || !Number.isFinite(product.price)) {
+			throw new KernelError('service/invalid-request', 'product price must be a finite number when present', {})
+		}
 		content.push(textNode('price', String(Math.trunc(product.price))))
 	}
 

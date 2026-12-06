@@ -312,6 +312,24 @@ export declare class EngineSignalProvider implements SignalProvider {
      * peer.
      */
     resetPeer(peerId: string): Promise<void>;
+    /**
+     * HB-614 addendum 12 / HB-905 introspection — see the
+     * SignalProvider contract. Runs on the peer's serial chain so
+     * the read can never interleave with an in-flight bundle or
+     * decrypt that is rewriting the same record. The record is the
+     * engine's own serialization (the same shape the HB-609
+     * pre-checks read): `_sessions` keyed by base64 base key, each
+     * entry carrying its `registrationId` and an `indexInfo` whose
+     * `closed` is -1 for the open session and whose `used` stamp
+     * orders the archived ones. The open session wins; otherwise
+     * the most recently used one speaks for the peer. Any shape
+     * surprise answers undefined — the callers treat "unknown"
+     * as "no evidence", never as a mismatch.
+     */
+    peerSessionInfo(peerId: string): Promise<{
+        registrationId: number;
+        baseKey: string;
+    } | undefined>;
     private resetPeerLocked;
     private cipherFor;
     encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{

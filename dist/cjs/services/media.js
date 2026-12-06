@@ -256,6 +256,21 @@ const isDownloadFailoverError = (error) => {
     }
     return error.code === 'service/download-failed' || error.code === 'service/media-timeout';
 };
+/**
+ * The limit an oversize verdict was charged against, when the
+ * error carries it (HB-876 addendum 2): fetchDownloadBytes
+ * records the attempt's limit — the serving host's advertised
+ * limit, or the caller's cap when it advertised none — in the
+ * error context. A non-numeric or non-positive limit is not a
+ * verdict limit; the caller falls back to the requested host.
+ */
+const mediaTooLargeLimit = (error) => {
+    if (!(error instanceof errors_js_1.KernelError) || error.code !== 'service/media-too-large') {
+        return undefined;
+    }
+    const limit = error.context?.limit;
+    return typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : undefined;
+};
 /** Parse a content-length header value; anything malformed or negative is treated as unreported. */
 const parseContentLength = (response) => {
     const raw = response.headers?.get('content-length');
@@ -367,13 +382,22 @@ const defaultFetch = async (url, init) => {
         ...(init.signal ? { signal: init.signal } : {}),
         redirect: 'manual'
     });
+    // HB-876 addendum 1: report where the response actually came
+    // from — the download cap is computed against the serving
+    // host, and without the reported URL the service could only
+    // ever charge the requested host's limit. The read is
+    // defensive (a fetch implementation whose response carries
+    // no URL simply omits the field, like one that never
+    // followed a redirect).
+    const reportedUrl = response.url;
     return {
         ok: response.ok,
         status: response.status,
         json: () => response.json(),
         arrayBuffer: () => response.arrayBuffer(),
         body: response.body,
-        headers: { get: (name) => response.headers.get(name) }
+        headers: { get: (name) => response.headers.get(name) },
+        ...(typeof reportedUrl === 'string' ? { url: reportedUrl } : {})
     };
 };
 /** Redirect statuses a media fetch may be asked to follow. */
@@ -610,10 +634,21 @@ class MediaService {
         catch {
             return;
         }
+        // HB-878 addendum 2: the scheme is judged BEFORE the
+        // same-host return — a landing on plain http is a
+        // downgrade even when the host never changed, and the
+        // same-host shortcut used to wave it through unchecked
+        // (the explicit-hop guard in redirectTarget has always
+        // refused a non-https target).
+        if (parsed.protocol !== 'https:') {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a non-https URL', {
+                host: parsed.hostname
+            });
+        }
         if (parsed.hostname === requested.hostname) {
             return;
         }
-        if (parsed.protocol !== 'https:' || !this.isMediaRedirectHost(parsed.hostname)) {
+        if (!this.isMediaRedirectHost(parsed.hostname)) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a host outside the media host allowlist', {
                 host: parsed.hostname
             });
@@ -782,12 +817,18 @@ class MediaService {
         // every refresh advertises brand-new hostnames (HB-538).
         const tried = new Set();
         const skipped = new Set();
+        // HB-900: real attempts are counted separately from the
+        // tried set — a force-refresh under a changed connection
+        // may clear `tried` to re-allow a host (below), and the
+        // HB-538 budget must keep bounding the total work per
+        // call even then.
+        let attempts = 0;
         let lastError;
         let lastHost = '';
         let attempted = false;
         let skippedForLimit = false;
         for (;;) {
-            if (tried.size >= MAX_UPLOAD_ATTEMPTS) {
+            if (attempts >= MAX_UPLOAD_ATTEMPTS) {
                 break;
             }
             const host = hostnames.find((hostname) => !tried.has(hostname) && !skipped.has(hostname));
@@ -809,6 +850,7 @@ class MediaService {
                 continue;
             }
             tried.add(host);
+            attempts += 1;
             lastHost = host;
             attempted = true;
             const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}${options.newsletter === true ? '&server_thumb_gen=1' : ''}`;
@@ -881,8 +923,9 @@ class MediaService {
                 lastError = error;
                 // No refresh once the attempt budget is spent: no further
                 // attempt would consume the fresh connection.
-                if (tried.size < MAX_UPLOAD_ATTEMPTS) {
+                if (attempts < MAX_UPLOAD_ATTEMPTS) {
                     try {
+                        const authBeforeRefresh = conn.auth;
                         conn = await this.refreshMediaConn(true);
                         hostnames = this.uploadHostnames(conn);
                         // HB-683 add. 1: the refresh replaced the
@@ -894,6 +937,23 @@ class MediaService {
                         // hostname set entirely). Without this the
                         // skip was permanent for the whole call.
                         skipped.clear();
+                        // HB-900: the same re-evaluation for `tried`
+                        // when the refresh actually changed the
+                        // connection — a host that failed under the
+                        // old auth (a transient 503, a stale-auth
+                        // 401) may well serve under the fresh one,
+                        // and with a single-host media_conn the
+                        // unrevisited tried set made the refresh
+                        // dead work: the call died on its one
+                        // attempt while the fresh auth went unused.
+                        // An unchanged auth proves nothing changed
+                        // for the hosts already tried, so their
+                        // verdicts stand. The attempt budget above
+                        // is counted separately and still bounds
+                        // the retries.
+                        if (conn.auth !== authBeforeRefresh) {
+                            tried.clear();
+                        }
                     }
                     catch {
                         // A failed refresh keeps the current host list; the
@@ -1048,7 +1108,13 @@ class MediaService {
                 // A 200 reply to a ranged request means the host
                 // ignored the range: this reply is the whole body
                 // from byte zero, so what was accumulated is dropped.
-                const ranged = offset > 0 && response.status === 206;
+                // HB-877 addendum 4: a 206 is a partial-content reply
+                // by definition, so it is validated as one wherever
+                // it lands — including as the answer to a request
+                // that carried no Range at all (offset 0), where the
+                // old offset gate let it pass as a complete body
+                // with its content-range never even read.
+                const ranged = response.status === 206;
                 const base = ranged ? offset : 0;
                 if (ranged) {
                     // HB-877: the segment is appended at exactly the
@@ -1064,7 +1130,17 @@ class MediaService {
                     if (typeof rangeHeader === 'string' && range === undefined) {
                         throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply carried an unparseable content-range', {});
                     }
-                    if (range !== undefined && range.start !== offset) {
+                    if (range === undefined) {
+                        // HB-877 addendum 2: no content-range header
+                        // at all — a 206 must carry one (RFC 9110
+                        // §14.4), and without it the segment's offset
+                        // is the host's unverifiable claim, so the
+                        // reply is refused at this gate instead of
+                        // being appended blind and failing only as a
+                        // downstream hash/MAC mismatch.
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply carried no content-range', {});
+                    }
+                    if (range.start !== offset) {
                         throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply starts at a different offset than requested', {
                             requestedStart: offset,
                             receivedStart: range.start
@@ -1086,7 +1162,15 @@ class MediaService {
                             total: expectedTotal
                         });
                     }
-                    if (ranged && knownTotal !== undefined && expectedTotal !== knownTotal) {
+                    // HB-877 addendum 3: the agreement check is NOT
+                    // gated on the reply being ranged — a 200 that
+                    // answers a ranged request by restarting the
+                    // body restates the total too, and a restated
+                    // total contradicting the one an earlier
+                    // attempt established is the same misreport,
+                    // refused here instead of overwriting
+                    // knownTotal and failing downstream.
+                    if (knownTotal !== undefined && expectedTotal !== knownTotal) {
                         throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply changed the total length mid-download', {
                             expected: knownTotal,
                             received: expectedTotal
@@ -1094,9 +1178,28 @@ class MediaService {
                     }
                     knownTotal = expectedTotal;
                 }
-                const segmentLimit = limit - base;
+                // HB-876 addendum 1: the cap follows the host that
+                // actually serves this reply, not only the host the
+                // URL named — a fetch that followed a redirect
+                // internally reports the landing in response.url,
+                // and that host's advertised limit (or the
+                // configured cap, when it advertised none) is the
+                // one the segment is charged against. The requested
+                // host's smaller limit no longer fails a download a
+                // roomier serving host would have served, and a
+                // serving host's own smaller limit binds instead.
+                let attemptLimit = limit;
+                if (typeof response.url === 'string' && response.url.length > 0) {
+                    try {
+                        attemptLimit = this.downloadLimitBytes(new URL(response.url).hostname);
+                    }
+                    catch {
+                        attemptLimit = limit;
+                    }
+                }
+                const segmentLimit = attemptLimit - base;
                 if (segmentLimit <= 0) {
-                    throw new errors_js_1.KernelError('service/media-too-large', `media download exceeded the limit of ${limit} bytes`, { limit });
+                    throw new errors_js_1.KernelError('service/media-too-large', `media download exceeded the limit of ${attemptLimit} bytes`, { limit: attemptLimit });
                 }
                 const partial = { bytes: new Uint8Array(0) };
                 let segment;
@@ -1105,6 +1208,21 @@ class MediaService {
                 }
                 catch (error) {
                     if (error instanceof errors_js_1.KernelError) {
+                        // HB-876 addendum 2: an oversize verdict
+                        // from the body read is charged against
+                        // this attempt's limit — the serving
+                        // host's advertised limit, or the
+                        // caller's cap when it advertised none —
+                        // not against the segment's remaining
+                        // allowance, which shrinks as a resumed
+                        // body grows. Carry the attempt limit in
+                        // the error context so the failover
+                        // decision can tell a host limit from the
+                        // caller cap; the message still names the
+                        // segment allowance that tripped the read.
+                        if (error.code === 'service/media-too-large') {
+                            throw new errors_js_1.KernelError(error.code, error.message, { limit: attemptLimit });
+                        }
                         throw error;
                     }
                     // The stream failed mid-read: keep the bytes
@@ -1181,10 +1299,15 @@ class MediaService {
             hostnames = [DEFAULT_MEDIA_HOST];
         }
         const tried = new Set();
+        // HB-900: as on the upload side, real attempts are
+        // counted separately from the tried set so a refresh
+        // under a changed connection can re-allow a host
+        // without unbounding the HB-538 budget.
+        let attempts = 0;
         let lastError;
         let lastHost = '';
         for (;;) {
-            if (tried.size >= MAX_DOWNLOAD_ATTEMPTS) {
+            if (attempts >= MAX_DOWNLOAD_ATTEMPTS) {
                 break;
             }
             const host = hostnames.find((hostname) => !tried.has(hostname));
@@ -1192,6 +1315,7 @@ class MediaService {
                 break;
             }
             tried.add(host);
+            attempts += 1;
             lastHost = host;
             try {
                 return await this.fetchDownload(request, `https://${host}${directPath}`);
@@ -1204,22 +1328,43 @@ class MediaService {
                 // fails over like a fetch failure. An oversize
                 // verdict at the caller's own configured cap
                 // stays terminal: no host may exceed it.
+                // HB-876 addendum 2: the verdict is charged
+                // against the limit the attempt actually ran
+                // under — the SERVING host's advertised limit,
+                // which fetchDownloadBytes carries in the error
+                // context — not the requested host's. A redirect
+                // onto a smaller-limit host must fail over like
+                // a direct fetch from that host; a verdict at
+                // the caller cap stays terminal. An error with
+                // no verdict limit falls back to the requested
+                // host's advertised limit (the HB-876 discipline).
+                const verdictLimit = mediaTooLargeLimit(error);
                 const hostLimit = advertisedLimitIn(conn?.hosts, host);
                 const failoverable = isDownloadFailoverError(error) ||
                     (error instanceof errors_js_1.KernelError &&
                         error.code === 'service/media-too-large' &&
-                        hostLimit !== undefined &&
-                        hostLimit < this.maxDownloadBytes);
+                        (verdictLimit !== undefined
+                            ? verdictLimit < this.maxDownloadBytes
+                            : hostLimit !== undefined && hostLimit < this.maxDownloadBytes));
                 if (!failoverable) {
                     throw error;
                 }
                 lastError = error;
-                if (tried.size < MAX_DOWNLOAD_ATTEMPTS) {
+                if (attempts < MAX_DOWNLOAD_ATTEMPTS) {
                     try {
+                        const authBeforeRefresh = conn?.auth;
                         conn = await this.refreshMediaConn(true);
                         const refreshed = dedupHostnames(conn);
                         if (refreshed.length > 0) {
                             hostnames = refreshed;
+                        }
+                        // HB-900: a refresh that changed the
+                        // connection re-opens the hosts already
+                        // tried — the failure may have belonged to
+                        // the old auth, not the host — under the
+                        // separately counted attempt budget.
+                        if (conn.auth !== authBeforeRefresh) {
+                            tried.clear();
                         }
                     }
                     catch {
@@ -1351,6 +1496,23 @@ class MediaService {
             // constant factor of the bytes actually received.
             let out = new Uint8Array(8192);
             let total = 0;
+            // HB-764 addendum 1: the byte cap cannot bound a stream
+            // whose reads keep resolving without delivering bytes —
+            // an endless run of empty chunks (or of reads resolving
+            // with no value at all) never grows `total`, and because
+            // every read resolves as a microtask, the abort timer
+            // (a macrotask) starves and never fires either, so the
+            // loop spun forever at full CPU. The deadline the timer
+            // was supposed to enforce is therefore re-checked
+            // against the wall clock every few reads: real time
+            // advances even while the microtask queue never drains.
+            // (Date.now, not the injected clock — that clock drives
+            // media-conn TTL bookkeeping and may stand still; the
+            // timer this backstops is a real one.) A read phase
+            // that outlives the fetch timeout fails with the same
+            // 'service/media-timeout' the abort would have raised.
+            const readStartedAt = Date.now();
+            let reads = 0;
             try {
                 for (;;) {
                     // Each chunk read runs under the same timeout as
@@ -1359,6 +1521,10 @@ class MediaService {
                     const { done, value } = await this.bodyWithTimeout(signal, () => reader.read());
                     if (done) {
                         break;
+                    }
+                    reads += 1;
+                    if (reads % 1024 === 0 && (signal.aborted || Date.now() - readStartedAt >= this.timeoutMs)) {
+                        throw mediaTimeoutError(this.timeoutMs);
                     }
                     if (value) {
                         total += value.byteLength;

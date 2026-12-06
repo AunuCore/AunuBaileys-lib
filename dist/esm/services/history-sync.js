@@ -131,6 +131,13 @@ export const buildHistorySyncOnDemandRequest = (input) => {
  * are unrecorded, so any bytes produced here would be invented.
  */
 export const encodeHistorySyncOnDemandRequest = (descriptor) => {
+    // HB-903: a null descriptor used to reach `descriptor.requestFieldName`
+    // and surface as a raw TypeError. Refuse a missing descriptor with the
+    // same structured error, naming the recorded constants instead of
+    // dereferencing the absent value.
+    if (descriptor === null || descriptor === undefined) {
+        throw new KernelError('content/history-sync-on-demand-wire-unrecorded', `the wire shape of ${HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME} is not recorded in the protocol notes (no member value, field number or wire type for ${HISTORY_SYNC_ON_DEMAND_MEMBER_NAME}); encoding it would be a guess, so it is refused`, { recordedName: HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, memberName: HISTORY_SYNC_ON_DEMAND_MEMBER_NAME });
+    }
     throw new KernelError('content/history-sync-on-demand-wire-unrecorded', `the wire shape of ${descriptor.requestFieldName} is not recorded in the protocol notes (no member value, field number or wire type for ${descriptor.memberName}); encoding it would be a guess, so it is refused`, { recordedName: HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, memberName: HISTORY_SYNC_ON_DEMAND_MEMBER_NAME });
 };
 //# sourceMappingURL=history-sync.js.map

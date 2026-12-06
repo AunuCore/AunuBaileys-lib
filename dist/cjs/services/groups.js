@@ -80,6 +80,29 @@ const copyGroupMetadata = (metadata) => ({
         : {})
 });
 /**
+ * Strict non-negative integer parse for server-supplied values
+ * that are surfaced to the host as facts (HB-897, mirroring the
+ * HB-888 helper in newsletter.ts and the HB-856/HB-859 helper in
+ * notifications.ts): unlike sanitizeInt, which collapses garbage
+ * to its fallback, a value that is not a finite non-negative number
+ * (or a non-empty string that parses to one) is rejected as
+ * undefined, so the caller can omit the field instead of surfacing
+ * a fabricated 0 the server never sent.
+ */
+const strictNonNegativeInt = (value) => {
+    if (typeof value !== 'number' && typeof value !== 'string') {
+        return undefined;
+    }
+    if (typeof value === 'string' && value.trim().length === 0) {
+        return undefined;
+    }
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+        return undefined;
+    }
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed));
+};
+/**
  * Parse one recorded encryption-key child (D-1722-A): `key_id` /
  * `key_update_time` numeric attributes plus raw key bytes as the node
  * content. A child without byte content is not a key — it yields
@@ -89,9 +112,23 @@ const parseGroupEncryptionKey = (node) => {
     if (node === undefined || !(node.content instanceof Uint8Array) || node.content.length === 0) {
         return undefined;
     }
+    // HB-897: sanitizeInt collapsed a present-but-garbage key_id /
+    // key_update_time ("abc") to its 0 fallback, fabricating a key
+    // identity the server never issued. A key child whose numeric
+    // attributes do not parse is not a usable key — it yields
+    // undefined, like a child without byte content. An absent
+    // attribute keeps the previous 0 default (not part of the
+    // filing); only present garbage is refused.
+    const keyIdRaw = (0, iq_js_1.attrOf)(node, 'key_id');
+    const keyUpdateTimeRaw = (0, iq_js_1.attrOf)(node, 'key_update_time');
+    const keyId = keyIdRaw === undefined ? 0 : strictNonNegativeInt(keyIdRaw);
+    const keyUpdateTime = keyUpdateTimeRaw === undefined ? 0 : strictNonNegativeInt(keyUpdateTimeRaw);
+    if (keyId === undefined || keyUpdateTime === undefined) {
+        return undefined;
+    }
     return {
-        keyId: (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(node, 'key_id'), 0),
-        keyUpdateTime: (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(node, 'key_update_time'), 0),
+        keyId,
+        keyUpdateTime,
         key: node.content
     };
 };
@@ -148,11 +185,21 @@ const parseGroupNode = (group) => {
     }
     const creation = (0, iq_js_1.attrOf)(group, 'creation');
     if (creation !== undefined) {
-        metadata.creation = (0, iq_js_1.sanitizeInt)(creation, 0);
+        // HB-897: a garbage creation stamp used to collapse to the
+        // fabricated epoch 0; omit the field instead, like absence.
+        const parsed = strictNonNegativeInt(creation);
+        if (parsed !== undefined) {
+            metadata.creation = parsed;
+        }
     }
     const ephemeral = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(group, 'ephemeral'), 'expiration');
     if (ephemeral !== undefined) {
-        metadata.ephemeralDuration = (0, iq_js_1.sanitizeInt)(ephemeral, 0);
+        // HB-897: same collapse as creation — a garbage expiration
+        // used to surface as a fabricated "ephemeral off" (0).
+        const parsed = strictNonNegativeInt(ephemeral);
+        if (parsed !== undefined) {
+            metadata.ephemeralDuration = parsed;
+        }
     }
     if (descNode) {
         const description = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(descNode, 'body'));
@@ -199,6 +246,19 @@ class GroupsService {
     metadataInFlight = new Map();
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     metadataFetchTicket = new Map();
+    /**
+     * HB-795 add. 2 / HB-912: per-key write sequence of the metadata
+     * cache. Every cache write, merge, or invalidation moves the
+     * sequence for its key, so a bulk result sent before the newer
+     * write can tell it is stale and must not overwrite the fresher
+     * entry (see fetchAllParticipating). The map is bounded by the
+     * cache itself — evicting an entry drops its sequence too.
+     */
+    metadataCacheSeq = new Map();
+    /** HB-912: unsubscribe handle for the groups.update merge listener. */
+    unsubscribeGroupsUpdate;
+    /** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
+    unsubscribeGroupParticipantsUpdate;
     metadataCacheSize;
     constructor(port, bus, options) {
         this.port = port;
@@ -213,20 +273,68 @@ class GroupsService {
         this.metadataCacheSize =
             size === undefined ? DEFAULT_METADATA_CACHE_SIZE : Number.isSafeInteger(size) && size >= 0 ? size : DEFAULT_METADATA_CACHE_SIZE;
         this.iq = new iq_js_1.IqClient(port);
+        // HB-912: inbound group notifications change the group's
+        // state on the server while the cached metadata keeps serving
+        // the pre-notification values. Merge each partial update into
+        // the cached entry (see mergeGroupUpdate). The subscription is
+        // owned by this service and removed by dispose().
+        this.unsubscribeGroupsUpdate = this.bus?.on('groups.update', (payload) => {
+            for (const update of payload.groups) {
+                this.mergeGroupUpdate(update);
+            }
+        });
+        // HB-912 add. 1: a w:gp2 add/remove notification changes the
+        // group's roster on the server while the cached metadata keeps
+        // serving the pre-notification roster and size. The roster is
+        // only ever read from a full fetch, so the cached entry is
+        // dropped — the next read refetches fresh — instead of merging
+        // the partial participant list (a partial list must never
+        // overwrite the full roster, and the merge path's early return
+        // protects exactly that, HB-795 add. 2). Dropping the entry
+        // also drops its write sequence, so a bulk result sent before
+        // the notification cannot repopulate it. The subscription is
+        // owned by this service and removed by dispose().
+        this.unsubscribeGroupParticipantsUpdate = this.bus?.on('group-participants.update', (payload) => {
+            if (typeof payload.id === 'string') {
+                this.invalidateGroupMetadata(payload.id);
+            }
+        });
     }
     start() { }
     dispose() {
+        this.unsubscribeGroupsUpdate?.();
+        this.unsubscribeGroupParticipantsUpdate?.();
         this.metadataCache.clear();
         this.metadataInFlight.clear();
         this.metadataFetchTicket.clear();
+        this.metadataCacheSeq.clear();
     }
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
     invalidateGroupMetadata(jid) {
         if (jid === undefined) {
             this.metadataCache.clear();
+            this.metadataCacheSeq.clear();
+            // HB-795 add. 3: retiring the tickets is what stops a
+            // fetch that was already in flight from writing its
+            // stale snapshot back over the invalidation when it
+            // resolves — the fetch keeps its own result for its
+            // caller, it only loses the right to write the cache.
+            // A later fetch mints a fresh ticket and writes as
+            // usual, so the retirement is not permanent.
+            this.metadataFetchTicket.clear();
             return;
         }
-        this.metadataCache.delete(normalizeGroupId(jid));
+        const key = normalizeGroupId(jid);
+        this.metadataCache.delete(key);
+        // HB-795 add. 2: dropping the sequence marks the key changed —
+        // a bulk result snapshotted before this invalidation sees the
+        // sequence gone and must not repopulate the entry.
+        this.metadataCacheSeq.delete(key);
+        // HB-795 add. 3: same generation move for the single-fetch
+        // write path, which consults only the ticket (see
+        // getGroupMetadata) — without it the in-flight fetch
+        // resurrects the dropped entry when it resolves.
+        this.metadataFetchTicket.delete(key);
     }
     cacheMetadata(metadata) {
         if (this.metadataCacheSize === 0) {
@@ -234,10 +342,77 @@ class GroupsService {
         }
         this.metadataCache.delete(metadata.id);
         this.metadataCache.set(metadata.id, metadata);
+        // HB-795 add. 2: record the write in the per-key sequence.
+        this.metadataCacheSeq.set(metadata.id, (this.metadataCacheSeq.get(metadata.id) ?? 0) + 1);
         while (this.metadataCache.size > this.metadataCacheSize) {
             const oldest = this.metadataCache.keys().next().value;
             this.metadataCache.delete(oldest);
+            this.metadataCacheSeq.delete(oldest);
         }
+    }
+    /**
+     * HB-912: merge one partial groups.update into the cached entry.
+     * Only scalar fields the notifications and the service's own
+     * mutators actually change are merged, and only into an entry
+     * that is already cached — an uncached group refetches fresh on
+     * its next read. A full record (fetchAllParticipating) carries a
+     * participants array; it is owned by the cache-write path and its
+     * HB-795 add. 2 write sequence, so it never merges here — merging
+     * one would re-introduce the stale-bulk overwrite. Fields that
+     * are not part of GroupMetadata (pictureId, inviteCode) are
+     * ignored. The merge moves the key's write sequence whether or
+     * not a value visibly changed: the notification is a post-send
+     * server event, so any bulk result sent before it is older than
+     * the merged state.
+     */
+    mergeGroupUpdate(update) {
+        if (typeof update !== 'object' || update === null || Array.isArray(update)) {
+            return;
+        }
+        const record = update;
+        if (Array.isArray(record.participants)) {
+            return;
+        }
+        const id = typeof record.id === 'string' ? record.id : undefined;
+        if (id === undefined) {
+            return;
+        }
+        const cached = this.metadataCache.get(normalizeGroupId(id));
+        if (cached === undefined) {
+            return;
+        }
+        if (typeof record.subject === 'string') {
+            cached.subject = record.subject;
+        }
+        if (typeof record.description === 'string') {
+            cached.description = record.description;
+        }
+        if (typeof record.descriptionId === 'string') {
+            cached.descriptionId = record.descriptionId;
+        }
+        if (typeof record.announce === 'boolean') {
+            cached.announce = record.announce;
+        }
+        if (typeof record.restrict === 'boolean') {
+            cached.restrict = record.restrict;
+        }
+        if (typeof record.joinApprovalMode === 'boolean') {
+            cached.joinApprovalMode = record.joinApprovalMode;
+        }
+        if (typeof record.ephemeralDuration === 'number') {
+            cached.ephemeralDuration = record.ephemeralDuration;
+        }
+        if (record.memberAddMode === 'admin' || record.memberAddMode === 'all_member') {
+            cached.memberAddMode = record.memberAddMode;
+        }
+        // HB-795 add. 3: the merge is a post-send server event, so it
+        // is newer than any in-flight single fetch's snapshot — the
+        // fetch must not overwrite the merged entry when it resolves.
+        // Retire its ticket the same way an invalidation does (the
+        // fetch keeps its own result for its caller); a later fetch
+        // mints a fresh ticket and writes as usual.
+        this.metadataFetchTicket.delete(cached.id);
+        this.metadataCacheSeq.set(cached.id, (this.metadataCacheSeq.get(cached.id) ?? 0) + 1);
     }
     groupQuery(jid, type, children) {
         // HB-849 (+ add. 1): the id used to be passed through raw as
@@ -604,10 +779,19 @@ class GroupsService {
         if (setting.restrict !== undefined && typeof setting.restrict !== 'boolean') {
             throw new errors_js_1.KernelError('service/invalid-request', 'group settingUpdate restrict must be a boolean when present', {});
         }
+        // HB-751 add. 2: the setting used to have no memberAddMode key
+        // at all, so a caller passing one alongside a valid setting got
+        // a partial application with no signal — the announcement went
+        // out, the member-add mode was silently dropped. Accept the
+        // key with the same validation and wire shape as the dedicated
+        // memberAddMode method below.
+        if (setting.memberAddMode !== undefined && setting.memberAddMode !== 'admin' && setting.memberAddMode !== 'all_member') {
+            throw new errors_js_1.KernelError('service/invalid-request', "group settingUpdate memberAddMode must be 'admin' or 'all_member' when present", {});
+        }
         // HB-729 add. 4: an empty setting (or one whose keys are all
         // undefined) used to resolve as a success while sending
         // nothing; refuse it like chatModify refuses an empty mod.
-        if (setting.announce === undefined && setting.restrict === undefined) {
+        if (setting.announce === undefined && setting.restrict === undefined && setting.memberAddMode === undefined) {
             throw new errors_js_1.KernelError('service/invalid-request', 'group settingUpdate requires at least one defined setting', {});
         }
         // HB-871: the emit below carries the normalized id (see
@@ -634,18 +818,30 @@ class GroupsService {
                 await this.groupQuery(jid, 'set', [{ tag: setting.restrict ? 'locked' : 'unlocked', attrs: {} }]);
                 applied.restrict = setting.restrict;
             }
+            if (setting.memberAddMode !== undefined) {
+                attempted = true;
+                await this.groupQuery(jid, 'set', [
+                    {
+                        tag: 'member_add_mode',
+                        attrs: {},
+                        content: setting.memberAddMode === 'all_member' ? 'all_member_add' : 'admin_add'
+                    }
+                ]);
+                applied.memberAddMode = setting.memberAddMode;
+            }
         }
         finally {
             if (attempted) {
                 this.invalidateGroupMetadata(jid);
             }
-            if (applied.announce !== undefined || applied.restrict !== undefined) {
+            if (applied.announce !== undefined || applied.restrict !== undefined || applied.memberAddMode !== undefined) {
                 this.bus?.emit('groups.update', {
                     groups: [
                         {
                             id,
                             ...(applied.announce !== undefined ? { announce: applied.announce } : {}),
-                            ...(applied.restrict !== undefined ? { restrict: applied.restrict } : {})
+                            ...(applied.restrict !== undefined ? { restrict: applied.restrict } : {}),
+                            ...(applied.memberAddMode !== undefined ? { memberAddMode: applied.memberAddMode } : {})
                         }
                     ]
                 });
@@ -742,6 +938,13 @@ class GroupsService {
         // was sent and reflects server state at least as new, so
         // the bulk pass must not delete it (see the loop below).
         const ticketsAtSend = new Map(this.metadataFetchTicket);
+        // HB-795 add. 2: snapshot the cache write sequences alongside
+        // the tickets. A single fetch that starts after the bulk query
+        // was sent can resolve first with newer data; its cache write
+        // moves this key's sequence, so the bulk pass arriving later
+        // can tell its record is older and must not overwrite the
+        // fresher entry (see the loop below).
+        const seqAtSend = new Map(this.metadataCacheSeq);
         const result = await this.iq.queryIq({
             to: iq_js_1.GROUP_SERVER_JID,
             xmlns: 'w:g2',
@@ -775,6 +978,17 @@ class GroupsService {
                 const sentTicket = ticketsAtSend.get(meta.id);
                 if (sentTicket !== undefined && this.metadataFetchTicket.get(meta.id) === sentTicket) {
                     this.metadataFetchTicket.delete(meta.id);
+                }
+                // HB-795 add. 2: the bulk record is only as new as the
+                // query that produced it. When a newer single fetch —
+                // or a groups.update merge (HB-912), or an
+                // invalidation — moved this key's write sequence after
+                // the bulk query was sent, the bulk record is older
+                // than the cached entry and must not overwrite it.
+                // The emit below still carries the bulk record to
+                // hosts; only the cache write is skipped.
+                if (this.metadataCacheSeq.get(meta.id) !== seqAtSend.get(meta.id)) {
+                    continue;
                 }
                 // HB-794: the cache holds a copy, not the object handed
                 // back to the caller and emitted on the bus.

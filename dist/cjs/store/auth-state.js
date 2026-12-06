@@ -972,6 +972,39 @@ const FILE_FORMAT_VERSION = 1;
 // would wedge every later writer on the file forever.
 const FILE_LOCK_STALE_MS = 30_000;
 const FILE_LOCK_RETRY_MS = 10;
+// HB-755 add. 3: a lock whose mtime sits in the future beyond this
+// tolerance is treated like a stale lock and stolen — the mtime can
+// only come from a clock that disagrees with this machine (cross-
+// machine filesystem, skewed clock), and a lock that can never age
+// into the stale window would otherwise wedge every writer forever.
+// The tolerance is far beyond filesystem timestamp granularity and
+// ordinary NTP skew, so a live holder's lock (held for
+// milliseconds) is never stolen on this path.
+const FILE_LOCK_FUTURE_TOLERANCE_MS = 5_000;
+// HB-755 add. 3: overall deadline for acquiring the file lock (see
+// SingleFileKeyValueStoreOptions.fileLockTimeoutMs). The worst
+// legitimate wait is a stale lock ageing into the steal window
+// (30 s, or ~35 s for a lock stamped a few seconds in the future),
+// so 60 s leaves margin while still bounding a wedged writer.
+const FILE_LOCK_TIMEOUT_MS = 60_000;
+// HB-2026-1112-14 add. 3: a temp file older than this whose writer
+// process is dead is residue of a crashed write and is swept at cold
+// load. A live write holds its temp for milliseconds, so 60 s is far
+// beyond any live hold — and the pid check alone would already spare
+// a live writer, so the age gate is a second, independent guard
+// (add. 2's indiscriminate sweep deleted a live writer's temp and
+// broke its rename).
+const TEMP_STALE_MS = 60_000;
+/** True when the process still exists — EPERM means it exists but this process may not signal it. */
+const isPidAlive = (pid) => {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === 'EPERM';
+    }
+};
 const sameStamp = (a, b) => a !== undefined && b !== undefined && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 /** Whether two taken stamps describe different file states: a file present on one side and absent on the other, or two present files whose identity fields differ. */
 const stampsDiffer = (a, b) => (a === null) !== (b === null) || (a !== null && b !== null && !sameStamp(a, b));
@@ -992,11 +1025,16 @@ class SingleFileKeyValueStore {
     // atomic tmp+rename design collision-free across instances.
     instanceId = (0, node_crypto_1.randomBytes)(6).toString('hex');
     closed = false;
-    constructor(path) {
+    /** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
+    fileLockTimeoutMs;
+    constructor(path, options) {
         if (typeof path !== 'string' || path.length === 0) {
             throw new errors_js_1.ConfigError('invalid-auth-path', 'useSingleFileAuthState needs a non-empty file path');
         }
         this.path = path;
+        const timeoutMs = options?.fileLockTimeoutMs;
+        this.fileLockTimeoutMs =
+            typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : FILE_LOCK_TIMEOUT_MS;
     }
     assertOpen() {
         if (this.closed) {
@@ -1029,6 +1067,51 @@ class SingleFileKeyValueStore {
         this.fileStamp = stamp;
         this.stampKnown = true;
     }
+    /**
+     * HB-2026-1112-14 add. 3: sweep temp files orphaned by crashed
+     * writes. A temp is removed ONLY when its writer pid is dead
+     * AND its mtime is older than TEMP_STALE_MS — the AND rule can
+     * never delete a live writer's temp (add. 2's indiscriminate
+     * sweep broke a live writer's rename). Best-effort and never
+     * throwing: a missing directory or a failed stat/unlink must not
+     * fail the load that triggered the sweep.
+     */
+    async sweepStaleTemps() {
+        const dir = (0, node_path_1.dirname)(this.path);
+        const prefix = `${(0, node_path_1.basename)(this.path)}.tmp-`;
+        let names;
+        try {
+            names = await (0, promises_1.readdir)(dir);
+        }
+        catch {
+            return;
+        }
+        const now = Date.now();
+        for (const name of names) {
+            if (!name.startsWith(prefix)) {
+                continue;
+            }
+            const pidText = name.slice(prefix.length).split('-', 1)[0] ?? '';
+            if (!/^\d+$/.test(pidText)) {
+                continue;
+            }
+            const pid = Number(pidText);
+            if (!Number.isSafeInteger(pid) || pid <= 0 || isPidAlive(pid)) {
+                continue;
+            }
+            let mtimeMs;
+            try {
+                mtimeMs = (await (0, promises_1.stat)((0, node_path_1.join)(dir, name))).mtimeMs;
+            }
+            catch {
+                continue;
+            }
+            if (now - mtimeMs <= TEMP_STALE_MS) {
+                continue;
+            }
+            await (0, promises_1.unlink)((0, node_path_1.join)(dir, name)).catch(() => undefined);
+        }
+    }
     async loadMap() {
         this.assertOpen();
         if (this.cache) {
@@ -1058,6 +1141,12 @@ class SingleFileKeyValueStore {
             return this.loading;
         }
         const pending = (async () => {
+            // HB-2026-1112-14 add. 3: clear out temp files orphaned
+            // by crashed writes before reading — the sweep only
+            // removes a temp whose writer pid is dead AND whose
+            // mtime is older than TEMP_STALE_MS, so it can never
+            // touch a live writer's temp.
+            await this.sweepStaleTemps();
             // HB-755 addendum 2: the stamp recorded for the cache
             // must describe the bytes actually read. The old shape
             // read the file first and stat-ed it afterwards
@@ -1185,9 +1274,17 @@ class SingleFileKeyValueStore {
      * exit path. A lock older than FILE_LOCK_STALE_MS is stolen (see
      * the constant). The retry timer is owned by this awaited
      * operation and always fires before it settles.
+     * HB-755 add. 3: the loop used to have no deadline — a lock
+     * whose mtime sits in the future was never stolen (its age stays
+     * negative forever), so a writer waited forever. A future mtime
+     * beyond FILE_LOCK_FUTURE_TOLERANCE_MS is now stolen like a stale
+     * one, and the wait is bounded by fileLockTimeoutMs: when the
+     * deadline passes the write rejects with `auth-state/lock-timeout`
+     * instead of hanging.
      */
     async acquireFileLock() {
         const lockPath = `${this.path}.lock`;
+        const startedAt = Date.now();
         for (;;) {
             try {
                 const handle = await (0, promises_1.open)(lockPath, 'wx', 0o600);
@@ -1202,9 +1299,20 @@ class SingleFileKeyValueStore {
                 }
             }
             const info = await (0, promises_1.stat)(lockPath).catch(() => undefined);
-            if (info !== undefined && Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS) {
+            // HB-755 add. 3: steal a lock that is stale by age, or
+            // stamped in the future beyond clock tolerance — either
+            // way no live holder can be behind it.
+            if (info !== undefined &&
+                (Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)) {
                 await (0, promises_1.unlink)(lockPath).catch(() => undefined);
                 continue;
+            }
+            // HB-755 add. 3: a lock that is neither stealable nor
+            // released (stat failing, or a holder refreshing its
+            // mtime forever) used to wedge the writer without end —
+            // refuse with a structured error once the deadline passes.
+            if (Date.now() - startedAt >= this.fileLockTimeoutMs) {
+                fail('lock-timeout', `timed out after ${this.fileLockTimeoutMs}ms waiting for the auth-state file lock at ${lockPath}`, { lockPath, timeoutMs: this.fileLockTimeoutMs });
             }
             await new Promise((resolve) => {
                 setTimeout(resolve, FILE_LOCK_RETRY_MS);
@@ -1251,59 +1359,73 @@ class SingleFileKeyValueStore {
         // soon as this write wins a quiet window. An unknown stamp
         // (stat failed at load) skips the check, matching
         // loadMap's keep-trusting-the-cache fallback.
-        for (;;) {
-            const current = await this.loadMap();
-            const loadedStamp = this.stampKnown ? this.fileStamp : undefined;
-            const candidate = new Map(current);
-            if (!mutate(candidate)) {
-                if (tempWritten) {
-                    // An earlier pass of this write persisted a temp
-                    // file the reload made unnecessary (the mutation
-                    // is already reflected on disk); remove it
-                    // best-effort rather than littering the directory.
-                    await (0, promises_1.unlink)(tempPath).catch(() => undefined);
+        // HB-2026-1112-14 add. 3: the temp file is a full copy of
+        // the auth state, key material included. A failure after
+        // the temp was written used to leave it orphaned on disk —
+        // the only unlink lived on the no-op early return. The temp
+        // name is unique per write (pid + instanceId +
+        // writeCounter), so a best-effort unlink on every exit path
+        // can never touch another writer's temp; after a successful
+        // rename the path is already gone and the unlink is a
+        // swallowed ENOENT.
+        try {
+            for (;;) {
+                const current = await this.loadMap();
+                const loadedStamp = this.stampKnown ? this.fileStamp : undefined;
+                const candidate = new Map(current);
+                if (!mutate(candidate)) {
+                    if (tempWritten) {
+                        // An earlier pass of this write persisted a temp
+                        // file the reload made unnecessary (the mutation
+                        // is already reflected on disk); remove it
+                        // best-effort rather than littering the directory.
+                        await (0, promises_1.unlink)(tempPath).catch(() => undefined);
+                    }
+                    return;
                 }
-                return;
-            }
-            next = candidate;
-            const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) });
-            // The file holds private key material, so it is created
-            // owner-only (HB-646 / SCAN-S2) instead of inheriting the
-            // process umask, and the rename target is chmodded as well
-            // so a file that pre-exists with looser permissions is
-            // tightened on the first write. chmod is best-effort:
-            // platforms without POSIX modes must not fail the save.
-            //
-            // Durability (HB-365 addendum, faset v3): tmp+rename is
-            // atomic against a PROCESS crash but not against an OS
-            // crash or power loss — without fsync the rename can land
-            // while the payload never reached the disk, leaving a torn
-            // or stale creds file. So the temp file's fd is synced
-            // BEFORE the rename (a sync failure fails the write, and
-            // persist-then-commit keeps the old cache), and the
-            // containing directory is synced after it so the rename
-            // itself is durable. The directory sync is best-effort:
-            // platforms that cannot sync a directory handle must not
-            // fail the save.
-            const handle = await (0, promises_1.open)(tempPath, 'w', 0o600);
-            try {
-                await handle.writeFile(payload, 'utf8');
-                await handle.sync();
-            }
-            finally {
-                await handle.close();
-            }
-            tempWritten = true;
-            if (loadedStamp !== undefined) {
-                const now = await this.statStamp();
-                const changed = now !== undefined &&
-                    ((now === null) !== (loadedStamp === null) || (now !== null && loadedStamp !== null && !sameStamp(now, loadedStamp)));
-                if (changed) {
-                    continue;
+                next = candidate;
+                const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) });
+                // The file holds private key material, so it is created
+                // owner-only (HB-646 / SCAN-S2) instead of inheriting the
+                // process umask, and the rename target is chmodded as well
+                // so a file that pre-exists with looser permissions is
+                // tightened on the first write. chmod is best-effort:
+                // platforms without POSIX modes must not fail the save.
+                //
+                // Durability (HB-365 addendum, faset v3): tmp+rename is
+                // atomic against a PROCESS crash but not against an OS
+                // crash or power loss — without fsync the rename can land
+                // while the payload never reached the disk, leaving a torn
+                // or stale creds file. So the temp file's fd is synced
+                // BEFORE the rename (a sync failure fails the write, and
+                // persist-then-commit keeps the old cache), and the
+                // containing directory is synced after it so the rename
+                // itself is durable. The directory sync is best-effort:
+                // platforms that cannot sync a directory handle must not
+                // fail the save.
+                const handle = await (0, promises_1.open)(tempPath, 'w', 0o600);
+                try {
+                    await handle.writeFile(payload, 'utf8');
+                    await handle.sync();
                 }
+                finally {
+                    await handle.close();
+                }
+                tempWritten = true;
+                if (loadedStamp !== undefined) {
+                    const now = await this.statStamp();
+                    const changed = now !== undefined &&
+                        ((now === null) !== (loadedStamp === null) || (now !== null && loadedStamp !== null && !sameStamp(now, loadedStamp)));
+                    if (changed) {
+                        continue;
+                    }
+                }
+                await (0, promises_1.rename)(tempPath, this.path);
+                break;
             }
-            await (0, promises_1.rename)(tempPath, this.path);
-            break;
+        }
+        finally {
+            await (0, promises_1.unlink)(tempPath).catch(() => undefined);
         }
         try {
             await (0, promises_1.chmod)(this.path, 0o600);
@@ -1356,7 +1478,10 @@ class SingleFileKeyValueStore {
 }
 exports.SingleFileKeyValueStore = SingleFileKeyValueStore;
 const useSingleFileAuthState = (path, options = {}) => {
-    return buildAuthState(new SingleFileKeyValueStore(path), options, true);
+    // HB-808: options.fileLockTimeoutMs is dereferenced below, before
+    // buildAuthState's own guard can run.
+    checkOptionsShape(options);
+    return buildAuthState(new SingleFileKeyValueStore(path, options.fileLockTimeoutMs === undefined ? undefined : { fileLockTimeoutMs: options.fileLockTimeoutMs }), options, true);
 };
 exports.useSingleFileAuthState = useSingleFileAuthState;
 const TABLE_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;

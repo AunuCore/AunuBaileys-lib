@@ -38,12 +38,24 @@ export interface StoredMessage {
 export interface MessageStore {
     upsert(chatId: string, message: StoredMessage): void;
     get(chatId: string, id: string): StoredMessage | undefined;
+    /**
+     * The INBOUND record under an id, when the store keeps one
+     * record per direction (HB-910): get() answers retry receipts
+     * from the outbound record first, so a colliding inbound
+     * record is shadowed there — the post-restart committed-check
+     * must read the inbound side explicitly instead. Optional:
+     * a host store without it falls back to get() (the old,
+     * shadow-blind behaviour for colliding ids only).
+     */
+    getInbound?(chatId: string, id: string): StoredMessage | undefined;
 }
 /** In-memory store: per-chat bounded maps inside a bounded chat map. */
 export declare class MemoryMessageStore implements MessageStore {
     private readonly chats;
     upsert(chatId: string, message: StoredMessage): void;
     get(chatId: string, id: string): StoredMessage | undefined;
+    /** The inbound record only — the committed-check reads this side explicitly (HB-910). */
+    getInbound(chatId: string, id: string): StoredMessage | undefined;
 }
 export interface DeadLetterEntry {
     chatId: string;
@@ -180,6 +192,19 @@ export type MessagesEventMap = {
         id: string;
         code: string;
     };
+    /**
+     * An incoming retry receipt was dropped because its peer's
+     * retry-receipt chain is at its depth cap (HB-885 addendum 1):
+     * the drop is observable here, never silent — the peer re-asks
+     * on its next decrypt failure, so a transient flood loses
+     * nothing permanently, and a legitimate receipt from another
+     * peer is never delayed behind this peer's backlog.
+     */
+    'messages.retry-receipt-overflow': {
+        chatId: string;
+        id: string;
+        code: string;
+    };
     'messages.lock-watchdog': {
         chatId: string;
         waitedMs: number;
@@ -255,6 +280,17 @@ export type MessagesEventMap = {
 export interface SendOptions {
     messageId?: string;
     messageSecret?: Uint8Array;
+    /**
+     * Internal: this send is a retry-receipt re-send replaying our
+     * own stored outbound message at the peer's explicit request
+     * (HB-910 addendum 1). The duplicate-id guard's
+     * inbound-collision branch does not apply to it: the message
+     * was already sent under this id once, so refusing it would
+     * strand the peer's copy — the guard exists to stop the caller
+     * minting a colliding send, not to block a requested replay
+     * (HB-694 pins the re-send). Hosts must not set this.
+     */
+    retryResend?: boolean;
     peerBundle?: PeerPreKeyBundle;
     alternateAddress?: string;
     allowLidWhenPnUnknown?: boolean;
@@ -414,16 +450,34 @@ export declare class MessagesService implements DomainService {
     /** Peers whose bundle-budget exhaustion was already announced (HB-614 addendum 7): one event per episode. */
     private readonly bundleBudgetExhaustedNotified;
     /**
-     * Serial chain for retry-receipt handling (HB-614 addendum 5):
-     * the cap is charged synchronously in the handler but refunded
-     * when the re-send settles, so concurrent receipts for one
-     * peer raced charge against refund and a blind snapshot
-     * restore left the counter at N-1 after a burst of pre-send
-     * failures. Handling receipts one at a time — with the 1:1
-     * re-send awaited inside the handler — makes every charge and
-     * its refund atomic with respect to the next receipt.
+     * Serial chains for retry-receipt handling, ONE PER PEER
+     * (HB-614 addendum 5 + HB-885 addendum 1): the cap is charged
+     * synchronously in the handler but refunded when the re-send
+     * settles, so concurrent receipts for one peer raced charge
+     * against refund and a blind snapshot restore left the counter
+     * at N-1 after a burst of pre-send failures. Handling one
+     * peer's receipts one at a time — with the 1:1 re-send awaited
+     * inside the handler — makes every charge and its refund
+     * atomic with respect to that peer's next receipt. The chain
+     * used to be a single global one (HB-885 addendum 1): a flood
+     * of retry receipts from one peer then parked every other
+     * peer's legitimate receipt behind the whole backlog — at the
+     * re-send cap's worst-case cost per receipt, a delay of
+     * minutes for traffic that had nothing to do with the flood.
+     * Entries are deleted as soon as they drain; see
+     * MAX_RETRY_RECEIPT_CHAINS for the overflow rule.
      */
-    private retryReceiptChain;
+    private readonly retryReceiptChains;
+    /** Shared chain for peers arriving while the chain map is at budget (HB-885 addendum 1). */
+    private overflowRetryChain;
+    /**
+     * Base-key snapshots for the retry-receipt collision guard
+     * (HB-905), keyed `${peerChat}:${messageId}` like the retry
+     * counter: the stored session's base key captured at
+     * BASE_KEY_CHECK_RETRY, compared again at every higher count.
+     * Bounded and short-lived — see the constants.
+     */
+    private readonly retryBaseKeySnapshots;
     /**
      * Dedup keys whose receipt actually left (HB-561): a committed
      * message whose receipt send failed is NOT in here, so a
@@ -614,14 +668,22 @@ export declare class MessagesService implements DomainService {
      * 'messages/duplicate-message-id'; the same id with IDENTICAL
      * content is the HB-533 legitimate re-send and passes. An id
      * already committed as an INBOUND message is refused too
-     * (HB-737 addendum 4), under its own code: the store's get()
-     * prefers the outbound record, so a colliding send would
-     * shadow the peer's record and a later retry receipt for the
-     * PEER's message would be answered with OUR content — the
-     * exact reflection the receipt handler's fromMe check exists
-     * to prevent. A store read that fails degrades to "no record"
-     * — the guard must never fabricate a refusal from a broken
-     * store.
+     * (HB-737 addendum 4), under its own code. The inbound record
+     * is read explicitly (HB-910 addendum 1): the store's get()
+     * prefers the outbound record, so when both records coexist
+     * under one id the peer's record would otherwise be shadowed
+     * there and a re-send with content identical to our outbound
+     * record would sail through — its frame leaving under an id
+     * the peer already used for their own message. A store read
+     * that fails degrades to "no record" — the guard must never
+     * fabricate a refusal from a broken store.
+     *
+     * A retry-receipt re-send (isRetryResend) is exempt from the
+     * inbound-collision branch only: it replays OUR OWN stored
+     * outbound message at the peer's explicit request, it does not
+     * mint a new send under the id, and the receipt by construction
+     * names our message (HB-694). The outbound different-content
+     * branch still applies to it.
      */
     private assertNoConflictingCommittedId;
     private sendWithRetry;
@@ -691,6 +753,17 @@ export declare class MessagesService implements DomainService {
     private handleViewOnceUnavailableNotice;
     /** The decrypt-failure counter key for one channel: chat + canonical sender (HB-630). */
     private failureKeyOf;
+    /**
+     * Every address form of one JID known RIGHT NOW (HB-556
+     * addenda 1 + 4 + 5): the JID itself, the identity map's
+     * linked forms of it, and the device-stripped form of each.
+     * This is the set the post-wait gate and the pre-frame
+     * revalidation compare against the forms a send actually
+     * locked — the identity map mutates at runtime, so the set is
+     * recomputed at each check, never cached. A malformed identity
+     * form never widens the set.
+     */
+    private addressFormsOf;
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     private canonicalJid;
     /** The signal peer id of a JID's canonical form (HB-549 addenda 3–4): sessions are keyed under the canonical peer, never under a linked alternate form. */
@@ -818,6 +891,23 @@ export declare class MessagesService implements DomainService {
     /** The record key for one never-committed message: chat + canonical sender + id (HB-609 addendum 4, HB-700). */
     private uncommittedMessageKeyOf;
     /**
+     * Every record key form of one never-committed message (HB-609
+     * addendum 26): the canonical sender form, the raw form the
+     * stanza arrived in, and the other linked form whenever the
+     * identity map links one. A first delivery recorded before the
+     * LID<->PN link was learned sits under the raw form; a
+     * redelivery after the link lands canonicalises differently,
+     * so the lookup must consult all of the forms — the record side
+     * alone cannot close this, because the linked form did not
+     * exist when the record was written. For a 1:1 chat the chat
+     * component is the sender form itself, so it varies with the
+     * sender form, exactly like dedupKeysFor; for a group the chat
+     * is fixed and only the sender component varies.
+     */
+    private uncommittedMessageKeysFor;
+    /** A parse- or commit-failure record exists under ANY linked form of this message (HB-609 addendum 26). */
+    private uncommittedFailedHas;
+    /**
      * A pre-decrypt VALIDATION failure (HB-609 addendum 3): the
      * engine rejected the stanza before touching session state
      * (unknown ciphertext kind, empty/non-bytes body). Like a parse
@@ -940,6 +1030,30 @@ export declare class MessagesService implements DomainService {
      * decision; this only restores the observable signal.
      */
     private emitMediaRetryUpdate;
+    /**
+     * The chain key of one retry receipt (HB-885 addendum 1): the
+     * requesting peer. A 1:1 receipt names the peer in `from`; a
+     * group receipt names the group in `from` (or `to`) and the
+     * requesting member in `participant` — the member is the peer
+     * whose charge/refund bookkeeping serialises, so the member
+     * keys the chain, with the group as the fallback when no member
+     * is named. A receipt with no usable address at all shares the
+     * overflow chain.
+     */
+    private retryChainKeyOf;
+    /**
+     * Queue one retry receipt on its peer's chain (HB-885
+     * addendum 1): receipts from the same peer run strictly in
+     * arrival order (the HB-614 addendum 5 atomicity), receipts
+     * from other peers are never delayed behind this peer's
+     * backlog. A peer whose chain is at its depth cap has the
+     * receipt dropped observably; peers arriving while the chain
+     * map itself is at budget share the overflow chain, exactly
+     * like the receive queues (HB-540 / HB-742) — and the shared
+     * overflow chain itself is capped at the same depth, with the
+     * same observable drop (HB-885 addendum 2).
+     */
+    private enqueueRetryReceipt;
     private handleRetryReceipt;
     /** Dedup membership across both tiers (HB-826). */
     private dedupHas;
@@ -988,6 +1102,92 @@ export declare class MessagesService implements DomainService {
     private tryConsumeBundleInjection;
     /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */
     private restoreRetryCount;
+    /**
+     * The registration id a retry receipt stamps as a bare
+     * `<registration>` child, outside any `<keys>` bundle
+     * (HB-614 addendum 12): the peer's registration id as
+     * big-endian bytes. Shape-guarded like the bundle parser —
+     * any malformation answers undefined; this never throws.
+     */
+    private parseRetryReceiptRegistrationId;
+    /**
+     * Read the stored session's introspection facts for a peer,
+     * guarded (HB-614 addendum 12 / HB-905): a signal provider
+     * that cannot answer (a throwing store read inside the
+     * engine, an unconnected provider) degrades to "no evidence"
+     * — the recovery checks below act only on positive evidence
+     * of staleness, never on a failed read.
+     */
+    private peerSessionInfoGuarded;
+    /**
+     * Reset a peer's stored session when a bundle-less retry
+     * receipt proves it stale (HB-614 addendum 12): the receipt
+     * carries a bare `<registration>` — the peer reinstalled and
+     * stamps its NEW registration id — while the session we hold
+     * was established under a DIFFERENT, non-zero one. The donor
+     * behaviour is deleteSession on exactly this mismatch; the
+     * reset here is the v3 equivalent (session + identity pin,
+     * HB-570). A receipt WITH a bundle never reaches this check:
+     * the bundle path rebuilds the session itself. A stored
+     * registration of 0 (or no stored session at all) is no
+     * evidence — nothing is reset. The reset is best-effort: if
+     * it fails, the stale session stays and the caller's re-send
+     * runs under it exactly as before, so a broken reset surface
+     * never becomes a new failure mode for the receipt path.
+     *
+     * Deleting alone would lock the peer out (the architecture
+     * note on the entry): this service's send path never fetches
+     * a bundle from the server, so the re-send after a successful
+     * reset fails 'messages/no-session' — which the callers
+     * already roll back (the cap charge is restored) and surface
+     * as 'messages.retry-unresolvable', the correct diagnosis:
+     * the session is now CLEAN, and the next receipt the peer
+     * sends — carrying the bundle its reinstall minted — is
+     * answered by injecting that bundle and re-sending under the
+     * rebuilt session.
+     */
+    private resetPeerOnStaleRegistration;
+    /**
+     * The base-key collision guard for 1:1 retry receipts
+     * (HB-905): at BASE_KEY_CHECK_RETRY the stored session's base
+     * key is snapshotted for this (peer, message) series; at
+     * every higher count the current base key is compared — a
+     * peer whose session was genuinely rebuilt in the meantime
+     * answers under a NEW base key, so a snapshot that still
+     * matches proves the ratchet never moved and every re-send
+     * went out under the same broken session state. The session
+     * is reset (and the snapshot dropped) so the NEXT retry can
+     * rebuild it — the current re-send still runs, exactly as
+     * the donor's deleteSession lets its own flow continue. A
+     * missing session or an unreadable record is no evidence and
+     * never resets.
+     */
+    /**
+     * Snapshot the stored session's base key at the check retry
+     * (HB-905, `BASE_KEY_CHECK_RETRY = 2` — the donor's check
+     * point): the reset itself is deferred to the retry-limit
+     * branch, but the evidence must be captured while the loop
+     * is still running — by the time the cap is spent the
+     * session may already be gone and there is nothing left to
+     * compare. A missing session reads as "no evidence" and
+     * snapshots nothing; this never throws.
+     */
+    private snapshotRetryBaseKey;
+    /**
+     * Reset a session whose stored base key never changed across
+     * the retry loop (HB-905, deferred form): called only from
+     * the retry-limit branch, when the loop is over and no
+     * further re-send of this message will run. A snapshot that
+     * equals the current base key proves the ratchet never
+     * rebuilt across the whole series — the session is reset so
+     * the next message starts fresh; a changed base key, or no
+     * snapshot at all, means the session did rebuild (or was
+     * never observed stuck) and nothing is reset. The snapshot
+     * is deleted either way — one reset per loop, never more.
+     * Best-effort: a reset that throws leaves the session as
+     * it was.
+     */
+    private resetPeerOnStaleBaseKey;
     /**
      * Parse the session bundle a 1:1 retry receipt may carry
      * (HB-614): a `<registration>` child (the peer's registration id

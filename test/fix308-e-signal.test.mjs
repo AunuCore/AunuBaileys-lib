@@ -100,15 +100,28 @@ test('HB-609 add. 13: a pkmsg envelope without the message field is refused as s
 
 test('HB-609 add. 13 control: a pkmsg envelope WITH the message field still reaches the engine, and a genuine one decrypts', async () => {
 	const provider = new EngineSignalProvider(new InMemorySignalStore())
-	// Field 4 present (with junk content): the mirror must let it
+	// Field 4 present with a well-formed inner message (real
+	// public keys, valid inner shape): the mirror must let it
 	// through — the failure, if any, is the engine's to classify,
-	// never this pre-decrypt refusal.
+	// never this pre-decrypt refusal. (The original synthetic
+	// body used zero-filled key fields and a junk inner message;
+	// HB-609 addenda 18/19 in release 3.0.9 widened the mirror to
+	// refuse exactly those shapes, so the control now uses
+	// well-formed fields and keeps the same assertion.)
+	const identity = await provider.identityKeyPair()
+	const inner = new Uint8Array([
+		0x33,
+		...fieldBytes(1, identity.publicKey),
+		...fieldVarint(2, 0),
+		...fieldBytes(4, new Uint8Array([1, 2, 3])),
+		0, 0, 0, 0, 0, 0, 0, 0
+	])
 	const withMessage = new Uint8Array([
 		0x33,
 		...fieldVarint(1, 600),
-		...fieldBytes(2, new Uint8Array(33)),
-		...fieldBytes(3, new Uint8Array(33)),
-		...fieldBytes(4, new Uint8Array(10)),
+		...fieldBytes(2, identity.publicKey),
+		...fieldBytes(3, identity.publicKey),
+		...fieldBytes(4, inner),
 		...fieldVarint(5, 255),
 		...fieldVarint(6, 1)
 	])
@@ -158,7 +171,19 @@ test('HB-609 add. 14 controls: compatible bodies still reach the engine exactly 
 	// 0x43 (current 4, minimum 3) is COMPATIBLE under the tuple
 	// rule: the mirror must pass it to the engine, whose failure
 	// (no such session message / bad MAC) is not this refusal.
-	const compatible43 = new Uint8Array([0x43, ...fieldBytes(1, [1, 2, 3]), 0, 0, 0, 0, 0, 0, 0, 0])
+	// The body carries well-formed fields (a real public key as
+	// field 1, a counter, a non-empty ciphertext) so only the
+	// version rule can refuse it — HB-609 addenda 15/19/24 in
+	// release 3.0.9 widened the mirror to refuse the malformed
+	// field shapes the original synthetic body used.
+	const bIdentity = await b.identityKeyPair()
+	const compatible43 = new Uint8Array([
+		0x43,
+		...fieldBytes(1, bIdentity.publicKey),
+		...fieldVarint(2, 0),
+		...fieldBytes(4, new Uint8Array([1, 2, 3])),
+		0, 0, 0, 0, 0, 0, 0, 0
+	])
 	await assert.rejects(
 		b.decryptFromPeer(A_PEER, 'msg', compatible43),
 		(err) => isSignalError(err) && err.code !== 'signal/invalid-ciphertext'

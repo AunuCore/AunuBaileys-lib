@@ -1,5 +1,6 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
+import type { BinaryNode } from '../kernel/codec/node.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 export interface NotificationsOptions {
@@ -24,6 +25,18 @@ export interface NotificationsOptions {
     /** Called when the account default disappearing mode changes (duration and setting timestamp, seconds). */
     onDisappearingMode?: (durationSeconds: number, timestampSeconds: number) => void;
 }
+/**
+ * HB-904: read a low pre-key count out of an `encrypt` notification
+ * stanza, or undefined when the stanza carries no usable low count.
+ * The session layer (Client) reuses this directly on its notification
+ * route: NotificationsService is never constructed in-tree, so its
+ * onPreKeyCountLow callback has no consumer — without this shared
+ * read, a mid-connection low-count report would never trigger a
+ * top-up. The stanza must come from the server, and the count must
+ * parse strictly (a garbage count collapsed to 0 used to fire a
+ * spurious top-up request, HB-874).
+ */
+export declare const lowPreKeyCountFromNotification: (node: BinaryNode, from: string) => number | undefined;
 export declare class NotificationsService implements DomainService {
     private readonly port;
     private readonly bus?;

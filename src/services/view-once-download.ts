@@ -225,12 +225,21 @@ export class ViewOnceDownloader {
 		// through the getMessage port when one is wired, and the
 		// recent store is the fallback after that.
 		const resolvedMessage = await this.resolveSufficient(message)
-		const resolvedQuoted = quoted !== undefined ? await this.resolveSufficient(quoted) : undefined
 
 		const direct = mediaOf(resolvedMessage)
 		if (direct !== undefined && isMarkedViewOnce(resolvedMessage, direct)) {
 			return this.downloadMedia(resolvedMessage, direct)
 		}
+
+		// HB-909: the quoted message is resolved only once the
+		// direct copy has failed to yield view-once media —
+		// lazily, not eagerly alongside it. Resolving it up front
+		// let a failing quoted re-fetch (an insufficient quoted
+		// stub whose getMessage port throws) fail a download the
+		// direct message fully satisfied, with the misleading
+		// view-once-refetch-failed verdict of the fallback path
+		// reported for a primary path that was never tried.
+		const resolvedQuoted = quoted !== undefined ? await this.resolveSufficient(quoted) : undefined
 
 		if (resolvedQuoted !== undefined) {
 			const quotedMedia = mediaOf(resolvedQuoted)

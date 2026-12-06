@@ -185,8 +185,20 @@ export class PairingMachine {
             snapshot.windowStartedAt < 0) {
             throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot needs a non-negative integer attempts count and a finite windowStartedAt');
         }
+        // HB-907: a snapshot with attempts > 0 but windowStartedAt 0
+        // is inconsistent — in-tree snapshots encode "no window" as
+        // 0 ONLY alongside a zero count (snapshotAttemptWindow), so
+        // a positive count with a zero start is a foreign or corrupt
+        // store shape. Mapping the zero to `undefined` ("no window")
+        // latched it forever: pruneWindow returns early with no
+        // window, so the count never decayed and the machine stayed
+        // in `failed` (or kept a permanently spent partial budget)
+        // against time itself. Give the orphaned count a window
+        // that starts now — the treatment pruneWindow already gives
+        // a future start: the spent budget still applies, but only
+        // for one real window measured from the restore.
         this._attempts = snapshot.attempts;
-        this._windowStartedAt = snapshot.windowStartedAt > 0 ? snapshot.windowStartedAt : undefined;
+        this._windowStartedAt = snapshot.windowStartedAt > 0 ? snapshot.windowStartedAt : snapshot.attempts > 0 ? this.now() : undefined;
         this.pruneWindow();
         if (this._attempts >= this.maxAttempts && this._state === 'idle') {
             this._state = 'failed';

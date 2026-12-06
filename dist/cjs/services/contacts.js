@@ -120,6 +120,16 @@ class ContactsService {
                 if (!jid || !contactNode) {
                     continue;
                 }
+                // HB-591 addendum 6: a server answer that repeats the
+                // same <user> JID (a duplicated stanza entry, a merged
+                // multi-device answer) must not mint a second result
+                // for the same number — the HB-591 contract is that
+                // every requested number appears EXACTLY once. The
+                // first verdict stands; later duplicates are skipped
+                // before they can push again.
+                if (answered.has(jid)) {
+                    continue;
+                }
                 answered.add(jid);
                 const contactText = (0, iq_js_1.textOf)(contactNode);
                 if (contactText) {
@@ -170,6 +180,16 @@ class ContactsService {
         return (0, usync_protocols_js_1.parseFeatureUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
     async profilePictureUrl(jid, type = 'preview') {
+        // HB-911: a non-string or empty jid used to ride into the
+        // `target` extra attribute, which the encoder silently drops
+        // — the query departed without a target and resolved
+        // `undefined`, reading as "no picture" for a contact that was
+        // never addressed. Refuse a missing jid at the boundary with a
+        // structured error instead (same guard shape as the other
+        // jid-taking methods in this service).
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'profilePictureUrl requires a non-empty string jid', {});
+        }
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:profile:picture',

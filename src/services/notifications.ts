@@ -107,6 +107,31 @@ const strictNonNegativeInt = (value: unknown): number | undefined => {
 const isParticipantAction = (tag: string): tag is ParticipantAction =>
 	(PARTICIPANT_ACTIONS as readonly string[]).includes(tag)
 
+/**
+ * HB-904: read a low pre-key count out of an `encrypt` notification
+ * stanza, or undefined when the stanza carries no usable low count.
+ * The session layer (Client) reuses this directly on its notification
+ * route: NotificationsService is never constructed in-tree, so its
+ * onPreKeyCountLow callback has no consumer — without this shared
+ * read, a mid-connection low-count report would never trigger a
+ * top-up. The stanza must come from the server, and the count must
+ * parse strictly (a garbage count collapsed to 0 used to fire a
+ * spurious top-up request, HB-874).
+ */
+export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): number | undefined => {
+	if (from !== SERVER_JID) {
+		return undefined
+	}
+
+	const value = attrOf(childOf(node, 'count'), 'value')
+	if (value === undefined) {
+		return undefined
+	}
+
+	const count = strictNonNegativeInt(value)
+	return count !== undefined && count < MIN_PREKEY_COUNT ? count : undefined
+}
+
 export class NotificationsService implements DomainService {
 	readonly name = 'notifications'
 	private readonly offs: Array<() => void> = []
@@ -448,6 +473,14 @@ export class NotificationsService implements DomainService {
 				const reactionNode = childOf(child, 'reaction')
 				const code = attrOf(reactionNode, 'code') ?? textOf(reactionNode)
 				const messageId = attrOf(child, 'message_id')
+				// HB-672 add. 4: a bare <reaction/> names no message and
+				// no reaction — emitting { jid } alone reports a reaction
+				// that did not happen (same guard as the description
+				// branch in parseGroupNotification and the HB-672 add. 2
+				// settings guard below).
+				if (!messageId && !code) {
+					continue
+				}
 				this.bus?.emit('newsletter.reaction', {
 					jid: from,
 					...(messageId ? { messageId } : {}),
@@ -473,6 +506,13 @@ export class NotificationsService implements DomainService {
 				const user = attrOf(child, 'jid')
 				const role = attrOf(child, 'role')
 				const author = attrOf(node, 'participant')
+				// HB-672 add. 4: a bare <participant/> names no action,
+				// no user, no role, and no author — emitting { jid }
+				// alone reports a participant change that did not
+				// happen (same guard as the reaction branch above).
+				if (!action && !user && !role && !author) {
+					continue
+				}
 				this.bus?.emit('newsletter-participants.update', {
 					jid: from,
 					...(action ? { action } : {}),
@@ -593,22 +633,8 @@ export class NotificationsService implements DomainService {
 
 	/** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
 	private parseEncryptNotification(node: BinaryNode, from: string): void {
-		if (from !== SERVER_JID) {
-			return
-		}
-
-		const value = attrOf(childOf(node, 'count'), 'value')
-		if (value === undefined) {
-			return
-		}
-
-		// HB-874: a garbage count collapsed to 0 through
-		// sanitizeInt, which is below the low threshold — so a
-		// stanza that stated no usable count still fired a
-		// spurious top-up request with 0. Parse strictly and stay
-		// silent when the value is not a real non-negative count.
-		const count = strictNonNegativeInt(value)
-		if (count !== undefined && count < MIN_PREKEY_COUNT) {
+		const count = lowPreKeyCountFromNotification(node, from)
+		if (count !== undefined) {
 			this.options.onPreKeyCountLow?.(count)
 		}
 	}

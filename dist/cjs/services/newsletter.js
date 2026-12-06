@@ -203,10 +203,25 @@ const parseNewsletterMetadata = (raw) => {
         metadata.invite = invite;
     }
     if (creationRaw !== undefined) {
-        metadata.creationTime = (0, iq_js_1.sanitizeInt)(creationRaw, 0);
+        // HB-888 add. 1: sanitizeInt collapsed a present-but-garbage
+        // creation time ("abc", -5, null) to its 0 fallback,
+        // fabricating "created at epoch". A value that is not a
+        // finite non-negative integer refuses the payload instead,
+        // like getSubscribers (HB-888) does for its count.
+        const creation = strictNonNegativeInt(creationRaw);
+        if (creation === undefined) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'newsletter metadata payload carried an unusable creation time', {});
+        }
+        metadata.creationTime = creation;
     }
     if (subscribersRaw !== undefined) {
-        metadata.subscribers = (0, iq_js_1.sanitizeInt)(subscribersRaw, 0);
+        // HB-888 add. 1: same collapse as creationTime — a garbage
+        // subscribers count used to surface as a fabricated 0.
+        const subscribers = strictNonNegativeInt(subscribersRaw);
+        if (subscribers === undefined) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'newsletter metadata payload carried an unusable subscribers count', {});
+        }
+        metadata.subscribers = subscribers;
     }
     if (picture) {
         const directPath = stringField(picture, 'direct_path') ?? stringField(picture, 'directPath');
@@ -255,7 +270,16 @@ const parseNewsletterInsights = (raw) => {
         if (metric === undefined || metric.length === 0 || (typeof valueRaw !== 'number' && typeof valueRaw !== 'string')) {
             throw new errors_js_1.KernelError('service/invalid-response', 'newsletter insights entry carried no metric id or numeric value', {});
         }
-        return { metric, value: (0, iq_js_1.sanitizeInt)(valueRaw, 0) };
+        // HB-896: sanitizeInt collapsed a present-but-garbage value
+        // ("abc", -5, null) to its 0 fallback, fabricating a "0"
+        // reading for a metric that was never measured. A value that
+        // is not a finite non-negative integer refuses the entry
+        // instead, like getSubscribers (HB-888) does for its count.
+        const value = strictNonNegativeInt(valueRaw);
+        if (value === undefined) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'newsletter insights entry carried an unusable numeric value', {});
+        }
+        return { metric, value };
     });
 };
 exports.parseNewsletterInsights = parseNewsletterInsights;
@@ -661,7 +685,11 @@ class NewsletterService {
             throw new errors_js_1.KernelError('service/invalid-request', 'sendForwardChannel requires a channel JID', {});
         }
         const merged = (0, exports.buildForwardChannelContent)(content, info);
-        if (sender === undefined || typeof sender.send !== 'function') {
+        // HB-902: the guard only refused an undefined sender, so a
+        // null sender reached `sender.send` and surfaced as a raw
+        // TypeError. Refuse a null sender the same way, before any
+        // merge or port call.
+        if (sender == null || typeof sender.send !== 'function') {
             throw new errors_js_1.KernelError('service/send-forward-no-transport', 'sendForwardChannel requires a send port', {});
         }
         try {

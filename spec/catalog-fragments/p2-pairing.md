@@ -19,7 +19,7 @@ luar daftar fakta di bawah ditandai **PARTIAL** — tidak dikarang.
    kedaluwarsa/batal/selesai (end).
 5. Konflik terstruktur 409 bila akun sudah terdaftar atau ada request
    pending.
-6. Kode kustom: tepat 8 karakter alfanumerik.
+6. Kode kustom: tepat 8 karakter dari alfabet pairing (lihat catatan alfabet di bawah).
 7. `cancelPairingCode` membatalkan pending + rollback.
 8. Timeout pairing dapat dikonfigurasi, min 30.000 ms, maks 180.000 ms.
 9. Handler `link_code_companion_reg`: hanya stage `primary_hello` yang
@@ -51,8 +51,11 @@ luar daftar fakta di bawah ditandai **PARTIAL** — tidak dikarang.
   terstruktur + rollback.
 - Nilai bawaan timeout 120.000 ms adalah pilihan v3 di dalam rentang
   tercatat 30–180 dtk.
-- Alfabet kode yang di-generate v3 (A–Z0–9) memenuhi aturan tercatat
-  "8 alfanumerik"; record tidak menetapkan alfabet generate.
+- Alfabet kode pairing adalah Crockford Base32 `123456789ABCDEFGHJKLMNPQRSTVWXYZ`
+  (32 simbol; yang dikecualikan hanya 0, I, O, U — digit 1–9 dan huruf L valid):
+  kode di luar alfabet ini tidak dapat di-decode server (HB-906). Generate dan
+  validasi kode kustom sama-sama dibatasi ke alfabet ini; aturan tercatat
+  "8 karakter" tetap berlaku untuk panjangnya.
 
 ## Entri katalog
 
@@ -61,7 +64,7 @@ luar daftar fakta di bawah ditandai **PARTIAL** — tidak dikarang.
 | Nama bentuk | pairing code request (companion registration) |
 | Kunci konten publik | `client.requestPairingCode(phone, customCode?) -> Promise<string>`; `client.cancelPairingCode() -> Promise<boolean>` |
 | Bentuk proto | IQ `type=set` berisi node `link_code_companion_reg` stage `companion_hello` dengan nonce 1 byte NUL (lihat PARTIAL untuk layout child); jawaban IQ membawa ref pairing |
-| Aturan generate | Nomor dinormalisasi dulu (6–15 digit, tanpa 0 di depan); kode kustom divalidasi tepat 8 alfanumerik atau di-generate memenuhi bentuk yang sama; kredensial provisional diambil dari snapshot; kode hanya dikembalikan sesudah ref diterima |
+| Aturan generate | Nomor dinormalisasi dulu (6–15 digit, tanpa 0 di depan); kode kustom divalidasi tepat 8 karakter dari alfabet pairing Crockford Base32 atau di-generate dari alfabet yang sama; kredensial provisional diambil dari snapshot; kode hanya dikembalikan sesudah ref diterima |
 | Syarat relay | Tidak berlaku (bukan bentuk pesan relay) |
 | Syarat kutipan dan sebutan | Tidak ada |
 | Peringatan render | Nonce ASCII `'0'` adalah fakta wire yang SALAH — wajib byte NUL tunggal. Ref gema notifikasi tidak boleh dipakai; ref tersimpan dari hello yang dipakai |

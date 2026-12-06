@@ -5,7 +5,7 @@ import { type Credentials } from './creds.js';
 export declare const PAIRING_REF_TTL_MS = 180000;
 /** Recorded fact: validation keeps a 30 s grace window past the TTL. */
 export declare const PAIRING_REF_GRACE_MS = 30000;
-/** Recorded fact: a custom pairing code is exactly 8 alphanumeric characters. */
+/** Recorded fact: a pairing code is exactly 8 characters from the pairing alphabet below. */
 export declare const PAIRING_CODE_LENGTH = 8;
 /** Recorded fact: the companion-finish handler tries at most 3 times per pending pairing. */
 export declare const MAX_COMPANION_FINISH_ATTEMPTS = 3;
@@ -45,7 +45,15 @@ export declare class PairingRateLimitError extends SessionError {
  * rejection, never a silent coercion.
  */
 export declare const normalizePairingPhone: (input: unknown) => string;
-/** Recorded fact: a caller-supplied custom code is exactly 8 alphanumeric characters. */
+/**
+ * A caller-supplied custom code is exactly 8 characters from the
+ * pairing alphabet (HB-906). Membership is checked case-folded —
+ * Crockford decoding is case-insensitive, so a lowercase spelling
+ * of an alphabet letter is the same symbol — and the caller's
+ * spelling is returned unchanged; the excluded symbols (0, I, O,
+ * U, in either case) are refused, because the server cannot
+ * decode them.
+ */
 export declare const validatePairingCustomCode: (input: unknown) => string;
 /** Mint a code satisfying the same recorded shape as a validated custom code. */
 export declare const generatePairingCode: () => string;
