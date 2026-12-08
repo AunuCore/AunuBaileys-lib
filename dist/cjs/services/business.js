@@ -267,6 +267,20 @@ class BusinessService {
         if (!Array.isArray(productIds)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'deleteProduct requires an array of product ids', {});
         }
+        // HB-938: the array shape alone was guarded (HB-894), but
+        // each element rode textNode, which stringifies anything
+        // (42 -> "42", null -> "null", {} -> "[object Object]",
+        // Symbol -> a raw TypeError) while the delete resolved as
+        // success. Validate every element up front, before any
+        // stanza is built (the toProductNode guard shape, HB-908).
+        for (const [index, id] of productIds.entries()) {
+            if (typeof id !== 'string' || id.length === 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'deleteProduct requires every product id to be a non-empty string', {
+                    index,
+                    entryType: typeof id
+                });
+            }
+        }
         // One delete stanza carries at most MAX_PRODUCTS_PER_DELETE ids:
         // send a larger list as successive stanzas and sum the per-batch
         // counts, so no requested id is silently dropped. A later batch
@@ -362,6 +376,13 @@ class BusinessService {
      */
     async updateCoverPhoto(jid, directPath) {
         void jid;
+        // HB-941: a non-string directPath was dropped by the
+        // encoder, so the cover-photo stanza departed without an
+        // `id` and the call resolved as success. Refuse it at the
+        // boundary, before any query.
+        if (typeof directPath !== 'string' || directPath.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'updateCoverPhoto requires a non-empty string directPath', {});
+        }
         await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:biz',
@@ -375,6 +396,12 @@ class BusinessService {
     }
     async removeCoverPhoto(jid, photoId) {
         void jid;
+        // HB-941: same hole as updateCoverPhoto — a non-string or
+        // empty photoId departed as a cover-photo stanza with no
+        // usable `id`. Refuse it at the boundary, before any query.
+        if (typeof photoId !== 'string' || photoId.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'removeCoverPhoto requires a non-empty string photoId', {});
+        }
         await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:biz',

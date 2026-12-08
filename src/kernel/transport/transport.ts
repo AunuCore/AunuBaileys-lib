@@ -139,6 +139,19 @@ export class ReconnectTimer {
 		this.stopped = false
 	}
 
+	/**
+	 * Re-arm after `stop()` without touching the attempt count
+	 * (HB-930): a fresh connect attempt that starts after an
+	 * exhaustion stop — a manual connect once the pairing window
+	 * has shifted, or a transport connect after close() — must be
+	 * able to schedule retries again; the sticky stop otherwise
+	 * left the owner stranded in `recovering` with a 'reconnecting'
+	 * event announced and no timer ever firing.
+	 */
+	rearm(): void {
+		this.stopped = false
+	}
+
 	stop(): void {
 		this.stopped = true
 		if (this.timer !== undefined) {

@@ -62,8 +62,9 @@ export declare const extractNewsletterInviteCode: (invite: string) => string;
 /**
  * Validate and default a channel-forward attribution (D-1501-A):
  * the JID must classify as a channel address, the name must be a
- * non-empty string, and the numeric fields are sanitised at the
- * boundary with their recorded defaults (serverMessageId 1,
+ * non-empty string, and the numeric fields are parsed strictly at
+ * the boundary (HB-933): a present-but-invalid count is refused,
+ * an absent one takes its recorded default (serverMessageId 1,
  * forwardingScore 1).
  */
 export declare const normalizeForwardedNewsletterInfo: (info: ForwardedNewsletterInfo) => NormalizedForwardedNewsletterInfo;

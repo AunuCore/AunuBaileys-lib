@@ -246,7 +246,7 @@ test('(d) send to a peer without a session: messages/no-session without a bundle
 	service.dispose()
 })
 
-test('(e) transient failures retry with injected sleep; permanent content errors dead-letter without retry', async () => {
+test('(e) transient failures retry with injected sleep; permanent content errors reject without retry or dead letter (HB-809 add. 3)', async () => {
 	const { a } = await pairedProviders()
 	const portA = new FakePort(a, A_JID)
 	const bus = new TypedBus()
@@ -267,10 +267,13 @@ test('(e) transient failures retry with injected sleep; permanent content errors
 		() => service.send(B_JID, { text: '' }),
 		(err) => err instanceof KernelError && err.code.startsWith('content/')
 	)
-	assert.equal(service.deadLetters().length, before + 1)
-	assert.equal(deadLetters.length, 1)
-	assert.equal(deadLetters[0].attempts, 1)
-	assert.ok(deadLetters[0].errorCode.startsWith('content/'))
+	// HB-809 addendum 3 (3.0.10): a value-level content refusal is
+	// caller input raised before any frame exists — it still
+	// rejects permanently on the first attempt (no retry), but it
+	// is no longer filed as a dead letter. This assertion used to
+	// pin the dead letter; add. 3 reclassified the behaviour.
+	assert.equal(service.deadLetters().length, before)
+	assert.equal(deadLetters.length, 0)
 	service.dispose()
 })
 

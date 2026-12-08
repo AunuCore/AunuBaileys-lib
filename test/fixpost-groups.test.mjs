@@ -137,8 +137,8 @@ test('HB-584 control: membership_approval_mode with an explicit state still emit
 	port.emitNode('notification', gp2('FP-jam-off', [node('membership_approval_mode', {}, [node('group_join', { state: 'off' })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: true }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: false }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: true, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: false, author: ACTOR }] } }
 	])
 })
 
@@ -155,8 +155,8 @@ test('HB-584 control: ephemeral with an expiration and not_ephemeral still emit'
 	port.emitNode('notification', gp2('FP-eph-off', [node('not_ephemeral', {})]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 86400 }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 0 }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 86400, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 0, author: ACTOR }] } }
 	])
 })
 
@@ -167,7 +167,7 @@ test('HB-568: a leave notification emits group-participants.update with action l
 	port.emitNode('notification', gp2('FP-leave', [node('leave', {}, [node('participant', { jid: leaver }), node('participant', { jid: leaver2 })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [leaver, leaver2], action: 'leave' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [leaver, leaver2], action: 'leave', author: ACTOR } }
 	])
 	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 1)
 })
@@ -179,9 +179,9 @@ test('HB-607: participant actions resolve lid-only and phone_number-only partici
 	port.emitNode('notification', gp2('FP-remove-phone', [node('remove', {}, [node('participant', { phone_number: '+6285555555555' })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['998877@lid'], action: 'add' } },
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['6284444444444@s.whatsapp.net'], action: 'add' } },
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['6285555555555@s.whatsapp.net'], action: 'remove' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['998877@lid'], action: 'add', author: ACTOR } },
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['6284444444444@s.whatsapp.net'], action: 'add', author: ACTOR } },
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: ['6285555555555@s.whatsapp.net'], action: 'remove', author: ACTOR } }
 	])
 })
 
@@ -195,8 +195,8 @@ test('HB-607: request and member_tag branches resolve non-jid participants', asy
 	port.emitNode('notification', gp2('FP-tag-phone', [node('member_tag', {}, [node('participant', { phone_number: '6287777777777' })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group.join-request', payload: { id: GROUP, participant: '776655@lid', action: 'request' } },
-		{ name: 'group.join-request', payload: { id: GROUP, participant: '6286666666666@s.whatsapp.net', action: 'membership_approval_request' } },
+		{ name: 'group.join-request', payload: { id: GROUP, participant: '776655@lid', action: 'request', author: ACTOR } },
+		{ name: 'group.join-request', payload: { id: GROUP, participant: '6286666666666@s.whatsapp.net', action: 'membership_approval_request', author: ACTOR } },
 		{ name: 'group.member-tag.update', payload: { id: GROUP, participant: '6287777777777@s.whatsapp.net' } }
 	])
 })

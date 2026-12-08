@@ -198,14 +198,22 @@ test('HB-809: malformed content is rejected up front and never dead-lettered', a
 	service.dispose()
 })
 
-test('HB-809 boundary: a build-level content failure still dead-letters (only pre-frame input is excluded)', async () => {
+test('HB-809 boundary (superseded by add. 3 in 3.0.10): a value-level content failure no longer dead-letters', async () => {
+	// This test originally pinned {text: ''} as a dead letter ("a
+	// failure inside the send machinery remains delivery debt").
+	// HB-809 addendum 3 (run-2218) proved that boundary wrong: the
+	// build runs BEFORE any frame exists, so a value-level content
+	// refusal is caller input, not delivery debt — the exclusion
+	// now covers content/* wherever in sendWithRetry it surfaces.
+	// The surviving boundary is the genuine delivery failure
+	// (no-session / transport), pinned by the next test.
 	const { events, service } = makeStubService()
 	await assert.rejects(
 		service.send(B_JID, { text: '' }),
 		(err) => err instanceof KernelError && err.code.startsWith('content/')
 	)
-	assert.equal(service.deadLetters().length, 1, 'a failure that happens inside the send machinery remains delivery debt')
-	assert.equal(events.deadLetters.length, 1)
+	assert.equal(service.deadLetters().length, 0, 'a pre-frame content refusal is caller input, not delivery debt')
+	assert.equal(events.deadLetters.length, 0)
 	service.dispose()
 })
 

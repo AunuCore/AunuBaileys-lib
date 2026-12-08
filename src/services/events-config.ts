@@ -84,8 +84,8 @@ export type ServiceEventMap = {
 	'message-receipt.update': { receipts: unknown[] }
 	'groups.upsert': { groups: unknown[] }
 	'groups.update': { groups: unknown[] }
-	'group-participants.update': { id: string; participants?: string[]; action?: string }
-	'group.join-request': { id: string; participant?: string; action?: string }
+	'group-participants.update': { id: string; participants?: string[]; action?: string; author?: string; authorPn?: string; authorUsername?: string }
+	'group.join-request': { id: string; participant?: string; action?: string; author?: string; authorPn?: string; authorUsername?: string }
 	'group.member-tag.update': { id: string; participant?: string }
 	'blocklist.set': { blocklist: string[] }
 	'blocklist.update': { blocklist: string[]; action?: string }

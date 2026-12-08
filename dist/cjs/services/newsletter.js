@@ -78,10 +78,30 @@ const extractNewsletterInviteCode = (invite) => {
 };
 exports.extractNewsletterInviteCode = extractNewsletterInviteCode;
 /**
+ * Strict parse of one forwarded-attribution count (HB-933): an
+ * ABSENT value yields undefined so the caller applies the recorded
+ * default, but a PRESENT value must be an exact non-negative safe
+ * integer (a numeric string carrying one is accepted, mirroring
+ * strictNonNegativeInt below) — garbage that is present ('abc',
+ * NaN, Infinity, -5, 1.9) is refused, never collapsed onto the
+ * default the caller never asked for.
+ */
+const strictForwardedCount = (value, field) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    const parsed = typeof value === 'string' && value.trim().length > 0 ? Number(value) : value;
+    if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 0 || parsed > Number.MAX_SAFE_INTEGER) {
+        throw new errors_js_1.KernelError('service/invalid-request', `forwarded newsletter ${field} must be a non-negative integer when present`, { field });
+    }
+    return parsed;
+};
+/**
  * Validate and default a channel-forward attribution (D-1501-A):
  * the JID must classify as a channel address, the name must be a
- * non-empty string, and the numeric fields are sanitised at the
- * boundary with their recorded defaults (serverMessageId 1,
+ * non-empty string, and the numeric fields are parsed strictly at
+ * the boundary (HB-933): a present-but-invalid count is refused,
+ * an absent one takes its recorded default (serverMessageId 1,
  * forwardingScore 1).
  */
 const normalizeForwardedNewsletterInfo = (info) => {
@@ -97,8 +117,8 @@ const normalizeForwardedNewsletterInfo = (info) => {
     const normalized = {
         newsletterJid: info.newsletterJid,
         newsletterName: info.newsletterName,
-        serverMessageId: (0, iq_js_1.sanitizeInt)(info.serverMessageId, 1),
-        forwardingScore: (0, iq_js_1.sanitizeInt)(info.forwardingScore, 1)
+        serverMessageId: strictForwardedCount(info.serverMessageId, 'serverMessageId') ?? 1,
+        forwardingScore: strictForwardedCount(info.forwardingScore, 'forwardingScore') ?? 1
     };
     if (info.contentType !== undefined) {
         if (typeof info.contentType !== 'string') {
@@ -600,6 +620,17 @@ class NewsletterService {
             throw new errors_js_1.KernelError('service/invalid-request', 'reactToMessage reaction must be a string when present', {
                 received: reaction === null ? 'null' : typeof reaction
             });
+        }
+        // HB-765 addendum 3: an empty-string reaction is a string,
+        // so it passed the check above — and the truthiness forks
+        // below then treated it exactly as a removal (edit '7', no
+        // reaction code, no reaction in the event), silently
+        // deleting the caller's existing reaction. Removal is the
+        // undefined case only; refuse '' at the boundary (the
+        // sibling status-reaction builder's reqString does the
+        // same).
+        if (reaction === '') {
+            throw new errors_js_1.KernelError('service/invalid-request', 'reactToMessage reaction must be a non-empty string when present', {});
         }
         const result = await this.port.query({
             tag: 'message',

@@ -182,6 +182,14 @@ const buildSoundSticker = async (upload, stickerInput, audioInput, optionsInput,
     }
     const soundSha256 = (0, exports.computeSoundSha256)(audioBytes);
     const stampedSticker = (0, exports.stampSoundSha256IntoWebP)(stickerBytes, soundSha256);
+    // HB-807 add. 1: the cap is re-checked AFTER the stamp —
+    // reqMediaBytes only saw the source bytes, and the stamp adds
+    // a fixed 136 bytes (VP8X header + EXIF chunk) when the source
+    // carries neither, so an input within 136 bytes of the cap
+    // was uploaded over it. Mirrors buildSticker's recheck.
+    if (stampedSticker.length > exports.SOUND_STICKER_MAX_STICKER_BYTES) {
+        return invalid(`a sound sticker is capped at ${exports.SOUND_STICKER_MAX_STICKER_BYTES} bytes`, { length: stampedSticker.length });
+    }
     let uploaded;
     try {
         uploaded = await Promise.all([

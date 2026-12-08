@@ -21,7 +21,7 @@
 //   <participant/> (no action, user, role, or author) in a newsletter
 //   notification emitted a jid-only event reporting a reaction / participant
 //   change that did not happen. Both are now skipped.
-// HB-751 add. 2: settingUpdate had no memberAddMode key, so a caller passing
+// HB-729: settingUpdate had no memberAddMode key, so a caller passing
 //   one alongside a valid setting got a partial application with no signal —
 //   the announcement went out, the member-add mode was silently dropped.
 //   The setting now accepts memberAddMode with the dedicated method's
@@ -445,7 +445,7 @@ test('HB-672 add. 4 control: a participant with an action still emits', async ()
 	])
 })
 
-// ---- HB-751 add. 2 ----------------------------------------------------------
+// ---- HB-729 (memberAddMode; mislabelled HB-751 add. 2 in 3.0.9, corrected in Batch A2 3.0.10) ----
 
 const makeGroupsService = (responder) => {
 	const port = new FakePort(responder)
@@ -470,7 +470,7 @@ const textOf = (built) => {
 }
 const findNode = (built, tag) => childrenOf(built).find((entry) => entry.tag === tag)
 
-test('HB-751 add. 2: settingUpdate accepts memberAddMode and sends the member_add_mode query', async () => {
+test('HB-729: settingUpdate accepts memberAddMode and sends the member_add_mode query', async () => {
 	const sent = []
 	const { port, events, groups } = makeGroupsService((queried) => {
 		sent.push(queried)
@@ -484,7 +484,7 @@ test('HB-751 add. 2: settingUpdate accepts memberAddMode and sends the member_ad
 	groups.dispose()
 })
 
-test('HB-751 add. 2: memberAddMode rides alongside announce and restrict in one settingUpdate', async () => {
+test('HB-729: memberAddMode rides alongside announce and restrict in one settingUpdate', async () => {
 	const sent = []
 	const { port, events, groups } = makeGroupsService((queried) => {
 		sent.push(queried)
@@ -499,7 +499,7 @@ test('HB-751 add. 2: memberAddMode rides alongside announce and restrict in one 
 	groups.dispose()
 })
 
-test('HB-751 add. 2: an unrecorded memberAddMode is refused at the boundary', async () => {
+test('HB-729: an unrecorded memberAddMode is refused at the boundary', async () => {
 	const { groups } = makeGroupsService(() => iqResult([]))
 	await assert.rejects(groups.settingUpdate(GID, { memberAddMode: 'everyone' }), hasCode('service/invalid-request'))
 	groups.dispose()

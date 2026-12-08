@@ -34,6 +34,8 @@ export interface StoredMessage {
      * re-send replays it so the <biz> companion node is rebuilt.
      */
     secureMetaServiceLabel?: boolean;
+    /** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
+    botMsmsg?: boolean;
 }
 export interface MessageStore {
     upsert(chatId: string, message: StoredMessage): void;
@@ -49,7 +51,6 @@ export interface MessageStore {
      */
     getInbound?(chatId: string, id: string): StoredMessage | undefined;
 }
-/** In-memory store: per-chat bounded maps inside a bounded chat map. */
 export declare class MemoryMessageStore implements MessageStore {
     private readonly chats;
     upsert(chatId: string, message: StoredMessage): void;
@@ -532,6 +533,23 @@ export declare class MessagesService implements DomainService {
      */
     private readonly commitFailedIdsEvicted;
     private readonly commitFailedIds;
+    /**
+     * Ids of messages whose decrypt TIMED OUT (HB-609 addendum 5
+     * facet 2), keyed like the parse/commit siblings. A timeout
+     * does not cancel the operation: the background decrypt keeps
+     * running and, when it wins, consumes the ratchet key and
+     * stores the session — so the server's byte-identical
+     * redelivery of the never-committed message then fails
+     * DECRYPTION over material the background run already spent.
+     * Recording the id when the timeout surfaces lets the decrypt
+     * site recognise that redelivery as this same uncommitted
+     * message (the parse-failure pattern, addendum 4) instead of
+     * counting it as a fresh strike: one slow-store hiccup used
+     * to arm the escalation counter twice. Bounded with the same
+     * two-tier retention as its siblings (addenda 9/10).
+     */
+    private readonly timedOutIdsEvicted;
+    private readonly timedOutIds;
     /** Cached 'readreceipts' privacy value; undefined until the host or a settings event supplies one. */
     private readReceiptsPrivacy;
     /** Host-supplied bot message secret resolver (D-1457-A); see MessagesServiceOptions. */
@@ -698,6 +716,15 @@ export declare class MessagesService implements DomainService {
      * the message-send budget; a member that ultimately cannot be
      * reached fails the send loudly instead of being silently skipped.
      */
+    /**
+     * Whether an address names OURSELVES under any form the
+     * identity map links (HB-684 addendum 3 / HB-790 addendum 4):
+     * the comparison is over peer-id SETS — the canonical form,
+     * the raw form, and every linked alternate of both sides —
+     * never a single spelling, because our own address arrives
+     * under whichever form the caller (or the server) holds.
+     */
+    private isSelfAddress;
     private ensureGroupDistribution;
     /**
      * Encrypt one distribution for one member and send it, with its own
@@ -891,6 +918,24 @@ export declare class MessagesService implements DomainService {
     /** The record key for one never-committed message: chat + canonical sender + id (HB-609 addendum 4, HB-700). */
     private uncommittedMessageKeyOf;
     /**
+     * The key a never-committed record is WRITTEN under (HB-609
+     * addendum 34): for a 1:1 chat the chat component and the
+     * sender component are the same peer in two spellings — the
+     * stanza's raw chat form and the canonical sender form — and
+     * keying the record by the raw chat plus the canonical sender
+     * produced a MIXED key no lookup form ever regenerates (the
+     * lookup walks same-form pairs), so when the LID<->PN link was
+     * already known at first delivery the record was invisible and
+     * the redelivery struck a healthy session. Writing both
+     * components under the canonical form mirrors the lookup: the
+     * canonical pair is always among the forms it consults, and a
+     * record written before the link was learned still matches,
+     * because at that time canonical and raw were the same form
+     * (addendum 26). Group and broadcast chats keep the chat
+     * component verbatim — there the chat is not the sender.
+     */
+    private uncommittedRecordKeyOf;
+    /**
      * Every record key form of one never-committed message (HB-609
      * addendum 26): the canonical sender form, the raw form the
      * stanza arrived in, and the other linked form whenever the
@@ -956,6 +1001,19 @@ export declare class MessagesService implements DomainService {
      * receipt send.
      */
     private recoverPeerSession;
+    /**
+     * Recovery for a LOAD-PHASE failure (HB-609 addenda 27, 29,
+     * 33): the bundled retry receipt WITHOUT the reset and without
+     * an escalation. The peer's session (or our key material) is
+     * simply absent, so there is nothing to reset — the receipt's
+     * fresh bundle is what lets the peer build a new session and
+     * re-send. A bundle that cannot be built aborts the attempt
+     * on the same observable event the threshold recovery uses;
+     * the peer's next message retries the whole answer.
+     */
+    private sendLoadPhaseRecoveryReceipt;
+    /** Publish one retry receipt, surfacing a failed send on its own event. */
+    private sendRetryReceipt;
     /**
      * Build the session material a recovery retry receipt carries
      * (HB-609): our registration id, one fresh one-time pre-key, our
@@ -1067,6 +1125,10 @@ export declare class MessagesService implements DomainService {
     private commitFailedHas;
     /** Record a commit-failed id in the primary tier, superseding any evicted-tier copy. */
     private commitFailedSet;
+    /** Timed-out record membership across both tiers (HB-609 addendum 5 facet 2). */
+    private timedOutHas;
+    /** Record a timed-out id in the primary tier, superseding any evicted-tier copy. */
+    private timedOutSet;
     /** Decrypt-failure strike count across both tiers (HB-609 addendum 9). */
     private decryptFailureCountOf;
     private setDecryptFailureCount;

@@ -155,6 +155,10 @@ export declare class PairingCodeManager {
     private requestCancelled;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     private inFlightRequest;
+    /** HB-924 add. 1: the live credentials a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
+    private lastSaveRepair;
+    /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
+    private closed;
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
     /**
@@ -166,6 +170,16 @@ export declare class PairingCodeManager {
      * (HB-676 addendum 4).
      */
     private nowOrThrow;
+    /**
+     * The clock for the notification path (HB-676 addendum 13):
+     * unlike the request path, a throwing clock must never fail
+     * validation here — the throw escaped the handler, was
+     * swallowed by the stanza router, and a perfectly valid
+     * primary_hello notification vanished with no finish ever
+     * sent. Degrade to the wall clock, the same degradation
+     * nowOrThrow already applies to a non-finite reading.
+     */
+    private nowForNotification;
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
     get pendingCode(): string | undefined;
     get companionFinishAttempts(): number;
@@ -221,6 +235,17 @@ export declare class PairingCodeManager {
      */
     private saveCredsBounded;
     /**
+     * HB-924 add. 1 repair: a timed-out save landed late.
+     * Re-persist the host's live credentials so the store matches
+     * memory again. Skipped when this manager is disposed, when
+     * the host has no credentials, when the late write already
+     * carries the live identity, and when this exact live object
+     * was already the subject of a repair — the last guard keeps
+     * a permanently stalling store from spinning an endless
+     * repair chain.
+     */
+    private repairStoreAfterLateSave;
+    /**
      * Roll back to the pre-request snapshot UNLESS a registration
      * has intervened since the request started (HB-819): a QR
      * pairing that completed while this request was in flight
@@ -233,6 +258,8 @@ export declare class PairingCodeManager {
      * means the rollback is owed.
      */
     private rollbackUnlessRegistered;
+    /** Persist the live credentials back over a store a racing save overwrote; best-effort (HB-819 add. 1). */
+    private repairStoreWithLiveCreds;
     /**
      * Did a registration replace the credentials this request
      * staged, while the request was awaiting something (HB-819)?

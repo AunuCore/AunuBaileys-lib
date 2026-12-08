@@ -215,8 +215,11 @@ test('group-participants.update fires from participantsUpdate with server outcom
 
 	const outcomes = await groups.participantsUpdate(GROUP, [CHAT, '333@s.whatsapp.net'], 'add')
 	assert.equal(outcomes[1].status, '403')
+	// HB-852 add. 2 (3.0.10): the event names only the participants
+	// the server applied — the 403-rejected jid stays in the
+	// outcomes but is no longer claimed in the update event.
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [CHAT, '333@s.whatsapp.net'], action: 'add' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [CHAT], action: 'add' } }
 	])
 })
 

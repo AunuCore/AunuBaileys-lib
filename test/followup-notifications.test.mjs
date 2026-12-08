@@ -116,7 +116,7 @@ test('group add notification emits group-participants.update and is acked', asyn
 	port.emitNode('notification', addNotification())
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } }
 	])
 	const acks = acksOf(port)
 	assert.equal(acks.length, 1)
@@ -131,7 +131,7 @@ test('group subject notification emits groups.update and is acked', async () => 
 	const { port, events } = makeService()
 	port.emitNode('notification', subjectNotification())
 	await flush()
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru' }] } }])
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru', author: ACTOR }] } }])
 	const acks = acksOf(port)
 	assert.equal(acks.length, 1)
 	assert.equal(acks[0].attrs.id, 'NOTIF-1432-2')

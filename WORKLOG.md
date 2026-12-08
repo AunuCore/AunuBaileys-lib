@@ -3889,3 +3889,1243 @@ Deviasi dari saran entri: saran entri menawarkan DUA bentuk — pensiunkan tiket
 
 Angka: `npm run build` 0 error; `npm run test:types` bersih; base `tsc -p tsconfig.json --noEmit` tepat 7 error pre-existing (media.ts `Response` ×6, engine-api.ts libsignal ×1) — tidak disentuh. File tes batch: fix309-e-groups 62/62 lulus (58 lama + 4 follow-up #5). Full suite `npm test`: 2193 tes, 2192 lulus, 1 gagal — satu-satunya HB-542 (flake timing yang dikenal, control `connectTimeoutMs=300`, 3240,1 ms); log `~/workspace/suite309e-followup5.log`.
 Grep `TOGGLE-OFF` di `src/` + file tes batch = 0. Tidak ada commit, publish, bump versi, atau sentuhan ledger/state/repo pada sesi ini.
+
+## Batch A1 3.0.10 — HB-609 addenda 22-J2, 27–37, 5 faset 2, 15 faset 2 (keluarga cermin pra-dekripsi, lanjutan)
+
+Empat belas item antrean 3.0.10 dibangun dalam satu batch: tiga
+belas diperbaiki, satu (add. 36) diputuskan GUGUR by-design dengan
+alasan eksplisit di bawah. Perubahan di dua file sumber
+(`src/signal/engine-provider.ts`, `src/services/messages.ts`);
+tes regresi baru di `test/fix310-a1-signal.test.mjs` (26 tes:
+provider-level untuk mekanisme engine/cermin + service-level
+untuk akuntansi strike/receipt, mengikuti pola fix309-a/b).
+
+- **Pre-check berbasis record diperluas** (`decryptFromPeerLocked`,
+  blok pre-check :2540–2690): (add. 22 faset J2) `previousCounter`
+  (field 3) kini ditangkap cermin dan dicek terhadap rantai
+  penerima SEBELUMNYA (`currentRatchet.lastRemoteEphemeralKey`)
+  bila ephemeral key membuka rantai baru — lompatan > 2000 ATAU
+  counter melewati rantai sebelumnya yang TERTUTUP ditolak
+  `signal/invalid-ciphertext` sebelum engine; tes J2 + kontrol
+  J2c (1999, lolos pre-check) + J1 di-pin ulang. (add. 30) rantai
+  penerima tertutup (`chainKey` tanpa `key`) dengan counter di
+  atas counternya ditolak dengan kode yang sama. (add. 32)
+  ephemeral key yang menamai rantai KIRIM sendiri (chainType 1,
+  tanpa rantai penerima yang cocok) ditolak — cermin msg dari
+  add. 25. (add. 35) pre-check menandai `msgChainKnown` (rantai
+  penerima TERBUKA yang dikenal + counter berikutnya dalam
+  jendela); catch sesudah engine gagal memetakan
+  'No matching sessions found for message' + tanda itu ke
+  `signal/invalid-ciphertext` — kegagalan MAC pada rantai yang
+  dikenal; kontrol ephemeral acak tetap `decrypt-failed`.
+- **Keluarga fase-muat 1:1** (add. 27 + 33 + 29): record sesi
+  tidak ada (:2749) dan record ada-tapi-kosong (:2759) kini
+  melempar `SignalError('no-session', …)` alih-alih Error mentah
+  yang terbungkus `decrypt-failed`; catch provider (:2835)
+  memetakan 'Invalid PreKey ID' engine ke kode baru
+  `signal/missing-pre-key` (faset b add. 29; faset a
+  `signal/missing-signed-pre-key` sudah terstruktur dari
+  adapter). Di layanan, ketiga kode masuk
+  `DECRYPT_LOAD_PHASE_RECEIPT_CODES` (messages.ts :490) dengan
+  cabang dispatch sendiri (:3220): failure disurfacing,
+  `sendLoadPhaseRecoveryReceipt` (:4080) mengirim retry receipt
+  BERBUNDLE per pesan TANPA strike, TANPA eskalasi, TANPA reset
+  — persis peringatan entri ("jangan sekadar menambah kode ke
+  set non-eskalasi"): receipt berbundle adalah satu-satunya
+  jalur pulih peer, dan tidak ada sesi sehat yang dikorbankan.
+- **Add. 28 (konten grup)**: di `decryptFromGroupLocked`,
+  signature tak cocok (:3651) dan ciphertext yang lolos
+  signature tetapi gagal AES (:3716) kini
+  `signal/invalid-ciphertext` (non-strike, sudah di
+  `PRE_DECRYPT_VALIDATION_CODES`), cermin klasifikasi fase-muat
+  add. 20. Faset iteration-already-consumed TIDAK diubah
+  (wilayah HB-627 add. 2, seperti keputusan Batch A 3.0.9).
+  Konsekuensi kontrak baru: tiga tes lama diperbarui ke kode
+  baru (BUKAN dilemahkan — asersi kegagalan + preservasi state
+  utuh): kontrol HB-660 add. 1 di `test/fix303ext-signal.test.mjs`
+  dan dua tes HB-559 di `test/fixall301-signal.test.mjs`
+  (keduanya memang berbentuk konten grup: byte ciphertext
+  terkorupsi / re-signed undecryptable).
+- **Add. 31 (trust sesi tertutup)**: di arm `msg`, penolakan
+  `isTrustedIdentity` kini memeriksa `record.isClosed(winner)`
+  SEBELUM melempar — sesi pemenang TERTUTUP/arsip →
+  `signal/invalid-ciphertext`; sesi TERBUKA tetap
+  `decrypt-failed` persis preskripsi HB-660 add. 5 (kontrol
+  terbuka di-pin tes). Preskripsi khusus batch dipatuhi penuh.
+- **Add. 36 — GUGUR by-design (keputusan batch, Opsi A)**:
+  penolakan trust `initIncoming` atas pkmsg segar dari peer
+  reinstall TETAP `decrypt-failed`. Alasan: (1) verdict trustnya
+  sejati (baca sukses, verdict benar-benar false) — preskripsi
+  HB-660 add. 5 menutup jalur `!trusted` sejati; (2) TIDAK ADA
+  sesi pemenang (terbuka maupun tertutup) sehingga pengecualian
+  add. 31 tidak menjangkau secara konstruksi; (3) yang paling
+  menentukan: eskalasi 3-strike + resetPeer ADALAH jalur
+  pemulihan layanan untuk kasus ini — probe run-2199 membuktikan
+  pkmsg ke-4 diterima dan pin pindah sesudah reset. Opsi B
+  (perluas pengecualian ke `invalid-ciphertext`) akan membuat
+  layanan memperlakukan stanza itu sebagai validation failure
+  biasa — tanpa strike, tanpa reset, tanpa receipt — sehingga
+  pin lama tidak pernah dibersihkan dan peer yang reinstall
+  terkunci PERMANEN: justru wedge yang dilarang preskripsi
+  khusus batch ("tidak boleh diam-diam re-pin tanpa jalur
+  pemulihan layanan" — dan di sini tidak ada re-pin sama sekali,
+  hanya penolakan abadi). Perilaku by-design di-pin tes provider
+  (pkmsg identitas baru vs pin lama → `decrypt-failed`).
+- **Add. 37 (record pre-key korup)**: `DECRYPT_CORRUPT_KEY_CODES`
+  (messages.ts :507) memberi ambang eskalasi 1 di
+  `noteDecryptFailure` (:3873) untuk `signal/corrupt-pre-key` /
+  `signal/corrupt-signed-pre-key` — kegagalan deterministik
+  fase-muat tidak menunggu tiga strike; pemulihan tetap
+  bundle-first sehingga SPK current yang korup membatalkan
+  percobaan tanpa reset (logika add. 1), cermin keputusan
+  HB-636 add. 1.
+- **Add. 5 faset 2 (konsumsi kunci latar)**: cabang liveness
+  kini MENCATAT id pesan yang timeout (`timedOutIds` dua tier,
+  :4808; situs catat :3208) dengan kunci record yang sama
+  seperti parse/commit failure, dan `uncommittedFailedHas`
+  mengkonsultasikannya — redelivery byte-identik yang gagal
+  karena kunci sudah terpakai dekripsi latar dikenali sebagai
+  pesan tak-tercommit yang sama, bukan strike baru. Bentuk yang
+  dipilih adalah alternatif kedua preskripsi entri ("redelivery
+  dikenali seperti parseFailedIds/commitFailedIds"); memanen
+  hasil dekripsi latar di provider tidak diambil karena hasil
+  itu tiba sesudah pemanggil dilepas dan pipa commit/receipt
+  hidup di layanan, bukan di provider.
+- **Add. 34 (kunci record campuran)**: situs tulis record kini
+  memakai `uncommittedRecordKeyOf` (:3940): untuk chat 1:1
+  kedua komponen kunci ditulis di bawah bentuk KANONIK pengirim
+  (cermin lookup sesama-bentuk add. 26), menutup kasus link
+  SUDAH dikenal saat delivery pertama; grup/broadcast tetap
+  verbatim. Situs: parse failure (:3914), distribution
+  commit failure (:3352), commit failure (:3392), dan record
+  timeout add. 5 faset 2 (:3208).
+- **Add. 15 faset 2 (trim arm pkmsg)**: walk hasil trim kini
+  divalidasi `mirrorViolation` juga (:2440) — field 2/3 (baseKey,
+  identityKey, duduk SEBELUM field message sehingga mustahil
+  terpotong trim ekor) wajib berbentuk kunci sah dan field 4
+  wajib bytes non-kosong; field ekor 1/5/6 hanya dicek bentuk
+  bila selamat dari trim (field 6 non-nol bila hadir). Kontrol
+  HB-660 add. 2/3 (envelope genuine + varint ekor korup) di-pin:
+  BUKAN penolakan cermin.
+
+Toggle-verify (sumber dikembalikan ke pra-batch, build ulang,
+tes batch dijalankan): 18 dari 26 tes GAGAL — semua tes bernama
+per item fix (J2, 27 provider+service, 33, 29b provider + 29
+service ×2, 30, 31, 32, 35, 28 B1+B2, 15 faset 2, 37 ×2, 5
+faset 2, 34). Delapan yang tetap lulus memang harus lulus di
+kedua keadaan: kontrol genuine, J1 (sudah diperbaiki 3.0.9),
+kontrol J2c/31-terbuka/35-chain-asing/15-faset-2, provider 29a
+(kode adapter sudah terstruktur sejak lama — toggle operatifnya
+tes service 29), dan pin by-design add. 36. Sesudah pemulihan
+fix: file batch 26/26 LULUS.
+
+Hasil akhir: `npm run build` 0 error; `npm run test:types`
+bersih; `tsc -p tsconfig.json --noEmit` tetap tepat 7 error
+PRE-EXISTING yang sama (media.ts `Response` ×6, engine-api.ts
+`libsignal` ×1 — tidak disentuh). Full suite `npm test`:
+**2219 tes, 2218 lulus, 1 gagal** — satu-satunya kegagalan
+HB-542 (flake timing `connectTimeoutMs=300` yang dikenal;
+run suite pertama juga memuat 3 kegagalan klasifikasi grup yang
+sudah direkonsiliasi sebagai pembaruan kontrak add. 28 di atas).
+Log: `~/workspace/suite310-a1.log`. Tidak ada commit, publish,
+bump versi, atau sentuhan ledger/state pada sesi ini.
+
+## Batch A2 3.0.10 — HB-636 add. 1–13, HB-936, HB-619 add. 4, HB-680 add. 1, HB-751 add. 2 (keluarga guard load-time signal + migrasi)
+
+Tujuh belas item antrean 3.0.10 dibangun dalam satu batch, semua
+diperbaiki. Perubahan di tiga file sumber
+(`src/signal/engine-provider.ts`, `src/services/messages.ts`,
+`src/migration/convert.ts`); tes regresi baru di
+`test/fix310-a2-signal.test.mjs` (25 tes); satu koreksi label di
+`test/fix309-e-groups.test.mjs` (lihat catatan HB-751 add. 2 di
+bawah).
+
+- **HB-636 add. 2–13 — SATU guard gabungan** (`assertSessionRecordShape`,
+  engine-provider.ts :743, dipanggil dari `loadSession` :305 persis
+  sesudah cek `serialize` yang sudah ada; pola HB-800): untuk setiap
+  entri di map sesi hasil deserialize — `registrationId` (bila hadir)
+  integer dalam rentang; `indexInfo.baseKey` 33 byte 0x05-prefixed
+  DAN byte-sama dengan kunci map-nya (add. 5); `indexInfo.closed`
+  numerik (-1 atau timestamp ≥ 0) (add. 2); `remoteIdentityKey`
+  33 byte prefixed (add. 6); `currentRatchet.rootKey` 32 byte
+  (add. 8); `ephemeralKeyPair.pubKey` 33 byte prefixed (add. 4) +
+  `privKey` 32 byte (add. 9); `previousCounter` counter wire sah;
+  `_chains` tak-kosong pada entri TERBUKA (add. 10); per rantai:
+  `chainType` ∈ {1,2} dan konsisten dengan kuncinya (add. 11 —
+  rantai berkunci ephemeral SENDIRI wajib SENDING, rantai berkunci
+  `lastRemoteEphemeralKey` wajib RECEIVING; cek kesetaraan global
+  "rantai sending == pubKey kini" TIDAK dipakai karena rantai
+  kirim lama yang sah tetap tersimpan di record), kunci map rantai
+  33 byte prefixed, `chainKey.counter` counter wire sah (add. 3
+  string, add. 13 2^40), `chainKey.key` 32 byte bila hadir (add. 7;
+  rantai tertutup yang kuncinya absen tetap sah), tiap
+  `messageKeys` yang hadir 32 byte (add. 12). Semua pelanggaran →
+  `signal/corrupt-session` di load, bukan lagi kegagalan generik
+  per operasi. **Preskripsi khusus dipatuhi:** `indexInfo.used` /
+  `indexInfo.created` SENGAJA tidak dicek tipenya — string di sana
+  terbukti benign via probe; kontrol benign di-pin tes (record
+  dengan used/created string tetap memuat + encrypt/decrypt jalan).
+  **Deviasi tercatat (rentang counter):** preskripsi menyebut
+  counter dalam [0, 4294967295], tetapi engine sendiri menulis
+  rantai segar dengan `chainKey.counter = -1` dan
+  `previousCounter = -1` sebelum langkah ratchet pertama — menolak
+  -1 akan menolak SETIAP record sesi segar yang sah. Guard memakai
+  rentang [-1, 4294967295] untuk kedua counter itu (`isWireCounter`),
+  tetap menolak string, non-integer, < -1, dan > 2^32-1 (kasus
+  add. 3 + add. 13 utuh).
+- **HB-636 add. 1** (messages.ts :507–521): `'signal/corrupt-session'`
+  masuk `DECRYPT_CORRUPT_KEY_CODES` — ambang eskalasi 1 di
+  `noteDecryptFailure`, cermin HB-609 add. 37: kegagalan load-phase
+  deterministik langsung memicu `recoverPeerSession` (reset + retry
+  receipt) pada kegagalan PERTAMA. SENGAJA tidak ditambahkan ke
+  `PRE_DECRYPT_VALIDATION_CODES` — jalur non-eskalasi itu tidak
+  pernah me-reset, jadi peer akan ter-wedge permanen di belakang
+  record korupnya (persis peringatan entri).
+- **HB-936** (engine-provider.ts :835 + :923): body
+  `decodeDistribution` diekstrak menjadi fungsi modul
+  `parseDistributionEnvelope` (perilaku receive-path tidak berubah),
+  dan `assertSenderKeyState` kini mewajibkan `distributionMessage`
+  yang hadir ter-decode sebagai envelope distribusi v:1 yang valid
+  lewat fungsi yang sama — bukan hanya non-empty. Snapshot byte
+  sampah kini gagal load sebagai `signal/corrupt-sender-key-state`
+  di `createGroupSession`/`encryptForGroup`, tidak lagi dibagikan
+  verbatim.
+- **HB-619 add. 4** (engine-provider.ts :1938): lantai id tersimpan
+  di `generatePreKeysLocked` kini berjalan TANPA syarat
+  `persisted === undefined` — mark di-seed dari
+  max(mark persisten, id tersimpan tertinggi) pada setiap instance
+  segar (pengecualian batch seed milik instance sendiri tetap).
+  Mark yang tertinggal di belakang id tersimpan tidak lagi membutakan
+  guard re-mint sesudah restart. Catatan tes: mark tak bisa
+  dimundurkan lewat `InMemorySignalStore.savePreKeyHighWater`
+  (monotonik by design), jadi tes menirukan mark basi lewat store
+  view yang `loadPreKeyHighWater`-nya melaporkan nilai basi — pola
+  probe entri yang sama.
+- **HB-680 add. 1** (convert.ts :859–877): `senderKeyStateFromRecord`
+  menerima signing public key 32 byte dan me-prefix `0x05` menjadi
+  33 byte (cermin `getSigningKeyPublic` pendahulu + pola HB-608);
+  panjang selain 32/33 tetap menolak state. Tes mencakup bentuk
+  bare + envelope BufferJSON, kontrol 33 byte utuh, dan penolakan
+  31 byte.
+- **HB-751 add. 2** (engine-provider.ts :3697): `encryptForGroupLocked`
+  menolak `state.iteration >= MAX_KEY_ID` dengan
+  `signal/corrupt-sender-key-state` SEBELUM melangkah — nilai MAX+1
+  tidak pernah ter-persist, rantai terparkir tetapi tidak brick
+  (createGroupSession tetap memuatnya). **KOREKSI LABEL:** fix
+  memberAddMode yang dikirim 3.0.9 di Batch E dilabeli
+  "HB-751 add. 2" secara KELIRU di `test/fix309-e-groups.test.mjs`
+  (header, komentar seksi, dan 3 nama tes) dan di entri WORKLOG
+  Batch E 3.0.9 — fix itu NYATA tetapi permukaannya adalah HB-729,
+  bukan addendum HB-751 ini. Label di file tes sudah diperbaiki
+  menjadi HB-729 (kode tes tidak berubah, 62/62 tetap lulus);
+  entri WORKLOG lama tidak ditulis ulang — koreksi ini adalah
+  catatan resminya.
+
+Toggle-verify (sumber dikembalikan ke pra-batch, build ulang, tes
+batch dijalankan): 19 dari 25 tes GAGAL — semua tes bernama per
+item (add. 2, 3, 4, 5a, 5b, 6, 7, 8, 9, 10, 11, 12, 13, add. 1
+service, HB-936, HB-619 add. 4, HB-680 add. 1 ×2 bentuk, HB-751
+add. 2). Enam yang tetap lulus memang harus lulus di kedua keadaan:
+kontrol benign used/created string, kontrol HB-936 (snapshot asli),
+kontrol HB-619 add. 4 (mark akurat), kontrol HB-751 add. 2 (rantai
+di bawah ceiling), penolakan 31 byte HB-680 add. 1, dan kontrol
+33 byte HB-680 add. 1. Sesudah pemulihan fix: file batch 25/25
+LULUS.
+
+Hasil akhir: `npm run build` 0 error; `npm run test:types`
+bersih; `tsc -p tsconfig.json --noEmit` tetap tepat 7 error
+PRE-EXISTING yang sama (media.ts `Response` ×6, engine-api.ts
+`libsignal` ×1 — tidak disentuh). Full suite `npm test`:
+**2244 tes, 2243 lulus, 1 gagal** — satu-satunya kegagalan HB-542
+(flake timing `connectTimeoutMs=300` yang dikenal). Log:
+`~/workspace/suite310-a2.log`. Tidak ada commit, publish, bump
+versi, atau sentuhan ledger/state pada sesi ini.
+
+## Batch B 3.0.10 — 17 item layanan pesan (subagent builder, 8 Des 2026)
+
+Tujuh belas item antrean 3.0.10 dibangun dalam satu batch, semua
+diperbaiki. Perubahan di dua file sumber (`src/services/messages.ts`,
+`src/signal/engine-provider.ts`); tes regresi baru di
+`test/fix310-b-messages.test.mjs` (33 tes). Tiga tes lama diperbarui
+ke kontrak baru (BUKAN dilemahkan — lihat catatan HB-809 add. 3 /
+HB-627 add. 3 di bawah).
+
+- **HB-549 add. 11** (messages.ts, lookup bundle di
+  `sendDistributionToMember`): sesudah kunci kanonik + mentah,
+  lookup kini mengonsultasikan `peerIdFromJid` atas tiap
+  `alternateFormsOf(member)` — bundle yang dikunci bentuk LID
+  anggota ditemukan bila anggota disebut bentuk kanonik PN.
+- **HB-549 add. 12**: cabang fallback bentuk-alternatif di
+  `handleIncoming` diperluas ke 1:1 — bila stanza tiba di bawah
+  bentuk KANONIK (`rawPeerId === senderPeerId`) dan dekripsi
+  kanonik gagal `signal/decrypt-failed`, tiap bentuk alternatif
+  dicoba via `decryptFromPeer`, cermin persis cabang grup add. 10.
+- **HB-549 add. 13**: encrypt 1:1 di `sendOnce` kini memakai
+  `canonicalPeerId(target)` (cermin fix grup add. 4); bila bentuk
+  kanonik no-session, bentuk mentah + alternatif dicoba sebelum
+  jalur bundle/no-session permanen.
+- **HB-696 add. 2**: dua situs `sendReceipt` cabang bot-only kini
+  meneruskan `isGroup || isBroadcast`, samakan semua situs jalur
+  sinyal — receipt broadcast menamai poster di `participant`.
+- **HB-698 add. 11**: `sendOnce` meneruskan `lockGenerations` ke
+  `ensureGroupDistribution` → `sendDistributionToMember`; kedua
+  cek dispose di sana (loop-top + pasca-encrypt) kini juga
+  memeriksa generasi.
+- **HB-698 add. 12**: `handleGroupRetryReceipt` mengambil snapshot
+  generasi di awal handler (`handlerGenerations`) dan
+  meneruskannya ke `sendDistributionToMember`.
+- **HB-698 add. 13**: cek `this.disposed` sesudah tiap await di
+  kedua handler retry receipt (injeksi bundle, cek staleness,
+  `createGroupSession`) + head check baru di cabang grup + emit
+  `receipt-failed`/`distribution-failed` di-suppress bila disposed
+  (rollback internal tetap jalan).
+- **HB-698 add. 14**: cek disposed pasca-dekripsi kini menulis
+  `commitFailedSet(uncommittedRecordKeyOf(commitChatId,
+  canonicalSenderJid, id))` sebelum return — redelivery stanza
+  yang dibuang dikenali sebagai tak-tercommit, bukan strike.
+- **HB-746 add. 1**: `send()` menolak target kind `'broadcast'`
+  dengan `messages/broadcast-unsupported` SEBELUM lock, tanpa
+  dead-letter (opsi penolakan preskripsi; cabang broadcast penuh
+  tidak dibangun — tidak ada mesin enkripsi per-penerima +
+  participants di pohon).
+- **HB-790 add. 4**: filter self di `ensureGroupDistribution`
+  membandingkan SET bentuk (helper baru `isSelfAddress`:
+  kanonik + mentah + semua `alternateFormsOf` kedua sisi).
+  **Catatan jujur:** kasus probe P1/P2 (self dinamai bentuk
+  alternatif yang BENAR-BENAR belum ter-link di identity map mana
+  pun, creds hanya membawa satu bentuk) tidak membawa informasi
+  apa pun yang bisa membedakan LID itu dari LID peer lain —
+  perbaikan menutup setiap keadaan di mana tautan dikenal map
+  dari arah mana pun; tes batch mem-pin bentuk-sama + ter-link
+  dua arah.
+- **HB-809 induk + add. 1–4 — SATU klasifikasi** (helper
+  `isCallerInputPreFrameError`, messages.ts :700): `content/*`,
+  `identity/*`, `messages/group-members-required` dikecualikan
+  dari pencatatan dead-letter di `sendWithRetry`. Tes mencakup
+  semua pola probe wajib (content `{}`/null/dua-kunci,
+  alternateAddress 123/{}, grup tanpa members/`[]`, `{text: ''}`,
+  `{interactive: {}}`, messageSecret 16 byte → 0 frame, 0
+  dead-letter, 0 event) + kontras transport gagal tetap
+  dead-letter. **Koreksi tes lama (diperlukan fix):** tes boundary
+  di `test/fix307-a-send.test.mjs` dan tes (e) di
+  `test/messages.test.mjs` mem-pin perilaku LAMA (`{text: ''}`
+  dead-letter) yang justru difile add. 3 sebagai bug — keduanya
+  diperbarui ke kontrak add. 3 (penolakan permanen tetap, tanpa
+  retry, tanpa dead-letter); boundary yang bertahan (no-session
+  tetap dead-letter) sudah ter-pin tes fix307 sebelahnya.
+- **HB-932**: `signal/invalid-bundle` masuk `isPermanent` +
+  klasifikasi caller-input di atas (tanpa dead-letter), dan loop
+  distribusi tidak me-retry-nya — burn 5×/15× hilang (tes:
+  encryptCalls = 1 di kedua jalur).
+- **HB-684 add. 3**: guard `isSelfAddress` di `handleRetryReceipt`
+  (sebelum parse/injeksi bundle) dan di `handleGroupRetryReceipt`
+  (atas requester) — receipt dari diri sendiri (PN maupun LID
+  ter-link, 1:1 maupun participant grup) diabaikan total.
+- **HB-885 add. 3**: `retryChainKeyOf` bentuk grup direct kini
+  mengunci pada MEMBER (`participant ?? fromAttr non-grup`),
+  cermin handler — bukan lagi pada grup.
+- **HB-885 add. 4**: kunci rantai dikanonikalisasi
+  (`canonicalPeerId` untuk member grup, `canonicalJid` untuk peer
+  1:1) — satu peer dua bentuk = satu rantai.
+- **HB-627 add. 3**: provider mengklasifikasikan kunci pesan
+  terkonsumsi sebagai `signal/replayed-message` — lengan pkmsg
+  dari string engine 'Key used already or never filled'; lengan
+  msg dari cermin pra-cek baru `msgChainConsumed` (counter pesan
+  ≤ counter rantai penerima tersimpan + agregat engine 'No
+  matching sessions found'), disjoint dari kasus MAC add. 35.
+  Kode masuk `PRE_DECRYPT_VALIDATION_CODES` (non-strike).
+  **Deviasi dari saran entri terwujud sebagian:** banjir eviksi
+  penuh (1.005 chat + 20.000 dedup) tidak diulang sebagai tes —
+  mekanisme di-pin di level provider (dekripsi ganda msg + pkmsg
+  dengan engine NYATA) + level layanan (kode replay ×3 → 0
+  eskalasi/reset). **Koreksi tes lama (diperlukan fix):** asersi
+  replay pkmsg di `test/fix660add2-signal.test.mjs` diperbarui
+  dari `signal/decrypt-failed` ke kode baru (penolakan + keadaan
+  tetap ter-pin persis).
+
+Toggle-verify (sumber dikembalikan ke pra-batch, build ulang,
+tes batch dijalankan): 24 dari 33 tes GAGAL — semua tes bernama
+per item fix (549 add. 11/12/13 ×2, 696 add. 2, 698 add.
+11/12/13 ×3/14, 746 add. 1, 809 add. 3/4, 932 ×2, 684 add. 3 ×3,
+885 add. 3/4, 627 add. 3 ×3). Sembilan yang tetap lulus memang
+harus lulus di kedua keadaan: kontrol-kontrol (698 add. 11
+kontrol, 684 add. 3 kontrol, 809 kontras transport), pin faset
+yang sudah mendarat batch sebelumnya (809 induk/add. 1/add. 2 —
+penolakan di muka `send()`), dan 790 add. 4 ×2 (kasus ter-link
+yang kanonikalisasi lama sudah runtuhkan — lihat catatan jujur
+di atas). Sesudah pemulihan fix: file batch 33/33 LULUS.
+
+Hasil akhir: `npm run build` 0 error; `npm run test:types`
+bersih; `tsc -p tsconfig.json --noEmit` tetap tepat 7 error
+PRE-EXISTING yang sama (media.ts `Response` ×6, engine-api.ts
+`libsignal` ×1 — tidak disentuh). Full suite `npm test`:
+**2277 tes, 2276 lulus, 1 gagal** — satu-satunya kegagalan
+HB-542 (flake timing `connectTimeoutMs=300` yang dikenal).
+Log: `~/workspace/suite310-b.log`. Tidak ada commit, publish,
+bump versi, atau sentuhan ledger/state pada sesi ini.
+
+## Batch C 3.0.10 — socket/pairing/client/session + keluarga reseed (20 item)
+
+Semua item dikerjakan dari entri ledger penuh, dengan tes regresi di
+`test/fix310-c-session.test.mjs` (34 tes) dan toggle-verify per item
+(tes GAGAL saat fix dinetralkan di dist, LULUS dengan fix; situs fix
+di-grep ulang di akhir). Tidak ada commit, publish, bump versi, atau
+sentuhan ledger/state pada sesi ini.
+
+### Desain gabungan reseed (HB-913, HB-917, HB-863 add. 1/2/3)
+
+Satu desain koheren di `src/signal/engine-provider.ts`, bukan empat
+perbaikan yang bertabrakan:
+
+- Field `reseedInFlight: Promise<void> | undefined` (:999) diterbitkan
+  SECARA SINKRON di `reseedIdentity()` (:1505) sebelum body berjalan;
+  promise-nya tidak pernah reject dan membersihkan dirinya sendiri.
+- `ensureIdentity()` MENGGABUNG (join) ke `reseedInFlight` — dibatasi
+  `withOperationTimeout(…, 'identity-bootstrap')` — alih-alih melayani
+  memo bootstrap basi. Ini menutup sisi-baca HB-917 + HB-863 add. 1.
+- `reseedIdentityLocked` membebaskan memo SEGERA sesudah
+  `saveIdentity` mendarat lewat helper `freeIdentityMemo(inFlight)`
+  (:1591) — helper hanya membersihkan memo yang ditangkap saat reseed
+  dimulai, tidak pernah attempt yang lebih baru.
+- HB-863 add. 3: (a) jalur early-return kini memverifikasi tanda
+  tangan SPK tersimpan terhadap identity tersimpan
+  (`assertStoredSignedPreKeySignature`) — mismatch jatuh ke body
+  penuh sehingga mint segar menyembuhkan pasangan yang terjepit;
+  (b) kegagalan tulis rollback disalurkan lewat seam host
+  `onStoreFailure` via `noteReseedRollbackFailure(err, slot)`
+  (:1660/:1669, slot `'identity'` / `'registration-id'`).
+- HB-863 add. 2: `queueSignedPreKeyHeal()` (:1694, body :1811)
+  dipanggil di akhir reseed yang sukses — verifikasi yang diantrekan
+  di chain `'prekeys'`; bila record "current" tersimpan tidak lagi
+  terverifikasi terhadap identity kini (rotasi in-flight mendarat
+  sesudah mint reseed), id berikutnya di-mint ulang di bawah identity
+  kini. Best-effort, tanpa promise yatim.
+- HB-913 (sisi provider): `invalidateIdentityBoundState` merutekan
+  `removeSession` (:1735) dan `removePeerIdentity` (:1761) lewat
+  `serializeOp('peer:<address>')` sehingga removal mendarat DI
+  BELAKANG operasi peer yang sedang in-flight; sweep tetap
+  best-effort via `noteReseedSweepFailure`.
+
+### Item per item
+
+- **HB-913 add. 1** — `src/store/auth-state.ts`: `removePreKey`
+  (:907), `removeSession` (:998), `removePeerIdentity` (:1023) kini
+  bergabung ke `serializeCollection` dengan prefix koleksinya
+  (`pre-key:`, `session:`, `peer-identity:`), sama seperti save.
+- **HB-819 add. 1** — `src/kernel/session/pairing-code.ts`:
+  `rollbackUnlessRegistered` mengecek ulang
+  `registrationIntervened(stagedCode)` SESUDAH save rollback mendarat
+  (:1024) dan memanggil `repairStoreWithLiveCreds()` (:1030,
+  best-effort `saveCredsBounded(snapshotCredentials(live))`) bila
+  registrasi mengintervensi selama save; `expirePending` membawa
+  cek-pasca-save yang sama (:947).
+- **HB-942** — `src/kernel/session/pairing.ts`: KEDUA edge
+  `handshake-done`/`handshake-done-code` memanggil `clearReissues()`
+  (:369) — kedua counter (`qrReissues` DAN `codeReissues`) di-reset;
+  `begin` antar awaiting state tetap TIDAK me-reset (anti-laundering
+  dalam satu attempt dipertahankan; dites T1 code→scan, T2
+  scan→code, + kontrol dalam-attempt).
+- **HB-721 add. 4** — pairing.ts: `transport-lost` dari `registered`
+  mengenakan satu attempt (:394), dan `validation-ok` hanya
+  membersihkan window bila `transition.from === 'validating'`
+  (revalidasi handshake tidak lagi mengembalikan biaya
+  drop/reconnect-gagal); counter reissue tetap dibersihkan di kedua
+  edge validation-ok. Komentar `onTransportClosed` di client.ts
+  diselaraskan.
+- **HB-927** — `src/services/messages.ts` (:1797): setiap handle
+  hasil `acquireLock` langsung diberi
+  `void handle.expired.catch(() => {})` sebelum masuk `lockHandles`,
+  sehingga kegagalan akuisisi multi-form tidak meng-orphan rejection
+  `expired`.
+- **HB-937** — `src/client/client.ts` `query()` (:1115): `node.attrs`
+  divalidasi sebelum spread — prototype yang bukan
+  `Object.prototype`/`null` ditolak dengan
+  `CodecError('invalid-attrs', …)` yang sama seperti encoder.
+- **HB-895 add. 3** — client.ts: langganan transport dibangun
+  inkremental ke `this.transportOffs` via helper
+  `subscribeTransport(subscribe)` (:2354); throw sinkron dibungkus
+  `SessionError('subscribe-failed', …)` (KernelError lolos utuh).
+- **HB-895 add. 4** — client.ts: error transport mentah dari host
+  dibungkus `SessionError('send-failed', …)` di catch `sendNode`,
+  catch luar `sendNodeTracked`, cabang fallback + cabang
+  throw-sinkron + cabang async `dispatchTrackedSend`, dan catch
+  `query()`. REKONSILIASI dengan HB-891 (tes lama yang mem-pin
+  perilaku): pesan error host DIPERTAHANKAN VERBATIM sebagai pesan
+  SessionError — kode terstruktur berubah, pesan yang dilihat caller
+  tidak (HB-891 mem-pin `err.message === 'send blew up'` /
+  `'socket write blew up'`).
+- **HB-895 add. 5** — client.ts: `assertOwnPreKeyBundleShape(bundle)`
+  (:498, function declaration dengan assertion signature) melempar
+  `SessionError('prekey-bundle-failed', …)`; dipanggil di
+  `runHandshake` sesudah bundle race, di `rotateSignedPreKey`
+  (:1606), dan untuk kedua bundle di `executePreKeyUpload`
+  (:1723/:1739). DEVIASI dari bunyi ledger ("32-byte"): probe node
+  terhadap dist membuktikan provider nyata mengembalikan key 33 byte
+  (spk pub 33, sig 64, prekey pub 33), jadi validator menerima key
+  publik 32 ATAU 33 byte; keyId integer 0..2^31-1, signature tepat
+  64 byte, preKeys array.
+- **HB-898 add. 2** — client.ts `runHandshake`: 
+  `assertTransportAttached(transport)` sesudah loop frame awal.
+  REKONSILIASI urutan dengan HB-535: cek
+  `earlyFailed || failureClose` (→ `handshake-frame-failed`)
+  berjalan DULU, assert attachment SESUDAHNYA — frame gagal juga
+  men-detach transport lewat teardown-nya, dan error yang harus
+  dilaporkan attempt adalah kegagalan frame-nya, bukan detachment.
+- **HB-899 add. 2** — client.ts `onTransportData` (:2847): return
+  awal bila `transport !== this.transport` (guard data hantu,
+  cermin guard close add. 1).
+- **HB-926** — `src/services/notifications.ts` (:267):
+  `parseGroupNotification` menghitung `actorFields` dari attr stanza
+  `participant`/`participant_pn`/`participant_username` →
+  `author`/`authorPn`/`authorUsername`, di-spread ke semua emit
+  `group-participants.update` (termasuk `modify`), semua emit
+  `groups.update`, dan semua emit `group.join-request`; tipe event
+  di `events-config.ts` diperluas dengan ketiga field opsional.
+  Diferensiasi aksi revoked-vs-rejected TIDAK diimplementasikan —
+  hanya field author, sesuai minimum entri. Konsekuensi: 22 asersi
+  di 7 berkas tes notifikasi lama diperbarui untuk field author
+  baru (fixall301-notifications, fix305-fold3-notifications,
+  fix303-domains, fixpost-groups, fixr2-services,
+  followup-notifications; fix305-domains tidak terdampak) — stanza
+  fixture-nya memang membawa `participant: ACTOR` tetapi asersinya
+  belum mencatat author. Satu over-aplikasi pada HB-589
+  (fixpost-groups, emit OUTBOUND GroupsService yang memang tanpa
+  author) dikembalikan.
+- **HB-928** — `src/services/appstate.ts`: helper
+  `copyIndexValueMap(map)` (:164) menyalin map DAN setiap nilai
+  Uint8Array; dipakai di ketiga situs — `stateFor` jalur provided
+  (:282), `collectionState` (:309), `resyncCollection` (:338).
+- **HB-929** — `src/services/scheduled.ts` `countScheduledMedia`
+  (:167/:183): inner album/product non-record →
+  `KernelError('content/invalid-shape', …)`. `src/services/content.ts`
+  `mediaSpoilerOf` (:252): inner non-record → `false`. PILIHAN yang
+  dicatat: "tidak ada tanda spoiler pada bentuk yang tak terbaca",
+  konsisten dengan toleransi `withMediaSpoiler` pada bentuk yang
+  sama.
+- **HB-930** — `src/kernel/transport/transport.ts`:
+  `ReconnectTimer.rearm()` (:151) membersihkan `stopped` TANPA
+  meng-nol-kan attempts; `schedule()` tetap 0 saat stopped,
+  `reset()` tetap meng-nol-kan + membersihkan stopped. Faset 1:
+  `this.reconnectTimer.rearm()` di awal attempt segar `doConnect`
+  (client.ts :1976). Faset 2: `this.reconnectTimer?.rearm()` di
+  `WsTransport.connect()` (ws-transport.ts :124).
+
+### Verifikasi akhir
+
+- `npm run build`: 0 error. `npm run test:types`: bersih. Base
+  `tsc -p tsconfig.json --noEmit`: tetap TEPAT 7 error pre-existing
+  yang sama (6× media.ts `Response`, 1× engine-api.ts libsignal) —
+  tidak disentuh, tidak bertambah.
+- Berkas batch: 34/34 lulus. Full suite `npm test`:
+  **2311 tes, 2310 lulus, 1 gagal** — satu-satunya kegagalan
+  HB-542 (flake timing `connectTimeoutMs=300` yang dikenal).
+  Log: `~/workspace/suite310-c.log`. (Run pertama suite menunjukkan
+  3 regresi nyata dari batch ini — HB-891 ×2 dan HB-535 — yang
+  diperbaiki lewat dua rekonsiliasi di atas lalu suite di-run ulang
+  bersih; angka final adalah run ulang tersebut.)
+
+## Batch D 3.0.10 — 9 item media upload/download + 1 emit groups (subagent builder, 8 Des 2026)
+
+Semua item dikerjakan dari entri ledger penuh, dengan tes regresi di
+`test/fix310-d-media.test.mjs` (33 tes) dan toggle-verify per item
+(fix dinetralkan di dist ESM → tes item GAGAL; rebuild → LULUS;
+situs fix di-grep ulang di akhir). Tidak ada commit, publish, bump
+versi, atau sentuhan ledger/state pada sesi ini. Semua situs di
+`src/services/media.ts` kecuali disebut lain.
+
+### Item per item
+
+- **HB-877 add. 5** — `fetchDownloadBytes`: cek penyelesaian kini
+  memakai `completionTotal = expectedTotal ?? knownTotal` (:1666).
+  Reply lanjutan yang tidak melaporkan total tetap diadili terhadap
+  total yang sudah ditetapkan attempt sebelumnya: kelebihan →
+  `download-failed`, kekurangan → truncated/resume (bukan lagi
+  dikembalikan sebagai lengkap untuk gagal sebagai hash/MAC
+  mismatch di hilir). Tes: rescue 3-fetch + kontrol kehabisan
+  anggaran resume (8 fetch → `download-failed`). Toggle: kedua tes
+  gagal tanpa fix.
+- **HB-877 add. 6** (termasuk faset T5) — `fetchDownloadBytes`:
+  range yang ter-parse ditahan di `segmentRange`; di blok ranged
+  ditolak bila `range.end < range.start` atau
+  `range.end >= range.total` (:1567 — ditempatkan SESUDAH cek
+  total add. 1/add. 3 agar vonis lama dengan konteksnya tidak
+  berubah), dan sesudah body dibaca ditolak bila
+  `segment.length !== range.end - range.start + 1` (:1650). Tes:
+  T8 (segmen lebih panjang dari klaim), T8c (klaim cocok → lulus),
+  T8d (segmen pendek konforman → resume → lulus), faset T5
+  (segmen lebih pendek + `end >= total` → ditolak di gerbang),
+  end<start. Toggle: 3 tes utama gagal tanpa fix, 2 kontrol lulus.
+- **HB-877 add. 7** — cek `expectedTotal < offset` (:1533) tidak
+  lagi di-gate `ranged &&`: restart-200 yang totalnya lebih kecil
+  dari byte yang dipegang ditolak meski `knownTotal` tak pernah
+  ditetapkan (attempt pertama tanpa total). Tes: T9 (stream cut
+  tanpa total → restart total 30 < held 50 → `download-failed`)
+  + kontrol T9c (restart penuh → lulus). Toggle: T9 gagal tanpa
+  fix.
+- **HB-877 add. 8** — restart-200 (`!ranged`, `offset > 0`) tanpa
+  total di kedua attempt yang badannya lebih pendek dari byte
+  yang dipegang (`segment.length < offset`, :1690) diperlakukan
+  sebagai truncated dan di-resume dari body yang tiba, bukan
+  mengganti prefix yang dipegang lalu dikembalikan sebagai
+  lengkap. Tes: T-N1 (resume → body penuh di attempt 3 → lulus)
+  + kontrol T-N1c (restart penuh tanpa total → langsung lulus).
+  Toggle: T-N1 gagal tanpa fix.
+- **HB-878 add. 3** — `uploadMedia` kini memvalidasi locator dari
+  JSON respons upload sebelum dikembalikan: `direct_path` wajib
+  diawali `/` tanpa segmen `..` (:1173), dan `url` wajib parse
+  sebagai `https:` dengan hostname yang lolos allowlist media
+  ATAU termasuk host koneksi upload (host yang melayani /
+  diiklankan / custom) (:1189) — cermin disiplin
+  `resolveDownloadUrl`. Pelanggaran = `service/invalid-response`
+  (terminal, properti respons — tidak di-failover). CATATAN
+  desain: gerbang hostname url menerima host koneksi upload
+  selain allowlist statis karena tes lama yang sah mem-pin url
+  respons di host koneksi non-allowlist (mis.
+  `media.example.test`, `good.example.test`); host asing yang
+  tidak melayani dan tidak diiklankan (pola P1) tetap ditolak.
+  Tes: P1 (host asing), P2 (downgrade http di host allowlist),
+  P3 (direct_path tanpa slash), direct_path `..`, kontrol C1
+  (allowlist), C2 (host pelayan), kontrol direct_path saja.
+  Toggle: 4 tes penolakan gagal tanpa fix.
+- **HB-683 add. 2** — loop `uploadMedia`: bila tidak ada host
+  yang bisa dicoba karena SEMUA ter-skip limit
+  (`!attempted && skippedForLimit`), sebelum menyerah loop
+  force-refresh SEKALI (`refreshMediaConn(true)`, :1068,
+  flag `allSkippedRefreshed` :1048), membersihkan `skipped`, dan
+  mengevaluasi ulang terhadap koneksi baru; refresh yang gagal
+  atau daftar host kosong mempertahankan vonis
+  `service/media-too-large`. Tes: K1 (iklan basi limit 10 →
+  refresh mengiklankan 1 MiB → unggahan lulus; queries=2,
+  fetches=1), kontrol iklan-baru-tetap-kecil (tetap too-large,
+  queries=2, fetches=0), kontrol K1c (kegagalan host nyata tetap
+  refresh lewat jalur attempt). Toggle: K1 + kontrol queries
+  gagal tanpa fix.
+- **HB-876 add. 3** — cabang single-attempt `downloadMedia`
+  (url dan mediaHost+directPath) kini lewat helper
+  `fetchDownloadSingleAttempt` (:1347): bila vonis oversize
+  dibebankan ke limit iklan (limit vonis yang dibawa error <
+  cap caller), force-refresh sekali dan unduhan yang sama
+  diulang terhadap limit baru; vonis di cap caller tetap
+  terminal tanpa refresh; refresh yang gagal mempertahankan
+  vonis asli. Jalur failover tidak berubah (memanggil
+  `fetchDownload` langsung). Tes: K1 (cabang url), K1d (cabang
+  mediaHost), kontrol cap caller (tanpa refresh), kontrol K1b
+  (tanpa cache → sukses tanpa query media_conn sama sekali).
+  Toggle: K1/K1d gagal tanpa fix.
+- **HB-909 add. 1** — `src/services/view-once-download.ts`:
+  kedua pemanggilan `resolveSufficient` (direct :247 dan quoted
+  :262) kini lewat pembungkus `resolveBranch` (:235) yang
+  MENANGKAP kegagalannya, mencatatnya di `refetchFailure`, dan
+  melanjutkan cabang fallback berikutnya dengan salinan asli;
+  kegagalan tercatat baru dilempar sesudah loop recent-store
+  bila tidak ada cabang menghasilkan media (:294) — error
+  terstruktur aslinya dipertahankan. Tes: B1 (direct throw →
+  quoted memadai → lulus), B1c kontrol, B2 (quoted throw →
+  pemulihan recent-store direct → lulus), B2c kontrol, dan
+  pelaporan akhir (tak ada cabang menghasilkan media →
+  `runtime/view-once-refetch-failed`). Toggle: B1/B2 gagal
+  tanpa fix.
+- **HB-852 add. 2** — `src/services/groups.ts`
+  `participantsUpdate` (:845): emit `group-participants.update`
+  kini hanya menamai jid berstatus `'200'`
+  (`batchOutcomes.filter(...)`); batch yang seluruhnya ditolak
+  server tidak meng-emit apa pun (cermin guard add. 1 untuk
+  batch kosong). Outcomes yang dikembalikan tidak berubah.
+  Tes: T1 (403+200 → event hanya jid 200), T1b (satu-satunya
+  peserta 404 → tanpa event), kontrol T0 (semua 200 → event
+  penuh). Toggle: T1/T1b gagal tanpa fix.
+
+### Tes lama yang diperbarui (2, keduanya mem-pin perilaku yang digantikan HB-852 add. 2)
+
+- `test/massive-events.test.mjs` — event `participantsUpdate`
+  sebelumnya mengharapkan jid berstatus 403 ikut ter-emit; kini
+  mengharapkan hanya jid yang diterapkan.
+- `test/fixall301-services.test.mjs` (HB-545) — asersi emitnya
+  eksplisit mem-pin "server-rejected jids are carried"; skenario
+  itu (satu-satunya jid bernama ditolak 403) kini mengharapkan
+  TANPA event. Asersi inti HB-545 (outcomes tanpa fabrikasi)
+  tidak berubah. Kedua perubahan ditemukan oleh full suite
+  (bukan ditebak) dan merupakan konsekuensi langsung preskripsi
+  add. 2.
+
+### Verifikasi akhir
+
+- `npm run build`: 0 error. `npm run test:types`: bersih. Base
+  `tsc -p tsconfig.json --noEmit`: tetap TEPAT 7 error
+  pre-existing yang sama (6× media.ts `Response` di
+  `defaultFetch` — tidak disentuh, 1× engine-api.ts libsignal).
+- Berkas batch: 33/33 lulus. Full suite `npm test`:
+  **2344 tes, 2343 lulus, 1 gagal** — satu-satunya kegagalan
+  HB-542 (flake timing `connectTimeoutMs=300` yang dikenal).
+  Log: `~/workspace/suite310-d.log`. (Run pertama suite
+  menunjukkan 1 regresi nyata dari batch ini — tes HB-545 di
+  atas — yang diperbarui sesuai preskripsi add. 2 lalu suite
+  di-run ulang bersih; angka final adalah run ulang tersebut.)
+
+## Batch E1 3.0.10 — groups/chats (14 item, subagent builder, 8 Des 2026)
+
+Semua item dikerjakan dari entri ledger penuh, dengan tes regresi di
+`test/fix310-e1-groups.test.mjs` (32 tes) dan toggle-verify per item
+(fix dinetralkan di dist ESM → tes item GAGAL; rebuild → LULUS;
+situs fix di-grep ulang di akhir). Tidak ada commit, publish, bump
+versi, atau sentuhan ledger/state pada sesi ini. Tidak ada tes lama
+yang diubah.
+
+### Item per item
+
+- **HB-914** — parse ketat `member_add_mode` di dua situs:
+  `src/services/notifications.ts` (:391) kini hanya meng-emit
+  `'all_member_add'` → `'all_member'` dan `'admin_add'` → `'admin'`;
+  teks hadir lain di-skip seperti cabang ephemeral. Di
+  `parseGroupNode` (`src/services/groups.ts` :290) teks yang sama
+  berlaku; teks hadir tak tercatat membiarkan field tak terisi
+  (`memberAddMode` menjadi opsional di `GroupMetadata` :84) alih-alih
+  memfabrikasi `'admin'`; anak ABSEN tetap default restriktif
+  `'admin'` (putusan parent di entri). Tes: notifikasi 'banana'
+  tidak membalik cache 'all_member' + kontrol kedua teks tercatat;
+  parseGroupNode garbage → field absen + kontrol.
+- **HB-914 add. 1** — `src/services/notifications.ts` (:405):
+  `membership_approval_mode` kini hanya meng-emit untuk
+  `state === 'on'` / `'off'`; state hadir tak tercatat di-skip
+  (kasus absen HB-584 tetap tanpa emit). Tes: state 'bogus' tidak
+  membalik cache `joinApprovalMode: true` + kontrol on/off/absen.
+- **HB-915** — `src/client/client.ts` `u24be` (:367): id yang
+  sesudah sanitasi `< 0` atau `> 0xff_ffff` kini ditolak dengan
+  `SessionError('invalid-key-id', …)` (:376) alih-alih terpotong
+  diam-diam oleh mask. Tes lewat rig klien penuh: signed pre-key
+  id `0x1000001` dan one-time id `0x2000000` sama-sama menghasilkan
+  event `prekeys.upload { status: 'failed', code:
+  'session/invalid-key-id' }`; kontrol id biasa → 'uploaded'.
+- **HB-916** — `src/services/messages.ts` `receiveKeyOf` (:2820):
+  alamat berkind `'broadcast'` kini memakai `participant` sebagai
+  kunci antrean terima, sama seperti `'group'` (cermin HB-688 di
+  handleIncoming). Tes: banjir 500 stanza poster A di
+  `status@broadcast` (dekripsi di-gate) + 1 stanza poster B →
+  tanpa event overflow dan B ter-upsert sesudah gate dibuka;
+  kontrol poster tunggal.
+- **HB-918** — `src/services/groups.ts`: langganan koherensi
+  cache dipindah ke helper idempoten `subscribeCacheListeners()`
+  (:439) yang dipanggil konstruktor DAN `start()` (:462);
+  `dispose()` mengosongkan handle sehingga `start()` berikutnya
+  memasang ulang. DEVIASI dari bunyi preskripsi ("pindahkan ke
+  start()"): langganan TIDAK dilepas dari konstruktor — konsumen
+  konstruksi-langsung (dan rangkaian tes HB-912 yang sudah ada)
+  mengandalkan koherensi tanpa `start()`; helper bersama menutup
+  cacat yang terbukti (kematian permanen pasca dispose→start)
+  tanpa mengubah perilaku itu. Tes: dispose→start (×2) → merge
+  `groups.update` dan invalidasi `group-participants.update`
+  sama-sama hidup lagi.
+- **HB-921** — `src/services/groups.ts` `acceptInviteWithStatus`
+  (:1077): throw malformed kini membawa konteks
+  `{ inviteCode: code, recovery: 'fetchAllParticipating' }`,
+  cermin perbaikan HB-883 di `acceptInvite`. Tes: konteks error
+  persis + kontrol joined/pending.
+- **HB-922** — `src/services/groups.ts` `updateDescription`
+  (:860): kegagalan `getGroupMetadata` ditangkap dan write lanjut
+  tanpa `prev` (degradasi ke prev-less write); read sehat tetap
+  memasok `prev`. Tes: read melempar → `descriptionSet=1` dan
+  resolve; kontrol prev terbawa ke wire.
+- **HB-795 add. 4** — `src/services/groups.ts`: (B1)
+  `invalidateGroupMetadata` kini juga membuang entri
+  `metadataInFlight` (per-kunci :552 dan total :532), jadi
+  pemanggil pasca-invalidasi memulai query segar alih-alih
+  menempel ke fetch pra-invalidasi; (B2) `mergeGroupUpdate`
+  mempensiunkan tiket + menggerakkan seq SEBELUM cek cache
+  (:612), jadi merge saat cache kosong tetap menahan fetch
+  in-flight menulis snapshot pra-merge. Tes pola probe P1/P3
+  (B1) dan P2 (B2) dengan responder manual/deferred.
+- **HB-795 add. 5** — `src/services/groups.ts`: helper
+  `bumpCacheSeq(key)` (:488) — invalidasi dan merge kini
+  MENGGERAKKAN seq (tombstone), bukan menghapusnya, sehingga
+  kunci yang belum pernah di-cache pun meninggalkan jejak
+  generasi yang terlihat guard bulk `fetchAllParticipating`;
+  tombstone dibatasi `MAX_SEQ_TOMBSTONES = 4096` dengan pruning
+  kunci non-cache tertua (invarian A). Tes pola probe P1 (bulk +
+  updateSubject ter-ack pada kunci never-cached → bulk tidak
+  masuk cache, refetch membawa NEW) dan P2 (merge pada cache
+  kosong), plus kontrol C1 (kunci ter-cache, perilaku add. 2
+  utuh) dan C2 (bulk tanpa gangguan tetap meng-cache).
+- **HB-897 add. 1** — `src/services/groups.ts` `parseGroupNode`
+  (:265): `size` di-parse ketat — integer non-negatif dalam
+  rentang safe-integer dipakai apa adanya; selain itu (negatif,
+  raksasa, sampah, absen) jatuh ke fallback `participants.length`
+  (bukan lagi clamp sanitizeInt 0 / MAX_SAFE_INTEGER). Catatan:
+  helper `strictNonNegativeInt` yang ada me-clamp nilai finite
+  raksasa ke MAX_SAFE_INTEGER, jadi situs ini memakai cek
+  rentang eksplisit agar hasil probe T2 (huge → fallback)
+  tercapai. Impor `sanitizeInt` yang tak terpakai lagi di
+  groups.ts dilepas. Tes: '-5' → 2, huge → 2, kontrol
+  'abc'/absen/'50'/'0'.
+- **HB-853 add. 3** — `src/services/view-once-download.ts`: kedua
+  situs kini lewat guard `rememberIfUseful` — `onPlaceholderResend`
+  (:164) dan `downloadViewOnceFromRaw` (:187) — bukan `remember()`
+  langsung. Tes: T1 (resend kunci 16-byte tidak mengusir salinan
+  baik), T2 (resend tanpa locator), T7 (raw berkunci 16-byte —
+  byte proto rakitan tangan dari keluaran builder, field mediaKey
+  dipotong + tiga prefix panjang disusutkan, karena builder
+  sendiri menolak kunci pendek), kontrol T7c raw baik.
+- **HB-660 add. 7** — `src/signal/engine-provider.ts` cabang
+  pkmsg `decryptFromPeerLocked` (:3330): bila commit pin TOFU +
+  retry sama-sama gagal, kegagalan kini disurfaced tepat satu
+  kali lewat `onStoreFailure` dengan `SignalError('store-failed',
+  …, { peerId })`; plaintext tetap dikembalikan dan pin tetap
+  staged (perilaku HB-660 utuh; HB-660 add. 5 tidak disentuh —
+  penolakan trust sesi terbuka tetap `decrypt-failed`). Tes:
+  store `savePeerIdentity` gagal → plaintext 'hello-bob' kembali,
+  `savePinCalls` tepat 2, seam tepat 1× `signal/store-failed`;
+  kontrol store sehat → pin ter-commit (kanonik `628111.1`),
+  seam 0.
+- **HB-830 add. 1** — `src/services/newsletter-vote-poll.ts`
+  konstruktor (:76): `now` hadir non-null non-function ditolak
+  dengan `fail('newsletter-vote-invalid-options', …)` →
+  `runtime/newsletter-vote-invalid-options`; `now: null` tetap
+  perlakuan HB-830 (→ Date.now). Tes: 42/'x'/{} ditolak +
+  kontrol absen/null/function (receipt `sentAt` dari `now`
+  injeksi).
+- **HB-939** — `src/services/groups.ts`: helper
+  `assertInviteCode(code)` (:1024, bentuk guard HB-765) dipanggil
+  di boundary `acceptInvite` (:1031), `acceptInviteWithStatus`
+  (:1053) dan `getInviteInfo` (:1090) — `code` non-string/kosong
+  ditolak `service/invalid-request` sebelum query apa pun. Tes:
+  D1–D4 (42/''/42/null → ditolak, 0 query berangkat) + kontrol
+  D0 (code sah berangkat di wire dan resolve).
+
+### Toggle-verify (tes GAGAL tanpa fix → LULUS dengan fix)
+
+HB-914: 2/2 gagal · HB-914 add. 1: 1/1 · HB-915: 2 gagal (kontrol
+lulus) · HB-916: 1 gagal (kontrol lulus) · HB-918: 1/1 ·
+HB-921: 1 gagal (kontrol lulus) · HB-922: 1 gagal (kontrol lulus) ·
+HB-795 add. 4 B1: 1/1 · B2: 1/1 · HB-795 add. 5: 2 gagal (kontrol
+C1/C2 lulus) · HB-897 add. 1: 2 gagal (kontrol lulus) ·
+HB-853 add. 3: 3 gagal (kontrol T7c lulus) · HB-660 add. 7: 1
+gagal (kontrol lulus) · HB-830 add. 1: 1 gagal (kontrol lulus) ·
+HB-939: 1 gagal (kontrol D0 lulus). Sesudah setiap toggle dist
+di-rebuild dan situs fix di-grep ulang — semua fix utuh.
+
+### Verifikasi akhir
+
+- `npm run build`: 0 error. `npm run test:types`: bersih. Base
+  `tsc -p tsconfig.json --noEmit`: tetap TEPAT 7 error
+  pre-existing yang sama (6× media.ts `Response`, 1×
+  engine-api.ts libsignal) — tidak disentuh, tidak bertambah.
+- Berkas batch: 32/32 lulus. Full suite `npm test`:
+  **2376 tes, 2375 lulus, 1 gagal** — satu-satunya kegagalan
+  HB-542 (flake timing `connectTimeoutMs=300` yang dikenal;
+  sama persis dengan baseline pra-batch 2343/2344, dan tes
+  kontrolnya juga gagal saat dijalankan terisolasi di lingkungan
+  ini — bukan regresi batch ini). Log: `~/workspace/suite310-e1.log`.
+- Tes lama yang diubah: TIDAK ADA.
+
+## Batch E2 3.0.10 — business/contacts/privacy (9 item, subagent builder, 8 Des 2026)
+
+Semua item dikerjakan dari entri ledger penuh, dengan tes regresi di
+`test/fix310-e2-services.test.mjs` (20 tes) dan toggle-verify per item
+(sumber pra-fix dipulihkan dari backup → build → 11 tes fix GAGAL,
+9 kontrol LULUS; fix diterapkan kembali → rebuild → 20/20 LULUS;
+situs fix di-grep ulang di akhir). Tidak ada commit, publish, bump
+versi, atau sentuhan ledger/state pada sesi ini. Tidak ada tes lama
+yang diubah.
+
+### Item per item
+
+- **HB-934** — `src/services/contacts.ts` `updateBlockStatus` (:299):
+  guard `typeof jid === 'string' && jid.length > 0` menolak
+  `service/invalid-request` SEBELUM query apa pun (bentuk guard
+  HB-911 di `profilePictureUrl` metode yang sama). Tes: 42/''/null
+  ditolak, 0 query; kontrol jid sah berangkat di wire + emit
+  `blocklist.update` membawa jid string. Toggle: tes fix gagal
+  tanpa fix. CATATAN: faset `action` adalah HB-934 add. 1 yang
+  mengantre 3.0.11 — TIDAK dikerjakan di batch ini.
+- **HB-935** — dua situs: (1) `src/services/contacts.ts`
+  `removeContact` (:341) guard jid yang sama sebelum patch;
+  (2) `src/services/appstate.ts` `computePatch` (:359-366) kini
+  memvalidasi SETIAP elemen `spec.index` bertipe string
+  (`service/invalid-request` + konteks position/entryType) —
+  pertimbangan preskripsi entri DITERIMA karena choke point ini
+  menutup seluruh pemanggil patcher dan semua indeks in-tree
+  memang `string[]`. Tes: removeContact 42/'' ditolak 0 query +
+  kontrol REMOVE sah terkirim; buildPatchNode index `['contact',
+  42]` ditolak + kontrol string builds. Toggle: kedua tes fix
+  gagal tanpa fix.
+- **HB-938** — `src/services/business.ts` `deleteProduct` (:350):
+  tiap elemen `productIds` divalidasi non-empty string di muka
+  (sebelum batching/stanza apa pun), bentuk guard `toProductNode`
+  pasca-HB-908. Tes pola probe C0/C1/T1–T5: [42], [null], [{}],
+  [Symbol], ['p1', 42], [''] semua ditolak 0 query; kontrol
+  ['p1','p2'] berangkat verbatim (deleted 2) + guard array
+  HB-894 utuh. Toggle: tes fix gagal tanpa fix.
+- **HB-940** — `src/services/privacy.ts` `setPrivacy` (:64):
+  `category` wajib salah satu dari 8 nilai `PrivacyCategory`
+  tercatat (set modul `PRIVACY_CATEGORIES` :20) dan `value` wajib
+  non-empty string; pelanggaran = `service/invalid-request`
+  sebelum query. Kedelapan wrapper mengalir ke sini. Tes pola
+  P0–P4: (42,'none'), ('readreceipts',42), ('readreceipts',''),
+  ('bogus','none'), ({},[]) ditolak 0 query + wrapper
+  `setLastSeenPrivacy('')` ditolak; kontrol berangkat di wire.
+  Toggle: tes fix gagal tanpa fix.
+- **HB-941** — `src/services/business.ts`: `updateCoverPhoto`
+  (:472) memvalidasi `directPath` dan `removeCoverPhoto` (:493)
+  memvalidasi `photoId` sebagai non-empty string sebelum stanza.
+  Tes pola D0–D7: 42/''/null ditolak di kedua metode, 0 query;
+  kontrol '/mms/image/abc123' dan 'photo-9' berangkat sebagai
+  attr `id`. Toggle: tes fix gagal tanpa fix.
+- **HB-591 add. 7** — `src/services/contacts.ts` `onWhatsApp`
+  (:150): set `answered` di-hoist keluar loop batch (satu set
+  untuk seluruh panggilan — pilihan pertama preskripsi entri).
+  Tes pola T1/T4: nomor sama di indeks 0 + 256 → tepat 1 hasil
+  `exists:true` (total 256); nomor terjawab di batch 1 + diam di
+  batch 2 → tanpa fallback kontradiktif; kontrol 257 nomor
+  berbeda → 257 unik. Toggle: kedua tes fix gagal tanpa fix.
+- **HB-591 add. 8** — `src/services/contacts.ts` `onWhatsApp`
+  (:216): `answered.add(requestedJid)` sesudah `results.push` di
+  loop fallback unverified (persis preskripsi satu baris entri).
+  Tes pola T1/T3/T5: duplikat sama, dua ejaan (`628…`/`+628…`),
+  dan rangkap tiga dengan server diam → masing-masing tepat 1
+  entri `verified:false`; kontrol dua nomor berbeda diam → 2
+  unik, duplikat terjawab → 1 `exists:true`. Toggle: tes fix
+  gagal tanpa fix.
+- **HB-765 add. 3** — `src/services/newsletter.ts`
+  `reactToMessage` (:801): `reaction === ''` ditolak
+  `service/invalid-request` sesudah cek tipe yang ada; removal
+  tetap hanya kasus `undefined`. DEVIASI SITUS dari brief batch
+  (brief menyebut messages.ts): fungsi ini hidup di
+  newsletter.ts per ledger + pohon terkini. Tes pola T1–T4: ''
+  ditolak 0 query; kontrol undefined → stanza `edit:'7'`,
+  kontrol '❤️' → tanpa edit + `code` terbawa. Toggle: tes fix
+  gagal tanpa fix.
+- **HB-933** — `src/services/newsletter.ts`
+  `normalizeForwardedNewsletterInfo` (:157 helper baru
+  `strictForwardedCount`, dipakai :194-195): nilai numerik yang
+  HADIR di-parse ketat — wajib integer non-negatif safe-integer
+  (string numerik yang membawa integer diterima, cermin
+  `strictNonNegativeInt` di berkas yang sama); garbage hadir
+  ('abc', NaN, Infinity, -5, 1.9, null) → `service/invalid-request`;
+  ABSEN tetap default 1. DEVIASI SITUS dari brief batch (brief
+  menyebut messages.ts): situs per ledger + pohon adalah
+  newsletter.ts. CATATAN desain: 1.9 DITOLAK (bukan di-trunc
+  seperti `strictNonNegativeInt`) karena entri memasukkan 1.9 ke
+  daftar nilai sampah yang memfabrikasi default. Tes pola
+  T1–T7: ketujuh garbage ditolak; kontrol absen → 1/1, kontrol
+  42/3 utuh, kontrol forwardingScore 0 utuh. Toggle: tes fix
+  gagal tanpa fix.
+
+### Toggle-verify (tes GAGAL tanpa fix → LULUS dengan fix)
+
+HB-934: 1 gagal (kontrol lulus) · HB-935: 2 gagal (kontrol lulus) ·
+HB-938: 1 gagal (kontrol lulus) · HB-940: 1 gagal (kontrol lulus) ·
+HB-941: 1 gagal (kontrol lulus) · HB-591 add. 7: 2 gagal (kontrol
+lulus) · HB-591 add. 8: 1 gagal (kontrol lulus) · HB-765 add. 3: 1
+gagal (kontrol lulus) · HB-933: 1 gagal (kontrol lulus). Total
+toggle: 11 tes fix gagal / 9 kontrol lulus tanpa fix; 20/20 lulus
+dengan fix. Sesudah toggle dist di-rebuild dari sumber ber-fix
+dan semua situs fix di-grep ulang — utuh.
+
+### Verifikasi akhir
+
+- `npm run build`: 0 error. `npm run test:types`: bersih. Base
+  `tsc -p tsconfig.json --noEmit`: tetap TEPAT 7 error
+  pre-existing yang sama (6× media.ts `Response`, 1×
+  engine-api.ts libsignal) — tidak disentuh, tidak bertambah.
+- Berkas batch: 20/20 lulus. Full suite `npm test`:
+  **2396 tes, 2395 lulus, 1 gagal** — satu-satunya kegagalan
+  HB-542 (flake timing `connectTimeoutMs=300` yang dikenal; sama
+  dengan baseline pra-batch 2375/2376). Log:
+  `~/workspace/suite310-e2.log`.
+- Tes lama yang diubah: TIDAK ADA.
+
+## Batch E3 3.0.10 — kernel/misc (22 item, subagent builder, 8 Des 2026)
+
+Batch terakhir 3.0.10. Semua tes regresi di SATU berkas baru
+`test/fix310-e3-kernel.test.mjs` (47 tes). Per item: situs fix +
+perilaku baru.
+
+- **HB-676 add. 13** — `src/kernel/session/pairing-code.ts:604`
+  `nowForNotification()`: validasi ref di
+  `handleLinkCodeNotification` kini degradasi ke `Date.now()`
+  bila jam injeksi melempar, bukan melempar
+  `session/clock-failed` keluar handler (yang ditelan routeNode
+  dan membunuh `primary_hello` yang sah). Jalur request tetap
+  fail-closed (HB-676 add. 10 utuh).
+- **HB-676 add. 14** — `src/services/content.ts:750`
+  `MentionReconciler.safeNow()`: throw / non-finite → `Date.now`
+  (pola `MessagesService.safeNow`); `reconcile()` memakainya.
+- **HB-676 add. 15** — `src/services/media.ts:710` `raceFetch`:
+  `Promise.resolve(this.fetchFn(...))` — fetch yang mengembalikan
+  objek polos (bukan thenable) kini jalan; sebelumnya TypeError
+  mentah dilaporkan sebagai `service/upload-failed` /
+  `service/download-failed`. Cermin HB-823 add. 1.
+- **HB-676 add. 16** — `src/services/appstate.ts:234/244`
+  `callKeys()`/`callState()`: throw provider `keys()`/`state()`
+  dibungkus `KernelError('service/app-state-provider-failed',
+  ..., {reason})`; `hasKeys`/`requireKeys`/`stateFor` memakainya.
+- **HB-676 add. 17** — `src/store/bounded-map.ts:218`
+  `readNow()`: jam yang melempar →
+  `ConfigError('invalid-clock', 'BoundedMap now threw when
+  called', {reason})` di semua jalur baca (set/get/has/size).
+- **HB-919** — `src/services/messages.ts:2730`
+  `ensureGroupDistribution`: sebelum tulis final, record dibaca
+  ulang — record terganti selama distribusi berjalan: keyId sama
+  → lipat `delivered` ke record segar; keyId beda → tulis
+  dibatalkan (record rantai baru berdiri). Lost-update atas
+  record hasil retry receipt tertutup.
+- **HB-920** — `src/client/client.ts:1968` `runConnect`: joiner
+  atas attempt in-flight menerima promise turunan — resolve
+  HANYA bila sesi benar-benar terbuka; bila attempt timer gagal
+  (ditelan `doConnect(fromTimer)` by design) joiner reject
+  `session/not-open`, dan `session/client-closed` bila klien
+  sudah di-end. Prewarm mewarisi: settle `failed`, bukan `ready`.
+- **HB-923** — `src/migration/convert.ts:494` `convertCreds`:
+  signed pre-key creds dengan `keyId` integer >
+  `MAX_PRE_KEY_ID` (0x7fffffff, :133) kini `rejected` di gate
+  migrasi (`creds/signed-pre-key`) dan TIDAK dipindah — provider
+  menolak id itu di setiap load. Id malformed tetap default 1
+  (disposisi K5 berdiri).
+- **HB-924** — `src/client/client.ts:2451`
+  `repairStoreAfterLateSave()`: save yang kalah race timeout dan
+  mendarat telat memicu repair best-effort — kreds LIVE saat ini
+  di-persist ulang sehingga store konvergen ke memori (pola
+  repair HB-819 add. 1). Repair tidak jalan sesudah `end()`
+  (penerus pemilik store bersama), tidak jalan bila tulis telat
+  sudah membawa identitas live yang sama (cek konten
+  `sameCredsIdentity`), dan tidak berantai (guard objek live
+  terakhir yang sudah di-repair). Race sendiri tidak berubah:
+  save yang tak pernah settle tetap gagal di bound.
+  CATATAN desain: draf awal generasi+snapshot-terbaru DIGANTI
+  desain repair-kreds-live ini karena serialisasi save
+  men-deadlock jalur rollback yang meng-await save berbatas
+  (HB-685), dan snapshot-terbaru tidak menutup faset intervensi
+  memori-saja pada add. 1 — kreds live adalah sumber kebenaran
+  di kedua situs.
+- **HB-924 add. 1** — `src/kernel/session/pairing-code.ts:1080`:
+  pola repair yang sama di `PairingCodeManager.saveCredsBounded`
+  (guard `closed` milik HB-731 add. 1). Menutup skenario A
+  (provisional stall + registrasi QR mengintervensi) dan B
+  (rollback stall + host menyelesaikan pairing) dari probe
+  run-2191; kontrol save cepat tetap sound.
+- **HB-925** — TANPA perubahan kode: SUDAH ter-fix di Batch B
+  sebagai **HB-746 add. 1** (`send()` menolak target broadcast
+  di muka dengan `messages/broadcast-unsupported` sebelum lock,
+  tanpa dead letter; `src/services/messages.ts` ±:1728 + tes
+  pinning `test/fix310-b-messages.test.mjs:568`). Berkas E3
+  memuat tes pinning duplikat sebagai catatan disposisi; tes ini
+  lulus di kedua keadaan toggle (bukan toggle-verified, memang
+  bukan fix batch ini).
+- **HB-931** — `src/services/messages.ts`: faset 1 (newsletter
+  `<plaintext>`, :3123) — sesudah cek dedup in-memory, cek
+  committed durable via `store.getInbound` (fallback
+  `store.get`); hanya record `!fromMe` yang menghitung; store
+  yang melempar degradasi ke belum-committed; hit → dedup
+  dicatat ulang dan return (tanpa re-parse/upsert/announce).
+  Faset 2 (bot-only msmsg) — field opsional `botMsmsg` pada
+  `StoredMessage` (:96); di titik commit, marker record
+  di-`upsert` ke store ({id, chatId, from, fromMe, content text,
+  timestamp, botMsmsg: true}, :3308); upsert gagal → emit
+  `messages.commit-failed` dan return tanpa announce; redelivery
+  dikenali via cek durable (:3266) dan digabung ke jalur
+  already-committed (dedup dicatat ulang, receipt bila terutang,
+  tanpa re-announce).
+- **HB-737 add. 6** — `src/services/messages.ts:695`
+  `canonicalContentKey` kini berbatas: depth maksimum 32
+  (`MAX_CANONICAL_DEPTH`), set ancestor anti-siklus, leaf BigInt
+  → `undefined`; situs guard id-duplikat memperlakukan kunci
+  yang tak terkanonisasi sebagai konflik →
+  `messages/duplicate-message-id` terstruktur (bukan RangeError/
+  TypeError mentah). Ditambah `copyStoredValue` (:163):
+  `MemoryMessageStore.upsert` menyimpan deep-copy aman-siklus
+  (memo; Uint8Array disalin) sehingga mutasi objek caller
+  pasca-commit tidak meracuni record tersimpan.
+- **HB-813 add. 2** — `src/client/client.ts:3068`
+  `onEncryptedFrame`: `transport.close()` hanya dipanggil bila
+  close kegagalan belum ter-arm (`failureClose` dibaca sebelum
+  di-set) — N chunk sampah di dalam jendela close async kini
+  menghasilkan tepat 1 panggilan close.
+- **HB-798 add. 1** — `src/services/reconnect-manager.ts:499`
+  `attemptOnce`: `socket.connect()` dibungkus
+  `settleWithin(..., connectTimeoutMs)`; timeout → Error ke
+  catch yang ada (teardown + endQuietly + `{kind:'failed'}`),
+  loop retry tidak lagi parkir selamanya di socket menggantung.
+- **HB-891 add. 2** — `src/client/client.ts:978`
+  `dispatchTrackedSend`: prelude encode → encrypt → frame kini
+  di dalam try/catch; kegagalan reject lewat tracked controls
+  (KernelError dipertahankan; lainnya →
+  `SessionError('send-failed')`) dan, hanya bila enkripsi sudah
+  terjadi, `poisonAfterFailedSend(transport)` — cermin
+  `sendNode`. Kontrak pesan caller verbatim HB-891 (pin HB-895
+  add. 4) TIDAK diubah.
+- **HB-807 add. 1** — `src/services/sound-sticker.ts:305`:
+  sesudah `stampSoundSha256IntoWebP`, panjang ter-stempel
+  dicek ulang terhadap `SOUND_STICKER_MAX_STICKER_BYTES` →
+  `service/invalid-request`; stempel menambah 136 byte sehingga
+  input pas-cap sebelumnya terunggah melewati cap. Cermin
+  recheck HB-807 di sticker.ts.
+- **HB-731 add. 1** — `src/client/client.ts:1627/1635`:
+  `requestPairingCode`/`cancelPairingCode` reject
+  `session/client-closed` bila klien sudah `ended`. Sisi
+  manager `src/kernel/session/pairing-code.ts:634`: field
+  `closed` di-set di awal `dispose()`; `requestPairingCode`
+  melempar `session/client-closed` (reason `disposed`). Request
+  yang DIMULAI sesudah end/dispose tidak lagi bisa me-rollback
+  snapshot basi ke store bersama menimpa kreds penerus.
+- **HB-866 add. 1** — `src/services/groups.ts:1010`
+  `participantsUpdate` catch: outcome batch sukses kini selalu
+  menempel — error non-KernelError dibungkus
+  `KernelError('groups/participants-update-failed', <pesan asli
+  verbatim>, {partialOutcomes})`; cabang KernelError tidak
+  berubah.
+- **HB-831 add. 1** — `src/services/photo-reactions.ts:412`:
+  konstruktor `ReactionTapWatcher` menolak `options.now` hadir
+  tapi bukan fungsi (`runtime/reaction-tap-invalid-options`);
+  `safeNow()` (:444, throw/non-finite → `Date.now`) dipakai di
+  kedua situs `handle()` (staleness + cooldown). NaN tidak lagi
+  fail-open, Infinity tidak lagi mematikan watcher diam-diam.
+- **HB-870 add. 1** — `src/signal/engine-provider.ts:2164`:
+  `generateSignedPreKey` menolak keyId di luar [1, 2147483647]
+  (`signal/invalid-argument`); `validateBundle` menolak bundle
+  dengan signedPreKey.keyId di luar rentang yang sama
+  (`signal/invalid-bundle`). Paritas HB-870 untuk one-time key.
+- **HB-631 add. 1** — `src/services/groups.ts:397` field
+  `disposedFlag` (di-set `dispose()`, dibersihkan `start()`);
+  `cacheMetadata` return dini bila disposed (opsi preskripsi a)
+  — write cache dari createGroup/fetchAllParticipating yang
+  resolve sesudah dispose tidak lagi menghidupkan lagi entri
+  yang sudah dibersihkan dispose.
+
+### Toggle-verify (tes GAGAL tanpa fix → LULUS dengan fix)
+
+Per berkas sumber (sumber pra-fix dipulihkan → build → berkas
+batch dijalankan → sumber ber-fix dipulihkan → build):
+
+- pairing-code.ts: 9 gagal — HB-676 add. 13, HB-731 add. 1
+  (manager), HB-924 add. 1 skenario A + B (kontrol lulus).
+- content.ts + media.ts + appstate.ts (satu putaran): HB-676
+  add. 14, HB-676 add. 15 (upload + download), HB-676 add. 16
+  (keys + state) gagal; kontrol lulus.
+- bounded-map.ts + convert.ts + groups.ts + photo-reactions.ts:
+  9 gagal — HB-676 add. 17, HB-923, HB-866 add. 1, HB-631 add. 1
+  (createGroup + fetchAll), HB-831 add. 1 (4 tes); kontrol lulus.
+- sound-sticker.ts + reconnect-manager.ts + engine-provider.ts:
+  3 gagal — HB-807 add. 1, HB-798 add. 1, HB-870 add. 1.
+- messages.ts + client.ts: 10 gagal — HB-919, HB-920 (join +
+  prewarm), HB-924, HB-931 (newsletter + bot), HB-737 add. 6,
+  HB-813 add. 2, HB-891 add. 2, HB-731 add. 1 (client). Tes
+  pinning HB-925 lulus di kedua keadaan (sesuai disposisinya).
+Total toggle: 31 tes fix gagal tanpa fix; semua kontrol lulus
+di kedua keadaan; 47/47 lulus dengan fix. Sesudah toggle dist
+di-rebuild dari sumber ber-fix dan semua situs fix di-grep
+ulang — utuh.
+
+### Verifikasi akhir
+
+- `npm run build`: 0 error. `npm run test:types`: bersih. Base
+  `tsc -p tsconfig.json --noEmit`: tetap TEPAT 7 error
+  pre-existing yang sama (6× media.ts `Response` — nomor baris
+  bergeser oleh edit HB-676 add. 15, errornya identik; 1×
+  engine-api.ts libsignal) — tidak disentuh, tidak bertambah.
+- Berkas batch: 47/47 lulus. Full suite `npm test`:
+  **2443 tes, 2442 lulus, 1 gagal** — satu-satunya kegagalan
+  HB-542 (flake timing murni: batas elapsed 2000 ms terlampaui
+  2163 ms di bawah beban VM; lulus pada re-run terisolasi;
+  sama dengan baseline pra-E3). Log:
+  `~/workspace/suite310-e3.log`.
+- Tes lama yang diubah: SATU — `test/fix308-e-kernel.test.mjs`
+  tes HB-676 add. 10 "a clock that throws during notification
+  validation...": mem-pin perilaku yang justru dibuktikan
+  tidak cukup oleh HB-676 add. 13 (throw terstruktur tetap
+  membunuh notifikasi sah). Diperbarui menjadi kontrak add. 13
+  (handler tidak melempar sama sekali; degradasi Date.now) dan
+  diberi label superseded; tes add. 10 jalur request
+  (generatedAt → clock-failed + rollback) TIDAK berubah dan
+  tetap lulus.
+- Deviasi: (1) HB-925 tanpa perubahan kode — sudah ter-fix
+  Batch B sebagai HB-746 add. 1 (lihat di atas). (2) HB-924 /
+  HB-924 add. 1 memakai repair kreds-live, bukan
+  serialisasi/generasi-snapshot draf awal — alasan tercatat di
+  entri HB-924 di atas; bentuk ini termasuk keluarga bentuk
+  yang disarankan entri ("token generasi … tulis hanya bila
+  current" / preseden repair HB-819 add. 1).
+
+## Verifikasi akhir 3.0.10 — pass per item (koordinator, 8 Des 2026)
+
+Pass verifikasi koordinator sesudah kedelapan batch: untuk setiap
+dari 122 item di queue-3.0.10.md, nama item di-grep di berkas tes
+fix310-* (semua 122 punya tes regresi bernama), mekanisme fix
+di-grep di src lewat identifier khasnya (antara lain
+DECRYPT_LOAD_PHASE_RECEIPT_CODES, assertSessionRecordShape,
+isCallerInputPreFrameError, reseedInFlight, clearReissues,
+assertOwnPreKeyBundleShape, fetchDownloadSingleAttempt,
+subscribeCacheListeners, assertInviteCode, strictForwardedCount,
+nowForNotification, canonicalContentKey, repairStoreAfterLateSave),
+dan entri batch di WORKLOG ini mencakup setiap item (Batch A1/A2
+memakai notasi rentang: "HB-609 addenda 22-J2, 27-37, 5 faset 2,
+15 faset 2" dan "HB-636 add. 1-13" — indeks ini menyebut nama
+lengkapnya satu per satu).
+
+Indeks per item (batch — berkas tes):
+- Batch A1 (test/fix310-a1-signal.test.mjs): HB-609 add. 22 faset J2,
+  HB-609 add. 27, HB-609 add. 28, HB-609 add. 29, HB-609 add. 30,
+  HB-609 add. 31, HB-609 add. 32, HB-609 add. 33, HB-609 add. 34,
+  HB-609 add. 35, HB-609 add. 36, HB-609 add. 37, HB-609 add. 5
+  faset 2, HB-609 add. 15 faset 2.
+- Batch A2 (test/fix310-a2-signal.test.mjs): HB-636 add. 1,
+  HB-636 add. 2, HB-636 add. 3, HB-636 add. 4, HB-636 add. 5,
+  HB-636 add. 6, HB-636 add. 7, HB-636 add. 8, HB-636 add. 9,
+  HB-636 add. 10, HB-636 add. 11, HB-636 add. 12, HB-636 add. 13,
+  HB-936, HB-619 add. 4, HB-680 add. 1, HB-751 add. 2.
+- Batch B (test/fix310-b-messages.test.mjs): HB-549 add. 11,
+  HB-549 add. 12, HB-549 add. 13, HB-696 add. 2, HB-698 add. 11,
+  HB-698 add. 12, HB-698 add. 13, HB-698 add. 14, HB-746 add. 1,
+  HB-790 add. 4, HB-809 add. 3, HB-809 add. 4, HB-932,
+  HB-684 add. 3, HB-885 add. 3, HB-885 add. 4, HB-627 add. 3.
+- Batch C (test/fix310-c-session.test.mjs): HB-913, HB-913 add. 1,
+  HB-917, HB-863 add. 1, HB-863 add. 2, HB-863 add. 3,
+  HB-819 add. 1, HB-721 add. 4, HB-927, HB-937, HB-942,
+  HB-895 add. 3, HB-895 add. 4, HB-895 add. 5, HB-898 add. 2,
+  HB-899 add. 2, HB-926, HB-928, HB-929, HB-930.
+- Batch D (test/fix310-d-media.test.mjs): HB-877 add. 5,
+  HB-877 add. 6, HB-877 add. 7, HB-877 add. 8, HB-878 add. 3,
+  HB-683 add. 2, HB-876 add. 3, HB-909 add. 1, HB-852 add. 2.
+- Batch E1 (test/fix310-e1-groups.test.mjs): HB-914,
+  HB-914 add. 1, HB-915, HB-916, HB-918, HB-921, HB-922,
+  HB-795 add. 4, HB-795 add. 5, HB-897 add. 1, HB-853 add. 3,
+  HB-660 add. 7, HB-830 add. 1, HB-939.
+- Batch E2 (test/fix310-e2-services.test.mjs): HB-934, HB-935,
+  HB-938, HB-940, HB-941, HB-591 add. 7, HB-591 add. 8,
+  HB-765 add. 3, HB-933.
+- Batch E3 (test/fix310-e3-kernel.test.mjs): HB-676 add. 13,
+  HB-676 add. 14, HB-676 add. 15, HB-676 add. 16, HB-676 add. 17,
+  HB-919, HB-920, HB-923, HB-924, HB-924 add. 1, HB-925, HB-931,
+  HB-737 add. 6, HB-813 add. 2, HB-798 add. 1, HB-891 add. 2,
+  HB-807 add. 1, HB-731 add. 1, HB-866 add. 1, HB-831 add. 1,
+  HB-870 add. 1, HB-631 add. 1.
+
+Disposisi khusus (jujur, bukan shipped-fix biasa):
+- HB-609 add. 36: GUGUR by-design (Opsi A) — alasan lengkap di
+  entri Batch A1; perilaku di-pin tes.
+- HB-809 induk + add. 1 + add. 2: tertutup oleh perbaikan
+  klasifikasi caller-input pre-frame HB-809 add. 3/4 (keputusan
+  tertulis di queue-3.0.10.md), bukan item terpisah.
+- HB-925: sudah ter-fix di Batch B lewat HB-746 add. 1; Batch E3
+  hanya menambah tes pinning.
+- HB-790 add. 4: fix sesuai preskripsi (set bentuk diri);
+  sub-kasus bentuk alternatif yang sama sekali belum ter-link di
+  identity map mana pun secara konstruksi tak terbedakan dari
+  peer lain (creds tidak membawa LID diri) — caveat tercatat di
+  entri Batch B.
+
+Keputusan floor WA Web: BUNDLED_WA_VERSION tetap
+[2, 3000, 1056665813]. Desain src/client/wa-version.ts: runtime
+mengambil client_revision live dari sw.js sebagai otoritas utama
+(auto-catch, order Aunu 1 Des 2026); floor terbundel adalah
+fallback terakhir dan menurut desain file itu sendiri hanya naik
+bila server terbukti menolak versi lama (preseden floor
+[2,3000,1043857760] dipensiunkan karena penolakan server).
+wa-proto terbaru 2.3000.1057894411 tidak mengubah semantik floor;
+tidak ada bukti penolakan server atas 1056665813, jadi floor
+tidak dinaikkan pada rilis ini.
+
+Antrean 3.0.11 DIBUKA oleh HB-695 add. 6 (difile run-2283
+SESUDAH freeze 3.0.10 17:34 WIB — preseden HB-913 saat publish
+3.0.9). Per catatan parent terakhir antrean 3.0.11 berisi 10
+item: HB-695 add. 6, HB-943, HB-934 add. 1, HB-878 add. 4,
+HB-944, HB-945, HB-609 add. 39, HB-946, HB-947, HB-948
+(semua LOW). Tidak satu pun masuk 3.0.10.

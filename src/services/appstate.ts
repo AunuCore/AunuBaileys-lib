@@ -153,6 +153,17 @@ const mixHash = (hash: Uint8Array, expanded: Uint8Array, sign: 1 | -1): Uint8Arr
 	return out
 }
 
+/**
+ * Deep-copy an index value map (HB-928): the map AND each
+ * Uint8Array valueMac. A shallow `new Map(map)` left the values
+ * aliased with live state, so a host mutating a "read-only
+ * snapshot" (or its own snapshot after handing it in) corrupted
+ * the LT-hash and the next patch's MACs — the same aliasing class
+ * as HB-794's copyGroupMetadata.
+ */
+const copyIndexValueMap = (map: ReadonlyMap<string, Uint8Array>): Map<string, Uint8Array> =>
+	new Map([...map].map(([key, value]) => [key, new Uint8Array(value)] as [string, Uint8Array]))
+
 const freshState = (): { version: number; hash: Uint8Array; indexValueMap: Map<string, Uint8Array> } => {
 	return { version: 0, hash: new Uint8Array(HASH_WIDTH), indexValueMap: new Map() }
 }
@@ -210,11 +221,39 @@ export class AppStatePatcher implements DomainService {
 
 	/** True when key material is available and patches can be sent. */
 	get hasKeys(): boolean {
-		return this.keysProvider?.keys() !== undefined
+		return this.callKeys() !== undefined
+	}
+
+	/**
+	 * HB-676 add. 16: the keys provider is a host injection — a
+	 * keys()/state() that THROWS when called used to escape
+	 * buildPatchNode/applyPatch as a raw host error. Wrap both
+	 * call sites into a structured KernelError, the
+	 * MediaService.clockNow pattern.
+	 */
+	private callKeys(): AppStateKeyMaterial | undefined {
+		try {
+			return this.keysProvider?.keys()
+		} catch (error) {
+			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its keys were read', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+	}
+
+	private callState(collection: string): AppStateCollectionState | undefined {
+		try {
+			return this.keysProvider?.state?.(collection)
+		} catch (error) {
+			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its collection state was read', {
+				collection,
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
 	}
 
 	private requireKeys(): AppStateKeyMaterial {
-		const keys = this.keysProvider?.keys()
+		const keys = this.callKeys()
 		if (!keys) {
 			throw new KernelError(
 				'service/requires-app-state-keys',
@@ -259,7 +298,7 @@ export class AppStatePatcher implements DomainService {
 			throw new KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection })
 		}
 
-		const provided = this.keysProvider?.state?.(collection)
+		const provided = this.callState(collection)
 		if (provided) {
 			assertValidCollectionState(collection, provided)
 		}
@@ -268,7 +307,7 @@ export class AppStatePatcher implements DomainService {
 			? {
 					version: provided.version,
 					hash: new Uint8Array(provided.hash),
-					indexValueMap: new Map(provided.indexValueMap)
+					indexValueMap: copyIndexValueMap(provided.indexValueMap)
 				}
 			: freshState()
 		this.states.set(collection, state)
@@ -295,7 +334,7 @@ export class AppStatePatcher implements DomainService {
 			return undefined
 		}
 
-		return { version: state.version, hash: new Uint8Array(state.hash), indexValueMap: new Map(state.indexValueMap) }
+		return { version: state.version, hash: new Uint8Array(state.hash), indexValueMap: copyIndexValueMap(state.indexValueMap) }
 	}
 
 	/**
@@ -324,7 +363,7 @@ export class AppStatePatcher implements DomainService {
 		this.states.set(collection, {
 			version: snapshot.version,
 			hash: new Uint8Array(snapshot.hash),
-			indexValueMap: new Map(snapshot.indexValueMap)
+			indexValueMap: copyIndexValueMap(snapshot.indexValueMap)
 		})
 	}
 
@@ -343,6 +382,17 @@ export class AppStatePatcher implements DomainService {
 		const keys = this.requireKeys()
 		if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0 || !Array.isArray(spec.index) || spec.index.length === 0) {
 			throw new KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {})
+		}
+
+		// HB-935: the index is JSON-encoded verbatim into the patch,
+		// so a non-string element (["contact", 42]) departed as a
+		// well-formed patch against an index naming nothing. The
+		// spec types the parts as strings; enforce that at this
+		// choke point so every patch caller is covered.
+		for (const [position, part] of spec.index.entries()) {
+			if (typeof part !== 'string') {
+				throw new KernelError('service/invalid-request', 'a patch index element must be a string', { position, entryType: typeof part })
+			}
 		}
 
 		// The operation drives two record lookups (value and MAC byte);

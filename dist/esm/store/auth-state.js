@@ -711,7 +711,14 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async removePreKey(keyId) {
-            await del(`pre-key:${reqId(keyId, 'pre-key id')}`);
+            // HB-913 add. 1: the removal joins the collection chain,
+            // like the save — a bare del raced an in-flight save of
+            // the same id and the save landing after it resurrected
+            // the record the removal had already reported gone.
+            const id = reqId(keyId, 'pre-key id');
+            await serializeCollection('pre-key:', async () => {
+                await del(`pre-key:${id}`);
+            });
         },
         async preKeyIds() {
             const keys = await listInner('pre-key:');
@@ -788,7 +795,12 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async removeSession(address) {
-            await del(`session:${address}`);
+            // HB-913: the removal joins the collection chain, like
+            // the save — a bare del raced an in-flight save and the
+            // save landing after it resurrected the removed session.
+            await serializeCollection('session:', async () => {
+                await del(`session:${address}`);
+            });
         },
         async loadPeerIdentity(identifier) {
             const text = await get(`peer-identity:${identifier}`);
@@ -807,7 +819,12 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async removePeerIdentity(identifier) {
-            await del(`peer-identity:${identifier}`);
+            // HB-913: the removal joins the collection chain, like
+            // the save — a bare del raced an in-flight pin save and
+            // the save landing after it resurrected the removed pin.
+            await serializeCollection('peer-identity:', async () => {
+                await del(`peer-identity:${identifier}`);
+            });
         },
         // HB-890: enumerate the stored session addresses and pinned
         // peer identifiers so a reseed to a different identity can

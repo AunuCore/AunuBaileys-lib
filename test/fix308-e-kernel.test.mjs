@@ -183,7 +183,7 @@ test('HB-676 add. 10: a clock that throws at the generatedAt reading rejects str
 	assert.equal(harness.creds.pairingCodeRef, undefined, 'no pairing ref may be staged')
 })
 
-test('HB-676 add. 10: a clock that throws during notification validation throws the structured error, not the raw host error', async () => {
+test('HB-676 add. 10 (superseded by HB-676 add. 13): a clock that throws during notification validation no longer throws at all — the validation degrades to Date.now so a valid notification is never killed by the clock', async () => {
 	const harness = makeManagerHarness()
 	const code = await harness.manager.requestPairingCode('628123456789')
 	assert.equal(code.length, 8)
@@ -191,7 +191,12 @@ test('HB-676 add. 10: a clock that throws during notification validation throws 
 	harness.setNowImpl(() => {
 		throw new Error('clock boom')
 	})
-	assert.throws(() => harness.manager.handleLinkCodeNotification(primaryHelloNotification(REF)), isClockFailed)
+	// Add. 10 made the throw structured; add. 13 proved the
+	// structured throw still silently killed a valid primary_hello
+	// (routeNode swallows handler throws), so the notification
+	// path now degrades to Date.now instead of throwing.
+	const returned = harness.manager.handleLinkCodeNotification(primaryHelloNotification(REF))
+	assert.equal(typeof returned, 'boolean')
 })
 
 test('HB-676 add. 10 control: a healthy clock completes the request and the notification triggers the finish', async () => {

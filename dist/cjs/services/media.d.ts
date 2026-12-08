@@ -188,6 +188,23 @@ export declare class MediaService implements DomainService {
         newsletter?: boolean;
     }): Promise<UploadResult>;
     downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
+    /**
+     * One download against one resolved url (the single-attempt
+     * branches of downloadMedia), with the HB-876 addendum 3
+     * stale-limit rescue: these branches never consult the media
+     * connection, so an oversize verdict charged against an
+     * advertised limit comes from whatever snapshot the cache
+     * happens to hold — a limit up to a day old. When the verdict
+     * was charged against an advertised limit (the verdict limit
+     * fetchDownloadBytes records is below the caller's own cap),
+     * force-refresh the connection ONCE and retry the same url
+     * under the fresh limit before giving up — the same
+     * refresh-after-verdict discipline the failover path and the
+     * upload loop (HB-683 addendum 2) already apply. A verdict at
+     * the caller's cap is terminal: no refresh may exceed it. A
+     * failed refresh keeps the original verdict.
+     */
+    private fetchDownloadSingleAttempt;
     /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
     private fetchDownload;
     /**

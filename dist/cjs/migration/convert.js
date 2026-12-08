@@ -327,7 +327,17 @@ const convertCreds = async (dir, report) => {
         const signature = checkedKeyBytes(signedRaw['signature'], 64, 'signedPreKey.signature');
         const keyIdRaw = signedRaw['keyId'];
         const keyId = typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw >= 0 ? keyIdRaw : 1;
-        if (!pair || !signature) {
+        if (typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw > MAX_PRE_KEY_ID) {
+            // HB-923: an in-range-shaped but out-of-provider-range
+            // id passed this gate verbatim and was stored, after
+            // which EVERY provider load rejected the record
+            // (signal/corrupt-signed-pre-key) — bundle upload and
+            // reseed wedged permanently, with no in-tree removal
+            // surface. Reject it here like the pre-key file path
+            // does; the provider mints a fresh signed pre-key.
+            report.add('creds/signed-pre-key', 'rejected', `signed pre-key id is outside the provider key id range (0-${MAX_PRE_KEY_ID})`);
+        }
+        else if (!pair || !signature) {
             report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey does not carry a usable key pair and 64-byte signature');
         }
         else {
@@ -599,7 +609,21 @@ const senderKeyStateFromRecord = (value) => {
         return undefined;
     }
     const signingPairCandidate = isRecord(signingRaw['keyPair']) ? signingRaw['keyPair'] : signingRaw;
-    const signingPublicKey = checkedKeyBytes(signingPairCandidate['public'] ?? signingPairCandidate['pubKey'], 33, 'senderSigningKey.public');
+    const signingPublicRaw = signingPairCandidate['public'] ?? signingPairCandidate['pubKey'];
+    let signingPublicKey = checkedKeyBytes(signingPublicRaw, 33, 'senderSigningKey.public');
+    if (!signingPublicKey) {
+        // HB-680 addendum 1: the predecessor also stores the signing
+        // public key in its raw 32-byte form and normalises it to
+        // the 33-byte prefixed form when loading (its
+        // getSigningKeyPublic prefixes 0x05) — the same translation
+        // HB-608 applies to signed pre-keys in applyMigration. A
+        // 32-byte key is therefore translatable, not rejectable;
+        // only lengths other than 32/33 fail the state.
+        const rawPublicKey = checkedKeyBytes(signingPublicRaw, 32, 'senderSigningKey.public');
+        if (rawPublicKey) {
+            signingPublicKey = Buffer.concat([Buffer.from([0x05]), rawPublicKey]);
+        }
+    }
     if (!signingPublicKey) {
         return undefined;
     }

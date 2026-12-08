@@ -63,7 +63,7 @@ export const PAIRING_TRANSITIONS = [
     { from: 'awaiting-scan', event: 'transport-lost', to: 'recovering', note: 'scan state is server-side; re-enter awaiting-scan after reconnect' },
     { from: 'awaiting-code', event: 'transport-lost', to: 'recovering', note: 'code may need re-entry after reconnect' },
     { from: 'validating', event: 'transport-lost', to: 'recovering', note: 'validation is idempotent; re-validate after reconnect' },
-    { from: 'registered', event: 'transport-lost', to: 'recovering', note: 'a registered session is not open until the reconnect handshake re-validates it; the drop itself spends no budget — a failed reconnect is charged as attempt-failed (HB-721 add. 1)' },
+    { from: 'registered', event: 'transport-lost', to: 'recovering', note: 'a registered session is not open until the reconnect handshake re-validates it; the drop itself spends one attempt (HB-721 add. 4), and a failed reconnect is charged again as attempt-failed (HB-721 add. 1)' },
     { from: 'connecting', event: 'attempt-failed', to: 'recovering', note: 'bounded retry with backoff' },
     // A registered session whose RECONNECT attempt fails spends budget
     // too (HB-721 add. 1): without this edge the registered reconnect
@@ -285,11 +285,16 @@ export class PairingMachine {
                 this._codeReissues += 1;
             }
         }
-        if (event === 'handshake-done') {
-            this._qrReissues = 0;
-        }
-        if (event === 'handshake-done-code') {
-            this._codeReissues = 0;
+        // HB-942: a fresh attempt re-arms BOTH reissue counters on
+        // EITHER handshake-done edge. Resetting only the entered
+        // channel's counter left the other channel's spent budget
+        // standing, so an attempt that switched channel (via the
+        // `begin` edges between awaiting states, which deliberately
+        // do NOT reset anything — the anti-laundering rule for a
+        // switch WITHIN one attempt) inherited a budget it never
+        // spent and its first reissue was refused.
+        if (event === 'handshake-done' || event === 'handshake-done-code') {
+            this.clearReissues();
         }
         // A transport lost after the session opened but before
         // registration (from an awaiting or validating state) consumes
@@ -299,12 +304,20 @@ export class PairingMachine {
         // pre-open failure instead of looping forever. transport-lost
         // from connecting/handshake does not count — that failure is
         // reported separately as attempt-failed by the connect path.
-        // transport-lost from registered does not count either: the
-        // reconnect attempt it triggers is the charged unit, via the
-        // registered attempt-failed edge (HB-721 add. 1).
+        // HB-721 add. 4: transport-lost from registered counts too.
+        // Add. 1 charged only the FAILED reconnect (the registered
+        // attempt-failed edge), so a peer that drops every session
+        // AFTER a successful reconnect charged nothing per cycle —
+        // the loop never reached `failed`. The drop itself is the
+        // charged unit now, whatever the reconnect's outcome; a
+        // failed reconnect still charges separately via
+        // attempt-failed, exactly as add. 1 prescribed.
         if (event === 'attempt-failed' ||
             (event === 'transport-lost' &&
-                (transition.from === 'awaiting-scan' || transition.from === 'awaiting-code' || transition.from === 'validating'))) {
+                (transition.from === 'awaiting-scan' ||
+                    transition.from === 'awaiting-code' ||
+                    transition.from === 'validating' ||
+                    transition.from === 'registered'))) {
             if (this._attempts === 0) {
                 this._windowStartedAt = this.now();
             }
@@ -320,7 +333,19 @@ export class PairingMachine {
             this.clearReissues();
         }
         if (event === 'validation-ok') {
-            this.clearWindow();
+            // A completed fresh pairing (from `validating`) clears
+            // the window: the attempt succeeded, so its charges are
+            // spent history. A revalidation straight from
+            // `handshake` is a RECONNECT of an already-registered
+            // session, not a completed pairing — clearing there
+            // would refund the drop charge (HB-721 add. 4) and the
+            // failed-reconnect charges (add. 1) on every successful
+            // cycle, and the drop-and-reconnect loop would again
+            // never reach `failed`. Reissue counters clear on both
+            // edges: a live session has no challenge outstanding.
+            if (transition.from === 'validating') {
+                this.clearWindow();
+            }
             this.clearReissues();
         }
         const from = this._state;

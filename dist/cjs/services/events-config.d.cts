@@ -80,11 +80,17 @@ export type ServiceEventMap = {
         id: string;
         participants?: string[];
         action?: string;
+        author?: string;
+        authorPn?: string;
+        authorUsername?: string;
     };
     'group.join-request': {
         id: string;
         participant?: string;
         action?: string;
+        author?: string;
+        authorPn?: string;
+        authorUsername?: string;
     };
     'group.member-tag.update': {
         id: string;

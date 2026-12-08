@@ -112,7 +112,11 @@ class ViewOnceDownloader {
                     candidate = { ...message, content: unwrapped.record };
                 }
             }
-            this.recentMessages.remember(candidate);
+            // HB-853 add. 3: route through the usefulness guard —
+            // a direct remember() let a resend copy WITHOUT usable
+            // credentials evict the good copy already in the store,
+            // the exact eviction the guard exists to prevent.
+            this.rememberIfUseful(candidate);
             remembered += 1;
         }
         return remembered;
@@ -129,7 +133,10 @@ class ViewOnceDownloader {
         if (recovered === undefined) {
             fail('view-once-no-media', 'the raw bytes carry no view-once media to download');
         }
-        this.recentMessages.remember(recovered);
+        // HB-853 add. 3: same guard as onPlaceholderResend — a raw
+        // copy without usable credentials must not evict the good
+        // copy of the same message already in the recent store.
+        this.rememberIfUseful(recovered);
         return this.downloadViewOnce(recovered);
     }
     /**
@@ -170,7 +177,26 @@ class ViewOnceDownloader {
         // credentials is not hydrated as if whole — it is re-fetched
         // through the getMessage port when one is wired, and the
         // recent store is the fallback after that.
-        const resolvedMessage = await this.resolveSufficient(message);
+        // HB-909 addendum 1: a re-fetch that THROWS is recorded, not
+        // propagated — the remaining branches (the quoted message,
+        // the recent store) may still yield the media, and the
+        // throw must not cancel them before they run. The branch
+        // whose re-fetch failed continues with its original copy;
+        // the recorded failure is reported only when no branch
+        // yields media (below).
+        let refetchFailure;
+        const resolveBranch = async (candidate) => {
+            try {
+                return await this.resolveSufficient(candidate);
+            }
+            catch (error) {
+                if (refetchFailure === undefined) {
+                    refetchFailure = error;
+                }
+                return candidate;
+            }
+        };
+        const resolvedMessage = await resolveBranch(message);
         const direct = mediaOf(resolvedMessage);
         if (direct !== undefined && isMarkedViewOnce(resolvedMessage, direct)) {
             return this.downloadMedia(resolvedMessage, direct);
@@ -183,7 +209,7 @@ class ViewOnceDownloader {
         // direct message fully satisfied, with the misleading
         // view-once-refetch-failed verdict of the fallback path
         // reported for a primary path that was never tried.
-        const resolvedQuoted = quoted !== undefined ? await this.resolveSufficient(quoted) : undefined;
+        const resolvedQuoted = quoted !== undefined ? await resolveBranch(quoted) : undefined;
         if (resolvedQuoted !== undefined) {
             const quotedMedia = mediaOf(resolvedQuoted);
             if (quotedMedia !== undefined && isMarkedViewOnce(resolvedQuoted, quotedMedia)) {
@@ -205,6 +231,14 @@ class ViewOnceDownloader {
                     return this.downloadMedia(recent, recentMedia);
                 }
             }
+        }
+        // HB-909 addendum 1: no branch yielded media — a recorded
+        // re-fetch failure is the verdict that explains why the
+        // fallback chain ran on stale copies, so it is reported
+        // with its original (structured) error instead of the
+        // no-media / not-view-once verdicts below.
+        if (refetchFailure !== undefined) {
+            throw refetchFailure;
         }
         // HB-632 add. 1: a message whose envelope carries a valid
         // view-once version IS view-once — when its media slot is

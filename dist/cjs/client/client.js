@@ -69,6 +69,20 @@ const normalizeLoadedCreds = (stored) => {
         ...(stored.accountDetails !== undefined ? { accountDetails: stored.accountDetails } : {})
     });
 };
+/**
+ * HB-924: does a late-landing save already carry the SAME identity
+ * as the live credentials? Compared by content (registration id,
+ * account, provisional marker, identity key) because snapshots are
+ * copies — a reference check would never match.
+ */
+const sameCredsIdentity = (a, b) => {
+    if (a.registrationId !== b.registrationId || a.me?.id !== b.me?.id || a.pairingCode !== b.pairingCode) {
+        return false;
+    }
+    const aKey = a.identityKey.publicKey;
+    const bKey = b.identityKey.publicKey;
+    return aKey.byteLength === bKey.byteLength && aKey.every((byte, index) => byte === bKey[index]);
+};
 const publicCredsView = (creds) => {
     return {
         registrationId: creds.registrationId,
@@ -111,7 +125,16 @@ const u32be = (value) => {
 };
 /** Unsigned 24-bit big-endian encoding of a wire key-id field. */
 const u24be = (value) => {
-    const sanitized = sanitizeKeyId(value) & 0xff_ffff;
+    const sanitized = sanitizeKeyId(value);
+    // HB-915: the mask used to truncate an id above 2^24 in
+    // silence — the server then registered the WRONG id, and a
+    // peer's pkmsg naming the truncated id loaded a different
+    // live key, failing with Bad MAC. The provider contract
+    // allows ids up to 2^31-1, so an id that does not fit the
+    // 24-bit wire field is refused loudly instead of truncated.
+    if (sanitized < 0 || sanitized > 0xff_ffff) {
+        throw new errors_js_1.SessionError('invalid-key-id', `a wire key id must fit in 24 bits, got ${sanitized}`, { keyId: sanitized });
+    }
     return Uint8Array.of((sanitized >>> 16) & 0xff, (sanitized >>> 8) & 0xff, sanitized & 0xff);
 };
 const sanitizeKeepAliveMs = (value) => {
@@ -187,6 +210,46 @@ const hasTransportShape = (value) => {
         typeof candidate.onClose === 'function' &&
         typeof candidate.onError === 'function');
 };
+/**
+ * Validate the RESOLVED value of a signal provider's
+ * ownPreKeyBundle call (HB-895 add. 5): the boundary wraps guard
+ * how the call ends (sync throw, async rejection, timeout) but
+ * never inspected what it resolved WITH, so a host provider
+ * resolving `{}`, `null` or `{ signedPreKey: undefined }` reached
+ * the derefs in runHandshake / the pre-key passes as a raw
+ * TypeError. Key bytes accept both wire forms used in this tree
+ * (raw 32-byte and 0x05-prefixed 33-byte public keys).
+ */
+function assertOwnPreKeyBundleShape(bundle) {
+    const fail = (what) => {
+        throw new errors_js_1.SessionError('prekey-bundle-failed', `the signal provider resolved "ownPreKeyBundle" with a malformed bundle: ${what}`);
+    };
+    if (bundle === null || typeof bundle !== 'object') {
+        fail('the bundle is not an object');
+    }
+    const candidate = bundle;
+    const signed = candidate.signedPreKey;
+    if (signed === null || typeof signed !== 'object') {
+        fail('signedPreKey is not an object');
+    }
+    const spk = signed;
+    if (typeof spk.keyId !== 'number' || !Number.isInteger(spk.keyId) || spk.keyId < 0 || spk.keyId > 2_147_483_647) {
+        fail('signedPreKey.keyId is not a valid key id');
+    }
+    if (spk.keyPair === null || typeof spk.keyPair !== 'object') {
+        fail('signedPreKey.keyPair is not an object');
+    }
+    const publicKey = spk.keyPair.publicKey;
+    if (!(publicKey instanceof Uint8Array) || (publicKey.length !== 32 && publicKey.length !== 33)) {
+        fail('signedPreKey.keyPair.publicKey is not a 32/33-byte key');
+    }
+    if (!(spk.signature instanceof Uint8Array) || spk.signature.length !== 64) {
+        fail('signedPreKey.signature is not a 64-byte signature');
+    }
+    if (!Array.isArray(candidate.preKeys)) {
+        fail('preKeys is not an array');
+    }
+}
 /**
  * The shape a host-supplied creds store must have before the
  * client may store it (HB-845): an object carrying the two
@@ -295,6 +358,8 @@ class ClientFacade {
     failureClose = false;
     /** The in-flight end() teardown, shared by concurrent end() callers (HB-886); cleared when it settles. */
     endInFlight;
+    /** HB-924: the live credentials object a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
+    lastSaveRepair;
     /** Serializes tracked sends so a frame is encrypted only after the previous frame's handoff settles (HB-891); the chain never rejects. */
     trackedSendChain = Promise.resolve();
     /**
@@ -470,7 +535,13 @@ class ClientFacade {
             // re-handshakes instead of letting later sends appear
             // to succeed into a dead stream.
             this.poisonAfterFailedSend(transport);
-            throw err;
+            // HB-895 add. 4: a host transport's raw throw leaves
+            // here as a structured SessionError, like the handshake
+            // send path (add. 2) — never the raw host error.
+            if (err instanceof errors_js_1.KernelError) {
+                throw err;
+            }
+            throw new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : String(err));
         }
     }
     async sendNodeTracked(node) {
@@ -540,7 +611,7 @@ class ClientFacade {
             // A dispatch that throws outside its guarded paths
             // (encoding, encryption) still settles the send —
             // the caller must never hang on a leaked dispatch.
-            controls.reject(err instanceof Error ? err : new errors_js_1.SessionError('send-failed', 'the tracked send failed'));
+            controls.reject(err instanceof errors_js_1.KernelError ? err : new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : 'the tracked send failed'));
         }));
         this.trackedSendChain = run.then(() => undefined, () => undefined);
         return promise;
@@ -561,7 +632,29 @@ class ClientFacade {
             return;
         }
         const transport = this.transport;
-        const bytes = (0, noise_js_1.frameMessage)(this.cipher.encrypt((0, index_js_1.encodeNode)(node)));
+        // HB-891 add. 2: the encrypt + frame prelude runs INSIDE a
+        // guard — frameMessage throws 'session/frame-too-large'
+        // AFTER encrypt() consumed a Noise nonce, and the throw
+        // used to escape to sendNodeTracked's catch, which settled
+        // the send WITHOUT poisoning: the next frame went out under
+        // the following nonce and failed AEAD at the peer while
+        // this client reported success. Settle with the real error
+        // first, then poison like every post-encryption failure.
+        let bytes;
+        let encrypted = false;
+        try {
+            const encoded = (0, index_js_1.encodeNode)(node);
+            const cipherText = this.cipher.encrypt(encoded);
+            encrypted = true;
+            bytes = (0, noise_js_1.frameMessage)(cipherText);
+        }
+        catch (err) {
+            controls.reject(err instanceof errors_js_1.KernelError ? err : new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : 'the tracked send failed'));
+            if (encrypted) {
+                this.poisonAfterFailedSend(transport);
+            }
+            return;
+        }
         if (typeof transport.sendTracked !== 'function') {
             // Documented degradation: a transport without a tracked send
             // can only hand the frame to the socket synchronously, so
@@ -576,7 +669,7 @@ class ClientFacade {
                 // whose close event lands synchronously would
                 // otherwise settle this send as 'transport-closed'
                 // and mask the actual send failure (HB-891).
-                controls.reject(err instanceof Error ? err : new errors_js_1.SessionError('send-failed', 'the tracked send failed'));
+                controls.reject(err instanceof errors_js_1.KernelError ? err : new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : 'the tracked send failed'));
                 this.poisonAfterFailedSend(transport);
                 return;
             }
@@ -592,7 +685,7 @@ class ClientFacade {
             // rejecting still settles the send here (HB-526) —
             // with the real failure, before the poison's close
             // can settle it as 'transport-closed' (HB-891).
-            controls.reject(err instanceof Error ? err : new errors_js_1.SessionError('send-failed', 'the tracked send failed'));
+            controls.reject(err instanceof errors_js_1.KernelError ? err : new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : 'the tracked send failed'));
             this.poisonAfterFailedSend(transport);
             return;
         }
@@ -661,7 +754,7 @@ class ClientFacade {
             return;
         }
         if (trackedFailed) {
-            controls.reject(trackedError instanceof Error ? trackedError : new errors_js_1.SessionError('send-failed', 'the tracked send failed'));
+            controls.reject(trackedError instanceof errors_js_1.KernelError ? trackedError : new errors_js_1.SessionError('send-failed', trackedError instanceof Error ? trackedError.message : 'the tracked send failed'));
             this.poisonAfterFailedSend(transport);
             return;
         }
@@ -697,6 +790,22 @@ class ClientFacade {
         }
         if (!node || typeof node !== 'object') {
             return Promise.reject(new errors_js_1.SessionError('bad-query-node', 'query requires a binary node object'));
+        }
+        // HB-937: validate the attribute bag BEFORE the spread
+        // below rebuilds it. Spreading a non-record attrs (string,
+        // array, Map, number) produces a fresh plain object, which
+        // silently defeated the encoder's own plain-record guard
+        // (codec/invalid-attrs) and sent a mangled frame — the
+        // caller's to/type/xmlns vanished or turned into index
+        // pairs. The check mirrors the encoder's exactly, with the
+        // encoder's error, before any frame is built.
+        if (node.attrs !== undefined && node.attrs !== null) {
+            const proto = typeof node.attrs === 'object' ? Object.getPrototypeOf(node.attrs) : undefined;
+            if (proto !== Object.prototype && proto !== null) {
+                return Promise.reject(new errors_js_1.CodecError('invalid-attrs', `node "${node.tag}" attributes must be a plain string record`, {
+                    received: Array.isArray(node.attrs) ? 'array' : typeof node.attrs
+                }));
+            }
         }
         const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(MAX_QUERY_TIMEOUT_MS, Math.round(timeoutMs)) : DEFAULT_QUERY_TIMEOUT_MS;
         // An empty-string id can never be matched on the way back in
@@ -737,7 +846,7 @@ class ClientFacade {
             catch (err) {
                 this.dropPending(id);
                 clearTimeout(timer);
-                reject(err instanceof Error ? err : new errors_js_1.SessionError('send-failed', 'query send failed'));
+                reject(err instanceof errors_js_1.KernelError ? err : new errors_js_1.SessionError('send-failed', err instanceof Error ? err.message : 'query send failed'));
             }
         });
     }
@@ -1100,9 +1209,21 @@ class ClientFacade {
         this.onRegistered();
     }
     requestPairingCode(phoneNumber, customCode) {
+        // HB-731 add. 1: a request started AFTER end() was never
+        // refused — the manager staged provisional credentials, the
+        // query failed not-open, and the rollback then wrote the
+        // pre-request snapshot into the shared store, overwriting
+        // a successor client's registered credentials. Refuse a
+        // closed client up front, mirroring query()/prewarm().
+        if (this.ended) {
+            return Promise.reject(new errors_js_1.SessionError('client-closed', 'the client has been closed'));
+        }
         return this.pairingCodeManager.requestPairingCode(phoneNumber, customCode);
     }
     cancelPairingCode() {
+        if (this.ended) {
+            return Promise.reject(new errors_js_1.SessionError('client-closed', 'the client has been closed'));
+        }
         return this.pairingCodeManager.cancelPairingCode();
     }
     resetPairing() {
@@ -1126,6 +1247,10 @@ class ClientFacade {
         await this.runPreKeyPass(async () => {
             try {
                 const bundle = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }), 'ownPreKeyBundle');
+                // HB-895 add. 5: a malformed resolved bundle fails the
+                // pass with the structured code on the event channel,
+                // not as a raw TypeError degraded to 'unknown'.
+                assertOwnPreKeyBundleShape(bundle);
                 if (this.isOpen) {
                     await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
                     this.unpublishedSignedRotation = false;
@@ -1216,6 +1341,9 @@ class ClientFacade {
             // Pass one mints no one-time keys: it only guarantees a local
             // signed pre-key exists and reports whether it changed.
             const initial = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'ownPreKeyBundle');
+            // HB-895 add. 5: validate the resolved shape before the
+            // derefs below (signedPreKeyChanged, preKeys.length).
+            assertOwnPreKeyBundleShape(initial);
             const serverCount = await this.queryServerPreKeyCount();
             if (serverCount !== undefined &&
                 serverCount >= PREKEY_SUFFICIENT_COUNT &&
@@ -1225,6 +1353,7 @@ class ClientFacade {
                 return;
             }
             const bundle = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT }), 'ownPreKeyBundle');
+            assertOwnPreKeyBundleShape(bundle);
             await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
             this.unpublishedSignedRotation = false;
             this.events.emit('prekeys.upload', {
@@ -1372,7 +1501,24 @@ class ClientFacade {
             return Promise.resolve();
         }
         if (this.connectInFlight) {
-            return this.connectInFlight;
+            // HB-920: a joiner must not inherit a TIMER attempt's
+            // swallowed failure — doConnect(fromTimer) resolves on
+            // failure by design (the timer loop owns the retry), so
+            // a manual connect() or prewarm job joining that attempt
+            // resolved too and reported a live session that never
+            // opened. The joiner gets a derived promise: it resolves
+            // only when the joined attempt actually opened the
+            // session, and rejects otherwise. The attempt's owner
+            // keeps the original promise and its own semantics.
+            const joined = this.connectInFlight;
+            return joined.then(() => {
+                if (this.ended) {
+                    throw new errors_js_1.SessionError('client-closed', 'the client has been closed');
+                }
+                if (!this.isOpen) {
+                    throw new errors_js_1.SessionError('not-open', `the joined connection attempt settled without opening the session (state: ${this.machine.state})`);
+                }
+            });
         }
         const attempt = this.doConnect(fromTimer);
         this.connectInFlight = attempt;
@@ -1432,6 +1578,14 @@ class ClientFacade {
             this.events.emit('connection', { state: fromTimer ? 'reconnecting' : 'connecting' });
             this.moveToConnecting();
             preAttempt = false;
+            // HB-930 facet 1: a fresh attempt re-arms the reconnect
+            // timer. Exhaustion stops it (sticky), and a manual
+            // connect after the pairing window shifts is a legal
+            // fresh attempt — without the re-arm its failure path
+            // announced 'reconnecting' and then schedule() no-op'ed
+            // on the stopped timer, stranding the machine in
+            // `recovering` with budget left.
+            this.reconnectTimer.rearm();
             const transport = this.buildTransport();
             this.transport = transport;
             this.failureClose = false;
@@ -1444,14 +1598,23 @@ class ClientFacade {
             this.reassembler = this.createReassembler();
             this.earlyFrames = [];
             this.earlyFramesBytes = 0;
-            this.transportOffs = [
-                transport.onData((data) => this.onTransportData(data)),
-                transport.onClose((info) => this.onTransportClosed(transport, info)),
-                transport.onError(() => {
-                    // Transport errors surface through the close path and the
-                    // connect() rejection; no separate public channel exists.
-                })
-            ];
+            // HB-895 add. 3: the subscriptions are built
+            // incrementally and each subscribe is wrapped — the
+            // literal array let a synchronously-throwing subscribe
+            // escape connect() as the host's raw error, and because
+            // the assignment never completed, the handlers that HAD
+            // registered were never unsubscribed (detachTransport
+            // reads this.transportOffs). Registering into the field
+            // one at a time means the catch path's detach releases
+            // exactly what registered, and a throwing subscribe
+            // surfaces as a structured SessionError.
+            this.transportOffs = [];
+            this.transportOffs.push(this.subscribeTransport(() => transport.onData((data) => this.onTransportData(transport, data))));
+            this.transportOffs.push(this.subscribeTransport(() => transport.onClose((info) => this.onTransportClosed(transport, info))));
+            this.transportOffs.push(this.subscribeTransport(() => transport.onError(() => {
+                // Transport errors surface through the close path and the
+                // connect() rejection; no separate public channel exists.
+            })));
             // A host transport whose connect() never settles must not
             // park connect() forever (HB-771): the default transport
             // bounds itself, but an injected factory's transport is
@@ -1720,12 +1883,35 @@ class ClientFacade {
      * rejection.
      */
     async saveCredsBounded(creds) {
+        // HB-924: a save that loses the timeout race keeps writing
+        // in the background — when it finally lands, the store can
+        // hold credentials this client has already moved past (a
+        // retry's newer identity, HB-820). The race itself is
+        // unchanged, so a never-settling save still fails its
+        // caller at the bound; but a save that settles AFTER its
+        // race timed out triggers a best-effort repair: the
+        // CURRENT live credentials are persisted again, so the
+        // store converges back to memory (the HB-819 add. 1
+        // repair pattern). The repair never runs after end() —
+        // a successor client owns the shared store by then.
+        const snapshot = (0, creds_js_1.snapshotCredentials)(creds);
+        const underlying = this.hostCall(() => this.credsStore.save(snapshot), 'creds-save-failed', 'the credential store failed to save');
+        let timedOut = false;
+        underlying.then(() => {
+            if (timedOut) {
+                this.repairStoreAfterLateSave(snapshot);
+            }
+        }, () => {
+            // A rejected save lands nothing; the race below
+            // surfaces the failure to this save's caller.
+        });
         let timer;
         try {
             await Promise.race([
-                this.hostCall(() => this.credsStore.save((0, creds_js_1.snapshotCredentials)(creds)), 'creds-save-failed', 'the credential store failed to save'),
+                underlying,
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
+                        timedOut = true;
                         reject(new errors_js_1.SessionError('creds-save-timeout', `the credential store did not answer "save" within ${this.credsLoadTimeoutMs}ms`, { operation: 'save', timeoutMs: this.credsLoadTimeoutMs }));
                     }, this.credsLoadTimeoutMs);
                     timer.unref?.();
@@ -1737,6 +1923,29 @@ class ClientFacade {
                 clearTimeout(timer);
             }
         }
+    }
+    /**
+     * HB-924 repair: a timed-out save landed late. Re-persist the
+     * live credentials so the store matches memory again. Skipped
+     * when the client has ended (a successor owns the store), when
+     * the live credentials ARE the late snapshot, and when this
+     * exact live object was already the subject of a repair — the
+     * last guard keeps a permanently stalling store from spinning
+     * an endless repair chain.
+     */
+    repairStoreAfterLateSave(lateSnapshot) {
+        if (this.ended) {
+            return;
+        }
+        const live = this.currentCreds;
+        if (live === undefined || live === this.lastSaveRepair || sameCredsIdentity(live, lateSnapshot)) {
+            return;
+        }
+        this.lastSaveRepair = live;
+        void this.saveCredsBounded(live).catch(() => {
+            // Best-effort repair: a failed repair leaves the
+            // divergence to the next save.
+        });
     }
     /**
      * Invoke one host-port call so a SYNCHRONOUS throw cannot
@@ -1753,6 +1962,23 @@ class ClientFacade {
      * structured KernelError — thrown or rejected — is never
      * re-labelled either.
      */
+    /**
+     * One transport subscription with the host-boundary wrap
+     * (HB-895 add. 3): a host transport whose onData/onClose/
+     * onError throws synchronously surfaces as a structured
+     * SessionError, never the raw host error.
+     */
+    subscribeTransport(subscribe) {
+        try {
+            return subscribe();
+        }
+        catch (err) {
+            if (err instanceof errors_js_1.KernelError) {
+                throw err;
+            }
+            throw new errors_js_1.SessionError('subscribe-failed', `the transport threw while subscribing to its events: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
     async hostCall(call, code, what) {
         let pending;
         try {
@@ -2000,6 +2226,12 @@ class ClientFacade {
             // bare race argument, a provider that throws SYNCHRONOUSLY
             // escaped before the race was even constructed.
             const bundle = await this.raceWithBound(this.hostCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new errors_js_1.SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+            // HB-895 add. 5: hostCall + the race only guard how the
+            // provider call ENDS (sync throw / timeout) — a provider
+            // that RESOLVES with a malformed bundle passed both and
+            // the deref below threw a raw TypeError out of
+            // runHandshake. Validate the resolved shape before use.
+            assertOwnPreKeyBundleShape(bundle);
             registration = {
                 signedPreKey: {
                     keyId: bundle.signedPreKey.keyId,
@@ -2060,10 +2292,22 @@ class ClientFacade {
         // must fail too — otherwise doConnect would mark the session
         // open and registered on top of a transport that is closing
         // (HB-535). Throwing here routes the attempt through
-        // doConnect's attempt-failed + reconnect path.
+        // doConnect's attempt-failed + reconnect path. This check
+        // runs FIRST: a failed frame's teardown also detaches the
+        // transport, and the frame failure — not the detachment —
+        // is the error this attempt must report.
         if (earlyFailed || this.failureClose) {
             throw new errors_js_1.SessionError('handshake-frame-failed', 'an encrypted frame received during the handshake could not be processed');
         }
+        // HB-898 add. 2: a stanza handler that closed the transport
+        // synchronously while routing the LAST early frame detached
+        // it mid-loop — the frame itself was valid, so neither
+        // earlyFailed nor failureClose is set, and without this
+        // re-check doConnect would mark the session open over no
+        // transport at all (a zombie-open session no reconnect is
+        // scheduled for). Mirror of the asserts after connect() and
+        // inside sendHandshakeFrame.
+        this.assertTransportAttached(transport);
     }
     /**
      * Send one handshake flight with structured failure and a
@@ -2164,7 +2408,18 @@ class ClientFacade {
             candidate.notePartialFramePending(this.reassembler.partialTimeoutPending);
         }
     }
-    onTransportData(data) {
+    onTransportData(transport, data) {
+        // HB-899 add. 2: data from a transport that is no longer the
+        // attached one is a ghost — its handler survived a detach
+        // whose unsubscribe was a no-op AND a dispose that did not
+        // clear it. Feeding it into the live session's reassembler
+        // let one garbage chunk from the dead transport reset the
+        // reassembler and close the LIVE transport. The close path
+        // has carried this identity guard since add. 1; the data
+        // path now carries the same one (the HB-571 pattern).
+        if (transport !== this.transport) {
+            return;
+        }
         let frames;
         try {
             frames = this.reassembler.push(data);
@@ -2233,9 +2488,15 @@ class ClientFacade {
             // Flag the close as a failure close — close() marks it
             // expected, and without the flag the close path would
             // early-return as if the host had called end() (HB-525).
+            // HB-813 add. 2: only the FIRST failure close is issued —
+            // the in-chunk break (HB-813) cannot stop the NEXT chunk,
+            // and every further garbage frame used to arm another
+            // close() (another listener + force-timer on a real
+            // transport) while the first close was still in flight.
+            const closeAlreadyArmed = this.failureClose;
             this.failureClose = true;
             const transport = this.transport;
-            if (transport) {
+            if (transport && !closeAlreadyArmed) {
                 void transport.close().catch(() => {
                     // the close handler owns the fallout
                 });
@@ -2416,11 +2677,13 @@ class ClientFacade {
             // while the reconnect (which re-resolves the wire version
             // and re-handshakes, HB-721 add. 1) is still in flight, or
             // state() would claim a session that query() refuses as
-            // not-open. The drop itself spends no budget for a
-            // registered session — a failed reconnect is charged by
-            // doConnect's attempt-failed dispatch instead, so a peer
-            // that drops every post-handshake connection still burns
-            // the 5-per-window budget and the loop reaches `failed`
+            // not-open. The drop itself spends one attempt for a
+            // registered session (HB-721 add. 4 — a successful
+            // reconnect used to refund the cycle entirely, so a peer
+            // dropping every post-handshake connection looped
+            // forever), and a failed reconnect is charged again by
+            // doConnect's attempt-failed dispatch, so the loop still
+            // burns the 5-per-window budget and reaches `failed`
             // instead of running forever; when the budget is spent,
             // transition() has already driven the machine to failed and
             // the scheduling below stays off.

@@ -282,9 +282,9 @@ test('HB-545: participantsUpdate drops a jid-less response entry instead of fabr
 	const groups = new GroupsService(port, bus)
 	const outcomes = await groups.participantsUpdate('12345@g.us', ['111@s.whatsapp.net', '222@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '111@s.whatsapp.net', status: '403' }], 'no { jid: \'\', status: \'200\' } may appear in the return value')
-	assert.deepEqual(
-		events,
-		[{ id: '12345@g.us', participants: ['111@s.whatsapp.net'], action: 'add' }],
-		'the emit keeps its existing behaviour: server-rejected jids are carried, empty jids filtered'
-	)
+	// HB-852 add. 2 (3.0.10) supersedes this test's original emit
+	// expectation ("server-rejected jids are carried"): the only
+	// named participant here was rejected with 403, so nothing was
+	// applied and no update event may be emitted at all.
+	assert.deepEqual(events, [], 'a batch where the server applied nothing earns no update event (HB-852 add. 2)')
 })

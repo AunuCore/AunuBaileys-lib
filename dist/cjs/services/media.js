@@ -523,7 +523,15 @@ class MediaService {
                 return;
             }
             controller.signal.addEventListener('abort', onAbort, { once: true });
-            this.fetchFn(target, { ...requestInit, signal: controller.signal }).then((value) => {
+            // HB-676 add. 15: adopt the return value with
+            // Promise.resolve first — a fetch that returns a
+            // plain (non-promise) response object used to throw
+            // a raw TypeError on `.then`, which the upload and
+            // download paths then reported as a host outage,
+            // indistinguishable from a real network failure.
+            // The ViewOnceDownloader port was hardened the same
+            // way (HB-823 add. 1).
+            Promise.resolve(this.fetchFn(target, { ...requestInit, signal: controller.signal })).then((value) => {
                 controller.signal.removeEventListener('abort', onAbort);
                 resolve(value);
             }, (error) => {
@@ -827,12 +835,43 @@ class MediaService {
         let lastHost = '';
         let attempted = false;
         let skippedForLimit = false;
+        // HB-683 addendum 2: the all-skipped force-refresh below
+        // is spent at most once per call.
+        let allSkippedRefreshed = false;
         for (;;) {
             if (attempts >= MAX_UPLOAD_ATTEMPTS) {
                 break;
             }
             const host = hostnames.find((hostname) => !tried.has(hostname) && !skipped.has(hostname));
             if (host === undefined) {
+                // HB-683 addendum 2: when every host was skipped
+                // for its advertised limit, no real attempt ever
+                // ran, so the refresh-after-failure in the catch
+                // below never fires — the call would fail
+                // 'service/media-too-large' on a cached snapshot
+                // that may be up to a day stale while the server
+                // now advertises a capable host. Force-refresh
+                // ONCE and re-evaluate the skips against the new
+                // connection (the HB-683 addendum 1 discipline)
+                // before giving up. A failed refresh keeps the
+                // current connection, and the too-large verdict
+                // below stands.
+                if (!attempted && skippedForLimit && !allSkippedRefreshed) {
+                    allSkippedRefreshed = true;
+                    try {
+                        conn = await this.refreshMediaConn(true);
+                        hostnames = this.uploadHostnames(conn);
+                        if (hostnames.length === 0) {
+                            break;
+                        }
+                        skipped.clear();
+                        skippedForLimit = false;
+                        continue;
+                    }
+                    catch {
+                        break;
+                    }
+                }
                 break;
             }
             // A host that advertised a content limit smaller than the
@@ -894,6 +933,41 @@ class MediaService {
                     const mediaUrl = typeof record.url === 'string' ? record.url : undefined;
                     if (!directPath && !mediaUrl) {
                         throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried neither direct_path nor url', {});
+                    }
+                    // HB-878 addendum 3: the response's locator
+                    // fields are server data, and the url is what
+                    // gets embedded into outgoing message protos —
+                    // it is held to the same discipline the
+                    // download side applies in resolveDownloadUrl,
+                    // not trusted verbatim. A direct_path must be
+                    // an absolute path without parent segments (a
+                    // relative one would fuse onto the hostname
+                    // when the url is built from it and steer the
+                    // reference to a different host), and a stated
+                    // url must be https on a host the media
+                    // allowlist approves, the host that just
+                    // served this upload, or another host the
+                    // connection advertised. A violation is a
+                    // property of the response, so it is terminal
+                    // as 'service/invalid-response' like the other
+                    // response-shape verdicts above.
+                    if (directPath !== undefined &&
+                        (!directPath.startsWith('/') || directPath.split('/').includes('..'))) {
+                        throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a malformed direct_path', {});
+                    }
+                    if (mediaUrl !== undefined) {
+                        let parsedUrl;
+                        try {
+                            parsedUrl = new URL(mediaUrl);
+                        }
+                        catch {
+                            parsedUrl = undefined;
+                        }
+                        if (parsedUrl === undefined ||
+                            parsedUrl.protocol !== 'https:' ||
+                            !(isAllowedMediaHost(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname))) {
+                            throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url outside the media host allowlist', {});
+                        }
                     }
                     const resolvedDirectPath = directPath ?? '';
                     const resolvedUrl = mediaUrl ?? `https://${host}${resolvedDirectPath}`;
@@ -1007,15 +1081,52 @@ class MediaService {
         if (!request.directPath) {
             // A caller-supplied url names one exact location: it stays a
             // single attempt (documented boundary, run-1461 O1).
-            return this.fetchDownload(request, this.resolveDownloadUrl(request));
+            return this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
         }
         if (request.mediaHost !== undefined) {
             // An explicitly named host is likewise a single attempt;
             // resolveDownloadUrl applies the allowlist (folding an
             // unlisted host back to the default).
-            return this.fetchDownload(request, this.resolveDownloadUrl(request));
+            return this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
         }
         return this.downloadWithFailover(request);
+    }
+    /**
+     * One download against one resolved url (the single-attempt
+     * branches of downloadMedia), with the HB-876 addendum 3
+     * stale-limit rescue: these branches never consult the media
+     * connection, so an oversize verdict charged against an
+     * advertised limit comes from whatever snapshot the cache
+     * happens to hold — a limit up to a day old. When the verdict
+     * was charged against an advertised limit (the verdict limit
+     * fetchDownloadBytes records is below the caller's own cap),
+     * force-refresh the connection ONCE and retry the same url
+     * under the fresh limit before giving up — the same
+     * refresh-after-verdict discipline the failover path and the
+     * upload loop (HB-683 addendum 2) already apply. A verdict at
+     * the caller's cap is terminal: no refresh may exceed it. A
+     * failed refresh keeps the original verdict.
+     */
+    async fetchDownloadSingleAttempt(request, url) {
+        try {
+            return await this.fetchDownload(request, url);
+        }
+        catch (error) {
+            const verdictLimit = mediaTooLargeLimit(error);
+            if (!(error instanceof errors_js_1.KernelError) ||
+                error.code !== 'service/media-too-large' ||
+                verdictLimit === undefined ||
+                verdictLimit >= this.maxDownloadBytes) {
+                throw error;
+            }
+            try {
+                await this.refreshMediaConn(true);
+            }
+            catch {
+                throw error;
+            }
+            return this.fetchDownload(request, url);
+        }
     }
     /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
     async fetchDownload(request, url) {
@@ -1116,6 +1227,10 @@ class MediaService {
                 // with its content-range never even read.
                 const ranged = response.status === 206;
                 const base = ranged ? offset : 0;
+                // The parsed range of a ranged reply, kept for the
+                // segment-length validation after the body is read
+                // (HB-877 addendum 6).
+                let segmentRange;
                 if (ranged) {
                     // HB-877: the segment is appended at exactly the
                     // offset already held, so the reply's
@@ -1146,6 +1261,7 @@ class MediaService {
                             receivedStart: range.start
                         });
                     }
+                    segmentRange = range;
                 }
                 expectedTotal = ranged ? parseRangedTotal(response, offset) : parseContentLength(response);
                 if (expectedTotal !== undefined) {
@@ -1156,7 +1272,15 @@ class MediaService {
                     // assembled body could otherwise be returned
                     // as complete at the wrong length and fail
                     // only as a downstream MAC mismatch.
-                    if (ranged && expectedTotal < offset) {
+                    // HB-877 addendum 7: the held-bytes half of
+                    // that check is NOT gated on the reply being
+                    // ranged either — a 200 restart restates the
+                    // blob's total too, and a restated total
+                    // smaller than the bytes already held is the
+                    // same misreport even when no earlier reply
+                    // ever established a knownTotal to compare
+                    // against (the first attempt reported none).
+                    if (expectedTotal < offset) {
                         throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply totals fewer bytes than already held', {
                             held: offset,
                             total: expectedTotal
@@ -1177,6 +1301,23 @@ class MediaService {
                         });
                     }
                     knownTotal = expectedTotal;
+                    // HB-877 addendum 6: the range's END is part of
+                    // the reply's claim too — an end before its own
+                    // start, or at/past the total it reports, is a
+                    // self-contradictory range no segment can
+                    // satisfy, and it is refused here instead of
+                    // being trusted when the segment is measured
+                    // below. (This runs after the total checks
+                    // above: a total that contradicts the held
+                    // bytes or an earlier total keeps its own
+                    // earlier verdict.)
+                    if (segmentRange !== undefined && (segmentRange.end < segmentRange.start || segmentRange.end >= segmentRange.total)) {
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download resume reply carried a self-contradictory content-range', {
+                            start: segmentRange.start,
+                            end: segmentRange.end,
+                            total: segmentRange.total
+                        });
+                    }
                 }
                 // HB-876 addendum 1: the cap follows the host that
                 // actually serves this reply, not only the host the
@@ -1239,22 +1380,63 @@ class MediaService {
                     continue;
                 }
                 accumulated = ranged ? concatBytes(accumulated, segment) : segment;
-                if (expectedTotal !== undefined && accumulated.length > expectedTotal) {
+                // HB-877 addendum 6: the segment that arrived must
+                // be exactly the segment its content-range claimed
+                // (end - start + 1 bytes) — a longer segment pads
+                // the assembly with bytes that were never part of
+                // the blob, and a shorter one leaves a hole, yet
+                // either could make the accumulated length agree
+                // with the advertised total and pass as complete.
+                if (segmentRange !== undefined && segment.length !== segmentRange.end - segmentRange.start + 1) {
+                    throw new errors_js_1.KernelError('service/download-failed', 'media download resume segment length contradicts its content-range', {
+                        expected: segmentRange.end - segmentRange.start + 1,
+                        received: segment.length
+                    });
+                }
+                // HB-877 addendum 5: a continuation reply that
+                // reports NO total of its own is still judged
+                // against the total an earlier attempt
+                // established — the completion checks below use
+                // the established total when this reply restated
+                // none, so a short body is treated as truncated
+                // (and resumed) instead of being returned as
+                // complete to fail only as a downstream hash/MAC
+                // mismatch.
+                const completionTotal = expectedTotal ?? knownTotal;
+                if (completionTotal !== undefined && accumulated.length > completionTotal) {
                     // HB-877 addendum 1: more bytes than the
                     // advertised total is the same misreport from
                     // the other side — never a complete body.
                     throw new errors_js_1.KernelError('service/download-failed', 'media download body exceeded the total its headers advertised', {
-                        expected: expectedTotal,
+                        expected: completionTotal,
                         received: accumulated.length
                     });
                 }
-                if (expectedTotal !== undefined && accumulated.length < expectedTotal) {
+                if (completionTotal !== undefined && accumulated.length < completionTotal) {
                     // The stream ended cleanly but short of the
                     // advertised length: truncated — resume.
                     if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
                         throw new errors_js_1.KernelError('service/download-failed', 'media download body was truncated and could not be resumed to completion', {
                             received: accumulated.length,
-                            expected: expectedTotal
+                            expected: completionTotal
+                        });
+                    }
+                    continue;
+                }
+                if (!ranged && offset > 0 && completionTotal === undefined && segment.length < offset) {
+                    // HB-877 addendum 8: no attempt ever reported
+                    // a total, so no total check above can judge
+                    // this restart — but a 200 restart whose whole
+                    // body is shorter than the prefix already held
+                    // cannot be the complete blob those held bytes
+                    // came from. Treat it as truncated and resume
+                    // from the body that did arrive, instead of
+                    // replacing the held prefix with a shorter
+                    // body and returning it as complete.
+                    if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
+                        throw new errors_js_1.KernelError('service/download-failed', 'media download body was truncated and could not be resumed to completion', {
+                            received: accumulated.length,
+                            held: offset
                         });
                     }
                     continue;

@@ -26,6 +26,16 @@ export declare class EngineSignalProvider implements SignalProvider {
     private readonly storage;
     private identityReady;
     /**
+     * Settles when the reseed currently in flight finishes, however
+     * it finishes (Batch C 3.0.10 reseed design, HB-917 / HB-863
+     * add. 1–3): `ensureIdentity` joins this promise instead of
+     * serving the pre-reseed memo, so a concurrent reader or signer
+     * can never observe the replaced identity once the store holds
+     * the new one. Never rejects — joiners re-read the store state
+     * the reseed actually left behind.
+     */
+    private reseedInFlight;
+    /**
      * Per-key operation chains serialising load-modify-save cycles over
      * shared store state (peer sessions, sender-key chains, pre-key
      * minting). Without them, two concurrent operations on the same
@@ -254,6 +264,29 @@ export declare class EngineSignalProvider implements SignalProvider {
      * the reseed itself has already landed by this point.
      */
     private invalidateIdentityBoundState;
+    /**
+     * Free the bootstrap memo only when it is still the attempt
+     * captured when the reseed began (HB-917): an attempt created
+     * DURING the reseed is queued behind the reseed body on the
+     * identity chain and will load the post-reseed store, so
+     * clearing it would only cost a redundant reload — and clearing
+     * the captured (stale) one is what stops the replaced identity
+     * being served.
+     */
+    private freeIdentityMemo;
+    /** Surface a failed reseed rollback write on the host seam; never throws (HB-863 add. 3). */
+    private noteReseedRollbackFailure;
+    /**
+     * Post-reseed signed pre-key verification, queued on the
+     * 'prekeys' chain (HB-863 add. 2): when it runs, every rotation
+     * that was in flight across the reseed has settled, so a
+     * "current" record that no longer verifies against the current
+     * identity is proof a stale-identity mint landed last — mint
+     * the next id under the current identity to unwedge the bundle
+     * path. Best-effort: any failure leaves the state exactly as
+     * the explicit generators would find it.
+     */
+    private queueSignedPreKeyHeal;
     /** Surface a reseed sweep failure on the host seam; never throws (HB-890). */
     private noteReseedSweepFailure;
     /**

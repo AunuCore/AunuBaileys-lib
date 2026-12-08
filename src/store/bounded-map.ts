@@ -216,7 +216,20 @@ export class BoundedMap<K, V> {
 	 * comparisons would silently make entries immortal.
 	 */
 	private readNow(): number | undefined {
-		const raw = this.now()
+		// HB-676 add. 17: the constructor can only typeof-check
+		// the clock — one that THROWS when called used to escape
+		// set/get/has/size as a raw host error whenever a TTL was
+		// active. Surface it as the structured clock error the
+		// constructor already uses for a non-function clock.
+		let raw: number
+		try {
+			raw = this.now()
+		} catch (error) {
+			throw new ConfigError('invalid-clock', 'BoundedMap now threw when called', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+
 		return Number.isFinite(raw) ? raw : undefined
 	}
 

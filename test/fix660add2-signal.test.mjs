@@ -111,9 +111,13 @@ test('HB-660 add.2: a failing one-time pre-key removal after a successful pkmsg 
 	// A replay of the delivered pkmsg is a duplicate, not a loss: it
 	// fails exactly as a replay after a healthy pkmsg decrypt does
 	// (counter-0 key spent) — the message itself was already delivered.
+	// HB-627 addendum 3 (3.0.10) reclassifies that consumed-key
+	// failure as 'signal/replayed-message': it is a replay outcome,
+	// not a session failure, so the code (and message) changed here
+	// while the rejection itself stands exactly as before.
 	await assert.rejects(
 		() => b.decryptFromPeer(A_ID, ct.kind, ct.body),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed' && err.message.includes('Key used already')
+		(err) => err.name === 'SignalError' && err.code === 'signal/replayed-message' && err.message.includes('already consumed')
 	)
 })
 

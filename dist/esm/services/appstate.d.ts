@@ -69,6 +69,15 @@ export declare class AppStatePatcher implements DomainService {
     dispose(): void;
     /** True when key material is available and patches can be sent. */
     get hasKeys(): boolean;
+    /**
+     * HB-676 add. 16: the keys provider is a host injection — a
+     * keys()/state() that THROWS when called used to escape
+     * buildPatchNode/applyPatch as a raw host error. Wrap both
+     * call sites into a structured KernelError, the
+     * MediaService.clockNow pattern.
+     */
+    private callKeys;
+    private callState;
     private requireKeys;
     private stateFor;
     /**

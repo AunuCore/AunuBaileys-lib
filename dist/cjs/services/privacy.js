@@ -12,6 +12,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.PrivacyService = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
+/** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
+const PRIVACY_CATEGORIES = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages']);
 const MEX_REASON = 'the mex privacy layer is not documented in the available protocol facts';
 class PrivacyService {
     bus;
@@ -45,6 +47,22 @@ class PrivacyService {
         return settings;
     }
     async setPrivacy(category, value) {
+        // HB-940: category and value rode verbatim as attrs, and
+        // the encoder drops non-string attrs silently — a
+        // wrong-typed category/value (or an empty value) departed
+        // as a <category> with no name/value and resolved as
+        // success. Every wrapper flows through here, so this one
+        // guard covers them all.
+        if (typeof category !== 'string' || !PRIVACY_CATEGORIES.has(category)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'setPrivacy requires a recorded privacy category', {
+                received: category === null ? 'null' : typeof category
+            });
+        }
+        if (typeof value !== 'string' || value.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'setPrivacy requires a non-empty string value', {
+                received: value === null ? 'null' : typeof value
+            });
+        }
         await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'privacy',

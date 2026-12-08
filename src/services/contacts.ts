@@ -147,6 +147,12 @@ export class ContactsService implements DomainService {
 		// larger list as successive batches and merge the results, so no
 		// requested number is silently left unchecked.
 		const results: OnWhatsAppResult[] = []
+		// HB-591 addendum 7: the answered set lives for the WHOLE
+		// call, not per batch — recreating it per batch let a number
+		// that appeared in two batches mint two results (a duplicate
+		// exists:true, or an exists:true plus a contradictory
+		// unverified fallback when the second batch went unanswered).
+		const answered = new Set<string>()
 		for (let offset = 0; offset < cleaned.length; offset += MAX_USYNC_USERS) {
 			const batch = cleaned.slice(offset, offset + MAX_USYNC_USERS)
 			const users: BinaryNode[] = batch.map((number) => {
@@ -154,7 +160,6 @@ export class ContactsService implements DomainService {
 				return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] }
 			})
 			const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users)
-			const answered = new Set<string>()
 			for (const user of childrenNamed(list, 'user')) {
 				const contactNode = childOf(user, 'contact')
 				const jid = attrOf(user, 'jid')
@@ -208,6 +213,12 @@ export class ContactsService implements DomainService {
 				const requestedJid = `${digits}@s.whatsapp.net`
 				if (digits.length > 0 && !answered.has(requestedJid)) {
 					results.push({ jid: requestedJid, exists: false, verified: false })
+					// HB-591 addendum 8: mark the fallback verdict as
+					// answered, mirroring the server-answer loop — a
+					// number listed twice in one batch (in any spelling
+					// that normalises to the same JID) used to mint one
+					// unverified entry per occurrence.
+					answered.add(requestedJid)
 				}
 			}
 		}
@@ -278,6 +289,16 @@ export class ContactsService implements DomainService {
 	}
 
 	async updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void> {
+		// HB-934: a non-string or empty jid was dropped by the
+		// encoder, so the iq departed without a `jid` attr, the call
+		// resolved as a silent success, and the blocklist.update
+		// event carried the wrong-typed jid. Refuse it at the
+		// boundary, before any query (same guard shape as
+		// profilePictureUrl above).
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'updateBlockStatus requires a non-empty string jid', {})
+		}
+
 		await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'blocklist',
@@ -312,6 +333,14 @@ export class ContactsService implements DomainService {
 	}
 
 	async removeContact(jid: string): Promise<void> {
+		// HB-935: a non-string jid rode verbatim into the patch
+		// index (["contact", 42]) and the REMOVE resolved as a
+		// silent success against an index naming no contact.
+		// Refuse it at the boundary, before any patch is computed.
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'removeContact requires a non-empty string jid', {})
+		}
+
 		await this.patcher.applyPatch({
 			collection: 'critical_unblock_low',
 			index: ['contact', jid],

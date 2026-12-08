@@ -288,7 +288,7 @@ test('HB-661: an <invite> child emits groups.update carrying the new code', asyn
 	const { port, events } = makeNotifications()
 	port.emitNode('notification', notif('N-INV-1', GROUP, 'w:gp2', [node('invite', { code: 'AbCdEfGhIjKlMnOp' })], { participant: ACTOR }))
 	await flush()
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, inviteCode: 'AbCdEfGhIjKlMnOp' }] } }])
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, inviteCode: 'AbCdEfGhIjKlMnOp', author: ACTOR }] } }])
 	assert.equal(acksOf(port).length, 1)
 })
 
@@ -296,7 +296,7 @@ test('HB-661: an <invite> child without a code reports the link as revoked', asy
 	const { port, events } = makeNotifications()
 	port.emitNode('notification', notif('N-INV-2', GROUP, 'w:gp2', [node('invite', {})], { participant: ACTOR }))
 	await flush()
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, inviteCode: null }] } }])
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, inviteCode: null, author: ACTOR }] } }])
 })
 
 // ---- HB-666: picture -----------------------------------------------------------

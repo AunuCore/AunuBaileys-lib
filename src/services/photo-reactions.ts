@@ -403,6 +403,15 @@ export class ReactionTapWatcher {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher options must be an object when present')
 		}
 
+		// HB-831 add. 1: a present-but-non-function `now` passed
+		// the HB-831 object guard and then threw a raw TypeError
+		// out of the first tap event; validate it like the other
+		// options. A now that returns garbage is hardened at the
+		// call site (see safeNow).
+		if (options.now !== undefined && typeof options.now !== 'function') {
+			fail('reaction-tap-invalid-options', 'ReactionTapWatcher now must be a function when present')
+		}
+
 		this.options = options
 		this.now = options.now ?? Date.now
 		this.unsubscribe = source.onReaction((event) => {
@@ -425,6 +434,24 @@ export class ReactionTapWatcher {
 		this.lastTapAt.clear()
 	}
 
+	/**
+	 * The injected clock, hardened (HB-831 add. 1): a now that
+	 * THROWS when called escaped handle() raw into the event
+	 * source, a NaN reading failed the staleness check OPEN, and
+	 * an infinite reading silently dropped every fresh tap.
+	 * Degrade to the wall clock, the safeNow pattern.
+	 */
+	private safeNow(): number {
+		let value: number
+		try {
+			value = this.now()
+		} catch {
+			return Date.now()
+		}
+
+		return Number.isFinite(value) ? value : Date.now()
+	}
+
 	private handle(event: ReactionTapEvent, handler: (event: ReactionTapEvent) => void | Promise<void>): void {
 		if (this.stopped || !event || typeof event !== 'object') {
 			return
@@ -438,7 +465,7 @@ export class ReactionTapWatcher {
 			return
 		}
 
-		if (this.now() - event.timestampMs > REACTION_TAP_MAX_AGE_MS) {
+		if (this.safeNow() - event.timestampMs > REACTION_TAP_MAX_AGE_MS) {
 			return
 		}
 
@@ -450,7 +477,7 @@ export class ReactionTapWatcher {
 		if (cooldownMs > 0) {
 			const tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`
 			const last = this.lastTapAt.get(tapKey)
-			const now = this.now()
+			const now = this.safeNow()
 			if (last !== undefined && now - last < cooldownMs) {
 				return
 			}

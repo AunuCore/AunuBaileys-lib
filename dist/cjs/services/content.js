@@ -183,6 +183,14 @@ const mediaSpoilerOf = (content) => {
         return false;
     }
     const inner = content[kind];
+    // HB-929: a null/undefined/non-record inner media value derefed
+    // into a raw TypeError. An unreadable shape carries no spoiler
+    // mark, so it answers false — the same tolerance
+    // withMediaSpoiler shows the same shape (it spreads it into an
+    // empty record instead of throwing).
+    if (!isRecord(inner)) {
+        return false;
+    }
     return inner['spoiler'] === true;
 };
 exports.mediaSpoilerOf = mediaSpoilerOf;
@@ -535,8 +543,7 @@ class MentionReconciler {
         if (chatJid === undefined || (0, identity_js_1.classifyAddress)(chatJid) !== 'group' || this.refreshGroupParticipants === undefined) {
             return first.content;
         }
-        const nowMs = this.now();
-        const stamp = Number.isFinite(nowMs) ? nowMs : Date.now();
+        const stamp = this.safeNow();
         const last = this.lastRefresh.get(chatJid);
         if (last !== undefined && stamp - last < GROUP_REFRESH_MIN_MS) {
             return first.content;
@@ -549,6 +556,23 @@ class MentionReconciler {
             return first.content;
         }
         return reconcileOnce(first.content, this.identity, checked).content;
+    }
+    /**
+     * The injected clock, hardened (HB-676 addendum 14): the
+     * constructor can only typeof-check the clock — one that THROWS
+     * when called used to escape reconcile() as a raw host error.
+     * Degrade to the wall clock, the MessagesService.safeNow
+     * pattern; a non-finite reading degrades the same way.
+     */
+    safeNow() {
+        let value;
+        try {
+            value = this.now();
+        }
+        catch {
+            return Date.now();
+        }
+        return Number.isFinite(value) ? value : Date.now();
     }
     /** Drops the refresh throttle table; further reconcile() calls are refused. */
     dispose() {

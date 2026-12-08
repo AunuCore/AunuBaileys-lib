@@ -85,6 +85,12 @@ class WsTransport {
         this._state = 'connecting';
         this.closeExpected = false;
         this.lastAttemptFailed = false;
+        // HB-930 facet 2: a fresh connect attempt re-arms the
+        // reconnect timer — close() stops it, and without this a
+        // connect after close() could fail with no retry ever
+        // scheduled, where the identical sequence without the
+        // close() retried normally.
+        this.reconnectTimer?.rearm();
         const timeoutMs = positiveMsOr(this.options.connectTimeoutMs, 30_000);
         return new Promise((resolve, reject) => {
             let socket;

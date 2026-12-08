@@ -133,8 +133,8 @@ test('HB-682 add. 1 control: a participant action with a participant still emits
 	port.emitNode('notification', gp2('F3-GP-5', [node('modify', {}, [node('participant', { jid: ADDED })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add' } },
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'modify' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } },
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'modify', author: ACTOR } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })

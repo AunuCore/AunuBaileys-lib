@@ -100,6 +100,14 @@ export declare class ReactionTapWatcher {
     private stopped;
     constructor(source: ReactionTapSource, handler: (event: ReactionTapEvent) => void | Promise<void>, options?: ReactionTapOptions);
     stop(): void;
+    /**
+     * The injected clock, hardened (HB-831 add. 1): a now that
+     * THROWS when called escaped handle() raw into the event
+     * source, a NaN reading failed the staleness check OPEN, and
+     * an infinite reading silently dropped every fresh tap.
+     * Degrade to the wall clock, the safeNow pattern.
+     */
+    private safeNow;
     private handle;
     private safeAllow;
 }

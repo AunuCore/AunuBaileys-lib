@@ -138,6 +138,14 @@ export declare class MentionReconciler {
      * runs again; anything still unmapped keeps its supplied form.
      */
     reconcile(content: ContentInput, chatJid?: string, format?: MentionFormat): ContentInput;
+    /**
+     * The injected clock, hardened (HB-676 addendum 14): the
+     * constructor can only typeof-check the clock — one that THROWS
+     * when called used to escape reconcile() as a raw host error.
+     * Degrade to the wall clock, the MessagesService.safeNow
+     * pattern; a non-finite reading degrades the same way.
+     */
+    private safeNow;
     /** Drops the refresh throttle table; further reconcile() calls are refused. */
     dispose(): void;
 }

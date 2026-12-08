@@ -217,6 +217,23 @@ class NotificationsService {
         // Unknown types carry no event; the ack in handle() still applies.
     }
     parseGroupNotification(node, from) {
+        // HB-926: the stanza's participant attribute names the ACTOR
+        // (the admin who added/removed/changed something, or who
+        // approved/rejected a join request). It used to be read only
+        // by the sender guard and the ack echo, so once the stanza
+        // was acked the actor was gone for good and hosts could not
+        // attribute any group change. Every group event below now
+        // carries it as `author` (plus the PN / username forms when
+        // the stanza carries them), mirroring the newsletter
+        // participants event's existing `author` field.
+        const author = (0, iq_js_1.attrOf)(node, 'participant');
+        const authorPn = (0, iq_js_1.attrOf)(node, 'participant_pn');
+        const authorUsername = (0, iq_js_1.attrOf)(node, 'participant_username');
+        const actorFields = {
+            ...(author ? { author } : {}),
+            ...(authorPn ? { authorPn } : {}),
+            ...(authorUsername ? { authorUsername } : {})
+        };
         for (const child of (0, iq_js_1.childrenOf)(node).slice(0, MAX_CHILDREN)) {
             if (isParticipantAction(child.tag)) {
                 const participants = [];
@@ -230,7 +247,7 @@ class NotificationsService {
                 // participant change — emitting an empty list would report
                 // a change with nobody in it (same guard as HB-682).
                 if (participants.length > 0) {
-                    this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag });
+                    this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag, ...actorFields });
                 }
             }
             else if (child.tag === 'modify') {
@@ -246,7 +263,7 @@ class NotificationsService {
                 // HB-682 add. 1: same empty-participants guard as the
                 // participant-action branch above.
                 if (participants.length > 0) {
-                    this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify' });
+                    this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify', ...actorFields });
                 }
             }
             else if (child.tag === 'create') {
@@ -278,7 +295,7 @@ class NotificationsService {
             else if (child.tag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
                 if (subject) {
-                    this.bus?.emit('groups.update', { groups: [{ id: from, subject }] });
+                    this.bus?.emit('groups.update', { groups: [{ id: from, subject, ...actorFields }] });
                 }
             }
             else if (child.tag === 'description') {
@@ -291,7 +308,7 @@ class NotificationsService {
                 // way; skip the emit when there is nothing to say.
                 if (description !== undefined) {
                     this.bus?.emit('groups.update', {
-                        groups: [{ id: from, description }]
+                        groups: [{ id: from, description, ...actorFields }]
                     });
                 }
             }
@@ -307,7 +324,8 @@ class NotificationsService {
                     this.bus?.emit('group.join-request', {
                         id: from,
                         participant,
-                        action: child.tag
+                        action: child.tag,
+                        ...actorFields
                     });
                 }
             }
@@ -317,13 +335,13 @@ class NotificationsService {
                 // gains the code so hosts holding a cached code learn
                 // it is stale; a missing code reports inviteCode: null.
                 const code = (0, iq_js_1.attrOf)(child, 'code');
-                this.bus?.emit('groups.update', { groups: [{ id: from, inviteCode: code ?? null }] });
+                this.bus?.emit('groups.update', { groups: [{ id: from, inviteCode: code ?? null, ...actorFields }] });
             }
             else if (child.tag === 'announcement' || child.tag === 'not_announcement') {
-                this.bus?.emit('groups.update', { groups: [{ id: from, announce: child.tag === 'announcement' }] });
+                this.bus?.emit('groups.update', { groups: [{ id: from, announce: child.tag === 'announcement', ...actorFields }] });
             }
             else if (child.tag === 'locked' || child.tag === 'unlocked') {
-                this.bus?.emit('groups.update', { groups: [{ id: from, restrict: child.tag === 'locked' }] });
+                this.bus?.emit('groups.update', { groups: [{ id: from, restrict: child.tag === 'locked', ...actorFields }] });
             }
             else if (child.tag === 'ephemeral') {
                 // Without an expiration attribute the stanza states no
@@ -336,27 +354,36 @@ class NotificationsService {
                 if (expiration !== undefined) {
                     const duration = strictNonNegativeInt(expiration);
                     if (duration !== undefined) {
-                        this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration }] });
+                        this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] });
                     }
                 }
             }
             else if (child.tag === 'not_ephemeral') {
-                this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0 }] });
+                this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] });
             }
             else if (child.tag === 'member_add_mode') {
+                // HB-914: only the two recorded texts state a mode —
+                // any other present text used to fall through to
+                // 'admin', fabricating a setting change the server
+                // never sent and merging it into the cached metadata.
+                // An unrecorded text is skipped, like the ephemeral
+                // branch above.
                 const mode = (0, iq_js_1.textOf)(child);
-                if (mode !== undefined) {
+                if (mode === 'all_member_add' || mode === 'admin_add') {
                     this.bus?.emit('groups.update', {
-                        groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' }]
+                        groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
                     });
                 }
             }
             else if (child.tag === 'membership_approval_mode') {
                 // Without a group_join state the stanza states no mode;
                 // defaulting to true would fabricate a setting change.
+                // HB-914 add. 1: a PRESENT but unrecorded state is the
+                // same fabrication in the other direction — it used to
+                // collapse to false. Only 'on' / 'off' state a mode.
                 const state = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(child, 'group_join'), 'state');
-                if (state !== undefined) {
-                    this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on' }] });
+                if (state === 'on' || state === 'off') {
+                    this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] });
                 }
             }
             else if (child.tag === 'member_tag') {

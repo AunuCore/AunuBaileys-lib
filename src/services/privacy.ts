@@ -17,6 +17,9 @@ import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, unsupportedError 
 
 export type PrivacyCategory = 'readreceipts' | 'last' | 'online' | 'profile' | 'status' | 'groupadd' | 'calladd' | 'messages'
 
+/** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
+const PRIVACY_CATEGORIES: ReadonlySet<string> = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages'])
+
 const MEX_REASON = 'the mex privacy layer is not documented in the available protocol facts'
 
 export class PrivacyService implements DomainService {
@@ -58,6 +61,24 @@ export class PrivacyService implements DomainService {
 	}
 
 	async setPrivacy(category: PrivacyCategory, value: string): Promise<void> {
+		// HB-940: category and value rode verbatim as attrs, and
+		// the encoder drops non-string attrs silently — a
+		// wrong-typed category/value (or an empty value) departed
+		// as a <category> with no name/value and resolved as
+		// success. Every wrapper flows through here, so this one
+		// guard covers them all.
+		if (typeof category !== 'string' || !PRIVACY_CATEGORIES.has(category)) {
+			throw new KernelError('service/invalid-request', 'setPrivacy requires a recorded privacy category', {
+				received: category === null ? 'null' : typeof category
+			})
+		}
+
+		if (typeof value !== 'string' || value.length === 0) {
+			throw new KernelError('service/invalid-request', 'setPrivacy requires a non-empty string value', {
+				received: value === null ? 'null' : typeof value
+			})
+		}
+
 		await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'privacy',

@@ -131,7 +131,7 @@ test('HB-660 add.1: a failing sender-key state write after a group decrypt retur
 	assert.equal(dec.decode(await receiver.decryptFromGroup(GROUP, A_ID, body1)), 'next group message')
 })
 
-test('HB-660 add.1 control: a genuine group decrypt failure still reports signal/decrypt-failed, never store-failed', async () => {
+test('HB-660 add.1 control: a genuine group decrypt failure still reports a decrypt-side code, never store-failed', async () => {
 	const storeFailures = []
 	const sender = new EngineSignalProvider()
 	const receiver = new EngineSignalProvider(new InMemorySignalStore(), { onStoreFailure: (err) => storeFailures.push(err) })
@@ -147,9 +147,14 @@ test('HB-660 add.1 control: a genuine group decrypt failure still reports signal
 	inner[0] ^= 0xff
 	envelope.ciphertext = inner.toString('base64')
 	const corrupted = enc.encode(JSON.stringify(envelope))
+	// HB-609 addendum 28 (3.0.10) reclassified group CONTENT
+	// failures as signal/invalid-ciphertext (non-strike): the
+	// flipped ciphertext byte fails the envelope signature. The
+	// control's point stands — a cryptographic failure is never
+	// reported as a store failure.
 	await assert.rejects(
 		() => receiver.decryptFromGroup(GROUP, A_ID, corrupted),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed'
+		(err) => err.name === 'SignalError' && err.code === 'signal/invalid-ciphertext'
 	)
 	assert.equal(storeFailures.length, 0, 'no store failure was fabricated for a cryptographic failure')
 	// And the genuine message still decrypts afterwards.

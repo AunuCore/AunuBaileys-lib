@@ -168,6 +168,23 @@ export const generatePairingCode = (): string => {
 
 export type PairingRefInput = Uint8Array | string
 
+/**
+ * HB-924 add. 1: does a late-landing save already carry the SAME
+ * identity as the host's live credentials? Compared by content
+ * (registration id, account, provisional marker, identity key)
+ * because snapshots are copies — a reference check would never
+ * match.
+ */
+const sameCredsIdentity = (a: Credentials, b: Credentials): boolean => {
+	if (a.registrationId !== b.registrationId || a.me?.id !== b.me?.id || a.pairingCode !== b.pairingCode) {
+		return false
+	}
+
+	const aKey = a.identityKey.publicKey
+	const bKey = b.identityKey.publicKey
+	return aKey.byteLength === bKey.byteLength && aKey.every((byte, index) => byte === bKey[index])
+}
+
 const refToBuffer = (ref: PairingRefInput | undefined): Buffer | undefined => {
 	if (ref === undefined) {
 		return undefined
@@ -474,6 +491,10 @@ export class PairingCodeManager {
 	private requestCancelled = false
 	/** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
 	private inFlightRequest: Promise<string> | undefined
+	/** HB-924 add. 1: the live credentials a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
+	private lastSaveRepair: Credentials | undefined
+	/** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
+	private closed = false
 
 	constructor(options: PairingCodeManagerOptions) {
 		if (!options || typeof options !== 'object') {
@@ -571,6 +592,23 @@ export class PairingCodeManager {
 		return Number.isFinite(value) ? value : Date.now()
 	}
 
+	/**
+	 * The clock for the notification path (HB-676 addendum 13):
+	 * unlike the request path, a throwing clock must never fail
+	 * validation here — the throw escaped the handler, was
+	 * swallowed by the stanza router, and a perfectly valid
+	 * primary_hello notification vanished with no finish ever
+	 * sent. Degrade to the wall clock, the same degradation
+	 * nowOrThrow already applies to a non-finite reading.
+	 */
+	private nowForNotification(): number {
+		try {
+			return this.nowOrThrow()
+		} catch {
+			return Date.now()
+		}
+	}
+
 	/** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
 	get pendingCode(): string | undefined {
 		return this.pending?.code
@@ -592,6 +630,10 @@ export class PairingCodeManager {
 	 * pre-request snapshot and leaves no pending state behind.
 	 */
 	async requestPairingCode(phoneInput: unknown, customCode?: unknown): Promise<string> {
+		if (this.closed) {
+			throw new SessionError('client-closed', 'the pairing-code manager has been disposed', { reason: 'disposed' })
+		}
+
 		if (this.requestInFlight) {
 			throw new SessionError('pairing-in-progress', 'a pairing-code request is already in flight for this client', { reason: 'in-flight' })
 		}
@@ -808,6 +850,7 @@ export class PairingCodeManager {
 	 * rollback inside it to finish.
 	 */
 	async dispose(): Promise<void> {
+		this.closed = true
 		await this.cancelPairingCode()
 		const inFlight = this.inFlightRequest
 		if (inFlight) {
@@ -855,7 +898,7 @@ export class PairingCodeManager {
 			return false
 		}
 
-		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.nowOrThrow())) {
+		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.nowForNotification())) {
 			return false
 		}
 
@@ -930,6 +973,22 @@ export class PairingCodeManager {
 		}
 
 		await this.rollbackTo(pending.snapshot)
+		// HB-819 add. 1: same post-save re-check as
+		// rollbackUnlessRegistered — a registration that landed
+		// during the rollback save (its own save landing first)
+		// was overwritten by it; repair the store with the live
+		// registered set. This path's probe is the host's
+		// isRegistered(), re-read here for the same reason.
+		let registeredAfter = false
+		try {
+			registeredAfter = this.host.isRegistered()
+		} catch {
+			registeredAfter = false
+		}
+
+		if (registeredAfter || this.registrationIntervened(pending.code)) {
+			await this.repairStoreWithLiveCreds()
+		}
 	}
 
 	private clearPending(pending: PendingPairing): void {
@@ -957,12 +1016,40 @@ export class PairingCodeManager {
 	 * late settlement can never surface as an orphan rejection.
 	 */
 	private async saveCredsBounded(creds: Credentials): Promise<void> {
+		// HB-924 add. 1: a save that loses the timeout race keeps
+		// writing in the background — when it finally lands, the
+		// store can hold credentials the host has already moved
+		// past (a QR registration that intervened, or a registered
+		// set saved after a timed-out rollback). The race itself
+		// is unchanged, so a never-settling save still fails its
+		// caller at the bound instead of wedging the path; but a
+		// save that settles AFTER its race timed out triggers a
+		// best-effort repair: the host's CURRENT credentials are
+		// persisted again, so the store converges back to memory
+		// (the HB-819 add. 1 repair pattern). The repair never
+		// runs once this manager is disposed — a successor owns
+		// the shared store by then (HB-731 add. 1).
+		const snapshot = snapshotCredentials(creds)
+		const underlying = Promise.resolve(this.host.saveCreds(snapshot))
+		let timedOut = false
+		underlying.then(
+			() => {
+				if (timedOut) {
+					this.repairStoreAfterLateSave(snapshot)
+				}
+			},
+			() => {
+				// A rejected save lands nothing; the race below
+				// surfaces the failure to this save's caller.
+			}
+		)
 		let timer: unknown
 		try {
 			await Promise.race([
-				this.host.saveCreds(snapshotCredentials(creds)),
+				underlying,
 				new Promise<never>((_resolve, reject) => {
 					timer = this.setTimer(() => {
+						timedOut = true
 						reject(
 							new SessionError(
 								'creds-save-timeout',
@@ -978,6 +1065,33 @@ export class PairingCodeManager {
 				this.clearTimer(timer)
 			}
 		}
+	}
+
+	/**
+	 * HB-924 add. 1 repair: a timed-out save landed late.
+	 * Re-persist the host's live credentials so the store matches
+	 * memory again. Skipped when this manager is disposed, when
+	 * the host has no credentials, when the late write already
+	 * carries the live identity, and when this exact live object
+	 * was already the subject of a repair — the last guard keeps
+	 * a permanently stalling store from spinning an endless
+	 * repair chain.
+	 */
+	private repairStoreAfterLateSave(lateSnapshot: Credentials): void {
+		if (this.closed) {
+			return
+		}
+
+		const live = this.host.getCreds()
+		if (live === undefined || live === this.lastSaveRepair || sameCredsIdentity(live, lateSnapshot)) {
+			return
+		}
+
+		this.lastSaveRepair = live
+		void this.saveCredsBounded(live).catch(() => {
+			// Best-effort repair: a failed repair leaves the
+			// store divergence to the next save.
+		})
 	}
 
 	/**
@@ -998,6 +1112,28 @@ export class PairingCodeManager {
 		}
 
 		await this.rollbackTo(snapshot)
+		// HB-819 add. 1: the probe above ran BEFORE the rollback
+		// save — a registration that landed DURING that save was
+		// overwritten by it (the rollback's save landed last), so
+		// the store diverged from the live registered credentials
+		// in memory. Re-check after the save lands and repair the
+		// store with the live set, mirroring the post-save gate on
+		// the success path.
+		if (this.registrationIntervened(stagedCode)) {
+			await this.repairStoreWithLiveCreds()
+		}
+	}
+
+	/** Persist the live credentials back over a store a racing save overwrote; best-effort (HB-819 add. 1). */
+	private async repairStoreWithLiveCreds(): Promise<void> {
+		const live = this.host.getCreds()
+		if (live) {
+			try {
+				await this.saveCredsBounded(snapshotCredentials(live))
+			} catch {
+				// The repair is best-effort; the caller's outcome stands.
+			}
+		}
 	}
 
 	/**

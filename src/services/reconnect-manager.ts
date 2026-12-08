@@ -489,7 +489,17 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 
 		try {
-			await socket.connect()
+			// HB-798 add. 1: the fourth unbounded await in this
+			// function — the HB-798 fix bound the version provider,
+			// the factory and socket.end() with settleWithin, but
+			// socket.connect() itself stood bare, so a socket whose
+			// connect() never settles parked the whole loop (and
+			// start()) forever. A timeout is a failed attempt,
+			// handled by the same teardown below.
+			const connected = await this.settleWithin(socket.connect(), this.connectTimeoutMs)
+			if (!connected.ok) {
+				throw new Error(`socket connect did not settle within ${this.connectTimeoutMs}ms`)
+			}
 		} catch {
 			// The failed socket is ended like every other dropped
 			// socket (HB-671 addendum 1 / HB-738): a Client whose

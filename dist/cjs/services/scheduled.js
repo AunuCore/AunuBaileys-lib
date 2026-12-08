@@ -123,6 +123,14 @@ const countScheduledMedia = (content) => {
     }
     if (kind === 'album') {
         const album = content.album;
+        // HB-929: the inner value is host-supplied and only the
+        // outer kind is guaranteed — a null/undefined/non-record
+        // album derefed into a raw TypeError here, before the
+        // encoder's structured 'content/invalid-shape' rejection
+        // could ever run (the cap check runs first).
+        if (!isRecord(album)) {
+            throw new errors_js_1.KernelError('content/invalid-shape', 'album content must be an object', { what: 'album' });
+        }
         if (Array.isArray(album['items'])) {
             return album['items'].length;
         }
@@ -132,6 +140,10 @@ const countScheduledMedia = (content) => {
     }
     if (kind === 'product') {
         const product = content.product;
+        // HB-929: same inner-shape guard as the album branch.
+        if (!isRecord(product)) {
+            throw new errors_js_1.KernelError('content/invalid-shape', 'product content must be an object', { what: 'product' });
+        }
         return product['image'] !== undefined ? 1 : 0;
     }
     return 0;

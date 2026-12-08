@@ -37,7 +37,17 @@ class NewsletterVotePoll {
         // HB-830: a null options argument is treated like an
         // omitted one (the default only covers undefined, so null
         // used to throw a raw TypeError reading .now).
-        this.now = options?.now ?? Date.now;
+        // HB-830 add. 1: a PRESENT but non-function `now` slipped
+        // past the ?? the same way and threw a raw TypeError at
+        // vote() time — validate it at the boundary instead, with
+        // a structured error (mirroring the HB-676 add. 11 guard
+        // for injected sleep functions). A null `now` keeps the
+        // HB-830 treatment (absent -> Date.now).
+        const now = options?.now;
+        if (now !== undefined && now !== null && typeof now !== 'function') {
+            fail('newsletter-vote-invalid-options', 'NewsletterVotePoll now must be a function when supplied');
+        }
+        this.now = now ?? Date.now;
     }
     /** Validate and cast one vote on a newsletter poll message. */
     async vote(jid, input) {

@@ -201,9 +201,12 @@ test('HB-559: a failed group decrypt does not consume a skipped message key in a
 
 	// A validly signed but undecryptable copy of msg0 fails AFTER the
 	// skipped key would have been spliced out of the loaded state.
+	// (HB-609 addendum 28, 3.0.10: this content failure is now
+	// classified signal/invalid-ciphertext, not decrypt-failed —
+	// the state-preservation assertion below is unchanged.)
 	await assert.rejects(
 		() => b.decryptFromGroup(GROUP, A_ID, resignTampered(msg0, ownState.signingPrivateKey)),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed'
+		(err) => err.name === 'SignalError' && err.code === 'signal/invalid-ciphertext'
 	)
 	// The genuine msg0 must still decrypt: the failed attempt must
 	// not have consumed its skipped key from the stored state.
@@ -227,7 +230,7 @@ test('HB-559: a failed group decrypt does not advance the chain in a live-refere
 	// the chain past msg0/msg1 before the decrypt throws.
 	await assert.rejects(
 		() => b.decryptFromGroup(GROUP, A_ID, resignTampered(msg2, ownState.signingPrivateKey)),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed'
+		(err) => err.name === 'SignalError' && err.code === 'signal/invalid-ciphertext'
 	)
 	// Retry with the genuine messages: all three must still decrypt.
 	assert.equal(dec.decode(await b.decryptFromGroup(GROUP, A_ID, msg2)), 'two')

@@ -6,9 +6,92 @@ kernel — transport, stanza codec, session/pairing, the Signal protocol
 behind a provider interface, LID-first identities, and typed domain
 services on top of a typed event bus.
 
-**Status: released as `@aunucore/baileys` 3.0.9.** The design
+**Status: released as `@aunucore/baileys` 3.0.10.** The design
 specification lives in `spec/`; the engineering notes live in
 `WORKLOG.md`.
+
+## What's new in 3.0.10
+
+The full post-3.0.9 verified maintenance queue: 122 findings
+across the Signal mirror, session loading, messages, client
+and pairing, media, groups and chats, business, contacts,
+privacy and the kernel services. This release also ships
+the one queue item that 3.0.9 missed: the group sender-key
+iteration guard whose absence could park a distribution at
+the maximum key id and brick the chain on the next use.
+
+In the Signal engine, the pre-decrypt validation mirror
+(HB-609) is extended again: further message forms, facets
+and trim arms are now validated where they appear before
+the engine touches them, so malformed ciphertext is
+classified as a validation failure instead of being
+counted as a decrypt failure that strikes and escalates
+against a healthy peer. The load-time session guards
+(HB-636) are completed across their remaining facets:
+loading, restoring and migrating stored session and
+identity material now rejects corrupt, truncated,
+wrong-length and wrongly-typed records with structured
+errors instead of trusting them into the engine, the
+migration converter rejects 32-byte keys it cannot
+represent, and group key-id and session-state mismatches
+found at load time classify cleanly instead of surfacing
+as decrypt failures later.
+
+Identity reseed is redesigned around the race proven
+after 3.0.9 shipped: a reseed sweep and an in-flight peer
+decrypt or encrypt no longer run on uncoordinated chains,
+so a save landing after the sweep can no longer resurrect
+a session the sweep just removed and trap the peer in
+Bad MAC failures; the same coordination covers the
+related pairing, socket and session facets in this
+queue, including the finish and restore paths that could
+previously overwrite fresher state with a stale snapshot.
+
+On the message path, caller-input errors raised before
+any frame is built — malformed content, wrongly-typed
+identity input, a group send without members, and an
+invalid message secret or bundle — are now uniformly
+excluded from dead-letter recording, so a caller's own
+mistake is reported as the structured error it is and
+never masquerades as a delivery failure; the remaining
+message-service facets in this queue tighten retry,
+duplicate, relay and receipt handling on the same
+principle of classifying a failure where it actually
+happens.
+
+The client, pairing and socket layer gains its share of
+the boundary validation work (HB-933 to HB-942 and their
+neighbours): values arriving from the wire, from stored
+state and from host callbacks are checked for shape,
+finiteness and range at the boundary they cross, the
+host-callback hardening in the kernel services
+(HB-676) is extended so a throwing, missing or
+wrongly-typed host port can no longer escape as a raw
+error, corrupt a teardown, or leave a promise orphaned,
+and session, pairing and socket state transitions refuse
+stale or out-of-order completions instead of overwriting
+live state.
+
+Media upload and download are refreshed across their
+remaining facets: resume, retry, host selection and
+size and type checks follow the serving host and the
+bytes actually received, stale upload state is not
+reused after a refresh, and malformed media metadata
+is rejected with structured errors instead of being
+coerced into plausible-looking values.
+
+Groups, chats, business, contacts and privacy close
+the queue: group and chat metadata writes are guarded
+against stale in-flight results resurrecting invalidated
+entries, contact and privacy service calls validate
+their identifiers (including the HB-934 and HB-935
+jid guards) before any query is built, business calls
+validate their inputs at the same boundary, and the
+remaining kernel and miscellaneous services receive
+the same treatment — guarded dereferences, bounded
+collections, sanitised numeric configuration and
+structured errors throughout, each fix carrying a
+regression test that fails without it.
 
 ## What's new in 3.0.9
 

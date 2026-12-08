@@ -103,7 +103,7 @@ test('HB-565: w:gp2 add notification emits group-participants.update and is acke
 	port.emitNode('notification', gp2('F301-add', [node('add', {}, [node('participant', { jid: ADDED })])]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add' } }
+		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } }
 	])
 	const acks = acksOf(port)
 	assert.equal(acks.length, 1)
@@ -115,7 +115,7 @@ test('HB-565: w:gp2 subject notification emits groups.update', async () => {
 	const { port, events } = makeService()
 	port.emitNode('notification', gp2('F301-subject', [node('subject', { subject: 'Nama Grup Baru' })]))
 	await flush()
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru' }] } }])
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru', author: ACTOR }] } }])
 	assert.equal(acksOf(port).length, 1)
 })
 
@@ -127,8 +127,8 @@ test('HB-551: announcement / not_announcement emit groups.update with announce',
 	port.emitNode('notification', gp2('F301-ann-off', [node('not_announcement', {})]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: true }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: false }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: true, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: false, author: ACTOR }] } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })
@@ -139,8 +139,8 @@ test('HB-551: locked / unlocked emit groups.update with restrict', async () => {
 	port.emitNode('notification', gp2('F301-lock-off', [node('unlocked', {})]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: true }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: false }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: true, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: false, author: ACTOR }] } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })
@@ -151,8 +151,8 @@ test('HB-551: ephemeral / not_ephemeral emit groups.update with ephemeralDuratio
 	port.emitNode('notification', gp2('F301-eph-off', [node('not_ephemeral', {})]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 604800 }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 0 }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 604800, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 0, author: ACTOR }] } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })
@@ -163,8 +163,8 @@ test('HB-551: member_add_mode emits groups.update with memberAddMode', async () 
 	port.emitNode('notification', gp2('F301-mam-admin', [node('member_add_mode', {}, 'admin_add')]))
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'all_member' }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'admin' }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'all_member', author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'admin', author: ACTOR }] } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })
@@ -181,8 +181,8 @@ test('HB-551: membership_approval_mode emits groups.update with joinApprovalMode
 	)
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: true }] } },
-		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: false }] } }
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: true, author: ACTOR }] } },
+		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: false, author: ACTOR }] } }
 	])
 	assert.equal(acksOf(port).length, 2)
 })

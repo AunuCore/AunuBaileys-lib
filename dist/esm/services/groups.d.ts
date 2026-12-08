@@ -47,7 +47,14 @@ export interface GroupMetadata {
     description?: string;
     descriptionId?: string;
     joinApprovalMode: boolean;
-    memberAddMode: 'admin' | 'all_member';
+    /**
+     * HB-914: omitted when the group node carries a member_add_mode
+     * text that is not one of the two recorded values — surfacing
+     * the restrictive default for a text the server never recorded
+     * would fabricate the setting. An ABSENT child keeps the
+     * restrictive 'admin' default.
+     */
+    memberAddMode?: 'admin' | 'all_member';
     isCommunity: boolean;
     linkedParent?: string;
     /** Recorded group encryption keys (D-1722-A), when the group node carries them. */
@@ -88,14 +95,48 @@ export declare class GroupsService implements DomainService {
      * cache itself — evicting an entry drops its sequence too.
      */
     private readonly metadataCacheSeq;
+    /** HB-631 add. 1: set by dispose(), cleared by start() — cache writes are refused while disposed, so an in-flight create resolving after dispose() cannot resurrect a cache entry the dispose cleared. */
+    private disposedFlag;
     /** HB-912: unsubscribe handle for the groups.update merge listener. */
-    private readonly unsubscribeGroupsUpdate;
+    private unsubscribeGroupsUpdate;
     /** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
-    private readonly unsubscribeGroupParticipantsUpdate;
+    private unsubscribeGroupParticipantsUpdate;
     private readonly metadataCacheSize;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: GroupsServiceOptions);
+    /**
+     * HB-912 / HB-912 add. 1: the cache-coherence subscriptions —
+     * inbound group notifications change the group's state on the
+     * server while the cached metadata keeps serving the
+     * pre-notification values, so groups.update payloads merge into
+     * the cached entry (see mergeGroupUpdate) and a
+     * group-participants.update drops the entry (the roster is only
+     * ever read from a full fetch; a partial participant list must
+     * never overwrite the full roster).
+     *
+     * HB-918: the subscriptions are installed by this idempotent
+     * helper, called from the constructor AND from start(). They
+     * used to live only in the constructor while dispose() removed
+     * them and start() was a no-op, so one disposeAll -> startAll
+     * cycle killed the HB-912 coherence permanently and silently.
+     * Now dispose() clears the handles and the next start()
+     * re-installs them; a start() on a live service is a no-op.
+     */
+    private subscribeCacheListeners;
     start(): void;
     dispose(): void;
+    /**
+     * HB-795 add. 5: move a key's write sequence WITHOUT writing
+     * the cache, leaving a generation trace even for a key that
+     * was never cached. Deleting the sequence left no trace for
+     * such a key (a Map.delete of an absent key is a no-op), so
+     * the bulk guard in fetchAllParticipating compared undefined
+     * against undefined and let a stale bulk record land after a
+     * newer invalidation or merge. Tombstone entries for
+     * never-cached keys are bounded: once the sequence map grows
+     * past the tombstone cap, the oldest entries for keys the
+     * cache does not hold are pruned (invariant A).
+     */
+    private bumpCacheSeq;
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
     invalidateGroupMetadata(jid?: string): void;
     private cacheMetadata;
@@ -126,6 +167,16 @@ export declare class GroupsService implements DomainService {
     participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]>;
     inviteCode(jid: string): Promise<string>;
     revokeInviteCode(jid: string): Promise<string>;
+    /**
+     * HB-939: the invite code rides as a stanza attribute — a
+     * non-string code used to be dropped by the encoder in
+     * silence, so the invite departed with no code at all and the
+     * caller learned about it only as a server error or timeout.
+     * Refuse a non-string or empty code at the boundary of every
+     * invite method, before any query is sent (the HB-765 guard
+     * shape, mirroring the HB-849 choke-point discipline).
+     */
+    private assertInviteCode;
     acceptInvite(code: string): Promise<string>;
     acceptInviteWithStatus(code: string): Promise<{
         status: 'joined' | 'pending';
