@@ -114,6 +114,14 @@ export interface ClientOptions {
     /** Signal provider override. A host-supplied provider must be seeded from the same credentials the client loads (identity + registrationId), or its pre-key bundles will diverge from the identity the ClientHello advertises (HB-733); the DEFAULT provider is seeded from the loaded creds by the client itself. */
     signalProvider?: SignalProvider;
     transportFactory?: (url: string) => Transport;
+    /**
+     * Extra WebSocket upgrade headers for the DEFAULT transport
+     * factory, merged over the wire default (the Origin header,
+     * HB-962): a host entry wins over the default of the same name.
+     * Ignored when a custom transportFactory is supplied — that
+     * factory owns its headers.
+     */
+    headers?: Record<string, string>;
     routingInfo?: Uint8Array;
     payloadOptions?: ClientPayloadOptions;
     /**

@@ -5129,3 +5129,30 @@ SESUDAH freeze 3.0.10 17:34 WIB — preseden HB-913 saat publish
 item: HB-695 add. 6, HB-943, HB-934 add. 1, HB-878 add. 4,
 HB-944, HB-945, HB-609 add. 39, HB-946, HB-947, HB-948
 (semua LOW). Tidak satu pun masuk 3.0.10.
+
+## Fix sesi utama 2026-12-09 — HB-962 (mengantre ke 3.0.11, order Aunu via laporan live Tenka)
+
+- **HB-962 (HIGH, difile sesi ini):** factory transport bawaan client
+  membangun `WsTransport` TANPA header `Origin`; gateway WA Web
+  menolak upgrade WebSocket tanpa header itu sebelum jabat tangan
+  Noise — tidak ada koneksi live yang bisa dibangun lewat factory
+  bawaan. Terungkap oleh percobaan live pertama v3 (Tenka di 3.0.10,
+  sesi hasil migrasi, 9 Des 2026): loop putus instan ~100×, tidak
+  pernah `open`; diagnosis adapter + probe parent (server penegak
+  Origin: factory bawaan ditolak di upgrade, factory ber-header
+  lolos dan flight pertama mengalir) mengisolasi mekanisme penuh di
+  lapisan upgrade. Migrasi/payload/kripto terbukti sehat.
+- **Fix:** factory bawaan meneruskan
+  `headers: { Origin: 'https://web.whatsapp.com' }` ke `WsTransport`;
+  knob resmi `headers` di `ClientOptions` di-merge di atas bawaan
+  wire (entri host menang). Fakta wire dicatat di
+  `spec/protocol-strings-audit.md`.
+- **Tes regresi:** `test/fix311-origin.test.mjs` (3 tes: factory
+  bawaan lolos upgrade penegak Origin + flight pertama `WA\x06\x03`;
+  header host ikut terkirim; override Origin host menang) — 3/3 lulus.
+  Suite penuh: 2446 tes, 2445 lulus, 1 gagal = flake timing HB-542
+  yang dikenal (lulus standalone 1/1). Typecheck basis tetap tepat
+  7 error lama.
+- Status: FIXED in-tree, terbit bersama 3.0.11. Retry live terawasi
+  (adapter Tenka sudah punya workaround factory sendiri) menunggu
+  keputusan Aunu; bot tetap di 2.9.0.

@@ -54,6 +54,14 @@ import type { FetchLatestVersion } from '../services/version-store.js'
 import { composeClientPayload, type ClientPayloadOptions, type RegistrationMaterial } from './payload.js'
 import { BUNDLED_WA_VERSION, createConnectVersionResolver, type ConnectVersionResolver } from './wa-version.js'
 
+/**
+ * The Origin header value the gateway requires on the WebSocket
+ * upgrade (HB-962), recorded as a wire fact in
+ * spec/protocol-strings-audit.md: an upgrade without this header is
+ * refused before the Noise handshake, so no connection can ever start.
+ */
+const DEFAULT_WS_ORIGIN = 'https://web.whatsapp.com'
+
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed'
 
 export type ClientEventMap = {
@@ -220,6 +228,14 @@ export interface ClientOptions {
 	/** Signal provider override. A host-supplied provider must be seeded from the same credentials the client loads (identity + registrationId), or its pre-key bundles will diverge from the identity the ClientHello advertises (HB-733); the DEFAULT provider is seeded from the loaded creds by the client itself. */
 	signalProvider?: SignalProvider
 	transportFactory?: (url: string) => Transport
+	/**
+	 * Extra WebSocket upgrade headers for the DEFAULT transport
+	 * factory, merged over the wire default (the Origin header,
+	 * HB-962): a host entry wins over the default of the same name.
+	 * Ignored when a custom transportFactory is supplied — that
+	 * factory owns its headers.
+	 */
+	headers?: Record<string, string>
 	routingInfo?: Uint8Array
 	payloadOptions?: ClientPayloadOptions
 	/**
@@ -730,6 +746,12 @@ class ClientFacade implements Client, SessionPort {
 			((url) =>
 				new WsTransport({
 					url,
+					// The gateway refuses the WebSocket upgrade unless the
+					// Origin header names the web client origin (HB-962):
+					// without it the connection dies before the Noise
+					// handshake and no login can ever start. Host headers
+					// merge over this wire default.
+					headers: { Origin: DEFAULT_WS_ORIGIN, ...(options.headers ?? {}) },
 					keepAliveMs: this.keepAliveIntervalMs,
 					...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
 					// The host's partial-frame deadline must reach BOTH

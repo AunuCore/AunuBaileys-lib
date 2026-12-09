@@ -146,5 +146,5 @@
   },
   "type": "module",
   "types": "./dist/esm/index.d.ts",
-  "version": "3.0.10"
+  "version": "3.0.11"
 }

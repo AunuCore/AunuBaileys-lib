@@ -30,6 +30,13 @@ import { BoundedMap } from '../store/bounded-map.js';
 import { composeClientPayload } from './payload.js';
 import { BUNDLED_WA_VERSION, createConnectVersionResolver } from './wa-version.js';
 /**
+ * The Origin header value the gateway requires on the WebSocket
+ * upgrade (HB-962), recorded as a wire fact in
+ * spec/protocol-strings-audit.md: an upgrade without this header is
+ * refused before the Noise handshake, so no connection can ever start.
+ */
+const DEFAULT_WS_ORIGIN = 'https://web.whatsapp.com';
+/**
  * Route credentials that came out of a store through the single
  * normalization point (invariant B), exactly like initialCreds and
  * fresh material. A store is host code: its output may be a hand-built
@@ -409,6 +416,12 @@ class ClientFacade {
             options.transportFactory ??
                 ((url) => new WsTransport({
                     url,
+                    // The gateway refuses the WebSocket upgrade unless the
+                    // Origin header names the web client origin (HB-962):
+                    // without it the connection dies before the Noise
+                    // handshake and no login can ever start. Host headers
+                    // merge over this wire default.
+                    headers: { Origin: DEFAULT_WS_ORIGIN, ...(options.headers ?? {}) },
                     keepAliveMs: this.keepAliveIntervalMs,
                     ...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
                     // The host's partial-frame deadline must reach BOTH
