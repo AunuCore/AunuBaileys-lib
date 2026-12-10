@@ -1,0 +1,129 @@
+// Session watchdog service.
+//
+// A session can look alive while being deaf: the transport is still
+// connected (and, when the host supplies a health probe, still
+// healthy) yet no inbound traffic has arrived for a long time. That
+// state is indistinguishable from a genuinely quiet conversation at
+// the transport layer, so this service only REPORTS it — it emits a
+// 'session.watchdog' event on the service bus and leaves every
+// recovery decision (reconnect, resync, nothing) to the host. It
+// never reconnects, never sends, and never ends anything itself:
+// acting on a false deaf report would tear down a healthy session,
+// which is strictly worse than reporting a real one late.
+//
+// False-deaf avoidance drives the guards below:
+//   - a disconnected or unhealthy session is never reported deaf —
+//     its silence already has an owner (the reconnect path);
+//   - a probe that throws is treated as "not usable", never as
+//     evidence either way, so a broken probe cannot manufacture a
+//     report;
+//   - numeric options are sanitised at the boundary — a NaN quiet
+//     threshold must never fire a false report and a NaN interval
+//     must never spin a timer;
+//   - one episode reports once. The episode re-arms only when real
+//     inbound traffic arrives (markInbound), which also closes a
+//     fired episode with a single 'recovered' report.
+import { KernelError } from '../kernel/errors.js';
+export const DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = 10 * 60 * 1000;
+export const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000;
+/** A usable duration is a finite positive number; anything else falls back, per the header. */
+const sanitisePositiveMs = (value, fallback) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+const probeOrFalse = (probe) => {
+    try {
+        return probe();
+    }
+    catch {
+        // A throwing probe proves nothing about the session; treating
+        // it as "not usable" suppresses the report instead of firing
+        // one on no evidence.
+        return false;
+    }
+};
+export class SessionWatchdogService {
+    name = 'session-watchdog';
+    bus;
+    quietAfterMs;
+    checkIntervalMs;
+    isConnected;
+    isHealthy;
+    nowFn;
+    lastInboundAt;
+    firedForEpisode = false;
+    timer;
+    constructor(options) {
+        const bus = options?.bus;
+        if (typeof bus !== 'object' || bus === null || typeof bus.emit !== 'function') {
+            throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {});
+        }
+        this.bus = bus;
+        this.quietAfterMs = sanitisePositiveMs(options.quietAfterMs, DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS);
+        this.checkIntervalMs = sanitisePositiveMs(options.checkIntervalMs, DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS);
+        this.isConnected = typeof options.isConnected === 'function' ? options.isConnected : () => true;
+        this.isHealthy = typeof options.isHealthy === 'function' ? options.isHealthy : () => true;
+        this.nowFn = typeof options.now === 'function' ? options.now : Date.now;
+        // The episode clock starts at construction: a session that has
+        // never carried traffic is quiet from the moment the watchdog
+        // begins watching it, not from some earlier epoch.
+        this.lastInboundAt = this.safeNow();
+    }
+    start() {
+        if (this.timer !== undefined) {
+            return;
+        }
+        this.timer = setInterval(() => {
+            this.checkNow();
+        }, this.checkIntervalMs);
+        // The watchdog must never keep a host process alive by itself.
+        const timer = this.timer;
+        if (typeof timer.unref === 'function') {
+            ;
+            timer.unref.call(this.timer);
+        }
+    }
+    dispose() {
+        if (this.timer !== undefined) {
+            clearInterval(this.timer);
+            this.timer = undefined;
+        }
+    }
+    /** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
+    markInbound() {
+        this.lastInboundAt = this.safeNow();
+        if (this.firedForEpisode) {
+            this.firedForEpisode = false;
+            this.bus.emit('session.watchdog', { state: 'recovered' });
+        }
+    }
+    /** One synchronous check; returns true exactly when it emitted a deaf report. */
+    checkNow() {
+        if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
+            return false;
+        }
+        const quietForMs = this.safeNow() - this.lastInboundAt;
+        if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.firedForEpisode) {
+            return false;
+        }
+        this.firedForEpisode = true;
+        this.bus.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
+        return true;
+    }
+    getState() {
+        return {
+            lastInboundAt: this.lastInboundAt,
+            quietForMs: this.safeNow() - this.lastInboundAt,
+            running: this.timer !== undefined,
+            firedForEpisode: this.firedForEpisode
+        };
+    }
+    safeNow() {
+        let value;
+        try {
+            value = this.nowFn();
+        }
+        catch {
+            return Date.now();
+        }
+        return Number.isFinite(value) ? value : Date.now();
+    }
+}
+//# sourceMappingURL=session-watchdog.js.map

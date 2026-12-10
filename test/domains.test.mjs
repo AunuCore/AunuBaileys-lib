@@ -885,7 +885,6 @@ test('anti-tele: disabled guard does nothing; video offers are rejected when rej
 test('unsupported: one method per family throws service/unsupported', async () => {
 	const services = createUnsupportedServices()
 	const calls = [
-		() => services.communities.communityMetadata('1@g.us'),
 		() => services.graphql.listEvents(),
 		() => services.interop.sendInteropMessage(),
 		() => services.managedAccount.managedAccountQuery(),

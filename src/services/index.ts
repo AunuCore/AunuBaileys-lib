@@ -107,7 +107,6 @@ export {
 	type CallStatus
 } from './calls.js'
 export {
-	createCommunityUnsupported,
 	createGraphQlUnsupported,
 	createInteropUnsupported,
 	createManagedAccountUnsupported,
@@ -115,6 +114,26 @@ export {
 	createUnsupportedServices,
 	type UnsupportedServices
 } from './unsupported.js'
+export {
+	CommunitiesService,
+	parseCommunityNode,
+	type CommunityInviteKeyInput,
+	type CommunityInviteMessageInput,
+	type CommunityJoinApprovalState,
+	type CommunityLinkedGroup,
+	type CommunityLinkedGroupsResult,
+	type CommunityMemberAddMode,
+	type CommunityMetadata,
+	type CommunityRequestAction,
+	type CommunitySetting
+} from './communities.js'
+export {
+	DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS,
+	DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS,
+	SessionWatchdogService,
+	type SessionWatchdogOptions,
+	type SessionWatchdogState
+} from './session-watchdog.js'
 export {
 	INTEROP_DEFAULT_SERVER,
 	createInteropHelpers,

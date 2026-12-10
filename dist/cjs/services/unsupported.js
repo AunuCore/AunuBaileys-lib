@@ -11,17 +11,18 @@
 //   INTEROP_JID string form (spec/wire-codec.md section 9.4) and live
 //   in src/services/interop.ts; mexTransport.executeMexQuery is the
 //   generic form of the Mex shape recorded in src/services/iq.ts
-//   (IqClient.queryMex) and lives in src/services/mex-transport.ts.
+//   (IqClient.queryMex) and lives in src/services/mex-transport.ts;
+//   the communities family (23) graduated to a real service in
+//   src/services/communities.ts once the w:g2 community stanza shapes
+//   (query/create/link/sub_groups and the rest) were established from
+//   dissected wire facts.
 // - Nothing was classified "implementable but blocked on another
 //   service file": every remaining method lacks recorded facts, so
 //   there is nothing a different file owner could implement either.
-// - Remaining here (103 methods), each throwing a KernelError with
+// - Remaining here (80 methods), each throwing a KernelError with
 //   code 'service/unsupported' and a per-family reason (with
 //   per-method overrides where the family reason is not specific
 //   enough):
-//   - communities (23): no community stanza shape is recorded; the
-//     w:g2 shapes in groups.ts are recorded for groups only and are
-//     not assumed to transfer to community/linked-parent operations.
 //   - graphql (17): no GraphQL/Mex query id, variables shape or data
 //     path for any of these operations is recorded.
 //   - interop (23 of the original 25): no Mex query id or payload
@@ -42,7 +43,7 @@
 // These are explicit errors at call time — not silent stubs that
 // pretend to work.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createUnsupportedServices = exports.createRegistrationUnsupported = exports.createManagedAccountUnsupported = exports.createInteropUnsupported = exports.createGraphQlUnsupported = exports.createCommunityUnsupported = void 0;
+exports.createUnsupportedServices = exports.createRegistrationUnsupported = exports.createManagedAccountUnsupported = exports.createInteropUnsupported = exports.createGraphQlUnsupported = void 0;
 const iq_js_1 = require("./iq.js");
 const makeFamily = (family, reason, names, reasonOverrides) => {
     const out = {};
@@ -54,31 +55,6 @@ const makeFamily = (family, reason, names, reasonOverrides) => {
     }
     return out;
 };
-const COMMUNITY_METHODS = [
-    'communityMetadata',
-    'communityCreate',
-    'communityCreateGroup',
-    'communityLinkGroup',
-    'communityUnlinkGroup',
-    'communityFetchLinkedGroups',
-    'communityFetchAllParticipating',
-    'communityParticipantsUpdate',
-    'communityAcceptInvite',
-    'communityAcceptInviteV4',
-    'communityGetInviteInfo',
-    'communityInviteCode',
-    'communityRevokeInvite',
-    'communityRevokeInviteV4',
-    'communityLeave',
-    'communitySettingUpdate',
-    'communityToggleEphemeral',
-    'communityUpdateSubject',
-    'communityUpdateDescription',
-    'communityRequestParticipantsList',
-    'communityRequestParticipantsUpdate',
-    'communityJoinApprovalMode',
-    'communityMemberAddMode'
-];
 const GRAPHQL_METHODS = [
     'genAiImagineGenerate',
     'imagineEdit',
@@ -172,10 +148,6 @@ const REGISTRATION_METHODS = [
 const PAYMENTS_PASSKEY_REASON = 'payment passkey operations require a platform credential ceremony and recorded Mex query ids; this session layer has neither';
 const ACCOUNT_PASSKEY_REASON = 'account passkey operations require a platform credential ceremony handled by the pairing layer, and no challenge/verify payload shape is recorded';
 const WWW_REASON = 'the www nonce/token exchange is a web HTTP surface outside this session layer, and its request/response shapes are not recorded';
-const createCommunityUnsupported = () => {
-    return makeFamily('communities', 'no community stanza shape (namespace, child tags, response layout) is recorded in the available protocol facts; the recorded w:g2 shapes belong to the group surface only', COMMUNITY_METHODS);
-};
-exports.createCommunityUnsupported = createCommunityUnsupported;
 const createGraphQlUnsupported = () => {
     return makeFamily('graphql', 'no GraphQL/Mex query id, variables shape or data path for this operation is recorded in the available protocol facts', GRAPHQL_METHODS);
 };
@@ -227,7 +199,6 @@ exports.createRegistrationUnsupported = createRegistrationUnsupported;
 /** Build every out-of-scope family in one object. */
 const createUnsupportedServices = () => {
     return {
-        communities: (0, exports.createCommunityUnsupported)(),
         graphql: (0, exports.createGraphQlUnsupported)(),
         interop: (0, exports.createInteropUnsupported)(),
         managedAccount: (0, exports.createManagedAccountUnsupported)(),

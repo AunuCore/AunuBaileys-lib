@@ -10,17 +10,18 @@
 //   INTEROP_JID string form (spec/wire-codec.md section 9.4) and live
 //   in src/services/interop.ts; mexTransport.executeMexQuery is the
 //   generic form of the Mex shape recorded in src/services/iq.ts
-//   (IqClient.queryMex) and lives in src/services/mex-transport.ts.
+//   (IqClient.queryMex) and lives in src/services/mex-transport.ts;
+//   the communities family (23) graduated to a real service in
+//   src/services/communities.ts once the w:g2 community stanza shapes
+//   (query/create/link/sub_groups and the rest) were established from
+//   dissected wire facts.
 // - Nothing was classified "implementable but blocked on another
 //   service file": every remaining method lacks recorded facts, so
 //   there is nothing a different file owner could implement either.
-// - Remaining here (103 methods), each throwing a KernelError with
+// - Remaining here (80 methods), each throwing a KernelError with
 //   code 'service/unsupported' and a per-family reason (with
 //   per-method overrides where the family reason is not specific
 //   enough):
-//   - communities (23): no community stanza shape is recorded; the
-//     w:g2 shapes in groups.ts are recorded for groups only and are
-//     not assumed to transfer to community/linked-parent operations.
 //   - graphql (17): no GraphQL/Mex query id, variables shape or data
 //     path for any of these operations is recorded.
 //   - interop (23 of the original 25): no Mex query id or payload
@@ -63,32 +64,6 @@ const makeFamily = <Names extends readonly string[]>(
 
 	return out as UnsupportedFamily<Names>
 }
-
-const COMMUNITY_METHODS = [
-	'communityMetadata',
-	'communityCreate',
-	'communityCreateGroup',
-	'communityLinkGroup',
-	'communityUnlinkGroup',
-	'communityFetchLinkedGroups',
-	'communityFetchAllParticipating',
-	'communityParticipantsUpdate',
-	'communityAcceptInvite',
-	'communityAcceptInviteV4',
-	'communityGetInviteInfo',
-	'communityInviteCode',
-	'communityRevokeInvite',
-	'communityRevokeInviteV4',
-	'communityLeave',
-	'communitySettingUpdate',
-	'communityToggleEphemeral',
-	'communityUpdateSubject',
-	'communityUpdateDescription',
-	'communityRequestParticipantsList',
-	'communityRequestParticipantsUpdate',
-	'communityJoinApprovalMode',
-	'communityMemberAddMode'
-] as const
 
 const GRAPHQL_METHODS = [
 	'genAiImagineGenerate',
@@ -193,14 +168,6 @@ const ACCOUNT_PASSKEY_REASON =
 const WWW_REASON =
 	'the www nonce/token exchange is a web HTTP surface outside this session layer, and its request/response shapes are not recorded'
 
-export const createCommunityUnsupported = (): UnsupportedFamily<typeof COMMUNITY_METHODS> => {
-	return makeFamily(
-		'communities',
-		'no community stanza shape (namespace, child tags, response layout) is recorded in the available protocol facts; the recorded w:g2 shapes belong to the group surface only',
-		COMMUNITY_METHODS
-	)
-}
-
 export const createGraphQlUnsupported = (): UnsupportedFamily<typeof GRAPHQL_METHODS> => {
 	return makeFamily(
 		'graphql',
@@ -274,7 +241,6 @@ export const createRegistrationUnsupported = (): UnsupportedFamily<typeof REGIST
 }
 
 export interface UnsupportedServices {
-	communities: UnsupportedFamily<typeof COMMUNITY_METHODS>
 	graphql: UnsupportedFamily<typeof GRAPHQL_METHODS>
 	interop: UnsupportedFamily<typeof INTEROP_METHODS>
 	managedAccount: UnsupportedFamily<typeof MANAGED_ACCOUNT_METHODS>
@@ -284,7 +250,6 @@ export interface UnsupportedServices {
 /** Build every out-of-scope family in one object. */
 export const createUnsupportedServices = (): UnsupportedServices => {
 	return {
-		communities: createCommunityUnsupported(),
 		graphql: createGraphQlUnsupported(),
 		interop: createInteropUnsupported(),
 		managedAccount: createManagedAccountUnsupported(),

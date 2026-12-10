@@ -40,6 +40,7 @@ import { classifyAddress } from '../identity/identity.js';
 import { KernelError, SessionError, SignalError, TransportError } from '../kernel/errors.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { assertAddressable, buildOutgoing, kindStampsMessageSecret, MentionReconciler } from './content.js';
+import { isInteropJid } from './interop.js';
 import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js';
 import { parseMsmsgBotMessage } from './meta-ai.js';
 import { buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
@@ -2548,7 +2549,8 @@ export class MessagesService {
                     from: sender,
                     fromMe: false,
                     content: parsed.content,
-                    timestamp: Number.isFinite(tAttr) && tAttr > 0 ? Math.trunc(tAttr) * 1000 : this.safeNow()
+                    timestamp: Number.isFinite(tAttr) && tAttr > 0 ? Math.trunc(tAttr) * 1000 : this.safeNow(),
+                    ...(parsed.secureMetaServiceLabel ? { secureMetaServiceLabel: true } : {})
                 };
                 try {
                     this.store.upsert(chatId, stored);
@@ -2565,6 +2567,7 @@ export class MessagesService {
                     this.dedupSet(key);
                 }
                 this.bus.emit('messages.upsert', { message: stored });
+                this.announceInteropMessages([stored]);
                 return;
             }
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
@@ -3152,7 +3155,8 @@ export class MessagesService {
             ...(parsed.messageSecret !== undefined ? { messageSecret: new Uint8Array(parsed.messageSecret) } : {}),
             ...(parsed.viewOnce !== undefined ? { viewOnce: parsed.viewOnce } : {}),
             ...(parsed.aiLabel !== undefined ? { aiLabel: parsed.aiLabel } : {}),
-            ...(parsed.ephemeral !== undefined ? { ephemeral: parsed.ephemeral } : {})
+            ...(parsed.ephemeral !== undefined ? { ephemeral: parsed.ephemeral } : {}),
+            ...(parsed.secureMetaServiceLabel ? { secureMetaServiceLabel: true } : {})
         };
         try {
             this.store.upsert(commitChatId, stored);
@@ -3207,6 +3211,7 @@ export class MessagesService {
             this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
         }
         this.bus.emit('messages.upsert', { message: stored });
+        this.announceInteropMessages([stored]);
         // A bot msmsg payload riding beside the ciphertext (HB-580)
         // is decrypted and announced only now — after dedup, commit
         // and receipt — so a redelivery that dedup catches never
@@ -3550,6 +3555,28 @@ export class MessagesService {
         catch (err) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
             return 'failed';
+        }
+    }
+    /**
+     * Interop recognition: a committed inbound message whose sender
+     * or chat is an interop JID is re-emitted on the service bus as
+     * an 'interop' event, so hosts can route that traffic without
+     * sniffing JIDs themselves. Recognition is best-effort — it runs
+     * after the commit and must never break message handling.
+     */
+    announceInteropMessages(committed) {
+        try {
+            const hits = committed.filter((message) => isInteropJid(message.from) || isInteropJid(message.chatId));
+            if (hits.length === 0) {
+                return;
+            }
+            this.serviceBus().emit('interop', {
+                type: 'message',
+                payload: hits.length === 1 ? hits[0] : hits
+            });
+        }
+        catch {
+            // Recognition failure is not a message-handling failure.
         }
     }
     /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */

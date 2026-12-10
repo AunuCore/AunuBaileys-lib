@@ -26,12 +26,16 @@ export interface StoredMessage {
     /** The message travelled inside the ephemeral (disappearing-message) wrapper (HB-697); preserved so a retry re-send rebuilds the same wrapper. */
     ephemeral?: boolean;
     /**
-     * Send-side only: the secure-meta label is a stanza-level <biz>
-     * decision, not a proto field, so the parser never recovers it
-     * from a received message — an inbound commit leaves this absent
-     * and a retry of a received message cannot restore the label.
-     * The outbound commit records the caller's option, and the retry
-     * re-send replays it so the <biz> companion node is rebuilt.
+     * The secure-meta label is a stanza-level <biz> decision, not a
+     * proto field. The outbound commit records the caller's option;
+     * the inbound commit restores it from the parser, which recovers
+     * it by inference — the label's only proto trace is the
+     * messageSecret stamp it forces, so a stamped secret on a kind
+     * that does not stamp for its own reasons reads as labelled
+     * (kinds that stamp anyway — the biz-required kinds and the rich
+     * tag card — are never inferred). Either way the retry re-send
+     * replays the recorded label so the <biz> companion node is
+     * rebuilt.
      */
     secureMetaServiceLabel?: boolean;
     /** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
@@ -862,6 +866,14 @@ export declare class MessagesService implements DomainService {
      * form and, when the identity map links one, its LID form).
      */
     private decryptBotMsmsg;
+    /**
+     * Interop recognition: a committed inbound message whose sender
+     * or chat is an interop JID is re-emitted on the service bus as
+     * an 'interop' event, so hosts can route that traffic without
+     * sniffing JIDs themselves. Recognition is best-effort — it runs
+     * after the commit and must never break message handling.
+     */
+    private announceInteropMessages;
     /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */
     private announceBotMsmsg;
     /**

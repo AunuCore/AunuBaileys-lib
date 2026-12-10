@@ -1,0 +1,169 @@
+// Session watchdog service.
+//
+// A session can look alive while being deaf: the transport is still
+// connected (and, when the host supplies a health probe, still
+// healthy) yet no inbound traffic has arrived for a long time. That
+// state is indistinguishable from a genuinely quiet conversation at
+// the transport layer, so this service only REPORTS it — it emits a
+// 'session.watchdog' event on the service bus and leaves every
+// recovery decision (reconnect, resync, nothing) to the host. It
+// never reconnects, never sends, and never ends anything itself:
+// acting on a false deaf report would tear down a healthy session,
+// which is strictly worse than reporting a real one late.
+//
+// False-deaf avoidance drives the guards below:
+//   - a disconnected or unhealthy session is never reported deaf —
+//     its silence already has an owner (the reconnect path);
+//   - a probe that throws is treated as "not usable", never as
+//     evidence either way, so a broken probe cannot manufacture a
+//     report;
+//   - numeric options are sanitised at the boundary — a NaN quiet
+//     threshold must never fire a false report and a NaN interval
+//     must never spin a timer;
+//   - one episode reports once. The episode re-arms only when real
+//     inbound traffic arrives (markInbound), which also closes a
+//     fired episode with a single 'recovered' report.
+
+import type { TypedBus } from '../bus/bus.js'
+import { KernelError } from '../kernel/errors.js'
+import type { ServiceEventMap } from './events-config.js'
+import type { DomainService } from './host.js'
+
+export interface SessionWatchdogOptions {
+	bus: TypedBus<ServiceEventMap>
+	/** Silence after which a connected, healthy session is reported deaf. Default: 10 minutes. */
+	quietAfterMs?: number
+	/** Interval between automatic checks while started. Default: 30 seconds. */
+	checkIntervalMs?: number
+	/** Host probe: is the transport currently connected? Default: always true. */
+	isConnected?: () => boolean
+	/** Host probe: is the session currently healthy? Default: always true. */
+	isHealthy?: () => boolean
+	/** Clock, injectable for tests. Default: Date.now. */
+	now?: () => number
+}
+
+export interface SessionWatchdogState {
+	lastInboundAt: number
+	quietForMs: number
+	running: boolean
+	firedForEpisode: boolean
+}
+
+export const DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = 10 * 60 * 1000
+export const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000
+
+/** A usable duration is a finite positive number; anything else falls back, per the header. */
+const sanitisePositiveMs = (value: number | undefined, fallback: number): number =>
+	typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+
+const probeOrFalse = (probe: () => boolean): boolean => {
+	try {
+		return probe()
+	} catch {
+		// A throwing probe proves nothing about the session; treating
+		// it as "not usable" suppresses the report instead of firing
+		// one on no evidence.
+		return false
+	}
+}
+
+export class SessionWatchdogService implements DomainService {
+	readonly name = 'session-watchdog'
+
+	private readonly bus: TypedBus<ServiceEventMap>
+	private readonly quietAfterMs: number
+	private readonly checkIntervalMs: number
+	private readonly isConnected: () => boolean
+	private readonly isHealthy: () => boolean
+	private readonly nowFn: () => number
+
+	private lastInboundAt: number
+	private firedForEpisode = false
+	private timer: ReturnType<typeof setInterval> | undefined
+
+	constructor(options: SessionWatchdogOptions) {
+		const bus = (options as SessionWatchdogOptions | null | undefined)?.bus
+		if (typeof bus !== 'object' || bus === null || typeof (bus as TypedBus<ServiceEventMap>).emit !== 'function') {
+			throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {})
+		}
+
+		this.bus = bus
+		this.quietAfterMs = sanitisePositiveMs(options.quietAfterMs, DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS)
+		this.checkIntervalMs = sanitisePositiveMs(options.checkIntervalMs, DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS)
+		this.isConnected = typeof options.isConnected === 'function' ? options.isConnected : () => true
+		this.isHealthy = typeof options.isHealthy === 'function' ? options.isHealthy : () => true
+		this.nowFn = typeof options.now === 'function' ? options.now : Date.now
+		// The episode clock starts at construction: a session that has
+		// never carried traffic is quiet from the moment the watchdog
+		// begins watching it, not from some earlier epoch.
+		this.lastInboundAt = this.safeNow()
+	}
+
+	start(): void {
+		if (this.timer !== undefined) {
+			return
+		}
+
+		this.timer = setInterval(() => {
+			this.checkNow()
+		}, this.checkIntervalMs)
+		// The watchdog must never keep a host process alive by itself.
+		const timer = this.timer as { unref?: unknown }
+		if (typeof timer.unref === 'function') {
+			;(timer.unref as () => void).call(this.timer)
+		}
+	}
+
+	dispose(): void {
+		if (this.timer !== undefined) {
+			clearInterval(this.timer)
+			this.timer = undefined
+		}
+	}
+
+	/** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
+	markInbound(): void {
+		this.lastInboundAt = this.safeNow()
+		if (this.firedForEpisode) {
+			this.firedForEpisode = false
+			this.bus.emit('session.watchdog', { state: 'recovered' })
+		}
+	}
+
+	/** One synchronous check; returns true exactly when it emitted a deaf report. */
+	checkNow(): boolean {
+		if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
+			return false
+		}
+
+		const quietForMs = this.safeNow() - this.lastInboundAt
+		if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.firedForEpisode) {
+			return false
+		}
+
+		this.firedForEpisode = true
+		this.bus.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` })
+		return true
+	}
+
+	getState(): SessionWatchdogState {
+		return {
+			lastInboundAt: this.lastInboundAt,
+			quietForMs: this.safeNow() - this.lastInboundAt,
+			running: this.timer !== undefined,
+			firedForEpisode: this.firedForEpisode
+		}
+	}
+
+	private safeNow(): number {
+		let value: number
+		try {
+			value = this.nowFn()
+		} catch {
+			return Date.now()
+		}
+
+		return Number.isFinite(value) ? value : Date.now()
+	}
+}

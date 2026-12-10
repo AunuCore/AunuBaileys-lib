@@ -2903,6 +2903,17 @@ export const buildSenderKeyDistributionProto = (groupId: string, distribution: U
 export interface ParsedMessage {
 	content: ContentInput
 	messageSecret?: Uint8Array
+	/**
+	 * The secure-meta service label, recovered by inference: the label
+	 * is not a proto field, so on the wire its only proto trace is the
+	 * messageSecret stamp it forces. The parser therefore sets this
+	 * exactly when a stamp is present AND the content kind does not
+	 * stamp a secret for its own reasons (see parseMessageProto). The
+	 * one ambiguity is inherent: a caller-stamped secret on a plain
+	 * kind is indistinguishable from the label's stamp and also reads
+	 * as labelled.
+	 */
+	secureMetaServiceLabel?: boolean
 	viewOnce?: ViewOnceVersion
 	aiLabel?: boolean
 	forwarded?: boolean
@@ -3962,6 +3973,17 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	return fail('unknown-shape', 'message proto carries no content shape known to this layer')
 }
 
+/**
+ * Content kinds that stamp a messageSecret for their own reasons, so
+ * a stamp on them proves nothing about the secure-meta label. This
+ * mirrors `kindStampsMessageSecret` in content.ts with no label in
+ * play (the biz-required kinds plus the rich tag card); content.ts
+ * imports this module, so the predicate cannot be imported back
+ * without a cycle — content.ts stays the source of truth and this
+ * set must be kept in step with it.
+ */
+const SECRET_STAMPING_KINDS: ReadonlySet<string> = new Set(['interactive', 'a2ui', 'buttons', 'list', 'richTagCard'])
+
 export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage => {
 	checkDepth(depth)
 	if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
@@ -4018,6 +4040,23 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 			}
 
 			parsed.messageSecret = secret
+
+			// Secure-meta label inference (see the ParsedMessage field
+			// comment): a stamp on a kind that does not stamp for its
+			// own reasons can only have been forced by the label (or
+			// by a caller stamping a plain kind by hand — the recorded
+			// ambiguity). Biz-required kinds and the rich tag card
+			// stamp anyway, so they are never inferred as labelled.
+			let parsedKind: string | undefined
+			try {
+				parsedKind = contentKindOf(parsed.content)
+			} catch {
+				parsedKind = undefined
+			}
+
+			if (parsedKind !== undefined && !SECRET_STAMPING_KINDS.has(parsedKind)) {
+				parsed.secureMetaServiceLabel = true
+			}
 		}
 
 		const botMetadataBytes = fBytes(contextInfo, 7)

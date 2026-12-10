@@ -153,8 +153,10 @@ test('unsupported: implemented names are absent from the unsupported families', 
 	assert.equal('isInteropJid' in services.interop, false)
 	assert.equal('parseInteropJid' in services.interop, false)
 	assert.equal('mexTransport' in services, false)
+	// The communities family graduated to a real service
+	// (src/services/communities.ts) and must not appear here.
+	assert.equal('communities' in services, false)
 	assert.equal(Object.keys(services.interop).length, 23)
-	assert.equal(Object.keys(services.communities).length, 23)
 	assert.equal(Object.keys(services.graphql).length, 17)
 	assert.equal(Object.keys(services.managedAccount).length, 20)
 	assert.equal(Object.keys(services.registration).length, 20)
@@ -163,7 +165,6 @@ test('unsupported: implemented names are absent from the unsupported families', 
 test('unsupported: one sample per remaining family throws service/unsupported', async () => {
 	const services = createUnsupportedServices()
 	const calls = [
-		() => services.communities.communityCreateGroup(),
 		() => services.graphql.genAiImagineGenerate(),
 		() => services.interop.fetchIntegrators(),
 		() => services.managedAccount.managedAccountQuery(),

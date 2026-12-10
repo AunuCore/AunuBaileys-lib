@@ -496,6 +496,17 @@ export declare const buildSenderKeyDistributionProto: (groupId: string, distribu
 export interface ParsedMessage {
     content: ContentInput;
     messageSecret?: Uint8Array;
+    /**
+     * The secure-meta service label, recovered by inference: the label
+     * is not a proto field, so on the wire its only proto trace is the
+     * messageSecret stamp it forces. The parser therefore sets this
+     * exactly when a stamp is present AND the content kind does not
+     * stamp a secret for its own reasons (see parseMessageProto). The
+     * one ambiguity is inherent: a caller-stamped secret on a plain
+     * kind is indistinguishable from the label's stamp and also reads
+     * as labelled.
+     */
+    secureMetaServiceLabel?: boolean;
     viewOnce?: ViewOnceVersion;
     aiLabel?: boolean;
     forwarded?: boolean;

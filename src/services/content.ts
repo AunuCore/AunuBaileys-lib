@@ -186,6 +186,12 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 
 	if (options.secureMetaServiceLabel !== undefined) {
 		merged.secureMetaServiceLabel = options.secureMetaServiceLabel
+	} else if (parsed.secureMetaServiceLabel === true) {
+		// The label is not a proto field, but the parser recovers it by
+		// inference from the stamp it forced (see message-proto.ts): a
+		// relay of a labelled message rebuilds the <biz> requirement
+		// and the stamp instead of silently dropping the label.
+		merged.secureMetaServiceLabel = true
 	}
 
 	// Relay preserves the shape it was given: a relayed legacy buttons/list

@@ -1,0 +1,102 @@
+import type { TypedBus } from '../bus/bus.js';
+import type { SessionPort } from '../client/client.js';
+import type { BinaryNode } from '../kernel/codec/node.js';
+import type { ServiceEventMap } from './events-config.js';
+import { type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js';
+import type { DomainService } from './host.js';
+export interface CommunityMetadata {
+    id: string;
+    subject: string;
+    owner?: string;
+    creation?: number;
+    size: number;
+    participants: GroupParticipant[];
+    announce: boolean;
+    restrict: boolean;
+    joinApprovalMode: boolean;
+    isCommunity: boolean;
+    linkedParent?: string;
+    description?: string;
+    descriptionId?: string;
+    ephemeralDuration?: number;
+    /**
+     * Omitted when the community node carries a member_add_mode text
+     * that is not one of the two recorded values — surfacing the
+     * restrictive default for a text the server never recorded would
+     * fabricate the setting. An ABSENT child keeps the restrictive
+     * 'admin' default (mirrors the group parser).
+     */
+    memberAddMode?: 'admin' | 'all_member';
+    addressingMode?: string;
+}
+/** One linked sub-group entry of a community (the <sub_groups> listing shape). */
+export interface CommunityLinkedGroup {
+    id: string;
+    subject: string;
+    creation?: number;
+    owner?: string;
+    size?: number;
+}
+export interface CommunityLinkedGroupsResult {
+    communityJid: string;
+    isCommunity: boolean;
+    linkedGroups: CommunityLinkedGroup[];
+}
+/** Message-key-like handle of the invite message being accepted (only `chat` rides the stanza). */
+export interface CommunityInviteKeyInput {
+    chat: string;
+    id?: string;
+    fromMe?: boolean;
+    participant?: string;
+}
+export interface CommunityInviteMessageInput {
+    groupJid: string;
+    inviteCode: string;
+    inviteExpiration?: number;
+}
+export type CommunityRequestAction = 'approve' | 'reject';
+export type CommunitySetting = 'announcement' | 'not_announcement' | 'locked' | 'unlocked';
+export type CommunityMemberAddMode = 'admin_add' | 'all_member_add';
+export type CommunityJoinApprovalState = 'on' | 'off';
+/** Parse one <community> node into metadata; throws a structured error when malformed. */
+export declare const parseCommunityNode: (community: BinaryNode | undefined) => CommunityMetadata;
+export declare class CommunitiesService implements DomainService {
+    private readonly port;
+    private readonly bus?;
+    readonly name = "communities";
+    private readonly iq;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    start(): void;
+    dispose(): void;
+    private communityQuery;
+    communityMetadata(jid: string): Promise<CommunityMetadata>;
+    communityCreate(subject: string, body?: string): Promise<GroupMetadata | null>;
+    communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata | null>;
+    communityLinkGroup(groupJid: string, communityJid: string): Promise<void>;
+    communityUnlinkGroup(groupJid: string, communityJid: string): Promise<void>;
+    /**
+     * The group-metadata read the linked-groups flow needs first:
+     * the caller's jid may be a sub-group, and only its full group
+     * node names the linked parent community.
+     */
+    private fetchGroupMetadata;
+    communityFetchLinkedGroups(jid: string): Promise<CommunityLinkedGroupsResult>;
+    communityLeave(id: string): Promise<void>;
+    communityUpdateSubject(jid: string, subject: string): Promise<void>;
+    communityRequestParticipantsList(jid: string): Promise<Record<string, string>[]>;
+    communityRequestParticipantsUpdate(jid: string, participants: string[], action: CommunityRequestAction): Promise<ParticipantOutcome[]>;
+    communityParticipantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]>;
+    communityUpdateDescription(jid: string, description?: string): Promise<string>;
+    communityInviteCode(jid: string): Promise<string>;
+    communityRevokeInvite(jid: string): Promise<string>;
+    communityAcceptInvite(code: string): Promise<string>;
+    communityRevokeInviteV4(communityJid: string, invitedJid: string): Promise<true>;
+    communityAcceptInviteV4(key: CommunityInviteKeyInput, inviteMessage: CommunityInviteMessageInput): Promise<string>;
+    communityGetInviteInfo(code: string): Promise<CommunityMetadata>;
+    communityToggleEphemeral(jid: string, expiration: number): Promise<void>;
+    communitySettingUpdate(jid: string, setting: CommunitySetting): Promise<void>;
+    communityMemberAddMode(jid: string, mode: CommunityMemberAddMode): Promise<void>;
+    communityJoinApprovalMode(jid: string, mode: CommunityJoinApprovalState): Promise<void>;
+    communityFetchAllParticipating(): Promise<Record<string, CommunityMetadata>>;
+}
+//# sourceMappingURL=communities.d.ts.map

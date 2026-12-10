@@ -2959,6 +2959,16 @@ const parseCore = (fields, depth = 0) => {
     }
     return fail('unknown-shape', 'message proto carries no content shape known to this layer');
 };
+/**
+ * Content kinds that stamp a messageSecret for their own reasons, so
+ * a stamp on them proves nothing about the secure-meta label. This
+ * mirrors `kindStampsMessageSecret` in content.ts with no label in
+ * play (the biz-required kinds plus the rich tag card); content.ts
+ * imports this module, so the predicate cannot be imported back
+ * without a cycle — content.ts stays the source of truth and this
+ * set must be kept in step with it.
+ */
+const SECRET_STAMPING_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list', 'richTagCard']);
 export const parseMessageProto = (bytes, depth = 0) => {
     checkDepth(depth);
     if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
@@ -3009,6 +3019,22 @@ export const parseMessageProto = (bytes, depth = 0) => {
                 });
             }
             parsed.messageSecret = secret;
+            // Secure-meta label inference (see the ParsedMessage field
+            // comment): a stamp on a kind that does not stamp for its
+            // own reasons can only have been forced by the label (or
+            // by a caller stamping a plain kind by hand — the recorded
+            // ambiguity). Biz-required kinds and the rich tag card
+            // stamp anyway, so they are never inferred as labelled.
+            let parsedKind;
+            try {
+                parsedKind = contentKindOf(parsed.content);
+            }
+            catch {
+                parsedKind = undefined;
+            }
+            if (parsedKind !== undefined && !SECRET_STAMPING_KINDS.has(parsedKind)) {
+                parsed.secureMetaServiceLabel = true;
+            }
         }
         const botMetadataBytes = fBytes(contextInfo, 7);
         if (botMetadataBytes !== undefined) {

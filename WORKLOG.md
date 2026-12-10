@@ -5156,3 +5156,67 @@ HB-944, HB-945, HB-609 add. 39, HB-946, HB-947, HB-948
 - Status: FIXED in-tree, terbit bersama 3.0.11. Retry live terawasi
   (adapter Tenka sudah punya workaround factory sendiri) menunggu
   keputusan Aunu; bot tetap di 2.9.0.
+
+## Support-all sesi 2026-12-09 — order Aunu "hapus itu dan supportkan semua" (Limitations)
+
+Tiga permukaan utang docs ditutup sejauh fakta wire/donor bersih
+memungkinkan; sisanya tetap `service/unsupported` dengan alasan
+persis tercatat — tidak ada bentuk wire yang dikarang.
+
+- **Communities (23 metode) — IMPLEMENTED.** Service baru
+  `src/services/communities.ts` (`CommunitiesService` +
+  `parseCommunityNode`): metadata/create/create-group/link/unlink/
+  sub_groups/leave/subject/description/invite (code, revoke, accept,
+  V4)/participants/membership-requests/ephemeral/settings/member-add-
+  mode/join-approval/participating. Bentuk stanza `w:g2` dari diseksi
+  read-only dua donor farmed bersih (jalur utama + varian linked-
+  parent). Keluarga communities KELUAR dari `unsupported.ts`
+  (sisa unsupported: 80 metode) dan diekspor dari `services/index.ts`.
+  Tes: `test/support-all-communities.test.mjs` (22 tes).
+- **Session watchdog — IMPLEMENTED.** `SessionWatchdogService` baru
+  (`src/services/session-watchdog.ts`): watchdog sesi tuli produk
+  sendiri (semantik lokal, tanpa fakta wire) — hanya melaporkan via
+  bus `session.watchdog` {state:'deaf'|'recovered'}, tidak pernah
+  reconnect/mengirim. Opsi numerik disanitasi di batas (NaN tidak
+  boleh memicu laporan tuli palsu / timer spin).
+- **Event `interop` — IMPLEMENTED.** Pengenalan di
+  `MessagesService`: pesan masuk berkomitmen yang pengirim/chat-nya
+  JID interop di-emit ulang sebagai event bus `interop`
+  {type:'message', payload} di kedua jalur commit (signal +
+  plaintext), dibungkus defensif agar pengenalan tak pernah merusak
+  penanganan pesan.
+- **6 event "utang" ternyata SUDAH emit** (docs basi) dan kini
+  terbukti tes: `chats.upsert`, `contacts.update`,
+  `message-capping.update` (notifications), `messages.media-update`,
+  `messages.meta-ai` (messages) — `test/support-all-events.test.mjs`.
+  `messages.update`: emitter ADA (`processEncryptedEdit`) tetapi
+  parser proto belum mencatat field add-on edit terenkripsi-secret,
+  jadi belum ada stanza yang bisa memicunya — tercatat PARTIAL di
+  laporan, bukan didukung penuh.
+- **secureMetaServiceLabel inbound — IMPLEMENTED.**
+  `ParsedMessage.secureMetaServiceLabel` baru: parser memulihkannya
+  lewat inferensi tercatat (label bukan field proto; satu-satunya
+  jejak wire-nya adalah stempel messageSecret yang ia paksa; kind
+  yang menstempel secret demi alasannya sendiri — biz-required +
+  richTagCard — tidak pernah disimpulkan sebagai berlabel). Commit
+  inbound memulihkannya di kedua situs commit; `relayOutgoing`
+  meneruskannya bila opsi pemanggil tidak mengaturnya. Tes:
+  `test/support-all-label.test.mjs` (6 tes, termasuk rig A→B).
+- **BLOCKED (donor satu-satunya keluarga ini tercatat malware di
+  skip_always — tidak boleh di-port/didiseksi sebagai sumber
+  dukungan; tidak ada carrier bersih lain):** graphql 17, interop
+  Mex 23, managed-account 20, registration 20, privacy Mex 7 —
+  fakta hilang persis: Mex query id + bentuk variabel + data path
+  per operasi (graphql: doc id + surface token/HTTP; passkey:
+  seremoni kredensial platform).
+- **BLOCKED (bentuk wire tidak tercatat di mana pun):**
+  `messaging-history.set`/`.status` (tak ada pipeline history-sync;
+  spec hanya mencatat NAMA field), `labels.edit`/`labels.association`
+  (tak ada nomor field SyncActionValue label), `chats.lock` (tak ada
+  bentuk operasi kunci-chat tercatat).
+- Verifikasi: build bersih; suite penuh **2485 tes / 2484 lulus**,
+  satu-satunya gagal = flake timing HB-542 yang dikenal; typecheck
+  basis tetap tepat 7 error lama; `test:types` lulus. Laporan per
+  permukaan: `~/workspace/aunubaileys-tools/support-all-report.md`.
+  Docs Limitations TIDAK diubah sesi ini — penghapusan entri docs
+  menunggu keputusan parent sesudah verifikasi ini.
