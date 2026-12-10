@@ -147,6 +147,12 @@ export {
 	EXCLUDED_CONFIG_OPTIONS,
 	SERVICE_EVENT_NAMES,
 	type ClientConfigOptions,
+	type MessagingHistoryChat,
+	type MessagingHistoryContact,
+	type MessagingHistoryLidPnMapping,
+	type MessagingHistoryMessage,
+	type MessagingHistorySetPayload,
+	type MessagingHistoryStatusPayload,
 	type ServiceEventMap,
 	type ServiceEventName
 } from './events-config.js'
@@ -174,6 +180,7 @@ export {
 	type ForwardInput,
 	type ForwardedNewsletterInfo,
 	type GroupInviteInput,
+	type HistorySyncNotificationInput,
 	type ImageInput,
 	type InteractiveButtonInput,
 	type InteractiveInput,
@@ -196,6 +203,7 @@ export {
 	type RichTagCardSubmessage,
 	type ScheduledCallCreationInput,
 	type ScheduledCallEditInput,
+	type SecretEncryptedMessageInput,
 	type SenderKeyDistributionInput,
 	type StickerAudioInput,
 	type StickerInput,
@@ -208,8 +216,10 @@ export {
 	BIZ_REQUIRED_KINDS,
 	assertAddressable,
 	buildOutgoing,
+	groupStatusOf,
 	mediaSpoilerOf,
 	relayOutgoing,
+	withGroupStatus,
 	withMediaSpoiler,
 	type AddressAssertOptions,
 	type BuildOutgoingOptions,
@@ -306,6 +316,8 @@ export {
 	REMINDER_FREQUENCIES,
 	REMINDER_STATUSES,
 	SPLIT_PAYMENT_STATUSES,
+	MAX_EQUAL_SPLIT_PARTICIPANTS,
+	buildEqualSplitPayment,
 	buildPaymentReminder,
 	buildSplitPayment,
 	buildSplitPaymentUpdate,
@@ -315,6 +327,7 @@ export {
 	money,
 	readMoney,
 	readPaymentContent,
+	type EqualSplitPaymentInput,
 	type MoneyValue,
 	type PaymentBuildResult,
 	type PaymentPayload,
@@ -362,11 +375,13 @@ export {
 
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow, type ConditionalRevealMessage, type DecodedScheduledMessage, type EncryptWithRevealKeyOptions, type ScheduleMessageInput, type ScheduleWindow, type ScheduledEntry, type ScheduledEnvelope, type ScheduledMeta, type ScheduledTargetKind, type UnscheduleDescriptor } from './scheduled.js'
-export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusEventMap, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
+export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusEventMap, type ChannelStatusPostInput, type ChannelStatusPostResult, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
 export { parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
 export { buildPdoResendKeys, type PdoResendKey, type PdoResendKeyInput } from './pdo-resend.js'
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest, type HistorySyncOnDemandField, type HistorySyncOnDemandRequestDescriptor, type HistorySyncOnDemandRequestInput, type HistorySyncRecordedField, type HistorySyncRecordedMessageType } from './history-sync.js'
+export { HISTORY_SYNC_TYPES, decodeHistorySync, historyKeyToMessageKey, type HistoryConversation, type HistoryMessageKey, type HistoryPhoneNumberToLidMapping, type HistoryPushname, type HistorySyncDocument, type HistorySyncMsgEntry, type HistoryWebMessage } from './history-proto.js'
+export { HISTORY_SYNC_PAUSED_TIMEOUT_MS, HistorySyncService, PROCESSABLE_HISTORY_TYPES, processHistoryDocument, type HistorySyncDownloader, type HistorySyncRouteInput, type HistorySyncRouteTarget, type HistorySyncServiceOptions, type ProcessedHistory } from './history-pipeline.js'
 export { AIRichBuilder, ButtonBuilder, ButtonV2Builder, CarouselBuilder, MAX_BUILDER_BUTTONS, MAX_CAROUSEL_CARDS, MB, MESSAGE_BUILDER_VERSION, Toolkit, type BuilderCard, type BuilderSender, type BuiltBuilderMessage } from './message-builder.js'
 export { BanChecker, MAX_BAN_CHECK_DIGITS, MIN_BAN_CHECK_DIGITS, checkBan, normalizeBanCheckNumber, type BanCheckProvider, type BanCheckProviderResult, type BanCheckResult } from './ban-check.js'
 export { MAX_RICH_MENU_BUTTONS, MAX_RICH_MENU_CARDS, RichMenuBuilder, buildRichMenu, sendRichMenu, type BuiltRichMenu, type RichMenuBody, type RichMenuCardSpec, type RichMenuFooter, type RichMenuHeader, type RichMenuSpec } from './rich-menu.js'
@@ -380,11 +395,13 @@ export { DEFAULT_MISSED_CALL_TIMEOUT_MS, MAX_CALL_FRAME_BYTES, MAX_CALL_HISTORY_
 export { MAX_VOICE_AUDIO_BYTES, MAX_VOICE_SAMPLE_RATE, MIN_VOICE_SAMPLE_RATE, VoiceRecognitionService, type SpeechRecognitionEnginePort, type VoiceRecognitionInput, type VoiceRecognitionResult } from './voice-recognition.js'
 export { MAX_USERNAME_QUERY_USERS, USERNAME_MAX_LENGTH, UsernameService, buildUsernameQueryNode, isUsernameFormatValid, parseUsernameList, validateUsernameFormat, type UsernameFormatResult, type UsernameLookupResult, type UsernameQueryOptions, type UsernameServiceOptions } from './username.js'
 export { RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS, createReconnectManager, type ReconnectCloseInfo, type ReconnectConnectionInfo, type ReconnectManager, type ReconnectManagerOptions, type ReconnectSocket } from './reconnect-manager.js'
-export { ANTI_DELETE_DEFAULT_MAX_MESSAGES, ANTI_DELETE_DEFAULT_TTL_MS, AntiDeleteWatcher, onMessageDeleted, type AntiDeleteHandler, type AntiDeleteOptions, type DeletedMessageInfo } from './anti-delete.js'
+export { ANTI_DELETE_DEFAULT_MAX_MESSAGES, ANTI_DELETE_DEFAULT_TTL_MS, AntiDeleteWatcher, onMessageDeleted, resendTargetForDeleted, type AntiDeleteHandler, type AntiDeleteOptions, type DeletedMessageInfo, type DeletedMessageResendTarget } from './anti-delete.js'
 export { MAX_PHOTO_REACTIONS, PHOTO_REACTION_CACHE_TTL_MS, PhotoReactions, REACTION_TAP_MAX_AGE_MS, ReactionTapWatcher, isAnimatedWebp, isWebp, type PhotoReactionsOptions, type ReactionSendPort, type ReactionTapEvent, type ReactionTapOptions, type ReactionTapSource, type StickerConvertPort, type StickerReactionOptions, type StickerUploadPort } from './photo-reactions.js'
 export { POLL_POLTYPE_CREATION, QUIZ_POLTYPE, QuizPollTracker, buildQuizPoll, buildQuizPollSendPlan, type QuizGrade, type QuizPollDescriptor, type QuizPollInput, type QuizPollResults, type QuizPollSendPlan } from './quiz-poll.js'
 export { NewsletterVotePoll, type NewsletterPollVote, type NewsletterPollVoteInput, type NewsletterVotePort, type NewsletterVotePortResult, type NewsletterVoteReceipt } from './newsletter-vote-poll.js'
 export { MAX_STATUS_ENTRIES, STATUS_BROADCAST_JID, extractStatusEntry, makeStatusStore, type StatusEntry, type StatusStore } from './status-store.js'
+export { buildStatusReactionPlan, buildStatusViewReceiptNode, makeUserStatusInteractor, type StatusReactionInput, type StatusReactionPlan, type StatusViewInput, type UserStatusInteractor } from './status-interactions.js'
+export { buildExternalAdReplyContext, type ExternalAdReplyContext, type ExternalAdReplyOptions } from './external-ad-reply.js'
 export { USYNC_FEATURES, buildBusinessQueryElement, buildBusinessUserElement, buildFeatureQueryElement, buildSidelistDeleteUserElement, buildSidelistQueryElement, parseBusinessUser, parseFeatureUser, parseSidelistUser, type BusinessInfo, type FeatureInfo, type SidelistInfo } from './usync-protocols.js'
 export { SendQueue, createSendQueue, type SendQueueOptions, type SendQueuePort } from './send-queue.js'
 export { compareVersions, createVersionStore, newerVersion, type FetchLatestVersion, type VersionStorage, type VersionStore, type VersionStoreOptions } from './version-store.js'

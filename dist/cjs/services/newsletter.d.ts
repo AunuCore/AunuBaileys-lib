@@ -15,6 +15,8 @@ export interface NewsletterMetadata {
     pictureId?: string;
     verification?: string;
     muteState?: string;
+    /** The viewer's own role on the channel, from viewer_metadata.role ('ADMIN' | 'GUEST' | 'OWNER' | 'SUBSCRIBER'). */
+    viewerRole?: string;
 }
 export interface NewsletterMessageRef {
     serverId?: string;

@@ -365,6 +365,24 @@ export class PairingCodeManager {
     lastSaveRepair;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     closed = false;
+    /**
+     * Serializes the UNDERLYING store saves in issue order (HB-958):
+     * an expiry rollback save that is merely slow (inside its budget,
+     * so no timeout repair applies) must not land after the NEXT
+     * request's provisional save and diverge the store from memory.
+     * The chain never rejects.
+     */
+    saveChain = Promise.resolve();
+    /**
+     * The underlying store saves currently in flight (HB-948 family):
+     * a save that lost its timeout race — or a fire-and-forget repair
+     * save — keeps writing in the background, and dispose() must not
+     * return while any of them can still land over a successor's
+     * credentials in a shared store. dispose() awaits this set to
+     * quiescence, mirroring how it already awaits the in-flight
+     * request's rollback (HB-731).
+     */
+    savesInFlight = new Set();
     constructor(options) {
         if (!options || typeof options !== 'object') {
             // A null options object from a JS host is a configuration
@@ -692,6 +710,40 @@ export class PairingCodeManager {
                 // for the rollback to land.
             });
         }
+        // HB-948 (+ add. 1): the waits above only join the RACE
+        // promises — a save that already lost its timeout race, and
+        // the fire-and-forget repair save it triggers, have no race
+        // promise left to await, yet their underlying store writes
+        // are still in flight and would land after dispose()
+        // returns, over whatever a successor stored meanwhile.
+        // Await the underlying saves themselves to quiescence.
+        // `closed` is already set, so a late settlement cannot
+        // spawn a fresh repair save while this loop runs. The
+        // wait is bounded by the same store budget the saves
+        // themselves race (saveTimeoutMs): a store that never
+        // answers must not park dispose() forever.
+        if (this.savesInFlight.size > 0) {
+            let boundTimer;
+            const bound = new Promise((resolve) => {
+                boundTimer = setTimeout(resolve, this.saveTimeoutMs);
+                boundTimer.unref?.();
+            });
+            const quiescence = (async () => {
+                while (this.savesInFlight.size > 0) {
+                    await Promise.allSettled([...this.savesInFlight]);
+                }
+            })();
+            try {
+                // Whichever side loses keeps the race's handlers:
+                // the quiescence loop can only settle, never reject.
+                await Promise.race([quiescence, bound]);
+            }
+            finally {
+                if (boundTimer !== undefined) {
+                    clearTimeout(boundTimer);
+                }
+            }
+        }
     }
     /**
      * Route one incoming stanza through the companion handler. Recorded
@@ -850,13 +902,27 @@ export class PairingCodeManager {
         // runs once this manager is disposed — a successor owns
         // the shared store by then (HB-731 add. 1).
         const snapshot = snapshotCredentials(creds);
-        const underlying = Promise.resolve(this.host.saveCreds(snapshot));
+        // HB-958: the underlying save starts only after the previous
+        // save's underlying write has settled, so store writes land
+        // in the order they were issued (the pairing-window chain
+        // pattern, HB-732) — a slow expiry rollback can no longer
+        // land after a newer provisional save. The timeout race
+        // below is unchanged: it bounds the CALLER's wait from the
+        // moment the save is issued, not the write's landing.
+        const underlying = this.saveChain.then(() => this.host.saveCreds(snapshot));
+        this.saveChain = underlying.catch(() => {
+            // The chain only serializes; a failed save surfaces to
+            // its own caller through the race below, never here.
+        });
+        this.savesInFlight.add(underlying);
         let timedOut = false;
         underlying.then(() => {
+            this.savesInFlight.delete(underlying);
             if (timedOut) {
                 this.repairStoreAfterLateSave(snapshot);
             }
         }, () => {
+            this.savesInFlight.delete(underlying);
             // A rejected save lands nothing; the race below
             // surfaces the failure to this save's caller.
         });

@@ -194,6 +194,33 @@ export const mediaSpoilerOf = (content) => {
     return inner['spoiler'] === true;
 };
 /**
+ * Mark a content value as a group status (D-2387-A): returns a NEW
+ * content object whose input carries `groupStatus: true` — the
+ * object-level form of the recorded `contextInfo.isGroupStatus`
+ * flag stamped on the inner message of a group send. The flag's
+ * byte encoding is PARTIAL (its context field number is recorded
+ * nowhere), so a marked value that reaches the byte builder is
+ * refused there by name rather than silently unmarked (see
+ * spec/content-catalog.md D-2387-A).
+ */
+export const withGroupStatus = (content) => {
+    const kind = contentKindOf(content);
+    const inner = content[kind];
+    if (!isRecord(inner)) {
+        throw new KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind });
+    }
+    return { [kind]: { ...inner, groupStatus: true } };
+};
+/** True when a content value carries the group status mark (D-2387-A). */
+export const groupStatusOf = (content) => {
+    const kind = contentKindOf(content);
+    const inner = content[kind];
+    if (!isRecord(inner)) {
+        return false;
+    }
+    return inner['groupStatus'] === true;
+};
+/**
  * Addressing gate (pipeline spec Bagian 9): resolves the outbound address
  * for a content kind and throws 'content/address-held' when the decision
  * is held — a PN-only kind whose PN form is unknown must not be sent to

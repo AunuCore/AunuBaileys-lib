@@ -34,6 +34,8 @@ const requireBoolean = (value, field) => {
 };
 /** One favorites patch carries at most this many chat entries. */
 const MAX_FAVORITES_PER_PATCH = 256;
+/** Longest relative mute muteChatFor accepts (366 days, a local bound on caller arithmetic). */
+const MAX_MUTE_DURATION_SECONDS = 31_622_400;
 class ChatsService {
     bus;
     name = 'chats';
@@ -215,6 +217,28 @@ class ChatsService {
     }
     async muteChat(jid, muteEndTimestampSeconds) {
         return this.chatModify(jid, { mute: muteEndTimestampSeconds });
+    }
+    /**
+     * Mute for a relative duration instead of an absolute end
+     * timestamp: the host no longer does its own clock arithmetic
+     * (the classic seconds-vs-milliseconds slip produced mutes
+     * ending in 1970 or in the year 56000). The duration is a
+     * positive safe integer of seconds bounded by
+     * MAX_MUTE_DURATION_SECONDS; `nowSeconds` is injectable for
+     * tests and defaults to the current time.
+     */
+    async muteChatFor(jid, durationSeconds, nowSeconds) {
+        if (typeof durationSeconds !== 'number' ||
+            !Number.isSafeInteger(durationSeconds) ||
+            durationSeconds <= 0 ||
+            durationSeconds > MAX_MUTE_DURATION_SECONDS) {
+            throw new errors_js_1.KernelError('service/invalid-request', `muteChatFor durationSeconds must be a positive safe-integer number of seconds of at most ${MAX_MUTE_DURATION_SECONDS}`, {});
+        }
+        const now = nowSeconds === undefined ? Math.floor(Date.now() / 1000) : nowSeconds;
+        if (typeof now !== 'number' || !Number.isSafeInteger(now) || now < 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'muteChatFor nowSeconds must be a non-negative safe integer when present', {});
+        }
+        return this.chatModify(jid, { mute: now + durationSeconds });
     }
     async markChatRead(jid, read = true) {
         return this.chatModify(jid, { markRead: read });

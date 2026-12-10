@@ -435,6 +435,13 @@ const counterScenario = async (groupMode, nGroup, nCorrupt11) => {
 
 	await settle()
 	const corrupt11 = async (count) => {
+		// A genuine first message on B's new chain lands first:
+		// a corrupted FIRST message on a provably fresh chain is
+		// HB-609 add. 40 territory (invalid-ciphertext, no
+		// strike), so the corrupted follow-ups are the genuine
+		// 1:1 strikes these scenarios count.
+		port.inject(await stanzaFromB(b, 'pembuka rantai', 'OK-2'))
+		await waitFor(() => events.upserts.some((m) => m.id === 'OK-2'), 'genuine first message on the new chain commits')
 		for (let i = 1; i <= count; i++) {
 			const before = events.decryptFailures.length
 			port.inject(await stanzaFromB(b, `rusak ${i}`, `BAD-${i}`, true))
@@ -497,6 +504,11 @@ test('HB-609: the threshold recovery receipt carries a parseable bundle; the pee
 	const rig = await makeRig()
 	const { a, b, port, events, service } = rig
 	await steadyState(rig)
+	// Same add. 40 boundary as the HB-630 scenarios: the genuine
+	// first message on B's new chain commits, so the corrupted
+	// follow-ups are the three genuine strikes.
+	port.inject(await stanzaFromB(b, 'pembuka rantai', 'OK-2'))
+	await waitFor(() => events.upserts.some((m) => m.id === 'OK-2'), 'genuine first message on the new chain commits')
 	for (const id of ['FAIL-1', 'FAIL-2', 'FAIL-3']) {
 		port.inject(await stanzaFromB(b, `pesan ${id}`, id, true))
 	}
@@ -614,7 +626,22 @@ test('HB-614: a malformed bundle is ignored and the existing resend path runs (n
 // ---- HB-623: mediaretry receipts --------------------------------------------------
 
 test('HB-623: a mediaretry receipt emits messages.media-update with the parsed <rmr> fields, not the generic update', async () => {
-	const port = new FakePort({}, A_JID)
+	// HB-789 add. 2: the constructor refuses a port whose signal
+	// provider lacks the send surface — this test only exercises
+	// receipts, so the stub implements the four methods as unused.
+	const unusedSignal = {
+		async encryptForPeer() {
+			throw new Error('unused')
+		},
+		async encryptForGroup() {
+			throw new Error('unused')
+		},
+		async createGroupSession() {
+			throw new Error('unused')
+		},
+		async processPeerBundle() {}
+	}
+	const port = new FakePort(unusedSignal, A_JID)
 	const bus = new TypedBus()
 	const seen = { mediaUpdate: [], receiptUpdate: [], retryNotFound: [] }
 	bus.on('messages.media-update', (e) => seen.mediaUpdate.push(e))

@@ -332,6 +332,22 @@ class StubSignal {
 	async decryptFromGroup() {
 		return this.plaintext
 	}
+
+	// HB-789 add. 2: the MessagesService constructor refuses a
+	// provider without the send surface.
+	async encryptForPeer(_peerId, protoBytes) {
+		return { kind: 'msg', body: protoBytes }
+	}
+
+	async encryptForGroup(_groupId, plaintext) {
+		return plaintext
+	}
+
+	async createGroupSession() {
+		return { distributionMessage: new Uint8Array([1, 2, 3]), keyId: 42 }
+	}
+
+	async processPeerBundle() {}
 }
 
 const makeMessages = (plaintext) => {

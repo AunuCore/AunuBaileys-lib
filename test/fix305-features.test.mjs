@@ -48,7 +48,22 @@ class FakePort {
 		this.handlers = new Map()
 		this.responder = null
 		this.identity = new IdentityMap()
-		this.signal = undefined
+		// HB-789 addendum 2: the service constructor requires the
+		// send-side signal surface to exist; these tests never call it.
+		this.signal = {
+			encryptForPeer: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			encryptForGroup: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			createGroupSession: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			processPeerBundle: async () => {
+				throw new Error('signal is not used by these tests')
+			}
+		}
 	}
 
 	sendNode(sentNode) {
@@ -370,9 +385,14 @@ test('D-1703-B: a newsletter upload uses the recorded newsletter path and thumb 
 	await media.uploadMedia(new TextEncoder().encode('sticker bytes'), { mediaType: 'sticker', newsletter: true })
 	assert.ok(urls[1].startsWith('https://media.example.test/newsletter/newsletter-image/'), urls[1])
 	assert.ok(urls[1].includes('server_thumb_gen=1'), urls[1])
+	// HB-965: a newsletter gif now resolves through the derived
+	// newsletter video path (a gif uploads as a video in the /mms/
+	// table, so the newsletter derivation mirrors it).
+	await media.uploadMedia(new TextEncoder().encode('gif bytes'), { mediaType: 'gif', newsletter: true })
+	assert.ok(urls[2].startsWith('https://media.example.test/newsletter/newsletter-video/'), urls[2])
 	// A kind with no recorded newsletter path still refuses.
 	await assert.rejects(
-		() => media.uploadMedia(new TextEncoder().encode('x'), { mediaType: 'gif', newsletter: true }),
+		() => media.uploadMedia(new TextEncoder().encode('x'), { mediaType: 'wallpaper', newsletter: true }),
 		(err) => err.code === 'service/unsupported'
 	)
 })

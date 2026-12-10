@@ -565,6 +565,30 @@ export class ScheduledMessageRegistry {
 		return removed
 	}
 
+	/**
+	 * Every entry whose send time has arrived at `nowSeconds`, across
+	 * all chats, oldest-due first (ties break on the entry id, so the
+	 * order is deterministic). The registry exposes no chat list, so
+	 * without this walk a host that wants to fire due messages cannot
+	 * enumerate them at all — list() alone only answers per chat the
+	 * host already knows. Pure local bookkeeping: entries are
+	 * returned, not removed; firing and cancelling stay the caller's
+	 * explicit steps.
+	 */
+	dueEntries(nowSeconds: unknown): ScheduledEntry[] {
+		const now = reqSafeInt(nowSeconds, 'scheduled nowSeconds')
+		const due: ScheduledEntry[] = []
+		for (const chat of this.chats.values()) {
+			for (const entry of chat.values()) {
+				if (entry.sendAtSeconds <= now) {
+					due.push(entry)
+				}
+			}
+		}
+
+		return due.sort((a, b) => a.sendAtSeconds - b.sendAtSeconds || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+	}
+
 	count(chatId: string): number {
 		return this.chats.get(chatId)?.size ?? 0
 	}

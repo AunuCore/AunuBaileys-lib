@@ -25,7 +25,7 @@
 // is rejected at the boundary with a structured KernelError whose code
 // starts with 'payment/'. Nothing is silently coerced.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.readPaymentContent = exports.buildPaymentReminder = exports.buildSplitPaymentUpdate = exports.buildSplitPayment = exports.readMoney = exports.money = exports.isReminderStatus = exports.isReminderFrequency = exports.isSplitPaymentStatus = exports.REMINDER_STATUSES = exports.REMINDER_FREQUENCIES = exports.SPLIT_PAYMENT_STATUSES = exports.PAYMENT_FIELD_OFFSET = void 0;
+exports.readPaymentContent = exports.buildPaymentReminder = exports.buildSplitPaymentUpdate = exports.buildEqualSplitPayment = exports.MAX_EQUAL_SPLIT_PARTICIPANTS = exports.buildSplitPayment = exports.readMoney = exports.money = exports.isReminderStatus = exports.isReminderFrequency = exports.isSplitPaymentStatus = exports.REMINDER_STATUSES = exports.REMINDER_FREQUENCIES = exports.SPLIT_PAYMENT_STATUSES = exports.PAYMENT_FIELD_OFFSET = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 // ---- errors -----------------------------------------------------------------
 const fail = (code, message, context) => {
@@ -242,6 +242,45 @@ const buildSplitPayment = (input) => {
     return { payload, content: toContent(payload.title ?? 'Split payment', lines, payload) };
 };
 exports.buildSplitPayment = buildSplitPayment;
+/** Local cap on equal-split participants (invariant A: every collection is bounded). */
+exports.MAX_EQUAL_SPLIT_PARTICIPANTS = 256;
+/**
+ * Build a split payment whose shares are computed from the total:
+ * the host no longer hand-divides the amount (the classic failure
+ * is shares that do not add up to the total, which buildSplitPayment
+ * then refuses). The division is exact in thousandths — every share
+ * is floor(total / n) and the remainder is distributed one
+ * thousandth at a time to the first participants, in order, so the
+ * shares always sum to the total. A total too small to give every
+ * participant a positive share is refused by buildSplitPayment's
+ * own positive-share guard.
+ */
+const buildEqualSplitPayment = (input) => {
+    const record = reqRecord(input, 'invalid-split-payment', 'equalSplitPayment');
+    const total = (0, exports.readMoney)(record['total']);
+    const rawParticipants = Array.isArray(record['participants']) ? record['participants'] : [];
+    if (rawParticipants.length === 0) {
+        fail('invalid-split-payment', 'equalSplitPayment.participants must be a non-empty array of participant identifiers');
+    }
+    if (rawParticipants.length > exports.MAX_EQUAL_SPLIT_PARTICIPANTS) {
+        fail('invalid-split-payment', `equalSplitPayment accepts at most ${exports.MAX_EQUAL_SPLIT_PARTICIPANTS} participants`, {
+            count: rawParticipants.length
+        });
+    }
+    const count = rawParticipants.length;
+    const base = Math.floor(total.amount1000 / count);
+    const remainder = total.amount1000 - base * count;
+    const participants = rawParticipants.map((participant, index) => ({
+        participant,
+        amount: { currencyCode: total.currencyCode, amount1000: base + (index < remainder ? 1 : 0) }
+    }));
+    return (0, exports.buildSplitPayment)({
+        ...record,
+        total,
+        participants: participants
+    });
+};
+exports.buildEqualSplitPayment = buildEqualSplitPayment;
 const validateSplitUpdatePayload = (record) => {
     const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPaymentUpdate.requestId');
     if (record['status'] === undefined) {

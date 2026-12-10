@@ -143,7 +143,9 @@ const KEY = { chat: PEER, id: 'MSG1' }
 const makeReactions = (overrides = {}) => {
 	const sent = []
 	const reactions = new PhotoReactions({
-		upload: async () => ({ url: 'https://example.invalid/sticker.webp' }),
+		// HB-974: a healthy upload answer carries the full descriptor
+		// (url + fileSha256); a bare-url answer is refused at prepare().
+		upload: async () => ({ url: 'https://example.invalid/sticker.webp', fileSha256: new Uint8Array(32).fill(7) }),
 		send: async (chatId, content) => {
 			sent.push({ chatId, content })
 		},

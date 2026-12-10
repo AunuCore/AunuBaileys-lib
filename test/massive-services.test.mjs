@@ -365,6 +365,14 @@ test('massive-services: a 1:1 retry re-send waits behind an in-flight send to th
 		},
 		async encryptForGroup() {
 			throw new Error('no group')
+		},
+		// HB-789 addendum 2: the constructor requires the full
+		// send-side surface; this test never reaches either method.
+		async createGroupSession() {
+			throw new Error('no group')
+		},
+		async processPeerBundle() {
+			throw new Error('no bundle')
 		}
 	}
 	const port = new FakePort(signal, A_JID)

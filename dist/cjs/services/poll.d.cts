@@ -53,6 +53,21 @@ export declare class PollManager {
         voter: string;
         selectedHashes: string[];
     }): void;
+    /**
+     * Ergonomic counterpart of ingestDecodedVote: the caller names the
+     * selected OPTIONS and this layer maps each name to the SHA-256 hash
+     * the wire votes by. Composes only recorded operations of this
+     * module (the option-hash derivation and ingestDecodedVote). An
+     * option name the poll does not carry is refused structurally —
+     * hashing it anyway would file the vote silently into the results'
+     * unknown bucket. Duplicate names collapse to one selection, so a
+     * repeated name can never count twice in getResults.
+     */
+    ingestVoteByOptions(input: {
+        pollId: string;
+        voter: string;
+        selectedOptions: string[];
+    }): void;
     getResults(pollId: string): PollResults | undefined;
     /**
      * Decrypt one encrypted vote for a recorded poll. Returns the selected
@@ -69,6 +84,22 @@ export declare class PollManager {
         encPayload: Uint8Array;
         encIv: Uint8Array;
     };
+    /**
+     * Ergonomic counterpart of encryptVote: the caller names the poll,
+     * the voter and the selected OPTIONS, and this layer supplies the
+     * poll's recorded encKey and creator JID and maps each option name
+     * to its SHA-256 hash — the three facts a host otherwise has to
+     * pull out of the stored poll and assemble in the right positional
+     * order by hand. The encryption itself is encryptVote unchanged.
+     */
+    encryptVoteForPoll(pollId: string, voterJid: string, selectedOptions: string[]): {
+        encPayload: Uint8Array;
+        encIv: Uint8Array;
+    };
+    /** The recorded poll under an id, with the boundary guards shared by the name-based vote helpers. */
+    private pollOf;
+    /** Map selected option NAMES to their recorded hashes; unknown or malformed names are structured refusals, duplicates collapse. */
+    private hashesForOptions;
     private handleContent;
 }
 //# sourceMappingURL=poll.d.ts.map

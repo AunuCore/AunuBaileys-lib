@@ -4,9 +4,15 @@
 //    plain iq stanzas in the 'privacy' namespace, one <category>
 //    element per setting. This family is fully implemented here.
 // 2. The Mex-era family (a separate, later layer in the inventory):
-//    its wire shape is not documented in the facts available to this
-//    layer, so each of its seven methods throws 'service/unsupported'
-//    with the reason recorded — an explicit error, not a silent stub.
+//    the Mex privacy layer has no query id, variables shape or data
+//    path in any clean donor — a clean upstream donor at version
+//    7.2.0 was read in full (10 Dec 2026) and its privacy surface is
+//    the iq family implemented above, not Mex; the only farmed
+//    carriers of the Mex-privacy form are packages recorded in
+//    skip_always as malware (advisories LWA-2026-13941 /
+//    MAL-2026-18911), which are forbidden as a source of wire facts.
+//    So each of its seven methods throws 'service/unsupported' with
+//    the reason recorded — an explicit error, not a silent stub.
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
@@ -20,7 +26,8 @@ export type PrivacyCategory = 'readreceipts' | 'last' | 'online' | 'profile' | '
 /** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
 const PRIVACY_CATEGORIES: ReadonlySet<string> = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages'])
 
-const MEX_REASON = 'the mex privacy layer is not documented in the available protocol facts'
+const MEX_REASON =
+	'the mex privacy layer has no query id, variables shape or data path in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source'
 
 export class PrivacyService implements DomainService {
 	readonly name = 'privacy'

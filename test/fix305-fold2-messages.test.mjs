@@ -45,7 +45,20 @@ const fakeMessagesPort = () => ({
 	query: async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] }),
 	state: () => 'closed',
 	identity: new IdentityMap(),
-	signal: undefined
+	// HB-789 add. 2: a complete port must also offer a signal
+	// provider implementing the send surface.
+	signal: {
+		async encryptForPeer(_peerId, protoBytes) {
+			return { kind: 'msg', body: protoBytes }
+		},
+		async encryptForGroup(_groupId, plaintext) {
+			return plaintext
+		},
+		async createGroupSession() {
+			return { distributionMessage: new Uint8Array([1, 2, 3]), keyId: 42 }
+		},
+		async processPeerBundle() {}
+	}
 })
 
 test('HB-789 add.1: MessagesService with a port missing sendNode is refused at construction with messages/invalid-input', () => {

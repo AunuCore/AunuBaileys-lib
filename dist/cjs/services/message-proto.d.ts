@@ -33,6 +33,16 @@ interface Contextual {
     mentions?: string[];
     quoted?: QuotedRef;
     forwardedNewsletter?: ForwardedNewsletterInfo;
+    /**
+     * Group status mark (D-2387-A, recorded fact): on the wire this
+     * travels as the context flag `isGroupStatus` on the inner
+     * message of a group send — a status/story posted directly
+     * inside a group. The context field number for that flag is
+     * recorded nowhere, so the byte encoder refuses the facet by
+     * name instead of inventing a number (see buildContextInfo);
+     * the object-level surface lives in content.ts.
+     */
+    groupStatus?: boolean;
 }
 export interface MediaInput extends Contextual {
     /**
@@ -120,6 +130,25 @@ export interface PollVoteInput {
     encPayload: Uint8Array;
     encIv: Uint8Array;
     senderTimestampMs?: number;
+}
+/**
+ * Secret-encrypted add-on (schema-recorded): Message field 82
+ * carries the SecretEncryptedMessage sub-message — targetMessageKey
+ * (field 1, a MessageKey), encPayload (2, bytes), encIv (3, bytes),
+ * secretEncType (4, enum: EVENT_EDIT 1, MESSAGE_EDIT 2,
+ * MESSAGE_SCHEDULE 3, POLL_EDIT 4, POLL_ADD_OPTION 5) and
+ * remoteKeyId (5, string). Only the fields present on the wire are
+ * carried: the parser fills exactly what the sub-message holds and
+ * the encoder writes exactly what the input holds, so generate and
+ * relay stay symmetric (invariant D). The MESSAGE_EDIT decryption
+ * surface lives in message-edit.ts.
+ */
+export interface SecretEncryptedMessageInput {
+    targetMessageKey: MessageKeyInput;
+    encPayload?: Uint8Array;
+    encIv?: Uint8Array;
+    secretEncType?: number;
+    remoteKeyId?: string;
 }
 export interface PollResultInput extends Contextual {
     name: string;
@@ -255,6 +284,32 @@ export interface ForwardInput {
 export interface DeleteInput {
     key: MessageKeyInput;
 }
+/**
+ * A history-sync notification carried by a protocol message of type 5
+ * (parse-only). Field numbers follow the recorded notification layout:
+ * fileSha256 = 1, fileLength = 2, mediaKey = 3, fileEncSha256 = 4,
+ * directPath = 5, syncType = 6, chunkOrder = 7, originalMessageId = 8,
+ * progress = 9, oldestMsgInChunkTimestampSec = 10,
+ * initialHistBootstrapInlinePayload = 11, peerDataRequestSessionId = 12.
+ * There is deliberately no encoder for this shape: the notification is
+ * only ever received (the phone pushes history to the linked device),
+ * so `buildMessageProto` refuses the kind with the structured
+ * 'unknown-shape' error like every other encoder-less kind.
+ */
+export interface HistorySyncNotificationInput {
+    fileSha256?: Uint8Array;
+    fileLength?: number;
+    mediaKey?: Uint8Array;
+    fileEncSha256?: Uint8Array;
+    directPath?: string;
+    syncType?: number;
+    chunkOrder?: number;
+    originalMessageId?: string;
+    progress?: number;
+    oldestMsgInChunkTimestampSec?: number;
+    initialHistBootstrapInlinePayload?: Uint8Array;
+    peerDataRequestSessionId?: string;
+}
 export interface DisappearingSettingInput {
     expirationSeconds: number;
     settingTimestamp?: number;
@@ -388,6 +443,8 @@ export type ContentInput = {
 } | {
     pollVote: PollVoteInput;
 } | {
+    secretEncryptedMessage: SecretEncryptedMessageInput;
+} | {
     pollResult: PollResultInput;
 } | {
     scheduledCallCreation: ScheduledCallCreationInput;
@@ -443,6 +500,8 @@ export type ContentInput = {
     a2ui: A2uiInput;
 } | {
     senderKeyDistribution: SenderKeyDistributionInput;
+} | {
+    historySyncNotification: HistorySyncNotificationInput;
 };
 export interface SenderKeyDistributionInput {
     groupId: string;

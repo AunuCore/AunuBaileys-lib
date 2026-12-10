@@ -15,6 +15,9 @@
 // keys — the base key with the flipped flag, plus the
 // alternate-chat variant with the flipped flag — because a resend
 // answered under the wrong direction is a resend that never lands.
+// The addendum to that delta completes the cross product: the
+// alternate-participant variants (with and without the alternate
+// chat) also join the opposite-direction set.
 //
 // Pure and synchronous: alternate forms arrive pre-resolved or via
 // the caller's resolver callback (the same seam the recorded code
@@ -122,6 +125,16 @@ export const buildPdoResendKeys = (input) => {
         // opposite direction, then the alternate-chat variant with the
         // opposite direction (carrying the ORIGINAL participant).
         push({ ...baseKey, fromMe: !computedFromMe });
+        // D-1715-B addendum: the opposite-direction set also carries
+        // the alternate-PARTICIPANT variants — the rationale above
+        // ("a resend answered under the wrong direction is a resend
+        // that never lands") applies identically when the stored
+        // record sits under the participant's alternate form AND the
+        // flipped direction; omitting those two combinations left
+        // such records unreachable by any enumerated key.
+        if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+            push({ ...baseKey, participant: resolvedAltParticipant, fromMe: !computedFromMe });
+        }
         if (altRemoteDiffers) {
             push({
                 remoteJid: resolvedAltRemoteJid,
@@ -129,6 +142,14 @@ export const buildPdoResendKeys = (input) => {
                 fromMe: !computedFromMe,
                 ...(targetParticipant !== undefined ? { participant: targetParticipant } : {})
             });
+            if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+                push({
+                    remoteJid: resolvedAltRemoteJid,
+                    id: targetId,
+                    fromMe: !computedFromMe,
+                    participant: resolvedAltParticipant
+                });
+            }
         }
     }
     return keys;

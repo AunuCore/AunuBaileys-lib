@@ -111,6 +111,19 @@
     "NOTICE",
     "README.md"
   ],
+  "license": "AGPL-3.0-only",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "name": "@aunucore/baileys",
+  "scripts": {
+    "build": "tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/postbuild.mjs",
+    "lint": "tsc -p tsconfig.esm.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs test/*.test.cjs && npm run test:types",
+    "test:types": "tsc --noEmit -p test/types/tsconfig.json"
+  },
+  "type": "module",
+  "types": "./dist/esm/index.d.ts",
+  "version": "3.0.13",
   "keywords": [
     "aunubaileys",
     "aunucore",
@@ -133,18 +146,5 @@
     "whatsapp-automation",
     "whatsapp-bot",
     "whatsapp-web"
-  ],
-  "license": "AGPL-3.0-only",
-  "main": "./dist/cjs/index.js",
-  "module": "./dist/esm/index.js",
-  "name": "@aunucore/baileys",
-  "scripts": {
-    "build": "tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/postbuild.mjs",
-    "lint": "tsc -p tsconfig.esm.json --noEmit",
-    "test": "npm run build && node --test test/*.test.mjs test/*.test.cjs && npm run test:types",
-    "test:types": "tsc --noEmit -p test/types/tsconfig.json"
-  },
-  "type": "module",
-  "types": "./dist/esm/index.d.ts",
-  "version": "3.0.12"
+  ]
 }

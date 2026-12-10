@@ -37,6 +37,15 @@ export declare class ContactsService implements DomainService {
     fetchBusinessInfo(jid: string): Promise<BusinessInfo>;
     /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
     fetchSidelistInfo(jid: string): Promise<SidelistInfo>;
+    /**
+     * D-1741-C: delete one contact's sidelist entry. Composes the
+     * recorded sidelist query element with the recorded delete user
+     * element (buildSidelistDeleteUserElement) over the same USync
+     * transport as fetchSidelistInfo — until now that builder was
+     * exported with no service method riding it, so a host had to
+     * assemble the whole USync stanza itself to use it.
+     */
+    deleteSidelistEntry(jid: string): Promise<void>;
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     fetchDeviceFeatures(jid: string): Promise<FeatureInfo>;
     profilePictureUrl(jid: string, type?: 'preview' | 'image'): Promise<string | undefined>;

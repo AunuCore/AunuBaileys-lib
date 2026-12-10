@@ -72,7 +72,19 @@ class FakePort {
 			},
 			decryptFromGroup: async () => {
 				throw new SignalError('unexpected', 'these paths must not reach the signal provider')
-			}
+			},
+			// HB-789 add. 2: the MessagesService constructor
+			// refuses a provider without the send surface.
+			encryptForPeer: async () => {
+				throw new SignalError('unexpected', 'these paths must not reach the signal provider')
+			},
+			encryptForGroup: async () => {
+				throw new SignalError('unexpected', 'these paths must not reach the signal provider')
+			},
+			createGroupSession: async () => {
+				throw new SignalError('unexpected', 'these paths must not reach the signal provider')
+			},
+			processPeerBundle: async () => {}
 		}
 		this.identity = new IdentityMap()
 	}

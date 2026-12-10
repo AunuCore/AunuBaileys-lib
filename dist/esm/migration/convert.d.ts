@@ -39,6 +39,16 @@ export interface MigratedLidMapping {
 }
 export interface MigrationResult {
     creds: Credentials;
+    /**
+     * The predecessor's next one-time pre-key id, when its creds
+     * carried a usable counter (HB-966): the highest id the legacy
+     * life already ISSUED is `nextPreKeyId - 1`, including ids whose
+     * pre-key files no longer exist, so `applyMigration` seeds the
+     * high-water mark from it — without it a migration whose stored
+     * pre-keys were all consumed would let the provider re-mint ids
+     * the legacy life already published.
+     */
+    nextPreKeyId?: number;
     preKeys: PreKeyRecord[];
     signedPreKey?: SignedPreKeyRecord;
     sessions: MigratedSession[];

@@ -54,6 +54,23 @@ export declare class BusinessService implements DomainService {
         products: CatalogProduct[];
         nextPageCursor?: string;
     }>;
+    /**
+     * Fetch a whole catalog by walking getCatalog's cursor chain:
+     * the host no longer hand-loops the paging (and cannot loop
+     * forever on a repeating cursor). The walk stops after
+     * maxPages pages (sanitised, default DEFAULT_CATALOG_PAGES,
+     * hard cap MAX_CATALOG_PAGES) or when the server repeats a
+     * cursor; `truncated` says whether more pages remained when
+     * the walk stopped.
+     */
+    getAllCatalogProducts(jid: string, options?: {
+        limit?: number;
+        maxPages?: number;
+    }): Promise<{
+        products: CatalogProduct[];
+        pagesFetched: number;
+        truncated: boolean;
+    }>;
     getCollections(jid: string, limit?: number): Promise<{
         collections: CatalogCollection[];
     }>;

@@ -21,6 +21,7 @@ import {
 	buildBusinessQueryElement,
 	buildBusinessUserElement,
 	buildFeatureQueryElement,
+	buildSidelistDeleteUserElement,
 	buildSidelistQueryElement,
 	parseBusinessUser,
 	parseFeatureUser,
@@ -101,6 +102,14 @@ export class ContactsService implements DomainService {
 	}
 
 	async fetchStatus(jid: string): Promise<ContactStatus> {
+		// HB-943: a non-string or empty jid was dropped by the
+		// encoder, so the query departed with a <user> naming
+		// nobody and resolved as if that user had been asked
+		// about. Refuse it at the boundary (the HB-911 shape).
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'fetchStatus requires a non-empty string jid', {})
+		}
+
 		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }])
 		const user = childrenNamed(list, 'user')[0]
 		const statusNode = childOf(user, 'status')
@@ -228,18 +237,49 @@ export class ContactsService implements DomainService {
 
 	/** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
 	async fetchBusinessInfo(jid: string): Promise<BusinessInfo> {
+		// HB-943: same unguarded <user> jid as fetchStatus above.
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'fetchBusinessInfo requires a non-empty string jid', {})
+		}
+
 		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })])
 		return parseBusinessUser(childrenNamed(list, 'user')[0])
 	}
 
 	/** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
 	async fetchSidelistInfo(jid: string): Promise<SidelistInfo> {
+		// HB-943: same unguarded <user> jid as fetchStatus above.
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'fetchSidelistInfo requires a non-empty string jid', {})
+		}
+
 		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }])
 		return parseSidelistUser(childrenNamed(list, 'user')[0])
 	}
 
+	/**
+	 * D-1741-C: delete one contact's sidelist entry. Composes the
+	 * recorded sidelist query element with the recorded delete user
+	 * element (buildSidelistDeleteUserElement) over the same USync
+	 * transport as fetchSidelistInfo — until now that builder was
+	 * exported with no service method riding it, so a host had to
+	 * assemble the whole USync stanza itself to use it.
+	 */
+	async deleteSidelistEntry(jid: string): Promise<void> {
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'deleteSidelistEntry requires a non-empty string jid', {})
+		}
+
+		await this.usync('sidelist', buildSidelistQueryElement(), [buildSidelistDeleteUserElement(jid)])
+	}
+
 	/** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
 	async fetchDeviceFeatures(jid: string): Promise<FeatureInfo> {
+		// HB-943: same unguarded <user> jid as fetchStatus above.
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'fetchDeviceFeatures requires a non-empty string jid', {})
+		}
+
 		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }])
 		return parseFeatureUser(childrenNamed(list, 'user')[0])
 	}
@@ -299,6 +339,16 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'updateBlockStatus requires a non-empty string jid', {})
 		}
 
+		// HB-934 add. 1: the action rode the same hole the jid did —
+		// a non-string action was dropped by the encoder (the iq
+		// departed actionless) and an unrecorded string departed
+		// verbatim, while the blocklist.update event carried the
+		// wrong-typed/unrecorded action as a success. Only the two
+		// recorded actions may depart.
+		if (action !== 'block' && action !== 'unblock') {
+			throw new KernelError('service/invalid-request', "updateBlockStatus action must be 'block' or 'unblock'", {})
+		}
+
 		await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'blocklist',
@@ -309,6 +359,15 @@ export class ContactsService implements DomainService {
 	}
 
 	async addOrEditContact(jid: string, contact: { fullName: string; firstName?: string }): Promise<void> {
+		// HB-951: only fullName was validated — an empty-string jid
+		// is a valid string for the proto writer, so the patch went
+		// out indexed ["contact", ""] and resolved as a success
+		// against no contact. Refuse it at the boundary (the
+		// HB-935 removeContact shape below).
+		if (typeof jid !== 'string' || jid.length === 0) {
+			throw new KernelError('service/invalid-request', 'addOrEditContact requires a non-empty string jid', {})
+		}
+
 		if (!contact || typeof contact.fullName !== 'string' || contact.fullName.length === 0) {
 			throw new KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {})
 		}

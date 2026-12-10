@@ -59,6 +59,22 @@ class FakePort {
 		this.handlers = new Map()
 		this.responder = null
 		this.identity = new IdentityMap()
+		// HB-789 addendum 2: the service constructor requires the
+		// send-side signal surface to exist; these tests never call it.
+		this.signal = {
+			encryptForPeer: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			encryptForGroup: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			createGroupSession: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			processPeerBundle: async () => {
+				throw new Error('signal is not used by these tests')
+			}
+		}
 	}
 
 	sendNode(sentNode) {

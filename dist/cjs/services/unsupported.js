@@ -17,28 +17,54 @@
 //   (query/create/link/sub_groups and the rest) were established from
 //   dissected wire facts.
 // - Nothing was classified "implementable but blocked on another
-//   service file": every remaining method lacks recorded facts, so
-//   there is nothing a different file owner could implement either.
+//   service file": every remaining method was checked for and not
+//   found in any clean donor, so there is nothing a different file
+//   owner could implement either.
+// - Clean-donor dissection (10 Dec 2026): the full text of a clean
+//   upstream donor at version 7.2.0 was read end to end. Its socket
+//   surface is only business, chats, communities, groups, index,
+//   messages-recv, messages-send, mex, newsletter, socket and
+//   Client/* — there is no interop, managed-account,
+//   registration/passkey, GraphQL-AI (imagine/personas/memory),
+//   events (listEvents/updateEvent/updateEventRsvp) or payments
+//   (getPaymentKey/getPixBankList/paymentHealthChecks/
+//   getEligibility) surface in it at all. Its Mex socket is only a
+//   generic Mex executor (wMexQuery / executeWMexQuery) and its Mex
+//   types carry only newsletter, reachout-timelock,
+//   message-capping and group-update-property query ids — no query
+//   id, variables shape or data path for any of the 87 operations
+//   that stay blocked (80 here plus the 7 Mex-privacy methods in
+//   src/services/privacy.ts). Its business socket is
+//   catalog/profile/order only and its chats socket uses privacy iq
+//   stanzas rather than Mex, so the Mex-privacy family likewise has
+//   no Mex query in any clean donor. The only farmed carriers of
+//   these families are packages recorded in skip_always as malware
+//   (advisories LWA-2026-13941 / MAL-2026-18911), which are
+//   forbidden as a source of wire facts. The reason is therefore no
+//   longer merely "not recorded": these operations were checked for
+//   and not found in any clean donor; they exist only in forbidden
+//   malware donors.
 // - Remaining here (80 methods), each throwing a KernelError with
 //   code 'service/unsupported' and a per-family reason (with
 //   per-method overrides where the family reason is not specific
 //   enough):
 //   - graphql (17): no GraphQL/Mex query id, variables shape or data
-//     path for any of these operations is recorded.
+//     path for any of these operations exists in any clean donor.
 //   - interop (23 of the original 25): no Mex query id or payload
-//     shape is recorded (the inventory names an interop query-id
-//     constant and two integrator constants, but records no values);
-//     session-shaped methods additionally lack any interop session
-//     surface in this layer.
-//   - managed accounts (20): no Mex query id or payload shape is
-//     recorded (same constant-name-only situation); the payment
-//     passkey methods additionally require a platform credential
-//     ceremony this layer does not have.
-//   - registration (20): no Mex query id or payload shape is recorded;
-//     password/passkey flows belong to the pairing layer, the www
-//     nonce/token exchange is a web HTTP surface outside this layer,
-//     and the two local-looking methods have no recorded data to work
-//     from (no link URL form, no calling-code table).
+//     shape exists in any clean donor (the inventory names an
+//     interop query-id constant and two integrator constants, but
+//     records no values); session-shaped methods additionally lack
+//     any interop session surface in this layer.
+//   - managed accounts (20): no Mex query id or payload shape exists
+//     in any clean donor (same constant-name-only situation); the
+//     payment passkey methods additionally require a platform
+//     credential ceremony this layer does not have.
+//   - registration (20): no Mex query id or payload shape exists in
+//     any clean donor; password/passkey flows belong to the pairing
+//     layer, the www nonce/token exchange is a web HTTP surface
+//     outside this layer, and the two local-looking methods have no
+//     clean-donor data to work from (no link URL form, no
+//     calling-code table).
 //
 // These are explicit errors at call time — not silent stubs that
 // pretend to work.
@@ -145,23 +171,23 @@ const REGISTRATION_METHODS = [
     'getWaMeLink',
     'userCountryCodeGet'
 ];
-const PAYMENTS_PASSKEY_REASON = 'payment passkey operations require a platform credential ceremony and recorded Mex query ids; this session layer has neither';
-const ACCOUNT_PASSKEY_REASON = 'account passkey operations require a platform credential ceremony handled by the pairing layer, and no challenge/verify payload shape is recorded';
-const WWW_REASON = 'the www nonce/token exchange is a web HTTP surface outside this session layer, and its request/response shapes are not recorded';
+const PAYMENTS_PASSKEY_REASON = 'payment passkey operations require a platform credential ceremony and Mex query ids that exist in no clean donor (checked in the clean upstream 7.2.0 donor and not found there); this session layer has neither, and the only farmed carriers are recorded malware donors forbidden as a source';
+const ACCOUNT_PASSKEY_REASON = 'account passkey operations require a platform credential ceremony handled by the pairing layer, and no challenge/verify payload shape exists in any clean donor';
+const WWW_REASON = 'the www nonce/token exchange is a web HTTP surface outside this session layer, and its request/response shapes exist in no clean donor';
 const createGraphQlUnsupported = () => {
-    return makeFamily('graphql', 'no GraphQL/Mex query id, variables shape or data path for this operation is recorded in the available protocol facts', GRAPHQL_METHODS);
+    return makeFamily('graphql', 'no GraphQL/Mex query id, variables shape or data path for this operation exists in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source', GRAPHQL_METHODS);
 };
 exports.createGraphQlUnsupported = createGraphQlUnsupported;
 const createInteropUnsupported = () => {
-    return makeFamily('interop', 'no Mex query id or payload shape for this interop operation is recorded in the available protocol facts', INTEROP_METHODS, {
-        initInterop: 'interop session initialisation requires an interop session/integrator state surface this layer does not have, and no initialisation payload shape is recorded',
-        resetInteropSession: 'resetting an interop session requires an interop session surface this layer does not have, and no reset payload shape is recorded',
-        sendInteropMessage: 'sending an interop message requires an established interop session and a recorded interop message stanza shape; this layer has neither'
+    return makeFamily('interop', 'no Mex query id or payload shape for this interop operation exists in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source', INTEROP_METHODS, {
+        initInterop: 'interop session initialisation requires an interop session/integrator state surface this layer does not have, and no initialisation payload shape exists in any clean donor',
+        resetInteropSession: 'resetting an interop session requires an interop session surface this layer does not have, and no reset payload shape exists in any clean donor',
+        sendInteropMessage: 'sending an interop message requires an established interop session and a recorded interop message stanza shape; this layer has neither, and no such stanza shape exists in any clean donor'
     });
 };
 exports.createInteropUnsupported = createInteropUnsupported;
 const createManagedAccountUnsupported = () => {
-    return makeFamily('managed-account', 'no Mex query id or payload shape for this managed-account operation is recorded in the available protocol facts', MANAGED_ACCOUNT_METHODS, {
+    return makeFamily('managed-account', 'no Mex query id or payload shape for this managed-account operation exists in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source', MANAGED_ACCOUNT_METHODS, {
         paymentsPasskeyHasCredential: PAYMENTS_PASSKEY_REASON,
         paymentsPasskeyEnrollChallenge: PAYMENTS_PASSKEY_REASON,
         paymentsPasskeyEnrollVerify: PAYMENTS_PASSKEY_REASON,
@@ -176,7 +202,7 @@ const createManagedAccountUnsupported = () => {
 };
 exports.createManagedAccountUnsupported = createManagedAccountUnsupported;
 const createRegistrationUnsupported = () => {
-    return makeFamily('registration', 'no Mex query id or payload shape for this registration operation is recorded in the available protocol facts, and these flows belong to the pairing layer, not this session layer', REGISTRATION_METHODS, {
+    return makeFamily('registration', 'no Mex query id or payload shape for this registration operation exists in any clean donor (checked in the clean upstream 7.2.0 donor and not found there), and these flows belong to the pairing layer, not this session layer; the only farmed carriers are recorded malware donors forbidden as a source', REGISTRATION_METHODS, {
         passkeyExists: ACCOUNT_PASSKEY_REASON,
         passkeyListExists: ACCOUNT_PASSKEY_REASON,
         passkeyRequestChallenge: ACCOUNT_PASSKEY_REASON,
@@ -191,8 +217,8 @@ const createRegistrationUnsupported = () => {
         wwwGetNonce: WWW_REASON,
         wwwExchangeNonce: WWW_REASON,
         wwwCreateAccessToken: WWW_REASON,
-        getWaMeLink: 'the link URL form is not recorded in the available protocol facts (the inventory names the feature only), so no URL is fabricated here',
-        userCountryCodeGet: 'no phone-number calling-code data table is recorded in the available protocol facts, so a country code cannot be derived from recorded data'
+        getWaMeLink: 'the link URL form is not recorded in any clean donor (the inventory names the feature only, and it was checked for and not found in the clean upstream 7.2.0 donor), so no URL is fabricated here',
+        userCountryCodeGet: 'no phone-number calling-code data table is recorded in any clean donor, so a country code cannot be derived from clean-donor data'
     });
 };
 exports.createRegistrationUnsupported = createRegistrationUnsupported;

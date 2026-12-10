@@ -65,6 +65,19 @@ export interface SignalProvider {
     ownPreKeyBundle(options: {
         oneTimeCount: number;
         rotateSignedPreKey?: boolean;
+        /**
+         * Recovery-receipt bundles only (HB-980): the caller hands
+         * the bundle to ONE peer as a session-recovery answer, so
+         * while the previously handed-out one-time key is still
+         * stored unconsumed the provider re-offers it instead of
+         * minting — an unauthenticated stream of load-phase
+         * failures must not churn published key material away.
+         * Publication bundles must NEVER set this: two bundles
+         * that can both reach peers must carry different one-time
+         * key ids (HB-528 addendum), or the second session built
+         * on the shared key fails once the first consumes it.
+         */
+        reuseUnconsumedOneTimeKey?: boolean;
     }): Promise<OwnPreKeyBundle>;
     processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>;
     /**

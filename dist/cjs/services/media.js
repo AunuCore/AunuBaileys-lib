@@ -32,10 +32,15 @@ const HKDF_INFO = {
     // F2: the group-history bundle download derives with the full
     // info string `WhatsApp Group History Keys` (the derive step
     // wraps the fragment in `WhatsApp … Keys` like every other type).
-    'group-history': 'Group History'
+    'group-history': 'Group History',
+    // The history-sync blob download derives with the full info
+    // string `WhatsApp History Keys`, like every other type.
+    'md-msg-hist': 'History'
 };
 /** Upload path per media type (wire facts). */
 const MEDIA_PATH = {
+    // The history-sync blob is served from the app-state media path.
+    'md-msg-hist': '/mms/md-app-state',
     image: '/mms/image',
     video: '/mms/video',
     audio: '/mms/audio',
@@ -61,7 +66,14 @@ exports.NEWSLETTER_MEDIA_PATH = {
     document: '/newsletter/newsletter-document',
     audio: '/newsletter/newsletter-audio',
     ptt: '/newsletter/newsletter-audio',
-    sticker: '/newsletter/newsletter-image'
+    sticker: '/newsletter/newsletter-image',
+    // HB-965: the gif entry is DERIVED the same way as the
+    // sticker entry above (D-1768-A): in the regular /mms/ table
+    // a gif uploads through the video path ('/mms/video')
+    // because a gif is an animated video, so the newsletter gif
+    // path is the recorded newsletter video path — no new URL
+    // pattern is introduced.
+    gif: '/newsletter/newsletter-video'
 };
 const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net';
 /**
@@ -611,6 +623,19 @@ class MediaService {
                 host: target.hostname
             });
         }
+        // HB-878 addendum 4: an explicit non-default port is
+        // refused too — the host checks above are hostname-only,
+        // so an allowlisted host on an arbitrary port used to
+        // pass verbatim. Mirrors the port refusal parseMediaHost
+        // already applies to caller-supplied hosts (the URL
+        // parser normalises the default https port away, so any
+        // surviving port is non-default).
+        if (target.port.length > 0) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect points at a non-default port', {
+                host: target.hostname,
+                port: target.port
+            });
+        }
         if (response.status === 307 || response.status === 308) {
             return { url: target.toString(), init };
         }
@@ -653,6 +678,16 @@ class MediaService {
                 host: parsed.hostname
             });
         }
+        // HB-878 addendum 4: the port is judged before the
+        // same-host return as well — a landing on an allowlisted
+        // host at a non-default port is outside the allowlist
+        // even when the host never changed.
+        if (parsed.port.length > 0) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL with a non-default port', {
+                host: parsed.hostname,
+                port: parsed.port
+            });
+        }
         if (parsed.hostname === requested.hostname) {
             return;
         }
@@ -680,7 +715,14 @@ class MediaService {
                 reject(mediaTimeoutError(this.timeoutMs));
             };
             signal.addEventListener('abort', onAbort, { once: true });
-            operation().then((value) => {
+            // HB-676 addendum 19: adopt the return value with
+            // Promise.resolve first, mirroring raceFetch (addendum
+            // 15) — a body operation that returns a plain value
+            // instead of a promise used to throw a raw TypeError on
+            // `.then`, which the upload path then reported as a host
+            // failure indistinguishable from a real outage and the
+            // download path burned through its whole resume budget.
+            Promise.resolve(operation()).then((value) => {
                 signal.removeEventListener('abort', onAbort);
                 resolve(value);
             }, (error) => {
@@ -965,6 +1007,15 @@ class MediaService {
                         }
                         if (parsedUrl === undefined ||
                             parsedUrl.protocol !== 'https:' ||
+                            // HB-878 addendum 5: an explicit
+                            // non-default port is refused too —
+                            // the checks here are hostname-only,
+                            // so an allowlisted host on an
+                            // arbitrary port used to be embedded
+                            // into outgoing protos verbatim.
+                            // Mirrors parseMediaHost's port
+                            // refusal.
+                            parsedUrl.port.length > 0 ||
                             !(isAllowedMediaHost(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname))) {
                             throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url outside the media host allowlist', {});
                         }
@@ -1146,7 +1197,21 @@ class MediaService {
                 return blob;
             }
             const keys = deriveMediaKeys(new Uint8Array(request.mediaKey), request.mediaType);
-            return decryptMedia(blob, keys);
+            const plaintext = decryptMedia(blob, keys);
+            // HB-957: the plaintext branch above verifies the
+            // blob against the advertised fileSha256 (HB-724);
+            // the encrypted branch returned the decrypted bytes
+            // unchecked, so a MAC-valid blob whose plaintext
+            // differs from the advertised hash was handed back
+            // silently. When the caller supplied the plaintext
+            // hash, hold the decrypted bytes to the same verdict.
+            if (request.fileSha256 !== undefined) {
+                const digest = new Uint8Array((0, node_crypto_1.createHash)('sha256').update(plaintext).digest());
+                if (!(0, node_crypto_1.timingSafeEqual)(Buffer.from(digest), Buffer.from(request.fileSha256))) {
+                    throw new errors_js_1.KernelError('service/media-hash-mismatch', 'decrypted media hash verification failed; refusing to return it', {});
+                }
+            }
+            return plaintext;
         }
         catch (error) {
             // HB-710 add. 1: the body phase gets the same wrapping

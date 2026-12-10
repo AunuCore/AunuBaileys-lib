@@ -92,17 +92,20 @@ const copyGroupMetadata = (metadata) => ({
  * a fabricated 0 the server never sent.
  */
 const strictNonNegativeInt = (value) => {
-    if (typeof value !== 'number' && typeof value !== 'string') {
+    // Only a plain decimal integer states a count or a stamp:
+    // Number() alone would also accept hex ('0x10'), fractions
+    // ('1.5'), exponents ('1e400' -> Infinity), whitespace (' '
+    // -> 0) and unsafe integers (rounded), and clamping or
+    // truncating those would fabricate a value the server never
+    // sent.
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    }
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) {
         return undefined;
     }
-    if (typeof value === 'string' && value.trim().length === 0) {
-        return undefined;
-    }
-    const parsed = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-        return undefined;
-    }
-    return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed));
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
 };
 /**
  * Parse one recorded encryption-key child (D-1722-A): `key_id` /
@@ -177,11 +180,12 @@ const parseGroupNode = (group) => {
     // non-negative safe integer is the server's size; anything
     // else (and absence) falls back to the participant count,
     // the same fallback the garbage-string case always had.
-    const sizeRaw = (0, iq_js_1.attrOf)(group, 'size');
-    const sizeParsed = sizeRaw === undefined ? Number.NaN : Number(sizeRaw);
-    const size = Number.isFinite(sizeParsed) && sizeParsed >= 0 && sizeParsed <= Number.MAX_SAFE_INTEGER
-        ? Math.trunc(sizeParsed)
-        : participants.length;
+    // HB-897 add. 3: the Number() parse above still accepted
+    // non-decimal-integer forms (' ' -> 0, '0x10' -> 16, '1.5'
+    // -> 1 by truncation); the strict helper rejects those, so
+    // they fall back to the participant count like any other
+    // unstated size.
+    const size = strictNonNegativeInt((0, iq_js_1.attrOf)(group, 'size')) ?? participants.length;
     const metadata = {
         id,
         subject: (0, iq_js_1.attrOf)(group, 'subject') ?? '',
@@ -768,6 +772,14 @@ class GroupsService {
                 throw new errors_js_1.KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {});
             }
         }
+        // HB-954: the action was never guarded — it is used verbatim
+        // as the stanza tag and as the response lookup key, so an
+        // unrecorded string ('bogus', a typo) departed as a stanza
+        // tag and resolved as if applied. Only the four recorded
+        // actions may depart (the communityParticipantsUpdate shape).
+        if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
+            throw new errors_js_1.KernelError('service/invalid-request', "participantsUpdate action must be 'add', 'remove', 'promote' or 'demote'", {});
+        }
         // HB-871: the per-batch emit below carries the normalized id
         // (see updateSubject) — the wire and the cache use that form.
         const id = normalizeGroupId(jid);
@@ -794,7 +806,11 @@ class GroupsService {
                 // outcome at all — reporting it with the default '200' would
                 // fabricate a success the server never stated.
                 const batchOutcomes = [];
-                for (const entry of (0, iq_js_1.childrenNamed)(node, 'participant')) {
+                // HB-982: the response side is capped like every sibling
+                // parser (parseGroupNode) — an anomalous response naming
+                // far more participants than were requested must not
+                // grow the outcomes or the emit without bound.
+                for (const entry of (0, iq_js_1.childrenNamed)(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
                     const entryJid = (0, iq_js_1.attrOf)(entry, 'jid');
                     if (!entryJid) {
                         continue;
@@ -1128,6 +1144,11 @@ class GroupsService {
             throw new errors_js_1.KernelError('groups/invalid-response', 'participating response carried no groups node', {});
         }
         const data = {};
+        // HB-795 add. 6: records the seq guard below proves stale are
+        // kept out of the bulk emit as well as the cache — a host
+        // merging the emit into its store must not regress a newer
+        // value it already applied from a notification.
+        const staleIds = new Set();
         for (const groupNode of (0, iq_js_1.childrenNamed)(groupsNode, 'group').slice(0, MAX_PARTICIPATING_GROUPS)) {
             try {
                 const meta = (0, exports.parseGroupNode)(groupNode);
@@ -1150,9 +1171,11 @@ class GroupsService {
                 // invalidation — moved this key's write sequence after
                 // the bulk query was sent, the bulk record is older
                 // than the cached entry and must not overwrite it.
-                // The emit below still carries the bulk record to
-                // hosts; only the cache write is skipped.
+                // HB-795 add. 6: the emit below must skip it too —
+                // carrying the stale record to hosts regressed the
+                // newer value in any host store merging the emit.
                 if (this.metadataCacheSeq.get(meta.id) !== seqAtSend.get(meta.id)) {
+                    staleIds.add(meta.id);
                     continue;
                 }
                 // HB-794: the cache holds a copy, not the object handed
@@ -1164,7 +1187,7 @@ class GroupsService {
                 continue;
             }
         }
-        this.bus?.emit('groups.update', { groups: Object.values(data) });
+        this.bus?.emit('groups.update', { groups: Object.values(data).filter((meta) => !staleIds.has(meta.id)) });
         return data;
     }
 }

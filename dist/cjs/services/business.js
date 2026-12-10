@@ -12,6 +12,9 @@ const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
 /** One delete stanza carries at most this many product ids (wire cap). */
 const MAX_PRODUCTS_PER_DELETE = 256;
+/** Page bound for the getAllCatalogProducts walk (invariant A: every loop is bounded). */
+const MAX_CATALOG_PAGES = 32;
+const DEFAULT_CATALOG_PAGES = 8;
 const textEncoder = new TextEncoder();
 const textNode = (tag, value) => {
     return { tag, attrs: {}, content: textEncoder.encode(value) };
@@ -176,6 +179,13 @@ class BusinessService {
     start() { }
     dispose() { }
     async getCatalog(jid, limit, cursor) {
+        // HB-952: a non-string or empty jid was dropped by the
+        // encoder, so the catalog query departed with no target
+        // and resolved as if that target had answered. Refuse it
+        // at the boundary (the HB-911 shape).
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'getCatalog requires a non-empty string jid', {});
+        }
         const params = [textNode('limit', String((0, iq_js_1.sanitizeLimit)(limit, 10, 100))), textNode('width', '100'), textNode('height', '100')];
         if (cursor) {
             params.push(textNode('after', cursor));
@@ -200,7 +210,41 @@ class BusinessService {
         }
         return out;
     }
+    /**
+     * Fetch a whole catalog by walking getCatalog's cursor chain:
+     * the host no longer hand-loops the paging (and cannot loop
+     * forever on a repeating cursor). The walk stops after
+     * maxPages pages (sanitised, default DEFAULT_CATALOG_PAGES,
+     * hard cap MAX_CATALOG_PAGES) or when the server repeats a
+     * cursor; `truncated` says whether more pages remained when
+     * the walk stopped.
+     */
+    async getAllCatalogProducts(jid, options) {
+        const maxPages = (0, iq_js_1.sanitizeLimit)(options?.maxPages, DEFAULT_CATALOG_PAGES, MAX_CATALOG_PAGES);
+        const products = [];
+        let cursor;
+        let pagesFetched = 0;
+        let truncated = false;
+        for (;;) {
+            const page = await this.getCatalog(jid, options?.limit, cursor);
+            products.push(...page.products);
+            pagesFetched += 1;
+            if (page.nextPageCursor === undefined) {
+                break;
+            }
+            if (pagesFetched >= maxPages || page.nextPageCursor === cursor) {
+                truncated = true;
+                break;
+            }
+            cursor = page.nextPageCursor;
+        }
+        return { products, pagesFetched, truncated };
+    }
     async getCollections(jid, limit) {
+        // HB-952: same unguarded biz_jid as getCatalog above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'getCollections requires a non-empty string jid', {});
+        }
         const size = (0, iq_js_1.sanitizeLimit)(limit, 51, 200);
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
@@ -308,6 +352,12 @@ class BusinessService {
         return { deleted };
     }
     async getOrderDetails(orderId, token) {
+        // HB-952: a non-string or empty orderId was dropped by the
+        // encoder, so the order query departed with no id and
+        // resolved as if that order had answered.
+        if (typeof orderId !== 'string' || orderId.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'getOrderDetails requires a non-empty string orderId', {});
+        }
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'fb:thrift_iq',

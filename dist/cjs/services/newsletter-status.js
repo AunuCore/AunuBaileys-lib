@@ -29,11 +29,12 @@
 // Every malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'newsletter-status/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.ChannelStatusReceiver = exports.buildChannelStatusAckNode = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
+exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.ChannelStatusService = exports.ChannelStatusReceiver = exports.buildChannelStatusAckNode = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
 const iq_js_1 = require("./iq.js");
 const message_proto_js_1 = require("./message-proto.js");
+const messages_js_1 = require("./messages.js");
 // ---- guards -----------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`newsletter-status/${code}`, message, context);
@@ -275,6 +276,69 @@ class ChannelStatusReceiver {
     }
 }
 exports.ChannelStatusReceiver = ChannelStatusReceiver;
+class ChannelStatusService {
+    port;
+    fetchMetadata;
+    bus;
+    name = 'channel-status';
+    constructor(port, fetchMetadata, bus) {
+        this.port = port;
+        this.fetchMetadata = fetchMetadata;
+        this.bus = bus;
+        // HB-821 pattern (mirrors ChannelStatusReceiver in this same
+        // module): refuse an unusable port or metadata fetch at
+        // construction with a structured error instead of failing
+        // later with a raw TypeError on first use.
+        if (!port || typeof port !== 'object' || typeof port.sendNode !== 'function') {
+            fail('invalid-port', 'ChannelStatusService requires a session port with sendNode');
+        }
+        if (typeof fetchMetadata !== 'function') {
+            fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function');
+        }
+    }
+    // Send-only surface: no port subscription is owned, so there is
+    // nothing to release — start/dispose are no-ops, mirroring the
+    // tree's other send-only services (ChatsService).
+    start() { }
+    dispose() { }
+    /** Post one status to a channel the caller owns or administers. */
+    async postStatus(input) {
+        const record = reqRecord(input, 'channel status post input');
+        const jid = reqNewsletterJid(record['jid']);
+        if (record['content'] === undefined) {
+            fail('invalid-input', 'a channel status needs content');
+        }
+        const content = record['content'];
+        const kind = (0, message_proto_js_1.contentKindOf)(content);
+        let type;
+        if (record['type'] !== undefined) {
+            type = reqString(record['type'], 'channel status type');
+        }
+        else if (kind === 'text') {
+            type = 'text';
+        }
+        else {
+            return fail('type-required', `channel status content of kind "${kind}" needs an explicit type`, { kind });
+        }
+        const metadata = await this.fetchMetadata(jid);
+        const role = metadata && typeof metadata === 'object' && typeof metadata.viewerRole === 'string' ? metadata.viewerRole : undefined;
+        if (role !== 'OWNER' && role !== 'ADMIN') {
+            fail('not-admin', 'only the channel owner or an admin may post a channel status', { role: role ?? null });
+        }
+        const id = (0, messages_js_1.generateMessageId)();
+        const node = (0, exports.buildChannelStatusPublishNode)({ jid, id, content, type });
+        this.port.sendNode(node);
+        return { id, jid, type };
+    }
+    /** Post a plain-text status to a channel the caller owns or administers. */
+    async postTextStatus(jid, text) {
+        if (typeof text !== 'string' || text.length === 0) {
+            fail('invalid-input', 'a text channel status needs a non-empty text', { what: 'text' });
+        }
+        return this.postStatus({ jid, content: { text } });
+    }
+}
+exports.ChannelStatusService = ChannelStatusService;
 /**
  * Parse a status ack node: the id / server_id attributes are read
  * back, and an error carried by the node (an <error> child or an

@@ -5220,3 +5220,205 @@ persis tercatat — tidak ada bentuk wire yang dikarang.
   permukaan: `~/workspace/aunubaileys-tools/support-all-report.md`.
   Docs Limitations TIDAK diubah sesi ini — penghapusan entri docs
   menunggu keputusan parent sesudah verifikasi ini.
+
+## Kampanye perbaikan antrean 3.0.13 — sesi 2026-12-10 (order Aunu "sebelum up fix dulu semua itu")
+
+Seluruh antrean 3.0.13 (67 item) + verifikasi HB-680 add. 1
+dikerjakan dalam 8 batch bertema; semua fix mengarah ke **3.0.13**
+(3.0.12 sudah live lebih dulu dengan cakupan support-all saja).
+127 tes regresi baru di 8 berkas `test/fix313-*.test.mjs`; setiap
+item diverifikasi per situs fix + nama tesnya (pola HB-633 add. 4).
+
+- **Batch A — pipa terima** (`fix313-a-recv`): HB-609 add. 39/40/
+  41/42+43, HB-627 add. 4, HB-742 add. 1 (batas antrean terima
+  `MAX_RECEIVE_QUEUE_BYTES = 8 MiB`, messages.ts), HB-980.
+  Berkas: `src/signal/engine-provider.ts`, `src/services/messages.ts`.
+- **Batch B — pipa kirim** (`fix313-b-send`): HB-518 add. 1,
+  HB-636 add. 14, HB-746 add. 2, HB-789 add. 2, HB-955, HB-960
+  (+add. 1), HB-970 (`MAX_GROUP_MEMBERS = 256`), HB-981,
+  D-1715-B add. 1.
+- **Batch C — signal/store/migrasi** (`fix313-c-signal-store`):
+  HB-625 add. 5, HB-695 add. 6, HB-725 add. 2, HB-913 add. 2+3,
+  HB-956, HB-966, HB-967, HB-975, HB-976. **HB-680 add. 1
+  TERVERIFIKASI**: komponen fix ada di `src/migration/convert.ts`
+  (cabang signing-public 32-byte → prefix 0x05) dan tes regresinya
+  ada + lulus (`test/fix310-a2-signal.test.mjs` + cakupan batch C).
+- **Batch D — client/pairing** (`fix313-d-client`): gerbang tunggal
+  janji UNDERLYING save per instance; HB-944 (+add. 1), HB-945
+  (`requireKeyBytes` di `src/client/payload.ts`), HB-948
+  (+add. 1+2), HB-949, HB-958, HB-963 (clamp `MAX_TIMER_MS` di
+  `src/services/session-watchdog.ts`). Tetangga D: 85/85.
+- **Batch E — validasi layanan** (`fix313-e-services`): HB-943,
+  HB-934 add. 1, HB-947, HB-950, HB-951, HB-952, HB-954, HB-961,
+  HB-795 add. 6, HB-982 (cap 1024 outcomes). Subset regresi 134/134.
+- **Batch F — communities** (`fix313-f-communities`): HB-964,
+  HB-968, HB-969, HB-972, HB-979, HB-983, HB-897 add. 3 (helper
+  `strictNonNegativeInt` diperketat di groups.ts DAN
+  communities.ts: string hanya `^\d+$` + safe-integer, tanpa
+  clamp/trunc).
+- **Batch G — media** (`fix313-g-media`): HB-676 add. 19,
+  HB-768 add. 1, HB-878 add. 4+5, HB-953, HB-957, HB-965
+  (`gif: '/newsletter/newsletter-video'`), HB-973
+  (`assertSendableMedia` di `MessagesService.send()`), HB-974
+  (`PhotoReactions.prepare()` memvalidasi deskriptor upload penuh).
+- **Batch H — fitur** (`fix313-h-features`): HB-946 (parser poll
+  V1/V2/V3/V5/V6), HB-977 (modul baru
+  `src/services/status-interactions.ts`; react = RENCANA
+  tervalidasi, bukan stanza kirim — jalur kirim menolak target
+  broadcast per HB-746 add. 1), HB-978 (modul baru
+  `src/services/external-ad-reply.ts`, permukaan objek saja —
+  nomor field proto tidak tercatat), D-2387-A (PARTIAL jujur:
+  flag objek saja; `buildContextInfo` menolak dengan
+  `content/group-status-wire-unrecorded`).
+
+Perbaikan koordinator atas kolateral antar-batch (semua
+terverifikasi standalone):
+
+- Deadlock gerbang D: tunggu quiescence di-race ke
+  `credsLoadTimeoutMs` (default 10_000) di `performEnd()` dan
+  `saveTimeoutMs` di `dispose()` — fix307-e-client 15/15,
+  fix303ext-client 6/6.
+- Tes lama HB-704 ditulis ulang mem-pin HB-636 add. 14; pola
+  add. 40 disisipkan ke tes kontrol lama (fix303/fix302/
+  fixr2-messages: pesan genuine pembuka rantai sebelum pesan
+  rusak) — 40/40, 3/3, 14/14.
+- Stub tes disesuaikan ke validasi konstruktor HB-789 add. 2
+  (7+ berkas) dan deskriptor upload HB-974 (3 berkas).
+- `stanzaByteSize` (kolateral HB-742 add. 1): guard kepala fungsi
+  — child null / bukan objek / tag bukan string → 0, bukan
+  TypeError.
+- HB-980 disempitkan lewat flag eksplisit
+  `reuseUnconsumedOneTimeKey` (interface signal/provider):
+  re-offer hanya untuk recovery-receipt; pemanggil publik selalu
+  mint key berbeda (invarian HB-528 utuh). Tes kontrol baru
+  mem-pin kedua sisi.
+- HB-577 di-re-pin terhadap opsi "heal" HB-976 yang diizinkan
+  ledger: bootstrap memverifikasi SPK tersimpan dan mint ulang
+  bila tak cocok; tes kini mengkorupsi store SESUDAH bootstrap
+  dan tetap menuntut penolakan `signal/corrupt-signed-pre-key`.
+- massive-signal: ekspektasi kode replay diperbarui ke
+  `signal/replayed-message` persis preskripsi HB-627 add. 4;
+  massive-hb533-addendum: konten image diberi mediaKey 32 byte
+  (disiplin HB-973); fix305-features D-1703-B: gif mengharapkan
+  path newsletter-video (HB-965).
+
+Verifikasi akhir fase fix: build rc=0; `npm run test:types`
+rc=0; suite penuh #1 = 2.612 tes / 2.584 lulus / 28 gagal →
+seluruh kegagalan ditriase standalone (mayoritas flake beban pada
+box 1,5 CPU, load average sempat 5,01; regresi nyata di atas
+diperbaiki dan di-re-run hijau per berkas); suite penuh #2 =
+**2.613 tes / 2.612 lulus / 1 gagal** — satu-satunya gagal
+HB-542 (kontrol timeout 300 ms terukur 2.690 ms di bawah beban),
+flake timing terdokumentasi: lulus standalone berulang saat
+beban reda (2× lulus dari 3 run terisolasi, dan lulus di suite
+salinan publish 3.0.11/3.0.12).
+
+## Fase support-all sisa + helper menyeluruh + SW CH 3.0.13 — sesi 2026-12-10 (perluasan order Aunu 16:04 + 16:10 WIB)
+
+Order lanjutan di sesi yang sama: "supportkan semua sekarang" untuk
+sisa support-all, lalu tambahan helper di semua fitur dan fitur baru
+SW CH (status di channel). Diseksi fakta wire hanya dari donor bersih
+upstream 7.2.0 (monorepo; dibaca via CDN teks repo) dan laporan
+`support-all-report.md`; donor keluarga Mex yang tercatat malware
+tetap terlarang sebagai sumber.
+
+- **Batch I — faset `messages.update` (add-on edit terenkripsi):**
+  parser `parseCore` mencatat field 82 `secretEncryptedMessage`
+  (layout: targetMessageKey=1, encPayload=2, encIv=3, secretEncType=4,
+  remoteKeyId=5) + kasus encoder paritas invarian D; hook
+  `processEncryptedEdit` live penuh (komentar PARTIAL ditulis ulang).
+  Tes `fix313-i-addon` 6/6. Entri katalog D-1475-A ditutup (lihat
+  `spec/content-catalog.md`).
+- **Batch J — event `messaging-history.set` + `.status` NAIK:**
+  cabang protocol type 5 (parse-only) di `message-proto.ts`; dekoder
+  baru `src/services/history-proto.ts`; tipe media `md-msg-hist`
+  (HKDF fragment `History`, path `/mms/md-app-state`); layanan baru
+  `HistorySyncService` (`src/services/history-pipeline.ts`) — gerbang
+  fromMe + syncType processable + predikat, jalur inline/unduh,
+  tracker status complete/paused persis semantik tercatat; routing
+  dep opsional `historySyncProcessor` di `MessagesService` (tanpa dep,
+  perilaku lama utuh); tipe payload event diketatkan. Tes
+  `fix313-j-history` 20/20.
+- **Batch K — 87 metode TETAP BLOCKED, alasan diperbarui:**
+  `unsupported.ts` (80) + `MEX_REASON` di `privacy.ts` (7) kini
+  menyatakan hasil diseksi: permukaan donor bersih diperiksa penuh
+  dan operasi-operasi ini tidak ada di sana; satu-satunya pembawa
+  farmed adalah donor malware terlarang. Tanpa perubahan perilaku.
+  Tes terkait 440/440.
+- **Event `labels.edit` / `labels.association` / `chats.lock` TETAP
+  BLOCKED:** fakta payload lengkap tercatat (SyncActionValue 14/15/50
+  + bentuk emit) di komentar `events-config.ts` dan katalog, tetapi
+  pohon tidak punya pipeline terima app-state (dekoder
+  SyncdPatch/SyncdSnapshot, processSyncAction) — membangunnya di fase
+  ini tidak proporsional dan rawan fabrikasi; modal fase berikut.
+- **Batch L — fitur SW CH:** `ChannelStatusService`
+  (`src/services/newsletter-status.ts`): gerbang peran OWNER/ADMIN
+  fail-closed dari `viewer_metadata.role` (field baru `viewerRole` di
+  `NewsletterMetadata`), type wajib eksplisit untuk konten non-teks,
+  id pesan dibangkitkan internal, hasil ternormalisasi
+  `{id, jid, type}`; helper `postTextStatus`. Tes `fix313-l-swch`
+  11/11.
+- **Batch M1 — helper kelompok 1 (4):** `ChatsService.muteChatFor`
+  (durasi relatif, bukan timestamp absolut), `BusinessService.
+  getAllCatalogProducts` (paginasi cursor berbatas + laporan
+  truncated), `ContactsService.deleteSidelistEntry` (menutup builder
+  yatim), `buildEqualSplitPayment` (bagi rata persis dalam ribuan).
+  groups/presence/username/usync-protocols terklasifikasi sudah
+  ergonomis. Tes `fix313-m1-helpers` 9/9.
+- **Batch M2 — helper kelompok 2 (4):** `PollManager.
+  ingestVoteByOptions` + `encryptVoteForPoll` (nama opsi → hash,
+  tanpa rakit argumen posisional), `ScheduledMessageRegistry.
+  dueEntries` (enumerasi jatuh tempo lintas chat, read-only),
+  `resendTargetForDeleted` (target kirim-ulang anti-delete
+  tervalidasi). communities diaudit saja (sudah ergonomis); sisanya
+  terklasifikasi ergonomis/deferred-by-design. Tes
+  `fix313-m2-helpers` 9/9.
+- **Assembly koordinator:** seluruh ekspor baru didaftarkan di
+  `src/services/index.ts` (ChannelStatusService, HistorySyncService +
+  dekoder history-proto, helper M1/M2, tipe payload history);
+  katalog konten: penutupan D-1475-A + entri
+  `historySyncNotification`.
+
+Verifikasi akhir fase: build rc=0; `npm run test:types` rc=0;
+suite penuh #3 = **2.668 tes / 2.667 lulus / 1 gagal** —
+satu-satunya gagal HB-542 (kontrol connectTimeoutMs=300 terukur
+2.373–3.226 ms di bawah beban; flake timing terdokumentasi yang
+sama seperti suite #1/#2: lulus pada run terisolasi saat beban reda
+dan di suite salinan publish 3.0.11/3.0.12; jalur koneksi klien
+tidak disentuh fase ini).
+
+## Penutupan dua item terakhir antrean 3.0.13 — sesi 2026-12-10 (lanjutan kampanye)
+
+- **HB-973 addendum 1** — `src/services/messages.ts`: cek
+  `assertSendableMedia` (HB-973) hanya menjangkau lima kind media
+  top-level, sehingga media keyless non-plaintext yang bersarang di
+  `stickerAudio.sticker`, `stickerAudio.audio`, dan `product.image`
+  tetap terkirim sebagai sukses palsu. Cek per-slot diekstrak ke
+  `assertMediaSlotSendable`; tabel baru `NESTED_MEDIA_SLOTS`
+  memetakan kind komposit ke slot bersarangnya dan penolakan yang
+  sama (`messages/invalid-input`) kini menjangkau ketiganya; slot
+  yang bukan record tetap diserahkan ke verdict struktural encoder.
+  Tes regresi: lima kasus baru di `test/fix313-g-media.test.mjs`
+  (tiga penolakan + kontrol berkunci + kontrol plaintext HB-724).
+  Probe adjudikasi HB-973 add. 1 sesudah perbaikan: T1/T2/T5 kini
+  THREW (sebelumnya SENT), T3/T4 tidak berubah.
+- **HB-984** — `src/services/media-inspect.ts`: `findMedia` buta
+  terhadap komposit `stickerAudio` pada bentuk parsed, sehingga
+  stiker suara yang kedua sisinya berkunci lengkap + berlokasi
+  dilaporkan `missing-media` dan `getMediaType` mengembalikan
+  undefined. Keputusan desain parent: `findMedia` men-descent ke
+  `stickerAudio` dan melaporkan sub-media LENGKAP pertama dengan
+  prioritas sticker lalu audio; kelengkapan dinilai dengan aturan
+  kesiapan yang sama seperti inspeksi (kunci 32 byte yang dapat
+  dipakai — atau pasangan hash plaintext, pengecualian HB-633
+  add. 4 — plus lokasi), sehingga sisi yang tak lengkap tidak
+  membayangi sisi yang lengkap dan pesan tanpa sisi lengkap tetap
+  `missing-media` seperti sebelumnya. Tes regresi: berkas baru
+  `test/fix313-g2-media-inspect.test.mjs` (kedua sisi lengkap →
+  sticker; hanya audio lengkap → audio; sticker berkunci tanpa
+  lokasi → audio; tak ada sisi lengkap → missing-media; kontrol
+  media top-level tidak berubah).
+
+Verifikasi: build rc=0 (ESM + CJS + postbuild);
+`node --test test/fix313-g-media.test.mjs test/fix313-g2-media-inspect.test.mjs`
+= **38 tes / 38 lulus / 0 gagal**.

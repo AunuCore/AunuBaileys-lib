@@ -255,6 +255,10 @@ export const parseNewsletterMetadata = (raw) => {
     if (muteState !== undefined) {
         metadata.muteState = muteState;
     }
+    const viewerRole = viewer ? stringField(viewer, 'role') : undefined;
+    if (viewerRole !== undefined) {
+        metadata.viewerRole = viewerRole;
+    }
     return metadata;
 };
 /** Cap on insight entries taken from one answer (invariant A: every collection is bounded). */
@@ -361,6 +365,14 @@ export class NewsletterService {
     start() { }
     dispose() { }
     async getNewsletterMetadata(jid) {
+        // HB-961: an undefined/empty jid was dropped by
+        // JSON.stringify inside queryMex, so the query departed
+        // without a target and resolved with another channel's
+        // answer. Refuse it at the boundary (the fetchInsights
+        // shape below).
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'getNewsletterMetadata requires a channel JID', {});
+        }
         const variables = {
             fetch_creation_time: true,
             fetch_full_image: true,
@@ -436,12 +448,27 @@ export class NewsletterService {
         return parseNewsletterPendingInvites(raw);
     }
     async createNewsletter(name, description) {
+        // HB-961: an undefined name was dropped by JSON.stringify,
+        // so the create departed with an input naming nothing; a
+        // present-but-wrong-typed description rode the same hole.
+        // An absent description stays the explicit null the wire
+        // shape already records.
+        if (typeof name !== 'string' || name.length === 0) {
+            throw new KernelError('service/invalid-request', 'createNewsletter requires a non-empty string name', {});
+        }
+        if (description !== undefined && typeof description !== 'string') {
+            throw new KernelError('service/invalid-request', 'createNewsletter description must be a string when present', {});
+        }
         const raw = await this.iq.queryMex({ input: { name, description: description ?? null } }, QUERY_IDS.create, DATA_PATHS.create);
         const metadata = parseNewsletterMetadata(raw);
         this.bus?.emit('newsletter.status', { jid: metadata.id, status: 'created' });
         return metadata;
     }
     async deleteNewsletter(jid) {
+        // HB-961: same unguarded newsletter_id as followNewsletter below.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'deleteNewsletter requires a channel JID', {});
+        }
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.delete, DATA_PATHS.delete);
         this.bus?.emit('newsletter.status', { jid, status: 'deleted' });
     }
@@ -540,6 +567,22 @@ export class NewsletterService {
         return outcomes;
     }
     async updateNewsletter(jid, updates) {
+        // HB-961: an undefined/empty jid was dropped by
+        // JSON.stringify, so the update departed without a
+        // newsletter_id; an undefined update value (a name or
+        // description the caller never supplied) was dropped the
+        // same way, leaving an empty updates object that still
+        // resolved and emitted as a change. Every public wrapper
+        // funnels through here, so the guard lives at this choke
+        // point.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'updateNewsletter requires a channel JID', {});
+        }
+        for (const [field, value] of Object.entries(updates)) {
+            if (value === undefined) {
+                throw new KernelError('service/invalid-request', `updateNewsletter requires a defined ${field} value`, {});
+            }
+        }
         await this.iq.queryMex({ newsletter_id: jid, updates: { ...updates, settings: null } }, QUERY_IDS.updateMetadata, DATA_PATHS.update);
         // Picture updates carry base64 image bytes on the wire; the
         // event reports that the picture changed, never the bytes.
@@ -566,14 +609,29 @@ export class NewsletterService {
         return this.updateNewsletter(jid, { picture: '' });
     }
     async followNewsletter(jid) {
+        // HB-961: an undefined/empty jid was dropped by
+        // JSON.stringify inside queryMex, so the query departed
+        // without a target, resolved, and emitted a success event
+        // for a channel that was never named.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'followNewsletter requires a channel JID', {});
+        }
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.follow, DATA_PATHS.follow);
         this.bus?.emit('newsletter-participants.update', { jid, action: 'follow' });
     }
     async unfollowNewsletter(jid) {
+        // HB-961: same unguarded newsletter_id as followNewsletter above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'unfollowNewsletter requires a channel JID', {});
+        }
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow);
         this.bus?.emit('newsletter-participants.update', { jid, action: 'unfollow' });
     }
     async muteNewsletter(jid) {
+        // HB-961: same unguarded newsletter_id as followNewsletter above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'muteNewsletter requires a channel JID', {});
+        }
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.mute, DATA_PATHS.mute);
         // HB-669: every other channel state mutation in this class
         // emits after the Mex call succeeds; mute must too, so stores
@@ -581,6 +639,10 @@ export class NewsletterService {
         this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'ON' } });
     }
     async unmuteNewsletter(jid) {
+        // HB-961: same unguarded newsletter_id as followNewsletter above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'unmuteNewsletter requires a channel JID', {});
+        }
         await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unmute, DATA_PATHS.unmute);
         this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'OFF' } });
     }
@@ -723,6 +785,10 @@ export class NewsletterService {
         }
     }
     async getSubscribers(jid) {
+        // HB-961: same unguarded newsletter_id as followNewsletter above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new KernelError('service/invalid-request', 'getSubscribers requires a channel JID', {});
+        }
         const raw = await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers);
         if (!isRecord(raw) || raw.subscribers === undefined) {
             throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried no count', {});

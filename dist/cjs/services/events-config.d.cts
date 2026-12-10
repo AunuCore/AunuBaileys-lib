@@ -1,5 +1,69 @@
 export declare const SERVICE_EVENT_NAMES: readonly ["connection.update", "creds.update", "messaging-history.set", "messaging-history.status", "chats.upsert", "chats.update", "chats.delete", "lid-mapping.update", "presence.update", "contacts.upsert", "contacts.update", "messages.upsert", "messages.update", "messages.delete", "messages.media-update", "messages.reaction", "messages.decrypt-failure", "messages.meta-ai", "message-receipt.update", "groups.upsert", "groups.update", "group-participants.update", "group.join-request", "group.member-tag.update", "blocklist.set", "blocklist.update", "call", "labels.edit", "labels.association", "newsletter.reaction", "newsletter.view", "newsletter-participants.update", "newsletter-settings.update", "newsletter.status", "message-capping.update", "chats.lock", "settings.update", "interop", "session.watchdog"];
 export type ServiceEventName = (typeof SERVICE_EVENT_NAMES)[number];
+/** One chat record of a 'messaging-history.set' payload: the conversation facts the history pipeline surfaces, plus its last message only. */
+export interface MessagingHistoryChat {
+    id: string;
+    conversationTimestamp?: number;
+    lastMsgTimestamp?: number;
+    unreadCount?: number;
+    name?: string;
+    displayName?: string;
+    archived?: boolean;
+    readOnly?: boolean;
+    pinned?: number;
+    muteEndTime?: number;
+    ephemeralExpiration?: number;
+    pnJid?: string;
+    lidJid?: string;
+    username?: string;
+    accountLid?: string;
+    messages?: MessagingHistoryMessage[];
+}
+/** One contact record of a 'messaging-history.set' payload. */
+export interface MessagingHistoryContact {
+    id: string;
+    notify?: string;
+    name?: string;
+}
+/** One message record of a 'messaging-history.set' payload; `message` is the content parser's ParsedMessage, kept opaque here so this module stays dependency-free. */
+export interface MessagingHistoryMessage {
+    key: {
+        remoteJid: string;
+        fromMe?: boolean;
+        id: string;
+        participant?: string;
+    };
+    message?: unknown;
+    messageTimestamp?: number;
+    status?: number;
+    participant?: string;
+    pushName?: string;
+    messageSecret?: Uint8Array;
+}
+/** One LID ↔ phone-number mapping of a 'messaging-history.set' payload. */
+export interface MessagingHistoryLidPnMapping {
+    lid: string;
+    pn: string;
+}
+/** The 'messaging-history.set' payload, tightened to the shape the history pipeline emits. */
+export interface MessagingHistorySetPayload {
+    chats: MessagingHistoryChat[];
+    contacts: MessagingHistoryContact[];
+    messages: MessagingHistoryMessage[];
+    lidPnMappings?: MessagingHistoryLidPnMapping[];
+    isLatest?: boolean;
+    progress?: number;
+    syncType?: number;
+    pastParticipants?: Uint8Array[];
+    chunkOrder?: number;
+    peerDataRequestSessionId?: string;
+}
+/** The 'messaging-history.status' payload: a sync tracker's terminal or paused verdict for one sync type. */
+export interface MessagingHistoryStatusPayload {
+    syncType: number;
+    status: 'complete' | 'paused';
+    explicit: boolean;
+}
 /** Loosely-structured payloads: principal fields only, per event. */
 export type ServiceEventMap = {
     'connection.update': {
@@ -10,15 +74,8 @@ export type ServiceEventMap = {
     'creds.update': {
         changed?: string[];
     };
-    'messaging-history.set': {
-        chats?: unknown[];
-        messages?: unknown[];
-        isLatest?: boolean;
-    };
-    'messaging-history.status': {
-        progress?: number;
-        status?: string;
-    };
+    'messaging-history.set': MessagingHistorySetPayload;
+    'messaging-history.status': MessagingHistoryStatusPayload;
     'chats.upsert': {
         chats: unknown[];
     };
@@ -168,6 +225,9 @@ export type ServiceEventMap = {
  * HB-768: autoJoinChannels / autoJoinLimit / cachedGroupMetadata
  * were removed — they were declared with no runtime consumer and no
  * path from ClientOptions, so setting them silently did nothing.
+ * HB-768 addendum 1: fetchAgent / customUploadHosts / mediaCache
+ * were removed for the same reason (the media service's own
+ * customUploadHosts option, a plain string list, is unaffected).
  */
 export interface ClientConfigOptions {
     /** WebSocket endpoint URL. Default: the production endpoint. */
@@ -188,16 +248,10 @@ export interface ClientConfigOptions {
     browser?: [string, string, string];
     /** Display name pushed for the account. Default: none. */
     pushName?: string;
-    /** Fetch implementation/agent for media HTTP. Default: global fetch. */
-    fetchAgent?: unknown;
     /** Print the pairing QR to the terminal. Default: false. */
     printQrInTerminal?: boolean;
     /** Emit events for the account's own actions. Default: true. */
     emitOwnEvents?: boolean;
-    /** Extra media upload hosts tried before the server-provided ones. Default: []. */
-    customUploadHosts?: {
-        hostname: string;
-    }[];
     /** Delay between message retry attempts in ms. Default: 250. */
     retryRequestDelayMs?: number;
     /** Maximum send retries per message. Default: 5. */
@@ -221,8 +275,6 @@ export interface ClientConfigOptions {
     markOnlineOnConnect?: boolean;
     /** Default country calling code for number normalisation. Default: none. */
     countryCode?: string;
-    /** Media cache store. Default: in-memory bounded cache. */
-    mediaCache?: unknown;
     /** Retry-counter cache store. Default: in-memory bounded cache. */
     msgRetryCounterCache?: unknown;
     /** Cap for the sent-message cache. Default: 1000. */

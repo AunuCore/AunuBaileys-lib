@@ -312,8 +312,11 @@ class InMemorySignalStore {
         // only fail later, inside the engine adapter's JSON.parse, as
         // a misleading corrupt-session error — reject it at the save
         // boundary instead, like the auth-state adapter does.
-        if (typeof serialized !== 'string') {
-            throw new errors_js_1.SignalError('invalid-record', 'a session record must be a serialized string');
+        // HB-625 addendum 5: an EMPTY string passes that typeof check
+        // and poisons the slot in exactly the same way (JSON.parse('')
+        // throws), overwriting a working session — reject it too.
+        if (typeof serialized !== 'string' || serialized.length === 0) {
+            throw new errors_js_1.SignalError('invalid-record', 'a session record must be a non-empty serialized string');
         }
         setBounded(this.sessions, MAX_SESSIONS, address, serialized, (key) => this.noteEviction('session', key));
     }

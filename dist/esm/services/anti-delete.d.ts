@@ -1,4 +1,5 @@
 import type { MessagesService, StoredMessage } from './messages.js';
+import type { ContentInput } from './message-proto.js';
 /** Recorded default retention: 2,000 messages. */
 export declare const ANTI_DELETE_DEFAULT_MAX_MESSAGES = 2000;
 /** Recorded default retention: 6 hours. */
@@ -43,6 +44,24 @@ export declare class AntiDeleteWatcher {
     stop(): void;
     private handleContent;
 }
+/** The validated re-send target a deleted message's retained copy yields: the chat to send to and the content to send. */
+export interface DeletedMessageResendTarget {
+    chat: string;
+    content: ContentInput;
+}
+/**
+ * Ergonomic restore helper for deletion handlers: turn a
+ * DeletedMessageInfo into the exact (chat, content) pair the host's
+ * own send path needs to re-send the retained copy. This module
+ * sends nothing itself (see the header); what the helper removes is
+ * the host-side guesswork — which chat is authoritative (the
+ * deletion's chat, cross-checked against the retained copy's own
+ * chat) and whether there is a usable copy at all. A deletion the
+ * watcher never saw (or has already evicted) is a structured
+ * 'runtime/anti-delete-message-unavailable' refusal, never an
+ * undefined content the host might send by accident.
+ */
+export declare const resendTargetForDeleted: (info: DeletedMessageInfo) => DeletedMessageResendTarget;
 /** Recorded one-call surface: start an anti-delete watch and get its stop handle. */
 export declare const onMessageDeleted: (messages: MessagesService, handler: AntiDeleteHandler, options?: AntiDeleteOptions) => AntiDeleteWatcher;
 //# sourceMappingURL=anti-delete.d.ts.map

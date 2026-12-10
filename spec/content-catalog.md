@@ -331,7 +331,7 @@ Vektor:
 |---|---|
 | Nama bentuk | Pembuatan poll |
 | Kunci konten publik | `pollCreation` |
-| Bentuk proto | Pesan pembuatan poll V3 (field 64): encKey 1, name 2, options 3 (Option: optionName 1, optionHash 2 = hex SHA-256 nama opsi), selectableOptionsCount 4, contextInfo 5 |
+| Bentuk proto | Pesan pembuatan poll V3 (field 64): encKey 1, name 2, options 3 (Option: optionName 1, optionHash 2 = hex SHA-256 nama opsi), selectableOptionsCount 4, contextInfo 5. Sisi TERIMA (HB-946): tata letak dalam yang sama tiba pada field luar V1 (49), V2 (60), V5 (111), dan V6 (119) dari klien lain — kelimanya di-parse sebagai `pollCreation`; generate tetap hanya V3 (field 64), sehingga paritas generate↔relay tetap satu fungsi (parse V1/V2/V5/V6 → relay menulis ulang sebagai V3) |
 | Aturan generate | name wajib; daftar pilihan wajib tidak kosong dan setiap pilihan string tidak kosong (daftar kosong ditolak content/invalid-poll-options); selectableCount 1..jumlah pilihan; encKey 32 byte bila ada |
 | Syarat relay | Node `<biz>`: tidak. Stempel: ya bila pemanggil memasok secret — PollManager menyamakan stempel messageSecret dengan encKey |
 | Syarat kutipan dan sebutan | contextInfo baku |
@@ -3440,3 +3440,110 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
   `test/fix305-fold2-channel.test.mjs` (plaintext child deepEqual
   `buildOutgoing(content).protoBytes`, encryptCalls === 0, commit
   store di bawah JID channel, nol dead letter).
+
+---
+
+# Batch fix313-H — fitur konten yang belum dialokasikan
+
+## HB-977 — View/react status pengguna (`status@broadcast`)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | view / react status pengguna |
+| Kunci publik | (bukan kunci konten) — `buildStatusViewReceiptNode` / `buildStatusReactionPlan` / `makeUserStatusInteractor` di `src/services/status-interactions.ts` |
+| Bentuk wire | View = SATU stanza receipt `{tag:'receipt', attrs:{id, to:'status@broadcast', participant:<bentuk alamat penulis persis>, type:'read', t:<detik>, class:'status'}}` TANPA `addressing_mode` (menambahkannya membuat stanza diterima tapi view tidak pernah tampil). React = daftar audiens `statusJidList=[penulis, sendiri]` SATU domain saja (keduanya `@lid` ATAU keduanya `@s.whatsapp.net`); participant adalah bentuk penulis persis dari pesan masuk; TANPA `addressing_mode`; audiens campuran di-ACK tapi penulis tidak pernah melihat reaksi. Status sendiri di-skip (pemilik tidak pernah tampil sebagai viewer/liker statusnya sendiri) |
+| Aturan generate | id + penulis wajib string tidak kosong; penulis wajib alamat pengguna (PN/LID); cap waktu detik integer non-negatif; domain campuran pada react ditolak `status-interactions/mixed-domain`; status sendiri ditolak `status-interactions/own-status` |
+| Syarat relay | — (receipt adalah stanza, bukan konten proto; react adalah rencana pengalamatan untuk jalur kirim broadcast milik host — jalur kirim pesan pohon menolak target broadcast) |
+| Status vektor | Terverifikasi — vektor `status-view-receipt` di bawah + tes `test/fix313-h-features.test.mjs` |
+
+Vektor (bentuk node, bukan proto):
+
+```json
+{
+  "name": "status-view-receipt",
+  "shape": "view status pengguna",
+  "node": { "tag": "receipt", "attrs": { "id": "STATUS1", "to": "status@broadcast", "participant": "628111@s.whatsapp.net", "type": "read", "t": "1700000000", "class": "status" } },
+  "notes": "Receipt view status: class 'status', tanpa addressing_mode. participant adalah bentuk penulis persis."
+}
+```
+
+## HB-978 — Builder `externalAdReply`
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | external ad reply context (builder objek) |
+| Kunci publik | (bukan kunci konten) — `buildExternalAdReplyContext` di `src/services/external-ad-reply.ts` |
+| Bentuk tercatat | Builder mengambil opsi `{title, body, thumbnailUrl, sourceUrl, mediaType, renderLargerThumbnail, showAdAttribution}` dan mengembalikan objek `{contextInfo: {externalAdReply: {...opsi}}}` — bentuk pengembalian inilah kontrak tercatatnya. NOMOR field proto sub-pesan ad reply di dalam contextInfo TIDAK tercatat di pohon — enkode byte = **PARTIAL / wire-unrecorded**; modul tidak membangun byte proto dari objek ini |
+| Aturan generate | Setiap field opsional divalidasi di batas (string tidak kosong; mediaType integer non-negatif; flag boolean); objek opsi tanpa satu pun field ditolak `content/invalid-external-ad-reply`; field yang tidak dipasok tidak pernah diberi nilai bawaan karangan |
+| Syarat relay | Mengikuti konten pembawa yang dipilih host |
+| Status vektor | Terverifikasi (lokal) — vektor `external-ad-reply-context` |
+
+Vektor:
+
+```json
+{
+  "name": "external-ad-reply-context",
+  "shape": "external ad reply context (builder objek)",
+  "object": { "contextInfo": { "externalAdReply": { "title": "Judul", "sourceUrl": "https://example.test/ad", "mediaType": 1, "renderLargerThumbnail": true, "showAdAttribution": true } } },
+  "notes": "Hasil builder atas opsi {title, sourceUrl, mediaType:1, renderLargerThumbnail:true, showAdAttribution:true}; field yang tidak dipasok (body, thumbnailUrl) tidak muncul."
+}
+```
+
+## D-2387-A — Flag `contextInfo.isGroupStatus` (status di dalam grup)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | group status flag (local) |
+| Kunci publik | (bukan kunci konten) — flag `groupStatus` pada masukan berkonten (`Contextual`, `src/services/message-proto.ts`), helper `withGroupStatus` / `groupStatusOf` (`src/services/content.ts`) |
+| Bentuk tercatat | Pada kiriman ke grup, konten dalam di-generate rekursif lalu flag `contextInfo.isGroupStatus = true` dicap pada pesan dalam (bukan wrapper proto, bukan stanza khusus) — "post status/story langsung di dalam grup". NOMOR field contextInfo untuk `isGroupStatus` TIDAK tercatat di mana pun — enkode byte = **PARTIAL / wire-unrecorded**; `buildMessageProto` atas konten ber-flag menolak `content/group-status-wire-unrecorded` (preseden D-1506-A `isSpoiler`) |
+| Aturan generate | `groupStatus` bila hadir wajib boolean — selain itu penolakan terstruktur `content/invalid-group-status` di batas konteks |
+| Syarat relay | Mengikuti konten pembawanya |
+| Status vektor | Terverifikasi (lokal) — vektor `group-status-flag` |
+
+Vektor:
+
+```json
+{
+  "name": "group-status-flag",
+  "shape": "group status flag (local)",
+  "content": { "extendedText": { "text": "halo grup", "groupStatus": true } },
+  "notes": "Bentuk objek lokal: withGroupStatus menandai konten; groupStatusOf membacanya kembali; byte builder menolak dengan content/group-status-wire-unrecorded karena nomor field tidak tercatat."
+}
+```
+
+<!-- fragment fix313: penutupan D-1475-A + entri historySyncNotification -->
+
+## D-1475-A — add-on edit terenkripsi-rahasia: nomor field TERCATAT (menutup PARTIAL)
+
+Fase support-all sisa 3.0.13 membedah skema referensi bersih dan mencatat
+nomor field yang selama ini hilang: pesan pembawa membawa sub-pesan
+`secretEncryptedMessage` pada **field 82**. Layout sub-pesannya:
+`targetMessageKey` = 1 (MessageKey), `encPayload` = 2 (bytes),
+`encIv` = 3 (bytes), `secretEncType` = 4 (varint; EVENT_EDIT=1,
+MESSAGE_EDIT=2, MESSAGE_SCHEDULE=3, POLL_EDIT=4, POLL_ADD_OPTION=5),
+`remoteKeyId` = 5 (string). Parser `parseCore`
+(`src/services/message-proto.ts`) kini mencatat field ini sebagai kunci
+konten `secretEncryptedMessage`, dan `encodeShape` menulisnya kembali
+dengan layout identik — paritas generate↔relay satu fungsi (invarian D).
+Hook terima `MessagesService.processEncryptedEdit` dengan demikian live
+penuh lewat jalur dekripsi → commit biasa: add-on MESSAGE_EDIT yang
+terdekripsi memancarkan `messages.update`, kegagalan dekripsi memancarkan
+`messages.decrypt-failure` terstruktur. Status entri ini: **penuh**
+(bukan PARTIAL lagi).
+
+Vektor emas: `test/fix313-i-addon.test.mjs` — round-trip build→parse
+node identik; tag field 82 wire-type 2 (varint tag `[0x92, 0x05]`);
+faset absen tetap absen; terima ujung-ke-ujung memancarkan
+`messages.update` untuk kunci target.
+
+## Notifikasi sinkronisasi riwayat (`historySyncNotification`) — terima saja
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | history sync notification (protocol, receive) |
+| Kunci publik | `historySyncNotification` pada `ContentInput` (`HistorySyncNotificationInput`, `src/services/message-proto.ts`) |
+| Bentuk proto | `ProtocolMessage` type 5 (HISTORY_SYNC_NOTIFICATION) membawa sub-pesan pada field 6: `fileSha256`=1, `fileLength`=2, `mediaKey`=3, `fileEncSha256`=4, `directPath`=5, `syncType`=6, `chunkOrder`=7, `originalMessageId`=8, `progress`=9, `oldestMsgInChunkTimestampSec`=10, `initialHistBootstrapInlinePayload`=11, `peerDataRequestSessionId`=12 |
+| Aturan generate | TIDAK ada jalur generate: bentuk ini terima saja. `encodeShape` menolaknya lewat `unknown-shape` yang sudah ada — tidak ada enkode yang dikarang |
+| Syarat relay | Tidak berlaku (tidak pernah di-relay sebagai pesan chat) |
+| Perutean | `MessagesService` mengarahkan konten ini ke prosesor riwayat terinjeksi (`historySyncProcessor`) sesudah dedup dan TIDAK meng-commit-nya sebagai pesan chat; tanpa prosesor ter-wire, perilaku lama utuh. Pemrosesan dokumennya di `HistorySyncService` (`src/services/history-pipeline.ts`) + dekoder `src/services/history-proto.ts`; unduhan memakai tipe media `md-msg-hist` |
+| Status vektor | Terverifikasi (lokal) — vektor emas di `test/fix313-j-history.test.mjs` (dokumen HistorySync via ProtoWriter + deflate zlib; jalur inline; jalur unduh downloader palsu; tracker status) |

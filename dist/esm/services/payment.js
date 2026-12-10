@@ -233,6 +233,44 @@ export const buildSplitPayment = (input) => {
     }
     return { payload, content: toContent(payload.title ?? 'Split payment', lines, payload) };
 };
+/** Local cap on equal-split participants (invariant A: every collection is bounded). */
+export const MAX_EQUAL_SPLIT_PARTICIPANTS = 256;
+/**
+ * Build a split payment whose shares are computed from the total:
+ * the host no longer hand-divides the amount (the classic failure
+ * is shares that do not add up to the total, which buildSplitPayment
+ * then refuses). The division is exact in thousandths — every share
+ * is floor(total / n) and the remainder is distributed one
+ * thousandth at a time to the first participants, in order, so the
+ * shares always sum to the total. A total too small to give every
+ * participant a positive share is refused by buildSplitPayment's
+ * own positive-share guard.
+ */
+export const buildEqualSplitPayment = (input) => {
+    const record = reqRecord(input, 'invalid-split-payment', 'equalSplitPayment');
+    const total = readMoney(record['total']);
+    const rawParticipants = Array.isArray(record['participants']) ? record['participants'] : [];
+    if (rawParticipants.length === 0) {
+        fail('invalid-split-payment', 'equalSplitPayment.participants must be a non-empty array of participant identifiers');
+    }
+    if (rawParticipants.length > MAX_EQUAL_SPLIT_PARTICIPANTS) {
+        fail('invalid-split-payment', `equalSplitPayment accepts at most ${MAX_EQUAL_SPLIT_PARTICIPANTS} participants`, {
+            count: rawParticipants.length
+        });
+    }
+    const count = rawParticipants.length;
+    const base = Math.floor(total.amount1000 / count);
+    const remainder = total.amount1000 - base * count;
+    const participants = rawParticipants.map((participant, index) => ({
+        participant,
+        amount: { currencyCode: total.currencyCode, amount1000: base + (index < remainder ? 1 : 0) }
+    }));
+    return buildSplitPayment({
+        ...record,
+        total,
+        participants: participants
+    });
+};
 const validateSplitUpdatePayload = (record) => {
     const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPaymentUpdate.requestId');
     if (record['status'] === undefined) {

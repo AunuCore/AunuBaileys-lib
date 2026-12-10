@@ -1044,6 +1044,16 @@ class MsgStubSignal {
 		return { kind: 'msg', body: protoBytes }
 	}
 
+	// HB-789 add. 2: the MessagesService constructor refuses a
+	// provider without the full send surface.
+	async encryptForGroup(_groupId, plaintext) {
+		return plaintext
+	}
+
+	async createGroupSession() {
+		return { distributionMessage: new Uint8Array([1, 2, 3]), keyId: 42 }
+	}
+
 	async processPeerBundle() {}
 
 	async resetPeer() {}

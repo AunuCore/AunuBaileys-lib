@@ -691,6 +691,17 @@ class ClientFacade implements Client, SessionPort {
 	private endInFlight: Promise<void> | undefined
 	/** HB-924: the live credentials object a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
 	private lastSaveRepair: Credentials | undefined
+	/**
+	 * The underlying credential-store saves currently in flight
+	 * (HB-944 / HB-948 family): a save whose race is still parked —
+	 * or that already lost its timeout race, or a fire-and-forget
+	 * repair save — keeps writing in the background, and end() must
+	 * not return while any of them can still land over a successor
+	 * client's credentials in a shared store. performEnd() awaits
+	 * this set to quiescence, the same gate the pairing-code
+	 * manager's dispose() applies to its own saves.
+	 */
+	private readonly credsSavesInFlight = new Set<Promise<void>>()
 	/** Serializes tracked sends so a frame is encrypted only after the previous frame's handoff settles (HB-891); the chain never rejects. */
 	private trackedSendChain: Promise<void> = Promise.resolve()
 	/**
@@ -1407,6 +1418,43 @@ class ClientFacade implements Client, SessionPort {
 		// snapshot rollback as part of shutdown (recorded semantics:
 		// rollback on expiry, cancel, and end).
 		await this.pairingCodeManager.dispose()
+		// HB-944 / HB-948 add. 2: the manager dispose above joins
+		// the manager's own saves, but THIS client's saves (the
+		// finishPairing completion save, the doConnect recovery
+		// persist, a repair save) are a separate chain — a save
+		// still parked, or one that already lost its timeout race,
+		// would land after end() returns and overwrite a successor
+		// client's credentials in the shared store. Await the
+		// underlying saves to quiescence before returning.
+		// `ended` is already set, so a late settlement cannot
+		// spawn a fresh repair save while this loop runs. The
+		// wait is bounded by the same store budget the saves
+		// themselves race (credsLoadTimeoutMs): a store that
+		// never answers must not park end() forever (HB-827
+		// add. 1 — end() returns while a save is still held,
+		// and that save's own post-save guard keeps it from
+		// emitting or promoting after close).
+		if (this.credsSavesInFlight.size > 0) {
+			let boundTimer: ReturnType<typeof setTimeout> | undefined
+			const bound = new Promise<void>((resolve) => {
+				boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs)
+				boundTimer.unref?.()
+			})
+			const quiescence = (async () => {
+				while (this.credsSavesInFlight.size > 0) {
+					await Promise.allSettled([...this.credsSavesInFlight])
+				}
+			})()
+			try {
+				// Whichever side loses keeps the race's handlers:
+				// the quiescence loop can only settle, never reject.
+				await Promise.race([quiescence, bound])
+			} finally {
+				if (boundTimer !== undefined) {
+					clearTimeout(boundTimer)
+				}
+			}
+		}
 		this.reconnectTimer.stop()
 		this.cancelScheduledPrewarm('client-ended')
 		this.stopSignedPreKeyRotation()
@@ -1511,6 +1559,18 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	async completePairing(rawCreds: RawCredentials): Promise<void> {
+		if (this.ended) {
+			// HB-944 add. 1: a completion STARTED after end() began
+			// (the machine is still in an awaiting state while
+			// performEnd parks on the transport close) used to run
+			// its save into the shared store and only then refuse
+			// with client-closed — the post-save guard never undid
+			// the write. Refuse up front, mirroring
+			// requestPairingCode's closed-client guard (HB-731
+			// add. 1): a closed client issues no store writes.
+			throw new SessionError('client-closed', 'the client has been closed')
+		}
+
 		const state = this.machine.state
 		if (state !== 'awaiting-scan' && state !== 'awaiting-code' && state !== 'validating') {
 			throw new SessionError('pairing-not-awaiting', `pairing cannot complete while pairing is ${state}`, { state })
@@ -2424,14 +2484,17 @@ class ClientFacade implements Client, SessionPort {
 		// a successor client owns the shared store by then.
 		const snapshot = snapshotCredentials(creds)
 		const underlying = this.hostCall(() => this.credsStore.save(snapshot), 'creds-save-failed', 'the credential store failed to save')
+		this.credsSavesInFlight.add(underlying)
 		let timedOut = false
 		underlying.then(
 			() => {
+				this.credsSavesInFlight.delete(underlying)
 				if (timedOut) {
 					this.repairStoreAfterLateSave(snapshot)
 				}
 			},
 			() => {
+				this.credsSavesInFlight.delete(underlying)
 				// A rejected save lands nothing; the race below
 				// surfaces the failure to this save's caller.
 			}
@@ -2649,11 +2712,54 @@ class ClientFacade implements Client, SessionPort {
 		// like an async rejection (HB-701), because the call now
 		// happens inside the chain's callback, never inside
 		// transition() itself.
-		const write = this.pairingWindowWriteChain.then(() => savePairingWindow.call(store, snapshot))
+		const write = this.pairingWindowWriteChain.then(() => this.runPairingWindowWrite(savePairingWindow, store, snapshot))
 		this.pairingWindowWriteChain = write.catch(() => {
 			// See the note above: window persistence must never break
 			// a pairing transition, and no promise is left orphaned.
 		})
+	}
+
+	/**
+	 * One pairing-window write, bounded by the same store budget as
+	 * every other credential-store path (HB-949): this was the only
+	 * store write on the connect path with no bound, and because the
+	 * writes are chained, ONE savePairingWindow that never settles
+	 * wedged every later window write behind it — the attempt budget
+	 * silently froze at its pre-wedge value and was refunded after a
+	 * restart. Racing the write against credsLoadTimeoutMs breaks
+	 * the chain at the bound: the wedged write is abandoned (its
+	 * late settlement, if any, is just a stale window write) and
+	 * the next write proceeds. The timer is owned here and always
+	 * cleared; the losing store promise keeps the race's handlers,
+	 * so a late settlement can never surface as an orphan rejection.
+	 */
+	private async runPairingWindowWrite(
+		savePairingWindow: PairingWindowStore['savePairingWindow'],
+		store: CredsStore & Partial<PairingWindowStore>,
+		snapshot: ReturnType<PairingMachine['snapshotAttemptWindow']>
+	): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			await Promise.race([
+				Promise.resolve().then(() => savePairingWindow.call(store, snapshot)),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(
+							new SessionError(
+								'creds-save-timeout',
+								`the credential store did not answer "savePairingWindow" within ${this.credsLoadTimeoutMs}ms`,
+								{ operation: 'savePairingWindow', timeoutMs: this.credsLoadTimeoutMs }
+							)
+						)
+					}, this.credsLoadTimeoutMs)
+					timer.unref?.()
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
 	}
 
 	/**

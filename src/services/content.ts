@@ -262,6 +262,37 @@ export const mediaSpoilerOf = (content: ContentInput): boolean => {
 	return inner['spoiler'] === true
 }
 
+/**
+ * Mark a content value as a group status (D-2387-A): returns a NEW
+ * content object whose input carries `groupStatus: true` — the
+ * object-level form of the recorded `contextInfo.isGroupStatus`
+ * flag stamped on the inner message of a group send. The flag's
+ * byte encoding is PARTIAL (its context field number is recorded
+ * nowhere), so a marked value that reaches the byte builder is
+ * refused there by name rather than silently unmarked (see
+ * spec/content-catalog.md D-2387-A).
+ */
+export const withGroupStatus = (content: ContentInput): ContentInput => {
+	const kind = contentKindOf(content)
+	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	if (!isRecord(inner)) {
+		throw new KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind })
+	}
+
+	return { [kind]: { ...inner, groupStatus: true } } as ContentInput
+}
+
+/** True when a content value carries the group status mark (D-2387-A). */
+export const groupStatusOf = (content: ContentInput): boolean => {
+	const kind = contentKindOf(content)
+	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	if (!isRecord(inner)) {
+		return false
+	}
+
+	return inner['groupStatus'] === true
+}
+
 export interface AddressAssertOptions {
 	/** The peer's alternate address form, when the caller knows it. */
 	alternateAddress?: string

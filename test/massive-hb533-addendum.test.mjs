@@ -273,9 +273,12 @@ test('HB-533 addendum: a view-once image retry re-send preserves wrapper, inner 
 	try {
 		const secret = new Uint8Array(randomBytes(32))
 		const fileSha256 = new Uint8Array(randomBytes(32))
+		// HB-973: generated media must carry its mediaKey (or the
+		// plaintext hash pair) — a keyless slot is refused at send.
+		const mediaKey = new Uint8Array(randomBytes(32))
 		await serviceA.send(
 			B_JID,
-			{ image: { url: 'https://example.invalid/x.jpg', mimetype: 'image/jpeg', fileSha256, viewOnce: true } },
+			{ image: { url: 'https://example.invalid/x.jpg', mimetype: 'image/jpeg', fileSha256, mediaKey, viewOnce: true } },
 			{ messageId: 'VO-IMG-1', viewOnce: 'v2', messageSecret: secret, aiLabel: true }
 		)
 		const first = portA.messagesTo(B_JID)[0]

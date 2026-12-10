@@ -65,9 +65,19 @@ const requireStringField = (value, label) => {
     }
     return value;
 };
-const requireKeyBytes = (value, label) => {
-    if (!(value instanceof Uint8Array) || value.length === 0) {
-        throw new errors_js_1.SessionError('bad-credentials', `${label} must be a non-empty Uint8Array`);
+/**
+ * Key material has exact wire lengths (HB-945): the identity public
+ * key is 32 bytes, the signed pre-key public key is 32 bytes (33 with
+ * its type prefix), and the signed pre-key signature is 64 bytes —
+ * the same lengths the store-load boundary and the client's own
+ * pre-key bundle validation enforce. A hand-assembled credentials
+ * object with a wrong-length key used to compose a payload the
+ * server rejected opaquely mid-handshake; refuse it here with a
+ * structured error instead.
+ */
+const requireKeyBytes = (value, label, lengths) => {
+    if (!(value instanceof Uint8Array) || !lengths.includes(value.length)) {
+        throw new errors_js_1.SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${value.length} bytes` : typeof value}`);
     }
     return value;
 };
@@ -242,10 +252,10 @@ const composeClientPayload = (creds, options = {}, registration) => {
     payload.devicePairingData = {
         eRegid: encodeBigEndian(creds.registrationId, 4, 'registrationId'),
         eKeytype: Uint8Array.of(KEY_TYPE_BYTE),
-        eIdent: requireKeyBytes(creds.identityKey?.publicKey, 'identityKey.publicKey'),
+        eIdent: requireKeyBytes(creds.identityKey?.publicKey, 'identityKey.publicKey', [32]),
         eSkeyId: encodeBigEndian(signedPreKey.keyId, 3, 'signedPreKey.keyId'),
-        eSkeyVal: requireKeyBytes(signedPreKey.publicKey, 'signedPreKey.publicKey'),
-        eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature'),
+        eSkeyVal: requireKeyBytes(signedPreKey.publicKey, 'signedPreKey.publicKey', [32, 33]),
+        eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature', [64]),
         buildHash: (0, node_crypto_1.createHash)('md5').update(versionString).digest(),
         deviceProps: composeDeviceProps(opts)
     };

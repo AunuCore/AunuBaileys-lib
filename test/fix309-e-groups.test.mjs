@@ -1829,6 +1829,10 @@ class A3Signal {
 		return plaintext
 	}
 
+	// HB-789 add. 2: the MessagesService constructor refuses a
+	// provider without the full send surface.
+	async processPeerBundle() {}
+
 	async processGroupDistribution() {}
 }
 

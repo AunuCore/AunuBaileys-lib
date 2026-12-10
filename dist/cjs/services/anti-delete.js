@@ -24,7 +24,7 @@
 // eviction and expiry follow the tree's bounded-collection policy.
 // stop() restores the previous onContent hook and clears the store.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.onMessageDeleted = exports.AntiDeleteWatcher = exports.ANTI_DELETE_DEFAULT_TTL_MS = exports.ANTI_DELETE_DEFAULT_MAX_MESSAGES = void 0;
+exports.onMessageDeleted = exports.resendTargetForDeleted = exports.AntiDeleteWatcher = exports.ANTI_DELETE_DEFAULT_TTL_MS = exports.ANTI_DELETE_DEFAULT_MAX_MESSAGES = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const bounded_map_js_1 = require("../store/bounded-map.js");
 const fail = (code, message, context) => {
@@ -175,6 +175,45 @@ class AntiDeleteWatcher {
     }
 }
 exports.AntiDeleteWatcher = AntiDeleteWatcher;
+/**
+ * Ergonomic restore helper for deletion handlers: turn a
+ * DeletedMessageInfo into the exact (chat, content) pair the host's
+ * own send path needs to re-send the retained copy. This module
+ * sends nothing itself (see the header); what the helper removes is
+ * the host-side guesswork — which chat is authoritative (the
+ * deletion's chat, cross-checked against the retained copy's own
+ * chat) and whether there is a usable copy at all. A deletion the
+ * watcher never saw (or has already evicted) is a structured
+ * 'runtime/anti-delete-message-unavailable' refusal, never an
+ * undefined content the host might send by accident.
+ */
+const resendTargetForDeleted = (info) => {
+    if (!info || typeof info !== 'object') {
+        fail('anti-delete-invalid-info', 'a deleted-message info object is required');
+    }
+    const record = info;
+    if (typeof record['chat'] !== 'string' || record['chat'].length === 0) {
+        fail('anti-delete-invalid-info', 'deleted-message info needs the chat the message was deleted in', { what: 'chat' });
+    }
+    const message = record['message'];
+    if (!message || typeof message !== 'object') {
+        fail('anti-delete-message-unavailable', 'the deleted message was not retained by the watcher, so there is nothing to re-send', {
+            chat: record['chat']
+        });
+    }
+    const stored = message;
+    if (typeof stored.chatId === 'string' && stored.chatId.length > 0 && stored.chatId !== record['chat']) {
+        fail('anti-delete-invalid-info', 'the retained copy belongs to a different chat than the deletion reports', {
+            chat: record['chat'],
+            retainedChat: stored.chatId
+        });
+    }
+    if (typeof stored.content !== 'object' || stored.content === null || Array.isArray(stored.content) || Object.keys(stored.content).length === 0) {
+        fail('anti-delete-message-unavailable', 'the retained copy carries no content object to re-send', { chat: record['chat'] });
+    }
+    return { chat: record['chat'], content: stored.content };
+};
+exports.resendTargetForDeleted = resendTargetForDeleted;
 /** Recorded one-call surface: start an anti-delete watch and get its stop handle. */
 const onMessageDeleted = (messages, handler, options) => new AntiDeleteWatcher(messages, handler, options);
 exports.onMessageDeleted = onMessageDeleted;

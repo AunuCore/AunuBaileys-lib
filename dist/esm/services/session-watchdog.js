@@ -26,8 +26,15 @@
 import { KernelError } from '../kernel/errors.js';
 export const DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = 10 * 60 * 1000;
 export const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000;
-/** A usable duration is a finite positive number; anything else falls back, per the header. */
-const sanitisePositiveMs = (value, fallback) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+/** Node's timer ceiling: a delay above this overflows setInterval to ~1 ms (HB-963). */
+const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * A usable duration is a finite positive number; anything else falls back,
+ * per the header. The result is clamped to the timer ceiling: a host
+ * interval above it (a 30-day check interval is plausible) would
+ * otherwise overflow Node's timer to ~1 ms and hot-spin checkNow().
+ */
+const sanitisePositiveMs = (value, fallback) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback;
 const probeOrFalse = (probe) => {
     try {
         return probe();

@@ -123,6 +123,12 @@ class StubSignal {
 		return plaintext
 	}
 
+	// HB-789 add. 2: the MessagesService constructor refuses a
+	// provider without the full send surface.
+	async createGroupSession() {
+		return { distributionMessage: new Uint8Array([1, 2, 3]), keyId: 42 }
+	}
+
 	async processPeerBundle(_peerId) {}
 
 	async ownPreKeyBundle() {

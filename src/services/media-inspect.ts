@@ -175,6 +175,31 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 		}
 	}
 
+	// Sound stickers (HB-984): the parsed shape nests the two media
+	// halves under `stickerAudio` instead of a top-level media key,
+	// so the walk above never classified them and a fully keyed,
+	// located sound sticker reported 'missing-media'. Report the
+	// first COMPLETE half, sticker before audio: a half counts only
+	// when it carries what a download needs — a usable key (or the
+	// plaintext hash pair, the HB-633 addendum 4 exception) plus a
+	// location — so an incomplete sticker never shadows a complete
+	// audio half, and when neither half is complete the message
+	// stays 'missing-media' as before.
+	const stickerAudio = node['stickerAudio']
+	if (isRecord(stickerAudio)) {
+		for (const [slot, mediaType] of [['sticker', 'sticker'], ['audio', 'audio']] as const) {
+			const half = stickerAudio[slot]
+			if (!isRecord(half)) {
+				continue
+			}
+
+			const { media, hasKey, hasLocation } = extractMedia(half)
+			if ((hasKey || isPlaintextMedia(media)) && hasLocation) {
+				return { mediaType, record: half }
+			}
+		}
+	}
+
 	return undefined
 }
 

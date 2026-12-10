@@ -137,7 +137,14 @@ export class NotificationsService {
         const from = attrOf(node, 'from');
         const id = attrOf(node, 'id');
         try {
-            if (from) {
+            // HB-947: a stanza with a sender but no id used to be
+            // parsed and emitted yet could never be acked (an ack
+            // names the stanza by id), so every redelivery re-emitted
+            // the same events forever. An ack without an id is not a
+            // recorded wire shape, so the stanza is skipped entirely
+            // instead — not applied, not acked, like a stanza with
+            // no sender.
+            if (from && id) {
                 this.parse(node, from);
             }
         }

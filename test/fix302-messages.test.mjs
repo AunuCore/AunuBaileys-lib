@@ -238,6 +238,14 @@ test('HB-609 add.1: a bundle that cannot be built aborts recovery — no reset, 
 		throw new Error('bundle unavailable')
 	}
 
+	// A genuine first message on B's new chain lands first: a
+	// corrupted FIRST message on a provably fresh chain is
+	// HB-609 add. 40 territory (invalid-ciphertext, no strike),
+	// so the corrupted follow-ups are the genuine strikes this
+	// test drives to the escalation threshold.
+	port.inject(await stanzaFromB(b, 'pembuka rantai', 'OK-2'))
+	await waitFor(() => events.upserts.some((m) => m.id === 'OK-2'), 'genuine first message on the new chain commits')
+
 	for (const id of ['FAIL-1', 'FAIL-2', 'FAIL-3']) {
 		port.inject(await stanzaFromB(b, `pesan ${id}`, id, true))
 	}
@@ -270,6 +278,12 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 	a.ownPreKeyBundle = async () => {
 		throw new Error('bundle unavailable')
 	}
+
+	// Same add. 40 boundary as the sibling test above: the
+	// genuine first message on B's new chain commits, so the
+	// corrupted follow-ups are genuine strikes.
+	port.inject(await stanzaFromB(b, 'pembuka rantai', 'OK-2'))
+	await waitFor(() => events.upserts.some((m) => m.id === 'OK-2'), 'genuine first message on the new chain commits')
 
 	// Failures 1-3: recovery attempt at the threshold aborts (bundle).
 	for (const id of ['FAIL-1', 'FAIL-2', 'FAIL-3']) {

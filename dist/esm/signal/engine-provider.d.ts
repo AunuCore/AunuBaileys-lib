@@ -26,6 +26,17 @@ export declare class EngineSignalProvider implements SignalProvider {
     private readonly storage;
     private identityReady;
     /**
+     * Whether this provider instance has itself established the
+     * identity it serves (a bootstrap attempt, a seed, or a reseed
+     * in this process). HB-967: a seed that finds a DIVERGENT stored
+     * identity on its first touch is looking at state a previous
+     * life left behind mid-pairing (creds saved, signal store not —
+     * or the reverse), not at an identity this instance chose, so
+     * the seed heals it; once this instance has established an
+     * identity, later seeds keep the fill-empty-slots discipline.
+     */
+    private identityEstablishedInProcess;
+    /**
      * Settles when the reseed currently in flight finishes, however
      * it finishes (Batch C 3.0.10 reseed design, HB-917 / HB-863
      * add. 1–3): `ensureIdentity` joins this promise instead of
@@ -48,6 +59,16 @@ export declare class EngineSignalProvider implements SignalProvider {
      * ever holds keys with work in flight — it cannot grow unboundedly.
      */
     private readonly opChains;
+    /**
+     * The chain key of the operation currently executing, carried
+     * across its awaits (HB-913 addendum 2): `ensureIdentity` must
+     * know when it is called from INSIDE a peer-chain operation,
+     * because joining an in-flight reseed from there closes a wait
+     * cycle — the reseed's sweep queues its removals on that same
+     * peer chain, behind the very operation waiting for the reseed.
+     * Instance-owned (never module-level), per the dual-package rule.
+     */
+    private readonly chainContext;
     /**
      * Sender-key ids this provider has already replaced per
      * (group, sender) state key (HB-695). Key ids are random, so a
@@ -108,6 +129,17 @@ export declare class EngineSignalProvider implements SignalProvider {
      * previously published material.
      */
     private seedPreKeysMinted;
+    /**
+     * The one-time pre-key id the last FLAGGED one-key bundle
+     * handed out (HB-980): while that key is still stored it has
+     * not been consumed, so the next flagged (recovery-receipt)
+     * bundle re-offers it instead of minting — see
+     * ownPreKeyBundleLocked. Only flagged mints are recorded, so a
+     * key a publication bundle handed out is never re-offered
+     * (HB-528 addendum). In-memory only, like the other marks: a
+     * fresh instance mints once, then reuses.
+     */
+    private lastBundlePreKeyId;
     private readonly operationTimeoutMs;
     private readonly onStoreFailure;
     constructor(store?: SignalStore, options?: EngineSignalProviderOptions);
@@ -313,6 +345,19 @@ export declare class EngineSignalProvider implements SignalProvider {
      * pre-key are already saved by then).
      */
     private invalidateSupersededSignedPreKeys;
+    /**
+     * Load the stored identity pair directly, without the identity
+     * chain or the bootstrap memo (HB-913 addendum 2): the one
+     * caller is a peer-chain operation running while a reseed's
+     * sweep waits on its chain — queueing anything on the identity
+     * chain from there would wait on the reseed body, which waits
+     * on the sweep, which waits on this operation. By the time the
+     * memo is gone the reseed has already saved both halves of the
+     * new pair, so a direct read sees a consistent set; a store
+     * missing either half fails loudly instead of minting here,
+     * where a mint could race the reseed's own writes.
+     */
+    private loadStoredIdentityPair;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
     identityKeyPair(): Promise<{

@@ -5,7 +5,7 @@
 // <biz> requirement and the messageSecret stamp can never diverge between
 // a freshly built message and a relayed one (the HB-502 class).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.kindStampsMessageSecret = exports.BIZ_REQUIRED_KINDS = void 0;
+exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.groupStatusOf = exports.withGroupStatus = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.kindStampsMessageSecret = exports.BIZ_REQUIRED_KINDS = void 0;
 const node_crypto_1 = require("node:crypto");
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -201,6 +201,35 @@ const mediaSpoilerOf = (content) => {
     return inner['spoiler'] === true;
 };
 exports.mediaSpoilerOf = mediaSpoilerOf;
+/**
+ * Mark a content value as a group status (D-2387-A): returns a NEW
+ * content object whose input carries `groupStatus: true` — the
+ * object-level form of the recorded `contextInfo.isGroupStatus`
+ * flag stamped on the inner message of a group send. The flag's
+ * byte encoding is PARTIAL (its context field number is recorded
+ * nowhere), so a marked value that reaches the byte builder is
+ * refused there by name rather than silently unmarked (see
+ * spec/content-catalog.md D-2387-A).
+ */
+const withGroupStatus = (content) => {
+    const kind = (0, message_proto_js_1.contentKindOf)(content);
+    const inner = content[kind];
+    if (!isRecord(inner)) {
+        throw new errors_js_1.KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind });
+    }
+    return { [kind]: { ...inner, groupStatus: true } };
+};
+exports.withGroupStatus = withGroupStatus;
+/** True when a content value carries the group status mark (D-2387-A). */
+const groupStatusOf = (content) => {
+    const kind = (0, message_proto_js_1.contentKindOf)(content);
+    const inner = content[kind];
+    if (!isRecord(inner)) {
+        return false;
+    }
+    return inner['groupStatus'] === true;
+};
+exports.groupStatusOf = groupStatusOf;
 /**
  * Addressing gate (pipeline spec Bagian 9): resolves the outbound address
  * for a content kind and throws 'content/address-held' when the decision

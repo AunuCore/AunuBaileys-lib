@@ -126,6 +126,14 @@ const optMentions = (value) => {
         if (typeof entry !== 'string') {
             fail('invalid-mentions', 'every mention must be a string', { entry: String(entry) });
         }
+        // HB-953: an empty string is a string, so it used to pass
+        // this guard and be encoded verbatim as an empty
+        // mentionedJid — a ghost mention the build reported as
+        // success. It is refused here, at the one encoder entry
+        // every content kind shares.
+        if (entry.length === 0) {
+            fail('invalid-mentions', 'every mention must be a non-empty JID string');
+        }
     }
     return [...value];
 };
@@ -239,6 +247,7 @@ const CONTENT_KEYS = new Set([
     'event',
     'pollCreation',
     'pollVote',
+    'secretEncryptedMessage',
     'pollResult',
     'scheduledCallCreation',
     'scheduledCallEdit',
@@ -266,7 +275,8 @@ const CONTENT_KEYS = new Set([
     'buttons',
     'list',
     'a2ui',
-    'senderKeyDistribution'
+    'senderKeyDistribution',
+    'historySyncNotification'
 ]);
 /** The single shape key of a content value; malformed unions are rejected structurally. */
 const contentKindOf = (content) => {
@@ -610,6 +620,9 @@ const buildContextInfo = (patch, depth = 0) => {
     if (patch.isSpoiler === true) {
         fail('spoiler-wire-unrecorded', 'the context field number for the media spoiler flag is not recorded; refusing to invent it');
     }
+    if (patch.isGroupStatus === true) {
+        fail('group-status-wire-unrecorded', 'the context field number for the group status flag is not recorded; refusing to invent it');
+    }
     const writer = new proto_js_1.ProtoWriter();
     let any = false;
     if (patch.quoted !== undefined) {
@@ -657,6 +670,15 @@ const contextPatchOf = (input, extra) => {
         }
         if (spoiler === true) {
             patch.isSpoiler = true;
+        }
+    }
+    const groupStatus = input['groupStatus'];
+    if (groupStatus !== undefined) {
+        if (typeof groupStatus !== 'boolean') {
+            fail('invalid-group-status', 'groupStatus must be a boolean when present');
+        }
+        if (groupStatus === true) {
+            patch.isGroupStatus = true;
         }
     }
     return patch;
@@ -1248,6 +1270,33 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 inner.varintField(4, BigInt(senderTimestampMs));
             }
             writer.bytesField(50, inner.finish());
+            return writer.finish();
+        }
+        case 'secretEncryptedMessage': {
+            const input = content.secretEncryptedMessage;
+            const record = reqRecord(input, 'secretEncryptedMessage');
+            // Schema fields, exactly as recorded: 1 = target message
+            // key, 2 = encrypted payload, 3 = IV, 4 = secret type
+            // enum, 5 = remote key id. Absent facets stay absent, so
+            // a relayed parse rebuilds the identical sub-message.
+            const inner = new proto_js_1.ProtoWriter().bytesField(1, buildMessageKey(record['targetMessageKey'], 'secretEncryptedMessage.targetMessageKey'));
+            const encPayload = optBytes(record['encPayload'], 'secretEncryptedMessage.encPayload');
+            if (encPayload !== undefined) {
+                inner.bytesField(2, encPayload);
+            }
+            const encIv = optBytes(record['encIv'], 'secretEncryptedMessage.encIv');
+            if (encIv !== undefined) {
+                inner.bytesField(3, encIv);
+            }
+            const secretEncType = optCount(record['secretEncType'], 'secretEncryptedMessage.secretEncType');
+            if (secretEncType !== undefined) {
+                inner.varintField(4, secretEncType);
+            }
+            const remoteKeyId = optString(record['remoteKeyId'], 'secretEncryptedMessage.remoteKeyId');
+            if (remoteKeyId !== undefined) {
+                inner.stringField(5, remoteKeyId);
+            }
+            writer.bytesField(82, inner.finish());
             return writer.finish();
         }
         case 'pollResult': {
@@ -2336,6 +2385,69 @@ const parseCore = (fields, depth = 0) => {
             result.content = { disappearingSetting: parsed };
             return result;
         }
+        if (type === 5) {
+            // History-sync notification (parse-only, like the other
+            // receive-only protocol arms): the payload names a media
+            // blob (or carries the first chunk inline) that the
+            // history pipeline downloads, inflates and decodes. A
+            // notification with no payload field at all still parses
+            // — the pipeline's gates decide whether it is usable.
+            const notificationBytes = fBytes(inner, 6);
+            const parsed = {};
+            if (notificationBytes !== undefined) {
+                const notification = (0, proto_js_1.readProtoFields)(notificationBytes);
+                const fileSha256 = fBytes(notification, 1);
+                if (fileSha256 !== undefined) {
+                    parsed.fileSha256 = fileSha256;
+                }
+                const fileLength = fNum(notification, 2);
+                if (fileLength !== undefined) {
+                    parsed.fileLength = fileLength;
+                }
+                const mediaKey = fBytes(notification, 3);
+                if (mediaKey !== undefined) {
+                    parsed.mediaKey = mediaKey;
+                }
+                const fileEncSha256 = fBytes(notification, 4);
+                if (fileEncSha256 !== undefined) {
+                    parsed.fileEncSha256 = fileEncSha256;
+                }
+                const directPath = fString(notification, 5);
+                if (directPath !== undefined) {
+                    parsed.directPath = directPath;
+                }
+                const syncType = fNum(notification, 6);
+                if (syncType !== undefined) {
+                    parsed.syncType = syncType;
+                }
+                const chunkOrder = fNum(notification, 7);
+                if (chunkOrder !== undefined) {
+                    parsed.chunkOrder = chunkOrder;
+                }
+                const originalMessageId = fString(notification, 8);
+                if (originalMessageId !== undefined) {
+                    parsed.originalMessageId = originalMessageId;
+                }
+                const progress = fNum(notification, 9);
+                if (progress !== undefined) {
+                    parsed.progress = progress;
+                }
+                const oldestMsgInChunkTimestampSec = fNum(notification, 10);
+                if (oldestMsgInChunkTimestampSec !== undefined) {
+                    parsed.oldestMsgInChunkTimestampSec = oldestMsgInChunkTimestampSec;
+                }
+                const inlinePayload = fBytes(notification, 11);
+                if (inlinePayload !== undefined) {
+                    parsed.initialHistBootstrapInlinePayload = inlinePayload;
+                }
+                const peerDataRequestSessionId = fString(notification, 12);
+                if (peerDataRequestSessionId !== undefined) {
+                    parsed.peerDataRequestSessionId = peerDataRequestSessionId;
+                }
+            }
+            result.content = { historySyncNotification: parsed };
+            return result;
+        }
         if (type === 27) {
             const limitBytes = fBytes(inner, 24);
             const parsed = { sharingLimited: false };
@@ -2686,7 +2798,11 @@ const parseCore = (fields, depth = 0) => {
         result.content = { reaction: parsed };
         return result;
     }
-    const pollCreationBytes = present(64) ?? present(49);
+    // HB-946: every recorded poll-creation outer field carries the
+    // same inner layout — V1 (49), V2 (60), V3 (64), V5 (111) and
+    // V6 (119). Only V3 is ever generated here; the rest are
+    // receive-only so polls created by other clients still register.
+    const pollCreationBytes = present(64) ?? present(49) ?? present(60) ?? present(111) ?? present(119);
     if (pollCreationBytes !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(pollCreationBytes);
         const parsed = {
@@ -2825,6 +2941,37 @@ const parseCore = (fields, depth = 0) => {
         }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 1), depth));
         result.content = { event: parsed };
+        return result;
+    }
+    // Secret-encrypted add-on (field 82): the sub-message layout is
+    // recorded at SecretEncryptedMessageInput. Only the fields the
+    // wire actually carries are filled — a missing payload or IV is
+    // the decryption surface's structured rejection downstream, not
+    // a parse-time fabrication.
+    const secretEncrypted = present(82);
+    if (secretEncrypted !== undefined) {
+        const inner = (0, proto_js_1.readProtoFields)(secretEncrypted);
+        const keyBytes = fBytes(inner, 1);
+        const parsed = {
+            targetMessageKey: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
+        };
+        const encPayload = fBytes(inner, 2);
+        if (encPayload !== undefined) {
+            parsed.encPayload = encPayload;
+        }
+        const encIv = fBytes(inner, 3);
+        if (encIv !== undefined) {
+            parsed.encIv = encIv;
+        }
+        const secretEncType = fNum(inner, 4);
+        if (secretEncType !== undefined) {
+            parsed.secretEncType = secretEncType;
+        }
+        const remoteKeyId = fString(inner, 5);
+        if (remoteKeyId !== undefined) {
+            parsed.remoteKeyId = remoteKeyId;
+        }
+        result.content = { secretEncryptedMessage: parsed };
         return result;
     }
     const album = present(83);

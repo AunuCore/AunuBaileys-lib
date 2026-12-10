@@ -4,7 +4,7 @@ import type { BinaryNode } from '../kernel/codec/index.js';
 import type { PeerPreKeyBundle } from '../signal/provider.js';
 import type { MentionFormat } from './content.js';
 import type { DomainService } from './host.js';
-import { type ContentInput, type ParsedMessage, type ViewOnceVersion } from './message-proto.js';
+import { type ContentInput, type HistorySyncNotificationInput, type ParsedMessage, type ViewOnceVersion } from './message-proto.js';
 export interface StoredMessage {
     id: string;
     chatId: string;
@@ -358,6 +358,22 @@ export interface MessagesServiceOptions {
      * again via the tree's recorded retry-receipt shape.
      */
     viewOnceResend?: boolean;
+    /**
+     * Optional history-sync processor (Batch J): when supplied, an
+     * incoming protocol message carrying a history-sync notification
+     * is routed to it INSTEAD of being committed as an ordinary chat
+     * message. Declared structurally here — the concrete service
+     * lives in history-pipeline.ts — so this service gains no new
+     * module dependency. When it is not supplied, the receive path
+     * behaves exactly as before (the notification content commits
+     * like any other content).
+     */
+    historySyncProcessor?: {
+        handleNotification(input: {
+            notification: HistorySyncNotificationInput;
+            fromMe: boolean;
+        }): Promise<boolean>;
+    };
 }
 /** Generate one message id: 16 random bytes as upper-case hex (this layer's own generator). */
 export declare const generateMessageId: () => string;
@@ -439,6 +455,18 @@ export declare class MessagesService implements DomainService {
      * re-supplies everyone (it rewrites the whole record).
      */
     private readonly distributionDelivered;
+    /**
+     * Sender-key distributions currently in flight (HB-981): the
+     * lock-abandon watchdog in send() consults this before
+     * releasing a chat lock — a group send whose distribution
+     * phase is still actively running must not lose its lock,
+     * because the distribution's worst case (members × attempts ×
+     * the provider's own operation bound) can legitimately exceed
+     * the abandon horizon, and releasing the lock mid-distribution
+     * lets the next send to the group interleave its frames ahead
+     * of this one, breaking per-chat serialisation (invariant C).
+     */
+    private groupDistributionInFlight;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
     private readonly retryCountsEvicted;
     private readonly retryCounts;
@@ -560,6 +588,8 @@ export declare class MessagesService implements DomainService {
     private readonly botMessageSecret;
     /** Opt-in view-once resend (D-1505-A); see MessagesServiceOptions. */
     private readonly viewOnceResend;
+    /** Optional history-sync processor (Batch J); see MessagesServiceOptions. */
+    private readonly historySyncProcessor;
     private notificationUnsubscribe;
     private unsubscribe;
     private receiptUnsubscribe;
@@ -717,8 +747,14 @@ export declare class MessagesService implements DomainService {
      * under each member's 1:1 session and never sent to the group
      * itself, so no router — including the server — ever sees the chain
      * key. Each member has its own bounded retry budget, separate from
-     * the message-send budget; a member that ultimately cannot be
-     * reached fails the send loudly instead of being silently skipped.
+     * the message-send budget. A member whose distribution ultimately
+     * fails is isolated (HB-518 addendum 1): the failure is announced
+     * on 'messages.distribution-failed', the members that did receive
+     * the distribution are recorded immediately, and the group
+     * ciphertext still goes out to them — the skipped member recovers
+     * through the retry-receipt path on a later send. Only when NO
+     * member holds the sender key does the failure fail the send: a
+     * ciphertext with no possible recipient must not be sent.
      */
     /**
      * Whether an address names OURSELVES under any form the
@@ -728,6 +764,15 @@ export declare class MessagesService implements DomainService {
      * never a single spelling, because our own address arrives
      * under whichever form the caller (or the server) holds.
      */
+    /**
+     * Reset a peer whose stored session is corrupt (HB-636
+     * addendum 14). A failing reset (a store without the removal
+     * surface, say) must not mask the fail-fast refusal the caller
+     * is about to raise, so its error is swallowed here — the
+     * corrupt record stays wedged, but the send still fails fast
+     * and the next inbound-driven recovery can retry the reset.
+     */
+    private resetCorruptPeer;
     private isSelfAddress;
     private ensureGroupDistribution;
     /**
@@ -840,14 +885,15 @@ export declare class MessagesService implements DomainService {
      * Failures surface on 'messages.decrypt-failure' with the
      * module's structured code and never break the pipeline.
      *
-     * PARTIAL by design: this tree's proto parser records no field
-     * for the add-on, so no stanza the current parser accepts can
-     * carry one in its content — the hook recognises the recorded
-     * object shape the moment a parser revision (or a host-side
-     * decoder feeding this service) surfaces it. Inventing the
-     * missing wire field here would violate the no-invented-wire
-     * rule, so the wire half stays outstanding, recorded in the
-     * batch report.
+     * The wire half is recorded from the clean reference schema:
+     * Message field 82 carries the SecretEncryptedMessage
+     * sub-message (targetMessageKey 1, encPayload 2, encIv 3,
+     * secretEncType 4, remoteKeyId 5), and the proto parser now
+     * surfaces it as the `secretEncryptedMessage` content kind, so
+     * a stanza whose content is only this add-on reaches this hook
+     * through the ordinary decrypt → commit path. The hook is live:
+     * it also still recognises the bare object shape a host-side
+     * decoder may feed this service directly.
      */
     private processEncryptedEdit;
     /**
@@ -964,6 +1010,16 @@ export declare class MessagesService implements DomainService {
     private uncommittedMessageKeysFor;
     /** A parse- or commit-failure record exists under ANY linked form of this message (HB-609 addendum 26). */
     private uncommittedFailedHas;
+    /**
+     * A never-committed record that a re-encryption CAN recover
+     * (HB-609 addenda 42 and 43): the commit threw, or the decrypt
+     * timed out after possibly consuming the key — in both cases the
+     * content was sound and only the recovery signal was lost. A
+     * parse-failure record alone is NOT recoverable this way:
+     * re-encrypting unparseable content reproduces the same parse
+     * failure, so it draws no receipt (addendum 4).
+     */
+    private uncommittedRecoverableHas;
     /**
      * A pre-decrypt VALIDATION failure (HB-609 addendum 3): the
      * engine rejected the stanza before touching session state

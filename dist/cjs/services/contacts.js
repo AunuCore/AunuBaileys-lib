@@ -60,6 +60,13 @@ class ContactsService {
         return listNode;
     }
     async fetchStatus(jid) {
+        // HB-943: a non-string or empty jid was dropped by the
+        // encoder, so the query departed with a <user> naming
+        // nobody and resolved as if that user had been asked
+        // about. Refuse it at the boundary (the HB-911 shape).
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchStatus requires a non-empty string jid', {});
+        }
         const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }]);
         const user = (0, iq_js_1.childrenNamed)(list, 'user')[0];
         const statusNode = (0, iq_js_1.childOf)(user, 'status');
@@ -177,16 +184,42 @@ class ContactsService {
     }
     /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
     async fetchBusinessInfo(jid) {
+        // HB-943: same unguarded <user> jid as fetchStatus above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchBusinessInfo requires a non-empty string jid', {});
+        }
         const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid })]);
         return (0, usync_protocols_js_1.parseBusinessUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
     /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
     async fetchSidelistInfo(jid) {
+        // HB-943: same unguarded <user> jid as fetchStatus above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchSidelistInfo requires a non-empty string jid', {});
+        }
         const list = await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
         return (0, usync_protocols_js_1.parseSidelistUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
+    /**
+     * D-1741-C: delete one contact's sidelist entry. Composes the
+     * recorded sidelist query element with the recorded delete user
+     * element (buildSidelistDeleteUserElement) over the same USync
+     * transport as fetchSidelistInfo — until now that builder was
+     * exported with no service method riding it, so a host had to
+     * assemble the whole USync stanza itself to use it.
+     */
+    async deleteSidelistEntry(jid) {
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'deleteSidelistEntry requires a non-empty string jid', {});
+        }
+        await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [(0, usync_protocols_js_1.buildSidelistDeleteUserElement)(jid)]);
+    }
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     async fetchDeviceFeatures(jid) {
+        // HB-943: same unguarded <user> jid as fetchStatus above.
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchDeviceFeatures requires a non-empty string jid', {});
+        }
         const list = await this.usync('feature', (0, usync_protocols_js_1.buildFeatureQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
         return (0, usync_protocols_js_1.parseFeatureUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
@@ -239,6 +272,15 @@ class ContactsService {
         if (typeof jid !== 'string' || jid.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'updateBlockStatus requires a non-empty string jid', {});
         }
+        // HB-934 add. 1: the action rode the same hole the jid did —
+        // a non-string action was dropped by the encoder (the iq
+        // departed actionless) and an unrecorded string departed
+        // verbatim, while the blocklist.update event carried the
+        // wrong-typed/unrecorded action as a success. Only the two
+        // recorded actions may depart.
+        if (action !== 'block' && action !== 'unblock') {
+            throw new errors_js_1.KernelError('service/invalid-request', "updateBlockStatus action must be 'block' or 'unblock'", {});
+        }
         await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'blocklist',
@@ -248,6 +290,14 @@ class ContactsService {
         this.bus?.emit('blocklist.update', { blocklist: [jid], action });
     }
     async addOrEditContact(jid, contact) {
+        // HB-951: only fullName was validated — an empty-string jid
+        // is a valid string for the proto writer, so the patch went
+        // out indexed ["contact", ""] and resolved as a success
+        // against no contact. Refuse it at the boundary (the
+        // HB-935 removeContact shape below).
+        if (typeof jid !== 'string' || jid.length === 0) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact requires a non-empty string jid', {});
+        }
         if (!contact || typeof contact.fullName !== 'string' || contact.fullName.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {});
         }

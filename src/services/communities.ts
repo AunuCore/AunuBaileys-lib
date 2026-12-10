@@ -154,20 +154,22 @@ const assertParticipants = (participants: string[], what: string): void => {
  * a fabricated 0 the server never sent.
  */
 const strictNonNegativeInt = (value: unknown): number | undefined => {
-	if (typeof value !== 'number' && typeof value !== 'string') {
+	// Only a plain decimal integer states a count or a stamp:
+	// Number() alone would also accept hex ('0x10'), fractions
+	// ('1.5'), exponents ('1e400' -> Infinity), whitespace (' '
+	// -> 0) and unsafe integers (rounded), and clamping or
+	// truncating those would fabricate a value the server never
+	// sent.
+	if (typeof value === 'number') {
+		return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+	}
+
+	if (typeof value !== 'string' || !/^\d+$/.test(value)) {
 		return undefined
 	}
 
-	if (typeof value === 'string' && value.trim().length === 0) {
-		return undefined
-	}
-
-	const parsed = typeof value === 'number' ? value : Number(value)
-	if (!Number.isFinite(parsed) || parsed < 0) {
-		return undefined
-	}
-
-	return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed))
+	const parsed = Number(value)
+	return Number.isSafeInteger(parsed) ? parsed : undefined
 }
 
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
@@ -211,12 +213,11 @@ export const parseCommunityNode = (community: BinaryNode | undefined): Community
 	// A size attribute that does not parse strictly is not a size
 	// the server stated; fall back to the participant count, the
 	// same fallback the group parser uses.
-	const sizeRaw = attrOf(community, 'size')
-	const sizeParsed = sizeRaw === undefined ? Number.NaN : Number(sizeRaw)
-	const size =
-		Number.isFinite(sizeParsed) && sizeParsed >= 0 && sizeParsed <= Number.MAX_SAFE_INTEGER
-			? Math.trunc(sizeParsed)
-			: participants.length
+	// HB-897 add. 3: the strict helper rejects the
+	// non-decimal-integer forms Number() used to accept (' ',
+	// '0x10', '1.5'), so those fall back to the participant
+	// count like any other unstated size.
+	const size = strictNonNegativeInt(attrOf(community, 'size')) ?? participants.length
 
 	const metadata: CommunityMetadata = {
 		id,
@@ -303,7 +304,9 @@ const parseParticipantOutcomes = (node: BinaryNode | undefined, operation: strin
 	// outcome at all — reporting it with the default '200' would
 	// fabricate a success the server never stated.
 	const outcomes: ParticipantOutcome[] = []
-	for (const entry of childrenNamed(node, 'participant')) {
+	// HB-982: cap the response like every sibling parser — an
+	// anomalous response must not grow the outcomes without bound.
+	for (const entry of childrenNamed(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
 		const jid = participantIdOf(entry)
 		if (!jid) {
 			continue
@@ -353,7 +356,7 @@ export class CommunitiesService implements DomainService {
 		return metadata
 	}
 
-	async communityCreate(subject: string, body?: string): Promise<GroupMetadata | null> {
+	async communityCreate(subject: string, body?: string): Promise<GroupMetadata> {
 		assertNonEmptyString(subject, 'communityCreate subject')
 		if (body !== undefined && typeof body !== 'string') {
 			throw new KernelError('service/invalid-request', 'communityCreate body must be a string when present', {})
@@ -375,17 +378,32 @@ export class CommunitiesService implements DomainService {
 				]
 			}
 		])
-		const groupNode = childOf(result, 'group')
-		if (!groupNode) {
-			return null
+		// HB-969: the create stanza was already sent and the
+		// community may already exist on the server — returning
+		// null would read as "not created" and invite a retry
+		// that creates a second community. Throw with the
+		// create's own facts and the recovery route instead
+		// (mirrors the group create policy).
+		let metadata: GroupMetadata
+		try {
+			metadata = parseGroupNode(childOf(result, 'group'))
+		} catch (error) {
+			throw new KernelError(
+				'communities/invalid-response',
+				'create community response carried no usable group node; the community may already exist on the server',
+				{
+					subject,
+					recovery: 'fetchAllParticipating',
+					parseError: error instanceof Error ? error.message : String(error)
+				}
+			)
 		}
 
-		const metadata = parseGroupNode(groupNode)
 		this.bus?.emit('groups.upsert', { groups: [metadata] })
 		return metadata
 	}
 
-	async communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata | null> {
+	async communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata> {
 		assertNonEmptyString(subject, 'communityCreateGroup subject')
 		assertParticipants(participants, 'communityCreateGroup')
 		assertNonEmptyString(parentCommunityJid, 'communityCreateGroup parentCommunityJid')
@@ -395,16 +413,30 @@ export class CommunitiesService implements DomainService {
 				attrs: { subject, key: newKey() },
 				content: [
 					...participants.map((jid) => ({ tag: 'participant', attrs: { jid } }) as BinaryNode),
-					{ tag: 'linked_parent', attrs: { jid: parentCommunityJid } }
+					// HB-968: the linked_parent child carries a group
+					// id too — normalize it like the query target.
+					{ tag: 'linked_parent', attrs: { jid: normalizeId(parentCommunityJid) } }
 				]
 			}
 		])
-		const groupNode = childOf(result, 'group')
-		if (!groupNode) {
-			return null
+		// HB-969: same policy as communityCreate — a malformed
+		// success response must not read as "not created".
+		let metadata: GroupMetadata
+		try {
+			metadata = parseGroupNode(childOf(result, 'group'))
+		} catch (error) {
+			throw new KernelError(
+				'communities/invalid-response',
+				'create community group response carried no usable group node; the group may already exist on the server',
+				{
+					subject,
+					participants: [...participants],
+					recovery: 'fetchAllParticipating',
+					parseError: error instanceof Error ? error.message : String(error)
+				}
+			)
 		}
 
-		const metadata = parseGroupNode(groupNode)
 		this.bus?.emit('groups.upsert', { groups: [metadata] })
 		return metadata
 	}
@@ -413,7 +445,7 @@ export class CommunitiesService implements DomainService {
 		assertNonEmptyString(groupJid, 'communityLinkGroup groupJid')
 		assertNonEmptyString(communityJid, 'communityLinkGroup communityJid')
 		await this.communityQuery(communityJid, 'set', [
-			{ tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: groupJid } }] }
+			{ tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: normalizeId(groupJid) } }] }
 		])
 	}
 
@@ -421,7 +453,7 @@ export class CommunitiesService implements DomainService {
 		assertNonEmptyString(groupJid, 'communityUnlinkGroup groupJid')
 		assertNonEmptyString(communityJid, 'communityUnlinkGroup communityJid')
 		await this.communityQuery(communityJid, 'set', [
-			{ tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: groupJid } }
+			{ tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: normalizeId(groupJid) } }
 		])
 	}
 
@@ -454,12 +486,14 @@ export class CommunitiesService implements DomainService {
 			}
 
 			const entry: CommunityLinkedGroup = { id: normalizeId(rawId), subject: attrOf(groupNode, 'subject') ?? '' }
-			const creationRaw = attrOf(groupNode, 'creation')
-			if (creationRaw !== undefined) {
-				const creation = Number(creationRaw)
-				if (!Number.isNaN(creation)) {
-					entry.creation = creation
-				}
+			// HB-964: parse strictly like the metadata parsers —
+			// Number() with only a NaN guard surfaced Infinity,
+			// negatives, fractions, hex and rounded unsafe values
+			// as stated creation/size facts. A value that does not
+			// parse strictly is omitted, never fabricated.
+			const creation = strictNonNegativeInt(attrOf(groupNode, 'creation'))
+			if (creation !== undefined) {
+				entry.creation = creation
 			}
 
 			const owner = attrOf(groupNode, 'creator')
@@ -467,24 +501,28 @@ export class CommunitiesService implements DomainService {
 				entry.owner = owner
 			}
 
-			const sizeRaw = attrOf(groupNode, 'size')
-			if (sizeRaw !== undefined) {
-				const size = Number(sizeRaw)
-				if (!Number.isNaN(size)) {
-					entry.size = size
-				}
+			const size = strictNonNegativeInt(attrOf(groupNode, 'size'))
+			if (size !== undefined) {
+				entry.size = size
 			}
 
 			linkedGroups.push(entry)
 		}
 
-		return { communityJid, isCommunity: linkedParent === undefined, linkedGroups }
+		// HB-983: the group parser already answered whether the
+		// caller's node is a community — use its answer instead
+		// of deriving the opposite from the linked parent's
+		// absence (a plain group has no linked parent either).
+		return { communityJid, isCommunity: groupMetadata.isCommunity, linkedGroups }
 	}
 
 	async communityLeave(id: string): Promise<void> {
 		assertNonEmptyString(id, 'communityLeave id')
+		// HB-968: the <community id> child carries the caller's id
+		// too — a bare id used to ride here verbatim while the
+		// query target was normalized (mirrors the group leave).
 		await this.communityQuery(GROUP_SERVER_JID, 'set', [
-			{ tag: 'leave', attrs: {}, content: [{ tag: 'community', attrs: { id } }] }
+			{ tag: 'leave', attrs: {}, content: [{ tag: 'community', attrs: { id: normalizeId(id) } }] }
 		])
 	}
 
@@ -575,9 +613,18 @@ export class CommunitiesService implements DomainService {
 		}
 
 		// The write carries the current description id as `prev`
-		// when the server issued one, so it must be read first.
-		const current = await this.communityMetadata(jid)
-		const prev = current.descriptionId
+		// when the server issued one, so it is read first.
+		// HB-972: `prev` is optional on the wire — a failed read
+		// degrades to a prev-less write instead of failing the
+		// whole call before the write is ever tried (mirrors the
+		// group updateDescription degrade).
+		let prev: string | undefined
+		try {
+			const current = await this.communityMetadata(jid)
+			prev = current.descriptionId
+		} catch {
+			prev = undefined
+		}
 		const id = newDescriptionId()
 		if (description) {
 			await this.communityQuery(jid, 'set', [
@@ -625,7 +672,17 @@ export class CommunitiesService implements DomainService {
 		const result = await this.communityQuery(GROUP_SERVER_JID, 'set', [{ tag: 'invite', attrs: { code } }])
 		const joined = attrOf(childOf(result, 'community'), 'jid')
 		if (!joined) {
-			throw new KernelError('communities/invalid-response', 'accept invite response carried no community jid', {})
+			// HB-979: the invite was already consumed by the query
+			// above, so on the server this account has joined — a
+			// bare parse error would leave the host unable to name
+			// the community it now belongs to. The error carries
+			// the spent invite code and the recovery route instead
+			// of empty context (mirrors the group acceptInvite).
+			throw new KernelError(
+				'communities/invalid-response',
+				'accept invite response carried no community jid; the join may already have taken effect on the server',
+				{ inviteCode: code, recovery: 'communityFetchAllParticipating' }
+			)
 		}
 
 		return joined

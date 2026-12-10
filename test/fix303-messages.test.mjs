@@ -598,10 +598,17 @@ test('HB-609 add.3 control: a genuinely undecryptable message still counts towar
 	const { b, port, events, service } = rig
 	await steadyState(rig)
 
-	// Corrupted ciphertext: a real cryptographic failure on the
-	// existing session — it must still count, escalate and recover.
-	// This pins the routing selective: only the two validation
-	// codes take the non-escalating path.
+	// Corrupted ciphertext: a real cryptographic failure — it
+	// must still count, escalate and recover. This pins the
+	// routing selective: only the two validation codes take the
+	// non-escalating path. The genuine first message on B's new
+	// chain lands first: a corrupted FIRST message on a provably
+	// fresh chain is HB-609 add. 40 territory (invalid-ciphertext,
+	// no strike), so the corrupted follow-ups (counters 1..3,
+	// ephemeral garbled into an unprovable provenance) are the
+	// genuine-strike pattern this control pins.
+	port.inject(await stanzaFromB(b, buildOutgoing({ text: 'pembuka rantai' }).protoBytes, 'OK-1'))
+	await waitFor(() => events.upserts.some((m) => m.id === 'OK-1'), 'genuine first message on the new chain commits')
 	for (const id of ['BAD-1', 'BAD-2', 'BAD-3']) {
 		const stanza = await stanzaFromB(b, buildOutgoing({ text: `bad ${id}` }).protoBytes, id)
 		const body = new Uint8Array(stanza.content[0].content)
@@ -854,16 +861,24 @@ test('HB-704: a transient SignalError from encryptForPeer is retried as itself, 
 	service.dispose()
 })
 
-test('HB-704: a persistent corrupt-session SignalError keeps its own code through the retry budget', async () => {
+test('HB-704: a persistent corrupt-session SignalError now fails fast as messages/no-session (HB-636 add. 14)', async () => {
 	const { signal, service } = makeStubService()
 	signal.encryptError = new SignalError('corrupt-session', 'stub: session record is corrupt')
+	// HB-636 add. 14 superseded this test's original pin (the
+	// corrupt-session code kept through the whole retry budget):
+	// a send-side corrupt-session is deterministic, so the peer
+	// is reset once and the send fails fast as the permanent
+	// messages/no-session instead of burning the budget on an
+	// identical failure.
 	await assert.rejects(
 		service.send(B_JID, { text: 'halo' }),
-		(err) => err instanceof SignalError && err.code === 'signal/corrupt-session',
-		'the failure must not be re-labelled messages/no-session'
+		(err) => err instanceof KernelError && err.code === 'messages/no-session',
+		'the deterministic failure surfaces as the permanent no-session refusal'
 	)
-	assert.equal(signal.encryptCalls, 5, 'the full send retry budget ran')
-	assert.equal(service.deadLetters()[0].errorCode, 'signal/corrupt-session')
+	assert.equal(signal.encryptCalls, 1, 'fail-fast: the retry budget was not burned')
+	assert.equal(signal.resetPeerIds.length, 1, 'the corrupt peer was reset exactly once')
+	assert.equal(service.deadLetters().length, 1)
+	assert.equal(service.deadLetters()[0].errorCode, 'messages/no-session')
 	service.dispose()
 })
 

@@ -70,8 +70,8 @@ export declare class CommunitiesService implements DomainService {
     dispose(): void;
     private communityQuery;
     communityMetadata(jid: string): Promise<CommunityMetadata>;
-    communityCreate(subject: string, body?: string): Promise<GroupMetadata | null>;
-    communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata | null>;
+    communityCreate(subject: string, body?: string): Promise<GroupMetadata>;
+    communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata>;
     communityLinkGroup(groupJid: string, communityJid: string): Promise<void>;
     communityUnlinkGroup(groupJid: string, communityJid: string): Promise<void>;
     /**

@@ -160,6 +160,17 @@ export declare class ScheduledMessageRegistry {
     add(input: ScheduleMessageInput, revealKey: unknown): ScheduledEntry;
     /** Cancel one entry from an unschedule descriptor; true when an entry was actually removed. */
     cancel(descriptor: UnscheduleDescriptor): boolean;
+    /**
+     * Every entry whose send time has arrived at `nowSeconds`, across
+     * all chats, oldest-due first (ties break on the entry id, so the
+     * order is deterministic). The registry exposes no chat list, so
+     * without this walk a host that wants to fire due messages cannot
+     * enumerate them at all — list() alone only answers per chat the
+     * host already knows. Pure local bookkeeping: entries are
+     * returned, not removed; firing and cancelling stay the caller's
+     * explicit steps.
+     */
+    dueEntries(nowSeconds: unknown): ScheduledEntry[];
     count(chatId: string): number;
     list(chatId: string): ScheduledEntry[];
     dispose(): void;

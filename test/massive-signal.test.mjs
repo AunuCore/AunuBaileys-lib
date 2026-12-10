@@ -80,9 +80,13 @@ test('concurrent decryptFromGroup calls cannot resurrect a consumed message key 
 
 	// m1 was already consumed: delivering its ciphertext again is a
 	// replay and must be rejected, exactly as in sequential delivery.
+	// The rejection code is the recorded replay classification
+	// (HB-627 addendum 4: an already-consumed group iteration is
+	// 'signal/replayed-message', the mirror of the 1:1 addendum 3
+	// classification — never a strike-counted decrypt failure).
 	await assert.rejects(
 		() => receiver.decryptFromGroup('race-recv', SENDER_ID, m1),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed'
+		(err) => err.name === 'SignalError' && err.code === 'signal/replayed-message'
 	)
 })
 

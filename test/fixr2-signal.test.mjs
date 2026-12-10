@@ -275,18 +275,19 @@ test('HB-577 addendum: ownPreKeyBundle refuses a stored identity/signed-pre-key 
 	const storeA = new InMemorySignalStore()
 	const a = new EngineSignalProvider(storeA)
 	await a.identityKeyPair()
-	const storeB = new InMemorySignalStore()
-	const b = new EngineSignalProvider(storeB)
-	const identityB = await b.identityKeyPair()
 
-	// Hand-assemble the corrupt end state of the race: B's identity
-	// with A's signed pre-key (signed by A, not by B).
-	const corrupt = new InMemorySignalStore()
-	await corrupt.saveIdentity(identityB)
-	await corrupt.saveRegistrationId(await b.registrationId())
-	await corrupt.saveSignedPreKey(await storeA.loadSignedPreKey())
+	// The provider boots over a whole pair first: a store already
+	// corrupt BEFORE boot is healed by the bootstrap itself
+	// (HB-976 mints a fresh signed pre-key under the stored
+	// identity), so the refusal this addendum pins is the mismatch
+	// that lands AFTER boot — the corrupt end state of the race
+	// arriving as a later partial write: the provider's identity
+	// beside A's signed pre-key (signed by A, not by it).
+	const store = new InMemorySignalStore()
+	const provider = new EngineSignalProvider(store)
+	await provider.identityKeyPair()
+	await store.saveSignedPreKey(await storeA.loadSignedPreKey())
 
-	const provider = new EngineSignalProvider(corrupt)
 	await assert.rejects(
 		() => provider.ownPreKeyBundle({ oneTimeCount: 0 }),
 		isSignalErrorWithCode('signal/corrupt-signed-pre-key'),

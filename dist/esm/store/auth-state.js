@@ -447,9 +447,15 @@ const buildAuthState = (store, options, ownsStore) => {
     // its cap the excess keys are deleted through the KV contract's
     // own list + delete. Victims are chosen oldest-written first,
     // mirroring the in-memory store's oldest-inserted eviction: keys
-    // this instance has never written (pre-existing backend state —
-    // the KV contract carries no insertion order to consult for them)
-    // go first, then keys in the order this instance wrote them.
+    // already present at this instance's FIRST trim of the collection
+    // (pre-existing backend state — the KV contract carries no
+    // insertion order to consult for them) go first, then keys in
+    // the order this instance wrote them. A key that only APPEARS
+    // after that first trim was written by a sibling instance
+    // sharing the backend while this instance lives (HB-725
+    // addendum 2): it is treated as freshly written, never as a
+    // pre-existing leftover, so a live sibling's just-saved record
+    // is not the first victim of this instance's trim.
     // Among keys of equal write age the order is deterministic —
     // numeric-aware ascending for the id-keyed collections (pre-keys,
     // signed pre-keys), so the SMALLEST ids are evicted first, and
@@ -475,6 +481,13 @@ const buildAuthState = (store, options, ownsStore) => {
     // outer map's only keys are the six collection prefixes, so the
     // tracking is bounded by the collections' own sizes.
     const writeOrderByCollection = new Map();
+    // HB-725 addendum 2: per-collection snapshot of the keys present
+    // at this instance's first trim of that collection. Membership
+    // is what separates a pre-existing leftover (age 0, evicted
+    // first) from a key a sibling instance saved afterwards (treated
+    // as fresh). Pruned to the live key set on every trim, like the
+    // write-order map, so it stays bounded by the collection's size.
+    const baselineByCollection = new Map();
     let writeSequence = 0;
     const writeOrderFor = (innerPrefix) => {
         let order = writeOrderByCollection.get(innerPrefix);
@@ -522,6 +535,23 @@ const buildAuthState = (store, options, ownsStore) => {
                     writeOrder.delete(tracked);
                 }
             }
+            // HB-725 addendum 2: the first trim of a collection fixes
+            // its baseline — the keys that count as pre-existing.
+            // Later trims only prune the baseline to the live set;
+            // a key absent from BOTH maps arrived after the baseline
+            // (a sibling instance's live write) and ages as fresh.
+            let baseline = baselineByCollection.get(innerPrefix);
+            if (baseline === undefined) {
+                baseline = new Set(keys);
+                baselineByCollection.set(innerPrefix, baseline);
+            }
+            else {
+                for (const tracked of baseline) {
+                    if (!present.has(tracked)) {
+                        baseline.delete(tracked);
+                    }
+                }
+            }
             if (keys.length <= cap) {
                 // A save that fits breaks any eviction ping-pong chain
                 // (HB-759): eviction notification suppression lifts.
@@ -557,8 +587,13 @@ const buildAuthState = (store, options, ownsStore) => {
             // Oldest-written first: Array.prototype.sort is stable,
             // so this reorders the deterministic key order above by
             // write age while keeping key order among keys of equal
-            // age (in particular among never-written keys, age 0).
-            sorted.sort((a, b) => (writeOrder.get(a) ?? 0) - (writeOrder.get(b) ?? 0));
+            // age (in particular among baseline keys, age 0). A key
+            // in neither map appeared after this instance's baseline
+            // — a sibling instance's fresh write (HB-725 addendum
+            // 2) — so it ages as the newest, behind every key this
+            // instance wrote itself.
+            const writeAge = (candidate) => writeOrder.get(candidate) ?? (baseline.has(candidate) ? 0 : writeSequence);
+            sorted.sort((a, b) => writeAge(a) - writeAge(b));
             const excess = keys.length - cap;
             const victims = sorted.filter((candidate) => candidate !== protectedFullKey).slice(0, excess);
             // Delete every victim BEFORE any hook runs (HB-759): the
@@ -786,8 +821,13 @@ const buildAuthState = (store, options, ownsStore) => {
             return get(`session:${address}`);
         },
         async saveSession(address, serialized) {
-            if (typeof address !== 'string' || address.length === 0 || typeof serialized !== 'string') {
-                fail('invalid-record', 'a session save needs a non-empty address and a serialized string');
+            // HB-625 addendum 5: an EMPTY serialized string passes a
+            // bare typeof check and is then stored verbatim over a
+            // working session, where it only fails later as a
+            // misleading corrupt-session error at encrypt time —
+            // reject it at the save boundary like the non-string case.
+            if (typeof address !== 'string' || address.length === 0 || typeof serialized !== 'string' || serialized.length === 0) {
+                fail('invalid-record', 'a session save needs a non-empty address and a non-empty serialized string');
             }
             await serializeCollection('session:', async () => {
                 await set(`session:${address}`, serialized);
@@ -1177,6 +1217,22 @@ export class SingleFileKeyValueStore {
             // stat on either side keeps the historical fallback
             // (refreshStamp after the read; an unstat-able file
             // disables freshness checks rather than failing loads).
+            // HB-956: the retry is BOUNDED, like acquireFileLock's —
+            // under a sibling writer that renames continuously, an
+            // unbounded loop re-reads and re-parses the whole file
+            // forever, burning CPU and inflating every get/list.
+            // Each retry backs off briefly, and once the same
+            // deadline the lock wait uses passes, the load fails
+            // with a structured load-timeout instead of spinning.
+            const loadStartedAt = Date.now();
+            const retryLoad = async () => {
+                if (Date.now() - loadStartedAt >= this.fileLockTimeoutMs) {
+                    fail('load-timeout', `timed out after ${this.fileLockTimeoutMs}ms loading the auth-state file at ${this.path}: other writers kept replacing it during every read`, { path: this.path, timeoutMs: this.fileLockTimeoutMs });
+                }
+                await new Promise((resolve) => {
+                    setTimeout(resolve, FILE_LOCK_RETRY_MS);
+                });
+            };
             for (;;) {
                 const before = await this.statStamp();
                 let text;
@@ -1197,6 +1253,7 @@ export class SingleFileKeyValueStore {
                             // vanishing): the observations disagree, so
                             // read again under a stable one instead of
                             // stamping an empty cache over real content.
+                            await retryLoad();
                             continue;
                         }
                         // Absent at both observations: the empty
@@ -1228,6 +1285,7 @@ export class SingleFileKeyValueStore {
                 }
                 const after = await this.statStamp();
                 if (before !== undefined && after !== undefined && stampsDiffer(before, after)) {
+                    await retryLoad();
                     continue;
                 }
                 this.cache = entries;
@@ -1380,6 +1438,11 @@ export class SingleFileKeyValueStore {
         // can never touch another writer's temp; after a successful
         // rename the path is already gone and the unlink is a
         // swallowed ENOENT.
+        // HB-956: the reload loop below is bounded by the same
+        // deadline discipline as loadMap's — a writer whose snapshot
+        // keeps being invalidated by external renames must fail with
+        // a structured error instead of re-applying forever.
+        const writeStartedAt = Date.now();
         try {
             for (;;) {
                 const current = await this.loadMap();
@@ -1429,6 +1492,9 @@ export class SingleFileKeyValueStore {
                     const changed = now !== undefined &&
                         ((now === null) !== (loadedStamp === null) || (now !== null && loadedStamp !== null && !sameStamp(now, loadedStamp)));
                     if (changed) {
+                        if (Date.now() - writeStartedAt >= this.fileLockTimeoutMs) {
+                            fail('load-timeout', `timed out after ${this.fileLockTimeoutMs}ms writing the auth-state file at ${this.path}: other writers kept replacing it during every write`, { path: this.path, timeoutMs: this.fileLockTimeoutMs });
+                        }
                         continue;
                     }
                 }

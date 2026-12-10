@@ -55,7 +55,22 @@ const makeMessagesPort = () => {
 		async query() {
 			throw new Error('query is not used by these tests')
 		},
-		signal: undefined,
+		// HB-789 addendum 2: the service constructor requires the
+		// send-side signal surface to exist; these tests never call it.
+		signal: {
+			encryptForPeer: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			encryptForGroup: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			createGroupSession: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			processPeerBundle: async () => {
+				throw new Error('signal is not used by these tests')
+			}
+		},
 		identity: new IdentityMap()
 	}
 	return port

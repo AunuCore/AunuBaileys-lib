@@ -1,0 +1,84 @@
+import type { TypedBus } from '../bus/bus.js';
+import type { MessagingHistoryChat, MessagingHistoryContact, MessagingHistoryLidPnMapping, MessagingHistoryMessage, ServiceEventMap } from './events-config.js';
+import { type HistorySyncDocument } from './history-proto.js';
+import type { DownloadRequest } from './media.js';
+import type { HistorySyncNotificationInput } from './message-proto.js';
+/** Sync types the pipeline processes (recorded list, in recorded order). */
+export declare const PROCESSABLE_HISTORY_TYPES: readonly number[];
+/** Default pause horizon for a RECENT sync: a chunk arriving later than this after the previous one reads as paused. */
+export declare const HISTORY_SYNC_PAUSED_TIMEOUT_MS = 120000;
+/** The downloader the pipeline needs: the media service's download entry point, structurally. */
+export interface HistorySyncDownloader {
+    downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
+}
+/** The notification as routed by the messages service: the parsed notification plus the stanza's own-direction flag. */
+export interface HistorySyncRouteInput {
+    notification: HistorySyncNotificationInput;
+    fromMe: boolean;
+}
+export interface HistorySyncServiceOptions {
+    /** Service bus the history events are emitted on. */
+    bus: TypedBus<ServiceEventMap>;
+    /** Media downloader for the blob path; required unless every notification arrives inline. */
+    downloader?: HistorySyncDownloader;
+    /**
+     * Predicate deciding whether a notification is processed, on top
+     * of the built-in gates. Default: accept every sync type except
+     * FULL. Receives the notification and the stanza's fromMe flag.
+     */
+    shouldSyncHistoryMessage?: (input: HistorySyncRouteInput) => boolean;
+    /** Pause horizon for RECENT syncs in ms (injectable so tests can use a short one). Default: HISTORY_SYNC_PAUSED_TIMEOUT_MS. */
+    pausedTimeoutMs?: number;
+}
+/** The processed result of one history document — the 'messaging-history.set' payload fields before routing metadata is attached. */
+export interface ProcessedHistory {
+    chats: MessagingHistoryChat[];
+    contacts: MessagingHistoryContact[];
+    messages: MessagingHistoryMessage[];
+    lidPnMappings: MessagingHistoryLidPnMapping[];
+    pastParticipants: Uint8Array[];
+    syncType?: number;
+    progress?: number;
+}
+/**
+ * Pure processing of one decoded HistorySync document into the
+ * chats/contacts/messages/mappings surface. Exported so the mapping
+ * and conversation semantics are testable without the download path.
+ */
+export declare const processHistoryDocument: (document: HistorySyncDocument) => ProcessedHistory;
+export declare class HistorySyncService implements HistorySyncRouteTarget {
+    readonly name = "history-sync-pipeline";
+    private readonly bus;
+    private readonly downloader;
+    private readonly shouldSyncHistoryMessage;
+    private readonly pausedTimeoutMs;
+    /** True until the first chunk this instance processes (see the isLatest boundary note in the file header). */
+    private processedAnyChunk;
+    private bootstrapCompleted;
+    private recentCompleted;
+    private recentPausedReported;
+    private recentTimer;
+    private disposed;
+    constructor(options: HistorySyncServiceOptions);
+    start(): void;
+    /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. */
+    dispose(): void;
+    /**
+     * Route one parsed history-sync notification. Returns true when
+     * the notification was processed and emitted, false when a gate
+     * refused it. Download/decode failures propagate as structured
+     * errors — the caller (the messages service) isolates them from
+     * its receive pipeline.
+     */
+    handleNotification(input: HistorySyncRouteInput): Promise<boolean>;
+    /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. */
+    private fetchChunkBytes;
+    /** The status tracker: exact recorded semantics, one verdict per sync episode. */
+    private trackStatus;
+    private clearRecentTimer;
+}
+/** The structural route target the messages service depends on (declared here so messages.ts needs no concrete service import). */
+export interface HistorySyncRouteTarget {
+    handleNotification(input: HistorySyncRouteInput): Promise<boolean>;
+}
+//# sourceMappingURL=history-pipeline.d.ts.map

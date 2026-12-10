@@ -92,6 +92,38 @@ class PollManager {
     }
     /** Register a poll created elsewhere (e.g. received from a peer) so its votes can aggregate. */
     registerPoll(poll) {
+        // HB-950: nothing was validated here — a non-array options
+        // (or a non-string element, or a missing poll) surfaced as a
+        // raw TypeError out of .map / the hash, and a wrong-typed
+        // optionHashes was stored verbatim and poisoned every later
+        // getResults() with another raw TypeError. Validate the
+        // whole shape at the boundary, the ingestDecodedVote shape.
+        if (!poll || typeof poll !== 'object') {
+            throw new errors_js_1.KernelError('messages/invalid-poll', 'registerPoll requires a poll object');
+        }
+        for (const field of ['id', 'chatId', 'name']) {
+            if (typeof poll[field] !== 'string' || poll[field].length === 0) {
+                throw new errors_js_1.KernelError('messages/invalid-poll', `registerPoll requires a non-empty string ${field}`);
+            }
+        }
+        if (!Array.isArray(poll.options) || poll.options.length === 0) {
+            throw new errors_js_1.KernelError('messages/invalid-poll', 'registerPoll requires a non-empty options array');
+        }
+        for (const option of poll.options) {
+            if (typeof option !== 'string' || option.length === 0) {
+                throw new errors_js_1.KernelError('messages/invalid-poll', 'registerPoll options must be non-empty strings');
+            }
+        }
+        if (poll.optionHashes !== undefined) {
+            if (!Array.isArray(poll.optionHashes) || poll.optionHashes.length !== poll.options.length) {
+                throw new errors_js_1.KernelError('messages/invalid-poll', 'registerPoll optionHashes must be an array with one hash per option');
+            }
+            for (const hash of poll.optionHashes) {
+                if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) {
+                    throw new errors_js_1.KernelError('messages/invalid-poll', 'registerPoll optionHashes must be 64-character hex strings');
+                }
+            }
+        }
         const stored = {
             ...poll,
             optionHashes: poll.optionHashes ?? poll.options.map((option) => (0, exports.sha256HexOf)(option)),
@@ -136,6 +168,24 @@ class PollManager {
             poll.voters.push(input.voter);
         }
         poll.votes.set(input.voter, [...input.selectedHashes]);
+    }
+    /**
+     * Ergonomic counterpart of ingestDecodedVote: the caller names the
+     * selected OPTIONS and this layer maps each name to the SHA-256 hash
+     * the wire votes by. Composes only recorded operations of this
+     * module (the option-hash derivation and ingestDecodedVote). An
+     * option name the poll does not carry is refused structurally —
+     * hashing it anyway would file the vote silently into the results'
+     * unknown bucket. Duplicate names collapse to one selection, so a
+     * repeated name can never count twice in getResults.
+     */
+    ingestVoteByOptions(input) {
+        if (!input || typeof input !== 'object') {
+            throw new errors_js_1.KernelError('messages/invalid-vote', 'ingestVoteByOptions requires pollId, voter and a selectedOptions array');
+        }
+        const poll = this.pollOf(input.pollId);
+        const selectedHashes = this.hashesForOptions(poll, input.selectedOptions);
+        this.ingestDecodedVote({ pollId: poll.id, voter: input.voter, selectedHashes });
     }
     getResults(pollId) {
         const poll = this.polls.get(pollId);
@@ -245,6 +295,67 @@ class PollManager {
         const body = Buffer.concat([cipher.update(Buffer.from(voteMessage)), cipher.final()]);
         const tag = cipher.getAuthTag();
         return { encPayload: new Uint8Array(Buffer.concat([body, tag])), encIv };
+    }
+    /**
+     * Ergonomic counterpart of encryptVote: the caller names the poll,
+     * the voter and the selected OPTIONS, and this layer supplies the
+     * poll's recorded encKey and creator JID and maps each option name
+     * to its SHA-256 hash — the three facts a host otherwise has to
+     * pull out of the stored poll and assemble in the right positional
+     * order by hand. The encryption itself is encryptVote unchanged.
+     */
+    encryptVoteForPoll(pollId, voterJid, selectedOptions) {
+        const poll = this.pollOf(pollId);
+        if (typeof voterJid !== 'string' || voterJid.length === 0) {
+            throw new errors_js_1.KernelError('messages/invalid-vote', 'encryptVoteForPoll requires the voter JID as a non-empty string');
+        }
+        if (poll.secret === undefined) {
+            throw new errors_js_1.KernelError('messages/poll-secret-missing', `poll "${poll.id}" has no encKey on record, so its votes cannot be encrypted`, {
+                pollId: poll.id
+            });
+        }
+        if (poll.creatorJid === undefined) {
+            throw new errors_js_1.KernelError('messages/poll-creator-missing', 'encrypting a poll vote for a recorded poll needs its creator JID on record', {
+                pollId: poll.id
+            });
+        }
+        const selectedHashes = this.hashesForOptions(poll, selectedOptions);
+        return this.encryptVote(selectedHashes, poll.id, voterJid, poll.creatorJid, poll.secret);
+    }
+    /** The recorded poll under an id, with the boundary guards shared by the name-based vote helpers. */
+    pollOf(pollId) {
+        if (typeof pollId !== 'string' || pollId.length === 0) {
+            throw new errors_js_1.KernelError('messages/invalid-vote', 'a poll id must be a non-empty string');
+        }
+        const poll = this.polls.get(pollId);
+        if (poll === undefined) {
+            throw new errors_js_1.KernelError('messages/poll-not-found', `no poll is recorded under id "${pollId}"`, { pollId });
+        }
+        return poll;
+    }
+    /** Map selected option NAMES to their recorded hashes; unknown or malformed names are structured refusals, duplicates collapse. */
+    hashesForOptions(poll, selectedOptions) {
+        if (!Array.isArray(selectedOptions)) {
+            throw new errors_js_1.KernelError('messages/invalid-vote', 'selectedOptions must be an array of option names');
+        }
+        const hashes = [];
+        for (const option of selectedOptions) {
+            if (typeof option !== 'string' || option.length === 0) {
+                throw new errors_js_1.KernelError('messages/invalid-vote', 'every selected option must be a non-empty option name');
+            }
+            const index = poll.options.indexOf(option);
+            if (index < 0) {
+                throw new errors_js_1.KernelError('messages/invalid-vote', `poll "${poll.id}" has no option named "${option}"`, {
+                    pollId: poll.id,
+                    option: option
+                });
+            }
+            const hash = poll.optionHashes[index];
+            if (!hashes.includes(hash)) {
+                hashes.push(hash);
+            }
+        }
+        return hashes;
     }
     handleContent(info) {
         const content = info.parsed.content;

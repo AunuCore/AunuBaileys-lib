@@ -159,6 +159,24 @@ export declare class PairingCodeManager {
     private lastSaveRepair;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     private closed;
+    /**
+     * Serializes the UNDERLYING store saves in issue order (HB-958):
+     * an expiry rollback save that is merely slow (inside its budget,
+     * so no timeout repair applies) must not land after the NEXT
+     * request's provisional save and diverge the store from memory.
+     * The chain never rejects.
+     */
+    private saveChain;
+    /**
+     * The underlying store saves currently in flight (HB-948 family):
+     * a save that lost its timeout race — or a fire-and-forget repair
+     * save — keeps writing in the background, and dispose() must not
+     * return while any of them can still land over a successor's
+     * credentials in a shared store. dispose() awaits this set to
+     * quiescence, mirroring how it already awaits the in-flight
+     * request's rollback (HB-731).
+     */
+    private readonly savesInFlight;
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
     /**

@@ -92,6 +92,30 @@ export interface SplitPaymentInput {
 }
 /** Build a split-payment request: one total, split into per-participant shares that must add up to it. */
 export declare const buildSplitPayment: (input: SplitPaymentInput) => PaymentBuildResult<SplitPaymentPayload>;
+/** Local cap on equal-split participants (invariant A: every collection is bounded). */
+export declare const MAX_EQUAL_SPLIT_PARTICIPANTS = 256;
+export interface EqualSplitPaymentInput {
+    requestId: string;
+    total: MoneyValue;
+    /** Participant identifiers only — the shares are computed, never supplied. */
+    participants: string[];
+    status?: SplitPaymentStatus;
+    title?: string;
+    note?: string;
+    expiresAt?: number;
+}
+/**
+ * Build a split payment whose shares are computed from the total:
+ * the host no longer hand-divides the amount (the classic failure
+ * is shares that do not add up to the total, which buildSplitPayment
+ * then refuses). The division is exact in thousandths — every share
+ * is floor(total / n) and the remainder is distributed one
+ * thousandth at a time to the first participants, in order, so the
+ * shares always sum to the total. A total too small to give every
+ * participant a positive share is refused by buildSplitPayment's
+ * own positive-share guard.
+ */
+export declare const buildEqualSplitPayment: (input: EqualSplitPaymentInput) => PaymentBuildResult<SplitPaymentPayload>;
 export interface SplitPaymentUpdateInput {
     requestId: string;
     status: SplitPaymentStatus;

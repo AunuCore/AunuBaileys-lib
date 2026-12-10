@@ -82,6 +82,16 @@ export interface MigratedLidMapping {
 
 export interface MigrationResult {
 	creds: Credentials
+	/**
+	 * The predecessor's next one-time pre-key id, when its creds
+	 * carried a usable counter (HB-966): the highest id the legacy
+	 * life already ISSUED is `nextPreKeyId - 1`, including ids whose
+	 * pre-key files no longer exist, so `applyMigration` seeds the
+	 * high-water mark from it — without it a migration whose stored
+	 * pre-keys were all consumed would let the provider re-mint ids
+	 * the legacy life already published.
+	 */
+	nextPreKeyId?: number
 	preKeys: PreKeyRecord[]
 	signedPreKey?: SignedPreKeyRecord
 	sessions: MigratedSession[]
@@ -388,6 +398,8 @@ interface CredsOutcome {
 	signedPreKey?: SignedPreKeyRecord
 	peerIdentities: MigratedPeerIdentity[]
 	meUser: string | undefined
+	/** HB-966: the legacy next pre-key id, sanitised at this boundary; undefined when absent or unusable. */
+	nextPreKeyId: number | undefined
 }
 
 const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutcome> => {
@@ -600,11 +612,22 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 		)
 	}
 
-	if (raw['firstUnuploadedPreKeyId'] !== undefined || raw['nextPreKeyId'] !== undefined) {
+	// HB-966: the next-id counter is NOT lost — it is the only
+	// record of ids the legacy life issued whose pre-key files were
+	// already consumed, and applyMigration seeds the provider's
+	// high-water mark from it. Sanitise at this boundary (finite
+	// integer inside the pre-key id space); an unusable shape falls
+	// back to the lost-accepted report below.
+	const nextPreKeyIdRaw = raw['nextPreKeyId']
+	const nextPreKeyId =
+		typeof nextPreKeyIdRaw === 'number' && Number.isInteger(nextPreKeyIdRaw) && nextPreKeyIdRaw >= 1 && nextPreKeyIdRaw <= 0x7fffffff
+			? nextPreKeyIdRaw
+			: undefined
+	if (raw['firstUnuploadedPreKeyId'] !== undefined || nextPreKeyIdRaw !== undefined) {
 		report.add(
 			'creds/pre-key-counters',
 			'lost-accepted',
-			'pre-key id counters are not stored by v3; the pre-keys themselves move and the provider continues after the highest stored id'
+			'the counters have no v3 creds field; the pre-keys themselves move, and a usable next-id counter is carried in the result so applyMigration can seed the high-water mark past every id the predecessor already issued'
 		)
 	}
 
@@ -617,7 +640,7 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 		)
 	}
 
-	return { creds, ...(signedPreKey ? { signedPreKey } : {}), peerIdentities, meUser }
+	return { creds, ...(signedPreKey ? { signedPreKey } : {}), peerIdentities, meUser, nextPreKeyId }
 }
 
 /**
@@ -1225,6 +1248,7 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
 
 	const result: MigrationResult = {
 		creds: credsOutcome.creds,
+		...(credsOutcome.nextPreKeyId !== undefined ? { nextPreKeyId: credsOutcome.nextPreKeyId } : {}),
 		preKeys: [],
 		...(credsOutcome.signedPreKey ? { signedPreKey: credsOutcome.signedPreKey } : {}),
 		sessions: [],
@@ -1289,6 +1313,73 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		throw migrationError('bad-targets', 'applyMigration needs a conversion result plus credsStore and signalStore targets')
 	}
 
+	// HB-975: the result is a public input — a hand-built or foreign
+	// (plain-JS host) result is not guaranteed to carry the shape
+	// the converter produces, and this function used to dereference
+	// it unchecked (creds.identityKey.publicKey, signedPreKey
+	// .keyPair, iteration over the collections) AFTER the first
+	// writes had already landed, surfacing a raw TypeError with
+	// partial state applied. Validate the whole shape up front, so
+	// a malformed result fails with a structured migration error
+	// before anything is written.
+	const credsShape: unknown = result.creds
+	const isKeyPairShape = (value: unknown): boolean =>
+		isRecord(value) &&
+		value['publicKey'] instanceof Uint8Array &&
+		(value['publicKey'] as Uint8Array).length === 32 &&
+		value['privateKey'] instanceof Uint8Array &&
+		(value['privateKey'] as Uint8Array).length === 32
+	if (
+		!isRecord(credsShape) ||
+		!isKeyPairShape(credsShape['identityKey']) ||
+		!isKeyPairShape(credsShape['noiseKey']) ||
+		typeof credsShape['registrationId'] !== 'number' ||
+		!Number.isInteger(credsShape['registrationId']) ||
+		(credsShape['registrationId'] as number) < 0
+	) {
+		throw migrationError('bad-result', 'applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId')
+	}
+
+	for (const field of ['preKeys', 'sessions', 'peerIdentities', 'senderKeys', 'lidMappings'] as const) {
+		if (!Array.isArray(result[field])) {
+			throw migrationError('bad-result', `applyMigration needs result.${field} to be an array`, { field })
+		}
+	}
+
+	if (result.appStateSyncKeys !== undefined && !Array.isArray(result.appStateSyncKeys)) {
+		throw migrationError('bad-result', 'applyMigration needs result.appStateSyncKeys to be an array when present', { field: 'appStateSyncKeys' })
+	}
+
+	if (result.appStateSyncVersions !== undefined && !Array.isArray(result.appStateSyncVersions)) {
+		throw migrationError('bad-result', 'applyMigration needs result.appStateSyncVersions to be an array when present', { field: 'appStateSyncVersions' })
+	}
+
+	if (result.signedPreKey !== undefined) {
+		const spkShape: unknown = result.signedPreKey
+		if (
+			!isRecord(spkShape) ||
+			!isRecord(spkShape['keyPair']) ||
+			!(spkShape['keyPair']['publicKey'] instanceof Uint8Array) ||
+			((spkShape['keyPair']['publicKey'] as Uint8Array).length !== 32 && (spkShape['keyPair']['publicKey'] as Uint8Array).length !== 33) ||
+			!(spkShape['keyPair']['privateKey'] instanceof Uint8Array) ||
+			typeof spkShape['keyId'] !== 'number' ||
+			!Number.isInteger(spkShape['keyId']) ||
+			(spkShape['keyId'] as number) < 0 ||
+			!(spkShape['signature'] instanceof Uint8Array)
+		) {
+			throw migrationError('bad-result', 'applyMigration needs result.signedPreKey to carry a keyPair, a non-negative integer keyId and a signature when present')
+		}
+	}
+
+	if (
+		result.nextPreKeyId !== undefined &&
+		(typeof result.nextPreKeyId !== 'number' || !Number.isInteger(result.nextPreKeyId) || result.nextPreKeyId < 1 || result.nextPreKeyId > 0x7fffffff)
+	) {
+		throw migrationError('bad-result', 'applyMigration needs result.nextPreKeyId to be an integer inside the pre-key id space when present', {
+			field: 'nextPreKeyId'
+		})
+	}
+
 	await targets.credsStore.save(result.creds)
 	const store = targets.signalStore
 	// Representation translation at this boundary: credentials hold the
@@ -1330,15 +1421,25 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	// circulating. Persisting the highest migrated id at this
 	// boundary closes that window; the slot is monotonic, so seeding
 	// can never move an existing mark backwards.
-	if (preKeys > 0 && typeof store.savePreKeyHighWater === 'function') {
-		let maxMigratedId = 0
-		for (const id of appliedPreKeyIds) {
-			if (id > maxMigratedId) {
-				maxMigratedId = id
-			}
+	// HB-966: the seed is the higher of the highest STORED id and
+	// the legacy counter's last issued id (nextPreKeyId - 1). The
+	// old guard seeded only when at least one pre-key file survived
+	// and only from stored ids, so a legacy life whose pre-keys
+	// were all consumed migrated with no mark at all and the
+	// provider's bootstrap re-minted ids 1..30 the legacy life had
+	// already published; ids in the gap above the highest stored
+	// id were re-minted the same way.
+	const counterFloor = result.nextPreKeyId !== undefined ? result.nextPreKeyId - 1 : 0
+	let maxMigratedId = 0
+	for (const id of appliedPreKeyIds) {
+		if (id > maxMigratedId) {
+			maxMigratedId = id
 		}
+	}
 
-		await store.savePreKeyHighWater(maxMigratedId)
+	const highWaterSeed = Math.max(maxMigratedId, counterFloor)
+	if (highWaterSeed > 0 && typeof store.savePreKeyHighWater === 'function') {
+		await store.savePreKeyHighWater(highWaterSeed)
 	}
 
 	if (result.signedPreKey) {

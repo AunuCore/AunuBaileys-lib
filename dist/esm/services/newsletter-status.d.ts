@@ -1,8 +1,10 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/index.js';
+import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 import { type ContentInput } from './message-proto.js';
+import type { NewsletterMetadata } from './newsletter.js';
 export interface NewsletterStatusInput {
     jid: string;
     /** Status content: any content value the tree message encoder supports (text included). */
@@ -104,6 +106,31 @@ export declare class ChannelStatusReceiver implements DomainService {
     start(): void;
     dispose(): void;
     private handleStatusNode;
+}
+export interface ChannelStatusPostInput {
+    jid: string;
+    /** Status content: any content value the tree message encoder supports. */
+    content: ContentInput;
+    /** Stanza type attribute. Required for non-text content; text content defaults to 'text'. */
+    type?: string;
+}
+export interface ChannelStatusPostResult {
+    id: string;
+    jid: string;
+    type: string;
+}
+export declare class ChannelStatusService implements DomainService {
+    private readonly port;
+    private readonly fetchMetadata;
+    private readonly bus?;
+    readonly name = "channel-status";
+    constructor(port: SessionPort, fetchMetadata: (jid: string) => Promise<NewsletterMetadata>, bus?: TypedBus<ServiceEventMap> | undefined);
+    start(): void;
+    dispose(): void;
+    /** Post one status to a channel the caller owns or administers. */
+    postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult>;
+    /** Post a plain-text status to a channel the caller owns or administers. */
+    postTextStatus(jid: string, text: string): Promise<ChannelStatusPostResult>;
 }
 export interface NewsletterStatusAck {
     id?: string;

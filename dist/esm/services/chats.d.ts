@@ -31,6 +31,16 @@ export declare class ChatsService implements DomainService {
     archiveChat(jid: string, archived: boolean): Promise<void>;
     pinChat(jid: string, pinned: boolean): Promise<void>;
     muteChat(jid: string, muteEndTimestampSeconds: number | null): Promise<void>;
+    /**
+     * Mute for a relative duration instead of an absolute end
+     * timestamp: the host no longer does its own clock arithmetic
+     * (the classic seconds-vs-milliseconds slip produced mutes
+     * ending in 1970 or in the year 56000). The duration is a
+     * positive safe integer of seconds bounded by
+     * MAX_MUTE_DURATION_SECONDS; `nowSeconds` is injectable for
+     * tests and defaults to the current time.
+     */
+    muteChatFor(jid: string, durationSeconds: number, nowSeconds?: number): Promise<void>;
     markChatRead(jid: string, read?: boolean): Promise<void>;
     deleteChat(jid: string): Promise<void>;
     clearChat(jid: string): Promise<void>;

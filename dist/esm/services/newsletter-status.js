@@ -30,7 +30,8 @@
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
 import { assertIqOk, attrOf, stanzaErrorOf } from './iq.js';
-import { buildMessageProto, parseMessageProto } from './message-proto.js';
+import { buildMessageProto, contentKindOf, parseMessageProto } from './message-proto.js';
+import { generateMessageId } from './messages.js';
 // ---- guards -----------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`newsletter-status/${code}`, message, context);
@@ -263,6 +264,68 @@ export class ChannelStatusReceiver {
                 // A failed ack is a missed redelivery guard, never a crash.
             }
         }
+    }
+}
+export class ChannelStatusService {
+    port;
+    fetchMetadata;
+    bus;
+    name = 'channel-status';
+    constructor(port, fetchMetadata, bus) {
+        this.port = port;
+        this.fetchMetadata = fetchMetadata;
+        this.bus = bus;
+        // HB-821 pattern (mirrors ChannelStatusReceiver in this same
+        // module): refuse an unusable port or metadata fetch at
+        // construction with a structured error instead of failing
+        // later with a raw TypeError on first use.
+        if (!port || typeof port !== 'object' || typeof port.sendNode !== 'function') {
+            fail('invalid-port', 'ChannelStatusService requires a session port with sendNode');
+        }
+        if (typeof fetchMetadata !== 'function') {
+            fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function');
+        }
+    }
+    // Send-only surface: no port subscription is owned, so there is
+    // nothing to release — start/dispose are no-ops, mirroring the
+    // tree's other send-only services (ChatsService).
+    start() { }
+    dispose() { }
+    /** Post one status to a channel the caller owns or administers. */
+    async postStatus(input) {
+        const record = reqRecord(input, 'channel status post input');
+        const jid = reqNewsletterJid(record['jid']);
+        if (record['content'] === undefined) {
+            fail('invalid-input', 'a channel status needs content');
+        }
+        const content = record['content'];
+        const kind = contentKindOf(content);
+        let type;
+        if (record['type'] !== undefined) {
+            type = reqString(record['type'], 'channel status type');
+        }
+        else if (kind === 'text') {
+            type = 'text';
+        }
+        else {
+            return fail('type-required', `channel status content of kind "${kind}" needs an explicit type`, { kind });
+        }
+        const metadata = await this.fetchMetadata(jid);
+        const role = metadata && typeof metadata === 'object' && typeof metadata.viewerRole === 'string' ? metadata.viewerRole : undefined;
+        if (role !== 'OWNER' && role !== 'ADMIN') {
+            fail('not-admin', 'only the channel owner or an admin may post a channel status', { role: role ?? null });
+        }
+        const id = generateMessageId();
+        const node = buildChannelStatusPublishNode({ jid, id, content, type });
+        this.port.sendNode(node);
+        return { id, jid, type };
+    }
+    /** Post a plain-text status to a channel the caller owns or administers. */
+    async postTextStatus(jid, text) {
+        if (typeof text !== 'string' || text.length === 0) {
+            fail('invalid-input', 'a text channel status needs a non-empty text', { what: 'text' });
+        }
+        return this.postStatus({ jid, content: { text } });
     }
 }
 /**

@@ -266,8 +266,32 @@ class PhotoReactions {
                 reason: error instanceof Error ? error.message : String(error)
             });
         }
-        if (!uploaded || typeof uploaded !== 'object' || typeof uploaded.url !== 'string') {
+        // HB-974: the descriptor is validated with the same
+        // discipline the sticker builders apply
+        // (validateUploadedMedia) BEFORE it enters the cache —
+        // a url-only answer used to be cached for the full
+        // 6-hour reuse window, so every send of those bytes
+        // failed at encode time on the missing fileSha256 and
+        // every retry reused the same poisoned entry instead of
+        // uploading again.
+        if (!uploaded || typeof uploaded !== 'object' || typeof uploaded.url !== 'string' || uploaded.url.length === 0) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input');
+        }
+        const descriptor = uploaded;
+        if (!(descriptor.fileSha256 instanceof Uint8Array) || descriptor.fileSha256.length === 0) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no fileSha256 bytes');
+        }
+        if (descriptor.fileEncSha256 !== undefined && !(descriptor.fileEncSha256 instanceof Uint8Array)) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-byte fileEncSha256');
+        }
+        if (descriptor.mediaKey !== undefined && !(descriptor.mediaKey instanceof Uint8Array)) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-byte mediaKey');
+        }
+        if (descriptor.directPath !== undefined && typeof descriptor.directPath !== 'string') {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-string directPath');
+        }
+        if (descriptor.mediaKeyTimestamp !== undefined && (typeof descriptor.mediaKeyTimestamp !== 'number' || !Number.isFinite(descriptor.mediaKeyTimestamp))) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-finite mediaKeyTimestamp');
         }
         this.uploadCache.set(hash, uploaded);
         return uploaded;
