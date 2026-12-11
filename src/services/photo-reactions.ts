@@ -28,6 +28,7 @@ import { createHash } from 'node:crypto'
 
 import { KernelError } from '../kernel/errors.js'
 import { BoundedMap } from '../store/bounded-map.js'
+import { isValidMediaDirectPath } from './media.js'
 import type { ContentInput, MessageKeyInput, StickerInput } from './message-proto.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
@@ -188,6 +189,16 @@ const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
 	return copy as unknown as StickerInput
 }
 
+/**
+ * HB-974 addendum 2: the exact shape the proto encoder's
+ * optional-count fields accept (finite, non-negative, within
+ * the safe-integer bound) — the descriptor guard mirrors it
+ * so nothing the encoder would refuse enters the cache.
+ */
+const isCountShape = (value: unknown): boolean =>
+	value === undefined ||
+	(typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER)
+
 const defaultSleep = (ms: number): Promise<void> =>
 	new Promise<void>((resolve) => {
 		setTimeout(resolve, ms)
@@ -259,9 +270,7 @@ export class PhotoReactions {
 	 * how many reactions were sent.
 	 */
 	async sendStickerReaction(key: MessageKeyInput, stickers: Uint8Array | Uint8Array[], opts: StickerReactionOptions = {}): Promise<number> {
-		if (this.disposed) {
-			fail('photo-reaction-disposed', 'this PhotoReactions instance has been disposed')
-		}
+		this.assertNotDisposed()
 
 		// HB-869: the {} default only covers undefined — an explicit
 		// null from a JS caller used to reach the opts.count deref
@@ -321,6 +330,10 @@ export class PhotoReactions {
 		const prepared: StickerInput[] = []
 		for (const bytes of capped) {
 			prepared.push(await this.prepare(bytes))
+			// HB-698 addendum 25: dispose during a prepare await
+			// must stop the run here, not only at entry — the
+			// remaining stickers are not prepared or sent.
+			this.assertNotDisposed()
 		}
 
 		let sent = 0
@@ -339,6 +352,11 @@ export class PhotoReactions {
 				}
 			}
 
+			// HB-698 addendum 25: re-checked before every send,
+			// which is after the sleep await above and after the
+			// previous send await — a dispose landing in either
+			// stops the next reaction instead of letting it go.
+			this.assertNotDisposed()
 			const sticker = prepared[index % prepared.length] as StickerInput
 			await this.options.send(target.chat, { sticker })
 			sent += 1
@@ -352,6 +370,18 @@ export class PhotoReactions {
 		this.disposed = true
 		this.uploadCache.clear()
 		this.prepareInFlight.clear()
+	}
+
+	/**
+	 * HB-698 addendum 25: the disposed verdict is re-asserted
+	 * after every await in the send path, not only at entry —
+	 * a dispose landing mid-upload, mid-sleep or mid-send used
+	 * to let the remaining reactions go out anyway.
+	 */
+	private assertNotDisposed(): void {
+		if (this.disposed) {
+			fail('photo-reaction-disposed', 'this PhotoReactions instance has been disposed')
+		}
 	}
 
 	private async prepare(bytes: Uint8Array): Promise<StickerInput> {
@@ -370,7 +400,9 @@ export class PhotoReactions {
 		// leaves nothing, so a retry uploads again).
 		const inFlight = this.prepareInFlight.get(hash)
 		if (inFlight !== undefined) {
-			return snapshotDescriptor(await inFlight)
+			const shared = await inFlight
+			this.assertNotDisposed()
+			return snapshotDescriptor(shared)
 		}
 
 		const pending = this.prepareOnce(bytes, hash)
@@ -408,6 +440,9 @@ export class PhotoReactions {
 				})
 			}
 
+			// HB-698 addendum 25: a dispose during the converter
+			// await stops before the upload is even started.
+			this.assertNotDisposed()
 			if (!isWebp(webp)) {
 				fail('photo-reaction-conversion-failed', 'the converter port did not return webp bytes')
 			}
@@ -425,6 +460,11 @@ export class PhotoReactions {
 			})
 		}
 
+		// HB-698 addendum 25: a dispose during the upload await
+		// refuses the descriptor outright — it is neither sent
+		// nor cached into the cache dispose just cleared.
+		this.assertNotDisposed()
+
 		// HB-974: the descriptor is validated with the same
 		// discipline the sticker builders apply
 		// (validateUploadedMedia) BEFORE it enters the cache —
@@ -440,7 +480,10 @@ export class PhotoReactions {
 		// HB-1004 addendum 1: validate and cache a snapshot, so
 		// the port's object cannot change under the cache.
 		uploaded = snapshotDescriptor(uploaded)
-		if (typeof uploaded.url !== 'string' || uploaded.url.length === 0) {
+		// HB-974 addendum 2: whitespace-only is not a locator —
+		// it used to pass the length check, go out verbatim and
+		// sit in the cache for the full reuse window.
+		if (typeof uploaded.url !== 'string' || uploaded.url.trim().length === 0) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input')
 		}
 
@@ -451,7 +494,7 @@ export class PhotoReactions {
 		// Anything looser still cached a descriptor every send
 		// then failed to encode, for the full 6-hour window.
 		const descriptor = uploaded as StickerInput
-		if (typeof descriptor.mimetype !== 'string' || descriptor.mimetype.length === 0) {
+		if (typeof descriptor.mimetype !== 'string' || descriptor.mimetype.trim().length === 0) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no mimetype')
 		}
 
@@ -470,26 +513,65 @@ export class PhotoReactions {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a mediaKey that is not 32 bytes')
 		}
 
-		if (descriptor.directPath !== undefined && typeof descriptor.directPath !== 'string') {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-string directPath')
+		// HB-974 addendum 2: the locator is held to the same
+		// rule the sibling descriptor guards and the downloader
+		// enforce, not a bare typeof check.
+		if (descriptor.directPath !== undefined && !isValidMediaDirectPath(descriptor.directPath)) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a malformed directPath')
 		}
 
-		if (
-			descriptor.mediaKeyTimestamp !== undefined &&
-			(typeof descriptor.mediaKeyTimestamp !== 'number' ||
-				!Number.isFinite(descriptor.mediaKeyTimestamp) ||
-				descriptor.mediaKeyTimestamp < 0)
-		) {
+		if (!isCountShape(descriptor.mediaKeyTimestamp)) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid mediaKeyTimestamp')
 		}
 
-		if (
-			descriptor.fileLength !== undefined &&
-			(typeof descriptor.fileLength !== 'number' || !Number.isFinite(descriptor.fileLength) || descriptor.fileLength < 0)
-		) {
+		if (!isCountShape(descriptor.fileLength)) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid fileLength')
 		}
 
+		// HB-974 addendum 2: the remaining sticker fields the
+		// encoder validates were not guarded at all, so a
+		// descriptor carrying e.g. a negative width or a string
+		// thumbnail was cached for 6 hours and every send and
+		// every retry failed at encode time without ever
+		// uploading again. Each check mirrors the encoder's
+		// optional-field shape for that field.
+		if (!isCountShape(descriptor.width)) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid width')
+		}
+
+		if (!isCountShape(descriptor.height)) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid height')
+		}
+
+		if (descriptor.isAnimated !== undefined && typeof descriptor.isAnimated !== 'boolean') {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-boolean isAnimated')
+		}
+
+		if (descriptor.isAvatar !== undefined && typeof descriptor.isAvatar !== 'boolean') {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-boolean isAvatar')
+		}
+
+		if (descriptor.isLottie !== undefined && typeof descriptor.isLottie !== 'boolean') {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-boolean isLottie')
+		}
+
+		if (descriptor.emojis !== undefined && typeof descriptor.emojis !== 'string') {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-string emojis')
+		}
+
+		if (descriptor.caption !== undefined && typeof descriptor.caption !== 'string') {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-string caption')
+		}
+
+		if (
+			descriptor.jpegThumbnail !== undefined &&
+			(!(descriptor.jpegThumbnail instanceof Uint8Array) || descriptor.jpegThumbnail.length === 0)
+		) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a jpegThumbnail that is not non-empty bytes')
+		}
+
+		// HB-698 addendum 25: never refill a cache dispose cleared.
+		this.assertNotDisposed()
 		this.uploadCache.set(hash, snapshotDescriptor(uploaded))
 		return uploaded
 	}

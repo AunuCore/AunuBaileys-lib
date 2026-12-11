@@ -33,6 +33,17 @@ const MIN_PREKEY_COUNT = 5;
  * userpart (the server address itself is the one exception).
  */
 const hasUserpart = (jid) => jid.indexOf('@') > 0;
+/**
+ * HB-1018 addendum 13: a whitespace-only identifier names nobody,
+ * yet the truthy guards below acked/emitted/called back for ' ' —
+ * an ack to ' ' id ' ', a ghost blocklist/device jid, a dirty mark
+ * for collection ' '. A blank inbound field counts as absent:
+ * identifiers refuse whitespace anywhere (the chats/newsletter
+ * shape); display text (a group subject, a reaction) refuses only
+ * a trim-empty value.
+ */
+const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+const isNonBlankText = (value) => typeof value === 'string' && value.trim().length > 0;
 const isGroupNotificationSender = (node, from) => {
     if (from === SERVER_JID) {
         return true;
@@ -197,7 +208,7 @@ export class NotificationsService {
             // recorded wire shape, so the stanza is skipped entirely
             // instead — not applied, not acked, like a stanza with
             // no sender.
-            if (from && id) {
+            if (isNonBlankId(from) && isNonBlankId(id)) {
                 this.parse(node, from);
             }
         }
@@ -206,7 +217,7 @@ export class NotificationsService {
             // that still slips through must not cost the stanza its ack.
         }
         finally {
-            if (from && id) {
+            if (isNonBlankId(from) && isNonBlankId(id)) {
                 this.sendAck(node, from, id);
             }
         }
@@ -221,8 +232,8 @@ export class NotificationsService {
                     class: 'notification',
                     id,
                     to: from,
-                    ...(type ? { type } : {}),
-                    ...(participant ? { participant } : {})
+                    ...(isNonBlankId(type) ? { type } : {}),
+                    ...(isNonBlankId(participant) ? { participant } : {})
                 }
             });
         }
@@ -383,7 +394,7 @@ export class NotificationsService {
             }
             else if (child.tag === 'subject') {
                 const subject = attrOf(child, 'subject');
-                if (subject) {
+                if (isNonBlankText(subject)) {
                     this.bus?.emit('groups.update', { groups: [{ id: from, subject, ...actorFields }] });
                 }
             }
@@ -424,7 +435,9 @@ export class NotificationsService {
                 // gains the code so hosts holding a cached code learn
                 // it is stale; a missing code reports inviteCode: null.
                 const code = attrOf(child, 'code');
-                this.bus?.emit('groups.update', { groups: [{ id: from, inviteCode: code ?? null, ...actorFields }] });
+                this.bus?.emit('groups.update', {
+                    groups: [{ id: from, inviteCode: isNonBlankId(code) ? code : null, ...actorFields }]
+                });
             }
             else if (child.tag === 'announcement' || child.tag === 'not_announcement') {
                 this.bus?.emit('groups.update', { groups: [{ id: from, announce: child.tag === 'announcement', ...actorFields }] });
@@ -496,7 +509,7 @@ export class NotificationsService {
                     continue;
                 }
                 const name = attrOf(child, 'name');
-                if (name) {
+                if (isNonBlankId(name)) {
                     this.invokeCallback(this.options.onAppStateDirty, name);
                 }
             }
@@ -521,11 +534,11 @@ export class NotificationsService {
                 // outbound updateBlockStatus event shape.
                 for (const item of childrenNamed(child, 'item').slice(0, MAX_PARTICIPANTS)) {
                     const jid = attrOf(item, 'jid');
-                    if (!jid) {
+                    if (!isNonBlankId(jid)) {
                         continue;
                     }
                     const action = attrOf(item, 'action');
-                    this.bus?.emit('blocklist.update', { blocklist: [jid], ...(action ? { action } : {}) });
+                    this.bus?.emit('blocklist.update', { blocklist: [jid], ...(isNonBlankId(action) ? { action } : {}) });
                 }
             }
         }
@@ -534,7 +547,7 @@ export class NotificationsService {
     parseServerSync(node) {
         for (const collection of childrenNamed(node, 'collection').slice(0, MAX_CHILDREN)) {
             const name = attrOf(collection, 'name');
-            if (name) {
+            if (isNonBlankId(name)) {
                 this.invokeCallback(this.options.onAppStateDirty, name);
             }
         }
@@ -564,8 +577,10 @@ export class NotificationsService {
         for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
             if (child.tag === 'reaction') {
                 const reactionNode = childOf(child, 'reaction');
-                const code = attrOf(reactionNode, 'code') ?? textOf(reactionNode);
-                const messageId = attrOf(child, 'message_id');
+                const rawCode = attrOf(reactionNode, 'code') ?? textOf(reactionNode);
+                const code = isNonBlankText(rawCode) ? rawCode : undefined;
+                const rawMessageId = attrOf(child, 'message_id');
+                const messageId = isNonBlankId(rawMessageId) ? rawMessageId : undefined;
                 // HB-672 add. 4: a bare <reaction/> names no message and
                 // no reaction — emitting { jid } alone reports a reaction
                 // that did not happen (same guard as the description
@@ -704,7 +719,7 @@ export class NotificationsService {
         const devices = [];
         for (const device of childrenNamed(change, 'device').slice(0, MAX_PARTICIPANTS)) {
             const jid = attrOf(device, 'jid');
-            if (jid) {
+            if (isNonBlankId(jid)) {
                 devices.push(jid);
             }
         }

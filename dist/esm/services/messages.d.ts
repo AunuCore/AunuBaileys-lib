@@ -715,6 +715,31 @@ export declare class MessagesService implements DomainService {
      * always applied around its own creds() read.
      */
     private portCreds;
+    /**
+     * Our own JID as the host credentials claim it, or undefined
+     * when the claim is unusable (HB-790 addendum 5): the
+     * constructor proves creds() exists and portCreds() absorbs a
+     * throw, but neither proves me.id is a string — a malformed
+     * return (42, ' ', '') used to pass the group-distribution
+     * no-credentials gate (which only refused undefined), defeat
+     * the self-filter, and land verbatim in a committed record's
+     * `from`. Only a non-empty, whitespace-free string is a JID
+     * claim this service may act on; anything else is the same
+     * "no credentials known" result an unreadable creds() gives.
+     */
+    private selfJidOf;
+    /**
+     * One address form as the host identity map claims it, or
+     * undefined when the claim is unusable (HB-1027): the
+     * constructor proves pnFor/lidFor exist, but their RETURNS
+     * were trusted verbatim — 42 threw a raw TypeError out of the
+     * receive/retry handlers (stanza and receipt lost silently),
+     * and ' '/'' decrypted and committed under a ghost peer,
+     * collapsing fromSelf onto real peers. Only a non-empty,
+     * whitespace-free string widens or canonicalises anything;
+     * callers fall back to the JID they already hold.
+     */
+    private identityFormOf;
     deadLetters(): DeadLetterEntry[];
     private copyDeadLetterEntry;
     /**

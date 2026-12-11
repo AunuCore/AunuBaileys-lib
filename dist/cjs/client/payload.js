@@ -125,6 +125,14 @@ const requireStringField = (value, label) => {
     if (typeof value !== 'string') {
         throw new errors_js_1.SessionError('bad-client-payload-options', `${label} must be a string, got ${typeof value}`);
     }
+    // HB-1018 add. 12: an explicitly supplied blank field is not a
+    // value — it used to ride into the handshake payload verbatim
+    // (mcc/device/pushName/locale ' ' or ''), where the defaults
+    // exist precisely because the wire expects real strings. Omit
+    // the option to get the default; a blank one is refused.
+    if (value.trim().length === 0) {
+        throw new errors_js_1.SessionError('bad-client-payload-options', `${label} must be a non-empty string`);
+    }
     return value;
 };
 /**
@@ -217,6 +225,9 @@ const composeDeviceProps = (opts) => {
     const devicePropsOs = opts.devicePropsOs;
     const devicePropsPlatformType = opts.devicePropsPlatformType;
     const requireFullSync = opts.requireFullSync;
+    if (requireFullSync !== undefined && typeof requireFullSync !== 'boolean') {
+        throw new errors_js_1.SessionError('bad-client-payload-options', `requireFullSync must be a boolean, got ${typeof requireFullSync}`);
+    }
     return {
         os: devicePropsOs !== undefined ? requireStringField(devicePropsOs, 'devicePropsOs') : 'Chrome',
         version: { ...DEVICE_PROPS_VERSION },
@@ -268,13 +279,22 @@ const composeClientPayload = (creds, options = {}, registration) => {
         }
         const meId = meRaw.id;
         const meName = meRaw.name;
-        if (typeof meId !== 'string') {
-            throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a string');
+        // HB-1018 add. 12: same identity rule as the creds boundary
+        // (normalizeCredentials) — whitespace is not an identity.
+        // A blank me.id used to compose a payload with the username
+        // silently missing instead of failing here.
+        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
+            throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         if (meName !== undefined && typeof meName !== 'string') {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`);
         }
-        me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
+        // A blank stored name counts as no name (the creds boundary
+        // accepts it, so refusing here would wedge every connect on
+        // stored credentials); it must not become a blank pushName.
+        // An explicitly supplied blank pushName option is refused
+        // by requireStringField below instead.
+        me = { id: meId, ...(meName !== undefined && meName.trim().length > 0 ? { name: meName } : {}) };
     }
     const passive = opts.passive;
     if (passive !== undefined && typeof passive !== 'boolean') {

@@ -3,15 +3,16 @@
 // signal provider into one host-facing client, plus the SessionPort the
 // domain services (L5) will build on.
 //
-// Pairing wire debt (recorded in spec/pairing-state-machine.md, "Hutang
-// verifikasi"): the exact server stanzas that carry QR challenges and
-// the pairing result are NOT yet verified, so this facade does not
-// invent them. Instead it exposes an honest internal port —
-// supplyChallenge() / completePairing() — which a future verified wire
-// adapter (or a test rig) drives. The pairing-CODE channel is separate:
-// it is implemented from recorded protocol facts in
-// spec/catalog-fragments/p2-pairing.md (see PairingCodeManager), with
-// the sub-shapes the record does not cover marked PARTIAL there.
+// HB-1026: the server session stanzas are handled internally — the
+// pair-device iq (answered with an iq result, its refs drive the QR
+// challenge chain), success, failure and stream:error. Before this the
+// facade announced `open` right after the handshake and swallowed
+// those stanzas: no QR was ever issued, a server refusal was invisible,
+// and the server closed the idle session on its own timer (~30s while
+// pairing, ~55s registered). supplyChallenge() / completePairing()
+// remain as the host-driven pairing port; the pairing-CODE channel is
+// implemented from recorded protocol facts in
+// spec/catalog-fragments/p2-pairing.md (see PairingCodeManager).
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createClient = void 0;
 const node_crypto_1 = require("node:crypto");
@@ -120,6 +121,19 @@ const PREKEY_SUFFICIENT_COUNT = 30;
 /** One-time pre-keys minted per replenishment upload (HB-528). */
 const PREKEY_UPLOAD_COUNT = 30;
 const DEFAULT_SIGNED_PREKEY_ROTATION_MS = 24 * 60 * 60 * 1000;
+/** First QR ref lifetime; later refs rotate faster (HB-1026). */
+const DEFAULT_QR_FIRST_TIMEOUT_MS = 60_000;
+const DEFAULT_QR_TIMEOUT_MS = 20_000;
+/** Bounded ref queue: a hostile or retrying server cannot grow it without limit (invariant A). */
+const QR_REF_LIMIT = 32;
+/**
+ * Pairing QR payload prefix (wire fact, recorded in
+ * spec/protocol-strings-audit.md): the phone scanner only accepts the
+ * challenge in this exact shape.
+ */
+const PAIRING_QR_PREFIX = 'https://wa.me/settings/linked_devices#';
+/** Companion platform segment of the QR payload for the default web presentation (wire fact). */
+const DEFAULT_COMPANION_PLATFORM_ID = 1;
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
 const sanitizeKeyId = (value) => {
@@ -328,6 +342,7 @@ class ClientFacade {
     prewarmDelayMs;
     flushTimeoutMs;
     pairingCodeTimeoutMs;
+    qrTimeoutMs;
     pairingCodeManager;
     reconnectEnabled;
     certRootPublicKey;
@@ -389,6 +404,16 @@ class ClientFacade {
      * the session opens, stopped on close/end.
      */
     keepAliveTimer;
+    /** HB-1026: queued pair-device refs awaiting their QR turn; bounded by QR_REF_LIMIT. */
+    qrRefs = [];
+    /** HB-1026: QR rotation timer; owned here, stopped on close/end/registered. */
+    qrTimer;
+    /** HB-1026: true while a QR chain is cycling, so a duplicate pair-device appends refs instead of starting a second chain. */
+    qrChainActive = false;
+    /** HB-1026: server clock offset learned from success/pair stanzas, for the unified-session id. */
+    serverTimeOffsetMs = 0;
+    /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
+    pendingServerClose;
     /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
     lastInboundAt = 0;
     /**
@@ -466,6 +491,7 @@ class ClientFacade {
         const fetchLatestVersionOption = options.fetchLatestVersion;
         const pairingModeOption = options.pairingMode;
         const pairingCodeTimeoutMsOption = options.pairingCodeTimeoutMs;
+        const qrTimeoutMsOption = options.qrTimeoutMs;
         const connectTimeoutMsOption = options.connectTimeoutMs;
         const credsLoadTimeoutMsOption = options.credsLoadTimeoutMs;
         const sendTimeoutMsOption = options.sendTimeoutMs;
@@ -565,12 +591,16 @@ class ClientFacade {
             ...(reconnectFactor !== undefined ? { factor: reconnectFactor } : {}),
             ...(reconnectMaxMs !== undefined ? { maxMs: reconnectMaxMs } : {})
         };
+        if (reconnectEnabledOption !== undefined && typeof reconnectEnabledOption !== 'boolean') {
+            throw new errors_js_1.ConfigError('bad-client-options', `reconnect.enabled must be a boolean, got ${typeof reconnectEnabledOption}`);
+        }
         this.reconnectEnabled = reconnectEnabledOption ?? true;
         this.certRootPublicKey =
             certRootPublicKeyOption instanceof Uint8Array ? Buffer.from(certRootPublicKeyOption) : certRootPublicKeyOption;
         this.certRootSerial = certRootSerialOption;
         this.certNowSeconds = certNowSecondsOption;
         this.pairingCodeTimeoutMs = (0, pairing_code_js_1.sanitizePairingCodeTimeoutMs)(pairingCodeTimeoutMsOption);
+        this.qrTimeoutMs = sanitizePositiveMs(qrTimeoutMsOption);
         this.pairingCodeManager = new pairing_code_js_1.PairingCodeManager({
             port: {
                 query: (node, timeoutMs) => this.query(node, timeoutMs),
@@ -622,6 +652,22 @@ class ClientFacade {
         });
         this.onNode('link_code_companion_reg', (node) => {
             this.pairingCodeManager.handleLinkCodeNotification(node);
+        });
+        // HB-1026: the server session stanzas. Without these the
+        // pair-device iq went unanswered (no QR ever issued), a
+        // failure/stream:error refusal was swallowed, and the
+        // server closed the idle session on its own timer.
+        this.onNode('iq', (node) => {
+            this.handleServerIq(node);
+        });
+        this.onNode('success', (node) => {
+            this.handleServerSuccess(node);
+        });
+        this.onNode('failure', (node) => {
+            this.handleServerFailure(node);
+        });
+        this.onNode('stream:error', (node) => {
+            this.handleStreamError(node);
         });
         this.reconnectTimer = new transport_js_1.ReconnectTimer(reconnectBackoff, () => {
             void this.runConnect(true).catch(() => {
@@ -961,14 +1007,17 @@ class ClientFacade {
         // An empty-string id can never be matched on the way back in
         // (routeNode only routes non-empty ids), so it counts as no id
         // at all and a generated one takes its place — registering the
-        // empty id would strand the query until its timeout.
+        // empty id would strand the query until its timeout. A
+        // whitespace-only id is the same non-identity (HB-1018
+        // add. 12): no real response echoes it as an id, so it also
+        // counts as no id rather than being sent and stranded.
         const suppliedId = node.attrs?.id;
         // Generated ids are unguessable (HB-650): a sequential id
         // would let any stanza injector forge a response for a query
         // it never saw. The duplicate gate below still applies to the
         // generated value, and routeNode binds the response to the
         // registered to/xmlns/type on top of the id.
-        const id = typeof suppliedId === 'string' && suppliedId.length > 0 ? suppliedId : `v3q-${(0, node_crypto_1.randomBytes)(9).toString('hex')}`;
+        const id = typeof suppliedId === 'string' && suppliedId.trim().length > 0 ? suppliedId : `v3q-${(0, node_crypto_1.randomBytes)(9).toString('hex')}`;
         if (this.pendingIds.has(id)) {
             return Promise.reject(new errors_js_1.SessionError('duplicate-query-id', `a query with id "${id}" is already pending`, { id }));
         }
@@ -978,6 +1027,12 @@ class ClientFacade {
                 this.dropPending(id);
                 reject(new errors_js_1.SessionError('query-timeout', `query "${id}" received no response within ${timeout}ms`, { id, timeoutMs: timeout }));
             }, timeout);
+            // HB-1018 add. 12: a whitespace-only to/xmlns/type binds
+            // against a value no real response carries, stranding the
+            // query until timeout (or, for type, silently weakening
+            // the binding). Like the empty string, it counts as
+            // absent in the binding; the outgoing stanza itself is
+            // the caller's and goes out unchanged.
             const to = node.attrs?.to;
             const xmlns = node.attrs?.xmlns;
             const queryType = node.attrs?.type;
@@ -985,9 +1040,9 @@ class ClientFacade {
                 resolve,
                 reject,
                 timer,
-                ...(typeof to === 'string' && to.length > 0 ? { to } : {}),
-                ...(typeof xmlns === 'string' && xmlns.length > 0 ? { xmlns } : {}),
-                ...(typeof queryType === 'string' && queryType.length > 0 ? { queryType } : {})
+                ...(typeof to === 'string' && to.trim().length > 0 ? { to } : {}),
+                ...(typeof xmlns === 'string' && xmlns.trim().length > 0 ? { xmlns } : {}),
+                ...(typeof queryType === 'string' && queryType.trim().length > 0 ? { queryType } : {})
             });
             this.pendingIds.add(id);
             try {
@@ -1223,6 +1278,7 @@ class ClientFacade {
         this.cancelScheduledPrewarm('client-ended');
         this.stopSignedPreKeyRotation();
         this.stopKeepAlive();
+        this.stopQrChain();
         this.rejectFrameWaiter(new errors_js_1.SessionError('client-closed', 'the client was closed during the handshake'));
         this.rejectAllPending(new errors_js_1.SessionError('client-closed', 'the client was closed with queries still pending'));
         this.rejectAllPendingSends(new errors_js_1.SessionError('transport-closed', 'the client was closed with tracked sends still pending'));
@@ -1559,26 +1615,297 @@ class ClientFacade {
     }
     /** Registered-state entry point: start the rotation timer and kick one deduplicated replenishment pass. */
     onRegistered() {
+        this.stopQrChain();
         this.startSignedPreKeyRotation();
-        // HB-1023: announce the session active. A login that never
-        // leaves the passive state is treated as a background
-        // companion; the healthy wire flow sends this iq right
-        // after registration lands. Fire-and-forget with the
-        // no-orphan catch — a failed announcement must not fail
-        // registration, and the keepalive below holds the socket
-        // either way.
-        void this.query({
+        // HB-1026: the post-login housekeeping the healthy wire flow
+        // performs — unified-session telemetry, passive 'active',
+        // presence 'available', then the key-bundle digest — all
+        // fire-and-forget with the no-orphan catch: a failed
+        // announcement must not fail registration, and the keepalive
+        // holds the socket either way.
+        void this.runRegisteredHousekeeping().catch(() => {
+            // Best-effort housekeeping; nothing further to surface.
+        });
+        void this.ensurePreKeyUpload().catch(() => {
+            // ensurePreKeyUpload reports failures on the
+            // 'prekeys.upload' event and never throws by design; this
+            // catch is the no-orphan guarantee should that contract
+            // ever break.
+        });
+    }
+    async runRegisteredHousekeeping() {
+        // Launched in recorded order but not awaited step-by-step: a
+        // server that never answers the passive iq must not park the
+        // presence/digest steps behind its query timeout.
+        this.sendUnifiedSession();
+        const passive = this.query({
             tag: 'iq',
             attrs: { to: SERVER_JID, type: 'set', xmlns: 'passive' },
             content: [{ tag: 'active', attrs: {} }]
         }).catch(() => {
-            // Best-effort announcement; nothing further to surface.
+            // Best-effort announcement; the steps below still run.
         });
-        void this.ensurePreKeyUpload().catch(() => {
-            // ensurePreKeyUpload reports failures on the 'prekeys.upload'
-            // event and never throws by design; this catch is the
-            // no-orphan guarantee should that contract ever break.
+        this.sendPresenceAvailable();
+        const digest = this.ended || !this.isOpen
+            ? Promise.resolve()
+            : this.digestKeyBundle().catch(() => {
+                // A failed digest already triggered its upload
+                // fallback inside digestKeyBundle; registration
+                // stands either way.
+            });
+        await Promise.all([passive, digest]);
+    }
+    /**
+     * HB-1026: unified-session telemetry stanza. The id is the
+     * position inside the current week (server clock, +3 days),
+     * matching the recorded wire flow.
+     */
+    sendUnifiedSession() {
+        if (!this.isOpen || this.ended) {
+            return;
+        }
+        const dayMs = 24 * 60 * 60 * 1000;
+        const id = String(Math.floor((Date.now() + this.serverTimeOffsetMs + 3 * dayMs) % (7 * dayMs)));
+        try {
+            this.sendNode({
+                tag: 'ib',
+                attrs: {},
+                content: [{ tag: 'unified_session', attrs: { id } }]
+            });
+        }
+        catch {
+            // Telemetry is best-effort; a failed send surfaces through
+            // the send-poison close path, not here.
+        }
+    }
+    /** HB-1026: announce presence 'available' with the account push name, when one is known. */
+    sendPresenceAvailable() {
+        const name = this.currentCreds?.me?.name;
+        if (!this.isOpen || this.ended || typeof name !== 'string' || name.length === 0) {
+            return;
+        }
+        try {
+            this.sendNode({
+                tag: 'presence',
+                attrs: { name: name.replace(/@/g, ''), type: 'available' }
+            });
+        }
+        catch {
+            // Best-effort announcement, same contract as above.
+        }
+    }
+    /**
+     * HB-1026: validate the published key bundle against the server
+     * digest. A reply without a digest child means the server holds
+     * no usable bundle: upload a fresh one, then surface the
+     * structured failure to the (catching) caller.
+     */
+    async digestKeyBundle() {
+        const reply = await this.query({
+            tag: 'iq',
+            attrs: { to: SERVER_JID, type: 'get', xmlns: 'encrypt' },
+            content: [{ tag: 'digest', attrs: {} }]
         });
+        const children = Array.isArray(reply.content) ? reply.content : [];
+        const digest = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'digest');
+        if (!digest) {
+            await this.ensurePreKeyUpload();
+            throw new errors_js_1.SessionError('digest-missing', 'the key-bundle digest reply carried no digest node; a fresh bundle was uploaded');
+        }
+    }
+    // ---- server session stanzas (HB-1026) --------------------------------
+    /**
+     * Route a server-initiated iq: pair-device starts (or feeds) the
+     * QR chain, pair-success ends it. Every other iq is a response or
+     * a domain stanza and passes through untouched — query responses
+     * were already settled in routeNode before handlers run.
+     */
+    handleServerIq(node) {
+        if (this.ended) {
+            return;
+        }
+        const children = Array.isArray(node.content) ? node.content : [];
+        const pairDevice = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'pair-device');
+        if (pairDevice && node.attrs?.type === 'set' && node.attrs?.xmlns === 'md') {
+            this.handlePairDevice(node, pairDevice);
+            return;
+        }
+        const pairSuccess = children.some((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'pair-success');
+        if (pairSuccess) {
+            // The QR chain has nothing left to do; completion itself
+            // still lands through completePairing().
+            this.stopQrChain();
+            this.noteServerTime(node);
+        }
+    }
+    handlePairDevice(stanza, pairDevice) {
+        // Answer first: an unanswered pair-device iq is what made
+        // the server drop the pairing session on its timer.
+        const id = stanza.attrs?.id;
+        if (typeof id === 'string' && id.length > 0) {
+            try {
+                this.sendNode({ tag: 'iq', attrs: { to: SERVER_JID, type: 'result', id } });
+            }
+            catch {
+                // The send-poison close path owns a failed handoff.
+                return;
+            }
+        }
+        const refNodes = Array.isArray(pairDevice.content) ? pairDevice.content : [];
+        for (const entry of refNodes) {
+            if (typeof entry !== 'object' || entry === null || entry.tag !== 'ref') {
+                continue;
+            }
+            const ref = entry.content instanceof Uint8Array
+                ? Buffer.from(entry.content).toString('utf-8')
+                : typeof entry.content === 'string'
+                    ? entry.content
+                    : undefined;
+            if (ref === undefined || ref.length === 0 || this.qrRefs.includes(ref)) {
+                continue;
+            }
+            if (this.qrRefs.length < QR_REF_LIMIT) {
+                this.qrRefs.push(ref);
+            }
+        }
+        this.maybeStartQrChain();
+    }
+    /**
+     * Start cycling QR refs when the machine is awaiting a scan.
+     * Called from the pair-device handler and again after the
+     * handshake opens (refs can arrive as early frames, before the
+     * awaiting state is entered). A running chain is never doubled:
+     * duplicate pair-device stanzas only appended their refs.
+     */
+    maybeStartQrChain() {
+        if (this.qrChainActive || this.ended || this.machine.state !== 'awaiting-scan' || this.qrRefs.length === 0) {
+            return;
+        }
+        this.qrChainActive = true;
+        this.emitNextQr(true);
+    }
+    emitNextQr(first) {
+        if (this.ended || this.machine.state !== 'awaiting-scan') {
+            this.stopQrChain();
+            return;
+        }
+        const ref = this.qrRefs.shift();
+        if (ref === undefined) {
+            this.stopQrChain();
+            this.closeForServer(408, 'qr-refs-exhausted');
+            return;
+        }
+        const creds = this.currentCreds;
+        if (!creds) {
+            this.stopQrChain();
+            this.closeForServer(500, 'qr-material-missing');
+            return;
+        }
+        // The ADV secret is part of the QR payload; fresh creds carry
+        // one from creation, host-supplied creds may not — mint it
+        // here so the emitted QR can actually scan, and keep it on
+        // the live creds for the pairing completion.
+        if (!creds.advSecretKey) {
+            creds.advSecretKey = (0, node_crypto_1.randomBytes)(32);
+        }
+        const platformId = this.payloadOptions.devicePropsPlatformType;
+        const value = PAIRING_QR_PREFIX +
+            [
+                ref,
+                Buffer.from(creds.noiseKey.publicKey).toString('base64'),
+                Buffer.from(creds.identityKey.publicKey).toString('base64'),
+                Buffer.from(creds.advSecretKey).toString('base64'),
+                String(typeof platformId === 'number' && Number.isInteger(platformId) && platformId >= 0
+                    ? platformId
+                    : DEFAULT_COMPANION_PLATFORM_ID)
+            ].join(',');
+        const lifetimeMs = this.qrTimeoutMs ?? (first ? DEFAULT_QR_FIRST_TIMEOUT_MS : DEFAULT_QR_TIMEOUT_MS);
+        this.transition('challenge-reissued');
+        this.events.emit('qr', { value, expiresAt: Date.now() + lifetimeMs });
+        this.qrTimer = setTimeout(() => {
+            this.qrTimer = undefined;
+            this.emitNextQr(false);
+        }, lifetimeMs);
+        this.qrTimer.unref?.();
+    }
+    stopQrChain() {
+        if (this.qrTimer !== undefined) {
+            clearTimeout(this.qrTimer);
+            this.qrTimer = undefined;
+        }
+        this.qrChainActive = false;
+        this.qrRefs = [];
+    }
+    /**
+     * Login accepted. The stanza carries no identity of its own —
+     * only the account LID — so record that mapping when both sides
+     * are known and stop the QR chain; a success without a complete
+     * local identity updates nothing.
+     */
+    handleServerSuccess(node) {
+        if (this.ended) {
+            return;
+        }
+        this.stopQrChain();
+        this.noteServerTime(node);
+        const lid = node.attrs?.lid;
+        const meId = this.currentCreds?.me?.id;
+        if (typeof lid === 'string' && lid.length > 0 && typeof meId === 'string' && meId.length > 0) {
+            try {
+                this.identity.link(meId, lid);
+            }
+            catch {
+                // A malformed lid attr must not break the session.
+            }
+        }
+    }
+    /** Server refused the session: close with its code visible to the host, never swallowed. */
+    handleServerFailure(node) {
+        if (this.ended) {
+            return;
+        }
+        this.noteServerTime(node);
+        const raw = Number(node.attrs?.reason);
+        const code = Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : 500;
+        this.closeForServer(code, `connection-failure-${code}`);
+    }
+    /** Stream-level refusal: the first child names the reason, the code attr (when sane) is the status. */
+    handleStreamError(node) {
+        if (this.ended) {
+            return;
+        }
+        const children = Array.isArray(node.content) ? node.content : [];
+        const reasonNode = children.find((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
+        const reason = reasonNode?.tag ?? 'unknown';
+        const raw = Number(node.attrs?.code);
+        const code = Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : 500;
+        this.closeForServer(code, `stream-error-${reason}`);
+    }
+    /**
+     * Close the transport for a server-side verdict, carrying the
+     * structured code/reason into onTransportClosed so the host's
+     * 'close' event shows why instead of a bare transport drop.
+     */
+    closeForServer(code, reason) {
+        this.stopQrChain();
+        const transport = this.transport;
+        if (!transport || this.ended) {
+            return;
+        }
+        this.pendingServerClose = { code, reason };
+        this.failureClose = true;
+        this.closeTransportQuietly(transport);
+    }
+    /** Learn the server clock offset from a stanza's `t` attr (seconds), when it is sane. */
+    noteServerTime(node) {
+        const raw = node.attrs?.t;
+        if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+            return;
+        }
+        const seconds = Number(raw);
+        if (Number.isSafeInteger(seconds) && seconds > 0) {
+            this.serverTimeOffsetMs = seconds * 1000 - Date.now();
+        }
     }
     /**
      * HB-1023: start the application-level keepalive for the
@@ -1710,41 +2037,38 @@ class ClientFacade {
     async uploadPreKeyBundle(bundle) {
         const registrationId = await this.signal.registrationId();
         const identity = await this.signal.identityKeyPair();
-        // The bundle stanza shape below is v3-defined: the spec records
-        // the replenishment requirement but not a verified upload wire
-        // shape, so this layout is our own until the wire form is
-        // verified and recorded in the spec.
+        // HB-1026: the recorded upload wire shape — registration, type,
+        // identity, list and skey as siblings under the iq. The old
+        // v3-invented wrapper (<key><registration-id>…) was never a
+        // shape the server accepts. Key values go out as the raw
+        // 32-byte form; the signal store's 0x05 type prefix is stripped.
+        const rawKey = (key) => key.length === 33 && key[0] === 0x05 ? key.subarray(1) : key;
         const node = {
             tag: 'iq',
             attrs: { to: SERVER_JID, type: 'set', xmlns: 'encrypt' },
             content: [
+                { tag: 'registration', attrs: {}, content: u32be(registrationId) },
+                { tag: 'type', attrs: {}, content: Uint8Array.of(5) },
+                { tag: 'identity', attrs: {}, content: rawKey(identity.publicKey) },
                 {
-                    tag: 'key',
+                    tag: 'list',
+                    attrs: {},
+                    content: bundle.preKeys.map((key) => ({
+                        tag: 'key',
+                        attrs: {},
+                        content: [
+                            { tag: 'id', attrs: {}, content: u24be(key.keyId) },
+                            { tag: 'value', attrs: {}, content: rawKey(key.keyPair.publicKey) }
+                        ]
+                    }))
+                },
+                {
+                    tag: 'skey',
                     attrs: {},
                     content: [
-                        { tag: 'registration-id', attrs: {}, content: u32be(registrationId) },
-                        { tag: 'identity', attrs: {}, content: identity.publicKey },
-                        {
-                            tag: 'skey',
-                            attrs: {},
-                            content: [
-                                { tag: 'id', attrs: {}, content: u24be(bundle.signedPreKey.keyId) },
-                                { tag: 'value', attrs: {}, content: bundle.signedPreKey.keyPair.publicKey },
-                                { tag: 'signature', attrs: {}, content: bundle.signedPreKey.signature }
-                            ]
-                        },
-                        {
-                            tag: 'list',
-                            attrs: {},
-                            content: bundle.preKeys.map((key) => ({
-                                tag: 'key',
-                                attrs: {},
-                                content: [
-                                    { tag: 'id', attrs: {}, content: u24be(key.keyId) },
-                                    { tag: 'value', attrs: {}, content: key.keyPair.publicKey }
-                                ]
-                            }))
-                        }
+                        { tag: 'id', attrs: {}, content: u24be(bundle.signedPreKey.keyId) },
+                        { tag: 'value', attrs: {}, content: rawKey(bundle.signedPreKey.keyPair.publicKey) },
+                        { tag: 'signature', attrs: {}, content: bundle.signedPreKey.signature }
                     ]
                 }
             ]
@@ -2034,6 +2358,9 @@ class ClientFacade {
             // the iq ping keepalive (registered and pairing states
             // alike; both die idle without it).
             this.startKeepAlive();
+            // HB-1026: refs may have arrived as early frames before
+            // the awaiting state was entered; start the chain now.
+            this.maybeStartQrChain();
             if (this.machine.state === 'registered') {
                 this.onRegistered();
             }
@@ -2149,7 +2476,10 @@ class ClientFacade {
         this.currentCreds = (0, creds_js_1.normalizeCredentials)({
             identityKey: pairOf((0, crypto_js_1.generateX25519KeyPair)()),
             noiseKey: pairOf((0, crypto_js_1.generateX25519KeyPair)()),
-            registrationId: Math.floor(Math.random() * 16384)
+            registrationId: Math.floor(Math.random() * 16384),
+            // HB-1026: the pairing QR payload carries the ADV secret;
+            // a fresh identity must mint one or no QR can scan.
+            advSecretKey: (0, node_crypto_1.randomBytes)(32)
         });
         await this.restorePairingWindow();
         await this.seedSignalIdentityFromCreds(this.currentCreds);
@@ -3024,12 +3354,21 @@ class ClientFacade {
         // only a close the host asked for via end() counts as clean.
         const failureClose = this.failureClose;
         this.failureClose = false;
+        // HB-1026: a server verdict (failure/stream:error/QR
+        // exhaustion) carries its structured code/reason into the
+        // close announcement, overriding the bare transport info.
+        const serverClose = this.pendingServerClose;
+        this.pendingServerClose = undefined;
+        if (serverClose) {
+            info = { unexpected: true, code: serverClose.code, reason: serverClose.reason };
+        }
         this.sendPoisoned = false;
         const unexpected = info.unexpected || failureClose;
         this.isOpen = false;
         // HB-1023: the keepalive belongs to the connection that
         // just died; the next open starts a fresh one.
         this.stopKeepAlive();
+        this.stopQrChain();
         this.cipher = undefined;
         const released = this.transport;
         this.detachTransport();
@@ -3130,6 +3469,8 @@ class ClientFacade {
     cleanupFailedAttempt() {
         this.isOpen = false;
         this.stopKeepAlive();
+        this.stopQrChain();
+        this.pendingServerClose = undefined;
         this.cipher = undefined;
         // HB-721 add. 3: a failed attempt must not keep the version
         // memo. onTransportClosed clears it on every drop, but a

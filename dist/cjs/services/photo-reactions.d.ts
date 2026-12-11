@@ -59,6 +59,13 @@ export declare class PhotoReactions {
     sendStickerReaction(key: MessageKeyInput, stickers: Uint8Array | Uint8Array[], opts?: StickerReactionOptions): Promise<number>;
     /** Clear the upload cache and refuse further sends. */
     dispose(): void;
+    /**
+     * HB-698 addendum 25: the disposed verdict is re-asserted
+     * after every await in the send path, not only at entry —
+     * a dispose landing mid-upload, mid-sleep or mid-send used
+     * to let the remaining reactions go out anyway.
+     */
+    private assertNotDisposed;
     private prepare;
     private prepareOnce;
 }

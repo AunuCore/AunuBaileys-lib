@@ -204,6 +204,9 @@ export const buildPairingCompanionHelloNode = (input) => {
     if (typeof code !== 'string' || code.trim().length === 0 || /\s/.test(code)) {
         throw new SessionError('bad-pairing-code', 'a pairing code must be a non-empty string without whitespace');
     }
+    if (!(ephemeralPublicKey instanceof Uint8Array) || ephemeralPublicKey.length !== 32) {
+        throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array');
+    }
     return {
         tag: 'iq',
         attrs: { type: 'set' },

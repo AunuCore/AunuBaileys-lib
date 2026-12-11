@@ -33,6 +33,24 @@ const MAX_GROUP_ID_LENGTH = 256;
 const MAX_SKIPPED_MESSAGE_KEYS = 200;
 const MAX_CHAIN_JUMP = 1_000;
 /**
+ * How many receiving chains one stored 1:1 session entry may hold
+ * (HB-1025). Every direction switch is a ratchet step that adds a
+ * receiving chain, and the engine only closes the previous one
+ * (its key material is deleted) without ever removing it, so an
+ * alternating conversation grew the stored record by ~105 bytes
+ * per round forever — loaded, shape-checked and re-serialised
+ * whole on every message, until the auth-state value cap refused
+ * the save outright. Sixty-four direction switches is far beyond
+ * any plausible redelivery lag for a delayed message, while the
+ * retained chains cost only a few kilobytes per peer record.
+ * Chains that can still decrypt something — the current receiving
+ * chain and any chain holding skipped message keys — are kept
+ * ahead of empty closed chains inside this budget (see
+ * pruneSerializedReceivingChains), so the cap bounds the record
+ * without shortening the delayed-message window that matters.
+ */
+const MAX_RECEIVING_CHAINS_PER_SESSION = 64;
+/**
  * How many replaced sender-key ids are remembered per
  * (group, sender) state key (HB-695 addendum 3): the retired list
  * is the only thing standing between a delayed backlog
@@ -176,6 +194,92 @@ const validateCiphertextBody = (value, operation) => {
     return new Uint8Array(value);
 };
 const MAX_PENDING_PEER_IDENTITIES = 10_000;
+/**
+ * Prune closed receiving chains from a serialised 1:1 session
+ * record before it is stored (HB-1025), in place on the fresh
+ * object serialize() (or JSON.parse) just produced — the engine's
+ * live record is never touched, and the next load reads the
+ * pruned record back. Per session entry, receiving chains
+ * (chainType 2) above MAX_RECEIVING_CHAINS_PER_SESSION are
+ * dropped oldest-first, except that retention inside the budget
+ * is by decrypt value, not pure recency:
+ *
+ * - the chain keyed by currentRatchet.lastRemoteEphemeralKey and
+ *   any receiving chain still holding chain-key material (the
+ *   open chain; in an archived entry, its frozen last chain) are
+ *   always kept — dropping one would break the live ratchet;
+ * - closed chains still holding skipped message keys are kept
+ *   next, newest first: they are the only way a delayed
+ *   out-of-order message on that chain can still decrypt, so an
+ *   old chain with a skipped key outranks a newer empty one;
+ * - empty closed chains fill the rest of the budget, newest
+ *   first. They decrypt nothing; they only let the decrypt
+ *   pre-checks recognise a replayed old message as consumed
+ *   instead of fresh, which is worth a bounded window, not
+ *   unbounded growth.
+ *
+ * Sending chains (chainType 1) are never pruned: the engine
+ * already deletes the old sending chain at each ratchet step, so
+ * at most one exists per entry. Chain order in the serialised
+ * map is insertion order — receiving chains are added once and
+ * never re-added, so map order is oldest-to-newest; a record
+ * written by another writer with a different order still ends up
+ * bounded, with the value-based retention above protecting the
+ * chains that matter. Any shape surprise leaves the record
+ * verbatim: the load-time shape guard owns refusing corrupt
+ * records, and pruning must never break a store the engine
+ * asked for.
+ */
+const pruneSerializedReceivingChains = (serialized) => {
+    if (!isRecord(serialized) || !isRecord(serialized['_sessions']))
+        return serialized;
+    for (const entry of Object.values(serialized['_sessions'])) {
+        if (!isRecord(entry) || !isRecord(entry['_chains']))
+            continue;
+        const chains = entry['_chains'];
+        const receiving = Object.entries(chains).filter((entryPair) => isRecord(entryPair[1]) && entryPair[1]['chainType'] === 2);
+        if (receiving.length <= MAX_RECEIVING_CHAINS_PER_SESSION)
+            continue;
+        const ratchet = isRecord(entry['currentRatchet']) ? entry['currentRatchet'] : undefined;
+        const lastRemote = ratchet?.['lastRemoteEphemeralKey'];
+        const keep = new Set();
+        const holdsSkippedKeys = (chain) => isRecord(chain['messageKeys']) && Object.keys(chain['messageKeys']).length > 0;
+        const holdsKeyMaterial = (chain) => isRecord(chain['chainKey']) &&
+            typeof chain['chainKey']['key'] === 'string' &&
+            chain['chainKey']['key'].length > 0;
+        // Always-kept chains first, even if they alone were to
+        // exceed the budget: correctness of the live ratchet
+        // outranks the cap, and in a record the engine produced
+        // there is at most one of each kind per entry.
+        for (const [chainId, chain] of receiving) {
+            if (isRecord(chain) && (chainId === lastRemote || holdsKeyMaterial(chain)))
+                keep.add(chainId);
+        }
+        // Then skipped-key chains, then empty closed chains,
+        // newest first in both passes, until the budget is full.
+        for (const wantSkipped of [true, false]) {
+            for (let index = receiving.length - 1; index >= 0 && keep.size < MAX_RECEIVING_CHAINS_PER_SESSION; index--) {
+                const pair = receiving[index];
+                if (keep.has(pair[0]) || !isRecord(pair[1]))
+                    continue;
+                if (holdsSkippedKeys(pair[1]) === wantSkipped)
+                    keep.add(pair[0]);
+            }
+        }
+        for (const [chainId] of receiving) {
+            if (!keep.has(chainId))
+                delete chains[chainId];
+        }
+    }
+    return serialized;
+};
+/**
+ * The one serialisation every stored 1:1 session record goes
+ * through (HB-1025): prune, then stringify. The store-failure
+ * capture in DeviceHintStorageView uses this too, so a retried
+ * write can never resurrect the unpruned record.
+ */
+const serializeSessionRecordForStore = (session) => JSON.stringify(pruneSerializedReceivingChains(session.serialize()));
 /** Adapter from our pluggable SignalStore to the engine's storage shape. */
 class EngineStorageAdapter {
     store;
@@ -276,7 +380,7 @@ class EngineStorageAdapter {
         return record;
     }
     async storeSession(id, session) {
-        await this.store.saveSession(id, JSON.stringify(session.serialize()));
+        await this.store.saveSession(id, serializeSessionRecordForStore(session));
     }
     async isTrustedIdentity(identifier, identityKey) {
         // Direct calls carry no operation device, so a bare name
@@ -487,7 +591,7 @@ class DeviceHintStorageView {
                 throw err;
             let payload;
             try {
-                payload = JSON.stringify(session.serialize());
+                payload = serializeSessionRecordForStore(session);
             }
             catch {
                 // The record itself cannot be serialised: there is
@@ -4000,7 +4104,12 @@ class EngineSignalProvider {
                 // surfaces on the host seam as signal/store-failed
                 // instead of leaving the mutated live session in
                 // place with no trace.
-                const payload = JSON.stringify(current);
+                // The restored snapshot entries predate this
+                // decrypt's store, so they can carry receiving
+                // chains the prune already removed from the
+                // current record (HB-1025) — prune the merged
+                // record again before it is written back.
+                const payload = JSON.stringify(pruneSerializedReceivingChains(current));
                 try {
                     await this.store.saveSession(address, payload);
                 }

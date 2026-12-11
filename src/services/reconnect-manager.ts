@@ -405,6 +405,29 @@ class ReconnectManagerImpl implements ReconnectManager {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
 
+		// HB-975 add. 6: the four hooks were snapshotted unvalidated
+		// while sleep/now/onWaiting were checked — a non-function
+		// hook failed silently forever (versionProvider's throw
+		// swallowed per attempt, onSocket/onGiveUp never running,
+		// isLoggedOutClose never true, so a logged-out session
+		// reconnected until the budget ran out). Same refusal as
+		// the ports below.
+		if (onSocket !== undefined && typeof onSocket !== 'function') {
+			fail('reconnect-invalid-options', 'onSocket must be a function when present', { onSocket: typeof onSocket })
+		}
+
+		if (versionProvider !== undefined && typeof versionProvider !== 'function') {
+			fail('reconnect-invalid-options', 'versionProvider must be a function when present', { versionProvider: typeof versionProvider })
+		}
+
+		if (onGiveUp !== undefined && typeof onGiveUp !== 'function') {
+			fail('reconnect-invalid-options', 'onGiveUp must be a function when present', { onGiveUp: typeof onGiveUp })
+		}
+
+		if (isLoggedOutClose !== undefined && typeof isLoggedOutClose !== 'function') {
+			fail('reconnect-invalid-options', 'isLoggedOutClose must be a function when present', { isLoggedOutClose: typeof isLoggedOutClose })
+		}
+
 		if (sleep !== undefined && typeof sleep !== 'function') {
 			fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof sleep })
 		}

@@ -516,13 +516,14 @@ test('fix: after registering with an empty server pre-key pool, the client uploa
 		assert.equal(stanza.attrs.type, 'set')
 		assert.equal(stanza.attrs.xmlns, 'encrypt')
 		assert.equal(stanza.attrs.to, 's.whatsapp.net')
-		assert.deepEqual(childTags(stanza), ['key'])
-		const key = stanza.content[0]
-		assert.deepEqual(childTags(key), ['registration-id', 'identity', 'skey', 'list'])
-		const [registrationId, identity, skey, list] = key.content
+		// HB-1026: the recorded upload wire shape — siblings under
+		// the iq, raw 32-byte key values.
+		assert.deepEqual(childTags(stanza), ['registration', 'type', 'identity', 'list', 'skey'])
+		const [registrationId, type, identity, list, skey] = stanza.content
 		assert.equal(registrationId.content.length, 4)
+		assert.deepEqual(Buffer.from(type.content), Buffer.from([5]))
 		const ownIdentity = await client.session.signal.identityKeyPair()
-		assert.deepEqual(Buffer.from(identity.content), Buffer.from(ownIdentity.publicKey))
+		assert.deepEqual(Buffer.from(identity.content), Buffer.from(ownIdentity.publicKey).subarray(1))
 		assert.deepEqual(childTags(skey), ['id', 'value', 'signature'])
 		assert.equal(list.content.length, 30)
 		for (const entry of list.content) {

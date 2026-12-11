@@ -138,6 +138,8 @@ export interface ClientOptions {
     pairingMode?: 'scan' | 'code';
     /** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
     pairingCodeTimeoutMs?: number;
+    /** QR challenge lifetime per ref (HB-1026): the first ref lives 60 s and later refs 20 s by default; a pinned value applies to every ref. Sanitized to a positive finite value clamped to the 32-bit timer range. */
+    qrTimeoutMs?: number;
     connectTimeoutMs?: number;
     /** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value; default 10000. */
     credsLoadTimeoutMs?: number;

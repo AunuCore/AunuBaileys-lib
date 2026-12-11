@@ -14,6 +14,43 @@ const proto_js_1 = require("../kernel/session/proto.js");
 const appstate_js_1 = require("./appstate.js");
 const iq_js_1 = require("./iq.js");
 const usync_protocols_js_1 = require("./usync-protocols.js");
+/**
+ * HB-1018 addendum 13: a whitespace-only identifier names nobody,
+ * yet the length-only guards below let ' ' depart as a query target,
+ * a patch index and an emitted blocklist/contact entry. Identifiers
+ * refuse whitespace anywhere (the chats/newsletter shape); display
+ * text (a contact name) refuses only a trim-empty value, so internal
+ * spaces stay legal.
+ */
+const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+const reqNonBlankId = (value, message) => {
+    if (!isNonBlankId(value)) {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+    return value;
+};
+const reqNonBlank = (value, message) => {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+    return value;
+};
+/**
+ * HB-1019 addendum 1: the status `t` stamp is epoch seconds. Only a
+ * plain non-negative decimal integer inside the Date range states
+ * one — Number() also accepted hex ('0x10'), fractions ('1.5'),
+ * exponents ('1e308') and padded text, and a huge digit string
+ * clamped through sanitizeInt into an Invalid Date the host then
+ * blew up on. Anything else omits setAt instead of fabricating it.
+ */
+const MAX_EPOCH_SECONDS = 8_640_000_000_000;
+const statusSetAt = (t) => {
+    if (t === undefined || !/^\d+$/.test(t)) {
+        return undefined;
+    }
+    const seconds = Number(t);
+    return Number.isSafeInteger(seconds) && seconds <= MAX_EPOCH_SECONDS ? new Date(seconds * 1000) : undefined;
+};
 const MAX_USYNC_USERS = 256;
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096;
@@ -64,21 +101,27 @@ class ContactsService {
         // encoder, so the query departed with a <user> naming
         // nobody and resolved as if that user had been asked
         // about. Refuse it at the boundary (the HB-911 shape).
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'fetchStatus requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'fetchStatus requires a non-empty string jid');
         const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }]);
         const user = (0, iq_js_1.childrenNamed)(list, 'user')[0];
         const statusNode = (0, iq_js_1.childOf)(user, 'status');
         if (!user || !statusNode) {
             throw new errors_js_1.KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid });
         }
+        // HB-1018 addendum 13: a returned jid that is present but
+        // blank names nobody — surface it as a malformed response
+        // instead of resolving a status for the ghost ' '. An absent
+        // jid still falls back to the requested one.
+        const returnedJid = (0, iq_js_1.attrOf)(user, 'jid');
+        if (returnedJid !== undefined && !isNonBlankId(returnedJid)) {
+            throw new errors_js_1.KernelError('service/invalid-response', 'usync status response carried a blank user jid', { jid });
+        }
         const rawStatus = (0, iq_js_1.textOf)(statusNode);
-        const t = (0, iq_js_1.attrOf)(statusNode, 't');
+        const setAt = statusSetAt((0, iq_js_1.attrOf)(statusNode, 't'));
         return {
-            jid: (0, iq_js_1.attrOf)(user, 'jid') ?? jid,
+            jid: returnedJid ?? jid,
             status: rawStatus && rawStatus.length > 0 ? rawStatus : null,
-            ...(t !== undefined && Number.isFinite(Number(t)) ? { setAt: new Date((0, iq_js_1.sanitizeInt)(t, 0) * 1000) } : {})
+            ...(setAt !== undefined ? { setAt } : {})
         };
     }
     async onWhatsApp(numbers) {
@@ -136,7 +179,11 @@ class ContactsService {
                 // carries no verdict, so it must not mark the number as
                 // answered — otherwise the unverified fallback below is
                 // suppressed and the number vanishes from the results.
-                if (!jid || !contactNode) {
+                // HB-1018 addendum 13: a blank server jid is no answer
+                // at all — skipping it leaves the requested number to
+                // the unverified fallback instead of minting a result
+                // for the ghost ' '.
+                if (!isNonBlankId(jid) || !contactNode) {
                     continue;
                 }
                 // HB-591 addendum 6: a server answer that repeats the
@@ -192,18 +239,14 @@ class ContactsService {
     /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
     async fetchBusinessInfo(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'fetchBusinessInfo requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid');
         const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid })]);
         return (0, usync_protocols_js_1.parseBusinessUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
     /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
     async fetchSidelistInfo(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'fetchSidelistInfo requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid');
         const list = await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
         return (0, usync_protocols_js_1.parseSidelistUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
@@ -216,17 +259,13 @@ class ContactsService {
      * assemble the whole USync stanza itself to use it.
      */
     async deleteSidelistEntry(jid) {
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'deleteSidelistEntry requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'deleteSidelistEntry requires a non-empty string jid');
         await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [(0, usync_protocols_js_1.buildSidelistDeleteUserElement)(jid)]);
     }
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     async fetchDeviceFeatures(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'fetchDeviceFeatures requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid');
         const list = await this.usync('feature', (0, usync_protocols_js_1.buildFeatureQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
         return (0, usync_protocols_js_1.parseFeatureUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
     }
@@ -238,9 +277,7 @@ class ContactsService {
         // never addressed. Refuse a missing jid at the boundary with a
         // structured error instead (same guard shape as the other
         // jid-taking methods in this service).
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'profilePictureUrl requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'profilePictureUrl requires a non-empty string jid');
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:profile:picture',
@@ -263,7 +300,9 @@ class ContactsService {
         const blocklist = (0, iq_js_1.childrenNamed)(listNode, 'item')
             .slice(0, MAX_BLOCKLIST_ENTRIES)
             .map((entry) => (0, iq_js_1.attrOf)(entry, 'jid'))
-            .filter((jid) => jid !== undefined);
+            // HB-1018 addendum 13: a blank item jid names nobody and
+            // must not ride into the returned/emitted blocklist.
+            .filter((jid) => isNonBlankId(jid));
         // A fetch returns the whole list at once: that is the 'set'
         // event, distinct from the per-jid 'update' of updateBlockStatus.
         this.bus?.emit('blocklist.set', { blocklist });
@@ -276,9 +315,7 @@ class ContactsService {
         // event carried the wrong-typed jid. Refuse it at the
         // boundary, before any query (same guard shape as
         // profilePictureUrl above).
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'updateBlockStatus requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'updateBlockStatus requires a non-empty string jid');
         // HB-934 add. 1: the action rode the same hole the jid did —
         // a non-string action was dropped by the encoder (the iq
         // departed actionless) and an unrecorded string departed
@@ -302,18 +339,13 @@ class ContactsService {
         // out indexed ["contact", ""] and resolved as a success
         // against no contact. Refuse it at the boundary (the
         // HB-935 removeContact shape below).
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'addOrEditContact requires a non-empty string jid');
         // HB-1004 add. 16: snapshot the name fields exactly once —
         // fullName used to be re-read by the writer and the emit
         // after validation, so a getter flipping to '' sent and
         // announced an empty contact name.
-        const fullName = contact?.fullName;
+        const fullName = reqNonBlank(contact?.fullName, 'addOrEditContact requires a fullName');
         const firstName = contact?.firstName;
-        if (typeof fullName !== 'string' || fullName.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {});
-        }
         if (firstName !== undefined && typeof firstName !== 'string') {
             throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact firstName must be a string when present', {});
         }
@@ -339,9 +371,7 @@ class ContactsService {
         // index (["contact", 42]) and the REMOVE resolved as a
         // silent success against an index naming no contact.
         // Refuse it at the boundary, before any patch is computed.
-        if (typeof jid !== 'string' || jid.length === 0) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'removeContact requires a non-empty string jid', {});
-        }
+        reqNonBlankId(jid, 'removeContact requires a non-empty string jid');
         await this.patcher.applyPatch({
             collection: 'critical_unblock_low',
             index: ['contact', jid],

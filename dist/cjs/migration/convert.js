@@ -46,6 +46,9 @@ const MAX_LID_MAPPINGS = 10_000;
 // decimals within the provider key id range.
 const MAX_DEVICE_ID = 255;
 const MAX_PRE_KEY_ID = 0x7fffffff;
+const MAX_SENDER_KEY_ID = 0xffffffff;
+const MAX_SENDER_ITERATION = 0x7fffffff;
+const MAX_SKIPPED_MESSAGE_KEYS = 200;
 const PEER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_ENTITY_FILE_BYTES = 1024 * 1024;
 const MAX_APP_STATE_KEY_DATA_BYTES = 4096;
@@ -327,8 +330,8 @@ const convertCreds = async (dir, report) => {
         const pair = pairBytes(pairCandidate, 'signedPreKey');
         const signature = checkedKeyBytes(signedRaw['signature'], 64, 'signedPreKey.signature');
         const keyIdRaw = signedRaw['keyId'];
-        const keyId = typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw >= 0 ? keyIdRaw : 1;
-        if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 0 || keyIdRaw > MAX_PRE_KEY_ID) {
+        const keyId = typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw >= 1 ? keyIdRaw : 1;
+        if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 1 || keyIdRaw > MAX_PRE_KEY_ID) {
             // HB-923 / HB-923 add. 1: an out-of-provider-range id stored
             // verbatim wedged every provider load, and a missing or
             // malformed keyId (string,
@@ -336,7 +339,10 @@ const convertCreds = async (dir, report) => {
             // fabricated as 1 and reported moved, publishing the
             // material under an id the legacy life never issued.
             // Reject it like the out-of-range case below; the
-            // provider mints a fresh signed pre-key.
+            // provider mints a fresh signed pre-key. Id 0 is in the
+            // same class (HB-975 addendum 7): the destination store
+            // demands keyId >= 1, so reporting it moved only moved
+            // the refusal to apply time, after partial writes.
             report.add('creds/signed-pre-key', 'rejected', 'signed pre-key id is missing or is not an integer inside the provider key id range');
         }
         else if (!pair || !signature) {
@@ -470,8 +476,8 @@ const convertPreKeyFile = async (dir, name, idText, result, report, seen) => {
         return;
     }
     const keyId = Number.parseInt(idText, 10);
-    if (!Number.isSafeInteger(keyId) || keyId > MAX_PRE_KEY_ID) {
-        report.add(`pre-key/${idText}`, 'rejected', `pre-key id is outside the provider key id range (0-${MAX_PRE_KEY_ID})`, name);
+    if (!Number.isSafeInteger(keyId) || keyId < 1 || keyId > MAX_PRE_KEY_ID) {
+        report.add(`pre-key/${idText}`, 'rejected', `pre-key id is outside the provider key id range (1-${MAX_PRE_KEY_ID})`, name);
         return;
     }
     if (seen.preKeyIds.has(keyId)) {
@@ -1066,7 +1072,12 @@ const applyMigration = async (result, targets) => {
     if (appStateSyncVersionsRaw !== undefined && !Array.isArray(appStateSyncVersionsRaw)) {
         badResult('applyMigration needs result.appStateSyncVersions to be an array when present', 'appStateSyncVersions');
     }
-    const isIdInRange = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_PRE_KEY_ID;
+    // HB-975 addendum 7: pre-validation must match the destination
+    // store exactly (keyId >= 1, a 33-byte public key carrying the
+    // 0x05 prefix, sender ranges/cap/dedup below) — anything looser
+    // only moved the store's refusal to after the first writes,
+    // breaking the fail-before-any-write promise of this block.
+    const isIdInRange = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PRE_KEY_ID;
     const copyBytes = (value) => value instanceof Uint8Array && value.length > 0 ? new Uint8Array(value) : undefined;
     const snapshotPair = (value) => {
         if (!isRecord(value)) {
@@ -1086,6 +1097,7 @@ const applyMigration = async (result, targets) => {
         if (!isIdInRange(keyId) ||
             !keyPair ||
             (keyPair.publicKey.length !== 32 && keyPair.publicKey.length !== 33) ||
+            (keyPair.publicKey.length === 33 && keyPair.publicKey[0] !== 0x05) ||
             keyPair.privateKey.length !== 32) {
             badResult('applyMigration needs every result.preKeys entry to carry an in-range keyId and a key pair', 'preKeys');
         }
@@ -1103,6 +1115,7 @@ const applyMigration = async (result, targets) => {
         if (!isIdInRange(keyId) ||
             !keyPair ||
             (keyPair.publicKey.length !== 32 && keyPair.publicKey.length !== 33) ||
+            (keyPair.publicKey.length === 33 && keyPair.publicKey[0] !== 0x05) ||
             keyPair.privateKey.length !== 32 ||
             !signature ||
             signature.length !== 64) {
@@ -1156,9 +1169,11 @@ const applyMigration = async (result, targets) => {
         if (typeof stateKeyId !== 'number' ||
             !Number.isSafeInteger(stateKeyId) ||
             stateKeyId < 0 ||
+            stateKeyId > MAX_SENDER_KEY_ID ||
             typeof iteration !== 'number' ||
             !Number.isSafeInteger(iteration) ||
             iteration < 0 ||
+            iteration > MAX_SENDER_ITERATION ||
             !chainKey ||
             chainKey.length !== 32 ||
             !signingPublicKey ||
@@ -1167,13 +1182,24 @@ const applyMigration = async (result, targets) => {
             !Array.isArray(skippedRaw)) {
             badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys');
         }
+        if (skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
+            badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys');
+        }
         const skippedMessageKeys = [];
+        const seenSkippedIterations = new Set();
         for (const skipped of [...skippedRaw]) {
             const skippedIteration = isRecord(skipped) ? skipped['iteration'] : undefined;
             const messageKey = isRecord(skipped) ? copyBytes(skipped['messageKey']) : undefined;
-            if (typeof skippedIteration !== 'number' || !Number.isSafeInteger(skippedIteration) || skippedIteration < 0 || !messageKey || messageKey.length !== 32) {
+            if (typeof skippedIteration !== 'number' ||
+                !Number.isSafeInteger(skippedIteration) ||
+                skippedIteration < 0 ||
+                skippedIteration > MAX_SENDER_ITERATION ||
+                seenSkippedIterations.has(skippedIteration) ||
+                !messageKey ||
+                messageKey.length !== 32) {
                 badResult('applyMigration needs every skipped message key to carry an iteration and message key bytes', 'senderKeys');
             }
+            seenSkippedIterations.add(skippedIteration);
             skippedMessageKeys.push({ iteration: skippedIteration, messageKey: messageKey });
         }
         const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw);

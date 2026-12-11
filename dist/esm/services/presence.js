@@ -6,10 +6,18 @@
 // require a target chat and carry the sender as `from`. 'recording' is
 // a composing chatstate with media="audio".
 import { KernelError } from '../kernel/errors.js';
-/** The sender of a stanza: peer data, so a missing or empty `from` is dropped, never trusted. */
+/**
+ * HB-1018 addendum 13: a whitespace-only identifier names nobody,
+ * yet the length-only/truthy guards below let ' ' depart as a
+ * chatstate/subscribe target and surface as a phantom presence id.
+ * Identifiers refuse whitespace anywhere (the chats/newsletter
+ * shape), inbound and outbound alike.
+ */
+const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+/** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerId = (node) => {
     const from = node.attrs?.from;
-    return typeof from === 'string' && from.length > 0 ? from : undefined;
+    return isNonBlankId(from) ? from : undefined;
 };
 /**
  * Map one chatstate child to a presence type. Only the first child with
@@ -121,7 +129,7 @@ export class PresenceService {
         // the stanza is dropped instead of attributing the typing
         // state to the group itself. The 1:1 fallback to `from` stays.
         const participant = node.attrs?.participant;
-        const hasParticipant = typeof participant === 'string' && participant.length > 0;
+        const hasParticipant = isNonBlankId(participant);
         if (from.endsWith('@g.us') && !hasParticipant) {
             return;
         }
@@ -154,7 +162,7 @@ export class PresenceService {
             // (and a non-string name would throw raw on replace).
             const meId = me?.id;
             const name = me?.name;
-            if (typeof meId !== 'string' || meId.length === 0) {
+            if (!isNonBlankId(meId)) {
                 throw new KernelError('service/not-authenticated', 'cannot send a presence update before the session identity is known', {});
             }
             this.port.sendNode({
@@ -175,11 +183,11 @@ export class PresenceService {
         // non-string (42, {}) passed `!jid`, and the encoder then
         // dropped the `to` attribute, so an untargeted chatstate
         // departed while the call resolved as a success.
-        if (typeof jid !== 'string' || jid.length === 0) {
+        if (!isNonBlankId(jid)) {
             throw new KernelError('service/invalid-request', `presence type "${type}" is a chatstate and requires a target jid`, { type });
         }
         const meId = this.port.creds()?.me?.id;
-        if (!meId) {
+        if (!isNonBlankId(meId)) {
             throw new KernelError('service/not-authenticated', 'cannot send a chatstate before the session identity is known', {});
         }
         this.port.sendNode({
@@ -199,7 +207,7 @@ export class PresenceService {
         // `to` dropped by the encoder (non-string) or empty
         // verbatim — and the call still resolved as a success.
         // Refuse anything but a non-empty string at the boundary.
-        if (typeof jid !== 'string' || jid.length === 0) {
+        if (!isNonBlankId(jid)) {
             throw new KernelError('service/invalid-request', 'presenceSubscribe requires a non-empty string jid', {});
         }
         this.port.sendNode({

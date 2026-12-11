@@ -264,6 +264,10 @@ export const buildPairingCompanionHelloNode = (input: {
 		throw new SessionError('bad-pairing-code', 'a pairing code must be a non-empty string without whitespace')
 	}
 
+	if (!(ephemeralPublicKey instanceof Uint8Array) || ephemeralPublicKey.length !== 32) {
+		throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array')
+	}
+
 	return {
 		tag: 'iq',
 		attrs: { type: 'set' },
@@ -275,7 +279,7 @@ export const buildPairingCompanionHelloNode = (input: {
 					{ tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
 					{ tag: 'phone', attrs: {}, content: phone },
 					{ tag: 'pairing_code', attrs: {}, content: code },
-					{ tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey as Uint8Array) }
+					{ tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey) }
 				]
 			}
 		]

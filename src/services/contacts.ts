@@ -16,7 +16,7 @@ import { ProtoWriter } from '../kernel/session/proto.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt, textOf } from './iq.js'
+import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, textOf } from './iq.js'
 import {
 	buildBusinessQueryElement,
 	buildBusinessUserElement,
@@ -47,6 +47,52 @@ export interface OnWhatsAppResult {
 	 * the server did answer carry no `verified` field.
 	 */
 	verified?: boolean
+}
+
+/**
+ * HB-1018 addendum 13: a whitespace-only identifier names nobody,
+ * yet the length-only guards below let ' ' depart as a query target,
+ * a patch index and an emitted blocklist/contact entry. Identifiers
+ * refuse whitespace anywhere (the chats/newsletter shape); display
+ * text (a contact name) refuses only a trim-empty value, so internal
+ * spaces stay legal.
+ */
+const isNonBlankId = (value: unknown): value is string =>
+	typeof value === 'string' && value.length > 0 && !/\s/.test(value)
+
+const reqNonBlankId = (value: unknown, message: string): string => {
+	if (!isNonBlankId(value)) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	return value
+}
+
+const reqNonBlank = (value: unknown, message: string): string => {
+	if (typeof value !== 'string' || value.trim().length === 0) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	return value
+}
+
+/**
+ * HB-1019 addendum 1: the status `t` stamp is epoch seconds. Only a
+ * plain non-negative decimal integer inside the Date range states
+ * one — Number() also accepted hex ('0x10'), fractions ('1.5'),
+ * exponents ('1e308') and padded text, and a huge digit string
+ * clamped through sanitizeInt into an Invalid Date the host then
+ * blew up on. Anything else omits setAt instead of fabricating it.
+ */
+const MAX_EPOCH_SECONDS = 8_640_000_000_000
+
+const statusSetAt = (t: string | undefined): Date | undefined => {
+	if (t === undefined || !/^\d+$/.test(t)) {
+		return undefined
+	}
+
+	const seconds = Number(t)
+	return Number.isSafeInteger(seconds) && seconds <= MAX_EPOCH_SECONDS ? new Date(seconds * 1000) : undefined
 }
 
 const MAX_USYNC_USERS = 256
@@ -106,9 +152,7 @@ export class ContactsService implements DomainService {
 		// encoder, so the query departed with a <user> naming
 		// nobody and resolved as if that user had been asked
 		// about. Refuse it at the boundary (the HB-911 shape).
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchStatus requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'fetchStatus requires a non-empty string jid')
 
 		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }])
 		const user = childrenNamed(list, 'user')[0]
@@ -117,12 +161,21 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid })
 		}
 
+		// HB-1018 addendum 13: a returned jid that is present but
+		// blank names nobody — surface it as a malformed response
+		// instead of resolving a status for the ghost ' '. An absent
+		// jid still falls back to the requested one.
+		const returnedJid = attrOf(user, 'jid')
+		if (returnedJid !== undefined && !isNonBlankId(returnedJid)) {
+			throw new KernelError('service/invalid-response', 'usync status response carried a blank user jid', { jid })
+		}
+
 		const rawStatus = textOf(statusNode)
-		const t = attrOf(statusNode, 't')
+		const setAt = statusSetAt(attrOf(statusNode, 't'))
 		return {
-			jid: attrOf(user, 'jid') ?? jid,
+			jid: returnedJid ?? jid,
 			status: rawStatus && rawStatus.length > 0 ? rawStatus : null,
-			...(t !== undefined && Number.isFinite(Number(t)) ? { setAt: new Date(sanitizeInt(t, 0) * 1000) } : {})
+			...(setAt !== undefined ? { setAt } : {})
 		}
 	}
 
@@ -184,7 +237,11 @@ export class ContactsService implements DomainService {
 				// carries no verdict, so it must not mark the number as
 				// answered — otherwise the unverified fallback below is
 				// suppressed and the number vanishes from the results.
-				if (!jid || !contactNode) {
+				// HB-1018 addendum 13: a blank server jid is no answer
+				// at all — skipping it leaves the requested number to
+				// the unverified fallback instead of minting a result
+				// for the ghost ' '.
+				if (!isNonBlankId(jid) || !contactNode) {
 					continue
 				}
 
@@ -246,9 +303,7 @@ export class ContactsService implements DomainService {
 	/** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
 	async fetchBusinessInfo(jid: string): Promise<BusinessInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchBusinessInfo requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid')
 
 		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })])
 		return parseBusinessUser(childrenNamed(list, 'user')[0])
@@ -257,9 +312,7 @@ export class ContactsService implements DomainService {
 	/** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
 	async fetchSidelistInfo(jid: string): Promise<SidelistInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchSidelistInfo requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid')
 
 		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }])
 		return parseSidelistUser(childrenNamed(list, 'user')[0])
@@ -274,9 +327,7 @@ export class ContactsService implements DomainService {
 	 * assemble the whole USync stanza itself to use it.
 	 */
 	async deleteSidelistEntry(jid: string): Promise<void> {
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'deleteSidelistEntry requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'deleteSidelistEntry requires a non-empty string jid')
 
 		await this.usync('sidelist', buildSidelistQueryElement(), [buildSidelistDeleteUserElement(jid)])
 	}
@@ -284,9 +335,7 @@ export class ContactsService implements DomainService {
 	/** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
 	async fetchDeviceFeatures(jid: string): Promise<FeatureInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchDeviceFeatures requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid')
 
 		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }])
 		return parseFeatureUser(childrenNamed(list, 'user')[0])
@@ -300,9 +349,7 @@ export class ContactsService implements DomainService {
 		// never addressed. Refuse a missing jid at the boundary with a
 		// structured error instead (same guard shape as the other
 		// jid-taking methods in this service).
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'profilePictureUrl requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'profilePictureUrl requires a non-empty string jid')
 
 		const result = await this.iq.queryIq({
 			to: SERVER_JID,
@@ -329,7 +376,9 @@ export class ContactsService implements DomainService {
 		const blocklist = childrenNamed(listNode, 'item')
 			.slice(0, MAX_BLOCKLIST_ENTRIES)
 			.map((entry) => attrOf(entry, 'jid'))
-			.filter((jid): jid is string => jid !== undefined)
+			// HB-1018 addendum 13: a blank item jid names nobody and
+			// must not ride into the returned/emitted blocklist.
+			.filter((jid): jid is string => isNonBlankId(jid))
 		// A fetch returns the whole list at once: that is the 'set'
 		// event, distinct from the per-jid 'update' of updateBlockStatus.
 		this.bus?.emit('blocklist.set', { blocklist })
@@ -343,9 +392,7 @@ export class ContactsService implements DomainService {
 		// event carried the wrong-typed jid. Refuse it at the
 		// boundary, before any query (same guard shape as
 		// profilePictureUrl above).
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'updateBlockStatus requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'updateBlockStatus requires a non-empty string jid')
 
 		// HB-934 add. 1: the action rode the same hole the jid did —
 		// a non-string action was dropped by the encoder (the iq
@@ -372,19 +419,14 @@ export class ContactsService implements DomainService {
 		// out indexed ["contact", ""] and resolved as a success
 		// against no contact. Refuse it at the boundary (the
 		// HB-935 removeContact shape below).
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'addOrEditContact requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'addOrEditContact requires a non-empty string jid')
 
 		// HB-1004 add. 16: snapshot the name fields exactly once —
 		// fullName used to be re-read by the writer and the emit
 		// after validation, so a getter flipping to '' sent and
 		// announced an empty contact name.
-		const fullName = contact?.fullName
+		const fullName = reqNonBlank(contact?.fullName, 'addOrEditContact requires a fullName')
 		const firstName = contact?.firstName
-		if (typeof fullName !== 'string' || fullName.length === 0) {
-			throw new KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {})
-		}
 
 		if (firstName !== undefined && typeof firstName !== 'string') {
 			throw new KernelError('service/invalid-request', 'addOrEditContact firstName must be a string when present', {})
@@ -414,9 +456,7 @@ export class ContactsService implements DomainService {
 		// index (["contact", 42]) and the REMOVE resolved as a
 		// silent success against an index naming no contact.
 		// Refuse it at the boundary, before any patch is computed.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'removeContact requires a non-empty string jid', {})
-		}
+		reqNonBlankId(jid, 'removeContact requires a non-empty string jid')
 
 		await this.patcher.applyPatch({
 			collection: 'critical_unblock_low',

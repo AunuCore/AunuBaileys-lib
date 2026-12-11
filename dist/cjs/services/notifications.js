@@ -36,6 +36,17 @@ const MIN_PREKEY_COUNT = 5;
  * userpart (the server address itself is the one exception).
  */
 const hasUserpart = (jid) => jid.indexOf('@') > 0;
+/**
+ * HB-1018 addendum 13: a whitespace-only identifier names nobody,
+ * yet the truthy guards below acked/emitted/called back for ' ' —
+ * an ack to ' ' id ' ', a ghost blocklist/device jid, a dirty mark
+ * for collection ' '. A blank inbound field counts as absent:
+ * identifiers refuse whitespace anywhere (the chats/newsletter
+ * shape); display text (a group subject, a reaction) refuses only
+ * a trim-empty value.
+ */
+const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+const isNonBlankText = (value) => typeof value === 'string' && value.trim().length > 0;
 const isGroupNotificationSender = (node, from) => {
     if (from === iq_js_1.SERVER_JID) {
         return true;
@@ -201,7 +212,7 @@ class NotificationsService {
             // recorded wire shape, so the stanza is skipped entirely
             // instead — not applied, not acked, like a stanza with
             // no sender.
-            if (from && id) {
+            if (isNonBlankId(from) && isNonBlankId(id)) {
                 this.parse(node, from);
             }
         }
@@ -210,7 +221,7 @@ class NotificationsService {
             // that still slips through must not cost the stanza its ack.
         }
         finally {
-            if (from && id) {
+            if (isNonBlankId(from) && isNonBlankId(id)) {
                 this.sendAck(node, from, id);
             }
         }
@@ -225,8 +236,8 @@ class NotificationsService {
                     class: 'notification',
                     id,
                     to: from,
-                    ...(type ? { type } : {}),
-                    ...(participant ? { participant } : {})
+                    ...(isNonBlankId(type) ? { type } : {}),
+                    ...(isNonBlankId(participant) ? { participant } : {})
                 }
             });
         }
@@ -387,7 +398,7 @@ class NotificationsService {
             }
             else if (child.tag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
-                if (subject) {
+                if (isNonBlankText(subject)) {
                     this.bus?.emit('groups.update', { groups: [{ id: from, subject, ...actorFields }] });
                 }
             }
@@ -428,7 +439,9 @@ class NotificationsService {
                 // gains the code so hosts holding a cached code learn
                 // it is stale; a missing code reports inviteCode: null.
                 const code = (0, iq_js_1.attrOf)(child, 'code');
-                this.bus?.emit('groups.update', { groups: [{ id: from, inviteCode: code ?? null, ...actorFields }] });
+                this.bus?.emit('groups.update', {
+                    groups: [{ id: from, inviteCode: isNonBlankId(code) ? code : null, ...actorFields }]
+                });
             }
             else if (child.tag === 'announcement' || child.tag === 'not_announcement') {
                 this.bus?.emit('groups.update', { groups: [{ id: from, announce: child.tag === 'announcement', ...actorFields }] });
@@ -500,7 +513,7 @@ class NotificationsService {
                     continue;
                 }
                 const name = (0, iq_js_1.attrOf)(child, 'name');
-                if (name) {
+                if (isNonBlankId(name)) {
                     this.invokeCallback(this.options.onAppStateDirty, name);
                 }
             }
@@ -525,11 +538,11 @@ class NotificationsService {
                 // outbound updateBlockStatus event shape.
                 for (const item of (0, iq_js_1.childrenNamed)(child, 'item').slice(0, MAX_PARTICIPANTS)) {
                     const jid = (0, iq_js_1.attrOf)(item, 'jid');
-                    if (!jid) {
+                    if (!isNonBlankId(jid)) {
                         continue;
                     }
                     const action = (0, iq_js_1.attrOf)(item, 'action');
-                    this.bus?.emit('blocklist.update', { blocklist: [jid], ...(action ? { action } : {}) });
+                    this.bus?.emit('blocklist.update', { blocklist: [jid], ...(isNonBlankId(action) ? { action } : {}) });
                 }
             }
         }
@@ -538,7 +551,7 @@ class NotificationsService {
     parseServerSync(node) {
         for (const collection of (0, iq_js_1.childrenNamed)(node, 'collection').slice(0, MAX_CHILDREN)) {
             const name = (0, iq_js_1.attrOf)(collection, 'name');
-            if (name) {
+            if (isNonBlankId(name)) {
                 this.invokeCallback(this.options.onAppStateDirty, name);
             }
         }
@@ -568,8 +581,10 @@ class NotificationsService {
         for (const child of (0, iq_js_1.childrenOf)(node).slice(0, MAX_CHILDREN)) {
             if (child.tag === 'reaction') {
                 const reactionNode = (0, iq_js_1.childOf)(child, 'reaction');
-                const code = (0, iq_js_1.attrOf)(reactionNode, 'code') ?? (0, iq_js_1.textOf)(reactionNode);
-                const messageId = (0, iq_js_1.attrOf)(child, 'message_id');
+                const rawCode = (0, iq_js_1.attrOf)(reactionNode, 'code') ?? (0, iq_js_1.textOf)(reactionNode);
+                const code = isNonBlankText(rawCode) ? rawCode : undefined;
+                const rawMessageId = (0, iq_js_1.attrOf)(child, 'message_id');
+                const messageId = isNonBlankId(rawMessageId) ? rawMessageId : undefined;
                 // HB-672 add. 4: a bare <reaction/> names no message and
                 // no reaction — emitting { jid } alone reports a reaction
                 // that did not happen (same guard as the description
@@ -708,7 +723,7 @@ class NotificationsService {
         const devices = [];
         for (const device of (0, iq_js_1.childrenNamed)(change, 'device').slice(0, MAX_PARTICIPANTS)) {
             const jid = (0, iq_js_1.attrOf)(device, 'jid');
-            if (jid) {
+            if (isNonBlankId(jid)) {
                 devices.push(jid);
             }
         }

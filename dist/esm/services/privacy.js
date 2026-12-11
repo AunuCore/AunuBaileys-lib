@@ -17,6 +17,14 @@ import { KernelError } from '../kernel/errors.js';
 import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, unsupportedError } from './iq.js';
 /** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
 const PRIVACY_CATEGORIES = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages']);
+/**
+ * HB-1018 addendum 13: a whitespace-only value/name names no
+ * setting, yet the length-only/truthy guards below let ' ' depart
+ * as a privacy value and surface as a fetched {" ": " "} entry.
+ * Identifiers refuse whitespace anywhere (the chats/newsletter
+ * shape), inbound and outbound alike.
+ */
+const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
 const MEX_REASON = 'the mex privacy layer has no query id, variables shape or data path in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source';
 export class PrivacyService {
     bus;
@@ -43,7 +51,7 @@ export class PrivacyService {
         for (const category of childrenNamed(privacyNode, 'category')) {
             const name = attrOf(category, 'name');
             const value = attrOf(category, 'value');
-            if (name && value !== undefined) {
+            if (isNonBlankId(name) && isNonBlankId(value)) {
                 settings[name] = value;
             }
         }
@@ -61,7 +69,7 @@ export class PrivacyService {
                 received: category === null ? 'null' : typeof category
             });
         }
-        if (typeof value !== 'string' || value.length === 0) {
+        if (!isNonBlankId(value)) {
             throw new KernelError('service/invalid-request', 'setPrivacy requires a non-empty string value', {
                 received: value === null ? 'null' : typeof value
             });

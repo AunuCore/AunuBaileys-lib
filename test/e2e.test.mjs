@@ -273,6 +273,13 @@ test('e2e (e): end() closes the pairing, the transport, and leaves no reconnect 
 	try {
 		await service.send(PEER_JID, { text: 'terakhir' }, { peerBundle: await bundleFor(rigProvider) })
 		await waitFor(() => rig.receivedNodes.length >= 1, 'traffic before end')
+		// HB-1026: let the post-login housekeeping chain settle so
+		// its stanzas are not counted as post-end traffic.
+		await waitFor(
+			() => rig.receivedNodes.some((node) => node.content?.[0]?.tag === 'digest'),
+			'housekeeping digest before end'
+		)
+		await new Promise((resolve) => setTimeout(resolve, 100))
 
 		const nodesBeforeEnd = rig.receivedNodes.length
 		const connectionsBeforeEnd = rig.connections.length

@@ -2071,6 +2071,42 @@ export class MessagesService implements DomainService {
 		}
 	}
 
+	/**
+	 * Our own JID as the host credentials claim it, or undefined
+	 * when the claim is unusable (HB-790 addendum 5): the
+	 * constructor proves creds() exists and portCreds() absorbs a
+	 * throw, but neither proves me.id is a string — a malformed
+	 * return (42, ' ', '') used to pass the group-distribution
+	 * no-credentials gate (which only refused undefined), defeat
+	 * the self-filter, and land verbatim in a committed record's
+	 * `from`. Only a non-empty, whitespace-free string is a JID
+	 * claim this service may act on; anything else is the same
+	 * "no credentials known" result an unreadable creds() gives.
+	 */
+	private selfJidOf(): string | undefined {
+		try {
+			const id: unknown = this.portCreds()?.me?.id
+			return typeof id === 'string' && id.length > 0 && !/\s/.test(id) ? id : undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	/**
+	 * One address form as the host identity map claims it, or
+	 * undefined when the claim is unusable (HB-1027): the
+	 * constructor proves pnFor/lidFor exist, but their RETURNS
+	 * were trusted verbatim — 42 threw a raw TypeError out of the
+	 * receive/retry handlers (stanza and receipt lost silently),
+	 * and ' '/'' decrypted and committed under a ghost peer,
+	 * collapsing fromSelf onto real peers. Only a non-empty,
+	 * whitespace-free string widens or canonicalises anything;
+	 * callers fall back to the JID they already hold.
+	 */
+	private identityFormOf(value: unknown): string | undefined {
+		return typeof value === 'string' && value.length > 0 && !/\s/.test(value) ? value : undefined
+	}
+
 	deadLetters(): DeadLetterEntry[] {
 		// Copies, not the live entries (HB-1004 addendum 3): a
 		// caller mutating a returned entry used to rewrite the
@@ -2643,13 +2679,13 @@ export class MessagesService implements DomainService {
 		const lockForms = new Set<string>([lockKey, chatJid])
 		try {
 			for (const base of [chatJid, lockKey]) {
-				const pn = this.portIdentity.pnFor(base)
-				if (pn !== undefined && pn.length > 0) {
+				const pn = this.identityFormOf(this.portIdentity.pnFor(base))
+				if (pn !== undefined) {
 					lockForms.add(pn)
 				}
 
-				const lid = this.portIdentity.lidFor(base)
-				if (lid !== undefined && lid.length > 0) {
+				const lid = this.identityFormOf(this.portIdentity.lidFor(base))
+				if (lid !== undefined) {
 					lockForms.add(lid)
 				}
 			}
@@ -3540,7 +3576,7 @@ export class MessagesService implements DomainService {
 		const stored: StoredMessage = {
 			id,
 			chatId: target,
-			from: this.portCreds()?.me?.id ?? '',
+			from: this.selfJidOf() ?? '',
 			fromMe: true,
 			// A copy, not the send's working object (HB-1004 addendum 4).
 			content: snapshotPlainValue(content) as ContentInput,
@@ -3672,8 +3708,8 @@ export class MessagesService implements DomainService {
 	}
 
 	private isSelfAddress(jid: string): boolean {
-		const meJid = this.portCreds()?.me?.id
-		if (typeof meJid !== 'string' || meJid.length === 0) {
+		const meJid = this.selfJidOf()
+		if (meJid === undefined) {
 			return false
 		}
 
@@ -3738,7 +3774,7 @@ export class MessagesService implements DomainService {
 		// addendum-1 group case, where a throwing creds() let the send
 		// proceed: proceeding is only safe when self can be excluded,
 		// which is exactly what an unreadable creds() prevents.)
-		const selfJid = this.portCreds()?.me?.id
+		const selfJid = this.selfJidOf()
 		if (selfJid === undefined) {
 			throw new KernelError(
 				'messages/no-credentials',
@@ -4130,14 +4166,7 @@ export class MessagesService implements DomainService {
 		// Canonicalise through the identity map when the sender's other
 		// address form is already linked, so a distribution arriving
 		// under one form serialises with group traffic under the other.
-		let canonical = sender
-		try {
-			canonical = this.portIdentity.pnFor(sender) ?? sender
-		} catch {
-			canonical = sender
-		}
-
-		return peerIdFromJid(canonical)
+		return peerIdFromJid(this.canonicalJid(sender))
 	}
 
 	/**
@@ -4435,7 +4464,7 @@ export class MessagesService implements DomainService {
 		// decrypt is our own message, committed fromMe in the chat it
 		// was sent TO (the stanza's `recipient`), not in a chat named
 		// by our own JID.
-		const meJid = this.portCreds()?.me?.id
+		const meJid = this.selfJidOf()
 		// The comparison is form-blind (HB-684 addendum 2): an echo
 		// arriving under our OTHER address form (our LID when creds
 		// carry our PN, or the reverse) is still our own traffic —
@@ -4445,8 +4474,7 @@ export class MessagesService implements DomainService {
 		// ourselves. Canonicalising both sides through the identity
 		// map recognises every linked form of our own address.
 		const fromSelf =
-			typeof meJid === 'string' &&
-			meJid.length > 0 &&
+			meJid !== undefined &&
 			(peerIdFromJid(sender) === peerIdFromJid(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid))
 		// HB-1018 add. 5: a whitespace-bearing recipient passed
 		// the length-only check and committed the echo under a
@@ -4485,7 +4513,7 @@ export class MessagesService implements DomainService {
 			// made the server redeliver it forever and re-announced
 			// the payload on every redelivery.
 			if (botNode !== undefined && botNode.content instanceof Uint8Array) {
-				const canonicalSender = this.portIdentity.pnFor(sender) ?? sender
+				const canonicalSender = this.canonicalJid(sender)
 				const dedupKeys = this.dedupKeysFor(chatId, sender, canonicalSender, id)
 				// Committed-check BEFORE decryption (HB-931 addendum 2,
 				// mirroring the signal and newsletter paths): the
@@ -4646,7 +4674,7 @@ export class MessagesService implements DomainService {
 		// it never saw one), nothing is counted, nothing is
 		// reprocessed. Genuinely new messages fall through to the
 		// locked decrypt -> commit -> receipt order below unchanged.
-		const earlyCanonicalSender = this.portIdentity.pnFor(sender) ?? sender
+		const earlyCanonicalSender = this.canonicalJid(sender)
 		const earlyDedupKeys = this.dedupKeysFor(commitChatId, sender, earlyCanonicalSender, id)
 		if (earlyDedupKeys.some((key) => this.dedupHas(key))) {
 			// An own-device echo gets no delivery receipt (HB-684):
@@ -5050,7 +5078,7 @@ export class MessagesService implements DomainService {
 			}
 		}
 
-		const canonicalSender = this.portIdentity.pnFor(sender) ?? sender
+		const canonicalSender = this.canonicalJid(sender)
 		// Dedup is checked under every address form of the sender the
 		// identity map NOW links (MS-002 / HB-549 facet): a first
 		// delivery that arrived before the PN/LID link was known was
@@ -5397,13 +5425,13 @@ export class MessagesService implements DomainService {
 	private addressFormsOf(jid: string): Set<string> {
 		const forms = new Set<string>([jid])
 		try {
-			const pn = this.portIdentity.pnFor(jid)
-			if (pn !== undefined && pn.length > 0) {
+			const pn = this.identityFormOf(this.portIdentity.pnFor(jid))
+			if (pn !== undefined) {
 				forms.add(pn)
 			}
 
-			const lid = this.portIdentity.lidFor(jid)
-			if (lid !== undefined && lid.length > 0) {
+			const lid = this.identityFormOf(this.portIdentity.lidFor(jid))
+			if (lid !== undefined) {
 				forms.add(lid)
 			}
 		} catch {
@@ -5423,7 +5451,7 @@ export class MessagesService implements DomainService {
 	/** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
 	private canonicalJid(jid: string): string {
 		try {
-			return this.portIdentity.pnFor(jid) ?? jid
+			return this.identityFormOf(this.portIdentity.pnFor(jid)) ?? jid
 		} catch {
 			return jid
 		}
@@ -5445,8 +5473,8 @@ export class MessagesService implements DomainService {
 	private alternateFormsOf(jid: string): string[] {
 		const forms: string[] = []
 		try {
-			const lid = this.portIdentity.lidFor(jid)
-			if (lid !== undefined && lid.length > 0 && lid !== jid) {
+			const lid = this.identityFormOf(this.portIdentity.lidFor(jid))
+			if (lid !== undefined && lid !== jid) {
 				forms.push(lid)
 			}
 		} catch {
@@ -5454,8 +5482,8 @@ export class MessagesService implements DomainService {
 		}
 
 		try {
-			const pn = this.portIdentity.pnFor(jid)
-			if (pn !== undefined && pn.length > 0 && pn !== jid && !forms.includes(pn)) {
+			const pn = this.identityFormOf(this.portIdentity.pnFor(jid))
+			if (pn !== undefined && pn !== jid && !forms.includes(pn)) {
 				forms.push(pn)
 			}
 		} catch {
@@ -5579,7 +5607,7 @@ export class MessagesService implements DomainService {
 	private dedupKeysFor(chatId: string, sender: string, canonicalSender: string, id: string): string[] {
 		const forms = new Set<string>([canonicalSender, sender])
 		try {
-			const lid = this.portIdentity.lidFor(canonicalSender)
+			const lid = this.identityFormOf(this.portIdentity.lidFor(canonicalSender))
 			if (lid !== undefined) {
 				forms.add(lid)
 			}
@@ -5588,7 +5616,7 @@ export class MessagesService implements DomainService {
 		}
 
 		try {
-			const pn = this.portIdentity.pnFor(sender)
+			const pn = this.identityFormOf(this.portIdentity.pnFor(sender))
 			if (pn !== undefined) {
 				forms.add(pn)
 			}
@@ -5752,10 +5780,10 @@ export class MessagesService implements DomainService {
 		)
 		const targetJidCandidates: string[] = []
 		try {
-			const me = this.portCreds()?.me?.id
-			if (typeof me === 'string' && me.length > 0) {
+			const me = this.selfJidOf()
+			if (me !== undefined) {
 				targetJidCandidates.push(me)
-				const lid = this.portIdentity.lidFor(me)
+				const lid = this.identityFormOf(this.portIdentity.lidFor(me))
 				if (lid !== undefined && lid !== me) {
 					targetJidCandidates.push(lid)
 				}
