@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { ConfigError, KernelError } from '../kernel/errors.js';
-import { normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
+import { isFarFuturePairingWindowStart, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
 // ---- errors, guards ---------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`auth-state/${code}`, message, context);
@@ -834,7 +834,7 @@ const buildAuthState = (store, options, ownsStore) => {
             const record = parseJsonRecord(text, 'pairing window');
             const attempts = record['attempts'];
             const windowStartedAt = record['windowStartedAt'];
-            if (typeof attempts !== 'number' || !Number.isInteger(attempts) || attempts < 0 || typeof windowStartedAt !== 'number' || !Number.isFinite(windowStartedAt) || windowStartedAt < 0) {
+            if (typeof attempts !== 'number' || !Number.isSafeInteger(attempts) || attempts < 0 || typeof windowStartedAt !== 'number' || !Number.isFinite(windowStartedAt) || windowStartedAt < 0) {
                 fail('corrupt-record', 'a stored pairing window needs a non-negative integer attempts count and a finite windowStartedAt');
             }
             return { attempts: attempts, windowStartedAt: windowStartedAt };
@@ -849,12 +849,16 @@ const buildAuthState = (store, options, ownsStore) => {
             const attempts = window && typeof window === 'object' ? window.attempts : undefined;
             const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined;
             if (typeof attempts !== 'number' ||
-                !Number.isInteger(attempts) ||
+                !Number.isSafeInteger(attempts) ||
                 attempts < 0 ||
                 typeof windowStartedAt !== 'number' ||
                 !Number.isFinite(windowStartedAt) ||
-                windowStartedAt < 0) {
-                fail('invalid-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt');
+                windowStartedAt < 0 ||
+                // HB-907 addendum 1: refuse a far-future start at the
+                // boundary — accepted, it poisoned the monotonic guard
+                // below and every later real save was dropped as stale.
+                isFarFuturePairingWindowStart(windowStartedAt)) {
+                fail('invalid-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt that is not far in the future');
             }
             const snapshot = { attempts: attempts, windowStartedAt: windowStartedAt };
             // HB-732 addendum 1: the guard read and the write it
@@ -884,7 +888,18 @@ const buildAuthState = (store, options, ownsStore) => {
                             const record = parseJsonRecord(currentText, 'pairing window');
                             const currentAttempts = record['attempts'];
                             const startedAt = record['windowStartedAt'];
-                            if (typeof currentAttempts === 'number' && Number.isInteger(currentAttempts) && currentAttempts >= 0 && typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt >= 0) {
+                            // HB-907 addendum 1: a stored far-future start is
+                            // corrupt, not newer (the HB-860 pattern) — leaving
+                            // `current` absent lets the real/clamped save land
+                            // and overwrite it instead of being dropped as stale
+                            // on every restart forever.
+                            if (typeof currentAttempts === 'number' &&
+                                Number.isSafeInteger(currentAttempts) &&
+                                currentAttempts >= 0 &&
+                                typeof startedAt === 'number' &&
+                                Number.isFinite(startedAt) &&
+                                startedAt >= 0 &&
+                                !isFarFuturePairingWindowStart(startedAt)) {
                                 current = { attempts: currentAttempts, windowStartedAt: startedAt };
                             }
                         }

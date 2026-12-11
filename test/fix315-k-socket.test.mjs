@@ -149,8 +149,12 @@ const runCountCase = async (countValue) => {
 						content: [{ tag: 'count', attrs: { value: countValue } }]
 					}
 				} else if (node.tag === 'iq' && node.attrs?.type === 'set') {
-					uploads += 1
-					reply = { tag: 'iq', attrs: { id, from: 's.whatsapp.net', type: 'result', xmlns: 'encrypt' }, content: [] }
+					// HB-1023: the passive-active iq is also a set; only
+					// encrypt sets are pre-key uploads.
+					if (node.attrs?.xmlns === 'encrypt') {
+						uploads += 1
+					}
+					reply = { tag: 'iq', attrs: { id, from: 's.whatsapp.net', type: 'result', xmlns: node.attrs?.xmlns ?? 'encrypt' }, content: [] }
 				}
 
 				if (reply) {

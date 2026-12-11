@@ -241,24 +241,59 @@ class ReconnectManagerImpl {
     /** Settles the promise start() awaits: the first successful connect, or the loop ending before one. */
     settleFirst;
     constructor(options) {
-        if (!options || typeof options !== 'object' || typeof options.connect !== 'function') {
+        if (!options || typeof options !== 'object') {
             fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function');
         }
-        if (options.sleep !== undefined && typeof options.sleep !== 'function') {
-            fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof options.sleep });
+        // HB-1004 addendum 56: read every option once and snapshot it.
+        // The live options object used to be stored as-is and every
+        // port read from it each cycle, so mutating options.connect
+        // (or sleep/now/hooks) after construction swapped in a factory
+        // that was never validated. All ports below read this snapshot;
+        // antiBan is snapshotted by sanitizeAntiBan into the policy.
+        const connect = options.connect;
+        const onSocket = options.onSocket;
+        const versionProvider = options.versionProvider;
+        const onGiveUp = options.onGiveUp;
+        const isLoggedOutClose = options.isLoggedOutClose;
+        const maxAttemptsOption = options.maxAttempts;
+        const versionTimeoutMsOption = options.versionTimeoutMs;
+        const connectTimeoutMsOption = options.connectTimeoutMs;
+        const endTimeoutMsOption = options.endTimeoutMs;
+        const sleep = options.sleep;
+        const antiBanOption = options.antiBan;
+        const onWaiting = options.onWaiting;
+        const now = options.now;
+        if (typeof connect !== 'function') {
+            fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function');
         }
-        if (options.now !== undefined && typeof options.now !== 'function') {
-            fail('reconnect-invalid-options', 'now must be a function when present', { now: typeof options.now });
+        if (sleep !== undefined && typeof sleep !== 'function') {
+            fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof sleep });
         }
-        if (options.onWaiting !== undefined && typeof options.onWaiting !== 'function') {
-            fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof options.onWaiting });
+        if (now !== undefined && typeof now !== 'function') {
+            fail('reconnect-invalid-options', 'now must be a function when present', { now: typeof now });
         }
-        this.options = options;
-        this.maxAttempts = sanitizeAttempts(options.maxAttempts);
-        this.versionTimeoutMs = sanitizeTimeoutMs(options.versionTimeoutMs, RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs');
-        this.connectTimeoutMs = sanitizeTimeoutMs(options.connectTimeoutMs, RECONNECT_CONNECT_TIMEOUT_MS, 'connectTimeoutMs');
-        this.endTimeoutMs = sanitizeTimeoutMs(options.endTimeoutMs, RECONNECT_END_TIMEOUT_MS, 'endTimeoutMs');
-        this.antiBan = sanitizeAntiBan(options.antiBan);
+        if (onWaiting !== undefined && typeof onWaiting !== 'function') {
+            fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof onWaiting });
+        }
+        this.options = {
+            connect,
+            ...(onSocket !== undefined ? { onSocket } : {}),
+            ...(versionProvider !== undefined ? { versionProvider } : {}),
+            ...(onGiveUp !== undefined ? { onGiveUp } : {}),
+            ...(isLoggedOutClose !== undefined ? { isLoggedOutClose } : {}),
+            ...(maxAttemptsOption !== undefined ? { maxAttempts: maxAttemptsOption } : {}),
+            ...(versionTimeoutMsOption !== undefined ? { versionTimeoutMs: versionTimeoutMsOption } : {}),
+            ...(connectTimeoutMsOption !== undefined ? { connectTimeoutMs: connectTimeoutMsOption } : {}),
+            ...(endTimeoutMsOption !== undefined ? { endTimeoutMs: endTimeoutMsOption } : {}),
+            ...(sleep !== undefined ? { sleep } : {}),
+            ...(onWaiting !== undefined ? { onWaiting } : {}),
+            ...(now !== undefined ? { now } : {})
+        };
+        this.maxAttempts = sanitizeAttempts(maxAttemptsOption);
+        this.versionTimeoutMs = sanitizeTimeoutMs(versionTimeoutMsOption, RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs');
+        this.connectTimeoutMs = sanitizeTimeoutMs(connectTimeoutMsOption, RECONNECT_CONNECT_TIMEOUT_MS, 'connectTimeoutMs');
+        this.endTimeoutMs = sanitizeTimeoutMs(endTimeoutMsOption, RECONNECT_END_TIMEOUT_MS, 'endTimeoutMs');
+        this.antiBan = sanitizeAntiBan(antiBanOption);
         this.disposedSignal = new Promise((resolve) => {
             this.resolveDisposed = resolve;
         });

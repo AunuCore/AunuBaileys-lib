@@ -18,7 +18,7 @@
 // with a sender port can `send(jid)`; without one, `send` refuses with
 // a structured error while `build()` keeps working offline.
 import { KernelError } from '../kernel/errors.js';
-import { buildOutgoing } from './content.js';
+import { buildOutgoing, snapshotPlainValue } from './content.js';
 import {} from './message-proto.js';
 import { compileRichMessage } from './rich-message.js';
 // ---- errors, bounds, sender port ---------------------------------------------
@@ -65,7 +65,11 @@ const buildForBuilder = (holder, content, deferred) => {
 // ---- input guards --------------------------------------------------------------
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const reqText = (value, what, max = MAX_BUILDER_TEXT_LENGTH) => {
-    if (typeof value !== 'string' || value.length === 0 || value.length > max) {
+    // HB-1018 add. 6: a whitespace-only label/id/code (or body)
+    // passed the length-only guard and encoded as a ghost
+    // button; whitespace-only is not text. Internal spaces in
+    // real text stay legal.
+    if (typeof value !== 'string' || value.trim().length === 0 || value.length > max) {
         fail('builder-invalid-input', `${what} must be a non-empty string of at most ${max} characters`, { what });
     }
     return value;
@@ -86,7 +90,10 @@ const reqUrl = (value, what) => {
     return url;
 };
 const reqJid = (value) => {
-    if (typeof value !== 'string' || value.length === 0 || !value.includes('@')) {
+    // HB-1018 add. 6: a whitespace-bearing target (' @lid')
+    // passed the includes('@') check and was handed to the
+    // sender port as an address; no address carries whitespace.
+    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value) || !value.includes('@')) {
         fail('builder-invalid-input', 'send target must be a non-empty JID string', { what: 'jid' });
     }
     return value;
@@ -419,7 +426,11 @@ export class CarouselBuilder {
                 fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' });
             }
             const stored = {
-                content: record['content'],
+                // HB-1004 add. 55: a deep snapshot, not the
+                // caller's live content — mutating the card
+                // after addCard used to rewrite what the next
+                // build() encoded.
+                content: snapshotPlainValue(record['content']),
                 deferred: [...record['deferred']]
             };
             if (record['imageUrl'] !== undefined) {
@@ -445,7 +456,11 @@ export class CarouselBuilder {
                 });
             }
             deferred.push(...card.deferred);
-            return card.content;
+            // HB-1004 add. 55: hand out a snapshot per build —
+            // returning the stored content itself let a caller
+            // mutate the built result and rewrite the NEXT
+            // build() of the same carousel.
+            return snapshotPlainValue(card.content);
         });
         const interactive = { cards };
         if (this.state.body !== undefined) {

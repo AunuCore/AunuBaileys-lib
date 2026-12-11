@@ -216,7 +216,11 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	})
 	const result: BuildOutgoingResult = { protoBytes, requiresBiz }
 	if (secret !== undefined) {
-		result.messageSecret = secret
+		// HB-1004 add. 55: a copy, not the caller's live array —
+		// mutating the supplied secret after the build used to
+		// rewrite the secret this result reports as stamped,
+		// while the proto bytes carry the original.
+		result.messageSecret = new Uint8Array(secret)
 	}
 
 	return result

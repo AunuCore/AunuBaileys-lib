@@ -135,16 +135,55 @@ export class WsTransport implements Transport {
 	private closeNotified = false
 	/** Last moment the peer proved liveness (any inbound message or a pong). */
 	private lastActivityAt = 0
+	private readonly options: WsTransportOptions
 
-	constructor(private readonly options: WsTransportOptions) {
+	constructor(options: WsTransportOptions) {
 		if (!options || typeof options !== 'object') {
 			// A null/undefined options object from a JS host is a
 			// configuration failure, not a TypeError (HB-772).
 			throw new TransportError('bad-options', 'WsTransport requires an options object with a url')
 		}
 
-		if (options.reconnect) {
-			this.reconnectTimer = new ReconnectTimer(options.reconnect, () => {
+		// HB-1004 addendum 56: snapshot every option once at
+		// construction, nested reconnect/headers included. The live
+		// options object used to be read on every connect, so a host
+		// mutating url/reconnect.baseMs after construction rewrote a
+		// transport already in service — and nextReconnectDelay read
+		// the mutated backoff while ReconnectTimer (which snapshots,
+		// transport.ts) kept the original schedule, so the diagnostic
+		// delay disagreed with the timer. Both now read this snapshot.
+		const url = options.url
+		const headersOption = options.headers
+		const connectTimeoutMs = options.connectTimeoutMs
+		const keepAliveMs = options.keepAliveMs
+		const partialFrameTimeoutMs = options.partialFrameTimeoutMs
+		const reconnectOption = options.reconnect
+		const headers =
+			headersOption && typeof headersOption === 'object' ? { ...headersOption } : headersOption
+		let reconnect: BackoffOptions | false | undefined
+		if (reconnectOption && typeof reconnectOption === 'object') {
+			const baseMs = reconnectOption.baseMs
+			const factor = reconnectOption.factor
+			const maxMs = reconnectOption.maxMs
+			reconnect = {
+				...(baseMs !== undefined ? { baseMs } : {}),
+				...(factor !== undefined ? { factor } : {}),
+				...(maxMs !== undefined ? { maxMs } : {})
+			}
+		} else {
+			reconnect = reconnectOption
+		}
+
+		this.options = {
+			url,
+			...(headers !== undefined ? { headers } : {}),
+			...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),
+			...(keepAliveMs !== undefined ? { keepAliveMs } : {}),
+			...(partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs } : {}),
+			...(reconnect !== undefined ? { reconnect } : {})
+		}
+		if (reconnect) {
+			this.reconnectTimer = new ReconnectTimer(reconnect, () => {
 				void this.connect().catch(() => {
 					// A failed attempt reports through onError; the close path
 					// schedules the next attempt.

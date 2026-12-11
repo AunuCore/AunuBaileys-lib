@@ -170,6 +170,30 @@ const strictForwardedCount = (value: unknown, field: 'serverMessageId' | 'forwar
 }
 
 /**
+ * HB-1018 addendum 9: the length-only guards below let a
+ * whitespace-only jid/name/messageId depart verbatim (a follow
+ * query for channel ' ' resolved and emitted success). Identifiers
+ * refuse whitespace anywhere; display text refuses only a
+ * trim-empty value, so internal spaces in a channel name or a
+ * metric/country label stay legal.
+ */
+const reqNonBlank = (value: unknown, message: string): string => {
+	if (typeof value !== 'string' || value.trim().length === 0) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	return value
+}
+
+const reqNonBlankId = (value: unknown, message: string, context: Record<string, unknown> = {}): string => {
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+		throw new KernelError('service/invalid-request', message, context)
+	}
+
+	return value
+}
+
+/**
  * Validate and default a channel-forward attribution (D-1501-A):
  * the JID must classify as a channel address, the name must be a
  * non-empty string, and the numeric fields are parsed strictly at
@@ -197,9 +221,7 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a channel JID', {})
 	}
 
-	if (typeof newsletterName !== 'string' || newsletterName.length === 0) {
-		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a non-empty channel name', {})
-	}
+	reqNonBlank(newsletterName, 'forwarded newsletter info needs a non-empty channel name')
 
 	const normalized: NormalizedForwardedNewsletterInfo = {
 		newsletterJid,
@@ -208,17 +230,13 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 		forwardingScore: strictForwardedCount(forwardingScore, 'forwardingScore') ?? 1
 	}
 	if (contentType !== undefined) {
-		if (typeof contentType !== 'string') {
-			throw new KernelError('service/invalid-request', 'forwarded newsletter contentType must be a string', {})
-		}
+		reqNonBlank(contentType, 'forwarded newsletter contentType must be a non-empty string when present')
 
 		normalized.contentType = contentType
 	}
 
 	if (accessibilityText !== undefined) {
-		if (typeof accessibilityText !== 'string') {
-			throw new KernelError('service/invalid-request', 'forwarded newsletter accessibilityText must be a string', {})
-		}
+		reqNonBlank(accessibilityText, 'forwarded newsletter accessibilityText must be a non-empty string when present')
 
 		normalized.accessibilityText = accessibilityText
 	}
@@ -524,9 +542,7 @@ export class NewsletterService implements DomainService {
 		// without a target and resolved with another channel's
 		// answer. Refuse it at the boundary (the fetchInsights
 		// shape below).
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'getNewsletterMetadata requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'getNewsletterMetadata requires a channel JID')
 
 		const variables = {
 			fetch_creation_time: true,
@@ -584,9 +600,7 @@ export class NewsletterService implements DomainService {
 	 * deviation as the invite resolve, D-1504-A).
 	 */
 	async fetchInsights(jid: string, metrics: readonly (number | string)[]): Promise<NewsletterInsight[]> {
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchInsights requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'fetchInsights requires a channel JID')
 
 		if (!Array.isArray(metrics) || metrics.length === 0) {
 			throw new KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {})
@@ -601,7 +615,7 @@ export class NewsletterService implements DomainService {
 				return String(Math.trunc(metric))
 			}
 
-			if (typeof metric === 'string' && metric.length > 0) {
+			if (typeof metric === 'string' && metric.trim().length > 0) {
 				return metric
 			}
 
@@ -618,13 +632,8 @@ export class NewsletterService implements DomainService {
 	 * same documented deviation as fetchInsights above.
 	 */
 	async fetchPendingInvites(userId: string, country: string, limit?: number): Promise<NewsletterPendingInvite[]> {
-		if (typeof userId !== 'string' || userId.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchPendingInvites requires a user id', {})
-		}
-
-		if (typeof country !== 'string' || country.length === 0) {
-			throw new KernelError('service/invalid-request', 'fetchPendingInvites requires a country parameter', {})
-		}
+		reqNonBlankId(userId, 'fetchPendingInvites requires a user id')
+		reqNonBlank(country, 'fetchPendingInvites requires a country parameter')
 
 		const raw = await this.iq.queryMex<unknown>(
 			{ user_id: userId, country, limit: sanitizeLimit(limit, 25, 100) },
@@ -640,9 +649,7 @@ export class NewsletterService implements DomainService {
 		// present-but-wrong-typed description rode the same hole.
 		// An absent description stays the explicit null the wire
 		// shape already records.
-		if (typeof name !== 'string' || name.length === 0) {
-			throw new KernelError('service/invalid-request', 'createNewsletter requires a non-empty string name', {})
-		}
+		reqNonBlank(name, 'createNewsletter requires a non-empty string name')
 
 		if (description !== undefined && typeof description !== 'string') {
 			throw new KernelError('service/invalid-request', 'createNewsletter description must be a string when present', {})
@@ -660,9 +667,7 @@ export class NewsletterService implements DomainService {
 
 	async deleteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter below.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'deleteNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'deleteNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.delete, DATA_PATHS.delete)
 		this.bus?.emit('newsletter.status', { jid, status: 'deleted' })
@@ -800,13 +805,19 @@ export class NewsletterService implements DomainService {
 		// resolved and emitted as a change. Every public wrapper
 		// funnels through here, so the guard lives at this choke
 		// point.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'updateNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'updateNewsletter requires a channel JID')
 
 		for (const [field, value] of Object.entries(updates)) {
 			if (value === undefined) {
 				throw new KernelError('service/invalid-request', `updateNewsletter requires a defined ${field} value`, {})
+			}
+
+			// HB-1018 addendum 9: a whitespace-only rename is the
+			// createNewsletter name hole through the update choke
+			// point. (An empty description/picture stays legal: both
+			// are recorded clear/remove shapes.)
+			if (field === 'name') {
+				reqNonBlank(value, 'updateNewsletter requires a non-empty string name')
 			}
 		}
 
@@ -851,9 +862,7 @@ export class NewsletterService implements DomainService {
 		// JSON.stringify inside queryMex, so the query departed
 		// without a target, resolved, and emitted a success event
 		// for a channel that was never named.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'followNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'followNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.follow, DATA_PATHS.follow)
 		this.bus?.emit('newsletter-participants.update', { jid, action: 'follow' })
@@ -861,9 +870,7 @@ export class NewsletterService implements DomainService {
 
 	async unfollowNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'unfollowNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'unfollowNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
 		this.bus?.emit('newsletter-participants.update', { jid, action: 'unfollow' })
@@ -871,9 +878,7 @@ export class NewsletterService implements DomainService {
 
 	async muteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'muteNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'muteNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.mute, DATA_PATHS.mute)
 		// HB-669: every other channel state mutation in this class
@@ -884,9 +889,7 @@ export class NewsletterService implements DomainService {
 
 	async unmuteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'unmuteNewsletter requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'unmuteNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
 		this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'OFF' } })
@@ -904,17 +907,12 @@ export class NewsletterService implements DomainService {
 		// jid produced an untargeted reaction stanza that still
 		// resolved and emitted as a success. It is validated with
 		// the same guard, first.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'reactToMessage requires a non-empty string jid', {
-				received: jid === null ? 'null' : typeof jid
-			})
-		}
-
-		if (typeof messageId !== 'string' || messageId.length === 0) {
-			throw new KernelError('service/invalid-request', 'reactToMessage requires a non-empty string messageId', {
-				received: messageId === null ? 'null' : typeof messageId
-			})
-		}
+		reqNonBlankId(jid, 'reactToMessage requires a non-empty string jid', {
+			received: jid === null ? 'null' : typeof jid
+		})
+		reqNonBlankId(messageId, 'reactToMessage requires a non-empty string messageId', {
+			received: messageId === null ? 'null' : typeof messageId
+		})
 
 		if (reaction !== undefined && typeof reaction !== 'string') {
 			throw new KernelError('service/invalid-request', 'reactToMessage reaction must be a string when present', {
@@ -1055,9 +1053,7 @@ export class NewsletterService implements DomainService {
 
 	async getSubscribers(jid: string): Promise<{ subscribers: number }> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		if (typeof jid !== 'string' || jid.length === 0) {
-			throw new KernelError('service/invalid-request', 'getSubscribers requires a channel JID', {})
-		}
+		reqNonBlankId(jid, 'getSubscribers requires a channel JID')
 
 		const raw = await this.iq.queryMex<unknown>({ newsletter_id: jid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers)
 		if (!isRecord(raw) || raw.subscribers === undefined) {

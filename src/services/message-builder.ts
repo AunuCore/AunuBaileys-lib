@@ -19,7 +19,7 @@
 // a structured error while `build()` keeps working offline.
 
 import { KernelError } from '../kernel/errors.js'
-import { buildOutgoing } from './content.js'
+import { buildOutgoing, snapshotPlainValue } from './content.js'
 import { type ButtonsInput, type ContentInput, type InteractiveInput } from './message-proto.js'
 import { compileRichMessage, type RichDeferred, type RichPrimitive } from './rich-message.js'
 
@@ -112,7 +112,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const reqText = (value: unknown, what: string, max = MAX_BUILDER_TEXT_LENGTH): string => {
-	if (typeof value !== 'string' || value.length === 0 || value.length > max) {
+	// HB-1018 add. 6: a whitespace-only label/id/code (or body)
+	// passed the length-only guard and encoded as a ghost
+	// button; whitespace-only is not text. Internal spaces in
+	// real text stay legal.
+	if (typeof value !== 'string' || value.trim().length === 0 || value.length > max) {
 		fail('builder-invalid-input', `${what} must be a non-empty string of at most ${max} characters`, { what })
 	}
 
@@ -138,7 +142,10 @@ const reqUrl = (value: unknown, what: string): string => {
 }
 
 const reqJid = (value: unknown): string => {
-	if (typeof value !== 'string' || value.length === 0 || !value.includes('@')) {
+	// HB-1018 add. 6: a whitespace-bearing target (' @lid')
+	// passed the includes('@') check and was handed to the
+	// sender port as an address; no address carries whitespace.
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value) || !value.includes('@')) {
 		fail('builder-invalid-input', 'send target must be a non-empty JID string', { what: 'jid' })
 	}
 
@@ -577,7 +584,11 @@ export class CarouselBuilder {
 			}
 
 			const stored: BuilderCard = {
-				content: record['content'] as BuilderCard['content'],
+				// HB-1004 add. 55: a deep snapshot, not the
+				// caller's live content — mutating the card
+				// after addCard used to rewrite what the next
+				// build() encoded.
+				content: snapshotPlainValue(record['content']) as BuilderCard['content'],
 				deferred: [...(record['deferred'] as BuilderCard['deferred'])]
 			}
 			if (record['imageUrl'] !== undefined) {
@@ -609,7 +620,11 @@ export class CarouselBuilder {
 			}
 
 			deferred.push(...card.deferred)
-			return card.content
+			// HB-1004 add. 55: hand out a snapshot per build —
+			// returning the stored content itself let a caller
+			// mutate the built result and rewrite the NEXT
+			// build() of the same carousel.
+			return snapshotPlainValue(card.content) as InteractiveInput
 		})
 		const interactive: InteractiveInput = { cards }
 		if (this.state.body !== undefined) {

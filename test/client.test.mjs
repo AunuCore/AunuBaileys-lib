@@ -374,9 +374,12 @@ test('connect with registered creds opens in registered state; query travels enc
 
 		// The stanza the server received is the decrypted form of what left
 		// the client — and the raw frame is NOT the plain encoding.
-		assert.equal(rig.receivedPlain.length, 1)
-		assert.equal(rig.receivedPlain[0].attrs.id, reply.attrs.id)
-		assert.notDeepEqual(rig.receivedRaw[0], Buffer.from(encodeNode(rig.receivedPlain[0])))
+		// HB-1023: registration also sends the passive 'active' iq,
+		// so locate the query stanza by id instead of by position.
+		const receivedQuery = rig.receivedPlain.find((entry) => entry.attrs.id === reply.attrs.id)
+		assert.ok(receivedQuery, 'the rig received the query stanza')
+		const receivedIndex = rig.receivedPlain.indexOf(receivedQuery)
+		assert.notDeepEqual(rig.receivedRaw[receivedIndex], Buffer.from(encodeNode(receivedQuery)))
 	} finally {
 		await client.end()
 	}

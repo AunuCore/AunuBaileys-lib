@@ -17,7 +17,6 @@ export interface WsTransportOptions {
 }
 type Handler<T> = (value: T) => void;
 export declare class WsTransport implements Transport {
-    private readonly options;
     private socket;
     private _state;
     private connectTimer;
@@ -34,6 +33,7 @@ export declare class WsTransport implements Transport {
     private closeNotified;
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     private lastActivityAt;
+    private readonly options;
     constructor(options: WsTransportOptions);
     get state(): TransportState;
     connect(): Promise<void>;

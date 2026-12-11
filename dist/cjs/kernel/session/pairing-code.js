@@ -201,6 +201,20 @@ exports.isValidPairingRef = isValidPairingRef;
  * plainly.
  */
 const buildPairingCompanionHelloNode = (input) => {
+    // HB-1018 addendum 7: snapshot each field once and refuse a
+    // whitespace-only (or whitespace-bearing) phone/code — both used
+    // to ride into the stanza verbatim. The manager only ever passes
+    // a normalized phone and an alphabet code, so no legitimate
+    // caller carries whitespace here.
+    const phone = input && typeof input === 'object' ? input.phone : undefined;
+    const code = input && typeof input === 'object' ? input.code : undefined;
+    const ephemeralPublicKey = input && typeof input === 'object' ? input.ephemeralPublicKey : undefined;
+    if (typeof phone !== 'string' || phone.trim().length === 0 || /\s/.test(phone)) {
+        throw new errors_js_1.SessionError('bad-pairing-phone', 'a pairing phone number must be a non-empty string without whitespace');
+    }
+    if (typeof code !== 'string' || code.trim().length === 0 || /\s/.test(code)) {
+        throw new errors_js_1.SessionError('bad-pairing-code', 'a pairing code must be a non-empty string without whitespace');
+    }
     return {
         tag: 'iq',
         attrs: { type: 'set' },
@@ -210,9 +224,9 @@ const buildPairingCompanionHelloNode = (input) => {
                 attrs: { stage: 'companion_hello' },
                 content: [
                     { tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
-                    { tag: 'phone', attrs: {}, content: input.phone },
-                    { tag: 'pairing_code', attrs: {}, content: input.code },
-                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(input.ephemeralPublicKey) }
+                    { tag: 'phone', attrs: {}, content: phone },
+                    { tag: 'pairing_code', attrs: {}, content: code },
+                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey) }
                 ]
             }
         ]
@@ -294,6 +308,18 @@ exports.extractPairingReference = extractPairingReference;
  * that stored ref at stage `companion_finish`.
  */
 const buildCompanionFinishNode = (ref) => {
+    // HB-1018 addendum 7: a whitespace-only (or whitespace-bearing)
+    // string ref is no ref, and an empty ref used to ship as a
+    // zero-byte content — refuse both structured instead. Byte refs
+    // stay byte-exact (a space byte is legitimate binary content);
+    // only the empty/oversized shapes refToBuffer rejects are refused.
+    if (typeof ref === 'string' && (ref.trim().length === 0 || /\s/.test(ref))) {
+        throw new errors_js_1.SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes');
+    }
+    const bytes = typeof ref === 'string' || ref instanceof Uint8Array ? refToBuffer(ref) : undefined;
+    if (bytes === undefined) {
+        throw new errors_js_1.SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes');
+    }
     return {
         tag: 'notification',
         attrs: { type: 'link_code_companion_reg' },
@@ -301,7 +327,7 @@ const buildCompanionFinishNode = (ref) => {
             {
                 tag: 'link_code_companion_reg',
                 attrs: { stage: 'companion_finish' },
-                content: [{ tag: 'ref', attrs: {}, content: Buffer.from(refToBuffer(ref) ?? Buffer.alloc(0)) }]
+                content: [{ tag: 'ref', attrs: {}, content: Buffer.from(bytes) }]
             }
         ]
     };
@@ -363,8 +389,12 @@ const classifyNodeError = (input) => {
     }
     const codeRaw = attrs['code'];
     const textRaw = attrs['text'];
-    const code = typeof codeRaw === 'string' && codeRaw.length > 0 ? codeRaw : undefined;
-    const text = typeof textRaw === 'string' && textRaw.length > 0 ? textRaw : undefined;
+    // HB-1018 addendum 7: trim before comparing — a whitespace-only
+    // code/text is absent (it used to classify as a node-error
+    // carrying stanzaCode ' '), and a padded ' 429 ' must still
+    // classify as the rate limit it names.
+    const code = typeof codeRaw === 'string' && codeRaw.trim().length > 0 ? codeRaw.trim() : undefined;
+    const text = typeof textRaw === 'string' && textRaw.trim().length > 0 ? textRaw.trim() : undefined;
     if (code === undefined && text === undefined) {
         return undefined;
     }

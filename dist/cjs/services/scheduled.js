@@ -63,6 +63,14 @@ const reqString = (value, what) => {
     }
     return value;
 };
+/** HB-1018 addendum 11: the scheduled id is an identifier — whitespace-only or whitespace-bearing values are ghost ids. */
+const reqIdString = (value, what) => {
+    const text = reqString(value, what);
+    if (/\s/.test(text)) {
+        fail('invalid-input', `${what} must not contain whitespace`, { what });
+    }
+    return text;
+};
 const reqSafeInt = (value, what) => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
         fail('invalid-input', `${what} must be a finite non-negative safe integer`, { what });
@@ -284,7 +292,7 @@ const encodeScheduledMessage = (input, revealKey) => {
     (0, exports.validateScheduleWindow)(chatId, sendAtSeconds, nowSeconds);
     const content = (0, content_js_1.snapshotPlainValue)(rawContent);
     enforceMediaCap(content);
-    const id = rawId !== undefined ? reqString(rawId, 'scheduled id') : undefined;
+    const id = rawId !== undefined ? reqIdString(rawId, 'scheduled id') : undefined;
     const protoBytes = (0, message_proto_js_1.buildMessageProto)(content);
     const payload = (0, exports.encryptWithRevealKey)(protoBytes, revealKey, {
         ...(rawIv !== undefined ? { iv: rawIv } : {})
@@ -359,7 +367,7 @@ exports.buildConditionalRevealMessage = buildConditionalRevealMessage;
  */
 const buildScheduledMsgMetaNode = (meta) => {
     const record = reqRecord(meta, 'scheduled meta');
-    const id = reqString(record['id'], 'scheduled meta id');
+    const id = reqIdString(record['id'], 'scheduled meta id');
     const chatId = reqString(record['chatId'], 'scheduled meta chatId');
     const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled meta sendAtSeconds');
     return { tag: 'scheduled', attrs: { id, to: chatId, send_at: String(sendAtSeconds) }, content: [] };
@@ -378,7 +386,7 @@ const buildUnscheduleProtocolMessage = (input) => {
     return {
         kind: 'unschedule',
         chatId: reqString(record['chatId'], 'unschedule chatId'),
-        scheduledId: reqString(record['scheduledId'], 'unschedule scheduledId')
+        scheduledId: reqIdString(record['scheduledId'], 'unschedule scheduledId')
     };
 };
 exports.buildUnscheduleProtocolMessage = buildUnscheduleProtocolMessage;
@@ -503,7 +511,7 @@ class ScheduledMessageRegistry {
             fail('invalid-input', 'cancel requires an unschedule descriptor from buildUnscheduleProtocolMessage');
         }
         const chatId = reqString(record['chatId'], 'unschedule chatId');
-        const scheduledId = reqString(record['scheduledId'], 'unschedule scheduledId');
+        const scheduledId = reqIdString(record['scheduledId'], 'unschedule scheduledId');
         const chat = this.chats.get(chatId);
         if (chat === undefined) {
             return false;

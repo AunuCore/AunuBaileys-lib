@@ -354,28 +354,31 @@ const buildLocationButtonCard = (specInput) => {
     };
     const name = record['name'];
     if (name !== undefined) {
-        if (typeof name !== 'string' || name.length === 0) {
+        // HB-1018 add. 6: whitespace-only name/buttonId (and the
+        // sibling text fields below) passed the length-only
+        // guards as ghost card text; whitespace-only is not text.
+        if (typeof name !== 'string' || name.trim().length === 0) {
             return contentFail('location-card-invalid-spec', 'location card name must be a non-empty string when present');
         }
         location.name = name;
     }
     const address = record['address'];
     if (address !== undefined) {
-        if (typeof address !== 'string' || address.length === 0) {
+        if (typeof address !== 'string' || address.trim().length === 0) {
             return contentFail('location-card-invalid-spec', 'location card address must be a non-empty string when present');
         }
         location.address = address;
     }
     const bodyText = record['bodyText'] ?? address ?? name;
-    if (typeof bodyText !== 'string' || bodyText.length === 0) {
+    if (typeof bodyText !== 'string' || bodyText.trim().length === 0) {
         return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text');
     }
     const buttonId = record['buttonId'] === undefined ? 'open-location' : record['buttonId'];
-    if (typeof buttonId !== 'string' || buttonId.length === 0) {
+    if (typeof buttonId !== 'string' || buttonId.trim().length === 0) {
         return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present');
     }
     const footerText = record['footerText'];
-    if (footerText !== undefined && (typeof footerText !== 'string' || footerText.length === 0)) {
+    if (footerText !== undefined && (typeof footerText !== 'string' || footerText.trim().length === 0)) {
         return contentFail('location-card-invalid-spec', 'location card footerText must be a non-empty string when present');
     }
     const card = {
@@ -419,7 +422,13 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
     // The parity options ride along on both sends (HB-740, second
     // site): these builds keep the caller's mention forms, so the
     // sender must not reconcile them away on its rebuild.
-    const locationResult = await sender.send(jid, built.location, { legacyInteractive: true, mentionFormat: 'keep' });
+    // HB-1004 add. 55: snapshots cross the sender port, never
+    // the objects this call returns — a sender mutating what
+    // it was handed used to rewrite the returned location/card.
+    const locationResult = await sender.send(jid, (0, content_js_1.snapshotPlainValue)(built.location), {
+        legacyInteractive: true,
+        mentionFormat: 'keep'
+    });
     // Read the location id exactly once, here (HB-1004 addendum
     // 52): it used to be read twice inside the failure branch, so
     // a getter answering a string then throwing replaced the
@@ -436,7 +445,7 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
         locationId = undefined;
     }
     try {
-        await sender.send(jid, built.card, {
+        await sender.send(jid, (0, content_js_1.snapshotPlainValue)(built.card), {
             legacyInteractive: true,
             mentionFormat: 'keep',
             // A copy, not the build's live secret (HB-1004
@@ -476,7 +485,9 @@ exports.sendLocationButtonCard = sendLocationButtonCard;
 const VIEW_ONCE_VERSIONS = new Set(['v1', 'v2', 'v2ext']);
 /** Builds a view-once text: plain conversation text under the catalogued view-once modifier (default v2). */
 const buildViewOnceText = (textInput, versionInput) => {
-    if (typeof textInput !== 'string' || textInput.length === 0) {
+    // HB-1018 add. 6: whitespace-only free text is not a
+    // message; internal spaces in real text stay legal.
+    if (typeof textInput !== 'string' || textInput.trim().length === 0) {
         return contentFail('view-once-text-invalid-text', 'a view-once text needs a non-empty string');
     }
     const version = versionInput === undefined ? 'v2' : versionInput;
@@ -517,7 +528,9 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
     if (!isRecord(keyInput)) {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction needs the target sticker message key');
     }
-    if (typeof textInput !== 'string' || textInput.length === 0) {
+    // HB-1018 add. 6: as buildViewOnceText — whitespace-only
+    // is not a reaction.
+    if (typeof textInput !== 'string' || textInput.trim().length === 0) {
         return contentFail('sticker-reaction-invalid-text', 'a sticker reaction needs a non-empty reaction text (emoji)');
     }
     // HB-1004 addendum 34: snapshot the key fields exactly once
@@ -571,7 +584,10 @@ const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampM
     }
     const jid = reqJid(jidInput, 'jid');
     const built = (0, exports.buildStickerReaction)(key, text, senderTimestampMs);
-    await sender.send(jid, built.content);
+    // HB-1004 add. 55: a snapshot crosses the sender port, so
+    // a sender mutating what it was handed cannot rewrite the
+    // content this call returns as sent.
+    await sender.send(jid, (0, content_js_1.snapshotPlainValue)(built.content));
     return built;
 };
 exports.sendStickerReaction = sendStickerReaction;

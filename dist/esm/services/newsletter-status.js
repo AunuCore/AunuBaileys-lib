@@ -359,8 +359,13 @@ export const parseNewsletterStatusAck = (node) => {
         });
     }
     const attrs = isRecord(ackNode.attrs) ? ackNode.attrs : {};
-    const id = typeof attrs['id'] === 'string' && attrs['id'].length > 0 ? attrs['id'] : undefined;
-    const serverId = typeof attrs['server_id'] === 'string' && attrs['server_id'].length > 0 ? attrs['server_id'] : undefined;
+    // HB-1018 addendum 9: a whitespace-bearing ack id/server_id
+    // names no message — the length-only read surfaced ' ' as the
+    // ack identity. It counts as absent, like the empty string,
+    // so an ack carrying nothing else is still refused below.
+    const nonBlankAttr = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value) ? value : undefined;
+    const id = nonBlankAttr(attrs['id']);
+    const serverId = nonBlankAttr(attrs['server_id']);
     if (id === undefined && serverId === undefined) {
         fail('invalid-ack', 'a newsletter status ack carries neither an id nor a server_id');
     }

@@ -107,15 +107,24 @@ export const resolveOutboundAddress = (input: OutboundAddressInput): OutboundAdd
 	const alternateAddress: unknown = input && typeof input === 'object' ? input.alternateAddress : undefined
 	const allowLidWhenPnUnknown: unknown =
 		input && typeof input === 'object' ? input.allowLidWhenPnUnknown : undefined
+	// HB-1018 addendum 8: whitespace is not an address, a kind, or an
+	// alternate — a whitespace-only address resolved to itself, an
+	// empty contentKind passed, and a padded ' interactive' bypassed
+	// the PN-only set check below. Any whitespace anywhere in these
+	// fields is refused, so the set check only ever sees exact kinds.
 	if (
 		typeof address !== 'string' ||
-		address.length === 0 ||
+		address.trim().length === 0 ||
+		/\s/.test(address) ||
 		typeof contentKind !== 'string' ||
-		(alternateAddress !== undefined && typeof alternateAddress !== 'string')
+		contentKind.trim().length === 0 ||
+		/\s/.test(contentKind) ||
+		(alternateAddress !== undefined &&
+			(typeof alternateAddress !== 'string' || alternateAddress.trim().length === 0 || /\s/.test(alternateAddress)))
 	) {
 		throw new KernelError(
 			'identity/invalid-outbound-input',
-			'outbound address input must be an object with a non-empty string address and a string contentKind'
+			'outbound address input must be an object with a non-empty string address and a non-empty string contentKind, neither carrying whitespace'
 		)
 	}
 

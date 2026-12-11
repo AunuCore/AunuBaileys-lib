@@ -2526,6 +2526,18 @@ export class MessagesService {
         // own identical content.
         if (opts.messageId !== undefined) {
             await this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, target]), opts.messageId, content, opts.retryResend);
+            // HB-698 add. 23: disposal (or a dispose+restart)
+            // landing during the duplicate check must stop the
+            // send before anything is built or encrypted for a
+            // dead or stale generation — the post-encrypt check
+            // refused the frame, but the stale encrypt had
+            // already executed against the new generation's
+            // session state (the add. 20 group site, 1:1 form).
+            if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+                    chatId: chatJid
+                });
+            }
         }
         // Send-path shims (FIX303-EXT items 23/24): a legacy buttons/list
         // shape converts to the native interactive card, and mentions
@@ -2665,6 +2677,17 @@ export class MessagesService {
                 // record a dead letter claiming no session existed.
                 if (isNoSessionSignalError(err) && opts.peerBundle !== undefined) {
                     await this.signal.processPeerBundle(peerId, opts.peerBundle);
+                    // HB-698 add. 23: disposal (or a
+                    // dispose+restart) landing during bundle
+                    // processing must stop the second encrypt
+                    // from running for a dead or stale
+                    // generation, exactly as at the
+                    // duplicate-check site above.
+                    if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                        throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+                            chatId: chatJid
+                        });
+                    }
                     try {
                         const validated = validatedCiphertext(await this.signal.encryptForPeer(peerId, built.protoBytes), ['pkmsg', 'msg']);
                         encType = validated.kind;
@@ -2699,6 +2722,19 @@ export class MessagesService {
                     // a fresh session must be established first,
                     // exactly as if none existed.
                     await this.resetCorruptPeer(peerId);
+                    // HB-698 add. 23: the reset is an await too —
+                    // disposal (or a dispose+restart) landing
+                    // during it means this send belongs to a
+                    // dead or stale generation, so it refuses
+                    // as disposed (no dead letter, retryable
+                    // under a fresh lock) instead of reporting
+                    // the permanent no-session verdict from a
+                    // service that no longer owns the send.
+                    if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                        throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+                            chatId: chatJid
+                        });
+                    }
                     throw new KernelError('messages/no-session', `the stored signal session for ${target} is corrupt and was reset; a fresh session must be established before sending`, { chatId: target, cause: err.code });
                 }
                 else if (isNoSessionSignalError(err)) {
@@ -3483,7 +3519,13 @@ export class MessagesService {
             const plainChild = (Array.isArray(node.content) ? node.content : []).find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array);
             if (plainChild !== undefined) {
                 const sender = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0 && !/\s/.test(node.attrs['participant']) ? node.attrs['participant'] : chatId;
-                const messageId = typeof node.attrs?.['server_id'] === 'string' && node.attrs['server_id'].trim().length > 0 ? node.attrs['server_id'] : id;
+                // HB-1018 addendum 10: an internally-whitespaced
+                // server_id ('a b') passed the trim-only check and
+                // committed under a ghost id; fall back to the stanza
+                // id, as for a blank one.
+                const messageId = typeof node.attrs?.['server_id'] === 'string' && node.attrs['server_id'].trim().length > 0 && !/\s/.test(node.attrs['server_id'])
+                    ? node.attrs['server_id']
+                    : id;
                 const dedupKeys = this.dedupKeysFor(chatId, sender, sender, messageId);
                 if (dedupKeys.some((key) => this.dedupHas(key))) {
                     return;
@@ -3545,11 +3587,16 @@ export class MessagesService {
                     await this.storeUpsert(chatId, stored);
                 }
                 catch (err) {
-                    this.bus.emit('messages.commit-failed', {
-                        chatId,
-                        id: messageId,
-                        code: err instanceof KernelError ? err.code : 'messages/commit-failed'
-                    });
+                    // HB-698 addendum 24: disposal during the commit
+                    // await must not let a dead service announce the
+                    // failure on the shared bus.
+                    if (!this.disposed) {
+                        this.bus.emit('messages.commit-failed', {
+                            chatId,
+                            id: messageId,
+                            code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                        });
+                    }
                     return;
                 }
                 for (const key of dedupKeys) {
@@ -3614,7 +3661,14 @@ export class MessagesService {
         const fromSelf = typeof meJid === 'string' &&
             meJid.length > 0 &&
             (peerIdFromJid(sender) === peerIdFromJid(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid));
-        const recipientAttr = typeof node.attrs?.['recipient'] === 'string' && node.attrs['recipient'].length > 0 ? node.attrs['recipient'] : undefined;
+        // HB-1018 add. 5: a whitespace-bearing recipient passed
+        // the length-only check and committed the echo under a
+        // ghost chat; fall back to chatId, as for a missing one.
+        const recipientAttr = typeof node.attrs?.['recipient'] === 'string' &&
+            node.attrs['recipient'].trim().length > 0 &&
+            !/\s/.test(node.attrs['recipient'])
+            ? node.attrs['recipient']
+            : undefined;
         const commitChatId = fromSelf && !isGroup && !isBroadcast && recipientAttr !== undefined ? recipientAttr : chatId;
         const children = Array.isArray(node.content) ? node.content : [];
         // Wire children are typed as nodes, but a malformed stanza can
@@ -3663,6 +3717,13 @@ export class MessagesService {
                 }
                 catch {
                     durableBotCommit = false;
+                }
+                // HB-698 addendum 24: disposal (or a dispose+restart)
+                // during the durable-check await must not let the
+                // owed receipt — or the decrypt below — leave from a
+                // dead or stale generation.
+                if (this.disposed || handlerGeneration !== this.generation) {
+                    return;
                 }
                 if (durableBotCommit) {
                     for (const key of dedupKeys) {
@@ -3715,11 +3776,15 @@ export class MessagesService {
                         });
                     }
                     catch (err) {
-                        this.bus.emit('messages.commit-failed', {
-                            chatId,
-                            id,
-                            code: err instanceof KernelError ? err.code : 'messages/commit-failed'
-                        });
+                        // HB-698 addendum 24: no commit-failed announce
+                        // from a service disposed during the commit await.
+                        if (!this.disposed) {
+                            this.bus.emit('messages.commit-failed', {
+                                chatId,
+                                id,
+                                code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                            });
+                        }
                         return;
                     }
                     for (const key of dedupKeys) {
@@ -3844,6 +3909,13 @@ export class MessagesService {
             }
             catch {
                 committedInbound = false;
+            }
+            // HB-698 addendum 24: disposal (or a dispose+restart)
+            // during the committed-check await must not let the owed
+            // receipt leave from a dead or stale generation; the
+            // unreceipted redelivery is recognised again later.
+            if (this.disposed || handlerGeneration !== this.generation) {
+                return;
             }
             if (committedInbound) {
                 for (const key of earlyDedupKeys) {
@@ -4297,11 +4369,16 @@ export class MessagesService {
             // decrypt failure is recognised at the decrypt site and
             // never counted towards escalation either.
             this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id));
-            this.bus.emit('messages.commit-failed', {
-                chatId: commitChatId,
-                id,
-                code: err instanceof KernelError ? err.code : 'messages/commit-failed'
-            });
+            // HB-698 addendum 24: the never-committed record above
+            // still stands for the redelivery, but a service disposed
+            // during the commit await announces nothing.
+            if (!this.disposed) {
+                this.bus.emit('messages.commit-failed', {
+                    chatId: commitChatId,
+                    id,
+                    code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                });
+            }
             return;
         }
         // Mirror the commit under the chat's device-stripped form
@@ -4379,6 +4456,12 @@ export class MessagesService {
             this.serviceBus().emit('messages.delete', { keys: [deletion.key] });
         }
         await this.processEncryptedEdit(parsed, stored, sender);
+        // HB-698 add. 22: disposal during the edit resolution
+        // stops the content hook from firing out of a dead
+        // service, like the bot-msmsg branch above (add. 17).
+        if (this.disposed) {
+            return;
+        }
         this.invokeOnContent({ message: stored, parsed });
     }
     /**
@@ -4691,10 +4774,22 @@ export class MessagesService {
         // skipped, exactly as for an original with no record.
         let original;
         try {
+            // HB-1018 addendum 10: a whitespace-bearing original id
+            // is no id — it used to reach the store lookup verbatim
+            // (storeGet(' ')); treat it as an unknown original.
             original =
-                typeof originalMsgId === 'string' && originalMsgId.length > 0 ? await this.storeGet(stored.chatId, originalMsgId) : undefined;
+                typeof originalMsgId === 'string' && originalMsgId.trim().length > 0 && !/\s/.test(originalMsgId)
+                    ? await this.storeGet(stored.chatId, originalMsgId)
+                    : undefined;
         }
         catch {
+            return;
+        }
+        // HB-698 add. 22: the store lookup above is an await, so
+        // disposal may have landed during it — a dead service
+        // must not emit the edit update (or its decrypt-failure)
+        // afterwards.
+        if (this.disposed) {
             return;
         }
         try {
@@ -4750,6 +4845,15 @@ export class MessagesService {
         }
         if (secret === undefined) {
             return undefined;
+        }
+        // HB-698 addendum 24: disposal during the secret-resolver
+        // await must not let this helper open the payload — above
+        // all its decrypt-failure emit below — from a dead service;
+        // the callers only checked after this returned. 'failed'
+        // without the emit: the payload stays unopened and
+        // unannounced, exactly as a refused decrypt.
+        if (this.disposed) {
+            return 'failed';
         }
         const attr = (name) => {
             const value = node.attrs?.[name];
@@ -5346,7 +5450,15 @@ export class MessagesService {
         if (rmr !== undefined) {
             const rmrAttrs = rmr.attrs ?? {};
             for (const [key, value] of Object.entries(rmrAttrs)) {
-                if (typeof value === 'string' && value.trim().length > 0 && !(key in update)) {
+                // HB-1018 addendum 10: a whitespace-bearing key or
+                // value (' ' / 'a b') is no attribute at all — the
+                // trim-only value check copied both into the update.
+                if (typeof value === 'string' &&
+                    value.trim().length > 0 &&
+                    !/\s/.test(value) &&
+                    key.trim().length > 0 &&
+                    !/\s/.test(key) &&
+                    !(key in update)) {
                     update[key] = value;
                 }
             }
@@ -5627,7 +5739,11 @@ export class MessagesService {
             }
         }
         catch (err) {
-            this.bus.emit('messages.retry-store-failed', { chatId: peerChat, messageId, code: errorCodeOf(err) });
+            // HB-698 addendum 24: disposal during the lookup await
+            // must not let a dead service announce the store failure.
+            if (!this.disposed) {
+                this.bus.emit('messages.retry-store-failed', { chatId: peerChat, messageId, code: errorCodeOf(err) });
+            }
             return;
         }
         if (stored === undefined || !stored.fromMe) {
@@ -6281,7 +6397,10 @@ export class MessagesService {
             requesterForms.add(peerIdFromJid(alternate));
         }
         const isRecordedMember = (members) => members !== undefined && [...requesterForms].some((form) => members.has(form));
-        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].length > 0 ? node.attrs['id'] : undefined;
+        // HB-1018 addendum 10: a whitespace-bearing id is no id,
+        // exactly as the 1:1 branch already treats it — the
+        // length-only check emitted it as a ghost messageId.
+        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].trim().length > 0 && !/\s/.test(node.attrs['id']) ? node.attrs['id'] : undefined;
         // A member is answerable if they hold the current chain
         // (`members`) or held the previous one and are still owed the
         // new chain (`previousMembers`, HB-541 addendum 1): after a
@@ -6470,13 +6589,23 @@ export class MessagesService {
                 idsType: typeof ids
             });
         }
+        // HB-1018 addendum 10: the chat id joins the boundary
+        // checks — an unvalidated whitespace chat put a receipt on
+        // the wire addressed to ' ', and whitespace-bearing ids
+        // passed the length-only check the same way. Both take the
+        // structured invalid-input refusal, like an empty id.
+        if (typeof chatId !== 'string' || chatId.trim().length === 0 || /\s/.test(chatId)) {
+            throw new KernelError('messages/invalid-input', 'readMessages requires a non-empty chat id without whitespace', {
+                chatIdType: typeof chatId
+            });
+        }
         // Materialise once (HB-1004 addendum 33): validating the
         // caller's array and then re-reading its elements let a
         // getter-backed element swap a validated id for a
         // non-string that landed on the wire.
         const snapshotIds = [...ids];
         for (const entry of snapshotIds) {
-            if (typeof entry !== 'string' || entry.length === 0) {
+            if (typeof entry !== 'string' || entry.trim().length === 0 || /\s/.test(entry)) {
                 throw new KernelError('messages/invalid-input', 'readMessages ids must contain only non-empty strings', {
                     idType: typeof entry
                 });

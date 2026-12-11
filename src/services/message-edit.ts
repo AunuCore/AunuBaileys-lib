@@ -126,7 +126,9 @@ const requireNormalisedJid = (value: unknown, role: 'sender' | 'editor'): string
 const requireOriginalMsgId = (node: RecordLike): string => {
 	const key = node['targetMessageKey']
 	const id = isRecord(key) ? key['id'] : undefined
-	if (typeof id !== 'string' || id.length === 0) {
+	// HB-1018 addendum 10: a whitespace-bearing target id is no
+	// id — the length-only check derived a key for a ghost.
+	if (typeof id !== 'string' || id.trim().length === 0 || /\s/.test(id)) {
 		throw new KernelError('messages/message-edit-target-missing', 'the edit add-on carries no target message key id, so the original message is unknown')
 	}
 
@@ -146,7 +148,9 @@ export const isEncryptedMessageEdit = (message: unknown): boolean => {
  */
 export const deriveMessageEditKey = (messageSecret: Uint8Array, originalMsgId: string, senderJid: string, editorJid: string): Uint8Array => {
 	const secret = requireSecret(messageSecret)
-	if (typeof originalMsgId !== 'string' || originalMsgId.length === 0) {
+	// HB-1018 addendum 10: same whitespace refusal as
+	// requireOriginalMsgId — ' ' / 'a b' resolved a 32-byte key.
+	if (typeof originalMsgId !== 'string' || originalMsgId.trim().length === 0 || /\s/.test(originalMsgId)) {
 		throw new KernelError('messages/message-edit-target-missing', 'deriving a message edit key requires the original message id')
 	}
 

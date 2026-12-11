@@ -21,6 +21,7 @@
 // KernelError whose code starts with 'content/'. No module state.
 
 import { KernelError } from '../kernel/errors.js'
+import { snapshotPlainValue } from './content.js'
 import {
 	buildMessageProto,
 	contentKindOf,
@@ -65,11 +66,24 @@ const reqRecord = (value: unknown, code: string, what: string): Record<string, u
 }
 
 const reqText = (value: unknown, code: string, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-1018 addendum 11: a whitespace-only label/display text
+	// is as empty as '' — the length-only guard let ' ' through
+	// as a name/title/body. Internal spaces stay legitimate.
+	if (typeof value !== 'string' || value.trim().length === 0) {
 		fail(code, `${what} must be a non-empty string`, { what })
 	}
 
 	return value as string
+}
+
+/** HB-1018 addendum 11: identifier-shaped values (reference, payment identifier, button name) carry no whitespace at all — 'a b' is not an identifier. */
+const reqIdText = (value: unknown, code: string, what: string): string => {
+	const text = reqText(value, code, what)
+	if (/\s/.test(text)) {
+		fail(code, `${what} must not contain whitespace`, { what })
+	}
+
+	return text
 }
 
 const byteLength = (text: string): number => new TextEncoder().encode(text).length
@@ -144,7 +158,10 @@ const PLACEHOLDER_IDENTIFIERS: ReadonlySet<string> = new Set([
 ])
 
 const checkIdentifier = (value: unknown, what: string): string => {
-	const identifier = reqText(value, 'review-pay-invalid-payment-settings', what)
+	// HB-1018 addendum 11: the trim below only fed the
+	// placeholder comparison — the raw ' ' / 'a b' value itself
+	// passed. The identifier itself must be whitespace-free.
+	const identifier = reqIdText(value, 'review-pay-invalid-payment-settings', what)
 	const normalized = identifier.trim().toLowerCase()
 	if (PLACEHOLDER_IDENTIFIERS.has(normalized) || normalized.includes('placeholder')) {
 		fail('review-pay-placeholder-identifier', `${what} must be a real payment identifier, not a placeholder`, { what })
@@ -180,7 +197,7 @@ export const validateReviewAndPayParams = (value: unknown): ReviewAndPayPayload 
 		fail('review-pay-invalid-currency', 'review_and_pay currency must be a three-letter code', { currency: String(currency) })
 	}
 
-	const referenceId = reqText(record['reference_id'], 'review-pay-missing-reference', 'review_and_pay reference_id')
+	const referenceId = reqIdText(record['reference_id'], 'review-pay-missing-reference', 'review_and_pay reference_id')
 	const type = record['type']
 	if (type !== 'physical' && type !== 'digital-goods') {
 		fail('review-pay-invalid-type', 'review_and_pay type must be "physical" or "digital-goods"', { type: String(type) })
@@ -300,8 +317,19 @@ const stringifyParams = (value: unknown, what: string): string => {
 	// object threw a raw TypeError out of JSON.stringify, against
 	// this module's structured-error contract.
 	try {
-		return JSON.stringify(value) as string
-	} catch {
+		const json = JSON.stringify(value) as string | undefined
+		if (typeof json !== 'string') {
+			// A toJSON returning undefined stringifies to no text
+			// at all; downstream byte-length/parse would throw raw.
+			return fail('native-flow-invalid-button-params', `${what} is not JSON-serializable`, { what })
+		}
+
+		return json
+	} catch (err) {
+		if (err instanceof KernelError) {
+			throw err
+		}
+
 		return fail('native-flow-invalid-button-params', `${what} is not JSON-serializable`, { what })
 	}
 }
@@ -385,7 +413,7 @@ const validateFlow = (flow: Record<string, unknown>, wrappers: string[]): Valida
 
 	const buttons: ValidatedNativeFlowButton[] = (buttonsRaw as unknown[]).map((entry, index) => {
 		const button = reqRecord(entry, 'native-flow-invalid-button', `buttons[${index}]`)
-		const name = reqText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`)
+		const name = reqIdText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`)
 		const rawButtonParams = button['buttonParamsJson'] ?? button['paramsJson']
 		if (rawButtonParams === undefined) {
 			fail('native-flow-invalid-button-params', `buttons[${index}].buttonParamsJson is required`, { index })
@@ -610,9 +638,19 @@ export const buildReviewAndPayMessage = (input: ReviewAndPayInput): ReviewAndPay
 	const payload = validateReviewAndPayParams(payloadCandidate)
 	const paramsJson = JSON.stringify(payload)
 
+	// HB-1024: the typed Record form of messageParamsJson was
+	// handed to the content verbatim, where the proto encoder's
+	// string-only guard always refused it — the shape the type
+	// promises and the relay gate accepts could never be built.
+	// Stringify a Record here exactly as the relay gate does
+	// (HB-975 addendum 3: structured failure on a circular /
+	// BigInt-bearing value, 64 KB cap in the gate below); a
+	// string passes through, anything else is the gate's
+	// structured rejection.
+	const rawMessageParams = record['messageParamsJson']
 	const interactive: Record<string, unknown> = {
 		buttons: [{ name: REVIEW_AND_PAY, paramsJson }],
-		messageParamsJson: record['messageParamsJson'] ?? '{}'
+		messageParamsJson: isRecord(rawMessageParams) ? stringifyParams(rawMessageParams, 'messageParamsJson') : (rawMessageParams ?? '{}')
 	}
 	if (record['title'] !== undefined) {
 		interactive['headerTitle'] = reqText(record['title'], 'review-pay-invalid-input', 'reviewAndPay.title')
@@ -639,7 +677,9 @@ export const sendReviewAndPay = async (sender: NativeFlowSender, chatJid: string
 		return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method')
 	}
 
-	if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@')) {
+	// HB-1018 addendum 11: ' @s.whatsapp.net' passed the
+	// length+'@' guard and was sent to as a ghost target.
+	if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /\s/.test(chatJid)) {
 		return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a non-empty JID string')
 	}
 
@@ -666,11 +706,23 @@ export const isLegacyInteractiveContent = (content: ContentInput): boolean => {
 }
 
 const reqLegacyText = (value: unknown, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-1018 addendum 11: whitespace-only display/label text
+	// is empty; internal spaces stay legitimate.
+	if (typeof value !== 'string' || value.trim().length === 0) {
 		fail('legacy-interactive-invalid', `${what} must be a non-empty string`, { what })
 	}
 
 	return value as string
+}
+
+/** HB-1018 addendum 11: button/row ids carry no whitespace at all. */
+const reqLegacyIdText = (value: unknown, what: string): string => {
+	const text = reqLegacyText(value, what)
+	if (/\s/.test(text)) {
+		fail('legacy-interactive-invalid', `${what} must not contain whitespace`, { what })
+	}
+
+	return text
 }
 
 const optLegacyText = (value: unknown, what: string): string | undefined => {
@@ -704,7 +756,12 @@ const copyLegacyContext = (source: Record<string, unknown>, target: Record<strin
 		// the copy a string from the same getter.
 		const value = source[key]
 		if (value !== undefined) {
-			target[key] = Array.isArray(value) ? [...(value as unknown[])] : value
+			// HB-1004 addendum 57: mentions were copied but
+			// quoted / forwardedNewsletter / groupStatus /
+			// spoiler rode as the caller's live objects — a
+			// post-conversion mutation rewrote the converted
+			// card. Deep-snapshot every facet.
+			target[key] = key === 'mentions' && Array.isArray(value) ? [...(value as unknown[])] : snapshotPlainValue(value)
 		}
 	}
 }
@@ -720,7 +777,7 @@ const convertButtons = (input: ButtonsInput): InteractiveInput => {
 	const buttons: InteractiveButtonInput[] = (buttonsRaw as unknown[]).map((entry, index) => {
 		const button = reqLegacyRecord(entry, `buttons.buttons[${index}]`)
 		const displayText = reqLegacyText(button['displayText'], `buttons.buttons[${index}].displayText`)
-		const buttonId = reqLegacyText(button['buttonId'], `buttons.buttons[${index}].buttonId`)
+		const buttonId = reqLegacyIdText(button['buttonId'], `buttons.buttons[${index}].buttonId`)
 		return { name: 'quick_reply', paramsJson: JSON.stringify({ display_text: displayText, id: buttonId }) }
 	})
 	const interactive: InteractiveInput = { bodyText: contentText, buttons }
@@ -754,7 +811,7 @@ const convertList = (input: ListInput): InteractiveInput => {
 		const rows = (rowsRaw as unknown[]).map((rowEntry, rowIndex) => {
 			const row = reqLegacyRecord(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`)
 			const rowTitle = reqLegacyText(row['title'], `list.sections[${sectionIndex}].rows[${rowIndex}].title`)
-			const rowId = reqLegacyText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`)
+			const rowId = reqLegacyIdText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`)
 			const rowDescription = optLegacyText(row['description'], `list.sections[${sectionIndex}].rows[${rowIndex}].description`)
 			return { header: '', title: rowTitle, description: rowDescription ?? '', id: rowId }
 		})

@@ -25,6 +25,29 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 
 const MAX_VOTE_OPTIONS = 64
 
+/**
+ * HB-1018 addendum 9: the length-only guards let a whitespace-only
+ * serverId/id reach the port and the receipt as the poll identity,
+ * and a whitespace-only option as a selected option. Identifiers
+ * refuse whitespace anywhere; an option name refuses only a
+ * trim-empty value (internal spaces stay legal).
+ */
+const reqNonBlank = (value: unknown, message: string): string => {
+	if (typeof value !== 'string' || value.trim().length === 0) {
+		fail('newsletter-vote-invalid-input', message)
+	}
+
+	return value as string
+}
+
+const reqNonBlankId = (value: unknown, message: string): string => {
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+		fail('newsletter-vote-invalid-input', message)
+	}
+
+	return value as string
+}
+
 export interface NewsletterPollVoteInput {
 	/** Identity of the poll message being voted on: its server id and/or its message id. */
 	serverId?: string
@@ -100,12 +123,12 @@ export class NewsletterVotePoll {
 		const record = input as unknown as Record<string, unknown>
 		const serverId = record['serverId']
 		const id = record['id']
-		if (serverId !== undefined && (typeof serverId !== 'string' || serverId.length === 0)) {
-			fail('newsletter-vote-invalid-input', 'serverId must be a non-empty string when present')
+		if (serverId !== undefined) {
+			reqNonBlankId(serverId, 'serverId must be a non-empty string when present')
 		}
 
-		if (id !== undefined && (typeof id !== 'string' || id.length === 0)) {
-			fail('newsletter-vote-invalid-input', 'id must be a non-empty string when present')
+		if (id !== undefined) {
+			reqNonBlankId(id, 'id must be a non-empty string when present')
 		}
 
 		if (serverId === undefined && id === undefined) {
@@ -135,9 +158,7 @@ export class NewsletterVotePoll {
 		}
 
 		for (const option of optionsSnapshot) {
-			if (typeof option !== 'string' || option.length === 0) {
-				fail('newsletter-vote-invalid-input', 'every selected option must be a non-empty string')
-			}
+			reqNonBlank(option, 'every selected option must be a non-empty string')
 		}
 
 		if (this.sendVote === undefined) {

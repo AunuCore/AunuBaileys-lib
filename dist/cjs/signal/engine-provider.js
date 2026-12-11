@@ -140,7 +140,12 @@ const canonicalPeerIdentifier = (identifier, deviceHint) => {
     return `${match[1]}.${deviceHint ?? 1}`;
 };
 const validateGroupId = (groupId) => {
-    if (typeof groupId !== 'string' || groupId.length === 0 || groupId.length > MAX_GROUP_ID_LENGTH) {
+    // HB-1018 addendum 8: a whitespace-only (or whitespace-bearing)
+    // groupId names no group — it used to open a ghost group chain.
+    if (typeof groupId !== 'string' ||
+        groupId.trim().length === 0 ||
+        /\s/.test(groupId) ||
+        groupId.length > MAX_GROUP_ID_LENGTH) {
         throw new errors_js_1.SignalError('invalid-group-id', 'groupId must be a non-empty string of at most 256 characters', {
             groupId: String(groupId)
         });
@@ -2690,7 +2695,10 @@ class EngineSignalProvider {
         const rotateSignedPreKey = options?.rotateSignedPreKey === true;
         const reuseUnconsumedOneTimeKey = options?.reuseUnconsumedOneTimeKey === true;
         const reusePeerId = options?.reusePeerId;
-        if (reusePeerId !== undefined && (typeof reusePeerId !== 'string' || reusePeerId.length === 0 || reusePeerId.length > 256)) {
+        // HB-1018 addendum 8: a whitespace reusePeerId is a ghost slot
+        // that re-offers the same one-time key to nobody in particular.
+        if (reusePeerId !== undefined &&
+            (typeof reusePeerId !== 'string' || reusePeerId.trim().length === 0 || /\s/.test(reusePeerId) || reusePeerId.length > 256)) {
             throw new errors_js_1.SignalError('invalid-argument', 'ownPreKeyBundle: reusePeerId must be a non-empty string', {
                 received: typeof reusePeerId
             });

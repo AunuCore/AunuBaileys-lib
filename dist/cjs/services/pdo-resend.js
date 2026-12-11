@@ -65,7 +65,9 @@ const buildPdoResendKeys = (input) => {
     const targetFromMe = input.targetFromMe;
     const ownJidsInput = input.ownJids;
     const resolveAltJid = input.resolveAltJid;
-    if (typeof targetId !== 'string' || targetId.length === 0) {
+    // HB-1018 addendum 10: a whitespace-bearing target id is no
+    // id — the length-only check enumerated keys under a ghost.
+    if (typeof targetId !== 'string' || targetId.trim().length === 0 || /\s/.test(targetId)) {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {});
     }
     // HB-806 addendum 1: the JID fields join the boundary checks —
@@ -80,7 +82,12 @@ const buildPdoResendKeys = (input) => {
         ['fallbackParticipant', fallbackParticipant]
     ];
     for (const [field, value] of jidFields) {
-        if (value !== undefined && value !== null && (typeof value !== 'string' || value.length === 0)) {
+        // HB-1018 addendum 10: whitespace-bearing JID fields
+        // (' ', ' @s.whatsapp.net') passed the length-only check
+        // and landed verbatim in the candidate keys.
+        if (value !== undefined &&
+            value !== null &&
+            (typeof value !== 'string' || value.trim().length === 0 || /\s/.test(value))) {
             throw new errors_js_1.KernelError('pdo-resend/invalid-input', `${field} must be a non-empty JID string when present`, {});
         }
     }
@@ -101,7 +108,11 @@ const buildPdoResendKeys = (input) => {
     const participant = (targetParticipant ?? undefined);
     const fallback = (fallbackParticipant ?? undefined);
     const resolveAlt = (jid, supplied) => {
-        if (typeof supplied === 'string' && supplied.length > 0) {
+        // HB-1018 addendum 10: a whitespace-bearing alternate form
+        // is no alternate form, supplied or resolved (' @lid' from
+        // a resolver used to enter the keys); degrade to "no
+        // alternate known", exactly like a failing resolver.
+        if (typeof supplied === 'string' && supplied.trim().length > 0 && !/\s/.test(supplied)) {
             return supplied;
         }
         if (jid === undefined || jid.length === 0 || typeof resolveAltJid !== 'function') {
@@ -109,7 +120,7 @@ const buildPdoResendKeys = (input) => {
         }
         try {
             const resolved = resolveAltJid(jid);
-            return typeof resolved === 'string' && resolved.length > 0 ? resolved : undefined;
+            return typeof resolved === 'string' && resolved.trim().length > 0 && !/\s/.test(resolved) ? resolved : undefined;
         }
         catch {
             // A failing resolver degrades to "no alternate form known";

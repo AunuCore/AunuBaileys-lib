@@ -378,6 +378,24 @@ export interface PairingWindowStore {
 	clearPairingWindow(): Promise<void>
 }
 
+/**
+ * HB-907 addendum 1: how far ahead of the local clock a pairing
+ * window start may sit before it counts as corrupt rather than
+ * clock skew. A start years in the future (persisted under a skewed
+ * clock that was later corrected, a hand-written or corrupt record)
+ * used to be accepted by both bundled stores, after which the
+ * HB-732 monotonic guard silently dropped every real save — and
+ * the clamped snapshot a restarted machine persists — as stale,
+ * re-latching `failed` on every restart forever. Saves carrying a
+ * far-future start are refused, and a stored far-future start is
+ * treated as absent by the monotonic guard (the HB-860 pattern:
+ * overwriting is the recovery), so a real or clamped save lands.
+ */
+export const PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = 5 * 60_000
+
+export const isFarFuturePairingWindowStart = (windowStartedAt: number, now: number = Date.now()): boolean =>
+	windowStartedAt > now + PAIRING_WINDOW_MAX_FUTURE_SKEW_MS
+
 const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptWindow => {
 	// HB-1004 add. 22: read attempts/windowStartedAt once and return
 	// the validated snapshot; storing a later read let a changing
@@ -386,13 +404,17 @@ const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptW
 	const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined
 	if (
 		typeof attempts !== 'number' ||
-		!Number.isInteger(attempts) ||
+		!Number.isSafeInteger(attempts) ||
 		attempts < 0 ||
 		typeof windowStartedAt !== 'number' ||
 		!Number.isFinite(windowStartedAt) ||
-		windowStartedAt < 0
+		windowStartedAt < 0 ||
+		isFarFuturePairingWindowStart(windowStartedAt)
 	) {
-		throw new SessionError('bad-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt')
+		throw new SessionError(
+			'bad-pairing-window',
+			'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt that is not far in the future'
+		)
 	}
 
 	return { attempts, windowStartedAt }
@@ -426,6 +448,10 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 			snapshot.windowStartedAt !== 0 &&
 			current !== undefined &&
 			current.windowStartedAt !== 0 &&
+			// HB-907 addendum 1: a stored far-future start is corrupt,
+			// not newer — it must not veto the real/clamped save that
+			// recovers the budget (see PAIRING_WINDOW_MAX_FUTURE_SKEW_MS).
+			!isFarFuturePairingWindowStart(current.windowStartedAt) &&
 			(snapshot.windowStartedAt < current.windowStartedAt ||
 				(snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))
 		) {

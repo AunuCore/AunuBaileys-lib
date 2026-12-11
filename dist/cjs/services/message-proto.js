@@ -77,8 +77,13 @@ const optCount = (value, what) => {
     if (value === undefined) {
         return undefined;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        fail('invalid-number', `${what} must be a finite non-negative number when present`, { what });
+    // HB-1022: past the safe-integer bound a count/timestamp is
+    // already float-rounded, so encoding it either leaked a
+    // session-class varint error or stamped the rounded value;
+    // refuse it here, at the one content boundary every count
+    // and proto timestamp shares.
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+        fail('invalid-number', `${what} must be a finite non-negative safe integer when present`, { what });
     }
     return Math.trunc(value);
 };
@@ -122,6 +127,13 @@ const optMentions = (value) => {
     if (!Array.isArray(value)) {
         fail('invalid-mentions', 'mentions must be an array of strings');
     }
+    // HB-1004 add. 54: snapshot each element as it is validated
+    // and return the snapshot — spreading the caller's array
+    // afterwards read every element a second time, so a getter
+    // could answer a real JID at validation and whitespace (or
+    // a non-string) at the spread, and the second value is the
+    // one that got encoded.
+    const snapshot = [];
     for (const entry of value) {
         if (typeof entry !== 'string') {
             fail('invalid-mentions', 'every mention must be a string', { entry: String(entry) });
@@ -130,12 +142,16 @@ const optMentions = (value) => {
         // this guard and be encoded verbatim as an empty
         // mentionedJid — a ghost mention the build reported as
         // success. It is refused here, at the one encoder entry
-        // every content kind shares.
-        if (entry.length === 0) {
-            fail('invalid-mentions', 'every mention must be a non-empty JID string');
+        // every content kind shares. HB-1018 add. 5: the same
+        // ghost in whitespace form (' ', ' @lid') passed the
+        // length-only check; a mention is an address, and an
+        // address never carries whitespace.
+        if (entry.length === 0 || /\s/.test(entry)) {
+            fail('invalid-mentions', 'every mention must be a non-empty JID string without whitespace');
         }
+        snapshot.push(entry);
     }
-    return [...value];
+    return snapshot;
 };
 /**
  * Bot capability names and their recorded wire values, offered on the
@@ -578,8 +594,20 @@ const validateQuoted = (value) => {
     const id = quoted['id'];
     const chat = quoted['chat'];
     const sender = quoted['sender'];
-    if (typeof id !== 'string' || id.length === 0 || typeof chat !== 'string' || chat.length === 0 || typeof sender !== 'string' || sender.length === 0) {
-        fail('invalid-quote-key', 'a quoted reference needs a complete key: non-empty id, chat and sender strings');
+    // HB-1018 add. 5: whitespace-only (or whitespace-bearing)
+    // key parts passed the length-only guard and encoded a
+    // quoted reference to a ghost chat/sender; key parts are
+    // addresses and ids, neither of which carries whitespace.
+    if (typeof id !== 'string' ||
+        id.length === 0 ||
+        /\s/.test(id) ||
+        typeof chat !== 'string' ||
+        chat.length === 0 ||
+        /\s/.test(chat) ||
+        typeof sender !== 'string' ||
+        sender.length === 0 ||
+        /\s/.test(sender)) {
+        fail('invalid-quote-key', 'a quoted reference needs a complete key: non-empty id, chat and sender strings without whitespace');
     }
     const ref = { id: id, chat: chat, sender: sender };
     if (quoted['stub'] !== undefined) {
@@ -901,8 +929,11 @@ const buildMessageKey = (value, what) => {
     const key = reqRecord(value, what);
     const chat = key['chat'];
     const id = key['id'];
-    if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
-        fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings`, { what });
+    // HB-1018 add. 5: as in validateQuoted, whitespace in a key
+    // part is a ghost address/id, not a key — the length-only
+    // guard encoded it verbatim.
+    if (typeof chat !== 'string' || chat.length === 0 || /\s/.test(chat) || typeof id !== 'string' || id.length === 0 || /\s/.test(id)) {
+        fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings without whitespace`, { what });
     }
     const writer = new proto_js_1.ProtoWriter().stringField(1, chat);
     if (key['fromMe'] !== undefined) {
@@ -911,6 +942,9 @@ const buildMessageKey = (value, what) => {
     writer.stringField(3, id);
     const participant = optString(key['participant'], `${what}.participant`);
     if (participant !== undefined) {
+        if (participant.length === 0 || /\s/.test(participant)) {
+            fail('invalid-message-key', `${what}.participant must be a non-empty address string without whitespace`, { what });
+        }
         writer.stringField(4, participant);
     }
     return writer.finish();

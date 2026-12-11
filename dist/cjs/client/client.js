@@ -379,6 +379,19 @@ class ClientFacade {
     /** Signed pre-key rotation timer; owned here, cleared by end() (HB-528). */
     rotationTimer;
     /**
+     * HB-1023: application-level keepalive timer. The transport's
+     * WebSocket ping frames alone do not hold the session — the
+     * server drops a connection that sends no iq ping for roughly
+     * two keepalive intervals (~55s at the 25s default), which is
+     * how a freshly registered session died with close 428 a
+     * minute after opening. Owned here so every transport path
+     * (default factory or host-supplied) gets it; started when
+     * the session opens, stopped on close/end.
+     */
+    keepAliveTimer;
+    /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
+    lastInboundAt = 0;
+    /**
      * The single scheduled warm-up job (spec resource-budget.md,
      * Prewarm row: exactly 1 active job per client). `scheduled` jobs
      * hold the owned start timer and can still be replaced or
@@ -465,7 +478,10 @@ class ClientFacade {
         const certRootPublicKeyOption = options.certRootPublicKey;
         const certRootSerialOption = options.certRootSerial;
         const certNowSecondsOption = options.certNowSeconds;
-        if (typeof url !== 'string' || url.length === 0) {
+        // HB-1018 addendum 7: a whitespace-only (or whitespace-bearing)
+        // url is no address — it used to pass the length-only guard and
+        // fail later as an opaque connect error.
+        if (typeof url !== 'string' || url.trim().length === 0 || /\s/.test(url)) {
             throw new errors_js_1.ConfigError('bad-client-options', 'createClient requires a non-empty url');
         }
         this.url = url;
@@ -992,7 +1008,8 @@ class ClientFacade {
         if (this.ended) {
             throw new errors_js_1.SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' });
         }
-        if (typeof tag !== 'string' || tag.length === 0 || typeof handler !== 'function') {
+        // HB-1018 addendum 7: a whitespace tag names no stanza either.
+        if (typeof tag !== 'string' || tag.trim().length === 0 || /\s/.test(tag) || typeof handler !== 'function') {
             throw new errors_js_1.SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function');
         }
         let set = this.nodeHandlers.get(tag);
@@ -1205,6 +1222,7 @@ class ClientFacade {
         this.reconnectTimer.stop();
         this.cancelScheduledPrewarm('client-ended');
         this.stopSignedPreKeyRotation();
+        this.stopKeepAlive();
         this.rejectFrameWaiter(new errors_js_1.SessionError('client-closed', 'the client was closed during the handshake'));
         this.rejectAllPending(new errors_js_1.SessionError('client-closed', 'the client was closed with queries still pending'));
         this.rejectAllPendingSends(new errors_js_1.SessionError('transport-closed', 'the client was closed with tracked sends still pending'));
@@ -1259,7 +1277,10 @@ class ClientFacade {
         const kind = challenge && typeof challenge === 'object' ? challenge.kind : undefined;
         const value = challenge && typeof challenge === 'object' ? challenge.value : undefined;
         const expiresAt = challenge && typeof challenge === 'object' ? challenge.expiresAt : undefined;
-        if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.length === 0) {
+        // HB-1018 addendum 7: a whitespace-only challenge value is no
+        // challenge — it used to pass the length-only guard and only
+        // fail on the state check (or emit a blank qr/code).
+        if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.trim().length === 0) {
             throw new errors_js_1.SessionError('bad-challenge', 'a pairing challenge needs a kind (qr|code) and a non-empty value');
         }
         const expectedState = kind === 'qr' ? 'awaiting-scan' : 'awaiting-code';
@@ -1539,11 +1560,78 @@ class ClientFacade {
     /** Registered-state entry point: start the rotation timer and kick one deduplicated replenishment pass. */
     onRegistered() {
         this.startSignedPreKeyRotation();
+        // HB-1023: announce the session active. A login that never
+        // leaves the passive state is treated as a background
+        // companion; the healthy wire flow sends this iq right
+        // after registration lands. Fire-and-forget with the
+        // no-orphan catch — a failed announcement must not fail
+        // registration, and the keepalive below holds the socket
+        // either way.
+        void this.query({
+            tag: 'iq',
+            attrs: { to: SERVER_JID, type: 'set', xmlns: 'passive' },
+            content: [{ tag: 'active', attrs: {} }]
+        }).catch(() => {
+            // Best-effort announcement; nothing further to surface.
+        });
         void this.ensurePreKeyUpload().catch(() => {
             // ensurePreKeyUpload reports failures on the 'prekeys.upload'
             // event and never throws by design; this catch is the
             // no-orphan guarantee should that contract ever break.
         });
+    }
+    /**
+     * HB-1023: start the application-level keepalive for the
+     * session that just opened. Idempotent — a reconnect builds a
+     * fresh transport but reuses this client, so any timer from
+     * the previous connection is replaced, never doubled. The
+     * interval is the sanitized keepAliveIntervalMs (default
+     * 25s; 0/non-finite sanitize to the default, so there is no
+     * off switch — the server requires the ping to hold the
+     * session at all).
+     */
+    startKeepAlive() {
+        this.stopKeepAlive();
+        this.lastInboundAt = Date.now();
+        const interval = this.keepAliveIntervalMs;
+        this.keepAliveTimer = setInterval(() => {
+            if (!this.isOpen || this.ended) {
+                return;
+            }
+            // Liveness: nothing inbound for a whole interval plus
+            // the grace the healthy flow allows means the peer is
+            // gone however healthy the local socket looks. Close
+            // through the failure path so recovery semantics
+            // (attempt accounting, reconnect) own what happens
+            // next instead of pinging a corpse forever.
+            if (Date.now() - this.lastInboundAt > interval + 5_000) {
+                this.failureClose = true;
+                const transport = this.transport;
+                if (transport) {
+                    this.closeTransportQuietly(transport);
+                }
+                return;
+            }
+            // The iq ping is what actually holds the session: the
+            // server answers it, and that answer refreshes
+            // lastInboundAt through onTransportData. A failed ping
+            // is not fatal by itself — the liveness check above
+            // decides when silence becomes a lost connection.
+            void this.query({
+                tag: 'iq',
+                attrs: { to: SERVER_JID, type: 'get', xmlns: 'w:p' },
+                content: [{ tag: 'ping', attrs: {} }]
+            }).catch(() => {
+                // Best-effort ping; liveness owns the verdict.
+            });
+        }, interval);
+        this.keepAliveTimer.unref?.();
+    }
+    stopKeepAlive() {
+        if (this.keepAliveTimer !== undefined) {
+            clearInterval(this.keepAliveTimer);
+            this.keepAliveTimer = undefined;
+        }
     }
     ensurePreKeyUpload() {
         if (this.preKeyUploadInFlight) {
@@ -1942,6 +2030,10 @@ class ClientFacade {
                 }
             }
             this.events.emit('connection', { state: 'open' });
+            // HB-1023: the session is open — start holding it with
+            // the iq ping keepalive (registered and pairing states
+            // alike; both die idle without it).
+            this.startKeepAlive();
             if (this.machine.state === 'registered') {
                 this.onRegistered();
             }
@@ -2710,6 +2802,9 @@ class ClientFacade {
         if (transport !== this.transport) {
             return;
         }
+        // HB-1023: any inbound data on the attached transport is
+        // liveness evidence for the keepalive check.
+        this.lastInboundAt = Date.now();
         let frames;
         try {
             frames = this.reassembler.push(data);
@@ -2932,6 +3027,9 @@ class ClientFacade {
         this.sendPoisoned = false;
         const unexpected = info.unexpected || failureClose;
         this.isOpen = false;
+        // HB-1023: the keepalive belongs to the connection that
+        // just died; the next open starts a fresh one.
+        this.stopKeepAlive();
         this.cipher = undefined;
         const released = this.transport;
         this.detachTransport();
@@ -3031,6 +3129,7 @@ class ClientFacade {
     }
     cleanupFailedAttempt() {
         this.isOpen = false;
+        this.stopKeepAlive();
         this.cipher = undefined;
         // HB-721 add. 3: a failed attempt must not keep the version
         // memo. onTransportClosed clears it on every drop, but a

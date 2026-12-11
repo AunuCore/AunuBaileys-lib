@@ -41,6 +41,19 @@ const textEncoder = new TextEncoder()
  * the opposite wire action, and an explicit undefined used to count
  * as present and apply the falsy action; both are refused here.
  */
+/**
+ * HB-1018 addendum 9: an identifier carrying whitespace names
+ * nothing — the length-only star guard indexed an app-state patch
+ * by message id ' ' and reported success.
+ */
+const reqNonBlankId = (value: unknown, message: string): string => {
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	return value
+}
+
 const requireBoolean = (value: unknown, field: string): boolean => {
 	if (typeof value !== 'boolean') {
 		throw new KernelError('service/invalid-request', `chatModify ${field} must be a boolean when present`, {})
@@ -227,9 +240,7 @@ export class ChatsService implements DomainService {
 			const messageId = rawStar.messageId
 			const starredRaw = rawStar.starred
 			const fromMeRaw = rawStar.fromMe
-			if (typeof messageId !== 'string' || messageId.length === 0) {
-				throw new KernelError('service/invalid-request', 'chatModify star.messageId must be a non-empty string', {})
-			}
+			reqNonBlankId(messageId, 'chatModify star.messageId must be a non-empty string')
 
 			star = {
 				messageId,

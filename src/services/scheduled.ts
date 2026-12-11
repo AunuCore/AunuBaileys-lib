@@ -75,6 +75,16 @@ const reqString = (value: unknown, what: string): string => {
 	return value as string
 }
 
+/** HB-1018 addendum 11: the scheduled id is an identifier — whitespace-only or whitespace-bearing values are ghost ids. */
+const reqIdString = (value: unknown, what: string): string => {
+	const text = reqString(value, what)
+	if (/\s/.test(text)) {
+		fail('invalid-input', `${what} must not contain whitespace`, { what })
+	}
+
+	return text
+}
+
 const reqSafeInt = (value: unknown, what: string): number => {
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
 		fail('invalid-input', `${what} must be a finite non-negative safe integer`, { what })
@@ -374,7 +384,7 @@ export const encodeScheduledMessage = (input: ScheduleMessageInput, revealKey: u
 	validateScheduleWindow(chatId, sendAtSeconds, nowSeconds)
 	const content = snapshotPlainValue(rawContent) as ContentInput
 	enforceMediaCap(content)
-	const id = rawId !== undefined ? reqString(rawId, 'scheduled id') : undefined
+	const id = rawId !== undefined ? reqIdString(rawId, 'scheduled id') : undefined
 	const protoBytes = buildMessageProto(content)
 	const payload = encryptWithRevealKey(protoBytes, revealKey, {
 		...(rawIv !== undefined ? { iv: rawIv as Uint8Array } : {})
@@ -468,7 +478,7 @@ export interface ScheduledMeta {
  */
 export const buildScheduledMsgMetaNode = (meta: ScheduledMeta): BinaryNode => {
 	const record = reqRecord(meta, 'scheduled meta')
-	const id = reqString(record['id'], 'scheduled meta id')
+	const id = reqIdString(record['id'], 'scheduled meta id')
 	const chatId = reqString(record['chatId'], 'scheduled meta chatId')
 	const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled meta sendAtSeconds')
 	return { tag: 'scheduled', attrs: { id, to: chatId, send_at: String(sendAtSeconds) }, content: [] }
@@ -493,7 +503,7 @@ export const buildUnscheduleProtocolMessage = (input: { chatId: string; schedule
 	return {
 		kind: 'unschedule',
 		chatId: reqString(record['chatId'], 'unschedule chatId'),
-		scheduledId: reqString(record['scheduledId'], 'unschedule scheduledId')
+		scheduledId: reqIdString(record['scheduledId'], 'unschedule scheduledId')
 	}
 }
 
@@ -638,7 +648,7 @@ export class ScheduledMessageRegistry {
 		}
 
 		const chatId = reqString(record['chatId'], 'unschedule chatId')
-		const scheduledId = reqString(record['scheduledId'], 'unschedule scheduledId')
+		const scheduledId = reqIdString(record['scheduledId'], 'unschedule scheduledId')
 		const chat = this.chats.get(chatId)
 		if (chat === undefined) {
 			return false

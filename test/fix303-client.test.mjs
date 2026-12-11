@@ -326,7 +326,7 @@ const preKeyRig = (countValue, uploadReplyType) => {
 			}
 		}
 
-		if (node.attrs?.type === 'set') {
+		if (node.attrs?.type === 'set' && node.attrs?.xmlns === 'encrypt') {
 			rig.uploads.push(node)
 			if (uploadReplyType === 'error') {
 				return {

@@ -53,7 +53,9 @@ const reqRecord = (value, what) => {
     return value;
 };
 const reqText = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 11: whitespace-only label/display text
+    // is empty; internal spaces stay legitimate.
+    if (typeof value !== 'string' || value.trim().length === 0) {
         fail('rich-invalid-primitive', `${what} must be a non-empty string`, { what });
     }
     if (value.length > MAX_RICH_TEXT_LENGTH) {
@@ -65,8 +67,23 @@ const optText = (value, what) => {
     if (value === undefined) {
         return;
     }
-    if (typeof value !== 'string' || value.length === 0) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
         fail('rich-invalid-primitive', `${what} must be a non-empty string when present`, { what });
+    }
+};
+/** HB-1018 addendum 11: identifier-shaped values (hscroll item id) carry no whitespace at all. */
+const reqIdText = (value, what) => {
+    const text = reqText(value, what);
+    if (/\s/.test(text)) {
+        fail('rich-invalid-primitive', `${what} must not contain whitespace`, { what });
+    }
+    return text;
+};
+/** HB-1018 addendum 11: an optional identifier (footer actionId) carries no whitespace at all when present. */
+const optIdText = (value, what) => {
+    optText(value, what);
+    if (typeof value === 'string' && /\s/.test(value)) {
+        fail('rich-invalid-primitive', `${what} must not contain whitespace`, { what });
     }
 };
 /** Wire-adjacent numbers are sanitized at the boundary: safe integers inside an explicit range, never a bare typeof check. */
@@ -163,7 +180,7 @@ const validateDeferredPrimitive = (kind, record, what) => {
         case 'hscroll': {
             for (const item of reqList(record['items'], `${what}.items`, MAX_HSCROLL_ITEMS)) {
                 const entry = reqRecord(item, `${what}.items entry`);
-                reqText(entry['id'], `${what}.items.id`);
+                reqIdText(entry['id'], `${what}.items.id`);
                 reqText(entry['title'], `${what}.items.title`);
             }
             return;
@@ -192,7 +209,7 @@ const validateDeferredPrimitive = (kind, record, what) => {
         case 'footerAction': {
             reqText(record['label'], `${what}.label`);
             optText(record['url'], `${what}.url`);
-            optText(record['actionId'], `${what}.actionId`);
+            optIdText(record['actionId'], `${what}.actionId`);
             return;
         }
         default: {
@@ -278,21 +295,31 @@ const validateKey = (value) => {
     const record = value;
     const chat = record['chat'];
     const id = record['id'];
-    if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
-        fail('rich-invalid-key', 'a rich edit key needs non-empty chat and id strings');
+    // HB-1018 addendum 11: key facets are identifiers — a
+    // whitespace-only or whitespace-bearing chat/id/participant
+    // is a ghost key, not a target.
+    if (typeof chat !== 'string' ||
+        chat.length === 0 ||
+        /\s/.test(chat) ||
+        typeof id !== 'string' ||
+        id.length === 0 ||
+        /\s/.test(id)) {
+        fail('rich-invalid-key', 'a rich edit key needs non-empty chat and id strings without whitespace');
     }
     const key = { chat: chat, id: id };
-    if (record['fromMe'] !== undefined) {
-        if (typeof record['fromMe'] !== 'boolean') {
+    const fromMe = record['fromMe'];
+    if (fromMe !== undefined) {
+        if (typeof fromMe !== 'boolean') {
             fail('rich-invalid-key', 'a rich edit key fromMe must be a boolean when present');
         }
-        key.fromMe = record['fromMe'];
+        key.fromMe = fromMe;
     }
-    if (record['participant'] !== undefined) {
-        if (typeof record['participant'] !== 'string') {
-            fail('rich-invalid-key', 'a rich edit key participant must be a string when present');
+    const participant = record['participant'];
+    if (participant !== undefined) {
+        if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
+            fail('rich-invalid-key', 'a rich edit key participant must be a non-empty string without whitespace when present');
         }
-        key.participant = record['participant'];
+        key.participant = participant;
     }
     return key;
 };

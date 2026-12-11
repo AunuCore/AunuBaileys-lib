@@ -485,7 +485,7 @@ const preKeyRig = (countValue) => {
 			}
 		}
 
-		if (node.attrs?.type === 'set') {
+		if (node.attrs?.type === 'set' && node.attrs?.xmlns === 'encrypt') {
 			rig.uploads.push(node)
 			return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result' } }
 		}

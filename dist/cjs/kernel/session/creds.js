@@ -8,7 +8,7 @@
 // class where a base64 string flowed into a key schedule as UTF-8 bytes
 // is designed out by this boundary.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MemoryCredsStore = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = void 0;
+exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = void 0;
 const errors_js_1 = require("../errors.js");
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
 /** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */
@@ -261,6 +261,22 @@ const snapshotCredentials = (creds) => {
     return copy;
 };
 exports.snapshotCredentials = snapshotCredentials;
+/**
+ * HB-907 addendum 1: how far ahead of the local clock a pairing
+ * window start may sit before it counts as corrupt rather than
+ * clock skew. A start years in the future (persisted under a skewed
+ * clock that was later corrected, a hand-written or corrupt record)
+ * used to be accepted by both bundled stores, after which the
+ * HB-732 monotonic guard silently dropped every real save — and
+ * the clamped snapshot a restarted machine persists — as stale,
+ * re-latching `failed` on every restart forever. Saves carrying a
+ * far-future start are refused, and a stored far-future start is
+ * treated as absent by the monotonic guard (the HB-860 pattern:
+ * overwriting is the recovery), so a real or clamped save lands.
+ */
+exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const isFarFuturePairingWindowStart = (windowStartedAt, now = Date.now()) => windowStartedAt > now + exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS;
+exports.isFarFuturePairingWindowStart = isFarFuturePairingWindowStart;
 const assertPairingWindowShape = (window) => {
     // HB-1004 add. 22: read attempts/windowStartedAt once and return
     // the validated snapshot; storing a later read let a changing
@@ -268,12 +284,13 @@ const assertPairingWindowShape = (window) => {
     const attempts = window && typeof window === 'object' ? window.attempts : undefined;
     const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined;
     if (typeof attempts !== 'number' ||
-        !Number.isInteger(attempts) ||
+        !Number.isSafeInteger(attempts) ||
         attempts < 0 ||
         typeof windowStartedAt !== 'number' ||
         !Number.isFinite(windowStartedAt) ||
-        windowStartedAt < 0) {
-        throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt');
+        windowStartedAt < 0 ||
+        (0, exports.isFarFuturePairingWindowStart)(windowStartedAt)) {
+        throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt that is not far in the future');
     }
     return { attempts, windowStartedAt };
 };
@@ -302,6 +319,10 @@ class MemoryCredsStore {
         if (snapshot.windowStartedAt !== 0 &&
             current !== undefined &&
             current.windowStartedAt !== 0 &&
+            // HB-907 addendum 1: a stored far-future start is corrupt,
+            // not newer — it must not veto the real/clamped save that
+            // recovers the budget (see PAIRING_WINDOW_MAX_FUTURE_SKEW_MS).
+            !(0, exports.isFarFuturePairingWindowStart)(current.windowStartedAt) &&
             (snapshot.windowStartedAt < current.windowStartedAt ||
                 (snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))) {
             return;

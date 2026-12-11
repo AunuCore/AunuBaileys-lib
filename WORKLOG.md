@@ -5655,3 +5655,41 @@ convert me.id + status-store extract/direct id/author) difix.
 Tes `test/fix315-o-media.test.mjs` 6/6 +
 `test/fix315-p-store.test.mjs` 6/6. Total antrean 3.0.15 =
 36 item (31 + HB-1020 + 4 ini), tes fix315 73.
+
+HB-1023 (CRITICAL, lapangan Tenka 3.0.15): sesi terdaftar
+putus 428 di +56,6 dtk sesudah open — keepalive v3 hanya WS
+ping frame, server membunuh koneksi tanpa iq ping. Fix di
+client (semua jalur transport): timer iq ping xmlns 'w:p'
+tiap keepAliveIntervalMs tersanitasi (default 25 dtk; 0/
+non-finite -> default, TIDAK ada jalur off — server mewajibkan
+ping) mulai sesudah sesi open, berhenti saat close/end/
+cleanup; liveness: tanpa data masuk > interval + 5 dtk ->
+tutup lewat failure path (recovery semantics). Registrasi
+mengirim iq passive 'active' (best-effort, no-orphan).
+Tes test/fix316-a-keepalive.test.mjs 3/3 (passive+ping,
+berhenti sesudah end, peer senyap ditutup lost). Satu asersi
+client.test.mjs diselaraskan (stanza query dicari per id,
+passive iq ikut terhitung rig). Antrean 3.0.16.
+
+Antrean 3.0.16 ditutup 16 item FIXED (HB-1023 + 15):
+run-2567 HB-1022 optCount safe-integer, HB-1018 add. 5
+whitespace proto/recipient, HB-698 add. 22 residu dispose
+edit/onContent, HB-1004 add. 54 snapshot mentions;
+run-2568 HB-1018 add. 6 whitespace builder/lokasi, HB-1004
+add. 55 alias buildOutgoing/lokasi/sticker/carousel, HB-698
+add. 23 encrypt basi sendOnce; run-2569 HB-1018 add. 7
+whitespace url/tag/challenge/pairing, HB-1004 add. 56
+snapshot options WsTransport/ReconnectManager; run-2570
+HB-1018 add. 8 whitespace groupId/reusePeerId/identity;
+run-2571 HB-1018 add. 9 whitespace newsletter/star/vote/ack;
+run-2573 HB-907 add. 1 pairing window masa depan jauh
+ditolak + guard monotonik perlakukan stored far-future
+korup, attempts safe-integer; run-2574 HB-698 add. 24
+residu dispose recv, HB-1018 add. 10 whitespace
+recv/retry/ack; run-2575 HB-1024 messageParamsJson Record
+di-stringify builder, HB-1018 add. 11 whitespace
+native-flow/rich/scheduled, HB-1004 add. 57 snapshot
+copyLegacyContext. Tes test/fix316-b-queue.test.mjs
+(b1-b5) 51/51; tes fix316 total 54 (3 keepalive + 51).
+Satu rig fix315-k diselaraskan (passive iq HB-1023 bukan
+upload pre-key). Item run berikutnya antrean 3.0.17.

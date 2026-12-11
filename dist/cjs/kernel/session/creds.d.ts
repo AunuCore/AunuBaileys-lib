@@ -83,6 +83,21 @@ export interface PairingWindowStore {
     clearPairingWindow(): Promise<void>;
 }
 /**
+ * HB-907 addendum 1: how far ahead of the local clock a pairing
+ * window start may sit before it counts as corrupt rather than
+ * clock skew. A start years in the future (persisted under a skewed
+ * clock that was later corrected, a hand-written or corrupt record)
+ * used to be accepted by both bundled stores, after which the
+ * HB-732 monotonic guard silently dropped every real save — and
+ * the clamped snapshot a restarted machine persists — as stale,
+ * re-latching `failed` on every restart forever. Saves carrying a
+ * far-future start are refused, and a stored far-future start is
+ * treated as absent by the monotonic guard (the HB-860 pattern:
+ * overwriting is the recovery), so a real or clamped save lands.
+ */
+export declare const PAIRING_WINDOW_MAX_FUTURE_SKEW_MS: number;
+export declare const isFarFuturePairingWindowStart: (windowStartedAt: number, now?: number) => boolean;
+/**
  * In-memory CredsStore. Saves and loads pass through snapshot copies, so a
  * caller mutating its own object can never corrupt the stored state, and
  * rollback is always "save the previous snapshot again".

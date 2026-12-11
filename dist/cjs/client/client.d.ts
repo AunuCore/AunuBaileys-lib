@@ -143,7 +143,7 @@ export interface ClientOptions {
     credsLoadTimeoutMs?: number;
     /** Bound on one tracked send's confirmed write (HB-891 addendum 1): a transport `sendTracked` promise that never settles otherwise parks the serialized tracked-send chain — and with it every later tracked send in every chat — until the transport closes. On expiry the send fails with 'session/send-timeout' and the session is poisoned exactly like a failed handoff (the frame was encrypted, so its Noise nonce is spent), letting the close path re-handshake and the chain move on. Sanitized to a positive finite value; default 30000. */
     sendTimeoutMs?: number;
-    /** Protocol ping interval handed to the default transport factory; sanitized to a positive finite value. Default 25000. A custom transportFactory owns its own keepalive. */
+    /** Keepalive interval: the client sends an iq ping (xmlns 'w:p') this often once the session is open, and closes the connection as lost when nothing arrives for the interval plus 5s (HB-1023); the same value is handed to the default transport factory for its WebSocket ping frames. Sanitized to a positive finite value; 0/non-finite select the default — there is no off switch, the server drops idle sessions without the ping. Default 25000. */
     keepAliveIntervalMs?: number;
     /**
      * Deadline for an incomplete inbound frame (HB-527 add.1): a
