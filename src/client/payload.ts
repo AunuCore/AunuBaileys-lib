@@ -213,7 +213,11 @@ const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly num
 		throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${value.length} bytes` : typeof value}`)
 	}
 
-	return value
+	// HB-1004 add. 53: copy the key material into the payload — the
+	// caller's array handed over live let a post-compose mutation
+	// rewrite eIdent/eSkeyVal/eSkeySig before the handshake read
+	// them.
+	return Buffer.from(value)
 }
 
 /**

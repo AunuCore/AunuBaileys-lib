@@ -137,7 +137,11 @@ const requireKeyBytes = (value, label, lengths) => {
     if (!(value instanceof Uint8Array) || !lengths.includes(value.length)) {
         throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${value.length} bytes` : typeof value}`);
     }
-    return value;
+    // HB-1004 add. 53: copy the key material into the payload — the
+    // caller's array handed over live let a post-compose mutation
+    // rewrite eIdent/eSkeyVal/eSkeySig before the handshake read
+    // them.
+    return Buffer.from(value);
 };
 /**
  * The numeric user part of an identity id: the substring before the first

@@ -155,7 +155,18 @@ export class PairingMachine {
         const hostNow = nowOption;
         this.now = hostNow
             ? () => {
-                const value = hostNow();
+                // HB-676 add. 30: a clock that THROWS is the same
+                // broken injection as one returning NaN — it used
+                // to escape raw out of restoreAttemptWindow (and
+                // every pruneWindow observation). Degrade to the
+                // wall clock, exactly like a non-finite reading.
+                let value;
+                try {
+                    value = hostNow();
+                }
+                catch {
+                    return Date.now();
+                }
                 return Number.isFinite(value) ? value : Date.now();
             }
             : () => Date.now();

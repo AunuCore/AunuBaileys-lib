@@ -308,16 +308,18 @@ test('HB-954: control — a recorded action still departs as the stanza tag', as
 
 test('HB-982: participantsUpdate caps a 5000-entry response at 1024 outcomes and emit entries', async () => {
 	const port = new FakePort()
-	// HB-1007 (3.0.14) filters outcomes to the requested batch, so
-	// the oversize response names the requested jid throughout —
-	// the cap assertion itself is unchanged.
-	const many = Array.from({ length: 5000 }, () => node('participant', { jid: JID }))
+	// HB-1007 filters outcomes to the requested batch and
+	// HB-1007 add. 2 keeps only the first outcome per jid, so the
+	// oversize response names 1024 unique requested jids first and
+	// then repeats them — the cap assertion itself is unchanged.
+	const requested = Array.from({ length: 1024 }, (_, i) => `${1000 + i}@s.whatsapp.net`)
+	const many = Array.from({ length: 5000 }, (_, i) => node('participant', { jid: requested[i % 1024] }))
 	port.responder = () => iqResult([node('add', {}, many)])
 	const bus = new TypedBus()
 	const events = []
 	bus.on('group-participants.update', (payload) => events.push(payload))
 	const groups = new GroupsService(port, bus)
-	const outcomes = await groups.participantsUpdate(GID, [JID], 'add')
+	const outcomes = await groups.participantsUpdate(GID, requested, 'add')
 	assert.equal(outcomes.length, 1024)
 	assert.equal(events.length, 1)
 	assert.equal(events[0].participants.length, 1024)
@@ -326,13 +328,15 @@ test('HB-982: participantsUpdate caps a 5000-entry response at 1024 outcomes and
 
 test('HB-982: communityParticipantsUpdate caps a 5000-entry response at 1024 outcomes', async () => {
 	const port = new FakePort()
-	// HB-1007 add. 1 (3.0.14) filters outcomes to the requested
-	// batch, so the oversize response names the requested jid
-	// throughout — the cap assertion itself is unchanged.
-	const many = Array.from({ length: 5000 }, () => node('participant', { jid: JID }))
+	// HB-1007 add. 1 filters outcomes to the requested batch and
+	// HB-1007 add. 2 keeps only the first outcome per jid, so the
+	// oversize response names 1024 unique requested jids first and
+	// then repeats them — the cap assertion itself is unchanged.
+	const requested = Array.from({ length: 1024 }, (_, i) => `${1000 + i}@s.whatsapp.net`)
+	const many = Array.from({ length: 5000 }, (_, i) => node('participant', { jid: requested[i % 1024] }))
 	port.responder = () => iqResult([node('add', {}, many)])
 	const communities = new CommunitiesService(port)
-	const outcomes = await communities.communityParticipantsUpdate(GID, [JID], 'add')
+	const outcomes = await communities.communityParticipantsUpdate(GID, requested, 'add')
 	assert.equal(outcomes.length, 1024)
 })
 

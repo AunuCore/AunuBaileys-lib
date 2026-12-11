@@ -175,6 +175,25 @@ const isThenable = (value) => {
     }
     return typeof value.then === 'function';
 };
+/**
+ * Invoke one host hook, isolating sync throws and async rejections
+ * alike (HB-676 add. 30): the hook types answer void, so an async
+ * hook is legal host code — onSocket/onGiveUp used to discard the
+ * return value, and a rejecting async hook surfaced as an unhandled
+ * rejection in the host process. Same isolation onWaiting already
+ * had inline.
+ */
+const invokeHostHook = (invoke) => {
+    try {
+        const result = invoke();
+        if (isThenable(result)) {
+            void Promise.resolve(result).catch(() => { });
+        }
+    }
+    catch {
+        // Host hook failures are isolated; the cycle proceeds.
+    }
+};
 const sanitizeVersion = (value) => {
     if (value === undefined) {
         return undefined;
@@ -486,12 +505,7 @@ class ReconnectManagerImpl {
             await this.endQuietly(socket);
             return { kind: 'failed', closeInfo: undefined };
         }
-        try {
-            this.options.onSocket?.(socket);
-        }
-        catch {
-            // A host hook failure must not kill the connect cycle.
-        }
+        invokeHostHook(() => this.options.onSocket?.(socket));
         try {
             // HB-798 add. 1: the fourth unbounded await in this
             // function — the HB-798 fix bound the version provider,
@@ -666,12 +680,7 @@ class ReconnectManagerImpl {
         this.gaveUp = true;
         this.waitingInfo = undefined;
         this.teardownSocket();
-        try {
-            this.options.onGiveUp?.(code);
-        }
-        catch {
-            // Host hook failures are isolated.
-        }
+        invokeHostHook(() => this.options.onGiveUp?.(code));
     }
     /**
      * Wait one backoff delay. Returns false when an injected sleep

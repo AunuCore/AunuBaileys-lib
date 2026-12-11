@@ -252,6 +252,27 @@ const makeClient = (rig, extra = {}) => {
 	return { client, holder }
 }
 
+// HB-827 CI flake: the recovery save is held on a bare promise and
+// the client's end() quiescence bound timer is unref'd (by design —
+// shutdown must not keep a host process alive), so while end()
+// waits out that bound NOTHING ref'd may remain in this process
+// and node:test cancels the pending test ('Promise resolution is
+// still pending but the event loop has already resolved'), taking
+// every later test in the file with it. The harness therefore
+// holds one ref'd interval across the HB-827 tests; it changes no
+// assertion, only keeps the loop alive like a real host would.
+const keepEventLoopAlive = () => {
+	const timer = setInterval(() => {}, 25)
+	// Self-limiting: a leaked keep-alive (setup threw before the
+	// finally could stop it) must not wedge the test process.
+	const stopper = setTimeout(() => clearInterval(timer), 30000)
+	stopper.unref?.()
+	return () => {
+		clearInterval(timer)
+		clearTimeout(stopper)
+	}
+}
+
 const waitFor = async (condition, timeoutMs = 3000) => {
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
@@ -450,6 +471,7 @@ const reachHeldRecoverySave = async () => {
 }
 
 test('HB-827: a transport drop during the recovery save must not promote over the dead transport', async () => {
+	const stopKeepAlive = keepEventLoopAlive()
 	const { rig, store, client, holder, credsEvents, openEvents } = await reachHeldRecoverySave()
 	try {
 		// Drop transport #2 while the recovery save is still held.
@@ -466,10 +488,12 @@ test('HB-827: a transport drop during the recovery save must not promote over th
 		assert.equal(rig.connectCount >= 3, true)
 	} finally {
 		await client.end()
+		stopKeepAlive()
 	}
 })
 
 test('HB-827 add. 1: end() during the recovery save must not emit creds after close', async () => {
+	const stopKeepAlive = keepEventLoopAlive()
 	const { store, client, holder, credsEvents } = await reachHeldRecoverySave()
 	let closeSeen = false
 	let credsAfterClose = 0
@@ -496,6 +520,7 @@ test('HB-827 add. 1: end() during the recovery save must not emit creds after cl
 		assert.equal(credsAfterClose, 0, 'no creds event may fire after close')
 	} finally {
 		await client.end()
+		stopKeepAlive()
 	}
 })
 

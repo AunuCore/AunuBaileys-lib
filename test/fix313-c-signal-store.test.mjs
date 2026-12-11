@@ -240,31 +240,46 @@ test('HB-956: a fresh reader under continuous sibling renames fails with auth-st
 		const file = path.join(dir, 'auth.json')
 		const entries = {}
 		const filler = 'x'.repeat(1024)
-		for (let i = 0; i < 1500; i += 1) {
+		for (let i = 0; i < 1000; i += 1) {
 			entries[`key${i}`] = filler
 		}
 
 		entries['probe'] = 'probe-value'
-		await fs.writeFile(file, JSON.stringify({ version: 1, entries }))
+		const content = JSON.stringify({ version: 1, entries })
+		await fs.writeFile(file, content)
 
-		// The renaming writers are raw tmp+rename loops (an
+		// The renaming writer is a raw tmp+rename loop (an
 		// external writer on the same path, renaming far faster
 		// than a store writer's lock+fsync cycle): loadMap runs
 		// WITHOUT the file lock, so its stamp window is exposed to
 		// every rename, whoever issues it.
+		// HB-956 CI flake: re-writing the whole multi-MB file per
+		// hammer cycle made the rename rate comparable to the
+		// reader's stat-read-parse window, so on a fast CI disk
+		// all 30 attempts slipped through a gap and none hit the
+		// deadline; pre-writing batches had the same duty-cycle
+		// problem (the batch write dwarfed the rename phase).
+		// Instead flip the file between two pre-written inodes:
+		// rename(tmp, file) installs the other inode, link(file,
+		// tmp) recreates the spare name for the next flip. The
+		// file is always present with the true content, but its
+		// inode alternates every few dozen microseconds — orders
+		// of magnitude faster than any read window — so every
+		// retry is hit and the deadline fires deterministically.
+		const tmpB = `${file}.tmp-hammer-b`
+		const tmpC = `${file}.tmp-hammer-c`
+		await fs.writeFile(tmpB, content)
+		await fs.writeFile(tmpC, content)
 		let writing = true
-		const hammer = async (tag) => {
-			let n = 0
-			const tmp = `${file}.tmp-hammer${tag}`
+		const hammer = (async () => {
+			let spare = tmpB
 			while (writing) {
-				entries['hammer'] = `${tag}-${n}`
-				await fs.writeFile(tmp, JSON.stringify({ version: 1, entries }))
-				await fs.rename(tmp, file)
-				n += 1
+				await fs.rename(spare, file)
+				await fs.link(file, spare)
+				spare = spare === tmpB ? tmpC : tmpB
 			}
-		}
+		})()
 
-		const hammers = Promise.all([hammer('a'), hammer('b')])
 		let sawLoadTimeout = false
 		try {
 			for (let attempt = 0; attempt < 30 && !sawLoadTimeout; attempt += 1) {
@@ -282,7 +297,7 @@ test('HB-956: a fresh reader under continuous sibling renames fails with auth-st
 			}
 		} finally {
 			writing = false
-			await hammers
+			await hammer
 		}
 
 		assert.ok(sawLoadTimeout, 'at least one fresh read hit the structured load-timeout deadline instead of re-reading forever')

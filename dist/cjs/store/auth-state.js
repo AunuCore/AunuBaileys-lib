@@ -252,8 +252,8 @@ const encodePair = (pair) => {
     const publicKey = pair.publicKey;
     const privateKey = pair.privateKey;
     return JSON.stringify({
-        public: encodeB64(reqKeyBytes(publicKey, 'identity public key')),
-        private: encodeB64(reqKeyBytes(privateKey, 'identity private key'))
+        public: encodeB64(reqKeyBytes(publicKey, 'identity public key', 33)),
+        private: encodeB64(reqKeyBytes(privateKey, 'identity private key', 32))
     });
 };
 const decodePair = (text, what) => {
@@ -271,7 +271,7 @@ const decodePair = (text, what) => {
  * accepting them here would store different bytes than the caller
  * meant, and the identity boundary in this same file rejects them.
  */
-const reqKeyBytes = (value, what) => {
+const reqKeyBytes = (value, what, exactLength) => {
     if (!(value instanceof Uint8Array)) {
         fail('invalid-record', `${what} must be a byte array`, { what });
     }
@@ -281,6 +281,14 @@ const reqKeyBytes = (value, what) => {
     // record saved here could never be read back by this same store.
     if (value.length === 0) {
         fail('invalid-record', `${what} must not be empty`, { what });
+    }
+    // HB-625 addendum 8: exact length per field, mirroring the
+    // in-memory store (33-byte prefixed public keys, 32-byte
+    // private/chain/message keys, 64-byte signatures). The adapter
+    // accepted 1-byte key material the memory store rejects, so the
+    // two SignalStore implementations diverged on what a record is.
+    if (exactLength !== undefined && value.length !== exactLength) {
+        fail('invalid-record', `${what} must be exactly ${exactLength} bytes`, { what });
     }
     return value;
 };
@@ -300,11 +308,11 @@ const encodePreKey = (record, signed) => {
     const signature = signed ? record.signature : undefined;
     const out = {
         keyId: reqId(keyId, 'pre-key id'),
-        public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key')),
-        private: encodeB64(reqKeyBytes(privateKey, 'pre-key private key'))
+        public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key', 33)),
+        private: encodeB64(reqKeyBytes(privateKey, 'pre-key private key', 32))
     };
     if (signed) {
-        out['signature'] = encodeB64(reqKeyBytes(signature, 'signed pre-key signature'));
+        out['signature'] = encodeB64(reqKeyBytes(signature, 'signed pre-key signature', 64));
     }
     return JSON.stringify(out);
 };
@@ -342,11 +350,17 @@ const encodeSenderKeyState = (state) => {
     if (!Array.isArray(skippedMessageKeys)) {
         fail('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
     }
+    // HB-625 addendum 8: the skipped-key cap the in-memory store
+    // enforces (200) applies here too — the adapter persisted
+    // unbounded skipped arrays.
+    if (skippedMessageKeys.length > 200) {
+        fail('invalid-record', 'a sender-key state holds at most 200 skipped message keys');
+    }
     const out = {
         keyId: reqId(keyId, 'sender-key id'),
         iteration: reqId(iteration, 'sender-key iteration'),
-        chainKey: encodeB64(reqKeyBytes(chainKey, 'sender-key chain key')),
-        signingPublicKey: encodeB64(reqKeyBytes(signingPublicKey, 'sender-key signing public key')),
+        chainKey: encodeB64(reqKeyBytes(chainKey, 'sender-key chain key', 32)),
+        signingPublicKey: encodeB64(reqKeyBytes(signingPublicKey, 'sender-key signing public key', 33)),
         skippedMessageKeys: [...skippedMessageKeys].map((entry) => {
             if (!isRecord(entry)) {
                 fail('invalid-record', 'a skipped message key entry must be an object');
@@ -356,12 +370,12 @@ const encodeSenderKeyState = (state) => {
             const entryMessageKey = rec.messageKey;
             return {
                 iteration: reqId(entryIteration, 'skipped message-key iteration'),
-                messageKey: encodeB64(reqKeyBytes(entryMessageKey, 'skipped message key'))
+                messageKey: encodeB64(reqKeyBytes(entryMessageKey, 'skipped message key', 32))
             };
         })
     };
     if (signingPrivateKey !== undefined) {
-        out['signingPrivateKey'] = encodeB64(reqKeyBytes(signingPrivateKey, 'sender-key signing private key'));
+        out['signingPrivateKey'] = encodeB64(reqKeyBytes(signingPrivateKey, 'sender-key signing private key', 32));
     }
     if (distributionMessage !== undefined) {
         out['distributionMessage'] = encodeB64(reqKeyBytes(distributionMessage, 'sender-key distribution message'));
@@ -749,8 +763,9 @@ const buildAuthState = (store, options, ownsStore) => {
     // failed save so it cannot poison later saves of the collection;
     // the caller still receives its own rejection through the
     // returned promise. The chain map is bounded by construction —
-    // its only keys are the six collection prefixes plus the
-    // pairing-window slot (HB-732 addendum 1).
+    // its only keys are the six collection prefixes, the
+    // pairing-window slot (HB-732 addendum 1) and the four bare
+    // slots (HB-1014 addendum 1).
     const collectionTails = new Map();
     // HB-1014: clearAll bumps this generation before waiting the
     // chains out. A serialized task issued before the clear but
@@ -772,10 +787,20 @@ const buildAuthState = (store, options, ownsStore) => {
             return text === undefined ? undefined : decodeCredentials(text);
         },
         async save(creds) {
-            await set('creds', encodeCredentials(creds));
+            // HB-1014 addendum 1: the bare slots join a serialization
+            // chain like the collections, so clearAll's epoch + tail
+            // wait covers them — an in-flight creds save issued
+            // before a clear used to land after it and resurrect the
+            // logged-out credentials.
+            const encoded = encodeCredentials(creds);
+            await serializeCollection('creds', async () => {
+                await set('creds', encoded);
+            });
         },
         async clear() {
-            await del('creds');
+            await serializeCollection('creds', async () => {
+                await del('creds');
+            });
         },
         async loadPairingWindow() {
             const text = await get('pairing-window');
@@ -877,7 +902,10 @@ const buildAuthState = (store, options, ownsStore) => {
             if (!(publicKey instanceof Uint8Array) || !(privateKey instanceof Uint8Array)) {
                 fail('invalid-record', 'an identity key pair needs byte-array public and private keys');
             }
-            await set('identity', encodePair({ publicKey: publicKey, privateKey: privateKey }));
+            const encoded = encodePair({ publicKey: publicKey, privateKey: privateKey });
+            await serializeCollection('identity', async () => {
+                await set('identity', encoded);
+            });
         },
         async loadRegistrationId() {
             const text = await get('registration-id');
@@ -891,7 +919,10 @@ const buildAuthState = (store, options, ownsStore) => {
             return value;
         },
         async saveRegistrationId(registrationId) {
-            await set('registration-id', String(reqId(registrationId, 'registration id')));
+            const encoded = String(reqId(registrationId, 'registration id'));
+            await serializeCollection('registration-id', async () => {
+                await set('registration-id', encoded);
+            });
         },
         async loadPreKey(keyId) {
             const id = reqId(keyId, 'pre-key id');
@@ -1039,8 +1070,8 @@ const buildAuthState = (store, options, ownsStore) => {
             // The zero-length check is HB-717: an empty key encodes to an
             // empty string the load path rejects as corrupt, so the pin
             // would poison every later trust check for that peer.
-            if (typeof identifier !== 'string' || identifier.length === 0 || !(identityKey instanceof Uint8Array) || identityKey.length === 0) {
-                fail('invalid-record', 'a peer identity save needs a non-empty identifier and a non-empty byte-array key');
+            if (typeof identifier !== 'string' || identifier.length === 0 || !(identityKey instanceof Uint8Array) || identityKey.length !== 33) {
+                fail('invalid-record', 'a peer identity save needs a non-empty identifier and a 33-byte key');
             }
             // HB-1004 add. 2: encode at the head; the caller's byte
             // array could be mutated while this save queued behind
@@ -1084,24 +1115,29 @@ const buildAuthState = (store, options, ownsStore) => {
         },
         async savePreKeyHighWater(mark) {
             const value = reqId(mark, 'pre-key high-water mark');
-            const currentText = await get('pre-key-high-water');
-            // HB-860: a stored mark that fails the load validation
-            // (the same three checks loadPreKeyHighWater applies)
-            // used to be read as NaN — or as an unreachable 1e21 —
-            // so `value > current` was always false and the save
-            // "succeeded" without writing: a corrupt mark locked
-            // itself in permanently, and every later load failed.
-            // Treat an unparseable stored mark as absent instead
-            // (the pairing-window save overwrites a corrupt window
-            // the same way), so the new mark is written and a later
-            // load reads it back.
-            const parsed = currentText === undefined ? undefined : Number(currentText);
-            const current = parsed === undefined || !Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== currentText ? undefined : parsed;
-            // Monotonic, matching the in-memory store: a stale writer
-            // never moves the mark backwards.
-            if (current === undefined || value > current) {
-                await set('pre-key-high-water', String(value));
-            }
+            // HB-1014 addendum 1: the read-modify-write joins its
+            // chain, so clearAll covers it and two concurrent saves
+            // cannot interleave the monotonic guard.
+            await serializeCollection('pre-key-high-water', async () => {
+                const currentText = await get('pre-key-high-water');
+                // HB-860: a stored mark that fails the load validation
+                // (the same three checks loadPreKeyHighWater applies)
+                // used to be read as NaN — or as an unreachable 1e21 —
+                // so `value > current` was always false and the save
+                // "succeeded" without writing: a corrupt mark locked
+                // itself in permanently, and every later load failed.
+                // Treat an unparseable stored mark as absent instead
+                // (the pairing-window save overwrites a corrupt window
+                // the same way), so the new mark is written and a later
+                // load reads it back.
+                const parsed = currentText === undefined ? undefined : Number(currentText);
+                const current = parsed === undefined || !Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== currentText ? undefined : parsed;
+                // Monotonic, matching the in-memory store: a stale writer
+                // never moves the mark backwards.
+                if (current === undefined || value > current) {
+                    await set('pre-key-high-water', String(value));
+                }
+            });
         },
         async loadSenderKeyState(stateKey) {
             const text = await get(`sender-key:${stateKey}`);
@@ -1153,6 +1189,11 @@ const buildAuthState = (store, options, ownsStore) => {
             }
             if (!Array.isArray(keyIds)) {
                 fail('invalid-record', 'retired sender-key ids must be an array');
+            }
+            // HB-625 addendum 8: the per-state retired-id cap the
+            // in-memory store enforces (64) applies here too.
+            if (keyIds.length > 64) {
+                fail('invalid-record', 'retired sender-key ids hold at most 64 entries');
             }
             const ids = keyIds.map((id) => reqId(id, 'retired sender-key id'));
             // HB-788: this save used to be a bare set — the sixth
@@ -1830,7 +1871,10 @@ class SqlKeyValueStore {
     ensureTable() {
         if (!this.ready) {
             const columns = this.dialect === 'mysql' ? '(k VARCHAR(512) PRIMARY KEY, v LONGTEXT NOT NULL)' : '(k TEXT PRIMARY KEY, v TEXT NOT NULL)';
-            const pending = this.client.execute(`CREATE TABLE IF NOT EXISTS ${this.table} ${columns}`, []);
+            // HB-1015 addendum 1: a host execute() returning a
+            // non-promise (undefined) used to throw a raw TypeError
+            // on pending.catch and leave this.ready undefined.
+            const pending = Promise.resolve(this.client.execute(`CREATE TABLE IF NOT EXISTS ${this.table} ${columns}`, []));
             this.ready = pending;
             // A rejected CREATE TABLE must not wedge the store for its
             // whole lifetime (HB-711): clear the cached promise on
@@ -1957,7 +2001,14 @@ class MongoKeyValueStore {
         await this.deleteOne({ _id: key });
     }
     async list(prefix) {
-        const docs = await this.find({}).toArray();
+        // HB-1015 addendum 1: a null cursor (or one without
+        // toArray) from the host collection used to throw a raw
+        // TypeError instead of the structured corrupt-record.
+        const cursor = this.find({});
+        if (!isRecord(cursor) || typeof cursor['toArray'] !== 'function') {
+            fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
+        }
+        const docs = await cursor.toArray();
         // HB-1015: a null document (or non-string _id) used to
         // throw a raw TypeError out of the map.
         if (!Array.isArray(docs)) {

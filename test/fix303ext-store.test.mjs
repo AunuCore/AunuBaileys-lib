@@ -20,7 +20,8 @@ const senderState = (fill) => ({
 	keyId: 1,
 	iteration: 0,
 	chainKey: bytes(32, fill),
-	signingPublicKey: bytes(32, 0x05),
+	// HB-625 add. 8: signing public keys are 33-byte prefixed keys.
+	signingPublicKey: bytes(33, 0x05),
 	skippedMessageKeys: []
 })
 
@@ -58,7 +59,7 @@ test('HB-725: a just-saved pre-key with the smallest id is NOT evicted by its ow
 		await store.set(`default:pre-key:${i}`, '{}')
 	}
 
-	await auth.signalStore.savePreKey({ keyId: 1, keyPair: { publicKey: bytes(32, 1), privateKey: bytes(32, 2) } })
+	await auth.signalStore.savePreKey({ keyId: 1, keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) } })
 	assert.ok(await auth.signalStore.loadPreKey(1), 'the just-saved smallest pre-key survives')
 	assert.equal(auth.evictionCounts().preKey, 1, 'exactly one older key was evicted to make room')
 })

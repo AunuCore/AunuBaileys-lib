@@ -27,6 +27,7 @@
 
 import { KernelError } from '../kernel/errors.js'
 import { BoundedMap } from '../store/bounded-map.js'
+import { snapshotPlainValue } from './content.js'
 import type { ContentInput } from './message-proto.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
@@ -217,8 +218,21 @@ export class SendQueue {
 			)
 		}
 
+		// Snapshot the content at enqueue (HB-1004 addendum 52):
+		// the entry used to hold the caller's live object through
+		// the pacing wait, so a mutation after enqueue changed
+		// the message that eventually left. A snapshot failure
+		// (nesting past the bound) rejects this entry structurally
+		// instead of throwing raw out of send().
+		let snapshot: ContentInput
+		try {
+			snapshot = snapshotPlainValue(content) as ContentInput
+		} catch (error) {
+			return Promise.reject(error)
+		}
+
 		return new Promise<unknown>((resolve, reject) => {
-			this.entries.push({ chatId, content, resolve, reject })
+			this.entries.push({ chatId, content: snapshot, resolve, reject })
 			void this.pump()
 		})
 	}

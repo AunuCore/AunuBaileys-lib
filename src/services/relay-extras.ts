@@ -226,11 +226,17 @@ export class BroadcastRelay {
 				// named bytes no recipient ever received.
 				// A fresh copy per recipient: a sender mutating the
 				// content it was handed must not rewrite the next
-				// recipient's message (HB-1004 addendum 4).
+				// recipient's message (HB-1004 addendum 4). The
+				// secret is copied per recipient the same way
+				// (HB-1004 addendum 52): the one built secret used
+				// to ride as a live alias to every recipient and
+				// into the result, so the first sender's mutation
+				// rewrote what later recipients stamped and what
+				// the result reported.
 				await sender.send(jid, snapshotPlainValue(content) as ContentInput, {
 					legacyInteractive,
 					mentionFormat: 'keep',
-					...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+					...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
 				})
 				delivered.push(jid)
 			} catch (error) {
@@ -250,7 +256,9 @@ export class BroadcastRelay {
 			failures
 		}
 		if (built.messageSecret !== undefined) {
-			result.messageSecret = built.messageSecret
+			// A separate copy (HB-1004 addendum 52): the result
+			// must not alias the build the sends were stamped from.
+			result.messageSecret = new Uint8Array(built.messageSecret)
 		}
 
 		return result
@@ -351,7 +359,15 @@ export class AudioNormalizer {
 
 		let raw: unknown
 		try {
-			raw = await (this.processor as AudioNormalizeProcessor)({ audio, params })
+			// Copies across the port boundary (HB-1004 addendum
+			// 52): the caller's audio buffer and the resolved
+			// params object used to ride as live aliases, so a
+			// processor mutating either rewrote the caller's
+			// input and the params this result reports.
+			raw = await (this.processor as AudioNormalizeProcessor)({
+				audio: new Uint8Array(audio),
+				params: snapshotPlainValue(params) as ResolvedAudioNormalizeParams
+			})
 		} catch (error) {
 			return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed', {
 				reason: error instanceof Error ? error.message : String(error)
@@ -362,7 +378,7 @@ export class AudioNormalizer {
 			return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array')
 		}
 
-		return { audio: raw as Uint8Array, params }
+		return { audio: new Uint8Array(raw as Uint8Array), params }
 	}
 }
 
@@ -456,7 +472,11 @@ export class KeepInChat {
 		}
 
 		try {
-			await (this.port as KeepInChatPort).setKept({ key, keep })
+			// A copy across the port boundary (HB-1004 addendum
+			// 52): the validated key used to ride as a live alias
+			// and the same object was returned, so a port
+			// mutating it retargeted the reported key.
+			await (this.port as KeepInChatPort).setKept({ key: snapshotPlainValue(key) as MessageKeyInput, keep })
 		} catch (error) {
 			return serviceFail('keep-in-chat-port-failed', 'the keep-in-chat port failed', {
 				reason: error instanceof Error ? error.message : String(error)
@@ -605,11 +625,31 @@ export const sendLocationButtonCard = async (
 	// site): these builds keep the caller's mention forms, so the
 	// sender must not reconcile them away on its rebuild.
 	const locationResult = await sender.send(jid, built.location, { legacyInteractive: true, mentionFormat: 'keep' })
+	// Read the location id exactly once, here (HB-1004 addendum
+	// 52): it used to be read twice inside the failure branch, so
+	// a getter answering a string then throwing replaced the
+	// structured partial-delivery error with the raw getter throw.
+	// A throwing read degrades to "no id reported", never raw.
+	let locationId: string | undefined
+	try {
+		const rawId =
+			typeof locationResult === 'object' && locationResult !== null
+				? (locationResult as { id?: unknown }).id
+				: undefined
+		locationId = typeof rawId === 'string' ? rawId : undefined
+	} catch {
+		locationId = undefined
+	}
+
 	try {
 		await sender.send(jid, built.card, {
 			legacyInteractive: true,
 			mentionFormat: 'keep',
-			...(cardBuild.messageSecret !== undefined ? { messageSecret: cardBuild.messageSecret } : {})
+			// A copy, not the build's live secret (HB-1004
+			// addendum 52, same alias class as the broadcast
+			// relay): the sender must not rewrite the secret
+			// this result reports.
+			...(cardBuild.messageSecret !== undefined ? { messageSecret: new Uint8Array(cardBuild.messageSecret) } : {})
 		})
 	} catch (err) {
 		// The location is already in the chat (HB-664): a bare sender
@@ -621,10 +661,6 @@ export const sendLocationButtonCard = async (
 		// carrying the fact (and, when the sender returned one, the
 		// id) of the location send, so the caller can retry ONLY the
 		// card.
-		const locationId =
-			typeof locationResult === 'object' && locationResult !== null && typeof (locationResult as { id?: unknown }).id === 'string'
-				? (locationResult as { id: string }).id
-				: undefined
 		return contentFail(
 			'location-card-partial',
 			'the location message was sent but its button card failed; retry the card only — repeating the whole call would duplicate the location',
@@ -641,7 +677,7 @@ export const sendLocationButtonCard = async (
 		cardBytes: cardBuild.protoBytes
 	}
 	if (cardBuild.messageSecret !== undefined) {
-		sent.messageSecret = cardBuild.messageSecret
+		sent.messageSecret = new Uint8Array(cardBuild.messageSecret)
 	}
 
 	return sent
@@ -692,7 +728,10 @@ export const sendViewOnceText = async (
 
 	const jid = reqJid(jidInput, 'jid')
 	const built = buildViewOnceText(text, version)
-	await sender(jid, built.protoBytes)
+	// A copy across the port boundary (HB-1004 addendum 52): the
+	// built protoBytes used to ride as a live alias, so a sender
+	// mutating them rewrote the bytes this result reports as sent.
+	await sender(jid, new Uint8Array(built.protoBytes))
 	return built
 }
 

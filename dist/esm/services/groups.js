@@ -680,7 +680,9 @@ export class GroupsService {
         // HB-805: a non-string subject used to be dropped by the
         // encoder, so the group was created without the requested
         // subject while the call resolved as a success.
-        if (typeof subject !== 'string' || subject.length === 0) {
+        // HB-851 addendum 2: a whitespace-only subject names no
+        // group — it departed verbatim and the call resolved.
+        if (typeof subject !== 'string' || subject.trim().length === 0) {
             throw new KernelError('service/invalid-request', 'createGroup requires a non-empty string subject', {});
         }
         // HB-803: a non-array participants value (a string or number
@@ -700,7 +702,8 @@ export class GroupsService {
         // encoder dropped (or an empty jid verbatim), so the group
         // was created without that member while the call resolved.
         for (const participant of participantList) {
-            if (typeof participant !== 'string' || participant.length === 0) {
+            // HB-851 addendum 2: whitespace-only is not a jid.
+            if (typeof participant !== 'string' || participant.trim().length === 0) {
                 throw new KernelError('service/invalid-request', 'createGroup participants must be non-empty string jids', {});
             }
         }
@@ -916,14 +919,24 @@ export class GroupsService {
                 // bare requested id matches its full-jid answer form.
                 const requested = new Set(batch);
                 const requestedBare = new Set(batch.filter((entry) => !entry.includes('@')));
+                // HB-1007 addendum 2: a bare requested id matched an
+                // answer on ANY domain ('6281@newsletter' was
+                // accepted and emitted applied), and conflicting
+                // duplicate outcomes for one jid were both kept.
+                // Bare answers count only on participant domains,
+                // and the first outcome per jid wins.
+                const seenOutcomeJids = new Set();
                 for (const entry of childrenNamed(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
                     const entryJid = attrOf(entry, 'jid');
-                    if (!entryJid) {
+                    if (!entryJid || seenOutcomeJids.has(entryJid)) {
                         continue;
                     }
-                    if (!requested.has(entryJid) && !requestedBare.has(entryJid.split('@')[0] ?? '')) {
+                    const bareMatch = (entryJid.endsWith('@s.whatsapp.net') || entryJid.endsWith('@lid')) &&
+                        requestedBare.has(entryJid.split('@')[0] ?? '');
+                    if (!requested.has(entryJid) && !bareMatch) {
                         continue;
                     }
+                    seenOutcomeJids.add(entryJid);
                     batchOutcomes.push({ jid: entryJid, status: attrOf(entry, 'error') ?? '200' });
                 }
                 outcomes.push(...batchOutcomes);

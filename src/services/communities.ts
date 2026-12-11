@@ -121,7 +121,9 @@ const normalizeId = (id: string, errorCode = 'service/invalid-request'): string 
 }
 
 const assertNonEmptyString = (value: unknown, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-851 addendum 2: whitespace-only names nothing (subject,
+	// jid, code alike) — it departed verbatim and resolved.
+	if (typeof value !== 'string' || value.trim().length === 0) {
 		throw new KernelError('service/invalid-request', `${what} must be a non-empty string`, {})
 	}
 
@@ -147,7 +149,8 @@ const assertParticipants = (participants: string[], what: string): string[] => {
 	// could depart as an empty or retargeted jid.
 	const participantList = [...participants]
 	for (const participant of participantList) {
-		if (typeof participant !== 'string' || participant.length === 0) {
+		// HB-851 addendum 2: whitespace-only is not a jid.
+		if (typeof participant !== 'string' || participant.trim().length === 0) {
 			throw new KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {})
 		}
 	}
@@ -346,16 +349,24 @@ const parseParticipantOutcomes = (
 	const requestedBare = new Set(participantList.filter((entry) => !entry.includes('@')))
 	// HB-982: cap the response like every sibling parser — an
 	// anomalous response must not grow the outcomes without bound.
+	// HB-1007 addendum 2: bare answers count only on participant
+	// domains (a '@newsletter' answer was accepted as applied),
+	// and the first outcome per jid wins over conflicting
+	// duplicates (mirrors the group filter).
+	const seenOutcomeJids = new Set<string>()
 	for (const entry of childrenNamed(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
 		const jid = participantIdOf(entry)
-		if (!jid) {
+		if (!jid || seenOutcomeJids.has(jid)) {
 			continue
 		}
 
-		if (!requested.has(jid) && !requestedBare.has(jid.split('@')[0] ?? '')) {
+		const bareMatch =
+			(jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')) && requestedBare.has(jid.split('@')[0] ?? '')
+		if (!requested.has(jid) && !bareMatch) {
 			continue
 		}
 
+		seenOutcomeJids.add(jid)
 		outcomes.push({ jid, status: attrOf(entry, 'error') ?? '200' })
 	}
 

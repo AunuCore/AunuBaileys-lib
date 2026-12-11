@@ -1086,7 +1086,13 @@ export class MediaService implements DomainService {
 	 */
 	private clockNow(): number {
 		try {
-			return this.now()
+			const value = this.now()
+			// HB-676 addendum 31: a non-finite reading is not a
+			// time — Infinity stamped into fetchedAt pinned the
+			// media_conn cache forever after the clock recovered,
+			// and NaN forced a query on every call. Fall back to
+			// the wall clock, the safeNow pattern.
+			return Number.isFinite(value) ? value : Date.now()
 		} catch (error) {
 			throw new KernelError('service/clock-failed', 'the injected media clock threw when called', {
 				reason: error instanceof Error ? error.message : String(error)

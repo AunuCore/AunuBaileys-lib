@@ -328,7 +328,7 @@ export declare class EngineSignalProvider implements SignalProvider {
      * being served.
      */
     private freeIdentityMemo;
-    /** Surface a failed reseed rollback write on the host seam; never throws (HB-863 add. 3). */
+    /** Surface a failed rollback write on the host seam; never throws (HB-863 add. 3, HB-967 add. 3). */
     private noteReseedRollbackFailure;
     /**
      * Post-reseed signed pre-key verification, queued on the

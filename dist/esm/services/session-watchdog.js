@@ -88,7 +88,15 @@ export class SessionWatchdogService {
             return;
         }
         this.timer = setInterval(() => {
-            this.checkNow();
+            // HB-676 add. 30: nothing may escape the interval — a
+            // throwing host bus.emit used to surface as an uncaught
+            // exception from the timer callback.
+            try {
+                this.checkNow();
+            }
+            catch {
+                // The next interval retries the check.
+            }
         }, this.checkIntervalMs);
         // The watchdog must never keep a host process alive by itself.
         const timer = this.timer;
@@ -107,8 +115,18 @@ export class SessionWatchdogService {
     markInbound() {
         this.lastInboundAt = this.safeNow();
         if (this.firedForEpisode) {
-            this.firedForEpisode = false;
-            this.emit('session.watchdog', { state: 'recovered' });
+            // HB-676 add. 30: isolate a throwing host bus.emit and
+            // clear the episode only once the recovered report
+            // actually left — clearing first burned the report
+            // and threw raw into the inbound path.
+            try {
+                this.emit('session.watchdog', { state: 'recovered' });
+                this.firedForEpisode = false;
+            }
+            catch {
+                // Episode stays fired; the next markInbound retries
+                // the recovered report.
+            }
         }
     }
     /** One synchronous check; returns true exactly when it emitted a deaf report. */
@@ -120,8 +138,17 @@ export class SessionWatchdogService {
         if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.firedForEpisode) {
             return false;
         }
+        // HB-676 add. 30: isolate a throwing host bus.emit and mark
+        // the episode fired only once the deaf report actually
+        // left — marking first burned the report (never retried)
+        // and threw raw to the caller / interval.
+        try {
+            this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
+        }
+        catch {
+            return false;
+        }
         this.firedForEpisode = true;
-        this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
         return true;
     }
     getState() {

@@ -159,7 +159,11 @@ const resolveFetchOptions = (options) => {
 const fetchLatestWaWebVersion = async (options = {}) => {
     const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
     try {
-        const response = await fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: WA_WEB_SW_HEADERS });
+        // HB-1004 add. 53: a fresh headers object per fetch — the
+        // module-level record handed live to fetchImpl let one
+        // fetch mutate/delete entries for every later fetch in the
+        // process.
+        const response = await fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } });
         if (!response || !response.ok) {
             if (response) {
                 await discardBody(response);

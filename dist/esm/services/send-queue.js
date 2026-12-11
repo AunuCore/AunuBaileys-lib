@@ -26,6 +26,7 @@
 // instead of growing the list without bound.
 import { KernelError } from '../kernel/errors.js';
 import { BoundedMap } from '../store/bounded-map.js';
+import { snapshotPlainValue } from './content.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
@@ -155,8 +156,21 @@ export class SendQueue {
                 pending: this.entries.length
             }));
         }
+        // Snapshot the content at enqueue (HB-1004 addendum 52):
+        // the entry used to hold the caller's live object through
+        // the pacing wait, so a mutation after enqueue changed
+        // the message that eventually left. A snapshot failure
+        // (nesting past the bound) rejects this entry structurally
+        // instead of throwing raw out of send().
+        let snapshot;
+        try {
+            snapshot = snapshotPlainValue(content);
+        }
+        catch (error) {
+            return Promise.reject(error);
+        }
         return new Promise((resolve, reject) => {
-            this.entries.push({ chatId, content, resolve, reject });
+            this.entries.push({ chatId, content: snapshot, resolve, reject });
             void this.pump();
         });
     }

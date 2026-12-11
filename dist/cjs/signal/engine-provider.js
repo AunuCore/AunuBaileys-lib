@@ -1706,39 +1706,76 @@ class EngineSignalProvider {
                     publicKey: new Uint8Array(seed.identity.publicKey),
                     privateKey: new Uint8Array(seed.identity.privateKey)
                 };
-                await this.store.saveIdentity(identity);
-                await this.store.saveRegistrationId(seed.registrationId);
-                if (identityDiverges && existingIdentity !== undefined) {
-                    // HB-967 addendum 1: "follow the reseed discipline"
-                    // means ALL of it. The heal used to replace the
-                    // identity and mint one fresh signed pre-key, but
-                    // left every established 1:1 session and peer pin
-                    // bound to the replaced identity (the ratchet MAC
-                    // covers both identity keys, so those records are
-                    // corpses whose Bad MAC is classified as a content
-                    // failure — no strike escalation, no retry
-                    // receipt, no self-heal, ever) and left every older
-                    // signed pre-key signed by the replaced identity
-                    // wedged behind the never-re-mint rule. Run the
-                    // same two sweeps the reseed path runs (HB-861,
-                    // HB-890). A registration-id-only divergence keeps
-                    // its sessions: the MAC does not cover that value.
-                    const loadedSignedPreKey = await this.store.loadSignedPreKey();
-                    if (loadedSignedPreKey !== undefined) {
-                        const currentSignedPreKey = snapshotSignedPreKeyRecord(loadedSignedPreKey);
-                        let pairWhole = true;
-                        try {
-                            assertStoredSignedPreKeySignature(currentSignedPreKey, identity);
+                // HB-967 addendum 3: the heal is all-or-nothing, like
+                // the reseed (HB-863). The identity and registration
+                // id saves land BEFORE the sweep, so a transient store
+                // fault mid-heal used to strand the seed identity
+                // beside the replaced identity's sessions and pins —
+                // and a retry then found no divergence left and
+                // resolved as a no-op, sealing the corpses in. Roll
+                // both values back on any failure so a retry sees the
+                // divergence again and runs the whole heal; the
+                // rollback is best-effort and never masks the
+                // original error.
+                try {
+                    await this.store.saveIdentity(identity);
+                    // Same memo discipline as the reseed path (HB-917):
+                    // the store now holds the seed identity, so a
+                    // captured bootstrap memo must stop being served.
+                    this.freeIdentityMemo(inFlight);
+                    await this.store.saveRegistrationId(seed.registrationId);
+                    if (identityDiverges && existingIdentity !== undefined) {
+                        // HB-967 addendum 1: "follow the reseed discipline"
+                        // means ALL of it. The heal used to replace the
+                        // identity and mint one fresh signed pre-key, but
+                        // left every established 1:1 session and peer pin
+                        // bound to the replaced identity (the ratchet MAC
+                        // covers both identity keys, so those records are
+                        // corpses whose Bad MAC is classified as a content
+                        // failure — no strike escalation, no retry
+                        // receipt, no self-heal, ever) and left every older
+                        // signed pre-key signed by the replaced identity
+                        // wedged behind the never-re-mint rule. Run the
+                        // same two sweeps the reseed path runs (HB-861,
+                        // HB-890). A registration-id-only divergence keeps
+                        // its sessions: the MAC does not cover that value.
+                        const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                        if (loadedSignedPreKey !== undefined) {
+                            const currentSignedPreKey = snapshotSignedPreKeyRecord(loadedSignedPreKey);
+                            let pairWhole = true;
+                            try {
+                                assertStoredSignedPreKeySignature(currentSignedPreKey, identity);
+                            }
+                            catch {
+                                pairWhole = false;
+                            }
+                            if (!pairWhole) {
+                                await this.createSignedPreKeyRaw(identity, currentSignedPreKey.keyId + 1);
+                            }
+                            await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
                         }
-                        catch {
-                            pairWhole = false;
-                        }
-                        if (!pairWhole) {
-                            await this.createSignedPreKeyRaw(identity, currentSignedPreKey.keyId + 1);
-                        }
-                        await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
+                        await this.invalidateIdentityBoundState();
                     }
-                    await this.invalidateIdentityBoundState();
+                }
+                catch (healError) {
+                    if (existingIdentity !== undefined) {
+                        try {
+                            await this.store.saveIdentity(existingIdentity);
+                        }
+                        catch (rollbackError) {
+                            this.noteReseedRollbackFailure(rollbackError, 'identity', 'seed heal');
+                        }
+                    }
+                    if (existingRegistrationId !== undefined) {
+                        try {
+                            await this.store.saveRegistrationId(existingRegistrationId);
+                        }
+                        catch (rollbackError) {
+                            this.noteReseedRollbackFailure(rollbackError, 'registration-id', 'seed heal');
+                        }
+                    }
+                    this.freeIdentityMemo(inFlight);
+                    throw healError;
                 }
                 this.identityEstablishedInProcess = true;
                 return;
@@ -2081,9 +2118,9 @@ class EngineSignalProvider {
             this.identityReady = undefined;
         }
     }
-    /** Surface a failed reseed rollback write on the host seam; never throws (HB-863 add. 3). */
-    noteReseedRollbackFailure(err, slot) {
-        this.noteStoreFailure(new errors_js_1.SignalError('store-failed', `failed to roll back the ${slot} during a failed reseed: ${describe(err)}`, { slot }));
+    /** Surface a failed rollback write on the host seam; never throws (HB-863 add. 3, HB-967 add. 3). */
+    noteReseedRollbackFailure(err, slot, context = 'reseed') {
+        this.noteStoreFailure(new errors_js_1.SignalError('store-failed', `failed to roll back the ${slot} during a failed ${context}: ${describe(err)}`, { slot }));
     }
     /**
      * Post-reseed signed pre-key verification, queued on the

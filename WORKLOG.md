@@ -5485,3 +5485,95 @@ port + content memakai salinan sticker terpisah, sound-sticker
 content memakai salinan sticker/audio. Tes
 `test/fix314-f3-media.test.mjs` 4/4; total antrean 3.0.14 =
 183/183 FIXED, tes fix314 362.
+
+Tambahan pasca-kampanye 2 (run-2552, sebelum rilis): HB-1014
+addendum 1 (slot bare creds/identity/registration-id/
+pre-key-high-water masuk rantai serialisasi, clearAll menutupnya),
+HB-625 addendum 8 (panjang eksak 33/32/64 + cap skipped 200 +
+retired 64 di adapter, selaras InMemorySignalStore), HB-1015
+addendum 1 (cursor Mongo + execute SQL non-promise terstruktur)
+difiks parent. Tes `test/fix314-g3-auth.test.mjs` 4/4; fixture
+lama ber-public-key 32 byte disesuaikan ke 33 (fix314-g,
+phase2-auth-proto). Total antrean 3.0.14 = 186/186 FIXED, tes
+fix314 366.
+
+Tambahan pasca-kampanye 3 (run-2553, sebelum rilis): HB-698
+addendum 17 (cek dispose kelanjutan async readMessages + cabang
+bot msmsg sebelum commit/announce) dan HB-1004 addendum 51
+(MemoryMessageStore menyalin keluar; then-getter return port
+receipt tertampung) difix parent. Tes
+`test/fix314-c3-recv.test.mjs` 5/5. Total antrean 3.0.14 =
+188/188 FIXED, tes fix314 371.
+
+Antrean 3.0.15 (run-2554, sesudah tag 3.0.14 terpush): HB-698
+addendum 18 (snapshot generasi di kepala send() diteruskan ke
+sendWithRetry; cek disposed+generasi sesudah sendStanza sebelum
+commit/emit, di attempt-boundary retry, kedua situs dead-letter,
+emit distribution-failed, dan sesudah await cek duplikat pra-lock)
+dan HB-1004 addendum 52 (secret broadcast disalin per penerima +
+salinan terpisah di result; id hasil lokasi dibaca sekali;
+KeepInChat/AudioNormalizer salin masuk+keluar; sendViewOnceText
+menyerahkan salinan bytes; SendQueue snapshot content saat
+enqueue) difix. Tes `test/fix315-a-send.test.mjs` +
+`test/fix315-b-relay.test.mjs` 17/17. Total antrean 3.0.15 = 7
+item (5 item run-2552/2553 yang sudah difix parent + 2 item ini),
+tes fix315 17.
+
+Antrean 3.0.15 (run-2555): HB-676 addendum 30 (hook async
+onSocket/onGiveUp diisolasi pola onWaiting; clock PairingMachine
+yang melempar degradasi ke wall clock; emit watchdog yang
+melempar diisolasi — episode hanya ditandai sesudah laporan
+benar-benar terkirim, interval tidak lagi uncaught) dan HB-1004
+addendum 53 (bytes onData + Error onError disalin per handler,
+rejection connect/sendTracked objek terpisah; headers
+wa-version objek segar per fetch; requireKeyBytes menyalin
+material kunci payload) difix. Tes
+`test/fix315-c-socket.test.mjs` + `test/fix315-d-socket.test.mjs`
+8/8. Total antrean 3.0.15 = 9 item, tes fix315 25.
+
+Antrean 3.0.15 (run-2556): HB-967 addendum 3 (seed-heal atomik —
+fault store transien di tengah heal kini me-rollback identity +
+registrationId pola reseed HB-863, jadi retry seed yang sama
+melihat divergensi lagi dan menyelesaikan sweep sesi/pin, bukan
+resolve no-op di atas corpse) difix. Tes
+`test/fix315-e-signal.test.mjs` 3/3. Total antrean 3.0.15 = 10
+item, tes fix315 28.
+
+Antrean 3.0.15 (run-2557): HB-1007 addendum 2 (create-notification
+meng-upsert id grup tertanam tanpa cocok ke pengirim — kini hanya
+server yang boleh mengumumkan grup lain; outcome peserta bare
+hanya cocok domain peserta s.whatsapp.net/lid, outcome pertama
+per jid menang atas duplikat konflik, cermin komunitas sama),
+HB-657 addendum 2 (pengirim bare-domain tanpa userpart ditolak di
+semua cabang otoritas notifikasi), dan HB-851 addendum 2
+(subject/participant whitespace-only createGroup ditolak
+terstruktur, cermin komunitas sama) difix. Tes
+`test/fix315-f-groups.test.mjs` 4/4. Total antrean 3.0.15 = 13
+item, tes fix315 32.
+
+Antrean 3.0.15 tambahan (run-2558): HB-676 addendum 31
+(clockNow MediaService sanitasi finite, fallback wall clock)
+difiks parent. Tes `test/fix315-g-media.test.mjs` 2/2. Total
+antrean 3.0.15 = 14 item, tes fix315 34.
+
+Flake CI dirobustkan untuk publish 3.0.14 (suite GitHub Actions
+gagal 3 run): (1) HB-827 add. 1 — save recovery di-hold promise
+telanjang + timer bound quiescence end() unref, event loop kosong
+di CI sehingga node:test membatalkan tes + 8 tes sesudahnya;
+harness kini memegang interval ref'd selama kedua tes HB-827.
+(2) HB-956 — hammer rename menulis ulang file multi-MB per siklus
+sehingga laju rename sebanding jendela baca; di disk CI cepat 30
+attempt lolos semua. Hammer kini flip file antara dua inode
+pre-written (rename+link), inode berganti tiap puluhan mikrodetik,
+deadline load-timeout terpicu deterministik. Asersi tidak
+dilemahkan; src tidak berubah.
+
+Penyelarasan fixture lama ke kontrak pengerasan (suite publish
+3.0.14: 9 gagal): fixture public key 32 byte di fix303ext-store
+(signing + pre-key), fix308-b-store dan fix310-c-session (peer
+identity 4/3 byte) disesuaikan ke 33 byte sesuai HB-625 add. 8;
+fixture HB-982 di fix313-e-services kini 1024 jid unik diminta +
+respons 5000 entri berulang sesuai dedup HB-1007 add. 2, asersi
+cap 1024 tetap persis. HB-516 terbukti flake timing beban
+(waitFor timeout di suite penuh, lulus terisolasi 3/3), tidak
+diubah. Build rc 0; empat file terdampak 65/65.

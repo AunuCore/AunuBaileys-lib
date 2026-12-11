@@ -49,6 +49,8 @@ import {
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
 const b64 = (value) => Buffer.from(value).toString('base64')
 const pair = (fill) => ({ publicKey: bytes(32, fill), privateKey: bytes(32, fill + 1) })
+// HB-625 add. 8: pre-key records carry 33-byte prefixed public keys.
+const pair33 = (fill) => ({ publicKey: bytes(33, fill), privateKey: bytes(32, fill + 1) })
 const rawPair = (fill) => ({ public: bytes(32, fill), private: bytes(32, fill + 1) })
 const creds = (fill = 1) => ({
 	identityKey: pair(fill),
@@ -380,8 +382,8 @@ test('HB-1004 add. 2: a queued pre-key save encodes the record as handed in', as
 		}
 	}
 	const auth = makeAuthStateFromStore(backend)
-	const first = auth.signalStore.savePreKey({ keyId: 1, keyPair: pair(30) })
-	const record = { keyId: 2, keyPair: pair(40) }
+	const first = auth.signalStore.savePreKey({ keyId: 1, keyPair: pair33(30) })
+	const record = { keyId: 2, keyPair: pair33(40) }
 	const second = auth.signalStore.savePreKey(record)
 	record.keyId = 99
 	record.keyPair.publicKey.fill(0xee)
@@ -514,13 +516,13 @@ test('HB-1004 add. 18: store/client methods are snapshotted at construction', as
 
 test('HB-1004 add. 22: savePreKey/saveSignedPreKey store under the validated keyId', async () => {
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
-	const record = { keyPair: pair(60) }
+	const record = { keyPair: pair33(60) }
 	seqProp(record, 'keyId', [5, 999])
 	await auth.signalStore.savePreKey(record)
 	assert.equal((await auth.signalStore.loadPreKey(5)).keyId, 5)
 	assert.equal(await auth.signalStore.loadPreKey(999), undefined)
 
-	const signed = { keyPair: pair(70), signature: bytes(64, 8) }
+	const signed = { keyPair: pair33(70), signature: bytes(64, 8) }
 	seqProp(signed, 'keyId', [7, 888])
 	await auth.signalStore.saveSignedPreKey(signed)
 	assert.equal((await auth.signalStore.loadSignedPreKey()).keyId, 7)
@@ -638,7 +640,7 @@ test('HB-1004 add. 32: applyMigration dedup keys come from the snapshot read', a
 test('HB-1004 add. 39: encodePreKey keyPair and pairingEphemeral raw-view are read once', async () => {
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	const record = { keyId: 5 }
-	seqProp(record, 'keyPair', [pair(100), null])
+	seqProp(record, 'keyPair', [pair33(100), null])
 	await auth.signalStore.savePreKey(record)
 	assert.equal((await auth.signalStore.loadPreKey(5)).keyPair.publicKey[0], 100)
 

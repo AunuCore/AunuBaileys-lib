@@ -70,6 +70,38 @@ const wrapSocketError = (error: Error, code: string, context: string): Transport
 		: new TransportError(code, `${context}: ${error.message}`)
 }
 
+/**
+ * One recipient's own copy of a transport error (HB-1004 add. 53):
+ * the same Error object used to reach every onError handler AND
+ * the connect()/sendTracked() rejection, so the first handler
+ * rewriting `code` rewrote what later handlers and the awaiting
+ * caller saw. Code, message, context, cause and stack carry over.
+ */
+const copyTransportError = (error: Error): Error => {
+	if (error instanceof TransportError) {
+		const suffix = error.code.startsWith('transport/') ? error.code.slice('transport/'.length) : error.code
+		const copy = new TransportError(suffix, error.message, error.context ? { ...error.context } : undefined)
+		const cause = (error as { cause?: unknown }).cause
+		if (cause !== undefined) {
+			;(copy as { cause?: unknown }).cause = cause
+		}
+
+		if (error.stack !== undefined) {
+			copy.stack = error.stack
+		}
+
+		return copy
+	}
+
+	const copy = new Error(error.message)
+	copy.name = error.name
+	if (error.stack !== undefined) {
+		copy.stack = error.stack
+	}
+
+	return copy
+}
+
 /** Invoke one handler, isolating sync throws and async rejections alike (HB-676 add. 25). */
 const invokeHandler = <T>(handler: Handler<T>, value: T): void => {
 	try {
@@ -155,7 +187,7 @@ export class WsTransport implements Transport {
 				this._state = 'closed'
 				const error = wrapSocketError(err as Error, 'connect-failed', `connection to ${this.options.url} failed`)
 				this.emitError(error)
-				reject(error)
+				reject(copyTransportError(error))
 				// No socket exists, so no 'close' event will ever fire for
 				// this attempt: run the close notification and reconnect
 				// scheduling the socket close path performs, or onClose
@@ -184,7 +216,7 @@ export class WsTransport implements Transport {
 				}
 
 				this.emitError(error)
-				reject(error)
+				reject(copyTransportError(error))
 			}
 
 			this.connectTimer = setTimeout(() => {
@@ -242,7 +274,11 @@ export class WsTransport implements Transport {
 							break
 						}
 
-						invokeHandler(handler, bytes)
+						// HB-1004 add. 53: each handler gets its own
+						// copy — the first handler mutating the shared
+						// bytes rewrote the frame for every later one
+						// (the close-info copy of add. 5, for data).
+						invokeHandler(handler, Buffer.from(bytes))
 					}
 				}
 			})
@@ -327,7 +363,7 @@ export class WsTransport implements Transport {
 					if (err) {
 						const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`)
 						this.emitError(error)
-						reject(error)
+						reject(copyTransportError(error))
 						return
 					}
 
@@ -336,7 +372,7 @@ export class WsTransport implements Transport {
 			} catch (err) {
 				const error = wrapSocketError(err as Error, 'send-failed', `send on connection to ${this.options.url} failed`)
 				this.emitError(error)
-				reject(error)
+				reject(copyTransportError(error))
 			}
 		})
 	}
@@ -627,7 +663,10 @@ export class WsTransport implements Transport {
 				return
 			}
 
-			invokeHandler(handler, error)
+			// HB-1004 add. 53: each handler gets its own copy, so
+			// one handler rewriting the error cannot rewrite what
+			// later handlers (or the rejection) observe.
+			invokeHandler(handler, copyTransportError(error))
 		}
 	}
 

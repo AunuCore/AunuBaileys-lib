@@ -552,7 +552,8 @@ test('HB-913: adapter removeSession / removePeerIdentity join their collection c
 	assert.equal(await auth.signalStore.loadSession('628111.1'), undefined, 'the session removal landed after the save')
 
 	backend.delayKeys.add('default:peer-identity:628111.1')
-	const savingPin = auth.signalStore.savePeerIdentity('628111.1', new Uint8Array([1, 2, 3]))
+	// HB-625 add. 8: peer identity keys are 33-byte prefixed keys.
+	const savingPin = auth.signalStore.savePeerIdentity('628111.1', new Uint8Array(33).fill(1))
 	await sleep(10)
 	const removingPin = auth.signalStore.removePeerIdentity('628111.1')
 	await Promise.all([savingPin, removingPin])

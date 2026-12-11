@@ -28,15 +28,24 @@ const MIN_PREKEY_COUNT = 5;
  * the server. Any other sender is not authoritative for group state,
  * so its stanza is acked but never turned into events.
  */
+/**
+ * HB-657 addendum 2: a bare-domain sender ('@g.us', '@newsletter',
+ * '@lid') carries no userpart and names nobody, yet the suffix-only
+ * authority checks below accepted it as the group/channel/peer it
+ * suffix-matched. Every authority branch requires a non-empty
+ * userpart (the server address itself is the one exception).
+ */
+const hasUserpart = (jid) => jid.indexOf('@') > 0;
 const isGroupNotificationSender = (node, from) => {
     if (from === iq_js_1.SERVER_JID) {
         return true;
     }
-    if (!from.endsWith('@g.us')) {
+    if (!hasUserpart(from) || !from.endsWith('@g.us')) {
         return false;
     }
     const participant = (0, iq_js_1.attrOf)(node, 'participant');
-    return participant === undefined || participant.endsWith('@s.whatsapp.net') || participant.endsWith('@lid');
+    return (participant === undefined ||
+        (hasUserpart(participant) && (participant.endsWith('@s.whatsapp.net') || participant.endsWith('@lid'))));
 };
 const PARTICIPANT_ACTIONS = ['add', 'remove', 'promote', 'demote', 'leave'];
 /**
@@ -226,6 +235,11 @@ class NotificationsService {
         }
     }
     parse(node, from) {
+        // HB-657 addendum 2: no authority branch may fire for a
+        // bare-domain sender with an empty userpart.
+        if (from !== iq_js_1.SERVER_JID && !hasUserpart(from)) {
+            return;
+        }
         const type = (0, iq_js_1.attrOf)(node, 'type');
         // The group notification type on the wire is 'w:gp2'. 'w:g2' is
         // the group iq namespace, not a verified notification type; it
@@ -346,6 +360,14 @@ class NotificationsService {
                 if (groupNode) {
                     try {
                         const metadata = (0, groups_js_1.parseGroupNode)(groupNode);
+                        // HB-1007 addendum 2: the embedded <group> id
+                        // was upserted unchecked — a create stanza
+                        // from group A could plant group B's metadata
+                        // and chat row. Only the server may announce
+                        // a group other than the sender itself.
+                        if (from !== iq_js_1.SERVER_JID && metadata.id !== from) {
+                            continue;
+                        }
                         this.bus?.emit('groups.upsert', { groups: [metadata] });
                         this.bus?.emit('chats.upsert', {
                             chats: [

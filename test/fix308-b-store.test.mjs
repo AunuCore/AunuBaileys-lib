@@ -112,7 +112,8 @@ test('HB-864/HB-890 (adapter): the auth-state signal store enumerates signed pre
 	assert.deepEqual(await auth.signalStore.signedPreKeyIds(), [1, 7])
 
 	await auth.signalStore.saveSession('628111.1', 'blob')
-	await auth.signalStore.savePeerIdentity('628111.1', new Uint8Array([5, 1, 2, 3]))
+	// HB-625 add. 8: peer identity keys are 33-byte prefixed keys.
+	await auth.signalStore.savePeerIdentity('628111.1', new Uint8Array(33).fill(5))
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['628111.1'])
 	assert.deepEqual(await auth.signalStore.peerIdentityIds(), ['628111.1'])
 })

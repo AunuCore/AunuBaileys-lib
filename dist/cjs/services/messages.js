@@ -212,11 +212,16 @@ class MemoryMessageStore {
         }
         // The outbound record wins: retry receipts are answered from
         // it, and it is the record the id was minted for.
-        return chat.get(`out:${id}`) ?? chat.get(`in:${id}`);
+        // HB-1004 addendum 51: copy out like upsert copies in —
+        // returning the live record let a consumer's mutation
+        // (content, fromMe) poison every later reader.
+        const record = chat.get(`out:${id}`) ?? chat.get(`in:${id}`);
+        return record === undefined ? undefined : copyStoredValue(record);
     }
     /** The inbound record only — the committed-check reads this side explicitly (HB-910). */
     getInbound(chatId, id) {
-        return this.chats.get(chatId)?.get(`in:${id}`);
+        const record = this.chats.get(chatId)?.get(`in:${id}`);
+        return record === undefined ? undefined : copyStoredValue(record);
     }
 }
 exports.MemoryMessageStore = MemoryMessageStore;
@@ -1662,6 +1667,14 @@ class MessagesService {
     }
     // ---- send ---------------------------------------------------------------
     async send(chatJid, content, opts = {}) {
+        // The generation this send belongs to (HB-698 addendum 18):
+        // snapshotted at the head, before any await, because the
+        // lock generations taken later cannot tell a send that
+        // started before a dispose+restart from one that started
+        // after it — its locks are minted in the new generation.
+        // Every continuation below that can commit, emit,
+        // dead-letter or encrypt re-checks it.
+        const sendGeneration = this.generation;
         // A null options object is refused structurally (HB-780):
         // the `= {}` default covers only an omitted/undefined
         // argument, and dereferencing null here used to throw a raw
@@ -1926,6 +1939,15 @@ class MessagesService {
         // before its frame is built or sent.
         if (opts.messageId !== undefined) {
             await this.assertNoConflictingCommittedId(this.duplicateGuardCandidates([chatJid, ...(resolvedTarget !== undefined ? [resolvedTarget] : [])]), opts.messageId, content, opts.retryResend);
+            // HB-698 addendum 18: disposal (with or without a
+            // restart) during the pre-lock duplicate check must
+            // not let this stale send take fresh locks and run
+            // to completion in the new generation.
+            if (this.disposed || this.generation !== sendGeneration) {
+                throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during send', {
+                    chatId: chatJid
+                });
+            }
         }
         // One message id is pinned for the whole call (HB-557): a
         // retry re-sends the SAME message, so every attempt must carry
@@ -2120,7 +2142,7 @@ class MessagesService {
         // the frame leaving must not revive the send under a
         // detached lock.
         const lockGenerations = lockHandles.map((handle) => handle.generation ?? this.generation);
-        const operation = this.sendWithRetry(chatJid, content, pinnedOpts, resolvedTarget, lockGenerations, lockForms, callerSuppliedMessageId);
+        const operation = this.sendWithRetry(chatJid, content, pinnedOpts, resolvedTarget, lockGenerations, lockForms, callerSuppliedMessageId, sendGeneration);
         let settled = false;
         const tracked = operation.then((result) => {
             settled = true;
@@ -2243,18 +2265,22 @@ class MessagesService {
         let result;
         try {
             result = this.portSendNode(node);
+            // HB-1004 addendum 51: the thenable check reads the
+            // port return's `then` — a throwing getter there used
+            // to escape raw past the port-call try and swallow the
+            // pipeline's emit after a landed commit.
+            if (result !== null &&
+                (typeof result === 'object' || typeof result === 'function') &&
+                typeof result.then === 'function') {
+                ;
+                result.then(() => onConfirmed?.(), (err) => {
+                    this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                });
+                return;
+            }
         }
         catch (err) {
             this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
-            return;
-        }
-        if (result !== null &&
-            (typeof result === 'object' || typeof result === 'function') &&
-            typeof result.then === 'function') {
-            ;
-            result.then(() => onConfirmed?.(), (err) => {
-                this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
-            });
             return;
         }
         onConfirmed?.();
@@ -2375,7 +2401,7 @@ class MessagesService {
             }
         }
     }
-    async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = [], lockForms, callerSuppliedMessageId) {
+    async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = [], lockForms, callerSuppliedMessageId, sendGeneration = this.generation) {
         let attempts = 0;
         for (;;) {
             // A send already in flight when the service is disposed
@@ -2383,7 +2409,12 @@ class MessagesService {
             // no further attempts run and no dead-letter is emitted on
             // the shared bus after disposal — the caller simply gets
             // the structured disposed error.
-            if (this.disposed && attempts > 0) {
+            // The generation joins the check (HB-698 addendum 18):
+            // after a dispose+RESTART `disposed` is false again, so
+            // only the snapshot tells this stale send from a fresh
+            // one — without it the next attempt encrypted in the
+            // new generation before the post-encrypt check refused.
+            if ((this.disposed || this.generation !== sendGeneration) && attempts > 0) {
                 throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during send retry backoff', {
                     chatId: chatJid
                 });
@@ -2404,7 +2435,10 @@ class MessagesService {
                         // the dead letter is recorded and the caller
                         // gets the structured error, never the raw
                         // sleep throw.
-                        if (!this.disposed) {
+                        // HB-698 addendum 18: a stale-generation
+                        // send records no dead letter in the new
+                        // generation either.
+                        if (!this.disposed && this.generation === sendGeneration) {
                             this.recordDeadLetter(chatJid, content, backoffErr, attempts);
                         }
                         throw backoffErr;
@@ -2434,6 +2468,7 @@ class MessagesService {
                 // already holds the structured error and retries
                 // once the credentials recover.
                 if (!this.disposed &&
+                    this.generation === sendGeneration &&
                     errorCodeOf(err) !== 'messages/disposed' &&
                     errorCodeOf(err) !== 'messages/duplicate-message-id' &&
                     errorCodeOf(err) !== 'messages/inbound-id-collision' &&
@@ -2714,6 +2749,17 @@ class MessagesService {
         // dead-letter list) instead of being committed as sent. Ports
         // without a tracked send keep the synchronous handoff.
         await this.sendStanza(stanza);
+        // Disposal may have landed while the tracked send was in
+        // flight (HB-698 addendum 18): the frame already left, but
+        // a dead (or restarted) service must not commit the record
+        // or resolve as if it still owned the send — the same
+        // disposed/generation refusal the post-encrypt check
+        // raises, with the same no-dead-letter treatment.
+        if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+            throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during send', {
+                chatId: chatJid
+            });
+        }
         // Commit the outbound message to the store (and the outbound
         // dedup namespace) immediately after the successful send, before
         // waiting on anything else. The envelope rides along: a retry
@@ -2745,11 +2791,16 @@ class MessagesService {
             // duplicate it at the peer. The commit gap is reported on
             // its own event and the sent record is returned — the
             // store simply cannot answer a later retry receipt for it.
-            this.bus.emit('messages.commit-failed-after-send', {
-                chatId: target,
-                id,
-                code: err instanceof errors_js_1.KernelError ? err.code : 'messages/commit-failed'
-            });
+            // HB-698 addendum 18: no emit from a dead or stale
+            // service when disposal landed during the commit
+            // await itself.
+            if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+                this.bus.emit('messages.commit-failed-after-send', {
+                    chatId: target,
+                    id,
+                    code: err instanceof errors_js_1.KernelError ? err.code : 'messages/commit-failed'
+                });
+            }
         }
         // Mirror the commit under the target's device-stripped
         // form (HB-737 addendum 5): the duplicate-id guard can
@@ -3022,7 +3073,11 @@ class MessagesService {
                     if (firstDistributionFailure === undefined) {
                         firstDistributionFailure = err;
                     }
-                    if (!this.disposed) {
+                    // HB-698 addendum 18: the generation joins the
+                    // guard — after a dispose+restart this stale
+                    // distribution must not emit into the new
+                    // generation.
+                    if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
                         this.bus.emit('messages.distribution-failed', { chatId: groupId, member, code: errorCodeOf(err) });
                     }
                     continue;
@@ -3582,6 +3637,13 @@ class MessagesService {
                 // decrypt failure.
                 const botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender);
                 if (botOutcome === 'failed') {
+                    return;
+                }
+                // HB-698 addendum 17: disposal during the secret
+                // resolution must not commit from a dead service —
+                // the commit landed while receipt/announce were
+                // held, so the host was never told.
+                if (this.disposed) {
                     return;
                 }
                 if (botOutcome !== undefined) {
@@ -4245,6 +4307,12 @@ class MessagesService {
         // never precedes the commit (Bagian 3 step 6).
         if (botNode !== undefined && botNode.content instanceof Uint8Array) {
             const botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender);
+            // HB-698 addendum 17: disposal during the secret
+            // resolution stops the announce and everything after
+            // it (reaction/delete/edit/hook) from a dead service.
+            if (this.disposed) {
+                return;
+            }
             if (botOutcome !== undefined && botOutcome !== 'failed') {
                 this.announceBotMsmsg(botOutcome, chatId, id, sender);
             }
@@ -6392,27 +6460,40 @@ class MessagesService {
             let result;
             try {
                 result = this.portSendNode({ tag: 'receipt', attrs });
+                // HB-676 addendum 29: an async port rejection surfaces
+                // on receipt-failed instead of orphaning; the handoff
+                // itself counts as sent, like a synchronous one.
+                // HB-1004 addendum 51: the thenable check sits inside
+                // the same try — a throwing `then` getter on the port
+                // return used to escape readMessages raw.
+                if (result !== null &&
+                    (typeof result === 'object' || typeof result === 'function') &&
+                    typeof result.then === 'function') {
+                    ;
+                    result.then(undefined, (err) => {
+                        this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                    });
+                }
             }
             catch (err) {
                 this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
                 return false;
             }
-            // HB-676 addendum 29: an async port rejection surfaces
-            // on receipt-failed instead of orphaning; the handoff
-            // itself counts as sent, like a synchronous one.
-            if (result !== null &&
-                (typeof result === 'object' || typeof result === 'function') &&
-                typeof result.then === 'function') {
-                ;
-                result.then(undefined, (err) => {
-                    this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
-                });
-            }
             return true;
         };
-        const isThenable = (value) => value !== null &&
-            (typeof value === 'object' || typeof value === 'function') &&
-            typeof value.then === 'function';
+        const isThenable = (value) => {
+            // HB-1004 addendum 51: a store return whose `then`
+            // getter throws is a store failure, not a raw throw
+            // out of readMessages.
+            try {
+                return (value !== null &&
+                    (typeof value === 'object' || typeof value === 'function') &&
+                    typeof value.then === 'function');
+            }
+            catch {
+                return false;
+            }
+        };
         let sent = 0;
         for (let index = 0; index < snapshotIds.length; index++) {
             const id = snapshotIds[index];
@@ -6448,6 +6529,12 @@ class MessagesService {
                         catch (err) {
                             this.bus.emit('messages.read-store-failed', { chatId, id: restId, code: errorCodeOf(err) });
                             continue;
+                        }
+                        // HB-698 addendum 17: disposal during the
+                        // async store reads stops the batch — a dead
+                        // service sends no further receipts.
+                        if (this.disposed) {
+                            return total;
                         }
                         if (record !== undefined && sendOne(restId, record)) {
                             total += 1;
