@@ -27,7 +27,8 @@ const contentFail = (code, message, context) => {
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const reqJid = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 1: a whitespace-bearing JID is no address.
+    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
         return serviceFail('invalid-request', `${what} must be a non-empty string`, { what });
     }
     return value;
@@ -261,7 +262,9 @@ const validateKeepMessageKey = (input) => {
     }
     const record = input;
     const reqKeyString = (value, what) => {
-        if (typeof value !== 'string' || value.length === 0) {
+        // HB-1018 addendum 1: a whitespace-bearing key field
+        // names no message — refuse it like the empty string.
+        if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
             return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string`, { what });
         }
         return value;
@@ -525,13 +528,14 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
     const keyId = keyRecord['id'];
     const keyFromMe = keyRecord['fromMe'];
     const keyParticipant = keyRecord['participant'];
-    if (typeof keyChat !== 'string' || keyChat.length === 0 || typeof keyId !== 'string' || keyId.length === 0) {
+    // HB-1018 addendum 1: whitespace in chat/id is no key.
+    if (typeof keyChat !== 'string' || keyChat.length === 0 || /\s/.test(keyChat) || typeof keyId !== 'string' || keyId.length === 0 || /\s/.test(keyId)) {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key needs non-empty chat and id strings');
     }
     if (keyFromMe !== undefined && typeof keyFromMe !== 'boolean') {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key fromMe must be a boolean when present');
     }
-    if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0)) {
+    if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0 || /\s/.test(keyParticipant))) {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key participant must be a non-empty string when present');
     }
     const key = {

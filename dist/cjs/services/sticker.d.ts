@@ -1,5 +1,5 @@
 import type { BuilderSender } from './message-builder.js';
-import type { MediaType } from './media.js';
+import { type MediaType } from './media.js';
 import { type ContentInput, type StickerInput } from './message-proto.js';
 import { type StickerExifData } from './sticker-exif.js';
 /** Cap on the raw sticker bytes the helper accepts, matching the recorded sound-sticker sticker cap. */

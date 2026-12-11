@@ -321,6 +321,7 @@ test('signal store: capacity evictions are reported through onEvict with kind + 
 	// exact-length save guard (HB-625 addendum 7) rejects any other
 	// length, so one shared 32-byte buffer no longer saves at all.
 	const publicKeyBytes = randomBytes(33)
+	publicKeyBytes[0] = 0x05 // HB-625 add. 10: prefixed public key
 	const privateKeyBytes = randomBytes(32)
 	for (let keyId = 1; keyId <= 10_000; keyId += 1) {
 		await store.savePreKey({ keyId, keyPair: { publicKey: publicKeyBytes, privateKey: privateKeyBytes } })

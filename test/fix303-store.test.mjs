@@ -280,7 +280,7 @@ test('HB-717 add.1: InMemorySignalStore rejects zero-length key material on ever
 	await rejectsWithCode(
 		store.saveSignedPreKey({
 			keyId: 7,
-			keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 1) },
+			keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 1) },
 			signature: empty
 		}),
 		code
@@ -295,17 +295,17 @@ test('HB-717 add.1: InMemorySignalStore rejects zero-length key material on ever
 	// Control: well-formed material still round-trips on all four
 	// paths. Public keys carry the 33-byte prefixed form the
 	// provider validates (HB-625 addendum 7 exact lengths).
-	await store.saveIdentity({ publicKey: bytes(33, 1), privateKey: bytes(32, 2) })
+	await store.saveIdentity({ publicKey: bytes(33, 5), privateKey: bytes(32, 2) })
 	assert.equal((await store.loadIdentity())?.publicKey.length, 33)
-	await store.savePreKey({ keyId: 7, keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) } })
+	await store.savePreKey({ keyId: 7, keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) } })
 	assert.equal((await store.loadPreKey(7))?.keyPair.publicKey.length, 33)
 	await store.saveSignedPreKey({
 		keyId: 7,
-		keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) },
+		keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) },
 		signature: bytes(64, 3)
 	})
 	assert.equal((await store.loadSignedPreKey(7))?.signature.length, 64)
-	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 4))
+	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 5))
 	assert.equal((await store.loadPeerIdentity('peer@s.whatsapp.net'))?.length, 33)
 })
 

@@ -22,10 +22,9 @@ import {
 	counterIv,
 	decodeCertificateDetails,
 	decodeClientPayload,
-	ed25519Sign,
+	xeddsaSign,
 	encodeCertificateDetails,
 	frameMessage,
-	generateEd25519KeyPair,
 	generateX25519KeyPair,
 	hkdfSha256,
 	normalizeCredentials,
@@ -303,26 +302,22 @@ test('reconnect retries after a failed connect attempt, not only after an open d
 const FAR_FUTURE = 4_102_444_800 // 2100-01-01
 
 const buildChain = ({ leafExpires = FAR_FUTURE, intermediateExpires = FAR_FUTURE } = {}) => {
-	const rootPair = generateEd25519KeyPair()
+	const rootPair = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
-	const intermediatePair = generateEd25519KeyPair()
+	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
 		serial: 1,
-		issuer: 'rig-root',
-		expires: intermediateExpires,
-		subject: 'rig-intermediate',
+		notAfter: intermediateExpires,
 		key: intermediatePair.publicKey,
 		issuerSerial: 0
 	})
-	const intermediate = { details: intermediateDetails, signature: ed25519Sign(rootPair, intermediateDetails) }
+	const intermediate = { details: intermediateDetails, signature: xeddsaSign(rootPair, intermediateDetails) }
 	const leafDetails = encodeCertificateDetails({
 		serial: 2,
-		issuer: 'rig-intermediate',
-		expires: leafExpires,
-		subject: 'rig-server',
+		notAfter: leafExpires,
 		key: serverIdentity.publicKey
 	})
-	const leaf = { details: leafDetails, signature: ed25519Sign(intermediatePair, leafDetails) }
+	const leaf = { details: leafDetails, signature: xeddsaSign(intermediatePair, leafDetails) }
 	return { chain: { leaf, intermediate }, rootPair, serverIdentity }
 }
 
@@ -607,9 +602,7 @@ test('fix: encodeCertificateDetails with a NaN serial throws a structured Sessio
 		() =>
 			encodeCertificateDetails({
 				serial: Number.NaN,
-				issuer: 'rig',
-				expires: FAR_FUTURE,
-				subject: 'rig',
+				notAfter: FAR_FUTURE,
 				key: Buffer.alloc(32)
 			}),
 		(err) => err.name === 'SessionError' && err.code === 'session/bad-protobuf-value'
@@ -618,9 +611,7 @@ test('fix: encodeCertificateDetails with a NaN serial throws a structured Sessio
 		() =>
 			encodeCertificateDetails({
 				serial: 1.5,
-				issuer: 'rig',
-				expires: FAR_FUTURE,
-				subject: 'rig',
+				notAfter: FAR_FUTURE,
 				key: Buffer.alloc(32)
 			}),
 		isSessionError('session/bad-protobuf-value')
@@ -637,15 +628,13 @@ test('decodeClientPayload rejects a field carrying the wrong wire type', () => {
 test('decodeCertificateDetails rejects a field carrying the wrong wire type', () => {
 	const good = encodeCertificateDetails({
 		serial: 1,
-		issuer: 'rig',
-		expires: FAR_FUTURE,
-		subject: 'rig',
+		notAfter: FAR_FUTURE,
 		key: Buffer.alloc(32),
 		issuerSerial: 0
 	})
 	assert.equal(decodeCertificateDetails(good).issuerSerial, 0)
-	// issuerSerial (field 6) repeated as a length-delimited field.
-	const wrongWire = new ProtoWriter().bytesField(6, Uint8Array.of(0)).finish()
+	// issuerSerial (field 2, HB-1020 wire layout) repeated as a length-delimited field.
+	const wrongWire = new ProtoWriter().bytesField(2, Uint8Array.of(0)).finish()
 	const merged = Buffer.concat([Buffer.from(good), Buffer.from(wrongWire)])
 	assert.throws(() => decodeCertificateDetails(merged), isSessionError('session/bad-certificate'))
 })

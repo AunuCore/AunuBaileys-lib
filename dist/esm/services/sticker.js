@@ -19,6 +19,7 @@
 // ports, as on the photo-reactions surface.
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
+import { isValidMediaDirectPath } from './media.js';
 import { buildMessageProto } from './message-proto.js';
 import { isWebPBuffer, webpCanvasSize, webpIsAnimated, writeStickerExifToWebP } from './sticker-exif.js';
 const fail = (code, message, context) => {
@@ -110,7 +111,7 @@ const validateUploadedMedia = (raw) => {
     const mediaKey = record['mediaKey'];
     const directPath = record['directPath'];
     const mediaKeyTimestamp = record['mediaKeyTimestamp'];
-    if (typeof url !== 'string' || url.length === 0) {
+    if (typeof url !== 'string' || url.trim().length === 0) {
         return invalid('the sticker upload port must answer a descriptor with a non-empty url');
     }
     if (!(fileSha256 instanceof Uint8Array)) {
@@ -133,8 +134,10 @@ const validateUploadedMedia = (raw) => {
         descriptor.mediaKey = new Uint8Array(mediaKey);
     }
     if (directPath !== undefined) {
-        if (typeof directPath !== 'string') {
-            return invalid('the sticker upload port answered a descriptor with a non-string directPath');
+        // HB-1021: the descriptor locator is held to the same rule
+        // the downloader enforces.
+        if (!isValidMediaDirectPath(directPath)) {
+            return invalid('the sticker upload port answered a descriptor with a malformed directPath');
         }
         descriptor.directPath = directPath;
     }
@@ -222,7 +225,7 @@ export const sendSticker = async (sender, jidInput, bytesInput, upload, optionsI
     if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
         return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method');
     }
-    if (typeof jidInput !== 'string' || jidInput.length === 0) {
+    if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
         return invalid('sendSticker requires the target chat JID as a non-empty string');
     }
     // Channel parity (D-1768-A): a newsletter target uploads through

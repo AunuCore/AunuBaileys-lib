@@ -28,10 +28,9 @@ import {
 	PairingMachine,
 	STREAM_HEADER,
 	buildStreamIntro,
-	ed25519Sign,
+	xeddsaSign,
 	encodeCertificateDetails,
-	generateEd25519KeyPair,
-	generateX25519KeyPair
+	generateX25519KeyPair,
 } from '../dist/esm/kernel/session/index.js'
 import {
 	HistorySyncService,
@@ -57,32 +56,28 @@ const tryMutate = (mutate) => {
 const FAR_FUTURE = 4_102_444_800
 
 const buildAttackerChain = (rootPair, serverIdentity) => {
-	const intermediatePair = generateEd25519KeyPair()
+	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
 		serial: 1,
-		issuer: PINNED_CERT_ROOT.issuer,
-		expires: FAR_FUTURE,
-		subject: 'attacker-intermediate',
+		notAfter: FAR_FUTURE,
 		key: intermediatePair.publicKey,
 		issuerSerial: 0
 	})
 	const leafDetails = encodeCertificateDetails({
 		serial: 2,
-		issuer: 'attacker-intermediate',
-		expires: FAR_FUTURE,
-		subject: 'attacker-server',
+		notAfter: FAR_FUTURE,
 		key: serverIdentity.publicKey,
 		issuerSerial: 1
 	})
 	return {
-		intermediate: { details: intermediateDetails, signature: ed25519Sign(rootPair, intermediateDetails) },
-		leaf: { details: leafDetails, signature: ed25519Sign(intermediatePair, leafDetails) }
+		intermediate: { details: intermediateDetails, signature: xeddsaSign(rootPair, intermediateDetails) },
+		leaf: { details: leafDetails, signature: xeddsaSign(intermediatePair, leafDetails) }
 	}
 }
 
 test('HB-988: mutating STREAM_HEADER / PINNED_CERT_ROOT exports does not poison intro or cert pin', () => {
 	const originalKey = Buffer.from(PINNED_CERT_ROOT.publicKey)
-	const attackerRoot = generateEd25519KeyPair()
+	const attackerRoot = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
 	try {
 		STREAM_HEADER[0] = 0

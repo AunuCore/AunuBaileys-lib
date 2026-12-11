@@ -242,10 +242,17 @@ class FrameReassembler {
         this.scratchLength = 0;
         this.buffered = 0;
     }
-    /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+    /**
+     * Release the deadline timer this instance owns and drop any
+     * buffered partial frame (HB-698 addendum 21: dispose kept up
+     * to a full frame cap of bytes with no path to release them —
+     * reset() after dispose throws). Idempotent; no timer may
+     * outlive it.
+     */
     dispose() {
         this.disposed = true;
-        this.clearPartialTimer();
+        this.clearBuffer();
+        this.scratch = new Uint8Array(0);
     }
     /**
      * Maintain the reassembly deadline after a push: no buffered bytes
@@ -549,10 +556,10 @@ const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = Math.flo
     if (leafDetails.key.length !== 32 || intermediateDetails.key.length !== 32) {
         throw new errors_js_1.SessionError('cert-bad-key', 'certificate details carry a non-32-byte key');
     }
-    if (!(0, crypto_js_1.ed25519Verify)(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
+    if (!(0, crypto_js_1.xeddsaVerify)(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
         throw new errors_js_1.SessionError('cert-leaf-signature', 'noise leaf certificate signature is invalid');
     }
-    if (!(0, crypto_js_1.ed25519Verify)(rootKey, intermediateDetailsBytes, intermediateSignature)) {
+    if (!(0, crypto_js_1.xeddsaVerify)(rootKey, intermediateDetailsBytes, intermediateSignature)) {
         throw new errors_js_1.SessionError('cert-intermediate-signature', 'noise intermediate certificate signature is invalid');
     }
     if (intermediateDetails.issuerSerial !== rootSerial) {
@@ -561,11 +568,11 @@ const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = Math.flo
             actual: intermediateDetails.issuerSerial
         });
     }
-    if (leafDetails.expires <= now) {
-        throw new errors_js_1.SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.expires, now });
+    if (leafDetails.notAfter <= now) {
+        throw new errors_js_1.SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.notAfter, now });
     }
-    if (intermediateDetails.expires <= now) {
-        throw new errors_js_1.SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.expires, now });
+    if (intermediateDetails.notAfter <= now) {
+        throw new errors_js_1.SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.notAfter, now });
     }
     return Buffer.from(leafDetails.key);
 };

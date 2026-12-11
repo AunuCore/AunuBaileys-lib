@@ -17,4 +17,12 @@ export declare const sha256: (data: Uint8Array) => Buffer;
 export declare const hkdfSha256: (ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, length?: number) => Buffer;
 /** The 12-byte GCM IV for a frame counter: zero-filled, counter big-endian in the last 4 bytes. */
 export declare const counterIv: (counter: number) => Buffer;
+/**
+ * Verify an XEdDSA signature: `publicKey` is the 32-byte Curve25519
+ * (Montgomery) public key, `signature` the 64-byte signature whose
+ * top bit carries the Edwards sign bit.
+ */
+export declare const xeddsaVerify: (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array) => boolean;
+/** Produce an XEdDSA signature with an X25519 key pair (offline rig / tests). */
+export declare const xeddsaSign: (pair: KeyPairBytes, message: Uint8Array) => Buffer;
 //# sourceMappingURL=crypto.d.ts.map

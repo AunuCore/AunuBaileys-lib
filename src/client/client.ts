@@ -2070,12 +2070,18 @@ class ClientFacade implements Client, SessionPort {
 				(entry): entry is BinaryNode => typeof entry === 'object' && entry !== null && entry.tag === 'count'
 			)
 			const raw = countNode?.attrs?.value
-			if (typeof raw !== 'string' || raw.length === 0) {
+			// HB-874 addendum 2: strict decimal parse — Number(raw)
+			// fabricated a count from non-decimal wire forms
+			// ('0x1e'/'3e1' both read as 30) and skipped the
+			// replenishment upload. Anything but plain digits
+			// within safe-integer range is unusable: undefined,
+			// and the caller uploads anyway.
+			if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
 				return undefined
 			}
 
 			const parsed = Number(raw)
-			return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined
+			return Number.isSafeInteger(parsed) ? parsed : undefined
 		} catch {
 			return undefined
 		}

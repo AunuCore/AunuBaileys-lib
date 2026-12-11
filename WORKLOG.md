@@ -5577,3 +5577,81 @@ respons 5000 entri berulang sesuai dedup HB-1007 add. 2, asersi
 cap 1024 tetap persis. HB-516 terbukti flake timing beban
 (waitFor timeout di suite penuh, lulus terisolasi 3/3), tidak
 diubah. Build rc 0; empat file terdampak 65/65.
+
+Antrean 3.0.15 tambahan (run-2559): HB-625 addendum 9 (kunci
+whitespace-only save-boundary kedua SignalStore), HB-1015
+addendum 2 (identitas row/dokumen backend dicocokkan, kunci
+duplikat di-dedup), HB-1014 addendum 2 (clearAll assertOpen
+sesudah tiap await + loop delete) difix. Tes
+`test/fix315-h-store.test.mjs` 3/3. Total antrean 3.0.15 = 17
+item, tes fix315 37.
+
+Antrean 3.0.15 tambahan (run-2560): HB-1018 (identitas/id
+whitespace ditolak parseJid + batas terima/receipt), HB-1019
+(timestamp wire dibatasi epoch <= 2100), HB-698 addendum 19
+(mirror commit + emit receipt-failed ter-guard dispose)
+difiks. Tes `test/fix315-i-recv.test.mjs` 6/6. Total antrean
+3.0.15 = 20 item, tes fix315 43.
+
+Antrean 3.0.15 tambahan (run-2561): HB-1018 addendum 1
+(whitespace identitas/id sisi kirim+relay+queue ditolak:
+guard send chatJid/messageId + assertValidGroupMembers,
+keep/sticker key, SendQueue chatId), HB-698 addendum 20
+(mirror commit ter-guard dispose/generasi; persistDelivered
++ delivered.add ter-guard; cek sebelum encryptForGroup
+sesudah distribusi) difix. Tes `test/fix315-j-send.test.mjs`
+4/4. Total antrean 3.0.15 = 22 item, tes fix315 47.
+
+Antrean 3.0.15 tambahan (run-2562): HB-992 addendum 1
+(budget maxAttempts diadili sesudah anti-ban wait → giveUp;
+tes HB-992 lama disesuaikan ke kontrak add. 1), HB-874
+addendum 2 (parse count pre-key ketat ^\d+$ + safe-integer),
+HB-698 addendum 21 (FrameReassembler.dispose melepas partial
+frame + scratch) difix. Tes `test/fix315-k-socket.test.mjs`
+3/3. Total antrean 3.0.15 = 25 item, tes fix315 50.
+
+Antrean 3.0.15 tambahan (run-2563): HB-625 addendum 10
+(reqId berparameter rentang per field + prefix 0x05 public key
+di kedua SignalStore; skipped dedup), HB-636 addendum 16
+(record sesi kosong corrupt-session; decrypt msg tetap
+no-session), HB-905 addendum 1 (peerSessionInfo validasi
+registrationId/baseKey) difix. Fixture lama diselaraskan ke
+kontrak prefix. Tes `test/fix315-l-signal.test.mjs` 3/3.
+Total antrean 3.0.15 = 28 item, tes fix315 53.
+
+Antrean 3.0.15 tambahan (run-2564): HB-851 addendum 3
+(trim-check updateSubject/participantsUpdate/assertInviteCode),
+HB-849 addendum 5 (normalizeGroupId/normalizeId: id ber-@
+wajib tepat satu @ + domain g.us), HB-1018 addendum 2
+(participantIdOf tolak trim-kosong ketiga cabang) difix.
+Tes `test/fix315-m-groups.test.mjs` 3/3. Total antrean
+3.0.15 = 31 item, tes fix315 56.
+
+HB-1020 (CRITICAL, 11 Des 2026): handshake live ditolak server
+(WS close 1006) karena tiga kesalahan transkripsi wire sekaligus:
+field luar HandshakeMessage 1/2/3 → 2/3/4, layout
+CertificateDetails (serial=1, issuerSerial=2, key=3,
+notBefore=4, notAfter=5), dan tanda tangan sertifikat XEdDSA
+atas kunci Curve25519 (bukan Ed25519 murni) — xeddsaVerify/
+xeddsaSign baru di kernel crypto, terverifikasi silang lawan
+engine signal. Fixture rig/tes diselaraskan ke layout wire.
+Tes test/fix315-n-handshake.test.mjs 5/5. Verifikasi live 2x:
+connect resolved, state awaiting-scan (sebelumnya 1006 di
+~2,6 dtk). Antrean 3.0.15.
+
+Antrean 3.0.15 tambahan (run-2565 + run-2566, gerbang terakhir
+sebelum rilis): HB-1021 (trim-kosong ditolak
+isValidMediaDirectPath, auth media_conn, url descriptor
+sticker/sound-sticker; directPath descriptor lewat
+isValidMediaDirectPath), HB-1018 addendum 3 (trim-check jid
+sendSticker/sendSoundSticker), HB-975 addendum 5 (pra-validasi
+applyMigration disamakan syarat store: trim-kosong
+address/serialized/identifier/stateKey/pnJid/lidJid, peer
+identityKey 33B prefix 0x05, sender chainKey 32B,
+signingPublicKey 33B prefix, signingPrivateKey 32B, skipped
+messageKey 32B — penolakan migration/bad-result nol tulis),
+HB-1018 addendum 4 (trim-check me.id/pairingCode creds +
+convert me.id + status-store extract/direct id/author) difix.
+Tes `test/fix315-o-media.test.mjs` 6/6 +
+`test/fix315-p-store.test.mjs` 6/6. Total antrean 3.0.15 =
+36 item (31 + HB-1020 + 4 ini), tes fix315 73.

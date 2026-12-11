@@ -7,7 +7,7 @@
 // the shared handshake cipher key, and one handshake counter — exactly
 // the moving parts the XX pattern defines, nothing more.
 import { SessionError } from '../errors.js';
-import { aesGcmDecrypt, aesGcmEncrypt, counterIv, ed25519Verify, generateX25519KeyPair, hkdfSha256, sha256, x25519SharedSecret } from './crypto.js';
+import { aesGcmDecrypt, aesGcmEncrypt, counterIv, xeddsaVerify, generateX25519KeyPair, hkdfSha256, sha256, x25519SharedSecret } from './crypto.js';
 import { decodeCertChain, decodeCertificateDetails, decodeHandshakeMessage, encodeCertChain, encodeClientFinish, encodeClientHello, encodeClientPayload, encodeServerHello } from './proto.js';
 /** Protocol name of the handshake suite, NUL-padded to the 32-byte hash width. Wire fact. */
 const PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8');
@@ -236,10 +236,17 @@ export class FrameReassembler {
         this.scratchLength = 0;
         this.buffered = 0;
     }
-    /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+    /**
+     * Release the deadline timer this instance owns and drop any
+     * buffered partial frame (HB-698 addendum 21: dispose kept up
+     * to a full frame cap of bytes with no path to release them —
+     * reset() after dispose throws). Idempotent; no timer may
+     * outlive it.
+     */
     dispose() {
         this.disposed = true;
-        this.clearPartialTimer();
+        this.clearBuffer();
+        this.scratch = new Uint8Array(0);
     }
     /**
      * Maintain the reassembly deadline after a push: no buffered bytes
@@ -541,10 +548,10 @@ export const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = M
     if (leafDetails.key.length !== 32 || intermediateDetails.key.length !== 32) {
         throw new SessionError('cert-bad-key', 'certificate details carry a non-32-byte key');
     }
-    if (!ed25519Verify(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
+    if (!xeddsaVerify(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
         throw new SessionError('cert-leaf-signature', 'noise leaf certificate signature is invalid');
     }
-    if (!ed25519Verify(rootKey, intermediateDetailsBytes, intermediateSignature)) {
+    if (!xeddsaVerify(rootKey, intermediateDetailsBytes, intermediateSignature)) {
         throw new SessionError('cert-intermediate-signature', 'noise intermediate certificate signature is invalid');
     }
     if (intermediateDetails.issuerSerial !== rootSerial) {
@@ -553,11 +560,11 @@ export const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = M
             actual: intermediateDetails.issuerSerial
         });
     }
-    if (leafDetails.expires <= now) {
-        throw new SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.expires, now });
+    if (leafDetails.notAfter <= now) {
+        throw new SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.notAfter, now });
     }
-    if (intermediateDetails.expires <= now) {
-        throw new SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.expires, now });
+    if (intermediateDetails.notAfter <= now) {
+        throw new SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.notAfter, now });
     }
     return Buffer.from(leafDetails.key);
 };

@@ -12,7 +12,6 @@ import {
 	PairingMachine,
 	STREAM_HEADER,
 	frameMessage,
-	generateEd25519KeyPair,
 	generateX25519KeyPair,
 	normalizeCredentials,
 	normalizeKeyMaterial
@@ -182,7 +181,7 @@ test('Noise XX handshake + encrypted node echo against the fake server', async (
 test('handshake rejects a chain rooted at an unknown key', async () => {
 	const rig = await startFakeServer()
 	try {
-		const wrongRoot = generateEd25519KeyPair()
+		const wrongRoot = generateX25519KeyPair()
 		await assert.rejects(
 			(async () => {
 				const transport = new WsTransport({ url: rig.url })

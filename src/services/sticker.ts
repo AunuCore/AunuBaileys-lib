@@ -21,7 +21,7 @@
 import { classifyAddress } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
 import type { BuilderSender } from './message-builder.js'
-import type { MediaType } from './media.js'
+import { isValidMediaDirectPath, type MediaType } from './media.js'
 import { buildMessageProto, type ContentInput, type StickerInput } from './message-proto.js'
 import {
 	isWebPBuffer,
@@ -211,7 +211,7 @@ const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
 	const mediaKey = record['mediaKey']
 	const directPath = record['directPath']
 	const mediaKeyTimestamp = record['mediaKeyTimestamp']
-	if (typeof url !== 'string' || url.length === 0) {
+	if (typeof url !== 'string' || url.trim().length === 0) {
 		return invalid('the sticker upload port must answer a descriptor with a non-empty url')
 	}
 
@@ -240,8 +240,10 @@ const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
 	}
 
 	if (directPath !== undefined) {
-		if (typeof directPath !== 'string') {
-			return invalid('the sticker upload port answered a descriptor with a non-string directPath')
+		// HB-1021: the descriptor locator is held to the same rule
+		// the downloader enforces.
+		if (!isValidMediaDirectPath(directPath)) {
+			return invalid('the sticker upload port answered a descriptor with a malformed directPath')
 		}
 
 		descriptor.directPath = directPath
@@ -349,7 +351,7 @@ export const sendSticker = async (
 		return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method')
 	}
 
-	if (typeof jidInput !== 'string' || jidInput.length === 0) {
+	if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
 		return invalid('sendSticker requires the target chat JID as a non-empty string')
 	}
 

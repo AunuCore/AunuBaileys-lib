@@ -49,19 +49,19 @@ const exerciseRoundtrip = async (auth, label) => {
 	await auth.credsStore.savePairingWindow({ attempts: 2, windowStartedAt: 1700000000000 })
 	assert.deepEqual(await auth.credsStore.loadPairingWindow(), { attempts: 2, windowStartedAt: 1700000000000 }, `${label}: pairing window roundtrip`)
 
-	const identity = { publicKey: bytes(0x21, 33), privateKey: bytes(0x22) }
+	const identity = { publicKey: bytes(0x05, 33), privateKey: bytes(0x22) }
 	await auth.signalStore.saveIdentity(identity)
 	assert.deepEqual(await auth.signalStore.loadIdentity(), identity, `${label}: identity roundtrip`)
 
 	await auth.signalStore.saveRegistrationId(4321)
 	assert.equal(await auth.signalStore.loadRegistrationId(), 4321, `${label}: registration id roundtrip`)
 
-	const preKey = { keyId: 3, keyPair: { publicKey: bytes(0x23, 33), privateKey: bytes(0x24) } }
+	const preKey = { keyId: 3, keyPair: { publicKey: bytes(0x05, 33), privateKey: bytes(0x24) } }
 	await auth.signalStore.savePreKey(preKey)
 	assert.deepEqual(await auth.signalStore.loadPreKey(3), preKey, `${label}: pre-key roundtrip`)
 	assert.deepEqual(await auth.signalStore.preKeyIds(), [3], `${label}: pre-key ids`)
 
-	const signed = { keyId: 7, keyPair: { publicKey: bytes(0x25, 33), privateKey: bytes(0x26) }, signature: bytes(0x27, 64) }
+	const signed = { keyId: 7, keyPair: { publicKey: bytes(0x05, 33), privateKey: bytes(0x26) }, signature: bytes(0x27, 64) }
 	await auth.signalStore.saveSignedPreKey(signed)
 	assert.deepEqual(await auth.signalStore.loadSignedPreKey(7), signed, `${label}: signed pre-key roundtrip`)
 	assert.deepEqual(await auth.signalStore.loadSignedPreKey(), signed, `${label}: newest signed pre-key`)
@@ -69,14 +69,14 @@ const exerciseRoundtrip = async (auth, label) => {
 	await auth.signalStore.saveSession('628222.0', 'serialized-session-uji')
 	assert.equal(await auth.signalStore.loadSession('628222.0'), 'serialized-session-uji', `${label}: session roundtrip`)
 
-	await auth.signalStore.savePeerIdentity('628222', bytes(0x28, 33))
-	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), bytes(0x28, 33), `${label}: peer identity roundtrip`)
+	await auth.signalStore.savePeerIdentity('628222', bytes(0x05, 33))
+	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), bytes(0x05, 33), `${label}: peer identity roundtrip`)
 
 	const senderState = {
 		keyId: 5,
 		iteration: 9,
 		chainKey: bytes(0x29),
-		signingPublicKey: bytes(0x2a, 33),
+		signingPublicKey: bytes(0x05, 33),
 		signingPrivateKey: bytes(0x2b),
 		skippedMessageKeys: [{ iteration: 4, messageKey: bytes(0x2c) }],
 		distributionMessage: bytes(0x2d, 16)

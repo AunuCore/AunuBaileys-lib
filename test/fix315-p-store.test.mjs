@@ -1,0 +1,182 @@
+// fix315-p-store.test.mjs — 3.0.15 regression tests (heartbeat
+// run-2566, auth-state/store focus):
+// - HB-975 add. 5: applyMigration pre-validation was looser than
+//   the destination store (length-only / any non-empty bytes), so
+//   whitespace entries and short keys were refused by the store
+//   only AFTER creds/identity/registration had landed, and a
+//   whitespace lidMapping linked outright.
+// - HB-1018 add. 4: whitespace-only me.id/pairingCode crossed the
+//   creds and migration boundaries, and whitespace id/author
+//   crossed the status store.
+// Fully offline: in-memory stores + a temp legacy dir only.
+
+import assert from 'node:assert/strict'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import { MemoryCredsStore, normalizeCredentials, snapshotCredentials } from '../dist/esm/kernel/session/creds.js'
+import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/convert.js'
+import { extractStatusEntry, makeStatusStore } from '../dist/esm/services/status-store.js'
+import { InMemorySignalStore } from '../dist/esm/signal/memory-store.js'
+
+const b32 = (n) => new Uint8Array(32).fill(n)
+const pub33 = () => {
+	const key = new Uint8Array(33).fill(7)
+	key[0] = 0x05
+	return key
+}
+const pair = () => ({ publicKey: b32(1), privateKey: b32(2) })
+const rawPair = () => ({ public: b32(1), private: b32(2) })
+const baseCreds = () => ({ identityKey: pair(), noiseKey: pair(), registrationId: 1234 })
+const baseResult = () => ({
+	creds: baseCreds(),
+	preKeys: [],
+	sessions: [],
+	peerIdentities: [],
+	senderKeys: [],
+	appStateSyncKeys: [],
+	appStateSyncVersions: [],
+	lidMappings: [],
+	report: []
+})
+const hasCode = (code) => (err) => err?.code === code
+const senderState = (overrides = {}) => ({
+	keyId: 1,
+	iteration: 0,
+	chainKey: b32(3),
+	signingPublicKey: pub33(),
+	skippedMessageKeys: [],
+	...overrides
+})
+
+const applyExpectingRefusal = async (mutate, withMap = false) => {
+	const credsStore = new MemoryCredsStore()
+	const signalStore = new InMemorySignalStore()
+	const links = []
+	const result = baseResult()
+	mutate(result)
+	const targets = { credsStore, signalStore, ...(withMap ? { identityMap: { link: (a, b) => links.push([a, b]) } } : {}) }
+	await assert.rejects(applyMigration(result, targets), hasCode('migration/bad-result'))
+	assert.equal(await credsStore.load(), undefined, 'no creds landed')
+	assert.equal(await signalStore.loadRegistrationId(), undefined, 'no registration landed')
+	assert.equal(await signalStore.loadIdentity(), undefined, 'no identity landed')
+	assert.deepEqual(links, [])
+}
+
+test('HB-975 add. 5: whitespace session/peer/sender entries refuse before any write', async () => {
+	await applyExpectingRefusal((r) => {
+		r.sessions = [{ address: ' ', serialized: '{"x":1}' }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.sessions = [{ address: '62812.1', serialized: '  \n' }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.peerIdentities = [{ identifier: ' ', identityKey: pub33() }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.senderKeys = [{ stateKey: ' ', state: senderState() }]
+	})
+	await applyExpectingRefusal(
+		(r) => {
+			r.lidMappings = [{ pnJid: ' ', lidJid: ' ' }]
+		},
+		true
+	)
+})
+
+test('HB-975 add. 5: short sender/peer key material refuses before any write', async () => {
+	await applyExpectingRefusal((r) => {
+		r.peerIdentities = [{ identifier: '62812.1', identityKey: new Uint8Array([5]) }]
+	})
+	await applyExpectingRefusal((r) => {
+		const badPrefix = pub33()
+		badPrefix[0] = 0x04
+		r.peerIdentities = [{ identifier: '62812.1', identityKey: badPrefix }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.senderKeys = [{ stateKey: 'g:62812.1', state: senderState({ chainKey: new Uint8Array([1]) }) }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.senderKeys = [{ stateKey: 'g:62812.1', state: senderState({ signingPublicKey: b32(9) }) }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.senderKeys = [{ stateKey: 'g:62812.1', state: senderState({ signingPrivateKey: new Uint8Array([1]) }) }]
+	})
+	await applyExpectingRefusal((r) => {
+		r.senderKeys = [
+			{
+				stateKey: 'g:62812.1',
+				state: senderState({ skippedMessageKeys: [{ iteration: 0, messageKey: new Uint8Array([1]) }] })
+			}
+		]
+	})
+})
+
+test('HB-975 add. 5: a normal migration still applies in full', async () => {
+	const credsStore = new MemoryCredsStore()
+	const signalStore = new InMemorySignalStore()
+	const result = baseResult()
+	result.sessions = [{ address: '62812.1', serialized: '{"x":1}' }]
+	result.peerIdentities = [{ identifier: '62812.1', identityKey: pub33() }]
+	result.senderKeys = [{ stateKey: 'g:62812.1', state: senderState({ signingPrivateKey: b32(8) }) }]
+	const summary = await applyMigration(result, { credsStore, signalStore })
+	assert.equal(summary.sessions, 1)
+	assert.equal(summary.peerIdentities, 1)
+	assert.equal(summary.senderKeys, 1)
+	assert.equal(await signalStore.loadRegistrationId(), 1234)
+})
+
+test('HB-1018 add. 4: whitespace me.id/pairingCode refuse at normalize and snapshot', () => {
+	for (const extra of [{ me: { id: '  \n' } }, { me: { id: ' @s.whatsapp.net' } }, { pairingCode: '   ' }]) {
+		assert.throws(
+			() => normalizeCredentials({ identityKey: rawPair(), noiseKey: rawPair(), registrationId: 1, ...extra }),
+			hasCode('session/bad-credentials')
+		)
+	}
+	for (const extra of [{ me: { id: ' ' } }, { pairingCode: ' \t' }]) {
+		assert.throws(() => snapshotCredentials({ ...baseCreds(), ...extra }), hasCode('session/bad-credentials'))
+	}
+	const ok = normalizeCredentials({
+		identityKey: rawPair(),
+		noiseKey: rawPair(),
+		registrationId: 1,
+		me: { id: '62812@s.whatsapp.net' },
+		pairingCode: 'ABCD1234'
+	})
+	assert.equal(ok.me.id, '62812@s.whatsapp.net')
+	assert.equal(ok.pairingCode, 'ABCD1234')
+})
+
+test('HB-1018 add. 4: whitespace status id/author never store or extract', () => {
+	const store = makeStatusStore()
+	assert.throws(
+		() => store.saveStatus({ id: ' ', author: ' ', timestamp: 1, content: { conversation: 'x' } }),
+		hasCode('runtime/status-invalid-entry')
+	)
+	assert.equal(store.size, 0)
+	assert.equal(
+		extractStatusEntry({ chatId: 'status@broadcast', id: ' ', from: ' ', timestamp: 1, content: { conversation: 'x' } }),
+		undefined
+	)
+	const saved = store.saveStatus({ id: 'abc', author: '62812@s.whatsapp.net', timestamp: 2, content: { conversation: 'x' } })
+	assert.equal(saved.id, 'abc')
+	assert.equal(store.size, 1)
+})
+
+test('HB-1018 add. 4: legacy conversion refuses a whitespace me.id', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'fix315-p-'))
+	const b64 = (n) => Buffer.from(b32(n)).toString('base64')
+	await writeFile(
+		join(dir, 'creds.json'),
+		JSON.stringify({
+			registered: true,
+			registrationId: 42,
+			signedIdentityKey: { public: b64(1), private: b64(2) },
+			noiseKey: { public: b64(3), private: b64(4) },
+			me: { id: ' @s.whatsapp.net' }
+		})
+	)
+	await assert.rejects(convertLegacyAuthState(dir), hasCode('migration/bad-creds'))
+})

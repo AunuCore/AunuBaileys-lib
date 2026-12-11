@@ -115,15 +115,16 @@ test('fix: decodeClientPayload rejects a username varint too large to represent 
 })
 
 test('fix: proto decoders still accept values at the exact-representation boundary', () => {
+	// HB-1020 wire layout: serial = 1, issuerSerial = 2, key = 3,
+	// notBefore = 4, notAfter = 5.
 	const bytes = new ProtoWriter()
 		.varintField(1, 7n)
-		.stringField(2, 'issuer')
-		.varintField(3, 9007199254740991n)
-		.stringField(4, 'subject')
-		.bytesField(5, new Uint8Array(32))
+		.varintField(2, 0n)
+		.bytesField(3, new Uint8Array(32))
+		.varintField(5, 9007199254740991n)
 		.finish()
 	const details = decodeCertificateDetails(bytes)
-	assert.equal(details.expires, 9007199254740991)
+	assert.equal(details.notAfter, 9007199254740991)
 	assert.equal(decodeClientPayload(new ProtoWriter().varintField(1, 12345n).finish()).username, 12345)
 })
 

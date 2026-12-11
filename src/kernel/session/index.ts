@@ -46,6 +46,8 @@ export {
 	hkdfSha256,
 	sha256,
 	x25519SharedSecret,
+	xeddsaSign,
+	xeddsaVerify,
 	type KeyPairBytes
 } from './crypto.js'
 export {

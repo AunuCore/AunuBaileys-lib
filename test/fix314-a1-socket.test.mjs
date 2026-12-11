@@ -44,11 +44,10 @@ import {
 	FrameReassembler,
 	NoiseResponder,
 	STREAM_HEADER,
-	ed25519Sign,
+	xeddsaSign,
 	encodeCertificateDetails,
 	frameMessage,
-	generateEd25519KeyPair,
-	generateX25519KeyPair
+	generateX25519KeyPair,
 } from '../dist/esm/kernel/session/index.js'
 import { ReconnectTimer, WsTransport, backoffDelay } from '../dist/esm/kernel/transport/index.js'
 import { createReconnectManager } from '../dist/esm/services/reconnect-manager.js'
@@ -176,19 +175,22 @@ test('HB-992: repeated 503 closes enter waiting, then resume automatically', asy
 })
 
 test('HB-992: the cooldown wait consumes no attempt budget', async () => {
-	const { manager, giveUps, built } = scriptedManager([fail({ code: 503, unexpected: true })], {
+	// HB-992 addendum 1 supersedes the original expectation here:
+	// waiting itself still consumes no budget, but the budget is
+	// judged after the wait — attempts may not run past
+	// maxAttempts on cooldown cycles (that was the addendum bug:
+	// retry forever, onGiveUp never fired).
+	const { manager, giveUps } = scriptedManager([fail({ code: 503, unexpected: true })], {
 		maxAttempts: 3,
 		antiBan: { threshold: 2, cooldownMs: 5000, windowMs: 60_000 },
 		now: () => 2_000_000
 	})
-	// start() settles on the first successful connect, which this
-	// all-failing script never reaches; do not await it up front.
-	const started = manager.start()
-	await waitFor(() => built() >= 5)
+	await manager.start()
+	await waitFor(() => giveUps.length >= 1)
+	assert.deepEqual(giveUps, [503])
+	assert.equal(manager.attempts, 3)
+	assert.equal(manager.running, false)
 	await manager.dispose()
-	await started
-	assert.deepEqual(giveUps, [])
-	assert.ok(manager.attempts > 3)
 })
 
 test('HB-992: dispose cuts the cooldown wait and clears the waiting state', async () => {
@@ -445,26 +447,22 @@ test('HB-1009: onClose handler reconnect is not stamped closed by close() contin
 const FAR_FUTURE = 4_102_444_800
 
 const makeClientRig = () => {
-	const rootPair = generateEd25519KeyPair()
+	const rootPair = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
-	const intermediatePair = generateEd25519KeyPair()
+	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
 		serial: 1,
-		issuer: 'rig-root',
-		expires: FAR_FUTURE,
-		subject: 'rig-intermediate',
+		notAfter: FAR_FUTURE,
 		key: intermediatePair.publicKey,
 		issuerSerial: 0
 	})
-	const intermediate = { details: intermediateDetails, signature: ed25519Sign(rootPair, intermediateDetails) }
+	const intermediate = { details: intermediateDetails, signature: xeddsaSign(rootPair, intermediateDetails) }
 	const leafDetails = encodeCertificateDetails({
 		serial: 2,
-		issuer: 'rig-intermediate',
-		expires: FAR_FUTURE,
-		subject: 'rig-server',
+		notAfter: FAR_FUTURE,
 		key: serverIdentity.publicKey
 	})
-	const leaf = { details: leafDetails, signature: ed25519Sign(intermediatePair, leafDetails) }
+	const leaf = { details: leafDetails, signature: xeddsaSign(intermediatePair, leafDetails) }
 	return { rootPair, serverIdentity, certChain: { leaf, intermediate } }
 }
 

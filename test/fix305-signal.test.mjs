@@ -111,7 +111,7 @@ test('HB-625 add.4: InMemorySignalStore.saveSenderKeyState rejects a non-string 
 		keyId: 1,
 		iteration: 0,
 		chainKey: new Uint8Array(32).fill(3),
-		signingPublicKey: new Uint8Array(33).fill(4),
+		signingPublicKey: new Uint8Array(33).fill(5),
 		skippedMessageKeys: []
 	}
 	await assert.rejects(() => store.saveSenderKeyState('', state), hasCode('signal/invalid-record'))

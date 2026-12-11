@@ -93,7 +93,8 @@ export const normalizeCredentials = (raw) => {
     if (meRaw) {
         const meId = meRaw.id;
         const meName = meRaw.name;
-        if (typeof meId !== 'string' || meId.length === 0) {
+        // HB-1018 addendum 4: whitespace is not an identity.
+        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         if (meName !== undefined && typeof meName !== 'string') {
@@ -118,7 +119,7 @@ export const normalizeCredentials = (raw) => {
         creds.accountDetails = Buffer.from(accountDetailsRaw);
     }
     if (pairingCodeRaw !== undefined) {
-        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.length === 0) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /\s/.test(pairingCodeRaw)) {
             throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
         creds.pairingCode = pairingCodeRaw;
@@ -210,7 +211,8 @@ export const snapshotCredentials = (creds) => {
         }
         const meId = meRaw.id;
         const meName = meRaw.name;
-        if (typeof meId !== 'string' || meId.length === 0) {
+        // HB-1018 addendum 4: whitespace is not an identity.
+        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         if (meName !== undefined && typeof meName !== 'string') {
@@ -225,7 +227,7 @@ export const snapshotCredentials = (creds) => {
         copy.accountDetails = Buffer.from(accountDetailsRaw);
     }
     if (pairingCodeRaw !== undefined) {
-        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.length === 0) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /\s/.test(pairingCodeRaw)) {
             throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
         copy.pairingCode = pairingCodeRaw;

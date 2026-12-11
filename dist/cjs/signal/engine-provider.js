@@ -782,6 +782,14 @@ const assertSessionRecordShape = (record, id) => {
         return value;
     };
     const sessions = rec(record.sessions, 'session map is missing');
+    // HB-636 addendum 16: an empty session map slipped past this
+    // guard (the entry loop never runs) and encrypt then failed
+    // with the generic encrypt-failed, indistinguishable from
+    // having no session at all. A stored record holding no
+    // sessions is corrupt, like every other shape refused here.
+    if (Object.keys(sessions).length === 0) {
+        fail('session map is empty');
+    }
     for (const [mapKey, entryRaw] of Object.entries(sessions)) {
         const entry = rec(entryRaw, 'a session entry is not an object');
         if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, MAX_REGISTRATION_ID)) {
@@ -3049,8 +3057,16 @@ class EngineSignalProvider {
                 if (!isRecord(session)) {
                     continue;
                 }
+                // HB-905 addendum 1: the shape-surprise contract
+                // covers ranges too — a registrationId past the
+                // 14-bit domain, or a map key that is not a
+                // base64 33-byte prefixed public key, is not a
+                // session this introspection can speak for.
                 const registrationId = session['registrationId'];
-                if (typeof registrationId !== 'number' || !Number.isInteger(registrationId) || registrationId < 0) {
+                if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
+                    continue;
+                }
+                if (!BASE64_PATTERN.test(baseKey) || !isPublicKey(new Uint8Array(Buffer.from(baseKey, 'base64')))) {
                     continue;
                 }
                 const indexInfo = isRecord(session['indexInfo']) ? session['indexInfo'] : undefined;
@@ -3436,6 +3452,18 @@ class EngineSignalProvider {
             }
             const sessions = isRecord(parsedRecord) && isRecord(parsedRecord['_sessions']) ? parsedRecord['_sessions'] : undefined;
             if (sessions !== undefined) {
+                // HB-636 addendum 16 / HB-609 addendum 33: an
+                // empty session map is corrupt-session on the
+                // encrypt load path, but a ratchet message
+                // against it keeps the load-phase no-session
+                // classification (bundled retry, no strike) —
+                // decided here, before the engine load refuses
+                // the record.
+                if (kind === 'msg' && Object.keys(sessions).length === 0) {
+                    throw new errors_js_1.SignalError('no-session', 'decryptFromPeer: the stored session record holds no sessions', {
+                        peerId
+                    });
+                }
                 if (kind === 'pkmsg' && pkBaseKey !== undefined) {
                     // Addendum 25: the engine's session lookup throws
                     // 'Tried to lookup a session using our basekey'

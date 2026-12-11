@@ -24,6 +24,7 @@
 import { createHash } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
+import { isValidMediaDirectPath } from './media.js';
 import { buildMessageProto } from './message-proto.js';
 import { buildExifChunkData, isWebPBuffer, writeWebpExif } from './sticker-exif.js';
 const fail = (code, message, context) => {
@@ -136,7 +137,7 @@ const validateUploadedMedia = (raw, what) => {
     const mediaKey = record['mediaKey'];
     const directPath = record['directPath'];
     const mediaKeyTimestamp = record['mediaKeyTimestamp'];
-    if (typeof url !== 'string' || url.length === 0) {
+    if (typeof url !== 'string' || url.trim().length === 0) {
         return invalid(`the sound sticker upload port must answer a ${what} descriptor with a non-empty url`);
     }
     if (!(fileSha256 instanceof Uint8Array)) {
@@ -159,8 +160,9 @@ const validateUploadedMedia = (raw, what) => {
         descriptor.mediaKey = new Uint8Array(mediaKey);
     }
     if (directPath !== undefined) {
-        if (typeof directPath !== 'string') {
-            return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-string directPath`);
+        // HB-1021: same locator rule as the downloader.
+        if (!isValidMediaDirectPath(directPath)) {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor with a malformed directPath`);
         }
         descriptor.directPath = directPath;
     }
@@ -276,7 +278,7 @@ export const sendSoundSticker = async (sender, jidInput, stickerInput, audioInpu
     if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
         return fail('sound-sticker-no-sender', 'sendSoundSticker requires a sender port with a send() method');
     }
-    if (typeof jidInput !== 'string' || jidInput.length === 0) {
+    if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
         return invalid('sendSoundSticker requires the target chat JID as a non-empty string');
     }
     // Channel parity (D-1768-A): a newsletter target uploads both

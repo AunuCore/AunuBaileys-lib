@@ -234,6 +234,11 @@ const SEND_BACKOFF_CAP_MS = 30_000;
 const LOCK_DEFAULT_TIMEOUT_MS = 30_000;
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
+// HB-1019: wire timestamps are epoch seconds; anything past
+// 2100-01-01 is not a message time. Without an upper bound a
+// finite-but-huge `t` (1e308) overflowed to Infinity when scaled
+// to milliseconds and was stored/emitted as-is.
+const MAX_WIRE_TIMESTAMP_SECONDS = 4_102_444_800;
 /** Consecutive decrypt failures from one peer that trigger the session-recovery escalation event (O-1470-A). */
 const DECRYPT_FAILURE_ESCALATION_THRESHOLD = 3;
 /**
@@ -753,7 +758,10 @@ const assertValidGroupMembers = (members) => {
         });
     }
     for (const member of members) {
-        if (typeof member !== 'string' || member.length === 0) {
+        // HB-1018 addendum 1: a whitespace-bearing member is no
+        // address either — the length-only guard distributed the
+        // sender key to a ghost peer named ' '.
+        if (typeof member !== 'string' || member.length === 0 || /\s/.test(member)) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send option groupMembers must contain only non-empty string JIDs', {
                 memberType: typeof member
             });
@@ -1682,7 +1690,11 @@ class MessagesService {
         if (opts === null || typeof opts !== 'object') {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send options must be an object when supplied');
         }
-        if (typeof chatJid !== 'string' || chatJid.length === 0) {
+        // HB-1018 addendum 1: whitespace anywhere in the target
+        // is no address — the length-only guard framed, encrypted
+        // for and committed a ghost peer (' @s.whatsapp.net', ' '),
+        // the send-side mirror of the receive-path rejection.
+        if (typeof chatJid !== 'string' || chatJid.length === 0 || /\s/.test(chatJid)) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send requires a non-empty chat JID');
         }
         // Snapshot the caller's opts and content exactly once, at
@@ -1797,7 +1809,10 @@ class MessagesService {
         // with NO id while the record sat under a numeric store key
         // no string lookup could ever find. Both are false successes;
         // refuse them here, mirroring the chatJid check above.
-        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0)) {
+        // HB-1018 addendum 1: a whitespace-bearing id is refused
+        // the same way — it framed and committed verbatim under a
+        // store key no receipt could ever name.
+        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0 || /\s/.test(opts.messageId))) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send option messageId must be a non-empty string when supplied', {
                 messageIdType: typeof opts.messageId
             });
@@ -2274,13 +2289,20 @@ class MessagesService {
                 typeof result.then === 'function') {
                 ;
                 result.then(() => onConfirmed?.(), (err) => {
-                    this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                    // HB-698 addendum 19: the port promise can
+                    // reject after dispose() — a dead service
+                    // announces nothing on the shared bus.
+                    if (!this.disposed) {
+                        this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                    }
                 });
                 return;
             }
         }
         catch (err) {
-            this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+            if (!this.disposed) {
+                this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+            }
             return;
         }
         onConfirmed?.();
@@ -2569,6 +2591,17 @@ class MessagesService {
             // delivery record, so members already supplied are skipped
             // and members that failed are retried instead of assumed.
             await this.ensureGroupDistribution(target, opts, lockGenerations);
+            // HB-698 addendum 20: disposal (or a dispose+restart)
+            // landing during the distribution must stop the send
+            // BEFORE the group encryption runs for a dead or stale
+            // generation — the post-encrypt check below refused
+            // the frame, but the stale encryptForGroup had already
+            // executed against the new generation's session state.
+            if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during send', {
+                    chatId: chatJid
+                });
+            }
             ciphertext = validatedGroupCiphertext(await this.signal.encryptForGroup(target, built.protoBytes));
             encType = 'skmsg';
         }
@@ -2817,7 +2850,13 @@ class MessagesService {
         // form. Best-effort: the primary commit above stands
         // either way.
         const bareTarget = deviceStrippedJid(target);
-        if (bareTarget !== undefined) {
+        // HB-698 addendum 20: the mirror is a commit like the
+        // primary — disposal landing during the primary upsert
+        // must not let a dead (or restarted) service write the
+        // bare-form record afterwards. The frame already left
+        // and the primary record stands, so the send still
+        // resolves; only the mirror write is skipped.
+        if (bareTarget !== undefined && !this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
             try {
                 await this.storeUpsert(bareTarget, stored);
             }
@@ -3011,6 +3050,14 @@ class MessagesService {
         // false when a newer chain's record stands and this
         // send's deliveries must not be recorded against it.
         const persistDelivered = () => {
+            // HB-698 addendum 20: a distribution that finished in
+            // a dead or stale generation records nothing — the
+            // persisted record made the NEXT generation skip
+            // distribution to members this generation never
+            // supplied under its own session state.
+            if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                return false;
+            }
             const current = this.distributionDelivered.get(groupId);
             if (current !== undefined && current !== record) {
                 if (current.keyId === keyId) {
@@ -3083,7 +3130,12 @@ class MessagesService {
                     continue;
                 }
                 distributionSucceeded += 1;
-                delivered.add(this.canonicalPeerId(member));
+                // HB-698 addendum 20: `delivered` may alias the
+                // live record's member set, so the add itself is
+                // generation-guarded, not only the persist.
+                if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+                    delivered.add(this.canonicalPeerId(member));
+                }
                 persistDelivered();
             }
         }
@@ -3412,7 +3464,10 @@ class MessagesService {
         const handlerGeneration = this.generation;
         const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
         const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
-        if (chatId.length === 0 || id.length === 0) {
+        // HB-1018: a whitespace-only from/id is no address at all —
+        // length-only guards committed, decrypted and receipted a
+        // ghost peer named ' '.
+        if (chatId.trim().length === 0 || id.trim().length === 0 || /\s/.test(chatId) || /\s/.test(id)) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-address' });
             return;
         }
@@ -3435,8 +3490,8 @@ class MessagesService {
             // to a channel (no receipt shape is recorded for channels).
             const plainChild = (Array.isArray(node.content) ? node.content : []).find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array);
             if (plainChild !== undefined) {
-                const sender = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].length > 0 ? node.attrs['participant'] : chatId;
-                const messageId = typeof node.attrs?.['server_id'] === 'string' && node.attrs['server_id'].length > 0 ? node.attrs['server_id'] : id;
+                const sender = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0 && !/\s/.test(node.attrs['participant']) ? node.attrs['participant'] : chatId;
+                const messageId = typeof node.attrs?.['server_id'] === 'string' && node.attrs['server_id'].trim().length > 0 ? node.attrs['server_id'] : id;
                 const dedupKeys = this.dedupKeysFor(chatId, sender, sender, messageId);
                 if (dedupKeys.some((key) => this.dedupHas(key))) {
                     return;
@@ -3490,7 +3545,7 @@ class MessagesService {
                     from: sender,
                     fromMe: false,
                     content: parsed.content,
-                    timestamp: Number.isFinite(tAttr) && tAttr > 0 ? Math.trunc(tAttr) * 1000 : this.safeNow(),
+                    timestamp: Number.isFinite(tAttr) && tAttr > 0 && tAttr <= MAX_WIRE_TIMESTAMP_SECONDS ? Math.trunc(tAttr) * 1000 : this.safeNow(),
                     ...(parsed.secureMetaServiceLabel ? { secureMetaServiceLabel: true } : {}),
                     ...this.stanzaUsernames(node, true, false)
                 };
@@ -3541,7 +3596,7 @@ class MessagesService {
         const isBroadcast = chatKind === 'broadcast';
         const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
         const sender = isGroup || isBroadcast ? (participant ?? '') : chatId;
-        if (sender.length === 0) {
+        if (sender.trim().length === 0 || /\s/.test(sender)) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
             return;
         }
@@ -4266,7 +4321,10 @@ class MessagesService {
         // dedup consult above — can compute. Same record, shared
         // not copied; best-effort like the send path's.
         const bareCommitChat = deviceStrippedJid(commitChatId);
-        if (bareCommitChat !== undefined) {
+        // HB-698 addendum 19: disposal during the primary commit
+        // await must not let the mirror write land from a dead
+        // service; the primary commit stands on its own.
+        if (bareCommitChat !== undefined && !this.disposed) {
             try {
                 await this.storeUpsert(bareCommitChat, stored);
             }
@@ -4349,17 +4407,17 @@ class MessagesService {
         }
         const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
         const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
-        if (chatId.length === 0 || id.length === 0) {
+        if (chatId.trim().length === 0 || id.trim().length === 0 || /\s/.test(chatId) || /\s/.test(id)) {
             return;
         }
         const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
         const key = { chatId, id };
-        if (participant !== undefined && participant.length > 0) {
+        if (participant !== undefined && participant.trim().length > 0 && !/\s/.test(participant)) {
             key.participant = participant;
         }
         const payload = { key };
         const rawTimestamp = typeof node.attrs?.['t'] === 'string' ? Number(node.attrs['t']) : Number.NaN;
-        if (Number.isFinite(rawTimestamp) && rawTimestamp > 0) {
+        if (Number.isFinite(rawTimestamp) && rawTimestamp > 0 && rawTimestamp <= MAX_WIRE_TIMESTAMP_SECONDS) {
             payload.timestamp = Math.trunc(rawTimestamp);
         }
         const pushName = typeof node.attrs?.['pushName'] === 'string' ? node.attrs['pushName'] : undefined;
@@ -4703,7 +4761,7 @@ class MessagesService {
         }
         const attr = (name) => {
             const value = node.attrs?.[name];
-            return typeof value === 'string' && value.length > 0 ? value : undefined;
+            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
         };
         const messageIdCandidates = [attr('botEditTargetId'), attr('stanzaId'), attr('metaTargetId'), id].filter((candidate) => candidate !== undefined);
         const targetJidCandidates = [];
@@ -5209,7 +5267,7 @@ class MessagesService {
     emitReceiptUpdate(node) {
         const attr = (name) => {
             const value = node.attrs?.[name];
-            return typeof value === 'string' && value.length > 0 ? value : undefined;
+            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
         };
         const chatId = attr('from') ?? attr('to');
         if (chatId === undefined) {
@@ -5232,7 +5290,7 @@ class MessagesService {
             for (const entry of nodeChildrenOf(participantsNode)) {
                 const entryAttr = (name) => {
                     const value = entry.attrs?.[name];
-                    return typeof value === 'string' && value.length > 0 ? value : undefined;
+                    return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
                 };
                 const entryMessageId = entryAttr('message_id');
                 const entryParticipant = entryAttr('key');
@@ -5280,7 +5338,7 @@ class MessagesService {
     emitMediaRetryUpdate(node) {
         const attr = (name) => {
             const value = node.attrs?.[name];
-            return typeof value === 'string' && value.length > 0 ? value : undefined;
+            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
         };
         const messageId = attr('id');
         const chatId = attr('from') ?? attr('to');
@@ -5296,7 +5354,7 @@ class MessagesService {
         if (rmr !== undefined) {
             const rmrAttrs = rmr.attrs ?? {};
             for (const [key, value] of Object.entries(rmrAttrs)) {
-                if (typeof value === 'string' && value.length > 0 && !(key in update)) {
+                if (typeof value === 'string' && value.trim().length > 0 && !(key in update)) {
                     update[key] = value;
                 }
             }
@@ -5317,9 +5375,9 @@ class MessagesService {
      * overflow chain.
      */
     retryChainKeyOf(node) {
-        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].length > 0 ? node.attrs['from'] : undefined;
-        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].length > 0 ? node.attrs['to'] : undefined;
-        const participant = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].length > 0 ? node.attrs['participant'] : undefined;
+        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].trim().length > 0 && !/\s/.test(node.attrs['from']) ? node.attrs['from'] : undefined;
+        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].trim().length > 0 && !/\s/.test(node.attrs['to']) ? node.attrs['to'] : undefined;
+        const participant = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0 && !/\s/.test(node.attrs['participant']) ? node.attrs['participant'] : undefined;
         const groupJid = [toAttr, fromAttr].find((jid) => jid !== undefined && (0, identity_js_1.classifyAddress)(jid) === 'group');
         if (groupJid !== undefined) {
             // The member keys the chain (HB-885 addendum 3): on the
@@ -5429,8 +5487,8 @@ class MessagesService {
             this.emitReceiptUpdate(node);
             return;
         }
-        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].length > 0 ? node.attrs['to'] : undefined;
-        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].length > 0 ? node.attrs['from'] : undefined;
+        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].trim().length > 0 && !/\s/.test(node.attrs['to']) ? node.attrs['to'] : undefined;
+        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].trim().length > 0 && !/\s/.test(node.attrs['from']) ? node.attrs['from'] : undefined;
         // Group form (HB-548): the group may sit in EITHER attribute —
         // the direct form addresses the receipt to the group, the
         // server-routed form addresses it to our own JID with the
@@ -5450,7 +5508,7 @@ class MessagesService {
         // a request arriving under the peer's other address form would
         // otherwise miss the store and be answered not-in-store.
         const peerChat = fromAttr === undefined ? undefined : this.canonicalJid(fromAttr);
-        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].length > 0 ? node.attrs['id'] : undefined;
+        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].trim().length > 0 && !/\s/.test(node.attrs['id']) ? node.attrs['id'] : undefined;
         if (peerChat === undefined || messageId === undefined) {
             return;
         }
@@ -6183,12 +6241,12 @@ class MessagesService {
         // the empty-requester return below — a silent drop with no
         // frame and no event, against the HB-811 observable-drop
         // doctrine. Only a non-empty participant names the member.
-        const requester = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].length > 0
+        const requester = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0
             ? node.attrs['participant']
             : typeof node.attrs?.['from'] === 'string'
                 ? node.attrs['from']
                 : '';
-        if (requester.length === 0) {
+        if (requester.trim().length === 0 || /\s/.test(requester)) {
             return;
         }
         // A group retry receipt naming OURSELVES as the requester

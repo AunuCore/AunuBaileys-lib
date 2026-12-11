@@ -612,20 +612,20 @@ test('HB-759 site 2: an InMemorySignalStore onEvict hook that saves the evicted 
 	// guard (HB-625 addendum 7) rejects the raw 32-byte form.
 	const makeRecord = (keyId) => ({
 		keyId,
-		keyPair: { publicKey: new Uint8Array(33).fill(1), privateKey: new Uint8Array(32).fill(2) },
+		keyPair: { publicKey: new Uint8Array(33).fill(5), privateKey: new Uint8Array(32).fill(2) },
 		signature: new Uint8Array(64).fill(3)
 	})
 
-	for (let keyId = 0; keyId < 1000; keyId += 1) {
+	for (let keyId = 1; keyId <= 1000; keyId += 1) {
 		const record = makeRecord(keyId)
 		records.set(keyId, record)
 		await store.saveSignedPreKey(record)
 	}
 
 	assert.equal(hookCalls, 0, 'no eviction while the store is at (not over) its cap')
-	await store.saveSignedPreKey(makeRecord(1000))
+	await store.saveSignedPreKey(makeRecord(1001))
 	assert.equal(hookCalls, 1, 'exactly one notification for the triggering save — no cascade')
-	assert.ok(await store.loadSignedPreKey(1000), 'the just-inserted entry survives')
+	assert.ok(await store.loadSignedPreKey(1001), 'the just-inserted entry survives')
 	assert.equal(store.evictionCounts().signedPreKey, 2, 'the re-entrant eviction is counted but not notified')
 })
 

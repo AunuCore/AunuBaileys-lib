@@ -361,6 +361,17 @@ class ReconnectManagerImpl {
                         if (!waited) {
                             return;
                         }
+                        // HB-992 addendum 1: the anti-ban wait must
+                        // not bypass the attempt budget — when the
+                        // dangerous-close threshold is reached exactly
+                        // as the budget runs out, cooldown+continue
+                        // cycles forever and onGiveUp never fires.
+                        // The budget is judged here, after the wait,
+                        // exactly as backoffOrGiveUp judges it.
+                        if (this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
+                            this.giveUp(info.code);
+                            return;
+                        }
                         continue;
                     }
                 }

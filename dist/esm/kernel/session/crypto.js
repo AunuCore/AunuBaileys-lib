@@ -154,4 +154,161 @@ export const counterIv = (counter) => {
     iv.writeUInt32BE(counter, 8);
     return iv;
 };
+// ---- XEdDSA (HB-1020) -------------------------------------------------------
+//
+// The server certificate chain is signed with XEdDSA over Curve25519
+// keys, not plain Ed25519: the pinned root and the intermediate key
+// are Montgomery u-coordinates and each signature carries the sign
+// bit of the Edwards public key in its top bit. Verifying them as
+// Ed25519 rejected every live chain. Verification converts the
+// u-coordinate to the Edwards y-coordinate and delegates the
+// equation to node:crypto; signing (needed by the offline rig, which
+// must issue chains the real verifier accepts) runs the Edwards
+// scalar multiplication directly.
+const ED_P = 2n ** 255n - 19n;
+const ED_L = 2n ** 252n + 27742317777372353535851937790883648493n;
+const ED_D = (-121665n * modInv(121666n, ED_P)) % ED_P;
+function modInv(value, modulus) {
+    let result = 1n;
+    let base = ((value % modulus) + modulus) % modulus;
+    let exponent = modulus - 2n;
+    while (exponent > 0n) {
+        if (exponent & 1n) {
+            result = (result * base) % modulus;
+        }
+        base = (base * base) % modulus;
+        exponent >>= 1n;
+    }
+    return result;
+}
+const modP = (value) => ((value % ED_P) + ED_P) % ED_P;
+const bytesToBigIntLE = (bytes) => {
+    let value = 0n;
+    for (let index = bytes.length - 1; index >= 0; index -= 1) {
+        value = (value << 8n) | BigInt(bytes[index]);
+    }
+    return value;
+};
+const bigIntToBytesLE = (value, length) => {
+    const out = Buffer.alloc(length);
+    let remaining = value;
+    for (let index = 0; index < length; index += 1) {
+        out[index] = Number(remaining & 0xffn);
+        remaining >>= 8n;
+    }
+    return out;
+};
+const edwardsBase = () => {
+    const y = modP(4n * modInv(5n, ED_P));
+    const xSquared = modP((y * y - 1n) * modInv(modP(ED_D * y * y + 1n), ED_P));
+    let x = modPow(xSquared, (ED_P + 3n) / 8n);
+    if (modP(x * x - xSquared) !== 0n) {
+        x = modP(x * modPow(2n, (ED_P - 1n) / 4n));
+    }
+    if (x & 1n) {
+        x = ED_P - x;
+    }
+    return { x, y, z: 1n, t: modP(x * y) };
+};
+function modPow(base, exponent) {
+    let result = 1n;
+    let factor = modP(base);
+    let remaining = exponent;
+    while (remaining > 0n) {
+        if (remaining & 1n) {
+            result = modP(result * factor);
+        }
+        factor = modP(factor * factor);
+        remaining >>= 1n;
+    }
+    return result;
+}
+const edwardsAdd = (first, second) => {
+    const a = modP((first.y - first.x) * (second.y - second.x));
+    const b = modP((first.y + first.x) * (second.y + second.x));
+    const c = modP(2n * ED_D * first.t * second.t);
+    const d = modP(2n * first.z * second.z);
+    const e = modP(b - a);
+    const f = modP(d - c);
+    const g = modP(d + c);
+    const h = modP(b + a);
+    return { x: modP(e * f), y: modP(g * h), t: modP(e * h), z: modP(f * g) };
+};
+const edwardsDouble = (point) => {
+    const a = modP(point.x * point.x);
+    const b = modP(point.y * point.y);
+    const c = modP(2n * point.z * point.z);
+    const d = modP(-a);
+    const e = modP((point.x + point.y) * (point.x + point.y) - a - b);
+    const g = modP(d + b);
+    const f = modP(g - c);
+    const h = modP(d - b);
+    return { x: modP(e * f), y: modP(g * h), t: modP(e * h), z: modP(f * g) };
+};
+const edwardsScalarMult = (scalar, point) => {
+    let result = { x: 0n, y: 1n, z: 1n, t: 0n };
+    let addend = point;
+    let remaining = scalar;
+    while (remaining > 0n) {
+        if (remaining & 1n) {
+            result = edwardsAdd(result, addend);
+        }
+        addend = edwardsDouble(addend);
+        remaining >>= 1n;
+    }
+    return result;
+};
+const encodeEdwardsPoint = (point) => {
+    const zInv = modInv(point.z, ED_P);
+    const x = modP(point.x * zInv);
+    const y = modP(point.y * zInv);
+    const out = bigIntToBytesLE(y, 32);
+    if (x & 1n) {
+        out[31] = out[31] | 0x80;
+    }
+    return out;
+};
+const sha512 = (data) => createHash('sha512').update(data).digest();
+/**
+ * Verify an XEdDSA signature: `publicKey` is the 32-byte Curve25519
+ * (Montgomery) public key, `signature` the 64-byte signature whose
+ * top bit carries the Edwards sign bit.
+ */
+export const xeddsaVerify = (publicKey, message, signature) => {
+    if (publicKey.length !== 32 || signature.length !== 64) {
+        return false;
+    }
+    const u = bytesToBigIntLE(publicKey) & ((1n << 255n) - 1n);
+    if (u === ED_P - 1n) {
+        return false;
+    }
+    const y = modP((u - 1n) * modInv(u + 1n, ED_P));
+    const edwardsPublic = bigIntToBytesLE(y, 32);
+    const signBit = signature[63] & 0x80;
+    edwardsPublic[31] = (edwardsPublic[31] & 0x7f) | signBit;
+    const edwardsSignature = Buffer.from(signature);
+    edwardsSignature[63] = edwardsSignature[63] & 0x7f;
+    return ed25519Verify(edwardsPublic, message, edwardsSignature);
+};
+/** Produce an XEdDSA signature with an X25519 key pair (offline rig / tests). */
+export const xeddsaSign = (pair, message) => {
+    const clamped = Buffer.from(pair.privateKey);
+    clamped[0] = clamped[0] & 248;
+    clamped[31] = (clamped[31] & 127) | 64;
+    const scalar = bytesToBigIntLE(clamped);
+    const publicPoint = edwardsScalarMult(scalar, edwardsBase());
+    const publicEncoded = encodeEdwardsPoint(publicPoint);
+    const noncePrefix = Buffer.alloc(32, 0xff);
+    noncePrefix[0] = 0xfe;
+    const nonceHash = sha512(Buffer.concat([noncePrefix, clamped, Buffer.from(message)]));
+    const nonce = bytesToBigIntLE(nonceHash) % ED_L;
+    const nonceEncoded = encodeEdwardsPoint(edwardsScalarMult(nonce, edwardsBase()));
+    const challenge = bytesToBigIntLE(sha512(Buffer.concat([nonceEncoded, publicEncoded, Buffer.from(message)]))) % ED_L;
+    const s = (nonce + challenge * scalar) % ED_L;
+    const signature = Buffer.concat([nonceEncoded, bigIntToBytesLE(s, 32)]);
+    if (publicEncoded[31] & 0x80) {
+        signature[63] = signature[63] | 0x80;
+    }
+    return signature;
+};
 //# sourceMappingURL=crypto.js.map

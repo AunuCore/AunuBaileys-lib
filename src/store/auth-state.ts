@@ -59,9 +59,13 @@ const reqStoredString = (value: unknown, what: string): string => {
 	return value as string
 }
 
-const reqId = (value: unknown, what: string): number => {
-	if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value as number) < 0) {
-		fail('invalid-id', `${what} must be a non-negative safe integer, got ${String(value)}`, { what })
+// HB-625 addendum 10: save-boundary callers pass the field's real
+// range (mirroring the provider's load guards and the in-memory
+// store); load/decode callers keep the wide default so a stored
+// record's diagnosis stays with the provider.
+const reqId = (value: unknown, what: string, min = 0, max = Number.MAX_SAFE_INTEGER): number => {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) {
+		fail('invalid-id', `${what} must be an integer in [${min}, ${max}], got ${String(value)}`, { what })
 	}
 
 	return value as number
@@ -128,12 +132,19 @@ const checkBackendKeys = (value: unknown, what: string): string[] => {
 	}
 
 	const keys: string[] = []
+	const seen = new Set<string>()
 	for (const entry of value as unknown[]) {
 		if (typeof entry !== 'string') {
 			fail('corrupt-record', `${what} must be an array of key strings`, { what })
 		}
 
-		keys.push(entry as string)
+		// HB-1015 addendum 2: a backend answering the same key
+		// twice duplicated ids/addresses downstream and made
+		// clearAll delete one key repeatedly — first wins.
+		if (!seen.has(entry as string)) {
+			seen.add(entry as string)
+			keys.push(entry as string)
+		}
 	}
 
 	return keys
@@ -327,7 +338,7 @@ const encodePair = (pair: { publicKey: Uint8Array; privateKey: Uint8Array }): st
 	const publicKey = pair.publicKey
 	const privateKey = pair.privateKey
 	return JSON.stringify({
-		public: encodeB64(reqKeyBytes(publicKey, 'identity public key', 33)),
+		public: encodeB64(reqKeyBytes(publicKey, 'identity public key', 33, true)),
 		private: encodeB64(reqKeyBytes(privateKey, 'identity private key', 32))
 	})
 }
@@ -348,7 +359,7 @@ const decodePair = (text: string, what: string): { publicKey: Buffer; privateKey
  * accepting them here would store different bytes than the caller
  * meant, and the identity boundary in this same file rejects them.
  */
-const reqKeyBytes = (value: unknown, what: string, exactLength?: number): Uint8Array => {
+const reqKeyBytes = (value: unknown, what: string, exactLength?: number, publicKey = false): Uint8Array => {
 	if (!(value instanceof Uint8Array)) {
 		fail('invalid-record', `${what} must be a byte array`, { what })
 	}
@@ -370,6 +381,13 @@ const reqKeyBytes = (value: unknown, what: string, exactLength?: number): Uint8A
 		fail('invalid-record', `${what} must be exactly ${exactLength} bytes`, { what })
 	}
 
+	// HB-625 addendum 10: a 33-byte public key without the 0x05
+	// type prefix is refused by the provider on every load —
+	// refuse it at save, mirroring the in-memory store.
+	if (publicKey && (value as Uint8Array)[0] !== 0x05) {
+		fail('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what })
+	}
+
 	return value as Uint8Array
 }
 
@@ -389,8 +407,8 @@ const encodePreKey = (record: PreKeyRecord, signed: boolean): string => {
 	const privateKey = pair.privateKey
 	const signature = signed ? (record as SignedPreKeyRecord).signature : undefined
 	const out: Record<string, unknown> = {
-		keyId: reqId(keyId, 'pre-key id'),
-		public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key', 33)),
+		keyId: reqId(keyId, 'pre-key id', 1, 0x7fffffff),
+		public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key', 33, true)),
 		private: encodeB64(reqKeyBytes(privateKey, 'pre-key private key', 32))
 	}
 	if (signed) {
@@ -447,23 +465,34 @@ const encodeSenderKeyState = (state: SenderKeyState): string => {
 	}
 
 	const out: Record<string, unknown> = {
-		keyId: reqId(keyId, 'sender-key id'),
-		iteration: reqId(iteration, 'sender-key iteration'),
+		keyId: reqId(keyId, 'sender-key id', 0, 0xffffffff),
+		iteration: reqId(iteration, 'sender-key iteration', 0, 0x7fffffff),
 		chainKey: encodeB64(reqKeyBytes(chainKey, 'sender-key chain key', 32)),
-		signingPublicKey: encodeB64(reqKeyBytes(signingPublicKey, 'sender-key signing public key', 33)),
-		skippedMessageKeys: [...skippedMessageKeys].map((entry) => {
-			if (!isRecord(entry)) {
-				fail('invalid-record', 'a skipped message key entry must be an object')
-			}
+		signingPublicKey: encodeB64(reqKeyBytes(signingPublicKey, 'sender-key signing public key', 33, true)),
+		skippedMessageKeys: (() => {
+			// HB-625 addendum 10: duplicate skipped iterations
+			// (a replay hole, HB-936 addendum 1) are refused at
+			// save, mirroring the in-memory store.
+			const seen = new Set<number>()
+			return [...skippedMessageKeys].map((entry) => {
+				if (!isRecord(entry)) {
+					fail('invalid-record', 'a skipped message key entry must be an object')
+				}
 
-			const rec = entry as { iteration: unknown; messageKey: unknown }
-			const entryIteration = rec.iteration
-			const entryMessageKey = rec.messageKey
-			return {
-				iteration: reqId(entryIteration, 'skipped message-key iteration'),
-				messageKey: encodeB64(reqKeyBytes(entryMessageKey, 'skipped message key', 32))
-			}
-		})
+				const rec = entry as { iteration: unknown; messageKey: unknown }
+				const entryIteration = rec.iteration
+				const entryMessageKey = rec.messageKey
+				const validIteration = reqId(entryIteration, 'skipped message-key iteration', 0, 0x7fffffff)
+				if (seen.has(validIteration)) {
+					fail('invalid-record', 'skippedMessageKeys holds two entries for one iteration')
+				}
+				seen.add(validIteration)
+				return {
+					iteration: validIteration,
+					messageKey: encodeB64(reqKeyBytes(entryMessageKey, 'skipped message key', 32))
+				}
+			})
+		})()
 	}
 	if (signingPrivateKey !== undefined) {
 		out['signingPrivateKey'] = encodeB64(reqKeyBytes(signingPrivateKey, 'sender-key signing private key', 32))
@@ -1124,7 +1153,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return value
 		},
 		async saveRegistrationId(registrationId: number): Promise<void> {
-			const encoded = String(reqId(registrationId, 'registration id'))
+			const encoded = String(reqId(registrationId, 'registration id', 0, 0x3fff))
 			await serializeCollection('registration-id', async () => {
 				await set('registration-id', encoded)
 			})
@@ -1140,7 +1169,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// serialized task read the caller's record after a queue
 			// wait, so a mutation (or changing getter) stored a body
 			// whose keyId did not match its store key.
-			const keyId = reqId(record?.keyId, 'pre-key id')
+			const keyId = reqId(record?.keyId, 'pre-key id', 1, 0x7fffffff)
 			const keyPair = record.keyPair
 			const encoded = encodePreKey({ keyId, keyPair }, false)
 			const inner = `pre-key:${keyId}`
@@ -1209,7 +1238,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		async saveSignedPreKey(record: SignedPreKeyRecord): Promise<void> {
 			// HB-1004 add. 2/22: snapshot + encode at the head, like
 			// savePreKey above.
-			const keyId = reqId(record?.keyId, 'signed pre-key id')
+			const keyId = reqId(record?.keyId, 'signed pre-key id', 1, 0x7fffffff)
 			const keyPair = record.keyPair
 			const signature = record.signature
 			const encoded = encodePreKey({ keyId, keyPair, signature } as SignedPreKeyRecord, true)
@@ -1254,9 +1283,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// only fails later as a misleading corrupt-session error
 			// at encrypt time — reject it at the save boundary like
 			// the non-string case.
+			// HB-625 addendum 9: a whitespace-only address keys the
+			// session under a name no real peer lookup can match.
 			if (
 				typeof address !== 'string' ||
-				address.length === 0 ||
+				address.trim().length === 0 ||
 				typeof serialized !== 'string' ||
 				serialized.trim().length === 0
 			) {
@@ -1284,8 +1315,9 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// The zero-length check is HB-717: an empty key encodes to an
 			// empty string the load path rejects as corrupt, so the pin
 			// would poison every later trust check for that peer.
-			if (typeof identifier !== 'string' || identifier.length === 0 || !(identityKey instanceof Uint8Array) || identityKey.length !== 33) {
-				fail('invalid-record', 'a peer identity save needs a non-empty identifier and a 33-byte key')
+			// HB-625 addendum 9: whitespace-only identifiers too.
+			if (typeof identifier !== 'string' || identifier.trim().length === 0 || !(identityKey instanceof Uint8Array) || identityKey.length !== 33 || identityKey[0] !== 0x05) {
+				fail('invalid-record', 'a peer identity save needs a non-empty identifier and a 33-byte prefixed public key')
 			}
 
 			// HB-1004 add. 2: encode at the head; the caller's byte
@@ -1331,7 +1363,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return value
 		},
 		async savePreKeyHighWater(mark: number): Promise<void> {
-			const value = reqId(mark, 'pre-key high-water mark')
+			const value = reqId(mark, 'pre-key high-water mark', 0, 0x7fffffff)
 			// HB-1014 addendum 1: the read-modify-write joins its
 			// chain, so clearAll covers it and two concurrent saves
 			// cannot interleave the monotonic guard.
@@ -1362,7 +1394,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return text === undefined ? undefined : decodeSenderKeyState(text)
 		},
 		async saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void> {
-			if (typeof stateKey !== 'string' || stateKey.length === 0) {
+			// HB-625 addendum 9: whitespace-only state keys too.
+			if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
 				fail('invalid-id', 'a sender-key state key must be a non-empty string')
 			}
 
@@ -1406,7 +1439,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void> {
-			if (typeof stateKey !== 'string' || stateKey.length === 0) {
+			// HB-625 addendum 9: whitespace-only state keys too.
+			if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
 				fail('invalid-id', 'a retired sender-key state key must be a non-empty string')
 			}
 
@@ -1420,7 +1454,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				fail('invalid-record', 'retired sender-key ids hold at most 64 entries')
 			}
 
-			const ids = keyIds.map((id) => reqId(id, 'retired sender-key id'))
+			const ids = keyIds.map((id) => reqId(id, 'retired sender-key id', 0, 0xffffffff))
 			// HB-788: this save used to be a bare set — the sixth
 			// signal collection grew without bound (1,001 state keys
 			// persisted, zero evictions) while the in-memory store
@@ -1462,8 +1496,15 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// same discipline HB-913 gave single-record removals.
 			clearEpoch += 1
 			await Promise.all([...collectionTails.values()])
+			// HB-1014 addendum 2: a dispose landing while this
+			// clear waited must stop the sweep — assertOpen was
+			// only at the head, so the delete loop ran to
+			// completion on a closed auth state.
+			assertOpen()
 			const keys = checkBackendKeys(await storeMethods.list(prefix), 'a backend key list')
+			assertOpen()
 			for (const fullKey of keys) {
+				assertOpen()
 				if (fullKey.startsWith(prefix)) {
 					await storeMethods.delete(fullKey)
 				}
@@ -2285,7 +2326,14 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 			return undefined
 		}
 
-		return checkBackendValue(isRecord(row) ? row['v'] : 0, 'a stored SQL value')
+		// HB-1015 addendum 2: the row's own k must be the key that
+		// was asked for — a host client answering another key's
+		// row handed that record's value to this reader.
+		if (!isRecord(row) || row['k'] !== key) {
+			fail('corrupt-record', 'a stored SQL row does not carry the requested key')
+		}
+
+		return checkBackendValue((row as Record<string, unknown>)['v'], 'a stored SQL value')
 	}
 
 	async set(key: string, value: string): Promise<void> {
@@ -2399,9 +2447,15 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 			return undefined
 		}
 
+		// HB-1015 addendum 2: the document's own _id must be the
+		// key that was asked for (see the SQL backend).
+		if (!isRecord(doc) || doc['_id'] !== key) {
+			fail('corrupt-record', 'a stored document does not carry the requested key')
+		}
+
 		// HB-1015: a document whose value is not a string used to
 		// leak verbatim typed as a stored string.
-		return checkBackendValue(isRecord(doc) ? doc['value'] : 0, 'a stored document value')
+		return checkBackendValue((doc as Record<string, unknown>)['value'], 'a stored document value')
 	}
 
 	async set(key: string, value: string): Promise<void> {

@@ -45,9 +45,9 @@ Pesan jabat tangan berbentuk protobuf `HandshakeMessage`:
 
 | Field | Nomor | Isi |
 |---|---|---|
-| `clientHello` | 1 | `{ ephemeral = 1 }` |
-| `serverHello` | 2 | `{ ephemeral = 1, static = 2, payload = 3 }` |
-| `clientFinish` | 3 | `{ static = 1, payload = 2 }` |
+| `clientHello` | 2 | `{ ephemeral = 1 }` |
+| `serverHello` | 3 | `{ ephemeral = 1, static = 2, payload = 3 }` |
+| `clientFinish` | 4 | `{ static = 1, payload = 2 }` |
 
 ### Langkah 1 — klien mengirim clientHello
 
@@ -75,7 +75,7 @@ Pesan jabat tangan berbentuk protobuf `HandshakeMessage`:
 
 - Payload sertifikat adalah protobuf `CertChain`: `leaf = 1`, `intermediate = 2`.
 - Setiap sertifikat adalah `NoiseCertificate`: `details = 1` (bytes), `signature = 2`.
-- `Details` di dalam bytes details: `serial = 1`, `issuer = 2`, `expires = 3`, `subject = 4`, `key = 5`, `issuerSerial = 6`. Nomor field `issuerSerial` dicatat sebagai hutang verifikasi (lihat akhir dokumen); aturan verifikasi di bawah memakai nilai field tersebut apa adanya sesudah terkonfirmasi.
+- `Details` di dalam bytes details: `serial = 1` (varint), `issuerSerial = 2` (varint), `key = 3` (bytes), `notBefore = 4` (varint), `notAfter = 5` (varint). Susunan lama (`issuer`/`subject` string, `key = 5`, `issuerSerial = 6`) adalah kesalahan transkripsi yang menolak setiap sertifikat server live (HB-1020, 11 Des 2026).
 
 ### 7.2 Konstanta pin (fakta wire)
 
@@ -93,7 +93,7 @@ Klien wajib memeriksa semuanya; satu kegagalan menggagalkan jabat tangan dengan 
 2. Tanda tangan Ed25519 pada intermediate sah terhadap kunci publik root yang di-pin.
 3. Field `issuerSerial` pada intermediate sama dengan serial root yang di-pin (0).
 4. Kunci identitas server yang dipakai untuk pemeriksaan langkah 2 pada Bagian 6 adalah kunci pada leaf yang terverifikasi, bukan kunci lain dari sumber lain.
-5. Masa berlaku (`expires`) leaf dan intermediate belum lampau pada waktu verifikasi.
+5. Masa berlaku (`notAfter`) leaf dan intermediate belum lampau pada waktu verifikasi.
 
 ## 8. Guard bentuk serverHello
 
@@ -124,6 +124,6 @@ Sesudah langkah 3 selesai:
 
 ## Hutang verifikasi
 
-- Nomor field `issuerSerial` (= 6 menurut catatan Fase 0) pada `Details` sertifikat adalah hutang verifikasi Fase 2 terhadap observasi bundle dan sertifikat live.
+- ~~Nomor field `issuerSerial` pada `Details` sertifikat~~ — LUNAS (HB-1020, 11 Des 2026): `issuerSerial = 2`, `key = 3`, `notBefore = 4`, `notAfter = 5`; nomor field luar `HandshakeMessage` adalah `clientHello = 2`, `serverHello = 3`, `clientFinish = 4` (bukan 1/2/3).
 - ~~Susunan lengkap `ClientPayload`~~ — LUNAS (HB-715, 1 Des 2026): susunan lengkap terverifikasi terhadap skema wire yang ter-pin dan tercatat di Bagian 6 Langkah 3; encoder/decoder di `src/kernel/session/proto.ts` dan komposer di `src/client/payload.ts` mengikuti susunan itu, dibuktikan vektor byte emas terhadap skema acuan.
 - Apakah pemeriksaan masa berlaku sertifikat diterapkan server secara simetris terhadap sertifikat klien pada varian jabat tangan lain di luar XX adalah hutang verifikasi Fase 2; v3 hanya menetapkan alur XX.

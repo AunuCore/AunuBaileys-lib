@@ -62,12 +62,11 @@ import {
 	NoiseResponder,
 	PairingMachine,
 	STREAM_HEADER,
-	ed25519Sign,
+	xeddsaSign,
 	encodeCertificateDetails,
 	frameMessage,
-	generateEd25519KeyPair,
-	generatePairingCode,
 	generateX25519KeyPair,
+	generatePairingCode,
 	validatePairingCustomCode
 } from '../dist/esm/kernel/session/index.js'
 
@@ -96,24 +95,20 @@ const waitFor = async (predicate, timeoutMs = 3000) => {
 const FAR_FUTURE = 4_102_444_800
 
 const buildChain = (rootPair, serverIdentity) => {
-	const intermediatePair = generateEd25519KeyPair()
+	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
 		serial: 1,
-		issuer: 'WhatsAppLongTerm1',
-		expires: FAR_FUTURE,
-		subject: 'rig-intermediate',
+		notAfter: FAR_FUTURE,
 		key: intermediatePair.publicKey,
 		issuerSerial: 0
 	})
-	const intermediate = { details: intermediateDetails, signature: ed25519Sign(rootPair, intermediateDetails) }
+	const intermediate = { details: intermediateDetails, signature: xeddsaSign(rootPair, intermediateDetails) }
 	const leafDetails = encodeCertificateDetails({
 		serial: 2,
-		issuer: 'rig-intermediate',
-		expires: FAR_FUTURE,
-		subject: 'rig-server',
+		notAfter: FAR_FUTURE,
 		key: serverIdentity.publicKey
 	})
-	const leaf = { details: leafDetails, signature: ed25519Sign(intermediatePair, leafDetails) }
+	const leaf = { details: leafDetails, signature: xeddsaSign(intermediatePair, leafDetails) }
 	return { leaf, intermediate }
 }
 
@@ -319,7 +314,7 @@ class FakeTransport {
 }
 
 const makeRig = () => {
-	const rootPair = generateEd25519KeyPair()
+	const rootPair = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
 	return {
 		rootPair,

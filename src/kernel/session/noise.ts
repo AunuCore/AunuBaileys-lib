@@ -12,7 +12,7 @@ import {
 	aesGcmDecrypt,
 	aesGcmEncrypt,
 	counterIv,
-	ed25519Verify,
+	xeddsaVerify,
 	generateX25519KeyPair,
 	hkdfSha256,
 	sha256,
@@ -312,10 +312,17 @@ export class FrameReassembler {
 		this.buffered = 0
 	}
 
-	/** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+	/**
+	 * Release the deadline timer this instance owns and drop any
+	 * buffered partial frame (HB-698 addendum 21: dispose kept up
+	 * to a full frame cap of bytes with no path to release them —
+	 * reset() after dispose throws). Idempotent; no timer may
+	 * outlive it.
+	 */
 	dispose(): void {
 		this.disposed = true
-		this.clearPartialTimer()
+		this.clearBuffer()
+		this.scratch = new Uint8Array(0)
 	}
 
 	/**
@@ -677,11 +684,11 @@ export const verifyCertChain = (
 		throw new SessionError('cert-bad-key', 'certificate details carry a non-32-byte key')
 	}
 
-	if (!ed25519Verify(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
+	if (!xeddsaVerify(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
 		throw new SessionError('cert-leaf-signature', 'noise leaf certificate signature is invalid')
 	}
 
-	if (!ed25519Verify(rootKey, intermediateDetailsBytes, intermediateSignature)) {
+	if (!xeddsaVerify(rootKey, intermediateDetailsBytes, intermediateSignature)) {
 		throw new SessionError('cert-intermediate-signature', 'noise intermediate certificate signature is invalid')
 	}
 
@@ -692,12 +699,12 @@ export const verifyCertChain = (
 		})
 	}
 
-	if (leafDetails.expires <= now) {
-		throw new SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.expires, now })
+	if (leafDetails.notAfter <= now) {
+		throw new SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.notAfter, now })
 	}
 
-	if (intermediateDetails.expires <= now) {
-		throw new SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.expires, now })
+	if (intermediateDetails.notAfter <= now) {
+		throw new SessionError('cert-expired', 'noise intermediate certificate has expired', { expires: intermediateDetails.notAfter, now })
 	}
 
 	return Buffer.from(leafDetails.key)

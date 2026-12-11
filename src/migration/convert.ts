@@ -437,7 +437,7 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 	let meUser: string | undefined
 	const meRaw = raw['me']
 	if (meRaw !== undefined) {
-		if (!isRecord(meRaw) || typeof meRaw['id'] !== 'string' || meRaw['id'].length === 0) {
+		if (!isRecord(meRaw) || typeof meRaw['id'] !== 'string' || meRaw['id'].trim().length === 0 || /\s/.test(meRaw['id'])) {
 			throw migrationError('bad-creds', 'legacy creds field "me" must be an object with a non-empty string id', { field: 'me' })
 		}
 
@@ -1542,7 +1542,9 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	for (const entry of sessionEntries) {
 		const address = isRecord(entry) ? entry['address'] : undefined
 		const serialized = isRecord(entry) ? entry['serialized'] : undefined
-		if (typeof address !== 'string' || address.length === 0 || typeof serialized !== 'string' || serialized.length === 0) {
+		// HB-975 addendum 5: pre-validation matches the store —
+		// whitespace-only entries are refused before any write.
+		if (typeof address !== 'string' || address.trim().length === 0 || typeof serialized !== 'string' || serialized.trim().length === 0) {
 			badResult('applyMigration needs every result.sessions entry to carry a non-empty address and serialized string', 'sessions')
 		}
 
@@ -1553,7 +1555,13 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	for (const entry of peerIdentityEntries) {
 		const identifier = isRecord(entry) ? entry['identifier'] : undefined
 		const identityKey = isRecord(entry) ? copyBytes(entry['identityKey']) : undefined
-		if (typeof identifier !== 'string' || identifier.length === 0 || !identityKey) {
+		if (
+			typeof identifier !== 'string' ||
+			identifier.trim().length === 0 ||
+			!identityKey ||
+			identityKey.length !== 33 ||
+			identityKey[0] !== 0x05
+		) {
 			badResult('applyMigration needs every result.peerIdentities entry to carry a non-empty identifier and identity key bytes', 'peerIdentities')
 		}
 
@@ -1564,7 +1572,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	for (const entry of senderKeyEntries) {
 		const stateKey = isRecord(entry) ? entry['stateKey'] : undefined
 		const stateRaw = isRecord(entry) ? entry['state'] : undefined
-		if (typeof stateKey !== 'string' || stateKey.length === 0 || !isRecord(stateRaw)) {
+		if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !isRecord(stateRaw)) {
 			badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys')
 		}
 
@@ -1584,7 +1592,10 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			!Number.isSafeInteger(iteration) ||
 			iteration < 0 ||
 			!chainKey ||
+			chainKey.length !== 32 ||
 			!signingPublicKey ||
+			signingPublicKey.length !== 33 ||
+			signingPublicKey[0] !== 0x05 ||
 			!Array.isArray(skippedRaw)
 		) {
 			badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys')
@@ -1594,7 +1605,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		for (const skipped of [...(skippedRaw as unknown[])]) {
 			const skippedIteration = isRecord(skipped) ? skipped['iteration'] : undefined
 			const messageKey = isRecord(skipped) ? copyBytes(skipped['messageKey']) : undefined
-			if (typeof skippedIteration !== 'number' || !Number.isSafeInteger(skippedIteration) || skippedIteration < 0 || !messageKey) {
+			if (typeof skippedIteration !== 'number' || !Number.isSafeInteger(skippedIteration) || skippedIteration < 0 || !messageKey || messageKey.length !== 32) {
 				badResult('applyMigration needs every skipped message key to carry an iteration and message key bytes', 'senderKeys')
 			}
 
@@ -1603,7 +1614,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 
 		const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw)
 		const distributionMessage = distributionMessageRaw === undefined ? undefined : copyBytes(distributionMessageRaw)
-		if ((signingPrivateKeyRaw !== undefined && !signingPrivateKey) || (distributionMessageRaw !== undefined && !distributionMessage)) {
+		if ((signingPrivateKeyRaw !== undefined && (!signingPrivateKey || signingPrivateKey.length !== 32)) || (distributionMessageRaw !== undefined && !distributionMessage)) {
 			badResult('applyMigration needs sender-key signingPrivateKey/distributionMessage to be byte arrays when present', 'senderKeys')
 		}
 
@@ -1625,7 +1636,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	for (const entry of lidMappingEntries) {
 		const pnJid = isRecord(entry) ? entry['pnJid'] : undefined
 		const lidJid = isRecord(entry) ? entry['lidJid'] : undefined
-		if (typeof pnJid !== 'string' || pnJid.length === 0 || typeof lidJid !== 'string' || lidJid.length === 0) {
+		if (typeof pnJid !== 'string' || pnJid.trim().length === 0 || typeof lidJid !== 'string' || lidJid.trim().length === 0) {
 			badResult('applyMigration needs every result.lidMappings entry to carry non-empty pnJid and lidJid strings', 'lidMappings')
 		}
 

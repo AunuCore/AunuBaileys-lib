@@ -217,9 +217,14 @@ const assertFieldWire = (fields, field, wire, code, message) => {
         }
     }
 };
+// HB-1020: the outer HandshakeMessage variant fields are 2/3/4 on
+// the wire (clientHello/serverHello/clientFinish), not 1/2/3 — the
+// shifted numbers made the live server see no client hello at all
+// and drop the socket (close 1006) before the handshake began. The
+// inner fields were and remain 1-based.
 const encodeClientHello = (ephemeral) => {
     const hello = new ProtoWriter().bytesField(1, ephemeral).finish();
-    return new ProtoWriter().bytesField(1, hello).finish();
+    return new ProtoWriter().bytesField(2, hello).finish();
 };
 exports.encodeClientHello = encodeClientHello;
 const encodeServerHello = (hello) => {
@@ -228,17 +233,17 @@ const encodeServerHello = (hello) => {
         .bytesField(2, hello.encryptedStatic)
         .bytesField(3, hello.encryptedPayload)
         .finish();
-    return new ProtoWriter().bytesField(2, body).finish();
+    return new ProtoWriter().bytesField(3, body).finish();
 };
 exports.encodeServerHello = encodeServerHello;
 const encodeClientFinish = (finish) => {
     const body = new ProtoWriter().bytesField(1, finish.encryptedStatic).bytesField(2, finish.encryptedPayload).finish();
-    return new ProtoWriter().bytesField(3, body).finish();
+    return new ProtoWriter().bytesField(4, body).finish();
 };
 exports.encodeClientFinish = encodeClientFinish;
 const decodeHandshakeMessage = (data) => {
     const fields = (0, exports.readProtoFields)(data);
-    const helloBytes = fieldBytes(fields, 1);
+    const helloBytes = fieldBytes(fields, 2);
     if (helloBytes) {
         const ephemeral = fieldBytes((0, exports.readProtoFields)(helloBytes), 1);
         if (!ephemeral) {
@@ -246,7 +251,7 @@ const decodeHandshakeMessage = (data) => {
         }
         return { kind: 'clientHello', ephemeral };
     }
-    const serverBytes = fieldBytes(fields, 2);
+    const serverBytes = fieldBytes(fields, 3);
     if (serverBytes) {
         const inner = (0, exports.readProtoFields)(serverBytes);
         const ephemeral = fieldBytes(inner, 1);
@@ -257,7 +262,7 @@ const decodeHandshakeMessage = (data) => {
         }
         return { kind: 'serverHello', hello: { ephemeral, encryptedStatic, encryptedPayload } };
     }
-    const finishBytes = fieldBytes(fields, 3);
+    const finishBytes = fieldBytes(fields, 4);
     if (finishBytes) {
         const inner = (0, exports.readProtoFields)(finishBytes);
         const encryptedStatic = fieldBytes(inner, 1);
@@ -296,45 +301,49 @@ const decodeCertChain = (data) => {
     return { leaf: decodeCertificate(leaf), intermediate: decodeCertificate(intermediate) };
 };
 exports.decodeCertChain = decodeCertChain;
+// HB-1020: the wire layout is serial = 1, issuerSerial = 2,
+// key = 3, notBefore = 4, notAfter = 5 — all varint except the key.
+// The earlier transcription (issuer/subject strings, key = 5,
+// issuerSerial = 6) rejected every live server certificate at
+// decode time, so no real handshake could ever complete.
 const encodeCertificateDetails = (details) => {
-    const writer = new ProtoWriter()
-        .varintField(1, details.serial)
-        .stringField(2, details.issuer)
-        .varintField(3, details.expires)
-        .stringField(4, details.subject)
-        .bytesField(5, details.key);
+    const writer = new ProtoWriter().varintField(1, details.serial);
     if (details.issuerSerial !== undefined) {
-        writer.varintField(6, details.issuerSerial);
+        writer.varintField(2, details.issuerSerial);
     }
+    writer.bytesField(3, details.key);
+    if (details.notBefore !== undefined) {
+        writer.varintField(4, details.notBefore);
+    }
+    writer.varintField(5, details.notAfter);
     return writer.finish();
 };
 exports.encodeCertificateDetails = encodeCertificateDetails;
 const decodeCertificateDetails = (data) => {
     const fields = (0, exports.readProtoFields)(data);
     assertFieldWire(fields, 1, 0, 'bad-certificate', 'certificate details serial has the wrong wire type');
-    assertFieldWire(fields, 2, 2, 'bad-certificate', 'certificate details issuer has the wrong wire type');
-    assertFieldWire(fields, 3, 0, 'bad-certificate', 'certificate details expires has the wrong wire type');
-    assertFieldWire(fields, 4, 2, 'bad-certificate', 'certificate details subject has the wrong wire type');
-    assertFieldWire(fields, 5, 2, 'bad-certificate', 'certificate details key has the wrong wire type');
-    assertFieldWire(fields, 6, 0, 'bad-certificate', 'certificate details issuerSerial has the wrong wire type');
+    assertFieldWire(fields, 2, 0, 'bad-certificate', 'certificate details issuerSerial has the wrong wire type');
+    assertFieldWire(fields, 3, 2, 'bad-certificate', 'certificate details key has the wrong wire type');
+    assertFieldWire(fields, 4, 0, 'bad-certificate', 'certificate details notBefore has the wrong wire type');
+    assertFieldWire(fields, 5, 0, 'bad-certificate', 'certificate details notAfter has the wrong wire type');
     const serial = fieldVarint(fields, 1);
-    const issuer = fieldString(fields, 2);
-    const expires = fieldVarint(fields, 3);
-    const subject = fieldString(fields, 4);
-    const key = fieldBytes(fields, 5);
-    if (serial === undefined || issuer === undefined || expires === undefined || subject === undefined || !key) {
+    const key = fieldBytes(fields, 3);
+    const notAfter = fieldVarint(fields, 5);
+    if (serial === undefined || !key || notAfter === undefined) {
         throw new errors_js_1.SessionError('bad-certificate', 'certificate details are missing a required field');
     }
     const details = {
         serial: varintToSafeNumber(serial, 'bad-certificate', 'certificate details serial'),
-        issuer,
-        expires: varintToSafeNumber(expires, 'bad-certificate', 'certificate details expires'),
-        subject,
-        key
+        key,
+        notAfter: varintToSafeNumber(notAfter, 'bad-certificate', 'certificate details notAfter')
     };
-    const issuerSerial = fieldVarint(fields, 6);
+    const issuerSerial = fieldVarint(fields, 2);
     if (issuerSerial !== undefined) {
         details.issuerSerial = varintToSafeNumber(issuerSerial, 'bad-certificate', 'certificate details issuerSerial');
+    }
+    const notBefore = fieldVarint(fields, 4);
+    if (notBefore !== undefined) {
+        details.notBefore = varintToSafeNumber(notBefore, 'bad-certificate', 'certificate details notBefore');
     }
     return details;
 };

@@ -30,7 +30,7 @@ const rejectsWithCode = async (promise, code) => {
 // for the wrong reason and never reach the id validation under test.
 const preKey = (keyId) => ({
 	keyId,
-	keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) }
+	keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) }
 })
 
 const signedPreKey = (keyId) => ({
@@ -98,7 +98,7 @@ test('HB-625 add.2: InMemorySignalStore rejects non-integer pre-key and signed p
 	await store.savePreKey(preKey(5))
 	const loaded = await store.loadPreKey(5)
 	assert.equal(loaded.keyId, 5, 'a valid pre-key still saves and loads')
-	assert.ok(sameBytes(loaded.keyPair.publicKey, bytes(33, 1)), 'the stored public key survived')
+	assert.ok(sameBytes(loaded.keyPair.publicKey, bytes(33, 5)), 'the stored public key survived')
 
 	await store.saveSignedPreKey(signedPreKey(9))
 	const signed = await store.loadSignedPreKey(9)
@@ -133,8 +133,8 @@ test('HB-625 add.2: InMemorySignalStore rejects empty session addresses and peer
 
 	await rejectsWithCode(store.saveSession('', '{"v":1}'), code)
 	await rejectsWithCode(store.saveSession(42, '{"v":1}'), code)
-	await rejectsWithCode(store.savePeerIdentity('', bytes(33, 1)), code)
-	await rejectsWithCode(store.savePeerIdentity(42, bytes(33, 1)), code)
+	await rejectsWithCode(store.savePeerIdentity('', bytes(33, 5)), code)
+	await rejectsWithCode(store.savePeerIdentity(42, bytes(33, 5)), code)
 
 	assert.equal(await store.loadSession(''), undefined, 'no session was keyed under an empty address')
 	assert.equal(await store.loadPeerIdentity(''), undefined, 'no peer identity was keyed under an empty identifier')
@@ -142,6 +142,6 @@ test('HB-625 add.2: InMemorySignalStore rejects empty session addresses and peer
 	await store.saveSession('peer@s.whatsapp.net', '{"v":1}')
 	assert.equal(await store.loadSession('peer@s.whatsapp.net'), '{"v":1}', 'a valid session still saves and loads')
 
-	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 1))
-	assert.ok(sameBytes(await store.loadPeerIdentity('peer@s.whatsapp.net'), bytes(33, 1)), 'a valid peer identity still saves and loads')
+	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 5))
+	assert.ok(sameBytes(await store.loadPeerIdentity('peer@s.whatsapp.net'), bytes(33, 5)), 'a valid peer identity still saves and loads')
 })

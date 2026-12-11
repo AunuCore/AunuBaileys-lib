@@ -102,10 +102,9 @@ import {
 	MemoryCredsStore,
 	NoiseResponder,
 	STREAM_HEADER,
-	ed25519Sign,
+	xeddsaSign,
 	encodeCertificateDetails,
 	frameMessage,
-	generateEd25519KeyPair,
 	generateX25519KeyPair,
 	normalizeCredentials
 } from '../dist/esm/kernel/session/index.js'
@@ -756,7 +755,7 @@ const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 
 const writeLegacyDir = async (dir, spkKeyId) => {
 	await mkdir(dir, { recursive: true })
-	const identity = generateEd25519KeyPair()
+	const identity = generateX25519KeyPair()
 	const spkPair = generateX25519KeyPair()
 	const creds = {
 		signedIdentityKey: { public: b64(randomBytes(32)), private: b64(randomBytes(32)) },
@@ -802,24 +801,20 @@ test('HB-923: control — an in-range signed pre-key id still migrates', async (
 // ---- HB-924: client saveCredsBounded lost-race repair ------------------------------
 
 const buildCertChain = (rootPair, serverIdentity) => {
-	const intermediatePair = generateEd25519KeyPair()
+	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
 		serial: 1,
-		issuer: 'WhatsAppLongTerm1',
-		expires: 4_102_444_800,
-		subject: 'rig-intermediate',
+		notAfter: 4_102_444_800,
 		issuerSerial: 0,
 		key: intermediatePair.publicKey
 	})
-	const intermediate = { details: intermediateDetails, signature: ed25519Sign(rootPair, intermediateDetails) }
+	const intermediate = { details: intermediateDetails, signature: xeddsaSign(rootPair, intermediateDetails) }
 	const leafDetails = encodeCertificateDetails({
 		serial: 2,
-		issuer: 'rig-intermediate',
-		expires: 4_102_444_800,
-		subject: 'rig-server',
+		notAfter: 4_102_444_800,
 		key: serverIdentity.publicKey
 	})
-	const leaf = { details: leafDetails, signature: ed25519Sign(intermediatePair, leafDetails) }
+	const leaf = { details: leafDetails, signature: xeddsaSign(intermediatePair, leafDetails) }
 	return { leaf, intermediate }
 }
 
@@ -939,7 +934,7 @@ class NoiseFakeTransport {
 }
 
 const makeNoiseRig = () => {
-	const rootPair = generateEd25519KeyPair()
+	const rootPair = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
 	return {
 		rootPair,

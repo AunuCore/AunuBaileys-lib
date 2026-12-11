@@ -141,7 +141,9 @@ export const isAllowedMediaHost = (hostname: string): boolean => {
  * refuses before any fetch.
  */
 export const isValidMediaDirectPath = (value: unknown): value is string =>
-	typeof value === 'string' && value.startsWith('/') && !value.split('/').includes('..')
+	// HB-1021: a whitespace-only remainder ('/   ') is not a locator —
+	// it fetched verbatim and embedded into outgoing protos.
+	typeof value === 'string' && value.startsWith('/') && !/\s/.test(value) && !value.split('/').includes('..')
 
 /**
  * Whether a download url is shaped the way the downloader accepts
@@ -1113,7 +1115,8 @@ export class MediaService implements DomainService {
 		})
 		const connNode = childOf(result, 'media_conn')
 		const auth = attrOf(connNode, 'auth')
-		if (!connNode || !auth) {
+		// HB-1021: a whitespace-only auth is an absent auth.
+		if (!connNode || !auth || auth.trim().length === 0) {
 			throw new KernelError('service/invalid-response', 'media_conn response is missing the media_conn node or its auth', {})
 		}
 
@@ -1347,7 +1350,7 @@ export class MediaService implements DomainService {
 					// as terminally malformed.
 					const directPath =
 						typeof record.direct_path === 'string' && record.direct_path.length > 0 ? record.direct_path : undefined
-					const mediaUrl = typeof record.url === 'string' && record.url.length > 0 ? record.url : undefined
+					const mediaUrl = typeof record.url === 'string' && record.url.trim().length > 0 ? record.url : undefined
 					if (!directPath && !mediaUrl) {
 						throw new KernelError('service/invalid-response', 'media upload response carried neither direct_path nor url', {})
 					}

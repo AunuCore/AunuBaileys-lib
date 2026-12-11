@@ -66,13 +66,17 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
  * an id), then `lid`. Absent all three, the node names no participant.
  */
 export const participantIdOf = (node: BinaryNode | undefined): string | undefined => {
+	// HB-1018 addendum 2: a whitespace-only attribute names no
+	// participant — it used to pass through verbatim, so a ghost
+	// ' ' participant was emitted and entered the roster. Each
+	// branch treats trim-empty as absent, the empty pattern.
 	const jid = attrOf(node, 'jid')
-	if (jid) {
+	if (jid && jid.trim().length > 0) {
 		return jid
 	}
 
 	const phoneNumber = attrOf(node, 'phone_number')
-	if (phoneNumber) {
+	if (phoneNumber && phoneNumber.trim().length > 0) {
 		if (phoneNumber.includes('@')) {
 			return phoneNumber
 		}
@@ -83,7 +87,8 @@ export const participantIdOf = (node: BinaryNode | undefined): string | undefine
 		}
 	}
 
-	return attrOf(node, 'lid')
+	const lid = attrOf(node, 'lid')
+	return lid && lid.trim().length > 0 ? lid : undefined
 }
 
 /** Text payload of the first child with the given tag. */

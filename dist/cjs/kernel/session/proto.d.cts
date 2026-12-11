@@ -60,12 +60,12 @@ export declare const encodeCertChain: (chain: CertChain) => Uint8Array;
 export declare const decodeCertChain: (data: Uint8Array) => CertChain;
 export interface CertificateDetails {
     serial: number;
-    issuer: string;
-    expires: number;
-    subject: string;
+    issuerSerial?: number;
     /** Ed25519 public key this certificate certifies. */
     key: Uint8Array;
-    issuerSerial?: number;
+    notBefore?: number;
+    /** Expiry, epoch seconds. */
+    notAfter: number;
 }
 export declare const encodeCertificateDetails: (details: CertificateDetails) => Uint8Array;
 export declare const decodeCertificateDetails: (data: Uint8Array) => CertificateDetails;

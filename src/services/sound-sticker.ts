@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto'
 import { classifyAddress } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
 import type { BuilderSender } from './message-builder.js'
-import type { MediaType } from './media.js'
+import { isValidMediaDirectPath, type MediaType } from './media.js'
 import {
 	buildMessageProto,
 	type AudioInput,
@@ -237,7 +237,7 @@ const validateUploadedMedia = (raw: unknown, what: string): SoundStickerUploaded
 	const mediaKey = record['mediaKey']
 	const directPath = record['directPath']
 	const mediaKeyTimestamp = record['mediaKeyTimestamp']
-	if (typeof url !== 'string' || url.length === 0) {
+	if (typeof url !== 'string' || url.trim().length === 0) {
 		return invalid(`the sound sticker upload port must answer a ${what} descriptor with a non-empty url`)
 	}
 
@@ -266,8 +266,9 @@ const validateUploadedMedia = (raw: unknown, what: string): SoundStickerUploaded
 	}
 
 	if (directPath !== undefined) {
-		if (typeof directPath !== 'string') {
-			return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-string directPath`)
+		// HB-1021: same locator rule as the downloader.
+		if (!isValidMediaDirectPath(directPath)) {
+			return invalid(`the sound sticker upload port answered a ${what} descriptor with a malformed directPath`)
 		}
 
 		descriptor.directPath = directPath
@@ -405,7 +406,7 @@ export const sendSoundSticker = async (
 		return fail('sound-sticker-no-sender', 'sendSoundSticker requires a sender port with a send() method')
 	}
 
-	if (typeof jidInput !== 'string' || jidInput.length === 0) {
+	if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
 		return invalid('sendSoundSticker requires the target chat JID as a non-empty string')
 	}
 

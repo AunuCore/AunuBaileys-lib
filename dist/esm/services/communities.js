@@ -41,7 +41,17 @@ const normalizeId = (id, errorCode = 'service/invalid-request') => {
     if (id.length === 0 || /\s/.test(id) || id.startsWith('@') || id.endsWith('@')) {
         throw new KernelError(errorCode, 'a community id must carry a non-empty userpart', {});
     }
-    return id.includes('@') ? id : `${id}@g.us`;
+    // HB-849 addendum 5: mirror of the group choke point — a
+    // qualified id is exactly one '@' on the g.us domain; a
+    // wrong-domain or multi-@ id departed verbatim and resolved.
+    if (id.includes('@')) {
+        const parts = id.split('@');
+        if (parts.length !== 2 || parts[1] !== 'g.us') {
+            throw new KernelError(errorCode, 'a community id must be a bare id or a @g.us jid', {});
+        }
+        return id;
+    }
+    return `${id}@g.us`;
 };
 const assertNonEmptyString = (value, what) => {
     // HB-851 addendum 2: whitespace-only names nothing (subject,

@@ -58,12 +58,16 @@ exports.textOf = textOf;
  * an id), then `lid`. Absent all three, the node names no participant.
  */
 const participantIdOf = (node) => {
+    // HB-1018 addendum 2: a whitespace-only attribute names no
+    // participant — it used to pass through verbatim, so a ghost
+    // ' ' participant was emitted and entered the roster. Each
+    // branch treats trim-empty as absent, the empty pattern.
     const jid = (0, exports.attrOf)(node, 'jid');
-    if (jid) {
+    if (jid && jid.trim().length > 0) {
         return jid;
     }
     const phoneNumber = (0, exports.attrOf)(node, 'phone_number');
-    if (phoneNumber) {
+    if (phoneNumber && phoneNumber.trim().length > 0) {
         if (phoneNumber.includes('@')) {
             return phoneNumber;
         }
@@ -72,7 +76,8 @@ const participantIdOf = (node) => {
             return `${digits}@s.whatsapp.net`;
         }
     }
-    return (0, exports.attrOf)(node, 'lid');
+    const lid = (0, exports.attrOf)(node, 'lid');
+    return lid && lid.trim().length > 0 ? lid : undefined;
 };
 exports.participantIdOf = participantIdOf;
 /** Text payload of the first child with the given tag. */

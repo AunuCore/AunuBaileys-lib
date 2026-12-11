@@ -50,7 +50,13 @@ const bytes = (length, fill) => new Uint8Array(length).fill(fill)
 const b64 = (value) => Buffer.from(value).toString('base64')
 const pair = (fill) => ({ publicKey: bytes(32, fill), privateKey: bytes(32, fill + 1) })
 // HB-625 add. 8: pre-key records carry 33-byte prefixed public keys.
-const pair33 = (fill) => ({ publicKey: bytes(33, fill), privateKey: bytes(32, fill + 1) })
+// HB-625 add. 10: the 0x05 prefix is part of the shape now.
+const pub33 = (fill) => {
+	const key = bytes(33, fill)
+	key[0] = 0x05
+	return key
+}
+const pair33 = (fill) => ({ publicKey: pub33(fill), privateKey: bytes(32, fill + 1) })
 const rawPair = (fill) => ({ public: bytes(32, fill), private: bytes(32, fill + 1) })
 const creds = (fill = 1) => ({
 	identityKey: pair(fill),
@@ -110,7 +116,7 @@ const baseResult = () => ({
 	preKeys: [{ keyId: 2, keyPair: pair(10) }],
 	signedPreKey: { keyId: 7, keyPair: pair(20), signature: bytes(64, 8) },
 	sessions: [{ address: '111.1', serialized: '{"v":1}' }],
-	peerIdentities: [{ identifier: '222.1', identityKey: bytes(33, 9) }],
+	peerIdentities: [{ identifier: '222.1', identityKey: pub33(9) }],
 	senderKeys: [
 		{
 			stateKey: 'peer:g:111.1',
@@ -118,7 +124,7 @@ const baseResult = () => ({
 				keyId: 3,
 				iteration: 3,
 				chainKey: bytes(32, 3),
-				signingPublicKey: bytes(33, 4),
+				signingPublicKey: pub33(4),
 				skippedMessageKeys: []
 			}
 		}
@@ -392,7 +398,7 @@ test('HB-1004 add. 2: a queued pre-key save encodes the record as handed in', as
 	await second
 	const loaded = await auth.signalStore.loadPreKey(2)
 	assert.equal(loaded.keyId, 2)
-	assert.equal(loaded.keyPair.publicKey[0], 40, 'the queued encode must not see the mutation')
+	assert.equal(loaded.keyPair.publicKey[1], 40, 'the queued encode must not see the mutation')
 })
 
 test('HB-1004 add. 2/9: applyMigration applies the snapshot, not mid-apply mutations', async () => {
@@ -607,7 +613,7 @@ test('HB-1004 add. 27: snapshot optional fields and sender-key skipped list are 
 		keyId: 3,
 		iteration: 3,
 		chainKey: bytes(32, 3),
-		signingPublicKey: bytes(33, 4)
+		signingPublicKey: pub33(4)
 	}
 	seqProp(state, 'skippedMessageKeys', [[], {}])
 	await auth.signalStore.saveSenderKeyState('peer:g:111.1', state)
@@ -642,7 +648,7 @@ test('HB-1004 add. 39: encodePreKey keyPair and pairingEphemeral raw-view are re
 	const record = { keyId: 5 }
 	seqProp(record, 'keyPair', [pair33(100), null])
 	await auth.signalStore.savePreKey(record)
-	assert.equal((await auth.signalStore.loadPreKey(5)).keyPair.publicKey[0], 100)
+	assert.equal((await auth.signalStore.loadPreKey(5)).keyPair.publicKey[1], 100)
 
 	const input = { ...creds(), pairingCode: '12345678' }
 	seqProp(input, 'pairingEphemeralKeyPair', [pair(110), null])
@@ -694,7 +700,7 @@ test('HB-1004 add. 39: signingPrivateKey and saveIdentity keys are read once', a
 		keyId: 3,
 		iteration: 3,
 		chainKey: bytes(32, 3),
-		signingPublicKey: bytes(33, 7),
+		signingPublicKey: pub33(7),
 		skippedMessageKeys: []
 	}
 	seqProp(state, 'signingPrivateKey', [bytes(32, 7), bytes(32, 9)])
@@ -702,7 +708,7 @@ test('HB-1004 add. 39: signingPrivateKey and saveIdentity keys are read once', a
 	assert.equal((await auth.signalStore.loadSenderKeyState('peer:g:111.1')).signingPrivateKey[0], 7)
 
 	const identity = { privateKey: bytes(32, 2) }
-	seqProp(identity, 'publicKey', [bytes(33, 1), bytes(33, 9)])
+	seqProp(identity, 'publicKey', [pub33(1), pub33(9)])
 	await auth.signalStore.saveIdentity(identity)
-	assert.equal((await auth.signalStore.loadIdentity()).publicKey[0], 1)
+	assert.equal((await auth.signalStore.loadIdentity()).publicKey[1], 1)
 })

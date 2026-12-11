@@ -135,7 +135,22 @@ const normalizeGroupId = (id: string, errorCode = 'service/invalid-request'): st
 		throw new KernelError(errorCode, 'a group id must carry a non-empty userpart', {})
 	}
 
-	return id.includes('@') ? id : `${id}@g.us`
+	// HB-849 addendum 5: an id carrying '@' used to pass verbatim
+	// whatever its domain — '123@newsletter' departed as a group
+	// query, '123@g.us@evil.example' as a multi-@ address, and the
+	// cache keyed an id no legitimate metadata could ever match.
+	// A qualified group id is exactly one '@' on the g.us domain;
+	// a bare id still keys as the full @g.us jid.
+	if (id.includes('@')) {
+		const parts = id.split('@')
+		if (parts.length !== 2 || parts[1] !== 'g.us') {
+			throw new KernelError(errorCode, 'a group id must be a bare id or a @g.us jid', {})
+		}
+
+		return id
+	}
+
+	return `${id}@g.us`
 }
 
 /**
@@ -940,7 +955,9 @@ export class GroupsService implements DomainService {
 		// written to the group verbatim; the one input that did
 		// throw (a Symbol) threw a raw TypeError. Refuse a
 		// wrong-typed or empty subject at the boundary instead.
-		if (typeof subject !== 'string' || subject.length === 0) {
+		// HB-851 addendum 3: whitespace-only names nothing either
+		// (the createGroup guard) — it departed and was emitted.
+		if (typeof subject !== 'string' || subject.trim().length === 0) {
 			throw new KernelError('service/invalid-request', 'updateSubject requires a non-empty string subject', {})
 		}
 
@@ -1038,7 +1055,8 @@ export class GroupsService implements DomainService {
 		// group-participants.update naming nobody. Validate the
 		// whole list before any stanza is sent.
 		for (const participant of participantList) {
-			if (typeof participant !== 'string' || participant.length === 0) {
+			// HB-851 addendum 3: whitespace-only is not a jid.
+			if (typeof participant !== 'string' || participant.trim().length === 0) {
 				throw new KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {})
 			}
 		}
@@ -1197,7 +1215,8 @@ export class GroupsService implements DomainService {
 	 * shape, mirroring the HB-849 choke-point discipline).
 	 */
 	private assertInviteCode(code: string): void {
-		if (typeof code !== 'string' || code.length === 0) {
+		// HB-851 addendum 3: a whitespace-only code names no invite.
+		if (typeof code !== 'string' || code.trim().length === 0) {
 			throw new KernelError('service/invalid-request', 'an invite code must be a non-empty string', {})
 		}
 	}

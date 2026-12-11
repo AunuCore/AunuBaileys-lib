@@ -65,13 +65,32 @@ const reqBytes = (value, what, exactLength) => {
  * engine's narrower 14-bit range is still enforced when the identity
  * is loaded for use.)
  */
-const reqId = (value, what) => {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-        throw new SignalError('invalid-record', `${what} must be a non-negative safe integer, got ${String(value)}`);
+// HB-625 addendum 10: the range is per field, mirroring the
+// provider's load guards — a sender keyId past the u32 wire field,
+// an iteration past MAX_KEY_ID, a pre-key id of 0, or a
+// registrationId past the 14-bit domain used to be accepted here,
+// overwrite a healthy slot, and then be refused on every provider
+// load with no in-API recovery.
+const reqId = (value, what, min = 0, max = Number.MAX_SAFE_INTEGER) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+        throw new SignalError('invalid-record', `${what} must be an integer in [${min}, ${max}], got ${String(value)}`);
     }
     return value;
 };
-const reqRegistrationId = (value) => reqId(value, 'a registration id');
+const reqRegistrationId = (value) => reqId(value, 'a registration id', 0, 0x3fff);
+/**
+ * HB-625 addendum 10: a 33-byte public key without the 0x05 type
+ * prefix is not a curve public key — the provider's load guard
+ * (isPublicKey) refuses it every time, so the save boundary
+ * refuses it first, like the exact-length rule above.
+ */
+const reqPublicKey = (value, what) => {
+    const bytes = reqBytes(value, what, 33);
+    if (bytes[0] !== 0x05) {
+        throw new SignalError('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what });
+    }
+    return bytes;
+};
 const copyPreKey = (record) => {
     // HB-1004 addendum 15: every field is read exactly once into a
     // local. Re-reading `record.keyPair` for the guard, the public
@@ -85,9 +104,9 @@ const copyPreKey = (record) => {
     const publicKey = keyPair.publicKey;
     const privateKey = keyPair.privateKey;
     return {
-        keyId: reqId(keyId, 'pre-key id'),
+        keyId: reqId(keyId, 'pre-key id', 1, 0x7fffffff),
         keyPair: {
-            publicKey: copy(reqBytes(publicKey, 'pre-key public key', 33)),
+            publicKey: copy(reqPublicKey(publicKey, 'pre-key public key')),
             privateKey: copy(reqBytes(privateKey, 'pre-key private key', 32))
         }
     };
@@ -127,21 +146,33 @@ const copySenderKeyState = (state) => {
         throw new SignalError('invalid-record', `a sender-key state holds at most ${MAX_SKIPPED_MESSAGE_KEYS} skipped message keys`);
     }
     const out = {
-        keyId: reqId(keyId, 'sender-key id'),
-        iteration: reqId(iteration, 'sender-key iteration'),
+        keyId: reqId(keyId, 'sender-key id', 0, 0xffffffff),
+        iteration: reqId(iteration, 'sender-key iteration', 0, 0x7fffffff),
         chainKey: copy(reqBytes(chainKey, 'sender-key chain key', 32)),
-        signingPublicKey: copy(reqBytes(signingPublicKey, 'sender-key signing public key', 33)),
-        skippedMessageKeys: skippedEntries.map((entry) => {
-            if (!entry || typeof entry !== 'object') {
-                throw new SignalError('invalid-record', 'a skipped message key entry must be an object');
-            }
-            const entryIteration = entry.iteration;
-            const entryMessageKey = entry.messageKey;
-            return {
-                iteration: reqId(entryIteration, 'skipped message-key iteration'),
-                messageKey: copy(reqBytes(entryMessageKey, 'skipped message key', 32))
-            };
-        })
+        signingPublicKey: copy(reqPublicKey(signingPublicKey, 'sender-key signing public key')),
+        skippedMessageKeys: (() => {
+            // HB-625 addendum 10: duplicate skipped iterations are
+            // a replay hole the provider refuses at load (HB-936
+            // addendum 1) — refuse them at save instead of
+            // persisting a state no load will accept.
+            const seen = new Set();
+            return skippedEntries.map((entry) => {
+                if (!entry || typeof entry !== 'object') {
+                    throw new SignalError('invalid-record', 'a skipped message key entry must be an object');
+                }
+                const entryIteration = entry.iteration;
+                const entryMessageKey = entry.messageKey;
+                const validIteration = reqId(entryIteration, 'skipped message-key iteration', 0, 0x7fffffff);
+                if (seen.has(validIteration)) {
+                    throw new SignalError('invalid-record', 'skippedMessageKeys holds two entries for one iteration');
+                }
+                seen.add(validIteration);
+                return {
+                    iteration: validIteration,
+                    messageKey: copy(reqBytes(entryMessageKey, 'skipped message key', 32))
+                };
+            });
+        })()
     };
     if (signingPrivateKey !== undefined) {
         out.signingPrivateKey = copy(reqBytes(signingPrivateKey, 'sender-key signing private key', 32));
@@ -298,7 +329,7 @@ export class InMemorySignalStore {
         const publicKey = identity.publicKey;
         const privateKey = identity.privateKey;
         this.identity = {
-            publicKey: copy(reqBytes(publicKey, 'identity public key', 33)),
+            publicKey: copy(reqPublicKey(publicKey, 'identity public key')),
             privateKey: copy(reqBytes(privateKey, 'identity private key', 32))
         };
     }
@@ -365,7 +396,7 @@ export class InMemorySignalStore {
         // mark passes the `>` check against a number and is then
         // stored, so the engine later re-seeds from it and mints
         // with a string-concatenated startId.
-        const value = reqId(mark, 'pre-key high-water mark');
+        const value = reqId(mark, 'pre-key high-water mark', 0, 0x7fffffff);
         // Monotonic: a stale writer must never move the mark backwards.
         if (this.preKeyHighWater === undefined || value > this.preKeyHighWater) {
             this.preKeyHighWater = value;
@@ -383,7 +414,8 @@ export class InMemorySignalStore {
     async saveSession(address, serialized) {
         // HB-625 addendum 2: an empty address would key the session
         // under '' and never match a real peer address at load.
-        if (typeof address !== 'string' || address.length === 0) {
+        // Addendum 9: whitespace-only addresses too.
+        if (typeof address !== 'string' || address.trim().length === 0) {
             throw new SignalError('invalid-record', 'a session address must be a non-empty string');
         }
         // HB-625 addendum 1: a non-string record stored verbatim would
@@ -406,26 +438,28 @@ export class InMemorySignalStore {
     async savePeerIdentity(identifier, identityKey) {
         // HB-625 addendum 2: an empty identifier would pin the key
         // under '' and never match a real peer at trust-check time.
-        if (typeof identifier !== 'string' || identifier.length === 0) {
+        // Addendum 9: whitespace-only identifiers too.
+        if (typeof identifier !== 'string' || identifier.trim().length === 0) {
             throw new SignalError('invalid-record', 'a peer identifier must be a non-empty string');
         }
         // HB-625 addendum 1: same zero-length trap as saveIdentity —
         // a string key would be stored as a 0-byte pin and every trust
         // check for that peer would then fail without naming the cause.
-        this.noteEvictions('peerIdentity', identifier, setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, identifier, copy(reqBytes(identityKey, 'peer identity key', 33))));
+        this.noteEvictions('peerIdentity', identifier, setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, identifier, copy(reqPublicKey(identityKey, 'peer identity key'))));
     }
     async loadSenderKeyState(stateKey) {
         const state = this.senderKeyStates.get(stateKey);
         return state ? copySenderKeyState(state) : undefined;
     }
     async saveSenderKeyState(stateKey, state) {
+        // HB-625 addendum 9: whitespace-only state keys too.
         // HB-625 addendum 4: the state key itself is a save-boundary
         // value too — a non-string or empty key would be stored
         // silently under a key no engine path can ever look up (the
         // auth-state adapter rejects the same shapes with
         // `auth-state/invalid-id`), so reject it here like every
         // other malformed save parameter.
-        if (typeof stateKey !== 'string' || stateKey.length === 0) {
+        if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
             throw new SignalError('invalid-record', 'a sender-key state key must be a non-empty string');
         }
         this.noteEvictions('senderKey', stateKey, setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, stateKey, copySenderKeyState(state)));
@@ -435,7 +469,8 @@ export class InMemorySignalStore {
         return ids ? [...ids] : undefined;
     }
     async saveRetiredSenderKeyIds(stateKey, keyIds) {
-        if (typeof stateKey !== 'string' || stateKey.length === 0) {
+        // HB-625 addendum 9: whitespace-only state keys too.
+        if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
             throw new SignalError('invalid-record', 'a retired sender-key state key must be a non-empty string');
         }
         if (!Array.isArray(keyIds)) {
@@ -447,7 +482,7 @@ export class InMemorySignalStore {
         if (snapshot.length > MAX_RETIRED_SENDER_KEY_IDS) {
             throw new SignalError('invalid-record', `retired sender-key ids hold at most ${MAX_RETIRED_SENDER_KEY_IDS} entries`);
         }
-        const copied = snapshot.map((id) => reqId(id, 'retired sender-key id'));
+        const copied = snapshot.map((id) => reqId(id, 'retired sender-key id', 0, 0xffffffff));
         // HB-788 add. 1: the eviction hook rides along, exactly as
         // saveSenderKeyState above — a retired-id eviction used to
         // be silent here (no count, no hook) while the auth-state

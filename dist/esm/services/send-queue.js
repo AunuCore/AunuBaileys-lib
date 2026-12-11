@@ -144,7 +144,9 @@ export class SendQueue {
         if (this.disposed) {
             return Promise.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
         }
-        if (typeof chatId !== 'string' || chatId.length === 0) {
+        // HB-1018 addendum 1: a whitespace-bearing chatId is no
+        // address — it used to ride through to the send port.
+        if (typeof chatId !== 'string' || chatId.length === 0 || /\s/.test(chatId)) {
             return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a non-empty chatId'));
         }
         if (!content || typeof content !== 'object') {

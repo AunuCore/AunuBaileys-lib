@@ -216,10 +216,23 @@ test('HB-870 add. 2: a stored signed pre-key with keyId 0 is healed at bootstrap
 	const registrationId = await donor.registrationId()
 	const signed = await donor.generateSignedPreKey(1)
 
-	const store = new InMemorySignalStore()
+	// HB-625 add. 10: the save boundary now refuses keyId 0, so
+	// the corrupt stored record is seeded load-side, simulating
+	// a host store that persisted it before the guard existed.
+	class CorruptSignedStore extends InMemorySignalStore {
+		#corrupt = { ...signed, keyId: 0 }
+		async loadSignedPreKey(keyId) {
+			if (this.#corrupt !== undefined && (keyId === undefined || keyId === 0)) return this.#corrupt
+			return super.loadSignedPreKey(keyId)
+		}
+		async saveSignedPreKey(record) {
+			this.#corrupt = undefined
+			return super.saveSignedPreKey(record)
+		}
+	}
+	const store = new CorruptSignedStore()
 	await store.saveIdentity(identity)
 	await store.saveRegistrationId(registrationId)
-	await store.saveSignedPreKey({ ...signed, keyId: 0 })
 
 	const provider = new EngineSignalProvider(store)
 	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 1 })
@@ -288,7 +301,9 @@ test('HB-936 add. 1: duplicated skipped message keys are refused at load', async
 	const advanced = await store.loadSenderKeyState(`own:${GROUP}`)
 	assert.equal(advanced.iteration, 1)
 	const entry = { iteration: 0, messageKey: new Uint8Array(32).fill(7) }
-	await store.saveSenderKeyState(`own:${GROUP}`, { ...advanced, skippedMessageKeys: [entry, { ...entry }] })
+	// HB-625 add. 10: save refuses duplicates now; seed load-side.
+	const corrupt = { ...advanced, skippedMessageKeys: [entry, { ...entry }] }
+	store.loadSenderKeyState = async () => corrupt
 	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
 	assert.ok(state.keyId !== undefined)
 })

@@ -83,7 +83,13 @@ export declare class FrameReassembler {
     get partialTimeoutPending(): boolean;
     reset(): void;
     private clearBuffer;
-    /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
+    /**
+     * Release the deadline timer this instance owns and drop any
+     * buffered partial frame (HB-698 addendum 21: dispose kept up
+     * to a full frame cap of bytes with no path to release them —
+     * reset() after dispose throws). Idempotent; no timer may
+     * outlive it.
+     */
     dispose(): void;
     /**
      * Maintain the reassembly deadline after a push: no buffered bytes

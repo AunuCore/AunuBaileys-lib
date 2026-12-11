@@ -59,7 +59,12 @@ export const parseJid = (value: string): ParsedJid | undefined => {
 
 	const userPart = value.slice(0, at)
 	const server = value.slice(at + 1)
-	if (!server || userPart.includes('@')) {
+	// HB-1018: whitespace anywhere in either part is not an
+	// address — a whitespace-only user part (' @s.whatsapp.net')
+	// classified as a real user and became a ghost peer on the
+	// receive path. No legitimate user or server part carries
+	// whitespace, so every caller is safe under this rejection.
+	if (!server || userPart.includes('@') || /\s/.test(userPart) || /\s/.test(server)) {
 		return undefined
 	}
 

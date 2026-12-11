@@ -1,5 +1,5 @@
 import type { BuilderSender } from './message-builder.js';
-import type { MediaType } from './media.js';
+import { type MediaType } from './media.js';
 import { type AudioInput, type ContentInput, type StickerInput } from './message-proto.js';
 /** Local bounds on the raw media the convenience accepts, matching the recorded sound-sticker limits. */
 export declare const SOUND_STICKER_MAX_STICKER_BYTES: number;

@@ -52,7 +52,7 @@ test('HB-1014 add. 1: clearAll covers in-flight bare-slot saves', async () => {
 	}
 	const saves = [
 		auth.credsStore.save(creds),
-		auth.signalStore.saveIdentity({ publicKey: b(33, 6), privateKey: b(32, 7) }),
+		auth.signalStore.saveIdentity({ publicKey: b(33, 5), privateKey: b(32, 7) }),
 		auth.signalStore.saveRegistrationId(7),
 		auth.signalStore.savePreKeyHighWater(42)
 	]
@@ -105,8 +105,8 @@ test('HB-625 add. 8: adapter enforces exact key lengths and array caps', async (
 		hasCode('auth-state/invalid-record')
 	)
 	// Valid shapes still accepted.
-	await s.saveIdentity({ publicKey: b(33), privateKey: b(32) })
-	await s.savePeerIdentity('peer', b(33))
+	await s.saveIdentity({ publicKey: b(33, 5), privateKey: b(32) })
+	await s.savePeerIdentity('peer', b(33, 5))
 	await s.saveRetiredSenderKeyIds('g1', [1, 2, 3])
 	assert.deepEqual(await s.loadRetiredSenderKeyIds('g1'), [1, 2, 3])
 })
