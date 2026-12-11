@@ -339,9 +339,8 @@ test('fix: concurrent rotateSignedPreKey calls upload their bundles in mint orde
 		await Promise.all([client.rotateSignedPreKey(), client.rotateSignedPreKey()])
 		assert.equal(rig.uploads.length, 2)
 		const uploadedKeyIds = rig.uploads.map((stanza) => {
-			const key = stanza.content[0]
-			const skey = key.content[2]
-			const idNode = skey.content[0]
+			const skey = stanza.content.find((child) => child.tag === 'skey')
+			const idNode = skey.content.find((child) => child.tag === 'id')
 			return idNode.content[2]
 		})
 		assert.deepEqual(uploadedKeyIds, [101, 102], 'uploads must land in mint order; a stale signed pre-key must never be uploaded last')
