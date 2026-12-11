@@ -69,6 +69,25 @@ export declare class CommunitiesService implements DomainService {
     start(): void;
     dispose(): void;
     private communityQuery;
+    /**
+     * HB-849 add. 4: queries addressed to the group server itself
+     * (create / leave / invite / participating) bypass
+     * normalizeId, which now refuses the bare server address as a
+     * caller-supplied community id.
+     */
+    private communityServerQuery;
+    /**
+     * HB-865 add. 3: a community is the same @g.us id the group
+     * service caches metadata for, but community mutators used to
+     * succeed silently — no emit, no invalidation — so the cached
+     * subject/roster stayed stale forever after an own write.
+     * Announce the change on the same bus events the group
+     * mutators use: a partial groups.update merges the changed
+     * scalar fields into the cached entry, and a
+     * group-participants.update drops the entry so the next read
+     * refetches the roster.
+     */
+    private emitCommunityUpdate;
     communityMetadata(jid: string): Promise<CommunityMetadata>;
     communityCreate(subject: string, body?: string): Promise<GroupMetadata>;
     communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata>;

@@ -12,13 +12,31 @@ import { decodeCertChain, decodeCertificateDetails, decodeHandshakeMessage, enco
 /** Protocol name of the handshake suite, NUL-padded to the 32-byte hash width. Wire fact. */
 const PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8');
 /** Stream header prepended to the first frame: 'WA', protocol 6, dictionary 3. Wire fact. */
-export const STREAM_HEADER = Uint8Array.of(87, 65, 6, 3);
+const STREAM_HEADER_BYTES = Uint8Array.of(87, 65, 6, 3);
+/**
+ * Defensive copy of the stream header (HB-988): a typed array cannot
+ * be frozen, so the export is a copy and every internal path reads
+ * the private bytes — mutating the export cannot poison the intro
+ * or the handshake prologue of any session in the process.
+ */
+export const STREAM_HEADER = Uint8Array.from(STREAM_HEADER_BYTES);
+/** Fresh copy of the private stream-header bytes, for internal callers (HB-988). */
+export const copyStreamHeader = () => Uint8Array.from(STREAM_HEADER_BYTES);
 /** Pinned certificate root the server chain must anchor to. Wire fact — see spec/protocol-strings-audit.md. */
-export const PINNED_CERT_ROOT = {
-    serial: 0,
+const PINNED_CERT_ROOT_SERIAL = 0;
+const PINNED_CERT_ROOT_PUBLIC_KEY = Buffer.from('142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b', 'hex');
+/**
+ * The pinned root as hosts may inspect it (HB-988): the object is
+ * frozen and its key bytes are a defensive copy — the verification
+ * path reads the private key above, so writing through this export
+ * cannot re-anchor certificate verification for the process. A host
+ * that wants another root uses the explicit per-client override.
+ */
+export const PINNED_CERT_ROOT = Object.freeze({
+    serial: PINNED_CERT_ROOT_SERIAL,
     issuer: 'WhatsAppLongTerm1',
-    publicKey: Buffer.from('142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b', 'hex')
-};
+    publicKey: Buffer.from(PINNED_CERT_ROOT_PUBLIC_KEY)
+});
 /** Largest frame payload accepted on the receive path. */
 export const MAX_FRAME_SIZE = 10 * 1024 * 1024;
 const MAX_WIRE_LENGTH = 0xffffff;
@@ -45,12 +63,20 @@ const sanitizePartialFrameTimeoutMs = (value) => {
     if (!Number.isFinite(value) || value < 0) {
         return DEFAULT_PARTIAL_FRAME_TIMEOUT_MS;
     }
-    return Math.min(Math.round(value), MAX_TIMER_MS);
+    // HB-547 add. 3: a positive fraction below 0.5 must not round
+    // to 0 — that silently disabled the deadline. Explicit 0 above
+    // remains the documented disable.
+    return value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : 0;
 };
 /** Build the stream intro: the plain header, or the routed variant when routing info exists. */
 export const buildStreamIntro = (routingInfo) => {
+    // HB-975 add. 4: a string routingInfo used to be coerced into
+    // zero bytes by Uint8Array.set; only real bytes (or absence) pass.
+    if (routingInfo !== undefined && !(routingInfo instanceof Uint8Array)) {
+        throw new SessionError('bad-routing-info', 'routing info must be a Uint8Array of wire bytes');
+    }
     if (!routingInfo || routingInfo.length === 0) {
-        return Uint8Array.from(STREAM_HEADER);
+        return Uint8Array.from(STREAM_HEADER_BYTES);
     }
     // The routed intro declares the routing length in 3 bytes; a longer
     // blob would have its length silently truncated by the shifts below
@@ -58,7 +84,7 @@ export const buildStreamIntro = (routingInfo) => {
     if (routingInfo.length > MAX_WIRE_LENGTH) {
         throw new SessionError('bad-routing-info', `routing info of ${routingInfo.length} bytes exceeds the 24-bit stream intro length`);
     }
-    const intro = new Uint8Array(2 + 1 + 1 + 3 + routingInfo.length + STREAM_HEADER.length);
+    const intro = new Uint8Array(2 + 1 + 1 + 3 + routingInfo.length + STREAM_HEADER_BYTES.length);
     let offset = 0;
     intro[offset++] = 0x45; // 'E'
     intro[offset++] = 0x44; // 'D'
@@ -69,11 +95,14 @@ export const buildStreamIntro = (routingInfo) => {
     intro[offset++] = routingInfo.length & 0xff;
     intro.set(routingInfo, offset);
     offset += routingInfo.length;
-    intro.set(STREAM_HEADER, offset);
+    intro.set(STREAM_HEADER_BYTES, offset);
     return intro;
 };
 /** Prefix a payload with its 3-byte big-endian frame length. */
 export const frameMessage = (payload) => {
+    if (!(payload instanceof Uint8Array)) {
+        throw new SessionError('bad-frame', 'a frame payload must be a Uint8Array of wire bytes');
+    }
     if (payload.length > MAX_WIRE_LENGTH) {
         throw new SessionError('frame-too-large', `frame payload of ${payload.length} bytes exceeds the 24-bit wire length`);
     }
@@ -121,10 +150,21 @@ export class FrameReassembler {
             // object from a JS host is a structured failure (S-1850).
             throw new SessionError('bad-frame-options', 'FrameReassembler options must be an object');
         }
-        this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs);
-        this.onPartialFrameTimeout = options.onPartialFrameTimeout;
+        const partialFrameTimeoutMs = options.partialFrameTimeoutMs;
+        const onPartialFrameTimeout = options.onPartialFrameTimeout;
+        if (onPartialFrameTimeout !== undefined && typeof onPartialFrameTimeout !== 'function') {
+            throw new SessionError('bad-frame-options', 'onPartialFrameTimeout must be a function when supplied');
+        }
+        this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMs);
+        this.onPartialFrameTimeout = onPartialFrameTimeout;
     }
     push(chunk) {
+        // HB-989 add. 1: a disposed reassembler must not revive —
+        // push after dispose parked a partial frame with no deadline
+        // timer (the disposed flag suppresses arming) and wedged it.
+        if (this.disposed) {
+            throw new SessionError('client-closed', 'the frame reassembler has been disposed', { reason: 'disposed' });
+        }
         // An expiry that fired with no callback registered surfaces
         // here, once, as the same structured error the callback would
         // have received; the buffer was already dropped at expiry, so
@@ -161,7 +201,7 @@ export class FrameReassembler {
                 // Retaining it would make every later push throw again
                 // against the same bytes and let pending grow without
                 // bound on a session that is already dead.
-                this.reset();
+                this.clearBuffer();
                 throw new SessionError('frame-too-large', `incoming frame declares ${size} bytes, above the ${MAX_FRAME_SIZE}-byte cap`, {
                     fatal: true
                 });
@@ -183,6 +223,12 @@ export class FrameReassembler {
         return this.partialTimer !== undefined;
     }
     reset() {
+        if (this.disposed) {
+            throw new SessionError('client-closed', 'the frame reassembler has been disposed', { reason: 'disposed' });
+        }
+        this.clearBuffer();
+    }
+    clearBuffer() {
         this.clearPartialTimer();
         this.segments = [];
         this.headOffset = 0;
@@ -228,11 +274,20 @@ export class FrameReassembler {
         if (this.buffered === 0 || this.disposed) {
             return;
         }
-        this.reset();
+        this.clearBuffer();
         const error = new SessionError('frame-reassembly-timeout', `incoming frame was still incomplete after ${this.partialTimeoutMs}ms; the partial frame was dropped`, { fatal: true });
         if (this.onPartialFrameTimeout) {
             try {
-                this.onPartialFrameTimeout(error);
+                const result = this.onPartialFrameTimeout(error);
+                if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+                    const then = result.then;
+                    if (typeof then === 'function') {
+                        // An async callback is legal for a void type; its
+                        // rejection must not orphan from the timer
+                        // (HB-676 add. 25).
+                        void Promise.resolve(result).catch(() => { });
+                    }
+                }
             }
             catch {
                 // The timeout callback must not take the process down as
@@ -356,13 +411,16 @@ const requireCounterStart = (value, direction) => {
 };
 /** Post-handshake frame cipher: per-direction keys and counters, no AAD. */
 export class TransportCipher {
-    sendKey;
-    recvKey;
     sendCounter;
     recvCounter;
+    sendKey;
+    recvKey;
     constructor(sendKey, recvKey, initialCounters = {}) {
-        this.sendKey = sendKey;
-        this.recvKey = recvKey;
+        if (!(sendKey instanceof Uint8Array) || sendKey.length !== 32 || !(recvKey instanceof Uint8Array) || recvKey.length !== 32) {
+            throw new SessionError('bad-counter', 'transport cipher keys must be 32-byte arrays');
+        }
+        this.sendKey = Buffer.from(sendKey);
+        this.recvKey = Buffer.from(recvKey);
         // The `= {}` default only covers undefined: a null (or
         // otherwise non-object) counters value from a JS host would
         // dereference into a raw TypeError here (sweep fix, session).
@@ -371,8 +429,10 @@ export class TransportCipher {
                 received: initialCounters === null ? 'null' : typeof initialCounters
             });
         }
-        this.sendCounter = requireCounterStart(initialCounters.send ?? 0, 'send');
-        this.recvCounter = requireCounterStart(initialCounters.receive ?? 0, 'receive');
+        const sendStart = initialCounters.send;
+        const receiveStart = initialCounters.receive;
+        this.sendCounter = requireCounterStart(sendStart ?? 0, 'send');
+        this.recvCounter = requireCounterStart(receiveStart ?? 0, 'receive');
     }
     encrypt(plaintext) {
         // Spec Bagian 9: a direction counter must never wrap into nonce reuse;
@@ -380,9 +440,21 @@ export class TransportCipher {
         if (this.sendCounter > MAX_FRAME_COUNTER) {
             throw new SessionError('counter-exhausted', 'transport send counter is exhausted — negotiate a new session instead of reusing a nonce');
         }
-        return aesGcmEncrypt(this.sendKey, counterIv(this.sendCounter++), plaintext);
+        // HB-975 add. 4: validate before the counter moves, and only
+        // advance it after a successful encrypt — a failed encrypt
+        // used to consume a nonce, so the next valid frame failed
+        // authentication at the peer.
+        if (!(plaintext instanceof Uint8Array)) {
+            throw new SessionError('bad-frame', 'transport plaintext must be a Uint8Array of wire bytes');
+        }
+        const ciphertext = aesGcmEncrypt(this.sendKey, counterIv(this.sendCounter), plaintext);
+        this.sendCounter += 1;
+        return ciphertext;
     }
     decrypt(ciphertext) {
+        if (!(ciphertext instanceof Uint8Array)) {
+            throw new SessionError('bad-frame', 'transport ciphertext must be a Uint8Array of wire bytes');
+        }
         if (this.recvCounter > MAX_FRAME_COUNTER) {
             throw new SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce');
         }
@@ -410,11 +482,18 @@ class NoiseCore {
         this.counter = 0;
     }
     encrypt(plaintext) {
-        const ciphertext = aesGcmEncrypt(this.cipherKey, counterIv(this.counter++), plaintext, this.hash);
+        if (!(plaintext instanceof Uint8Array)) {
+            throw new SessionError('bad-frame', 'handshake plaintext must be a Uint8Array of wire bytes');
+        }
+        const ciphertext = aesGcmEncrypt(this.cipherKey, counterIv(this.counter), plaintext, this.hash);
+        this.counter += 1;
         this.authenticate(ciphertext);
         return ciphertext;
     }
     decrypt(ciphertext) {
+        if (!(ciphertext instanceof Uint8Array)) {
+            throw new SessionError('bad-frame', 'handshake ciphertext must be a Uint8Array of wire bytes');
+        }
         const plaintext = aesGcmDecrypt(this.cipherKey, counterIv(this.counter++), ciphertext, this.hash);
         this.authenticate(ciphertext);
         return plaintext;
@@ -452,15 +531,20 @@ export const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = M
         throw new SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures');
     }
     const now = Number.isFinite(nowSeconds) ? Math.floor(nowSeconds) : Math.floor(Date.now() / 1000);
-    const leafDetails = decodeCertificateDetails(chain.leaf.details);
-    const intermediateDetails = decodeCertificateDetails(chain.intermediate.details);
+    const leafDetailsBytes = Buffer.from(chain.leaf.details);
+    const leafSignature = Buffer.from(chain.leaf.signature);
+    const intermediateDetailsBytes = Buffer.from(chain.intermediate.details);
+    const intermediateSignature = Buffer.from(chain.intermediate.signature);
+    const rootKey = Buffer.from(rootPublicKey);
+    const leafDetails = decodeCertificateDetails(leafDetailsBytes);
+    const intermediateDetails = decodeCertificateDetails(intermediateDetailsBytes);
     if (leafDetails.key.length !== 32 || intermediateDetails.key.length !== 32) {
         throw new SessionError('cert-bad-key', 'certificate details carry a non-32-byte key');
     }
-    if (!ed25519Verify(intermediateDetails.key, chain.leaf.details, chain.leaf.signature)) {
+    if (!ed25519Verify(intermediateDetails.key, leafDetailsBytes, leafSignature)) {
         throw new SessionError('cert-leaf-signature', 'noise leaf certificate signature is invalid');
     }
-    if (!ed25519Verify(rootPublicKey, chain.intermediate.details, chain.intermediate.signature)) {
+    if (!ed25519Verify(rootKey, intermediateDetailsBytes, intermediateSignature)) {
         throw new SessionError('cert-intermediate-signature', 'noise intermediate certificate signature is invalid');
     }
     if (intermediateDetails.issuerSerial !== rootSerial) {
@@ -477,66 +561,91 @@ export const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = M
     }
     return Buffer.from(leafDetails.key);
 };
-/**
- * Shape of one required key-pair field (HB-901): an object whose
- * public and private halves are both 32-byte arrays. The handshake
- * dereferences these deep inside the flights, so a malformed pair
- * from a JS host must be refused at the constructor boundary.
- */
-const isKeyPairShape = (value) => {
+/** HB-1004 add. 5/35: copy a validated key pair out of caller reach, reading each half once. */
+const snapshotKeyPair = (value) => {
     if (!value || typeof value !== 'object') {
-        return false;
+        return undefined;
     }
     const pair = value;
-    return (pair.publicKey instanceof Uint8Array &&
-        pair.publicKey.length === 32 &&
-        pair.privateKey instanceof Uint8Array &&
-        pair.privateKey.length === 32);
+    const publicKey = pair.publicKey;
+    const privateKey = pair.privateKey;
+    if (!(publicKey instanceof Uint8Array) ||
+        publicKey.length !== 32 ||
+        !(privateKey instanceof Uint8Array) ||
+        privateKey.length !== 32) {
+        return undefined;
+    }
+    return { publicKey: Buffer.from(publicKey), privateKey: Buffer.from(privateKey) };
 };
-/** Shape of the responder's certificate chain (HB-901): the same leaf/intermediate byte-carrier shape verifyCertChain demands. */
-const isCertChainShape = (value) => {
+/** HB-1004 add. 42: copy a validated cert chain out of caller reach, reading each field once. */
+const snapshotCertChain = (value) => {
     if (!value || typeof value !== 'object') {
-        return false;
+        return undefined;
     }
     const chain = value;
-    return (chain.leaf?.details instanceof Uint8Array &&
-        chain.leaf?.signature instanceof Uint8Array &&
-        chain.intermediate?.details instanceof Uint8Array &&
-        chain.intermediate?.signature instanceof Uint8Array);
+    const leaf = chain.leaf;
+    const intermediate = chain.intermediate;
+    const leafDetails = leaf && typeof leaf === 'object' ? leaf.details : undefined;
+    const leafSignature = leaf && typeof leaf === 'object' ? leaf.signature : undefined;
+    const intermediateDetails = intermediate && typeof intermediate === 'object' ? intermediate.details : undefined;
+    const intermediateSignature = intermediate && typeof intermediate === 'object' ? intermediate.signature : undefined;
+    if (!(leafDetails instanceof Uint8Array) ||
+        !(leafSignature instanceof Uint8Array) ||
+        !(intermediateDetails instanceof Uint8Array) ||
+        !(intermediateSignature instanceof Uint8Array)) {
+        return undefined;
+    }
+    return {
+        leaf: { details: Buffer.from(leafDetails), signature: Buffer.from(leafSignature) },
+        intermediate: { details: Buffer.from(intermediateDetails), signature: Buffer.from(intermediateSignature) }
+    };
 };
 /** Client side of the XX handshake. One instance per connection attempt. */
 export class NoiseInitiator {
-    options;
     core;
     ephemeral;
+    identity;
+    clientPayloadBytes;
+    certRootPublicKey;
+    certRootSerial;
+    certNowSeconds;
     serverIdentity;
     stage = 'start';
     constructor(options) {
-        this.options = options;
         if (!options || typeof options !== 'object') {
-            // A null options object from a JS host is a structured
-            // failure, not a raw TypeError (S-1850).
             throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload');
         }
-        // The guard above names the required fields but never checked
-        // them (HB-901): a JS host handing in a malformed field got a
-        // raw TypeError from deep inside the handshake instead —
-        // Buffer.from on an undefined prologue in the NoiseCore
-        // constructor, a deref of identity.publicKey in
-        // acceptServerHello, payload.username in the payload encoder —
-        // and a STRING prologue was silently coerced into UTF-8 bytes
-        // it never meant, surfacing later as an inexplicable MAC
-        // failure. Every required field is shape-checked here, at
-        // the boundary, before any of it is touched.
-        if (!isKeyPairShape(options.identity) ||
-            (options.ephemeral !== undefined && !isKeyPairShape(options.ephemeral)) ||
-            !(options.prologue instanceof Uint8Array) ||
-            !options.clientPayload ||
-            typeof options.clientPayload !== 'object') {
+        // HB-901 + HB-1004 add. 5/35: read every field once and copy
+        // the validated value out of caller reach. A getter that
+        // answered validly for validation and differently at flight
+        // time (identity B / username 999, a shapeless ephemeral, a
+        // string prologue) used to rewrite the handshake mid-flight.
+        const identity = snapshotKeyPair(options.identity);
+        const ephemeralOption = options.ephemeral;
+        const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption);
+        const prologue = options.prologue;
+        const clientPayload = options.clientPayload;
+        const certRootPublicKey = options.certRootPublicKey;
+        const certRootSerial = options.certRootSerial;
+        const certNowSeconds = options.certNowSeconds;
+        if (!identity ||
+            (ephemeralOption !== undefined && !ephemeral) ||
+            !(prologue instanceof Uint8Array) ||
+            !clientPayload ||
+            typeof clientPayload !== 'object' ||
+            (certRootPublicKey !== undefined && !(certRootPublicKey instanceof Uint8Array))) {
             throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload');
         }
-        this.ephemeral = options.ephemeral ?? generateX25519KeyPair();
-        this.core = new NoiseCore(options.prologue);
+        this.identity = identity;
+        this.ephemeral = ephemeral ?? generateX25519KeyPair();
+        // Encode the payload NOW: the bytes are the snapshot, so a
+        // caller mutating the payload object between flights cannot
+        // change what the finish flight carries.
+        this.clientPayloadBytes = encodeClientPayload(clientPayload);
+        this.certRootPublicKey = certRootPublicKey === undefined ? undefined : Buffer.from(certRootPublicKey);
+        this.certRootSerial = certRootSerial;
+        this.certNowSeconds = certNowSeconds;
+        this.core = new NoiseCore(Buffer.from(prologue));
         this.core.authenticate(this.ephemeral.publicKey);
     }
     requireStage(expected, action) {
@@ -587,13 +696,13 @@ export class NoiseInitiator {
         this.core.mixKey(x25519SharedSecret(this.ephemeral, serverStatic));
         const certBytes = this.core.decrypt(encryptedPayload);
         const chain = decodeCertChain(certBytes);
-        const certifiedKey = verifyCertChain(chain, this.options.certRootPublicKey ?? PINNED_CERT_ROOT.publicKey, this.options.certRootSerial ?? PINNED_CERT_ROOT.serial, this.options.certNowSeconds ?? Math.floor(Date.now() / 1000));
+        const certifiedKey = verifyCertChain(chain, this.certRootPublicKey ?? PINNED_CERT_ROOT_PUBLIC_KEY, this.certRootSerial ?? PINNED_CERT_ROOT_SERIAL, this.certNowSeconds ?? Math.floor(Date.now() / 1000));
         if (!certifiedKey.equals(this.serverIdentity)) {
             throw new SessionError('cert-key-mismatch', 'the decrypted server static key does not match the key certified by the leaf certificate');
         }
-        const encryptedStaticOut = this.core.encrypt(this.options.identity.publicKey);
-        this.core.mixKey(x25519SharedSecret(this.options.identity, ephemeral));
-        const encryptedPayloadOut = this.core.encrypt(encodeClientPayload(this.options.clientPayload));
+        const encryptedStaticOut = this.core.encrypt(this.identity.publicKey);
+        this.core.mixKey(x25519SharedSecret(this.identity, ephemeral));
+        const encryptedPayloadOut = this.core.encrypt(this.clientPayloadBytes);
         this.stage = 'finished';
         return encodeClientFinish({ encryptedStatic: encryptedStaticOut, encryptedPayload: encryptedPayloadOut });
     }
@@ -610,31 +719,33 @@ export class NoiseInitiator {
 }
 /** Server side of the XX handshake — used by the offline test rig. */
 export class NoiseResponder {
-    options;
     core;
     ephemeral;
+    identity;
+    certChainBytes;
     clientIdentity;
     clientPayloadBytes;
     stage = 'start';
     constructor(options) {
-        this.options = options;
         if (!options || typeof options !== 'object') {
-            // A null options object from a JS host is a structured
-            // failure, not a raw TypeError (S-1850).
             throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain');
         }
-        // Field-level validation, mirroring the initiator (HB-901):
-        // an undefined identity used to surface as a raw TypeError
-        // inside acceptClientHello, and a malformed certChain only
-        // failed when the chain encoder dereferenced it mid-flight.
-        if (!isKeyPairShape(options.identity) ||
-            (options.ephemeral !== undefined && !isKeyPairShape(options.ephemeral)) ||
-            !(options.prologue instanceof Uint8Array) ||
-            !isCertChainShape(options.certChain)) {
+        // HB-901 + HB-1004 add. 35/42: snapshot identity, ephemeral,
+        // prologue and certChain once at construction — a certChain
+        // getter answering validly then null used to throw a raw
+        // TypeError mid-flight.
+        const identity = snapshotKeyPair(options.identity);
+        const ephemeralOption = options.ephemeral;
+        const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption);
+        const prologue = options.prologue;
+        const certChain = snapshotCertChain(options.certChain);
+        if (!identity || (ephemeralOption !== undefined && !ephemeral) || !(prologue instanceof Uint8Array) || !certChain) {
             throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain');
         }
-        this.ephemeral = options.ephemeral ?? generateX25519KeyPair();
-        this.core = new NoiseCore(options.prologue);
+        this.identity = identity;
+        this.ephemeral = ephemeral ?? generateX25519KeyPair();
+        this.certChainBytes = encodeCertChain(certChain);
+        this.core = new NoiseCore(Buffer.from(prologue));
     }
     requireStage(expected, action) {
         if (this.stage !== expected) {
@@ -660,9 +771,9 @@ export class NoiseResponder {
         this.core.authenticate(message.ephemeral);
         this.core.authenticate(this.ephemeral.publicKey);
         this.core.mixKey(x25519SharedSecret(this.ephemeral, message.ephemeral));
-        const encryptedStatic = this.core.encrypt(this.options.identity.publicKey);
-        this.core.mixKey(x25519SharedSecret(this.options.identity, message.ephemeral));
-        const encryptedPayload = this.core.encrypt(encodeCertChain(this.options.certChain));
+        const encryptedStatic = this.core.encrypt(this.identity.publicKey);
+        this.core.mixKey(x25519SharedSecret(this.identity, message.ephemeral));
+        const encryptedPayload = this.core.encrypt(this.certChainBytes);
         this.stage = 'hello-accepted';
         return encodeServerHello({ ephemeral: this.ephemeral.publicKey, encryptedStatic, encryptedPayload });
     }

@@ -147,7 +147,11 @@ const validatePlaintext = (value, operation) => {
     if (!isBytes(value)) {
         throw new SignalError('invalid-argument', `${operation}: plaintext must be a Uint8Array`, { operation });
     }
-    return value;
+    // HB-1004 addendum 6: copy at the call boundary. The locked
+    // body reads the plaintext after queueing and identity/store
+    // awaits, so handing it the caller's live array let a mutation
+    // after the call change what was encrypted.
+    return new Uint8Array(value);
 };
 const validateCiphertextBody = (value, operation) => {
     if (!isBytes(value) || value.byteLength === 0) {
@@ -155,7 +159,12 @@ const validateCiphertextBody = (value, operation) => {
             operation
         });
     }
-    return value;
+    // HB-1004 addendum 48: copy at the call boundary, mirroring
+    // validatePlaintext. The locked body reads the ciphertext
+    // after queueing, so handing it the caller's live array let a
+    // mutation after the call (body.fill(0)) turn a genuine
+    // message into invalid-ciphertext.
+    return new Uint8Array(value);
 };
 const MAX_PENDING_PEER_IDENTITIES = 10_000;
 /** Adapter from our pluggable SignalStore to the engine's storage shape. */
@@ -346,8 +355,18 @@ class EngineStorageAdapter {
         // dereferenced (HB-800 addendum 1): a malformed record
         // must fail with the corrupt-record diagnosis, not a
         // raw TypeError inside the engine's session build.
-        assertStoredPreKey(record);
-        return { privKey: Buffer.from(record.keyPair.privateKey), pubKey: Buffer.from(record.keyPair.publicKey) };
+        const snapshot = assertStoredPreKey(record);
+        // HB-1017: shape is not identity — a record whose keyId
+        // differs from the requested id is a different key than
+        // the one the peer named, and handing its private half to
+        // the session build fails as an unexplained MAC error.
+        if (snapshot.keyId !== keyId) {
+            throw new SignalError('corrupt-pre-key', 'stored pre-key record keyId does not match the requested id', {
+                keyId: snapshot.keyId,
+                requestedKeyId: keyId
+            });
+        }
+        return { privKey: Buffer.from(snapshot.keyPair.privateKey), pubKey: Buffer.from(snapshot.keyPair.publicKey) };
     }
     async removePreKey(id) {
         await this.store.removePreKey(id);
@@ -378,8 +397,16 @@ class EngineStorageAdapter {
         // dereferenced (HB-800 addendum 1): a malformed record
         // must fail with the corrupt-record diagnosis, not a
         // raw TypeError inside the engine's session build.
-        assertStoredSignedPreKey(record);
-        return { privKey: Buffer.from(record.keyPair.privateKey), pubKey: Buffer.from(record.keyPair.publicKey) };
+        const snapshot = assertStoredSignedPreKey(record);
+        // HB-1017: when a specific id was requested, a record
+        // naming a different id is corrupt, not a substitute —
+        // the peer's envelope was built against the requested
+        // key. An id-less load asks for the current record,
+        // whatever id it carries.
+        if (id !== undefined && snapshot.keyId !== id) {
+            throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record keyId does not match the requested id', { keyId: snapshot.keyId, requestedKeyId: id });
+        }
+        return { privKey: Buffer.from(snapshot.keyPair.privateKey), pubKey: Buffer.from(snapshot.keyPair.publicKey) };
     }
     async getOurRegistrationId() {
         const { registrationId } = await this.ensureIdentity();
@@ -553,12 +580,20 @@ const decodeBase64Field = (value, expectedLength, field) => {
  * here instead of silently flowing into signatures and bundles.
  */
 const assertStoredIdentity = (identity) => {
-    if (!isRecord(identity) ||
-        !isPublicKey(identity.publicKey) ||
-        !isBytes(identity.privateKey) ||
-        identity.privateKey.byteLength !== 32) {
+    // HB-1004 addendum 43: each field is read exactly once into a
+    // local. The shape check used to read `privateKey` twice (the
+    // bytes check, then `byteLength`), so a host object whose
+    // getter changed between reads escaped as a raw TypeError
+    // instead of the structured corrupt-identity error, and every
+    // caller re-read the fields again after validation. The
+    // returned snapshot is the validated value; callers use it,
+    // never the original object.
+    const publicKey = isRecord(identity) ? identity.publicKey : undefined;
+    const privateKey = isRecord(identity) ? identity.privateKey : undefined;
+    if (!isPublicKey(publicKey) || !isBytes(privateKey) || privateKey.byteLength !== 32) {
         throw new SignalError('corrupt-identity', 'stored identity key pair is malformed (expected a 33-byte prefixed public key and a 32-byte private key)');
     }
+    return { publicKey: new Uint8Array(publicKey), privateKey: new Uint8Array(privateKey) };
 };
 const assertStoredRegistrationId = (registrationId) => {
     if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
@@ -566,6 +601,7 @@ const assertStoredRegistrationId = (registrationId) => {
             registrationId
         });
     }
+    return registrationId;
 };
 /**
  * Shape guard for a one-time pre-key record loaded from a host
@@ -576,16 +612,26 @@ const assertStoredRegistrationId = (registrationId) => {
  * TypeError the caller then misreports as a decrypt failure.
  */
 const assertStoredPreKey = (record) => {
-    if (!isRecord(record) ||
-        !isIntegerInRange(record.keyId, 0, MAX_KEY_ID) ||
-        !isRecord(record.keyPair) ||
-        !isPublicKey(record.keyPair.publicKey) ||
-        !isBytes(record.keyPair.privateKey) ||
-        record.keyPair.privateKey.byteLength !== 32) {
+    // HB-1004 addendum 24: read every field exactly once and
+    // return the validated snapshot (bytes copied). Callers used
+    // to re-read `record.keyPair` after this guard, so a changing
+    // getter handed the engine a pair that was never validated.
+    const keyId = isRecord(record) ? record.keyId : undefined;
+    const keyPair = isRecord(record) ? record.keyPair : undefined;
+    const publicKey = isRecord(keyPair) ? keyPair.publicKey : undefined;
+    const privateKey = isRecord(keyPair) ? keyPair.privateKey : undefined;
+    if (!isIntegerInRange(keyId, 0, MAX_KEY_ID) ||
+        !isPublicKey(publicKey) ||
+        !isBytes(privateKey) ||
+        privateKey.byteLength !== 32) {
         throw new SignalError('corrupt-pre-key', 'stored pre-key record is malformed', {
-            keyId: isRecord(record) ? record.keyId : null
+            keyId: typeof keyId === 'number' ? keyId : null
         });
     }
+    return {
+        keyId,
+        keyPair: { publicKey: new Uint8Array(publicKey), privateKey: new Uint8Array(privateKey) }
+    };
 };
 /**
  * Shape guard for a signed pre-key record loaded from a host store,
@@ -597,18 +643,67 @@ const assertStoredPreKey = (record) => {
  * being handed back as if it were valid.
  */
 const assertStoredSignedPreKey = (record) => {
-    if (!isRecord(record) ||
-        !isIntegerInRange(record.keyId, 0, MAX_KEY_ID) ||
-        !isRecord(record.keyPair) ||
-        !isPublicKey(record.keyPair.publicKey) ||
-        !isBytes(record.keyPair.privateKey) ||
-        record.keyPair.privateKey.byteLength !== 32 ||
-        !isBytes(record.signature) ||
-        record.signature.byteLength !== 64) {
+    // Each field is read once into a local (HB-1004 addendum 43):
+    // validation and the error context must describe the same
+    // values, and a getter that changes between reads must not
+    // turn the guard itself into a raw TypeError.
+    const keyId = isRecord(record) ? record.keyId : undefined;
+    const keyPair = isRecord(record) ? record.keyPair : undefined;
+    const publicKey = isRecord(keyPair) ? keyPair.publicKey : undefined;
+    const privateKey = isRecord(keyPair) ? keyPair.privateKey : undefined;
+    const signature = isRecord(record) ? record.signature : undefined;
+    if (
+    // HB-870 addendum 2: id 0 is corrupt in a STORED record
+    // too, not only at mint and bundle-validation time — a
+    // migrated or hand-written record with keyId 0 used to be
+    // published verbatim by ownPreKeyBundle, and every peer
+    // then rejected the bundle (or the pkmsg built from it)
+    // with no retry receipt. The range matches the mint and
+    // peer-bundle ranges: [1, MAX_KEY_ID].
+    !isIntegerInRange(keyId, 1, MAX_KEY_ID) ||
+        !isPublicKey(publicKey) ||
+        !isBytes(privateKey) ||
+        privateKey.byteLength !== 32 ||
+        !isBytes(signature) ||
+        signature.byteLength !== 64) {
         throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
-            keyId: isRecord(record) ? record.keyId : null
+            keyId: typeof keyId === 'number' ? keyId : null
         });
     }
+    // HB-1004 addendum 24: return the validated snapshot (bytes
+    // copied) so signature verification and the caller's copy
+    // describe the exact values this guard approved — never a
+    // re-read of the stored object.
+    return {
+        keyId: keyId,
+        keyPair: {
+            publicKey: new Uint8Array(publicKey),
+            privateKey: new Uint8Array(privateKey)
+        },
+        signature: new Uint8Array(signature)
+    };
+};
+/**
+ * One-read snapshot of a stored signed pre-key record (HB-1004
+ * addendum 43): the rotation paths validated `current.keyId`
+ * through the shape guard and then read it AGAIN to compute the
+ * next id, so a record whose keyId getter changed between the
+ * reads rotated onto an id that overwrote a live record. Every
+ * field is read exactly once here; a malformed record snapshots
+ * into the same malformed shape, so the guard still refuses it
+ * with its structured error instead of this helper throwing raw.
+ */
+const snapshotSignedPreKeyRecord = (record) => {
+    if (!isRecord(record))
+        return record;
+    const keyPair = record.keyPair;
+    return {
+        keyId: record.keyId,
+        keyPair: (isRecord(keyPair)
+            ? { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey }
+            : keyPair),
+        signature: record.signature
+    };
 };
 /**
  * Consistency companion to the shape guard (HB-577 addendum): a
@@ -621,15 +716,26 @@ const assertStoredSignedPreKey = (record) => {
  * known to be well-formed bytes.
  */
 const assertStoredSignedPreKeySignature = (record, identity) => {
+    // One read per field (HB-1004 addendum 24): the verified
+    // values and the error context must be the same read.
+    const keyId = isRecord(record) ? record.keyId : undefined;
+    const keyPair = isRecord(record) ? record.keyPair : undefined;
+    const publicKey = isRecord(keyPair) ? keyPair.publicKey : undefined;
+    const signature = isRecord(record) ? record.signature : undefined;
+    const identityPublicKey = isRecord(identity) ? identity.publicKey : undefined;
     let valid = false;
     try {
-        valid = engine.curve.verifySignature(Buffer.from(identity.publicKey), Buffer.from(record.keyPair.publicKey), Buffer.from(record.signature));
+        valid =
+            isBytes(identityPublicKey) &&
+                isBytes(publicKey) &&
+                isBytes(signature) &&
+                engine.curve.verifySignature(Buffer.from(identityPublicKey), Buffer.from(publicKey), Buffer.from(signature));
     }
     catch {
         valid = false;
     }
     if (!valid) {
-        throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key signature does not verify against the stored identity key', { keyId: record.keyId });
+        throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key signature does not verify against the stored identity key', { keyId: typeof keyId === 'number' ? keyId : null });
     }
 };
 /** Largest counter value the wire formats carry (an unsigned 32-bit field). */
@@ -707,6 +813,25 @@ const assertSessionRecordShape = (record, id) => {
         }
         if (!isWireCounter(ratchet['previousCounter']))
             fail('a session entry previousCounter is out of range');
+        // HB-636 addendum 15: the pending pre-key block drives the
+        // pkmsg header verbatim at encrypt time, but deserialize
+        // copies its ids unchecked and only base64-decodes the base
+        // key — a string/missing signedKeyId or a truncated baseKey
+        // loaded cleanly, encrypt "succeeded", and the peer rejected
+        // the pkmsg. Refuse the corrupt record here, at load.
+        const pendingPreKey = entry['pendingPreKey'];
+        if (pendingPreKey !== undefined) {
+            const pending = rec(pendingPreKey, 'a session entry pendingPreKey is not an object');
+            if (!isPublicKey(pending['baseKey'])) {
+                fail('a session entry pendingPreKey baseKey is not a 33-byte prefixed public key');
+            }
+            if (!isIntegerInRange(pending['signedKeyId'], 1, MAX_KEY_ID)) {
+                fail('a session entry pendingPreKey signedKeyId is out of range');
+            }
+            if (pending['preKeyId'] !== undefined && !isIntegerInRange(pending['preKeyId'], 1, MAX_KEY_ID)) {
+                fail('a session entry pendingPreKey preKeyId is out of range');
+            }
+        }
         const chains = rec(entry['_chains'], 'a session entry chain map is missing');
         if (closed === -1 && Object.keys(chains).length === 0) {
             fail('an open session entry holds no chains');
@@ -801,6 +926,12 @@ const parseDistributionEnvelope = (bytes) => {
  * about to feed into curve/HMAC primitives is shape-checked at load,
  * so damaged store data produces a structured error instead of a raw
  * TypeError from a Buffer helper or, worse, a silently wrong chain.
+ * Shape is not consistency (HB-936 addenda 1-2): the distribution
+ * snapshot must belong to this state, the signing private key must
+ * be the pair of the public key, and skipped message keys must be
+ * unique and behind the chain. Returns the validated one-read
+ * snapshot (HB-1004 addendum 43); callers use it, never the stored
+ * object they loaded.
  */
 const assertSenderKeyState = (state, stateKey) => {
     const fail = (reason) => {
@@ -810,31 +941,74 @@ const assertSenderKeyState = (state, stateKey) => {
     };
     if (!isRecord(state))
         fail('state is not an object');
-    if (!isIntegerInRange(state.keyId, 0, 0xffffffff))
+    // HB-1004 addendum 43: every field is read exactly once into a
+    // local and the validated snapshot is RETURNED for the caller
+    // to use. Callers used to re-read `existing.signingPublicKey`,
+    // `existing.skippedMessageKeys`, `existing.keyId` and
+    // `existing.signingPrivateKey` after this guard, so a stored
+    // object whose getters changed between reads escaped as a raw
+    // TypeError, retired the wrong sender-key id (reopening the
+    // rollback guard), or minted over a live own state.
+    const keyId = state.keyId;
+    const iteration = state.iteration;
+    const chainKey = state.chainKey;
+    const signingPublicKey = state.signingPublicKey;
+    const signingPrivateKey = state.signingPrivateKey;
+    const skippedRaw = state.skippedMessageKeys;
+    const distributionMessage = state.distributionMessage;
+    if (!isIntegerInRange(keyId, 0, 0xffffffff))
         fail('keyId is out of range');
-    if (!isIntegerInRange(state.iteration, 0, MAX_KEY_ID))
+    if (!isIntegerInRange(iteration, 0, MAX_KEY_ID))
         fail('iteration is out of range');
-    if (!isBytes(state.chainKey) || state.chainKey.byteLength !== 32)
+    if (!isBytes(chainKey) || chainKey.byteLength !== 32)
         fail('chainKey must be 32 bytes');
-    if (!isPublicKey(state.signingPublicKey))
+    if (!isPublicKey(signingPublicKey))
         fail('signingPublicKey must be a 33-byte prefixed curve public key');
-    if (state.signingPrivateKey !== undefined &&
-        (!isBytes(state.signingPrivateKey) || state.signingPrivateKey.byteLength !== 32)) {
+    if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || signingPrivateKey.byteLength !== 32)) {
         fail('signingPrivateKey must be 32 bytes');
     }
-    if (!Array.isArray(state.skippedMessageKeys) || state.skippedMessageKeys.length > MAX_SKIPPED_MESSAGE_KEYS) {
+    if (!Array.isArray(skippedRaw) || skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
         fail(`skippedMessageKeys must be an array of at most ${MAX_SKIPPED_MESSAGE_KEYS} entries`);
     }
-    for (const entry of state.skippedMessageKeys) {
-        if (!isRecord(entry) ||
-            !isIntegerInRange(entry.iteration, 0, MAX_KEY_ID) ||
-            !isBytes(entry.messageKey) ||
-            entry.messageKey.byteLength !== 32) {
+    // The guards above have proven these shapes; name the proven
+    // types once for the consistency checks and snapshot below.
+    const validKeyId = keyId;
+    const validIteration = iteration;
+    const validChainKey = chainKey;
+    const validSigningPublicKey = signingPublicKey;
+    const validSigningPrivateKey = signingPrivateKey;
+    const validDistributionMessage = distributionMessage;
+    const skippedMessageKeys = [];
+    const skippedIterations = new Set();
+    for (const entry of skippedRaw) {
+        const entryIteration = isRecord(entry) ? entry.iteration : undefined;
+        const entryMessageKey = isRecord(entry) ? entry.messageKey : undefined;
+        if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || entryMessageKey.byteLength !== 32) {
             fail('a skipped message key entry is malformed');
         }
+        // HB-936 addendum 1: two entries for one iteration let the
+        // same group ciphertext decrypt twice — consumption splices
+        // a single entry, so the duplicate resurrects the message
+        // key the first decrypt already spent.
+        const validEntryIteration = entryIteration;
+        const validEntryMessageKey = entryMessageKey;
+        if (skippedIterations.has(validEntryIteration)) {
+            fail('skippedMessageKeys holds two entries for one iteration');
+        }
+        skippedIterations.add(validEntryIteration);
+        // HB-936 addendum 2: a skipped entry at or ahead of the
+        // chain iteration is equally a replay hole — the skipped
+        // arm decrypts it without advancing the chain, and the
+        // chain arm then derives the same message key again for
+        // the redelivery. Production only ever buffers skipped
+        // keys BEHIND the chain position.
+        if (validEntryIteration >= validIteration) {
+            fail('a skipped message key entry is not behind the chain iteration');
+        }
+        skippedMessageKeys.push({ iteration: validEntryIteration, messageKey: new Uint8Array(validEntryMessageKey) });
     }
-    if (state.distributionMessage !== undefined) {
-        if (!isBytes(state.distributionMessage) || state.distributionMessage.byteLength === 0) {
+    if (validDistributionMessage !== undefined) {
+        if (!isBytes(validDistributionMessage) || validDistributionMessage.byteLength === 0) {
             fail('distributionMessage must be non-empty bytes');
         }
         // HB-936: a non-empty snapshot is not enough — garbage bytes
@@ -843,40 +1017,64 @@ const assertSenderKeyState = (state, stateKey) => {
         // onboarding stayed dead until a rotation. The snapshot must
         // parse as the same v:1 distribution envelope the receive
         // path accepts.
+        let snapshot;
         try {
-            parseDistributionEnvelope(state.distributionMessage);
+            snapshot = parseDistributionEnvelope(validDistributionMessage);
         }
         catch {
             fail('distributionMessage is not a valid distribution envelope');
         }
+        if (snapshot === undefined)
+            fail('distributionMessage is not a valid distribution envelope');
+        const validSnapshot = snapshot;
+        // HB-936 addendum 1: parseable is still not consistent. A
+        // snapshot captured from a DIFFERENT chain (another group,
+        // a pre-rotation state) parses cleanly, is handed to peers
+        // verbatim, and onboards them onto a chain this state will
+        // never encrypt under — group onboarding dead until a
+        // rotation, exactly the HB-936 failure one level up. The
+        // snapshot's key id and signing key must be THIS state's;
+        // its iteration and chain key legitimately lag behind.
+        if (validSnapshot.keyId !== validKeyId ||
+            validSnapshot.signingPublicKey.byteLength !== validSigningPublicKey.byteLength ||
+            !validSnapshot.signingPublicKey.every((byte, index) => byte === validSigningPublicKey[index])) {
+            fail('distributionMessage does not belong to this sender-key state');
+        }
     }
-};
-/**
- * Deep copy of a sender-key state. The SignalStore contract allows a
- * store to hand out live references to its stored objects, so the
- * group paths copy the loaded state before mutating it: chain
- * advances and skipped-key consumption must reach the store only
- * through the save that follows a successful encrypt/decrypt, never
- * by aliasing side effect when the operation then fails (HB-559).
- */
-const copySenderKeyState = (state) => {
-    const out = {
-        keyId: state.keyId,
-        iteration: state.iteration,
-        chainKey: new Uint8Array(state.chainKey),
-        signingPublicKey: new Uint8Array(state.signingPublicKey),
-        skippedMessageKeys: state.skippedMessageKeys.map((entry) => ({
-            iteration: entry.iteration,
-            messageKey: new Uint8Array(entry.messageKey)
-        }))
+    if (validSigningPrivateKey !== undefined) {
+        // HB-936 addendum 1: a 32-byte private key that is not the
+        // pair of signingPublicKey passed the shape check, encrypted
+        // happily, and produced group ciphertext every peer rejected
+        // as invalid — the sender could never tell its own stored
+        // state was the broken half. Prove the pair by signing a
+        // fixed probe and verifying it under the stored public key.
+        let pairWhole = false;
+        try {
+            const probe = new TextEncoder().encode('sender-key signing pair probe');
+            const signature = engine.curve.calculateSignature(Buffer.from(validSigningPrivateKey), Buffer.from(probe));
+            pairWhole = engine.curve.verifySignature(Buffer.from(validSigningPublicKey), Buffer.from(probe), Buffer.from(signature));
+        }
+        catch {
+            pairWhole = false;
+        }
+        if (!pairWhole) {
+            fail('signingPrivateKey is not the pair of signingPublicKey');
+        }
+    }
+    const snapshotState = {
+        keyId: validKeyId,
+        iteration: validIteration,
+        chainKey: new Uint8Array(validChainKey),
+        signingPublicKey: new Uint8Array(validSigningPublicKey),
+        skippedMessageKeys
     };
-    if (state.signingPrivateKey) {
-        out.signingPrivateKey = new Uint8Array(state.signingPrivateKey);
+    if (validSigningPrivateKey !== undefined) {
+        snapshotState.signingPrivateKey = new Uint8Array(validSigningPrivateKey);
     }
-    if (state.distributionMessage) {
-        out.distributionMessage = new Uint8Array(state.distributionMessage);
+    if (validDistributionMessage !== undefined) {
+        snapshotState.distributionMessage = new Uint8Array(validDistributionMessage);
     }
-    return out;
+    return snapshotState;
 };
 /**
  * Copies of key records handed back to callers (HB-559 facet): the
@@ -886,17 +1084,28 @@ const copySenderKeyState = (state) => {
  * provider return value carrying key material or a snapshot is a
  * fresh copy — the same pattern createSignedPreKeyRaw already used.
  */
-const copyPreKeyRecord = (record) => ({
-    keyId: record.keyId,
-    keyPair: {
-        publicKey: new Uint8Array(record.keyPair.publicKey),
-        privateKey: new Uint8Array(record.keyPair.privateKey)
-    }
-});
-const copySignedPreKeyRecord = (record) => ({
-    ...copyPreKeyRecord(record),
-    signature: new Uint8Array(record.signature)
-});
+const copyPreKeyRecord = (record) => {
+    // One read per field (HB-1004 addendum 24): a changing getter
+    // must not splice halves of two different records together.
+    const keyId = record.keyId;
+    const keyPair = record.keyPair;
+    const publicKey = keyPair.publicKey;
+    const privateKey = keyPair.privateKey;
+    return {
+        keyId,
+        keyPair: {
+            publicKey: new Uint8Array(publicKey),
+            privateKey: new Uint8Array(privateKey)
+        }
+    };
+};
+const copySignedPreKeyRecord = (record) => {
+    const signature = record.signature;
+    return {
+        ...copyPreKeyRecord(record),
+        signature: new Uint8Array(signature)
+    };
+};
 export class EngineSignalProvider {
     kind = 'engine';
     store;
@@ -1008,15 +1217,24 @@ export class EngineSignalProvider {
     seedPreKeysMinted = false;
     /**
      * The one-time pre-key id the last FLAGGED one-key bundle
-     * handed out (HB-980): while that key is still stored it has
-     * not been consumed, so the next flagged (recovery-receipt)
-     * bundle re-offers it instead of minting — see
-     * ownPreKeyBundleLocked. Only flagged mints are recorded, so a
-     * key a publication bundle handed out is never re-offered
-     * (HB-528 addendum). In-memory only, like the other marks: a
-     * fresh instance mints once, then reuses.
+     * handed out PER RECOVERING PEER (HB-980, addendum 1): while
+     * that key is still stored it has not been consumed, so the
+     * next flagged (recovery-receipt) bundle FOR THE SAME PEER
+     * re-offers it instead of minting — see ownPreKeyBundleLocked.
+     * The peer binding is the safety condition: re-offering one
+     * key to two different peers means the second peer's pre-key
+     * message fails `signal/missing-pre-key` once the first
+     * consumes it (the HB-528 addendum rule the unbound reuse
+     * violated). Only flagged mints are recorded, so a key a
+     * publication bundle handed out is never re-offered. Bounded
+     * (invariant A): at most 64 peers are remembered, oldest
+     * evicted first — an evicted peer simply mints on its next
+     * receipt. In-memory only, like the other marks: a fresh
+     * instance mints once per peer, then reuses. A caller that
+     * names no peer shares the single `undefined` slot, which is
+     * why the contract requires recovery callers to name theirs.
      */
-    lastBundlePreKeyId;
+    lastBundlePreKeyByPeer = new Map();
     operationTimeoutMs;
     onStoreFailure;
     // The default store carries no onEvict hook by design: eviction
@@ -1039,11 +1257,28 @@ export class EngineSignalProvider {
         this.store = store;
         this.storage = new EngineStorageAdapter(store, () => this.ensureIdentity());
         const configured = options.operationTimeoutMs;
+        // HB-773 addendum 1: a fractional timeout below 0.5 rounded
+        // to 0, and every operation then raced a 0ms timer into
+        // `signal/lock-timeout`. A positive configured value means
+        // "bound the wait", never "fail instantly", so the rounded
+        // value floors at 1ms.
         this.operationTimeoutMs =
             configured !== undefined && Number.isFinite(configured) && configured > 0
-                ? Math.min(Math.round(configured), MAX_TIMER_MS)
+                ? Math.min(Math.max(1, Math.round(configured)), MAX_TIMER_MS)
                 : DEFAULT_OPERATION_TIMEOUT_MS;
-        this.onStoreFailure = options.onStoreFailure;
+        const onStoreFailure = options.onStoreFailure;
+        // HB-773 addendum 1: a non-function seam was accepted
+        // silently and every call site swallowed the resulting
+        // TypeError, so the host believed failures were being
+        // reported when nothing could ever be delivered. Refuse
+        // the misconfiguration at construction, like the other
+        // host hooks in this tree.
+        if (onStoreFailure !== undefined && typeof onStoreFailure !== 'function') {
+            throw new SignalError('invalid-argument', 'EngineSignalProvider options.onStoreFailure must be a function', {
+                received: typeof onStoreFailure
+            });
+        }
+        this.onStoreFailure = onStoreFailure;
     }
     /**
      * Retry a store write that failed after a successful decrypt
@@ -1057,18 +1292,35 @@ export class EngineSignalProvider {
      * still fails — the caller needs that answer to decide whether
      * a write deferred on this failure (HB-660 addendum 3) may run.
      */
+    /**
+     * Deliver one failure to the host seam (HB-676 addendum 26):
+     * the callback is documented as ignoring throws, and a host
+     * seam is naturally async — a returned promise that rejects
+     * must be swallowed too, or it escapes as an unhandled
+     * rejection from a path that already won its plaintext. A
+     * thenable whose `then` getter itself throws is treated the
+     * same as a synchronous throw: ignored.
+     */
+    noteStoreFailure(error) {
+        try {
+            const returned = this.onStoreFailure?.(error);
+            if (returned !== null &&
+                (typeof returned === 'object' || typeof returned === 'function') &&
+                typeof returned.then === 'function') {
+                void Promise.resolve(returned).then(() => undefined, () => undefined);
+            }
+        }
+        catch {
+            // The plaintext won; a host callback never takes it back.
+        }
+    }
     async retryStoreWrite(write, firstError, context) {
         try {
             await write();
             return true;
         }
         catch {
-            try {
-                this.onStoreFailure?.(new SignalError('store-failed', `session store write failed after a successful decrypt: ${describe(firstError)}`, context));
-            }
-            catch {
-                // The plaintext won; a host callback never takes it back.
-            }
+            this.noteStoreFailure(new SignalError('store-failed', `session store write failed after a successful decrypt: ${describe(firstError)}`, context));
             return false;
         }
     }
@@ -1133,14 +1385,20 @@ export class EngineSignalProvider {
         if (!Array.isArray(raw)) {
             throw new SignalError('corrupt-pre-key', 'the store returned a non-array pre-key id list');
         }
+        // HB-1004 addendum 36: build the returned list during
+        // validation. Returning the store's live array let a
+        // changing element getter poison the high-water mark with
+        // a value that was never validated.
+        const ids = [];
         for (const id of raw) {
             if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
                 throw new SignalError('corrupt-pre-key', `the store returned an invalid pre-key id: ${String(id)}`, {
                     keyId: String(id)
                 });
             }
+            ids.push(id);
         }
-        return raw;
+        return ids;
     }
     async loadValidatedPreKeyHighWater() {
         if (typeof this.store.loadPreKeyHighWater !== 'function')
@@ -1201,14 +1459,19 @@ export class EngineSignalProvider {
         if (!Array.isArray(raw)) {
             throw new SignalError('corrupt-signed-pre-key', 'the store returned a non-array signed pre-key id list');
         }
+        // HB-1004 addendum 36: same one-pass snapshot as the
+        // one-time id enumeration above — the sweep must iterate
+        // the validated values, not a second read of a live array.
+        const ids = [];
         for (const id of raw) {
             if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
                 throw new SignalError('corrupt-signed-pre-key', `the store returned an invalid signed pre-key id: ${String(id)}`, {
                     keyId: String(id)
                 });
             }
+            ids.push(id);
         }
-        return raw;
+        return ids;
     }
     async saveValidatedPreKeyHighWater(mark) {
         if (typeof this.store.savePreKeyHighWater !== 'function')
@@ -1266,8 +1529,11 @@ export class EngineSignalProvider {
         // can ever serve, and the poisoned record then became the
         // "current" signed pre-key whose own bundle check failed
         // forever. Reject before anything is generated or saved.
-        if (!isIntegerInRange(keyId, 0, MAX_KEY_ID)) {
-            throw new SignalError('invalid-argument', `signed pre-key id must be an integer in [0, ${MAX_KEY_ID}]: ${keyId}`, {
+        // HB-870 addendum 2: the raw mint is the funnel every path
+        // shares, so the [1, MAX] range is enforced here too — no
+        // internal caller may mint the unpublishable id 0 either.
+        if (!isIntegerInRange(keyId, 1, MAX_KEY_ID)) {
+            throw new SignalError('invalid-argument', `signed pre-key id must be an integer in [1, ${MAX_KEY_ID}]: ${keyId}`, {
                 keyId
             });
         }
@@ -1371,14 +1637,19 @@ export class EngineSignalProvider {
      * identity rather than generating a random one.
      */
     async seedIdentity(seed) {
-        assertStoredIdentity(seed?.identity);
-        assertStoredRegistrationId(seed?.registrationId);
+        // One-read snapshot (HB-1004 addendum 43): the locked body
+        // compares and saves these exact bytes, never a re-read of
+        // the caller's object after validation.
+        const snapshot = {
+            identity: assertStoredIdentity(seed?.identity),
+            registrationId: assertStoredRegistrationId(seed?.registrationId)
+        };
         // Captured synchronously at call time: an attempt already in
         // flight is queued AHEAD of this seed on the identity chain,
         // so awaiting it inside the locked body can never deadlock
         // against an attempt queued behind the seed.
         const inFlight = this.identityReady;
-        return this.serializeOp('identity', () => this.seedIdentityLocked(seed, inFlight));
+        return this.serializeOp('identity', () => this.seedIdentityLocked(snapshot, inFlight));
     }
     async seedIdentityLocked(seed, inFlight) {
         if (inFlight) {
@@ -1389,7 +1660,18 @@ export class EngineSignalProvider {
             await inFlight.then(() => undefined, () => undefined);
         }
         try {
-            const existingIdentity = await this.store.loadIdentity();
+            // HB-1004 addendum 48: snapshot the stored identity
+            // through the shape guard before comparing. The raw
+            // record's fields were read twice each (.length, then
+            // .some), so a getter that changed between reads made
+            // a divergent stored identity compare equal to the
+            // seed and the HB-967 heal never ran; a malformed
+            // record also escaped as store-failed instead of the
+            // corrupt-identity diagnosis every other load path
+            // gives. The snapshot is the only value compared,
+            // swept, or served from here on.
+            const loadedIdentity = await this.store.loadIdentity();
+            const existingIdentity = loadedIdentity === undefined ? undefined : assertStoredIdentity(loadedIdentity);
             const existingRegistrationId = await this.store.loadRegistrationId();
             const identityDiverges = existingIdentity !== undefined &&
                 (existingIdentity.publicKey.length !== seed.identity.publicKey.length ||
@@ -1422,9 +1704,24 @@ export class EngineSignalProvider {
                 };
                 await this.store.saveIdentity(identity);
                 await this.store.saveRegistrationId(seed.registrationId);
-                if (identityDiverges) {
-                    const currentSignedPreKey = await this.store.loadSignedPreKey();
-                    if (currentSignedPreKey !== undefined) {
+                if (identityDiverges && existingIdentity !== undefined) {
+                    // HB-967 addendum 1: "follow the reseed discipline"
+                    // means ALL of it. The heal used to replace the
+                    // identity and mint one fresh signed pre-key, but
+                    // left every established 1:1 session and peer pin
+                    // bound to the replaced identity (the ratchet MAC
+                    // covers both identity keys, so those records are
+                    // corpses whose Bad MAC is classified as a content
+                    // failure — no strike escalation, no retry
+                    // receipt, no self-heal, ever) and left every older
+                    // signed pre-key signed by the replaced identity
+                    // wedged behind the never-re-mint rule. Run the
+                    // same two sweeps the reseed path runs (HB-861,
+                    // HB-890). A registration-id-only divergence keeps
+                    // its sessions: the MAC does not cover that value.
+                    const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                    if (loadedSignedPreKey !== undefined) {
+                        const currentSignedPreKey = snapshotSignedPreKeyRecord(loadedSignedPreKey);
                         let pairWhole = true;
                         try {
                             assertStoredSignedPreKeySignature(currentSignedPreKey, identity);
@@ -1435,7 +1732,9 @@ export class EngineSignalProvider {
                         if (!pairWhole) {
                             await this.createSignedPreKeyRaw(identity, currentSignedPreKey.keyId + 1);
                         }
+                        await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
                     }
+                    await this.invalidateIdentityBoundState();
                 }
                 this.identityEstablishedInProcess = true;
                 return;
@@ -1473,13 +1772,15 @@ export class EngineSignalProvider {
      * next identity read re-loads from the store.
      */
     async reseedIdentity(seed) {
-        assertStoredIdentity(seed?.identity);
-        assertStoredRegistrationId(seed?.registrationId);
+        const snapshot = {
+            identity: assertStoredIdentity(seed?.identity),
+            registrationId: assertStoredRegistrationId(seed?.registrationId)
+        };
         // Same capture discipline as seedIdentity: an attempt in
         // flight is queued ahead of this call on the identity
         // chain, so awaiting it inside the locked body is safe.
         const inFlight = this.identityReady;
-        const run = this.serializeOp('identity', () => this.reseedIdentityLocked(seed, inFlight));
+        const run = this.serializeOp('identity', () => this.reseedIdentityLocked(snapshot, inFlight));
         // Publish the in-flight marker synchronously (HB-917 /
         // HB-863 add. 1): an ensureIdentity that starts while this
         // reseed runs joins it instead of serving the stale memo.
@@ -1498,7 +1799,13 @@ export class EngineSignalProvider {
         }
         try {
             this.identityEstablishedInProcess = true;
-            const existingIdentity = await this.store.loadIdentity();
+            // HB-1004 addendum 48: same snapshot discipline as
+            // seedIdentityLocked — comparing the raw record read
+            // each field twice, so a changing getter made a
+            // divergent stored identity compare same and the
+            // reseed early-returned as a no-op.
+            const loadedIdentity = await this.store.loadIdentity();
+            const existingIdentity = loadedIdentity === undefined ? undefined : assertStoredIdentity(loadedIdentity);
             const existingRegistrationId = await this.store.loadRegistrationId();
             const sameIdentity = existingIdentity !== undefined &&
                 existingIdentity.publicKey.length === seed.identity.publicKey.length &&
@@ -1553,7 +1860,8 @@ export class EngineSignalProvider {
                 // identity: mint a fresh one under the new identity at
                 // the next id, so the "current" record (the highest id)
                 // verifies against the identity now advertised.
-                const currentSignedPreKey = await this.store.loadSignedPreKey();
+                const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                const currentSignedPreKey = loadedSignedPreKey ? snapshotSignedPreKeyRecord(loadedSignedPreKey) : undefined;
                 await this.createSignedPreKeyRaw(identity, (currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1) + 1);
                 // HB-861: the mint above only covers the NEXT id — every
                 // older signed pre-key is still signed by the previous
@@ -1771,12 +2079,7 @@ export class EngineSignalProvider {
     }
     /** Surface a failed reseed rollback write on the host seam; never throws (HB-863 add. 3). */
     noteReseedRollbackFailure(err, slot) {
-        try {
-            this.onStoreFailure?.(new SignalError('store-failed', `failed to roll back the ${slot} during a failed reseed: ${describe(err)}`, { slot }));
-        }
-        catch {
-            // A host callback must not mask the original reseed error.
-        }
+        this.noteStoreFailure(new SignalError('store-failed', `failed to roll back the ${slot} during a failed reseed: ${describe(err)}`, { slot }));
     }
     /**
      * Post-reseed signed pre-key verification, queued on the
@@ -1792,11 +2095,16 @@ export class EngineSignalProvider {
         const heal = this.chainOp('prekeys', async () => {
             try {
                 const { identity } = await this.ensureIdentity();
-                const current = await this.store.loadSignedPreKey();
-                if (current === undefined) {
+                const loaded = await this.store.loadSignedPreKey();
+                if (loaded === undefined) {
                     return;
                 }
+                const current = snapshotSignedPreKeyRecord(loaded);
                 try {
+                    // HB-870 addendum 2: id 0 is unpublishable even
+                    // with a valid signature; heal it like a mismatch.
+                    if (current.keyId === 0)
+                        throw new Error('signed pre-key id 0');
                     assertStoredSignedPreKeySignature(current, identity);
                     return;
                 }
@@ -1814,12 +2122,7 @@ export class EngineSignalProvider {
     }
     /** Surface a reseed sweep failure on the host seam; never throws (HB-890). */
     noteReseedSweepFailure(err, context) {
-        try {
-            this.onStoreFailure?.(new SignalError('store-failed', `failed to drop identity-bound state during a reseed: ${describe(err)}`, context));
-        }
-        catch {
-            // A host callback must not fail the reseed either.
-        }
+        this.noteStoreFailure(new SignalError('store-failed', `failed to drop identity-bound state during a reseed: ${describe(err)}`, context));
     }
     /**
      * Re-mint, under `newIdentity`, every stored signed pre-key id
@@ -1933,9 +2236,8 @@ export class EngineSignalProvider {
         if (!identity || registrationId === undefined) {
             throw new SignalError('identity-failed', 'the signal store holds no complete identity pair during a reseed');
         }
-        assertStoredIdentity(identity);
         assertStoredRegistrationId(registrationId);
-        return { identity, registrationId };
+        return { identity: assertStoredIdentity(identity), registrationId };
     }
     /** Identity material is generated once, through the store, then reused. */
     ensureIdentity() {
@@ -1994,7 +2296,7 @@ export class EngineSignalProvider {
                     await this.store.saveIdentity(identity);
                 }
                 else {
-                    assertStoredIdentity(identity);
+                    identity = assertStoredIdentity(identity);
                 }
                 let registrationId = await this.store.loadRegistrationId();
                 if (registrationId !== undefined) {
@@ -2010,7 +2312,8 @@ export class EngineSignalProvider {
                 // publishable bundle needs one-time pre-keys. Bootstrap
                 // both here, through the raw helpers only — the public
                 // generators await this very promise.
-                const signedPreKey = await this.store.loadSignedPreKey();
+                const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                const signedPreKey = loadedSignedPreKey ? snapshotSignedPreKeyRecord(loadedSignedPreKey) : undefined;
                 if (!signedPreKey) {
                     await this.createSignedPreKeyRaw(identity, INITIAL_SIGNED_PRE_KEY_ID);
                 }
@@ -2029,7 +2332,13 @@ export class EngineSignalProvider {
                     // from the first bundle on. A record too malformed
                     // to name a next id fails the mint's own id check
                     // and surfaces loudly instead of healing over it.
-                    let pairWhole = true;
+                    // HB-870 addendum 2: a stored record with keyId 0
+                    // (migrated legacy material) can carry a perfectly
+                    // valid signature and still be unpublishable —
+                    // every peer rejects a bundle whose signed
+                    // pre-key id is 0. It heals exactly like a
+                    // signature mismatch: mint the next id (1).
+                    let pairWhole = signedPreKey.keyId !== 0;
                     try {
                         assertStoredSignedPreKeySignature(signedPreKey, identity);
                     }
@@ -2042,18 +2351,50 @@ export class EngineSignalProvider {
                 }
                 const preKeyIds = await this.loadValidatedPreKeyIds();
                 if (preKeyIds.length === 0) {
-                    await this.createPreKeysRaw(INITIAL_PRE_KEY_START_ID, INITIAL_PRE_KEY_COUNT);
-                    // HB-619 addendum 3: remember that the seed batch is
-                    // this instance's own mint (see the field comment).
-                    this.seedPreKeysMinted = true;
+                    // HB-966 addendum 1: an empty pre-key store is not
+                    // proof nothing was ever published. Migration
+                    // seeds the persisted high-water mark even when
+                    // zero pre-keys survive, and the bundle/generator
+                    // paths both absorb that mark before minting —
+                    // the bootstrap seed mint ignored it and re-minted
+                    // ids 1..30 over the mark, turning a peer's
+                    // recoverable missing-pre-key into a silent
+                    // invalid-ciphertext against fresh material.
+                    // Absorb the mark here too: seed above it, and do
+                    // not claim the batch as unpublished inventory.
+                    const persisted = await this.loadValidatedPreKeyHighWater();
+                    if (persisted !== undefined && persisted >= INITIAL_PRE_KEY_START_ID) {
+                        if (persisted > this.oneTimePreKeyHighWater)
+                            this.oneTimePreKeyHighWater = persisted;
+                        if (persisted > this.publishedPreKeyHighWater)
+                            this.publishedPreKeyHighWater = persisted;
+                        const startId = persisted + 1;
+                        const count = Math.min(INITIAL_PRE_KEY_COUNT, MAX_KEY_ID - persisted);
+                        if (count > 0) {
+                            await this.createPreKeysRaw(startId, count);
+                        }
+                    }
+                    else {
+                        await this.createPreKeysRaw(INITIAL_PRE_KEY_START_ID, INITIAL_PRE_KEY_COUNT);
+                        // HB-619 addendum 3: remember that the seed batch is
+                        // this instance's own mint (see the field comment).
+                        this.seedPreKeysMinted = true;
+                    }
                 }
+                // HB-967 addendum 2: the established flag is set only
+                // once this attempt has actually established the
+                // identity it serves. It used to latch synchronously
+                // when the attempt was CREATED, so one transiently
+                // failing pre-seed bootstrap permanently disabled the
+                // seed-heal for this instance even though nothing was
+                // ever established.
+                this.identityEstablishedInProcess = true;
                 return { identity, registrationId };
             }).catch((err) => {
                 throw err instanceof SignalError
                     ? err
                     : new SignalError('identity-failed', `failed to initialise signal identity: ${describe(err)}`);
             });
-            this.identityEstablishedInProcess = true;
             this.identityReady = attempt;
             // A bootstrap that FAILS frees the memo so the next call
             // starts a fresh attempt — but only once the attempt has
@@ -2235,12 +2576,29 @@ export class EngineSignalProvider {
             throw new SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`);
         }
         if (existing) {
+            // One-read snapshot (HB-1004 addendum 43): validation,
+            // signature check and the returned copy all describe
+            // the same field values.
+            existing = snapshotSignedPreKeyRecord(existing);
+            // The guard returns the validated snapshot; verify and
+            // copy THAT, never a re-read (HB-1004 addendum 24).
             // The loaded record is shape-validated before it is
             // copied (HB-800): a host store can hand back a record
             // with no key pair or no signature, which the copy would
             // either deref into a raw TypeError or hand back as if
             // it were valid.
-            assertStoredSignedPreKey(existing);
+            existing = assertStoredSignedPreKey(existing);
+            // HB-1017: the returned record must be the id that was
+            // asked for. A store answering loadSignedPreKey(7)
+            // with a record naming 107 made this call hand back
+            // 107 and never mint 7, so a bundle built from the
+            // result published an id no stored private key
+            // answers to. Mismatch is corrupt, not a mint: the
+            // slot is occupied by something unidentifiable, and
+            // overwriting it could strand a published key.
+            if (existing.keyId !== keyId) {
+                throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record keyId does not match the requested id', { keyId: existing.keyId, requestedKeyId: keyId });
+            }
             // Shape is not consistency (HB-577 addendum 2): the
             // record is also verified against the current
             // identity before it is handed back, exactly as the
@@ -2258,15 +2616,36 @@ export class EngineSignalProvider {
      * one-time pre-keys continuing after the highest stored id.
      */
     async ownPreKeyBundle(options) {
+        // HB-1004 addenda 6/15: snapshot the options synchronously
+        // at call time, one read per field. The locked body used to
+        // read rotateSignedPreKey only after identity/store awaits
+        // (and the reuse flag on a second read), so mutating the
+        // options object after the call rotated a signed pre-key
+        // nobody asked to rotate or recorded a publication bundle
+        // for re-offer.
+        const snapshot = {
+            oneTimeCount: options?.oneTimeCount,
+            rotateSignedPreKey: options?.rotateSignedPreKey,
+            reuseUnconsumedOneTimeKey: options?.reuseUnconsumedOneTimeKey,
+            reusePeerId: options?.reusePeerId
+        };
         // The whole bundle assembly is one load-modify-save unit (read
         // the stored signed pre-key, maybe rotate it, read the one-time
         // id space, mint the next batch): it runs inside the 'prekeys'
         // chain, so two concurrent bundles can never mint the same ids
         // with different material (HB-528 addendum, run-1445).
-        return this.serializeOp('prekeys', () => this.ownPreKeyBundleLocked(options));
+        return this.serializeOp('prekeys', () => this.ownPreKeyBundleLocked(snapshot));
     }
     async ownPreKeyBundleLocked(options) {
         const oneTimeCount = options?.oneTimeCount;
+        const rotateSignedPreKey = options?.rotateSignedPreKey === true;
+        const reuseUnconsumedOneTimeKey = options?.reuseUnconsumedOneTimeKey === true;
+        const reusePeerId = options?.reusePeerId;
+        if (reusePeerId !== undefined && (typeof reusePeerId !== 'string' || reusePeerId.length === 0 || reusePeerId.length > 256)) {
+            throw new SignalError('invalid-argument', 'ownPreKeyBundle: reusePeerId must be a non-empty string', {
+                received: typeof reusePeerId
+            });
+        }
         if (!isIntegerInRange(oneTimeCount, 0, MAX_PRE_KEY_COUNT)) {
             throw new SignalError('invalid-argument', `ownPreKeyBundle: oneTimeCount must be an integer in [0, ${MAX_PRE_KEY_COUNT}]`, { oneTimeCount: oneTimeCount ?? null });
         }
@@ -2275,25 +2654,31 @@ export class EngineSignalProvider {
         // other (HB-702 addendum 2): a throwing host store — or no
         // store at all — surfaces as a structured SignalError, never
         // a raw host error escaping ownPreKeyBundle.
-        let current;
+        let loadedCurrent;
         try {
-            current = await this.store.loadSignedPreKey();
+            loadedCurrent = await this.store.loadSignedPreKey();
         }
         catch (err) {
             if (err instanceof SignalError)
                 throw err;
             throw new SignalError('store-failed', `failed to load the signed pre-key: ${describe(err)}`);
         }
-        if (!current) {
+        if (!loadedCurrent) {
             // ensureIdentity bootstraps a signed pre-key, so reaching
             // this means the store lost it in between — a loud failure,
             // never a bundle with a fabricated key.
             throw new SignalError('missing-signed-pre-key', 'no signed pre-key is stored for this identity');
         }
+        // One-read snapshot before validation (HB-1004 addendum
+        // 43): the rotation below computes the next id from this
+        // exact keyId. Re-reading the stored record after the
+        // guard let a changing keyId getter rotate onto a live id
+        // and overwrite its private key.
+        let current = snapshotSignedPreKeyRecord(loadedCurrent);
         // The bundle is published verbatim, so a damaged stored record
         // must fail here rather than ship malformed key material
         // (the shared shape guard, HB-800).
-        assertStoredSignedPreKey(current);
+        current = assertStoredSignedPreKey(current);
         // Shape is not consistency (HB-577 addendum): a stored signed
         // pre-key whose signature does not verify against the stored
         // identity key means the two halves of the bootstrap landed
@@ -2302,9 +2687,9 @@ export class EngineSignalProvider {
         // instead of shipping the corrupt pair.
         assertStoredSignedPreKeySignature(current, identity);
         let signedPreKeyChanged = false;
-        if (options.rotateSignedPreKey) {
+        if (rotateSignedPreKey) {
             const nextKeyId = current.keyId + 1;
-            if (!isIntegerInRange(nextKeyId, 0, MAX_KEY_ID)) {
+            if (!isIntegerInRange(nextKeyId, 1, MAX_KEY_ID)) {
                 throw new SignalError('invalid-argument', 'ownPreKeyBundle: signed pre-key id cannot rotate past the maximum key id', {
                     keyId: current.keyId
                 });
@@ -2363,15 +2748,32 @@ export class EngineSignalProvider {
             // bundles that can both reach peers must carry
             // different one-time key ids (HB-528 addendum), so an
             // unflagged one-key bundle always mints.
-            if (oneTimeCount === 1 &&
-                options.reuseUnconsumedOneTimeKey === true &&
-                this.lastBundlePreKeyId !== undefined &&
-                ids.includes(this.lastBundlePreKeyId)) {
+            // HB-980 addendum 1: the re-offer is bound to the peer
+            // the key was first handed to. A different recovering
+            // peer mints its own key below; it must never receive
+            // a key another peer may consume first.
+            const reusableKeyId = reuseUnconsumedOneTimeKey ? this.lastBundlePreKeyByPeer.get(reusePeerId) : undefined;
+            if (oneTimeCount === 1 && reusableKeyId !== undefined && ids.includes(reusableKeyId)) {
                 try {
-                    const stored = await this.store.loadPreKey(this.lastBundlePreKeyId);
+                    const stored = await this.store.loadPreKey(reusableKeyId);
                     if (stored !== undefined) {
-                        assertStoredPreKey(stored);
-                        preKeys = [copyPreKeyRecord(stored)];
+                        const snapshot = assertStoredPreKey(stored);
+                        // HB-1017: the re-offered record must be the
+                        // id that was handed out before. A record
+                        // naming a different id would publish an id
+                        // whose private half is not stored under
+                        // that name, and the peer's pre-key message
+                        // would fail with no local cause. Mismatch
+                        // is corrupt and falls through to the mint
+                        // below, exactly like a load failure.
+                        if (snapshot.keyId !== reusableKeyId) {
+                            throw new SignalError('corrupt-pre-key', 'stored pre-key record keyId does not match the requested id', { keyId: snapshot.keyId, requestedKeyId: reusableKeyId });
+                        }
+                        preKeys = [snapshot];
+                        // Refresh recency so an actively recovering
+                        // peer is not the eviction victim.
+                        this.lastBundlePreKeyByPeer.delete(reusePeerId);
+                        this.lastBundlePreKeyByPeer.set(reusePeerId, reusableKeyId);
                     }
                 }
                 catch {
@@ -2403,8 +2805,13 @@ export class EngineSignalProvider {
                 // Only a flagged (recovery-receipt) mint is recorded
                 // for re-offer: a key an unflagged bundle published
                 // may already be in a peer's hands (HB-528 addendum).
-                if (oneTimeCount === 1 && options.reuseUnconsumedOneTimeKey === true && preKeys[0] !== undefined) {
-                    this.lastBundlePreKeyId = preKeys[0].keyId;
+                if (oneTimeCount === 1 && reuseUnconsumedOneTimeKey && preKeys[0] !== undefined) {
+                    this.lastBundlePreKeyByPeer.delete(reusePeerId);
+                    this.lastBundlePreKeyByPeer.set(reusePeerId, preKeys[0].keyId);
+                    while (this.lastBundlePreKeyByPeer.size > 64) {
+                        const oldest = this.lastBundlePreKeyByPeer.keys().next().value;
+                        this.lastBundlePreKeyByPeer.delete(oldest);
+                    }
                 }
             }
         }
@@ -2418,41 +2825,56 @@ export class EngineSignalProvider {
         if (!isRecord(bundle))
             fail('bundle must be an object');
         const candidate = bundle;
-        if (!isIntegerInRange(candidate['registrationId'], 0, MAX_REGISTRATION_ID)) {
+        // HB-1004 addenda 6/15: every field is read exactly once
+        // into a local and the byte fields are copied. Validation
+        // used to read each field and the validated object then
+        // re-read it, so a changing getter stored a registrationId
+        // far outside the validated range; and the validated bytes
+        // aliased the caller's arrays, so mutating them after the
+        // signature check pinned an identity whose signature was
+        // never verified.
+        const registrationId = candidate['registrationId'];
+        const identityKey = candidate['identityKey'];
+        const signedRaw = candidate['signedPreKey'];
+        const oneTimeRaw = candidate['oneTimePreKey'];
+        if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
             fail(`registrationId must be an integer in [0, ${MAX_REGISTRATION_ID}]`);
         }
-        if (!isPublicKey(candidate['identityKey'])) {
+        if (!isPublicKey(identityKey)) {
             fail('identityKey must be a 33-byte prefixed curve public key');
         }
-        const signedRaw = candidate['signedPreKey'];
         if (!isRecord(signedRaw))
             fail('signedPreKey must be an object');
         const signed = signedRaw;
+        const signedKeyId = signed['keyId'];
+        const signedPublicKey = signed['publicKey'];
+        const signedSignature = signed['signature'];
         // HB-870 add. 1: a signed pre-key id of 0 is invalid, not
         // merely unusual — the pkmsg mirror requires it nonzero,
         // so a bundle carrying it can never be decrypted by the
         // peer that receives it (see generateSignedPreKey).
-        if (!isIntegerInRange(signed['keyId'], 1, MAX_KEY_ID))
+        if (!isIntegerInRange(signedKeyId, 1, MAX_KEY_ID))
             fail('signedPreKey.keyId is out of range');
-        if (!isPublicKey(signed['publicKey']))
+        if (!isPublicKey(signedPublicKey))
             fail('signedPreKey.publicKey must be a 33-byte prefixed curve public key');
-        if (!isBytes(signed['signature']) || signed['signature'].byteLength !== 64) {
+        if (!isBytes(signedSignature) || signedSignature.byteLength !== 64) {
             fail('signedPreKey.signature must be 64 bytes');
         }
         const validated = {
-            registrationId: candidate['registrationId'],
-            identityKey: candidate['identityKey'],
+            registrationId: registrationId,
+            identityKey: new Uint8Array(identityKey),
             signedPreKey: {
-                keyId: signed['keyId'],
-                publicKey: signed['publicKey'],
-                signature: signed['signature']
+                keyId: signedKeyId,
+                publicKey: new Uint8Array(signedPublicKey),
+                signature: new Uint8Array(signedSignature)
             }
         };
-        const oneTimeRaw = candidate['oneTimePreKey'];
         if (oneTimeRaw !== undefined) {
             if (!isRecord(oneTimeRaw))
                 fail('oneTimePreKey must be an object');
             const oneTime = oneTimeRaw;
+            const oneTimeKeyId = oneTime['keyId'];
+            const oneTimePublicKey = oneTime['publicKey'];
             // HB-870: a one-time pre-key id of 0 is invalid, not
             // merely unusual — the engine reads it as "no one-time
             // pre-key", so accepting the bundle would build a
@@ -2460,24 +2882,27 @@ export class EngineSignalProvider {
             // reusable by every later sender) and a peer whose key
             // 0 is genuinely missing fails with Bad MAC instead of
             // an error naming the id.
-            if (!isIntegerInRange(oneTime['keyId'], 1, MAX_KEY_ID))
+            if (!isIntegerInRange(oneTimeKeyId, 1, MAX_KEY_ID))
                 fail('oneTimePreKey.keyId is out of range');
-            if (!isPublicKey(oneTime['publicKey']))
+            if (!isPublicKey(oneTimePublicKey))
                 fail('oneTimePreKey.publicKey must be a 33-byte prefixed curve public key');
             validated.oneTimePreKey = {
-                keyId: oneTime['keyId'],
-                publicKey: oneTime['publicKey']
+                keyId: oneTimeKeyId,
+                publicKey: new Uint8Array(oneTimePublicKey)
             };
         }
         return validated;
     }
     async processPeerBundle(peerId, bundle) {
         const { address } = parsePeerId(peerId);
-        return this.serializeOp(`peer:${address}`, () => this.processPeerBundleLocked(peerId, bundle));
-    }
-    async processPeerBundleLocked(peerId, bundle) {
-        const { name, deviceId, address } = parsePeerId(peerId);
+        // Validate + snapshot synchronously at call time (HB-1004
+        // addendum 6): a bundle mutated while this call sat in the
+        // peer queue must not change what gets pinned.
         const validated = this.validateBundle(bundle);
+        return this.serializeOp(`peer:${address}`, () => this.processPeerBundleLocked(peerId, validated));
+    }
+    async processPeerBundleLocked(peerId, validated) {
+        const { name, deviceId, address } = parsePeerId(peerId);
         // The signed pre-key signature binds the bundle's identity key
         // to its signed pre-key, and it must be verified HERE: the
         // engine's outgoing-session path invokes its curve verify
@@ -2639,7 +3064,8 @@ export class EngineSignalProvider {
     }
     async encryptForPeer(peerId, plaintext) {
         const { address } = parsePeerId(peerId);
-        return this.serializeOp(`peer:${address}`, () => this.encryptForPeerLocked(peerId, plaintext));
+        const snapshot = validatePlaintext(plaintext, 'encryptForPeer');
+        return this.serializeOp(`peer:${address}`, () => this.encryptForPeerLocked(peerId, snapshot));
     }
     async encryptForPeerLocked(peerId, plaintext) {
         const data = validatePlaintext(plaintext, 'encryptForPeer');
@@ -2670,7 +3096,12 @@ export class EngineSignalProvider {
     }
     async decryptFromPeer(peerId, kind, body) {
         const { address } = parsePeerId(peerId);
-        return this.serializeOp(`peer:${address}`, () => this.decryptFromPeerLocked(peerId, kind, body));
+        // HB-1004 addendum 48: validate + copy synchronously at
+        // the call boundary, before queueing — the locked body
+        // runs after the peer chain, and the caller's live array
+        // must not be what it reads then.
+        const snapshot = validateCiphertextBody(body, 'decryptFromPeer');
+        return this.serializeOp(`peer:${address}`, () => this.decryptFromPeerLocked(peerId, kind, snapshot));
     }
     async decryptFromPeerLocked(peerId, kind, body) {
         if (kind === 'skmsg') {
@@ -3359,12 +3790,7 @@ export class EngineSignalProvider {
                 // that never commits is lost across a restart, and
                 // the host cannot tell "committed" from "lost"
                 // unless the seam says so.
-                try {
-                    this.onStoreFailure?.(new SignalError('store-failed', `peer identity pin commit failed after a successful decrypt: ${describe(commitError)}`, { peerId }));
-                }
-                catch {
-                    // The plaintext won; a host callback never takes it back.
-                }
+                this.noteStoreFailure(new SignalError('store-failed', `peer identity pin commit failed after a successful decrypt: ${describe(commitError)}`, { peerId }));
             }
         }
         return plaintext;
@@ -3386,26 +3812,16 @@ export class EngineSignalProvider {
                 return await this.store.loadSession(address);
             }
             catch {
-                try {
-                    this.onStoreFailure?.(new SignalError('store-failed', `session snapshot load failed after one retry: ${describe(firstError)}`, {
-                        peerId: address
-                    }));
-                }
-                catch {
-                    // The plaintext won; a host callback never takes it back.
-                }
+                this.noteStoreFailure(new SignalError('store-failed', `session snapshot load failed after one retry: ${describe(firstError)}`, {
+                    peerId: address
+                }));
                 return undefined;
             }
         }
     }
     /** Surface a restore failure on the host seam without ever throwing (HB-712 addendum 2, JSON.parse facet). */
     noteRestoreFailure(error, address) {
-        try {
-            this.onStoreFailure?.(new SignalError('store-failed', `session restore failed: ${describe(error)}`, { peerId: address }));
-        }
-        catch {
-            // The plaintext won; a host callback never takes it back.
-        }
+        this.noteStoreFailure(new SignalError('store-failed', `session restore failed: ${describe(error)}`, { peerId: address }));
     }
     /**
      * Undo the collateral ratchet damage a multi-session decrypt
@@ -3553,10 +3969,13 @@ export class EngineSignalProvider {
         // save carry the same wrapping as the other group paths — a
         // throwing host store surfaces as signal/store-failed, never
         // a raw host error.
-        const existing = await this.loadSenderKeyStateWrapped(stateKey);
-        if (existing) {
-            assertSenderKeyState(existing, stateKey);
-        }
+        const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey);
+        // The validated one-read snapshot is what the branch below
+        // consults (HB-1004 addendum 43): re-reading
+        // `existing.signingPrivateKey` on the stored object let a
+        // changing getter take the mint arm and overwrite a live
+        // own state.
+        const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined;
         if (existing && existing.signingPrivateKey) {
             // The distribution is the one captured at creation: the
             // current state has advanced past the messages a late
@@ -3610,7 +4029,15 @@ export class EngineSignalProvider {
     async processGroupDistribution(groupId, senderId, distributionMessage) {
         const group = validateGroupId(groupId);
         const sender = parsePeerId(senderId);
-        return this.serializeOp(`peer-group:${group}:${sender.address}`, () => this.processGroupDistributionLocked(group, senderId, distributionMessage));
+        // HB-1004 addendum 6: copy the distribution bytes at call
+        // time; the locked body decodes them after queueing, and a
+        // caller mutating its array in between must not change
+        // which chain gets installed.
+        if (!isBytes(distributionMessage) || distributionMessage.byteLength === 0) {
+            throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array');
+        }
+        const snapshot = new Uint8Array(distributionMessage);
+        return this.serializeOp(`peer-group:${group}:${sender.address}`, () => this.processGroupDistributionLocked(group, senderId, snapshot));
     }
     async processGroupDistributionLocked(group, senderId, distributionMessage) {
         const sender = parsePeerId(senderId);
@@ -3619,7 +4046,15 @@ export class EngineSignalProvider {
         }
         const state = this.decodeDistribution(distributionMessage);
         const stateKey = this.peerSenderKeyId(group, sender.address);
-        const existing = await this.loadSenderKeyStateWrapped(stateKey);
+        const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey);
+        // Snapshot before ANY field is consulted (HB-1004 addendum
+        // 43): the retired check, the signing-key compare, the
+        // skipped-key carry and the retire-on-rotation below all
+        // read the same validated values. Re-reading the stored
+        // object let a changing keyId getter retire a wrong id and
+        // reopen the rollback guard, and changing byte/array
+        // getters escaped as raw TypeErrors.
+        const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined;
         // HB-695 addendum 1: the retired check runs BEFORE the
         // stored-state branch, not only inside its rotation arm —
         // when the stored state is gone (evicted at the store cap
@@ -3632,7 +4067,6 @@ export class EngineSignalProvider {
             throw new SignalError('distribution-stale', 'group distribution uses a sender key id that was already replaced by a rotation', { groupId: group, senderId, keyId: state.keyId });
         }
         if (existing) {
-            assertSenderKeyState(existing, stateKey);
             if (existing.keyId === state.keyId) {
                 // One key id, one signing identity: a different signing
                 // key under the same id is a forgery attempt, not a
@@ -3784,13 +4218,25 @@ export class EngineSignalProvider {
                     });
                 }
                 if (raw !== undefined) {
-                    if (!Array.isArray(raw) || raw.some((id) => !isIntegerInRange(id, 0, 0xffffffff))) {
+                    if (!Array.isArray(raw)) {
                         throw new SignalError('corrupt-sender-key-state', 'the store returned an invalid retired sender-key id list', {
                             stateKey
                         });
                     }
-                    const merged = [...(this.retiredSenderKeyIds.get(stateKey) ?? [])];
+                    // HB-1004 addendum 36: validate into a fresh list in
+                    // one pass and merge THAT. Validating with .some and
+                    // then iterating the live array again let a changing
+                    // element getter retire the fresh distribution's own
+                    // key id and reject it as stale.
+                    const validatedIds = [];
                     for (const id of raw) {
+                        if (!isIntegerInRange(id, 0, 0xffffffff)) {
+                            throw new SignalError('corrupt-sender-key-state', 'the store returned an invalid retired sender-key id list', { stateKey });
+                        }
+                        validatedIds.push(id);
+                    }
+                    const merged = [...(this.retiredSenderKeyIds.get(stateKey) ?? [])];
+                    for (const id of validatedIds) {
                         if (!merged.includes(id))
                             merged.push(id);
                     }
@@ -3914,19 +4360,18 @@ export class EngineSignalProvider {
     }
     async encryptForGroup(groupId, plaintext) {
         const group = validateGroupId(groupId);
-        return this.serializeOp(`own-group:${group}`, () => this.encryptForGroupLocked(group, plaintext));
+        const snapshot = validatePlaintext(plaintext, 'encryptForGroup');
+        return this.serializeOp(`own-group:${group}`, () => this.encryptForGroupLocked(group, snapshot));
     }
     async encryptForGroupLocked(group, plaintext) {
         const data = validatePlaintext(plaintext, 'encryptForGroup');
         const stateKey = this.ownSenderKeyId(group);
         const loaded = await this.loadSenderKeyStateWrapped(stateKey);
-        if (loaded) {
-            assertSenderKeyState(loaded, stateKey);
-        }
-        // Copy before mutating (HB-559): the chain advance below must
-        // not leak into a live-reference store if the encrypt or its
-        // save then throws.
-        const state = loaded ? copySenderKeyState(loaded) : undefined;
+        // The guard returns a one-read copy (HB-559, HB-1004
+        // addendum 43): the chain advance below mutates the copy,
+        // never a live-reference store object, and no field is
+        // re-read from the stored object after validation.
+        const state = loaded ? assertSenderKeyState(loaded, stateKey) : undefined;
         if (!state || !state.signingPrivateKey) {
             throw new SignalError('no-sender-key', 'encryptForGroup: no sender-key state exists for this group; call createGroupSession first', { groupId: group });
         }
@@ -4011,7 +4456,10 @@ export class EngineSignalProvider {
     async decryptFromGroup(groupId, senderId, body) {
         const group = validateGroupId(groupId);
         const sender = parsePeerId(senderId);
-        return this.serializeOp(`peer-group:${group}:${sender.address}`, () => this.decryptFromGroupLocked(group, senderId, body));
+        // HB-1004 addendum 48: validate + copy synchronously at
+        // the call boundary, before queueing (see decryptFromPeer).
+        const snapshot = validateCiphertextBody(body, 'decryptFromGroup');
+        return this.serializeOp(`peer-group:${group}:${sender.address}`, () => this.decryptFromGroupLocked(group, senderId, snapshot));
     }
     async decryptFromGroupLocked(group, senderId, body) {
         const sender = parsePeerId(senderId);
@@ -4019,18 +4467,17 @@ export class EngineSignalProvider {
         const envelope = this.decodeGroupMessage(data);
         const stateKey = this.peerSenderKeyId(group, sender.address);
         const loaded = await this.loadSenderKeyStateWrapped(stateKey);
-        if (loaded) {
-            assertSenderKeyState(loaded, stateKey);
-        }
-        if (!loaded) {
+        const validated = loaded ? assertSenderKeyState(loaded, stateKey) : undefined;
+        if (!validated) {
             throw new SignalError('no-sender-key', 'decryptFromGroup: no sender-key state for this sender in this group; process their distribution message first', { groupId: group, senderId });
         }
-        // Copy before mutating (HB-559): the skipped-key splice and
-        // chain advance below run before the decrypt, and a failed
-        // decrypt throws without saving — with a live-reference store
-        // the in-place mutations would already have consumed the key,
-        // making the genuine message unretryable.
-        const state = copySenderKeyState(loaded);
+        // The guard's snapshot is already a copy (HB-559, HB-1004
+        // addendum 43): the skipped-key splice and chain advance
+        // below run before the decrypt, and a failed decrypt throws
+        // without saving — mutating the stored object in place
+        // would already have consumed the key, making the genuine
+        // message unretryable.
+        const state = validated;
         if (envelope.keyId !== state.keyId) {
             // A ciphertext under a sender key we have not learned
             // yet (rotation raced ahead of the distribution

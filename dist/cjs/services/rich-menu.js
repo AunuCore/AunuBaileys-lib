@@ -67,29 +67,41 @@ const buildRichMenu = (specInput) => {
     const headerRaw = spec['header'];
     if (headerRaw !== undefined) {
         const header = reqRecord(headerRaw, 'header');
-        if (header['disclaimer'] !== undefined && typeof header['disclaimer'] !== 'boolean') {
+        const disclaimer = header['disclaimer'];
+        if (disclaimer !== undefined && typeof disclaimer !== 'boolean') {
             fail('rich-menu-invalid-spec', 'header.disclaimer must be a boolean when present', { what: 'header.disclaimer' });
         }
         const disclaimerText = optText(header['disclaimerText'], 'header.disclaimerText');
-        if (header['disclaimer'] !== undefined || disclaimerText !== undefined) {
+        if (disclaimer !== undefined || disclaimerText !== undefined) {
             deferred.push({ index: -1, kind: 'headerDisclaimer', reason: DEFERRED_REASON });
         }
         const title = optText(header['title'], 'header.title');
         if (title !== undefined) {
             interactive.headerTitle = title;
         }
-        if (header['imageUrl'] !== undefined) {
-            reqUrl(header['imageUrl'], 'header.imageUrl');
+        const imageUrl = header['imageUrl'];
+        if (imageUrl !== undefined) {
+            reqUrl(imageUrl, 'header.imageUrl');
             deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON });
         }
     }
     const body = reqRecord(spec['body'], 'body');
     interactive.bodyText = reqText(body['title'], 'body.title');
     const buttonsRaw = body['buttons'];
-    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0 || buttonsRaw.length > exports.MAX_RICH_MENU_BUTTONS) {
+    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
         fail('rich-menu-invalid-spec', `body.buttons must be an array of 1..${exports.MAX_RICH_MENU_BUTTONS} strings`, { what: 'body.buttons' });
     }
-    interactive.buttons = buttonsRaw.map((entry) => {
+    // HB-1004 addendum 41: snapshot the elements once (bounded
+    // by the cap) — a Proxy length answered the cap check with 1
+    // and the map with 100.
+    const buttonsSnapshot = [];
+    for (const entry of buttonsRaw) {
+        buttonsSnapshot.push(entry);
+        if (buttonsSnapshot.length > exports.MAX_RICH_MENU_BUTTONS) {
+            fail('rich-menu-invalid-spec', `body.buttons must be an array of 1..${exports.MAX_RICH_MENU_BUTTONS} strings`, { what: 'body.buttons' });
+        }
+    }
+    interactive.buttons = buttonsSnapshot.map((entry) => {
         const label = reqText(entry, 'body.buttons[]');
         return { name: 'cta', paramsJson: JSON.stringify({ id: label }) };
     });
@@ -104,14 +116,20 @@ const buildRichMenu = (specInput) => {
     }
     const cardsRaw = spec['cards'];
     if (cardsRaw !== undefined) {
-        if (!Array.isArray(cardsRaw) || cardsRaw.length > exports.MAX_RICH_MENU_CARDS) {
+        if (!Array.isArray(cardsRaw)) {
             fail('rich-menu-invalid-spec', `cards must be an array of at most ${exports.MAX_RICH_MENU_CARDS} card records`, { what: 'cards' });
+        }
+        const cardsSnapshot = [];
+        for (const entry of cardsRaw) {
+            cardsSnapshot.push(entry);
+            if (cardsSnapshot.length > exports.MAX_RICH_MENU_CARDS) {
+                fail('rich-menu-invalid-spec', `cards must be an array of at most ${exports.MAX_RICH_MENU_CARDS} card records`, { what: 'cards' });
+            }
         }
         // In-menu carousel cards are recorded by name only: each entry
         // is validated as a record and reported deferred with its
         // index — accepted-then-ignored would be a silent drop.
-        ;
-        cardsRaw.forEach((entry, index) => {
+        cardsSnapshot.forEach((entry, index) => {
             reqRecord(entry, `cards[${index}]`);
             deferred.push({ index, kind: 'carouselCard', reason: DEFERRED_REASON });
         });

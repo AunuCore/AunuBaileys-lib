@@ -79,7 +79,21 @@ export class PollManager {
 		this.messages = messages
 		const previous = messages.onContent
 		messages.onContent = (info) => {
-			previous?.(info)
+			// Isolated chain (HB-1016 / HB-676 addendum 23): a previous
+			// hook that throws synchronously or rejects asynchronously
+			// must neither blind this manager nor orphan its promise.
+			try {
+				const result: unknown = previous?.(info)
+				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+					const then = (result as { then?: unknown }).then
+					if (typeof then === 'function') {
+						;(result as PromiseLike<unknown>).then(undefined, () => {})
+					}
+				}
+			} catch {
+				// Previous-hook failures stay with that hook.
+			}
+
 			this.handleContent(info)
 		}
 	}
@@ -98,6 +112,20 @@ export class PollManager {
 			groupPeerBundles?: Record<string, PeerPreKeyBundle>
 		} = {}
 	): Promise<StoredPoll> {
+		// HB-950 addendum 1: a null opts (the default covers only
+		// undefined), a wrong-typed creatorJid / messageSecret and
+		// non-string option elements used to throw raw TypeErrors
+		// or be stored verbatim — a numeric creatorJid was coerced
+		// into the vote-signing string, so peer votes failed GCM
+		// with no signal at send time. Validate the whole boundary.
+		if (!opts || typeof opts !== 'object') {
+			throw new KernelError('messages/invalid-poll', 'createPoll options must be an object when supplied')
+		}
+
+		if (typeof chatId !== 'string' || chatId.length === 0) {
+			throw new KernelError('messages/invalid-poll', 'createPoll requires a non-empty chat id')
+		}
+
 		if (typeof name !== 'string' || name.length === 0) {
 			throw new KernelError('messages/invalid-poll', 'createPoll requires a non-empty poll name')
 		}
@@ -106,39 +134,67 @@ export class PollManager {
 			throw new KernelError('messages/invalid-poll', 'createPoll requires a non-empty options array')
 		}
 
-		const secret = opts.messageSecret ?? new Uint8Array(randomBytes(32))
-		if (secret.length !== 32) {
-			throw new KernelError('messages/invalid-poll', 'a poll message secret must be 32 bytes', { length: secret.length })
+		// HB-1004 addendum 34: snapshot the options exactly once.
+		// The sent list, the stored list and the option hashes all
+		// derive from this one copy — a getter-backed element used
+		// to send one name and store/hash another, so votes for the
+		// sent option fell into the unknown bucket.
+		const optionsSnapshot: unknown[] = [...(options as unknown[])]
+		for (const option of optionsSnapshot) {
+			if (typeof option !== 'string' || option.length === 0) {
+				throw new KernelError('messages/invalid-poll', 'createPoll options must be non-empty strings')
+			}
 		}
 
+		const pollOptions = optionsSnapshot as string[]
+		// Snapshot each option field once, for the same reason.
+		const selectableCount = opts.selectableCount
+		const suppliedSecret: unknown = opts.messageSecret
+		const creatorJid: unknown = opts.creatorJid
+		const groupMembers = opts.groupMembers
+		const groupPeerBundles = opts.groupPeerBundles
+		if (creatorJid !== undefined && (typeof creatorJid !== 'string' || creatorJid.length === 0)) {
+			throw new KernelError('messages/invalid-poll', 'createPoll creatorJid must be a non-empty string when supplied')
+		}
+
+		if (suppliedSecret !== undefined && (!(suppliedSecret instanceof Uint8Array) || suppliedSecret.length !== 32)) {
+			throw new KernelError('messages/invalid-poll', 'a poll message secret must be a 32-byte Uint8Array', {
+				length: suppliedSecret instanceof Uint8Array ? suppliedSecret.length : -1
+			})
+		}
+
+		// Copy the secret bytes: the stored encKey must be the key
+		// that was stamped, not whatever the caller's buffer holds
+		// after a later mutation.
+		const secret = suppliedSecret !== undefined ? new Uint8Array(suppliedSecret as Uint8Array) : new Uint8Array(randomBytes(32))
 		const sent = await this.messages.send(
 			chatId,
 			{
 				pollCreation: {
 					name,
-					options: [...options],
-					encKey: secret,
-					...(opts.selectableCount !== undefined ? { selectableCount: opts.selectableCount } : {})
+					options: [...pollOptions],
+					encKey: new Uint8Array(secret),
+					...(selectableCount !== undefined ? { selectableCount } : {})
 				}
 			},
 			{
-				messageSecret: secret,
-				...(opts.groupMembers !== undefined ? { groupMembers: opts.groupMembers } : {}),
-				...(opts.groupPeerBundles !== undefined ? { groupPeerBundles: opts.groupPeerBundles } : {})
+				messageSecret: new Uint8Array(secret),
+				...(groupMembers !== undefined ? { groupMembers } : {}),
+				...(groupPeerBundles !== undefined ? { groupPeerBundles } : {})
 			}
 		)
 		const poll: StoredPoll = {
 			id: sent.id,
 			chatId,
 			name,
-			options: [...options],
-			optionHashes: options.map((option) => sha256HexOf(option)),
+			options: [...pollOptions],
+			optionHashes: pollOptions.map((option) => sha256HexOf(option)),
 			secret,
 			votes: new BoundedMap<string, string[]>({ maxEntries: MAX_VOTERS_PER_POLL }),
 			voters: []
 		}
-		if (opts.creatorJid !== undefined) {
-			poll.creatorJid = opts.creatorJid
+		if (creatorJid !== undefined) {
+			poll.creatorJid = creatorJid as string
 		}
 
 		this.polls.set(poll.id, poll)
@@ -153,41 +209,81 @@ export class PollManager {
 		// optionHashes was stored verbatim and poisoned every later
 		// getResults() with another raw TypeError. Validate the
 		// whole shape at the boundary, the ingestDecodedVote shape.
+		// HB-950 addendum 1 + HB-1004 addendum 34: secret/creatorJid
+		// join the validation, and every field is snapshot exactly
+		// once into the stored record — a getter id used to store a
+		// number under no lookup key, and the caller's options array
+		// stayed aliased to the stored poll while its hashes froze.
 		if (!poll || typeof poll !== 'object') {
 			throw new KernelError('messages/invalid-poll', 'registerPoll requires a poll object')
 		}
 
-		for (const field of ['id', 'chatId', 'name'] as const) {
-			if (typeof poll[field] !== 'string' || poll[field].length === 0) {
+		const record = poll as unknown as Record<string, unknown>
+		const id = record['id']
+		const chatId = record['chatId']
+		const name = record['name']
+		const optionsRaw = record['options']
+		const optionHashesRaw = record['optionHashes']
+		const secretRaw = record['secret']
+		const creatorJidRaw = record['creatorJid']
+		for (const [field, value] of [
+			['id', id],
+			['chatId', chatId],
+			['name', name]
+		] as const) {
+			if (typeof value !== 'string' || value.length === 0) {
 				throw new KernelError('messages/invalid-poll', `registerPoll requires a non-empty string ${field}`)
 			}
 		}
 
-		if (!Array.isArray(poll.options) || poll.options.length === 0) {
+		if (!Array.isArray(optionsRaw) || optionsRaw.length === 0) {
 			throw new KernelError('messages/invalid-poll', 'registerPoll requires a non-empty options array')
 		}
 
-		for (const option of poll.options) {
+		const optionsSnapshot: unknown[] = [...(optionsRaw as unknown[])]
+		for (const option of optionsSnapshot) {
 			if (typeof option !== 'string' || option.length === 0) {
 				throw new KernelError('messages/invalid-poll', 'registerPoll options must be non-empty strings')
 			}
 		}
 
-		if (poll.optionHashes !== undefined) {
-			if (!Array.isArray(poll.optionHashes) || poll.optionHashes.length !== poll.options.length) {
+		const options = optionsSnapshot as string[]
+		let optionHashes: string[]
+		if (optionHashesRaw !== undefined) {
+			if (!Array.isArray(optionHashesRaw) || optionHashesRaw.length !== options.length) {
 				throw new KernelError('messages/invalid-poll', 'registerPoll optionHashes must be an array with one hash per option')
 			}
 
-			for (const hash of poll.optionHashes) {
+			const hashesSnapshot: unknown[] = [...(optionHashesRaw as unknown[])]
+			for (const hash of hashesSnapshot) {
 				if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) {
 					throw new KernelError('messages/invalid-poll', 'registerPoll optionHashes must be 64-character hex strings')
 				}
 			}
+
+			optionHashes = hashesSnapshot as string[]
+		} else {
+			optionHashes = options.map((option) => sha256HexOf(option))
+		}
+
+		if (secretRaw !== undefined && (!(secretRaw instanceof Uint8Array) || secretRaw.length !== 32)) {
+			throw new KernelError('messages/invalid-poll', 'registerPoll secret must be a 32-byte Uint8Array when supplied', {
+				length: secretRaw instanceof Uint8Array ? secretRaw.length : -1
+			})
+		}
+
+		if (creatorJidRaw !== undefined && (typeof creatorJidRaw !== 'string' || creatorJidRaw.length === 0)) {
+			throw new KernelError('messages/invalid-poll', 'registerPoll creatorJid must be a non-empty string when supplied')
 		}
 
 		const stored: StoredPoll = {
-			...poll,
-			optionHashes: poll.optionHashes ?? poll.options.map((option) => sha256HexOf(option)),
+			id: id as string,
+			chatId: chatId as string,
+			name: name as string,
+			options: [...options],
+			optionHashes: [...optionHashes],
+			...(secretRaw !== undefined ? { secret: new Uint8Array(secretRaw as Uint8Array) } : {}),
+			...(creatorJidRaw !== undefined ? { creatorJid: creatorJidRaw as string } : {}),
 			votes: new BoundedMap<string, string[]>({ maxEntries: MAX_VOTERS_PER_POLL }),
 			voters: []
 		}
@@ -317,6 +413,23 @@ export class PollManager {
 	 * error, never an empty selection.
 	 */
 	decryptVote(enc: { encPayload: Uint8Array; encIv: Uint8Array }, pollId: string, voterJid: string, pollCreatorJid?: string): string[] {
+		// HB-950 addendum 1: a null enc derefed into a raw
+		// TypeError, and wrong-typed voter/creator values were
+		// coerced into the signing string. Guard the boundary.
+		if (!enc || typeof enc !== 'object') {
+			throw new KernelError('messages/invalid-vote', 'decryptVote requires an encrypted vote object')
+		}
+
+		if (typeof pollId !== 'string' || pollId.length === 0 || typeof voterJid !== 'string' || voterJid.length === 0) {
+			throw new KernelError('messages/invalid-vote', 'decryptVote requires a poll id and a voter JID as non-empty strings')
+		}
+
+		if (pollCreatorJid !== undefined && (typeof pollCreatorJid !== 'string' || pollCreatorJid.length === 0)) {
+			throw new KernelError('messages/invalid-vote', 'decryptVote pollCreatorJid must be a non-empty string when supplied')
+		}
+
+		const encPayload: unknown = enc.encPayload
+		const encIv: unknown = enc.encIv
 		const poll = this.polls.get(pollId)
 		if (poll === undefined) {
 			throw new KernelError('messages/poll-not-found', `no poll is recorded under id "${pollId}"`, { pollId })
@@ -333,7 +446,7 @@ export class PollManager {
 			throw new KernelError('messages/poll-creator-missing', 'decrypting a poll vote needs the poll creator JID', { pollId })
 		}
 
-		if (!(enc.encPayload instanceof Uint8Array) || enc.encPayload.length <= GCM_TAG_LENGTH || !(enc.encIv instanceof Uint8Array) || enc.encIv.length === 0) {
+		if (!(encPayload instanceof Uint8Array) || encPayload.length <= GCM_TAG_LENGTH || !(encIv instanceof Uint8Array) || encIv.length === 0) {
 			throw new KernelError('messages/invalid-vote', 'an encrypted vote needs a payload longer than its GCM tag and a non-empty IV')
 		}
 
@@ -343,11 +456,11 @@ export class PollManager {
 		const aad = utf8(`${pollId}\u0000${voterJid}`)
 		let plaintext: Buffer
 		try {
-			const decipher = createDecipheriv('aes-256-gcm', Buffer.from(decKey), Buffer.from(enc.encIv))
+			const decipher = createDecipheriv('aes-256-gcm', Buffer.from(decKey), Buffer.from(encIv as Uint8Array))
 			decipher.setAAD(Buffer.from(aad))
-			decipher.setAuthTag(Buffer.from(enc.encPayload.subarray(enc.encPayload.length - GCM_TAG_LENGTH)))
+			decipher.setAuthTag(Buffer.from((encPayload as Uint8Array).subarray((encPayload as Uint8Array).length - GCM_TAG_LENGTH)))
 			plaintext = Buffer.concat([
-				decipher.update(Buffer.from(enc.encPayload.subarray(0, enc.encPayload.length - GCM_TAG_LENGTH))),
+				decipher.update(Buffer.from((encPayload as Uint8Array).subarray(0, (encPayload as Uint8Array).length - GCM_TAG_LENGTH))),
 				decipher.final()
 			])
 		} catch (err) {
@@ -364,11 +477,42 @@ export class PollManager {
 
 	/** Encrypt a vote exactly as the decryption side expects — the mirror used by tests and by senders of votes. */
 	encryptVote(selectedHashes: string[], pollId: string, voterJid: string, pollCreatorJid: string, encKey: Uint8Array): { encPayload: Uint8Array; encIv: Uint8Array } {
+		// HB-950 addendum 1: a null/wrong-typed encKey went
+		// straight into the HMAC and a non-array selectedHashes
+		// into the vote builder — raw TypeErrors both. Guard the
+		// boundary with the module's structured vote error.
+		if (!Array.isArray(selectedHashes)) {
+			throw new KernelError('messages/invalid-vote', 'encryptVote requires a selectedHashes array')
+		}
+
+		const hashesSnapshot: unknown[] = [...(selectedHashes as unknown[])]
+		for (const hash of hashesSnapshot) {
+			if (typeof hash !== 'string') {
+				throw new KernelError('messages/invalid-vote', 'every selected hash must be a string')
+			}
+		}
+
+		for (const [what, value] of [
+			['pollId', pollId],
+			['voterJid', voterJid],
+			['pollCreatorJid', pollCreatorJid]
+		] as const) {
+			if (typeof value !== 'string' || value.length === 0) {
+				throw new KernelError('messages/invalid-vote', `encryptVote requires ${what} as a non-empty string`)
+			}
+		}
+
+		if (!(encKey instanceof Uint8Array) || encKey.length !== 32) {
+			throw new KernelError('messages/invalid-vote', 'encryptVote encKey must be a 32-byte Uint8Array', {
+				length: encKey instanceof Uint8Array ? encKey.length : -1
+			})
+		}
+
 		const sign = joinChunks([utf8(pollId), utf8(pollCreatorJid), utf8(voterJid), utf8('Poll Vote'), new Uint8Array([1])])
 		const key0 = hmacSha256(new Uint8Array(32), encKey)
 		const encKeyDerived = hmacSha256(key0, sign)
 		const aad = utf8(`${pollId}\u0000${voterJid}`)
-		const voteMessage = buildVoteMessage(selectedHashes)
+		const voteMessage = buildVoteMessage(hashesSnapshot as string[])
 		const encIv = new Uint8Array(randomBytes(12))
 		const cipher = createCipheriv('aes-256-gcm', Buffer.from(encKeyDerived), Buffer.from(encIv))
 		cipher.setAAD(Buffer.from(aad))

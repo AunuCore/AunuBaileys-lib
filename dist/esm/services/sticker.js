@@ -82,10 +82,15 @@ const resolveBuildStickerOptions = (input) => {
     }
     const mentions = record['mentions'];
     if (mentions !== undefined) {
-        if (!Array.isArray(mentions) || mentions.some((jid) => typeof jid !== 'string')) {
+        // HB-1004 addendum 31: snapshot the elements before
+        // validating — validating the caller's array and then
+        // spreading it let a getter element answer a JID at
+        // validation and a non-string at the spread.
+        const snapshot = Array.isArray(mentions) ? [...mentions] : [];
+        if (!Array.isArray(mentions) || snapshot.some((jid) => typeof jid !== 'string')) {
             return invalid('sticker.mentions must be an array of JID strings');
         }
-        resolved.mentions = [...mentions];
+        resolved.mentions = snapshot;
     }
     return resolved;
 };
@@ -93,40 +98,51 @@ const validateUploadedMedia = (raw) => {
     if (!isRecord(raw)) {
         return invalid('the sticker upload port must answer a media descriptor object');
     }
+    // HB-1004 addendum 21: snapshot every field exactly once
+    // (byte fields copied), then validate and use the snapshot.
+    // Validating one read and assigning a later one let a
+    // getter descriptor pass here and fail in the proto
+    // encoder with a content/* code instead of this verdict.
     const record = raw;
-    if (typeof record['url'] !== 'string' || record['url'].length === 0) {
+    const url = record['url'];
+    const fileSha256 = record['fileSha256'];
+    const fileEncSha256 = record['fileEncSha256'];
+    const mediaKey = record['mediaKey'];
+    const directPath = record['directPath'];
+    const mediaKeyTimestamp = record['mediaKeyTimestamp'];
+    if (typeof url !== 'string' || url.length === 0) {
         return invalid('the sticker upload port must answer a descriptor with a non-empty url');
     }
-    if (!(record['fileSha256'] instanceof Uint8Array)) {
+    if (!(fileSha256 instanceof Uint8Array)) {
         return invalid('the sticker upload port must answer a descriptor with fileSha256 bytes');
     }
     const descriptor = {
-        url: record['url'],
-        fileSha256: record['fileSha256']
+        url,
+        fileSha256: new Uint8Array(fileSha256)
     };
-    if (record['fileEncSha256'] !== undefined) {
-        if (!(record['fileEncSha256'] instanceof Uint8Array)) {
+    if (fileEncSha256 !== undefined) {
+        if (!(fileEncSha256 instanceof Uint8Array)) {
             return invalid('the sticker upload port answered a descriptor with a non-byte fileEncSha256');
         }
-        descriptor.fileEncSha256 = record['fileEncSha256'];
+        descriptor.fileEncSha256 = new Uint8Array(fileEncSha256);
     }
-    if (record['mediaKey'] !== undefined) {
-        if (!(record['mediaKey'] instanceof Uint8Array)) {
+    if (mediaKey !== undefined) {
+        if (!(mediaKey instanceof Uint8Array)) {
             return invalid('the sticker upload port answered a descriptor with a non-byte mediaKey');
         }
-        descriptor.mediaKey = record['mediaKey'];
+        descriptor.mediaKey = new Uint8Array(mediaKey);
     }
-    if (record['directPath'] !== undefined) {
-        if (typeof record['directPath'] !== 'string') {
+    if (directPath !== undefined) {
+        if (typeof directPath !== 'string') {
             return invalid('the sticker upload port answered a descriptor with a non-string directPath');
         }
-        descriptor.directPath = record['directPath'];
+        descriptor.directPath = directPath;
     }
-    if (record['mediaKeyTimestamp'] !== undefined) {
-        if (typeof record['mediaKeyTimestamp'] !== 'number' || !Number.isFinite(record['mediaKeyTimestamp'])) {
+    if (mediaKeyTimestamp !== undefined) {
+        if (typeof mediaKeyTimestamp !== 'number' || !Number.isFinite(mediaKeyTimestamp)) {
             return invalid('the sticker upload port answered a descriptor with a non-finite mediaKeyTimestamp');
         }
-        descriptor.mediaKeyTimestamp = record['mediaKeyTimestamp'];
+        descriptor.mediaKeyTimestamp = mediaKeyTimestamp;
     }
     return descriptor;
 };
@@ -144,7 +160,11 @@ export const buildSticker = async (upload, bytesInput, optionsInput, uploadOptio
     }
     const options = resolveBuildStickerOptions(optionsInput);
     const info = inspectStickerWebp(bytesInput);
-    const source = bytesInput;
+    // HB-1004 addendum 8: copy the caller's bytes before the
+    // upload await — uploading the live buffer let a mutation
+    // mid-upload send different bytes than the probed info
+    // describes, and the returned bytes aliased the caller's.
+    const source = new Uint8Array(bytesInput);
     const bytes = options.pack !== undefined ? writeStickerExifToWebP(source, options.pack) : source;
     // HB-807: the size cap is re-checked AFTER the EXIF stamp —
     // inspectStickerWebp only saw the source bytes, so a large
@@ -155,7 +175,9 @@ export const buildSticker = async (upload, bytesInput, optionsInput, uploadOptio
     }
     let uploadedRaw;
     try {
-        uploadedRaw = await upload(bytes, 'sticker', uploadOptions);
+        // HB-1004 addendum 50: the upload port gets its own copy —
+        // mutating it must not change the bytes handed back.
+        uploadedRaw = await upload(new Uint8Array(bytes), 'sticker', uploadOptions);
     }
     catch (error) {
         return fail('sticker-upload-failed', 'the sticker upload port failed', {
@@ -179,7 +201,15 @@ export const buildSticker = async (upload, bytesInput, optionsInput, uploadOptio
         ...(options.isLottie !== undefined ? { isLottie: options.isLottie } : {}),
         ...(options.mentions !== undefined && options.mentions.length > 0 ? { mentions: options.mentions } : {})
     };
-    const content = { sticker };
+    // HB-1004 addendum 50: content carries its own sticker copy —
+    // mutating the returned sticker must not rewrite the content
+    // the proto bytes were built from.
+    const content = {
+        sticker: {
+            ...sticker,
+            ...(sticker.mentions !== undefined ? { mentions: [...sticker.mentions] } : {})
+        }
+    };
     const protoBytes = buildMessageProto(content);
     return { content, protoBytes, sticker, info, bytes };
 };

@@ -154,13 +154,5 @@ export interface NewsletterStatusSender {
     /** Build the recorded channel-status publish stanza (D-1704-C addendum 1) and hand it to the port. Returns the node that was sent. */
     publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode;
 }
-/**
- * Create a newsletter status sender bound to one session port. The
- * sender holds no state of its own beyond the port; create one per
- * session. Status and revoke sends are fire-and-forget handoffs on
- * sendNode (their wire ack shape is unrecorded); the reaction send
- * follows the recorded pattern end to end — port.query, the shared
- * reply validation, then the ack parser.
- */
 export declare const makeNewsletterStatusSender: (port: SessionPort) => NewsletterStatusSender;
 //# sourceMappingURL=newsletter-status.d.ts.map

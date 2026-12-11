@@ -140,22 +140,38 @@ export const bindVoiceRecognition = (port, options) => {
     if (!options || typeof options !== 'object') {
         fail('invalid-input', 'bindVoiceRecognition requires binding options', {});
     }
-    const scope = reqScope(options.scope);
-    if (!(options.store instanceof VoiceWakePhraseStore)) {
+    // HB-1001: snapshot every option exactly once and validate
+    // onInvalidTranscript like onWake — a non-function used to
+    // pass bind and then throw a raw TypeError out of the
+    // handler on the first malformed transcript.
+    const scopeInput = options.scope;
+    const storeInput = options.store;
+    const onWakeInput = options.onWake;
+    const onInvalidInput = options.onInvalidTranscript;
+    const scope = reqScope(scopeInput);
+    if (!(storeInput instanceof VoiceWakePhraseStore)) {
         fail('invalid-input', 'bindVoiceRecognition requires a VoiceWakePhraseStore', { scope });
     }
-    if (typeof options.onWake !== 'function') {
+    if (typeof onWakeInput !== 'function') {
         fail('invalid-input', 'bindVoiceRecognition requires an onWake callback', { scope });
     }
-    const store = options.store;
-    const onWake = options.onWake;
-    const onInvalid = options.onInvalidTranscript;
+    if (onInvalidInput !== undefined && typeof onInvalidInput !== 'function') {
+        fail('invalid-input', 'bindVoiceRecognition requires an onInvalidTranscript callback when supplied', { scope });
+    }
+    const store = storeInput;
+    const onWake = onWakeInput;
+    const onInvalid = onInvalidInput;
     let active = true;
     const unsubscribe = port.subscribe((transcript) => {
         if (!active) {
             return;
         }
-        if (typeof transcript !== 'string' || transcript.length === 0) {
+        // HB-1001: an overlong transcript is malformed input for
+        // this binding, exactly like a non-string one — route it
+        // to onInvalidTranscript instead of letting store.match
+        // throw voice/invalid-input out of the handler into the
+        // port.
+        if (typeof transcript !== 'string' || transcript.length === 0 || transcript.length > MAX_TRANSCRIPT_LENGTH) {
             onInvalid?.(transcript);
             return;
         }

@@ -129,7 +129,37 @@ const parseProductList = (nodes: BinaryNode[]): CatalogProduct[] => {
 	return products
 }
 
-const toProductNode = (productId: string | undefined, product: ProductInput): BinaryNode => {
+const toProductNode = (productId: string | undefined, input: ProductInput): BinaryNode => {
+	// HB-1004 add. 37: snapshot every field (and the imageUrls
+	// elements) exactly once, before any guard. The guards used
+	// to read the caller's object and the node builder read it
+	// again, so a getter flipping between the reads rode the
+	// wire coerced ("[object Object]", "Infinity", is_hidden="1")
+	// past the HB-908 boundary checks.
+	if (!input || typeof input !== 'object') {
+		throw new KernelError('service/invalid-request', 'a product input object is required', {})
+	}
+
+	const name = input.name
+	const description = input.description
+	const retailerId = input.retailerId
+	const url = input.url
+	const currency = input.currency
+	const price = input.price
+	const isHidden = input.isHidden
+	const imageUrlsRaw = input.imageUrls
+	const product: ProductInput = {
+		...(name !== undefined ? { name } : {}),
+		...(description !== undefined ? { description } : {}),
+		...(retailerId !== undefined ? { retailerId } : {}),
+		...(url !== undefined ? { url } : {}),
+		...(currency !== undefined ? { currency } : {}),
+		...(price !== undefined ? { price } : {}),
+		...(isHidden !== undefined ? { isHidden } : {}),
+		...(imageUrlsRaw !== undefined
+			? { imageUrls: Array.isArray(imageUrlsRaw) ? [...imageUrlsRaw] : imageUrlsRaw }
+			: {})
+	}
 	// HB-908: textNode and String() stringify almost anything (42 ->
 	// "42", {} -> "[object Object]"), so a wrong-typed product field
 	// used to ride the wire verbatim while create/update resolved as
@@ -355,6 +385,9 @@ export class BusinessService implements DomainService {
 	}
 
 	async createProduct(product: ProductInput): Promise<CatalogProduct> {
+		// HB-1004 add. 37: one read of isHidden for the defaulting
+		// below; toProductNode snapshots the rest.
+		const isHidden = product?.isHidden
 		const result = await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'w:biz:catalog',
@@ -362,7 +395,7 @@ export class BusinessService implements DomainService {
 			child: {
 				tag: 'product_catalog_add',
 				attrs: { v: '1' },
-				content: [toProductNode(undefined, { ...product, isHidden: product.isHidden ?? false }), textNode('width', '100'), textNode('height', '100')]
+				content: [toProductNode(undefined, { ...product, isHidden: isHidden ?? false }), textNode('width', '100'), textNode('height', '100')]
 			}
 		})
 		const productNode = childOf(childOf(result, 'product_catalog_add'), 'product')
@@ -401,13 +434,20 @@ export class BusinessService implements DomainService {
 			throw new KernelError('service/invalid-request', 'deleteProduct requires an array of product ids', {})
 		}
 
+		// HB-1004 add. 37: snapshot the ids once, at the head —
+		// validation walked the live array and each batch sliced
+		// it again after an await, so an element getter (or a
+		// mid-flight mutation) sent an empty id the guard never
+		// saw while the call reported it deleted.
+		const idList = [...productIds]
+
 		// HB-938: the array shape alone was guarded (HB-894), but
 		// each element rode textNode, which stringifies anything
 		// (42 -> "42", null -> "null", {} -> "[object Object]",
 		// Symbol -> a raw TypeError) while the delete resolved as
 		// success. Validate every element up front, before any
 		// stanza is built (the toProductNode guard shape, HB-908).
-		for (const [index, id] of productIds.entries()) {
+		for (const [index, id] of idList.entries()) {
 			if (typeof id !== 'string' || id.length === 0) {
 				throw new KernelError('service/invalid-request', 'deleteProduct requires every product id to be a non-empty string', {
 					index,
@@ -422,8 +462,8 @@ export class BusinessService implements DomainService {
 		// that fails rejects — partial success is never dressed up as a
 		// full one.
 		let deleted = 0
-		for (let offset = 0; offset < productIds.length; offset += MAX_PRODUCTS_PER_DELETE) {
-			const batch = productIds.slice(offset, offset + MAX_PRODUCTS_PER_DELETE)
+		for (let offset = 0; offset < idList.length; offset += MAX_PRODUCTS_PER_DELETE) {
+			const batch = idList.slice(offset, offset + MAX_PRODUCTS_PER_DELETE)
 			const result = await this.iq.queryIq({
 				to: SERVER_JID,
 				xmlns: 'w:biz:catalog',

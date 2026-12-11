@@ -100,7 +100,7 @@ const writeString = (writer, value) => {
         writeRawString(writer, value);
         return;
     }
-    const token = tokens_js_1.TOKEN_LOOKUP.get(value);
+    const token = (0, tokens_js_1.lookupToken)(value);
     if (token) {
         if (token.dict !== undefined) {
             writer.byte(tokens_js_1.TAG.DICTIONARY_0 + token.dict);

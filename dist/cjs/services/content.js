@@ -5,7 +5,7 @@
 // <biz> requirement and the messageSecret stamp can never diverge between
 // a freshly built message and a relayed one (the HB-502 class).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.groupStatusOf = exports.withGroupStatus = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.kindStampsMessageSecret = exports.BIZ_REQUIRED_KINDS = void 0;
+exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.groupStatusOf = exports.withGroupStatus = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.kindStampsMessageSecret = exports.snapshotPlainValue = exports.BIZ_REQUIRED_KINDS = void 0;
 const node_crypto_1 = require("node:crypto");
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -18,7 +18,50 @@ const native_flow_js_1 = require("./native-flow.js");
  * proto must carry a stamped messageSecret. Mirrors the catalog relay
  * requirements (spec/content-catalog.md entries 4.3 and 31).
  */
-exports.BIZ_REQUIRED_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list']);
+// HB-988 addendum 3: the set the builder consults is private —
+// a Set cannot be frozen against add/delete, so the exported
+// name is a defensive copy. Deleting 'buttons' from the export
+// used to switch off the <biz>/messageSecret obligation.
+const BIZ_REQUIRED_KINDS_INTERNAL = new Set(['interactive', 'a2ui', 'buttons', 'list']);
+exports.BIZ_REQUIRED_KINDS = new Set(BIZ_REQUIRED_KINDS_INTERNAL);
+/**
+ * Deep snapshot of plain caller data (HB-1004 addenda 4/11/13/28):
+ * every field and element is read exactly once and byte fields are
+ * copied, so a getter-backed or later-mutated caller object cannot
+ * make the validated value differ from the value that is encoded,
+ * committed or dead-lettered. Cycle-safe; nesting past the encoder's
+ * own cap is refused structurally instead of recursing without bound.
+ */
+const snapshotPlainValue = (value, seen = new Map(), depth = 0) => {
+    if (value instanceof Uint8Array) {
+        return new Uint8Array(value);
+    }
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (depth > 64) {
+        throw new errors_js_1.KernelError('content/invalid-shape', 'content nesting exceeds the snapshot bound', {});
+    }
+    const existing = seen.get(value);
+    if (existing !== undefined) {
+        return existing;
+    }
+    if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (const entry of value) {
+            copy.push((0, exports.snapshotPlainValue)(entry, seen, depth + 1));
+        }
+        return copy;
+    }
+    const copy = {};
+    seen.set(value, copy);
+    for (const [key, entry] of Object.entries(value)) {
+        copy[key] = (0, exports.snapshotPlainValue)(entry, seen, depth + 1);
+    }
+    return copy;
+};
+exports.snapshotPlainValue = snapshotPlainValue;
 /**
  * The ONE predicate for "building this kind stamps a messageSecret"
  * (HB-634 addendum 1): a biz-required kind, any kind under the
@@ -28,7 +71,7 @@ exports.BIZ_REQUIRED_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list'])
  * kind (added after the pinning fix) diverged and retries re-stamped
  * a fresh secret per attempt under a pinned id.
  */
-const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => exports.BIZ_REQUIRED_KINDS.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard';
+const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard';
 exports.kindStampsMessageSecret = kindStampsMessageSecret;
 const validateSecret = (secret) => {
     if (!(secret instanceof Uint8Array) || secret.length !== 32) {
@@ -56,17 +99,44 @@ const buildOutgoing = (content, options = {}) => {
             received: options === null ? 'null' : typeof options
         });
     }
+    // Snapshot every option exactly once (HB-1004 addendum 28 /
+    // HB-960 addendum 3): a getter-backed options object used to
+    // answer the requiresBiz read with true and the secret-stamp
+    // read with false, and a non-boolean legacyInteractive was
+    // silently read as "keep legacy" here while send() converted.
+    const legacyInteractive = options.legacyInteractive;
+    const mentionReconciler = options.mentionReconciler;
+    const chatJid = options.chatJid;
+    const mentionFormat = options.mentionFormat;
+    const secureMetaServiceLabel = options.secureMetaServiceLabel;
+    const suppliedSecret = options.messageSecret;
+    const viewOnce = options.viewOnce;
+    const aiLabel = options.aiLabel;
+    const ephemeral = options.ephemeral;
+    for (const [name, value] of [
+        ['legacyInteractive', legacyInteractive],
+        ['secureMetaServiceLabel', secureMetaServiceLabel],
+        ['aiLabel', aiLabel],
+        ['ephemeral', ephemeral]
+    ]) {
+        if (value !== undefined && typeof value !== 'boolean') {
+            throw new errors_js_1.KernelError('content/invalid-options', `buildOutgoing option ${name} must be a boolean when supplied`, {
+                option: name,
+                optionType: typeof value
+            });
+        }
+    }
     // Send-path shims, in order: a legacy shape is converted first so its
     // mentions ride the converted card, then mentions are reconciled.
     // Builders and relay pass legacyInteractive: true and no reconciler, so
     // a constructed or relayed shape is never rewritten behind the caller.
     let effective = content;
-    if (options.legacyInteractive === false) {
+    if (legacyInteractive === false) {
         effective = (0, native_flow_js_1.convertLegacyInteractive)(content);
     }
-    if (options.mentionReconciler !== undefined) {
+    if (mentionReconciler !== undefined) {
         try {
-            effective = options.mentionReconciler.reconcile(effective, options.chatJid, options.mentionFormat ?? 'pn');
+            effective = mentionReconciler.reconcile(effective, chatJid, mentionFormat ?? 'pn');
         }
         catch {
             // Fail-open: a reconciler fault must never fail a send — the
@@ -74,19 +144,19 @@ const buildOutgoing = (content, options = {}) => {
         }
     }
     const kind = (0, message_proto_js_1.contentKindOf)(effective);
-    const requiresBiz = exports.BIZ_REQUIRED_KINDS.has(kind) || options.secureMetaServiceLabel === true;
-    let secret = options.messageSecret;
+    const requiresBiz = BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true;
+    let secret = suppliedSecret;
     if (secret !== undefined) {
         secret = validateSecret(secret);
     }
-    else if ((0, exports.kindStampsMessageSecret)(kind, options.secureMetaServiceLabel)) {
+    else if ((0, exports.kindStampsMessageSecret)(kind, secureMetaServiceLabel)) {
         secret = new Uint8Array((0, node_crypto_1.randomBytes)(32));
     }
     const protoBytes = (0, message_proto_js_1.buildMessageProto)(effective, {
         ...(secret !== undefined ? { messageSecret: secret } : {}),
-        ...(options.viewOnce !== undefined ? { viewOnce: options.viewOnce } : {}),
-        ...(options.aiLabel !== undefined ? { aiLabel: options.aiLabel } : {}),
-        ...(options.ephemeral !== undefined ? { ephemeral: options.ephemeral } : {})
+        ...(viewOnce !== undefined ? { viewOnce } : {}),
+        ...(aiLabel !== undefined ? { aiLabel: aiLabel } : {}),
+        ...(ephemeral !== undefined ? { ephemeral: ephemeral } : {})
     });
     const result = { protoBytes, requiresBiz };
     if (secret !== undefined) {
@@ -130,8 +200,9 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
     if (ephemeral !== undefined) {
         merged.ephemeral = ephemeral;
     }
-    if (options.secureMetaServiceLabel !== undefined) {
-        merged.secureMetaServiceLabel = options.secureMetaServiceLabel;
+    const secureMetaServiceLabel = options.secureMetaServiceLabel;
+    if (secureMetaServiceLabel !== undefined) {
+        merged.secureMetaServiceLabel = secureMetaServiceLabel;
     }
     else if (parsed.secureMetaServiceLabel === true) {
         // The label is not a proto field, but the parser recovers it by
@@ -545,17 +616,22 @@ class MentionReconciler {
         if (!options || typeof options !== 'object') {
             throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'MentionReconciler needs an options object with an identity map');
         }
-        this.identity = reqIdentity(options.identity);
-        if (options.refreshGroupParticipants !== undefined && typeof options.refreshGroupParticipants !== 'function') {
+        // Snapshot each option once: a getter-backed options object
+        // must not validate one refresh callback and store another.
+        const identity = options.identity;
+        const refreshGroupParticipants = options.refreshGroupParticipants;
+        const now = options.now;
+        this.identity = reqIdentity(identity);
+        if (refreshGroupParticipants !== undefined && typeof refreshGroupParticipants !== 'function') {
             throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'refreshGroupParticipants must be a function when present');
         }
-        if (options.now !== undefined && typeof options.now !== 'function') {
+        if (now !== undefined && typeof now !== 'function') {
             throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'now must be a function when present');
         }
-        if (options.refreshGroupParticipants !== undefined) {
-            this.refreshGroupParticipants = options.refreshGroupParticipants;
+        if (refreshGroupParticipants !== undefined) {
+            this.refreshGroupParticipants = refreshGroupParticipants;
         }
-        this.now = options.now ?? Date.now;
+        this.now = now ?? Date.now;
         this.lastRefresh = new bounded_map_js_1.BoundedMap({ maxEntries: MAX_MENTION_REFRESH_GROUPS });
     }
     /**
@@ -586,7 +662,20 @@ class MentionReconciler {
         }
         this.lastRefresh.set(chatJid, stamp);
         try {
-            this.refreshGroupParticipants(chatJid);
+            // HB-676 addendum 24: the callback type is `=> void`, so
+            // an async refresh is type-legal — its rejection used to
+            // escape as an unhandled rejection (a host crash), which
+            // is not the fail-open the option documents. Observe a
+            // thenable result and swallow its failure the same way a
+            // synchronous throw is swallowed.
+            const result = this.refreshGroupParticipants(chatJid);
+            if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+                const then = result.then;
+                if (typeof then === 'function') {
+                    ;
+                    result.then(undefined, () => { });
+                }
+            }
         }
         catch {
             return first.content;

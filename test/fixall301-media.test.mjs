@@ -339,7 +339,9 @@ test('D-1475-B: a bare media message with key and path is ready', () => {
 	assert.equal(result.status, 'ready')
 	assert.equal(result.mediaType, 'image')
 	assert.equal(result.viewOnce, false)
-	assert.equal(result.media?.mediaKey, KEY)
+	// HB-1004 add. 8/17: byte fields are copied into the result,
+	// so equality is by value, not reference.
+	assert.deepEqual(result.media?.mediaKey, KEY)
 	assert.equal(result.media?.directPath, '/mms/image/abc')
 })
 

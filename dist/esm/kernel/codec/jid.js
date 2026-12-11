@@ -6,12 +6,15 @@
 // wire constants (see spec/wire-codec.md).
 import { CodecError } from '../errors.js';
 /** Addressing domains for the compact JID wire form. */
-export const JID_DOMAIN = {
+// Frozen (HB-988 addendum 4): `as const` is type-level only, and the
+// decoder reads these values live — one host mutation used to break
+// AD_JID decoding for a whole domain process-wide.
+export const JID_DOMAIN = Object.freeze({
     WHATSAPP: 0,
     LID: 1,
     HOSTED: 128,
     HOSTED_LID: 129
-};
+});
 const SERVER_TO_DOMAIN = {
     's.whatsapp.net': JID_DOMAIN.WHATSAPP,
     lid: JID_DOMAIN.LID,

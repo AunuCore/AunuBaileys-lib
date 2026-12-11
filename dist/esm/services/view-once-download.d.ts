@@ -1,4 +1,4 @@
-import type { DownloadRequest } from './media.js';
+import { type DownloadRequest } from './media.js';
 import type { StoredMessage } from './messages.js';
 /** Download port: the caller wires MediaService.downloadMedia. */
 export type ViewOnceDownloadPort = (request: DownloadRequest) => Promise<Uint8Array>;
@@ -56,7 +56,13 @@ export declare class ViewOnceDownloader {
      * is tried instead.
      */
     downloadViewOnce(message: StoredMessage, quoted?: StoredMessage): Promise<ViewOnceDownloadResult>;
-    /** Remember a message unless a remembered copy already carries usable credentials this copy lacks. */
+    /**
+     * Remember a message unless a remembered copy already carries
+     * usable credentials this copy lacks. Returns false only for a
+     * null / non-record value (HB-632 addendum 3), which the caller
+     * skips; every record-shaped value either remembers or fails
+     * with the store's structured verdict.
+     */
     private rememberIfUseful;
     /** The remembered copy of a message, when the store holds one. */
     private recentCopy;
@@ -70,23 +76,6 @@ export declare class ViewOnceDownloader {
     private resolveSufficient;
     private downloadMedia;
 }
-/**
- * True when a stored message's media slot carries credentials a
- * download can actually use: a full-length media key plus a url
- * or directPath locator (D-1709-A's recorded usability
- * predicate). HB-853: the key must be exactly 32 bytes — a
- * truncated/corrupt key (e.g. 16 bytes) is NOT usable: treating
- * it as usable let it evict the intact copy from the recent
- * store, pass the sufficiency gate, and suppress the credential
- * recovery, leaving the media permanently undownloadable.
- * HB-853 addendum 1: the locator half has the same shape — an
- * EMPTY-string url/directPath is a string, so it counted as
- * usable and did the same eviction/gate/recovery damage, while
- * the media inspector in this same tree already treats '' as
- * no location. A usable locator must be a non-empty string.
- * Malformed shapes are simply not usable — this is a predicate,
- * not a validator, so it never throws.
- */
 export declare const hasUsableMediaCredentials: (message: unknown) => boolean;
 /**
  * The sufficiency gate for a stored-message lookup (D-1715-A): a

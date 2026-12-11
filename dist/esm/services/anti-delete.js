@@ -41,6 +41,38 @@ const sanitizePositive = (value, fallback, what) => {
     return Math.floor(value);
 };
 const storeKey = (chat, id) => `${chat}\u0000${id}`;
+// Cycle-safe deep copy of plain retained data (HB-1004 addendum 3):
+// a shallow copy left `content` aliased to the pipeline's object, so
+// mutating the upserted message after commit rewrote the retained
+// copy — and handing the live retained object out let callers do
+// the same from the other side.
+const copyRetainedValue = (value, seen = new Map()) => {
+    if (value instanceof Uint8Array) {
+        return new Uint8Array(value);
+    }
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    const existing = seen.get(value);
+    if (existing !== undefined) {
+        return existing;
+    }
+    if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (const entry of value) {
+            copy.push(copyRetainedValue(entry, seen));
+        }
+        return copy;
+    }
+    const copy = {};
+    seen.set(value, copy);
+    for (const [key, entry] of Object.entries(value)) {
+        copy[key] = copyRetainedValue(entry, seen);
+    }
+    return copy;
+};
+const copyStoredMessage = (message) => copyRetainedValue(message);
 // Each watcher tags its own wrapper with a back-reference to itself so
 // stop() can recognise (and skip over) wrappers whose watcher already
 // stopped — see the chain walk in stop(). A pure symbol constant, not
@@ -84,7 +116,22 @@ export class AntiDeleteWatcher {
         this.previous = messages.onContent;
         const previous = this.previous;
         const hook = (info) => {
-            previous?.(info);
+            // Isolated chain (HB-1016 / HB-676 addendum 23): a previous
+            // hook that throws synchronously or rejects asynchronously
+            // must neither blind this watcher nor orphan its promise.
+            try {
+                const result = previous?.(info);
+                if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+                    const then = result.then;
+                    if (typeof then === 'function') {
+                        ;
+                        result.then(undefined, () => { });
+                    }
+                }
+            }
+            catch {
+                // Previous-hook failures stay with that hook.
+            }
             this.handleContent(info);
         };
         hook[HOOK_OWNER] = this;
@@ -100,7 +147,8 @@ export class AntiDeleteWatcher {
         if (typeof chat !== 'string' || typeof id !== 'string') {
             return undefined;
         }
-        return this.store.get(storeKey(chat, id));
+        const retainedMessage = this.store.get(storeKey(chat, id));
+        return retainedMessage === undefined ? undefined : copyStoredMessage(retainedMessage);
     }
     /** Stop watching: restore the previous content hook and clear the retention store. Idempotent. */
     stop() {
@@ -150,7 +198,7 @@ export class AntiDeleteWatcher {
             const payload = {
                 chat: key.chat,
                 deletedBy: info.message.from,
-                ...(retainedMessage !== undefined ? { message: retainedMessage } : {})
+                ...(retainedMessage !== undefined ? { message: copyStoredMessage(retainedMessage) } : {})
             };
             try {
                 const result = this.handler(payload);
@@ -166,9 +214,10 @@ export class AntiDeleteWatcher {
             }
             return;
         }
-        // Retain a shallow copy so later mutation of the pipeline's
-        // object cannot rewrite what the watcher reports.
-        this.store.set(storeKey(info.message.chatId, info.message.id), { ...info.message });
+        // Retain a deep copy so later mutation of the pipeline's
+        // object cannot rewrite what the watcher reports
+        // (HB-1004 addendum 3).
+        this.store.set(storeKey(info.message.chatId, info.message.id), copyStoredMessage(info.message));
     }
 }
 /**
@@ -188,26 +237,33 @@ export const resendTargetForDeleted = (info) => {
         fail('anti-delete-invalid-info', 'a deleted-message info object is required');
     }
     const record = info;
-    if (typeof record['chat'] !== 'string' || record['chat'].length === 0) {
+    // Snapshot each caller field once (HB-1004 addenda 10/40): the
+    // chat used for validation, the cross-check and the return must
+    // be the same read, or a getter retargets the re-send to another
+    // chat after the cross-check passed.
+    const chat = record['chat'];
+    if (typeof chat !== 'string' || chat.length === 0) {
         fail('anti-delete-invalid-info', 'deleted-message info needs the chat the message was deleted in', { what: 'chat' });
     }
     const message = record['message'];
     if (!message || typeof message !== 'object') {
         fail('anti-delete-message-unavailable', 'the deleted message was not retained by the watcher, so there is nothing to re-send', {
-            chat: record['chat']
+            chat: chat
         });
     }
     const stored = message;
-    if (typeof stored.chatId === 'string' && stored.chatId.length > 0 && stored.chatId !== record['chat']) {
+    const storedChatId = stored.chatId;
+    if (typeof storedChatId !== 'string' || storedChatId.length === 0 || storedChatId !== chat) {
         fail('anti-delete-invalid-info', 'the retained copy belongs to a different chat than the deletion reports', {
-            chat: record['chat'],
-            retainedChat: stored.chatId
+            chat: chat,
+            retainedChat: typeof storedChatId === 'string' ? storedChatId : undefined
         });
     }
-    if (typeof stored.content !== 'object' || stored.content === null || Array.isArray(stored.content) || Object.keys(stored.content).length === 0) {
-        fail('anti-delete-message-unavailable', 'the retained copy carries no content object to re-send', { chat: record['chat'] });
+    const storedContent = stored.content;
+    if (typeof storedContent !== 'object' || storedContent === null || Array.isArray(storedContent) || Object.keys(storedContent).length === 0) {
+        fail('anti-delete-message-unavailable', 'the retained copy carries no content object to re-send', { chat: chat });
     }
-    return { chat: record['chat'], content: stored.content };
+    return { chat: chat, content: copyRetainedValue(storedContent) };
 };
 /** Recorded one-call surface: start an anti-delete watch and get its stop handle. */
 export const onMessageDeleted = (messages, handler, options) => new AntiDeleteWatcher(messages, handler, options);

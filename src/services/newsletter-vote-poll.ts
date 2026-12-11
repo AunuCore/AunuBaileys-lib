@@ -113,13 +113,28 @@ export class NewsletterVotePoll {
 		}
 
 		const options = record['options']
-		if (!Array.isArray(options) || options.length === 0 || options.length > MAX_VOTE_OPTIONS) {
+		if (!Array.isArray(options) || options.length === 0) {
 			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
 				count: Array.isArray(options) ? options.length : -1
 			})
 		}
 
+		// HB-1004 addenda 37 + 41: snapshot the elements exactly
+		// once (bounded by the cap) and validate the snapshot.
+		// Validating the live list and spreading it again let a
+		// getter element reach the port and the receipt as '' or
+		// a number the plain form of which is refused above.
+		const optionsSnapshot: unknown[] = []
 		for (const option of options as unknown[]) {
+			optionsSnapshot.push(option)
+			if (optionsSnapshot.length > MAX_VOTE_OPTIONS) {
+				fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+					count: optionsSnapshot.length
+				})
+			}
+		}
+
+		for (const option of optionsSnapshot) {
 			if (typeof option !== 'string' || option.length === 0) {
 				fail('newsletter-vote-invalid-input', 'every selected option must be a non-empty string')
 			}
@@ -134,7 +149,7 @@ export class NewsletterVotePoll {
 
 		const vote: NewsletterPollVote = {
 			jid,
-			options: [...(options as string[])]
+			options: [...(optionsSnapshot as string[])]
 		}
 		if (typeof serverId === 'string') {
 			vote.serverId = serverId
@@ -165,13 +180,17 @@ export class NewsletterVotePoll {
 			return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid })
 		}
 
-		const receipt: NewsletterVoteReceipt = { jid, options: [...vote.options], sentAt: this.now() }
-		if (vote.serverId !== undefined) {
-			receipt.serverId = vote.serverId
+		// HB-1004 addendum 37: the receipt is built from the
+		// validated snapshot, never from the vote object handed to
+		// the port — a port mutating its argument used to falsify
+		// the receipt's options and identity after the await.
+		const receipt: NewsletterVoteReceipt = { jid, options: [...(optionsSnapshot as string[])], sentAt: this.now() }
+		if (typeof serverId === 'string') {
+			receipt.serverId = serverId
 		}
 
-		if (vote.id !== undefined) {
-			receipt.id = vote.id
+		if (typeof id === 'string') {
+			receipt.id = id
 		}
 
 		return receipt

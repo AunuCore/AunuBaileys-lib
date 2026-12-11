@@ -69,6 +69,38 @@ const makeMessagesPort = () => {
 			},
 			processPeerBundle: async () => {
 				throw new Error('signal is not used by these tests')
+			},
+			// HB-789 add. 3: the constructor now requires the full
+			// receive surface too; complete the stub (unused here).
+			async decryptFromPeer() {
+				throw new Error('signal is not used by these tests')
+			},
+			async decryptFromGroup() {
+				throw new Error('signal is not used by these tests')
+			},
+			async processGroupDistribution() {},
+			async resetPeer() {},
+			async ownPreKeyBundle() {
+				const pub = (fill) => {
+					const out = new Uint8Array(33)
+					out[0] = 5
+					out.fill(fill, 1)
+					return out
+				}
+
+				return {
+					signedPreKey: { keyId: 1, keyPair: { publicKey: pub(7), privateKey: new Uint8Array(32).fill(8) }, signature: new Uint8Array(64).fill(9) },
+					preKeys: [{ keyId: 2, keyPair: { publicKey: pub(10), privateKey: new Uint8Array(32).fill(11) } }]
+				}
+			},
+			async identityKeyPair() {
+				const out = new Uint8Array(33)
+				out[0] = 5
+				out.fill(12, 1)
+				return { publicKey: out, privateKey: new Uint8Array(32).fill(13) }
+			},
+			async registrationId() {
+				return 4242
 			}
 		},
 		identity: new IdentityMap()

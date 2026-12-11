@@ -24,7 +24,7 @@ export declare const DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS: number;
 export declare const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS: number;
 export declare class SessionWatchdogService implements DomainService {
     readonly name = "session-watchdog";
-    private readonly bus;
+    private readonly emit;
     private readonly quietAfterMs;
     private readonly checkIntervalMs;
     private readonly isConnected;

@@ -5422,3 +5422,66 @@ tidak disentuh fase ini).
 Verifikasi: build rc=0 (ESM + CJS + postbuild);
 `node --test test/fix313-g-media.test.mjs test/fix313-g2-media-inspect.test.mjs`
 = **38 tes / 38 lulus / 0 gagal**.
+
+## Kampanye fix 3.0.14 — sesi 2026-12-11
+
+Antrean heartbeat 182 item (168 awal + 14 tambahan run-2544–2550
+selama kampanye berjalan) ditutup seluruhnya: 182 FIXED, 0
+bukan-bug, 0 sisa. Dikerjakan 18 batch per area modul (socket/
+pairing, signal/store, messages terima/kirim, groups/chats/
+notifications, media, auth/migration, sweep ekspor) + 2 sweep
+integrasi fixture. Tes regresi baru 358 di 18 berkas
+`test/fix314-*.test.mjs`, tiap item minimal satu tes bernama
+nomor HB-nya.
+
+Sorotan permukaan baru/berubah:
+
+- **HB-992 anti-ban WAITING** — `ReconnectManager` mengklasifikasi
+  close berbahaya (default kode 503, threshold 3 dalam jendela
+  10 menit, dapat dikonfigurasi `antiBan`/`false`), menunggu
+  cooldown (default 15 menit) di dalam loop tanpa throw keluar,
+  permukaan host `onWaiting` + getter `waiting`
+  (`ReconnectWaitingInfo`), resume otomatis, budget attempt tidak
+  termakan tunggu, dispose memutus tunggu, logged-out tetap
+  give-up. Backoff/budget kini streak kegagalan beruntun yang
+  reset sesudah connect sukses (HB-985).
+- **HB-1013 username stanza** — atribut username pesan 1-1/grup
+  dipetakan ke `remoteJidUsername`/`participantUsername` di
+  message key + `StoredMessage`, tersanitasi, implementasi sendiri
+  dari fakta wire tercatat.
+- Kontrak async `MessageStore`/`botMessageSecret` didukung penuh
+  (HB-676 add. 28); konstruktor `MessagesService` memvalidasi
+  seluruh permukaan signal/store (HB-789 add. 3, HB-778 add. 1) —
+  stub host tak lengkap kini ditolak di konstruksi.
+- Reuse one-time pre-key terikat peer (`reusePeerId`, HB-980
+  add. 1); hasil encrypt provider divalidasi sebelum kirim
+  (HB-1011); ekspor konstan mutable dibekukan/disalin defensif
+  (keluarga HB-988); getter/alias caller di-snapshot sekali per
+  situs (keluarga HB-1004 add. 1–49); hook async reject ditangkap
+  di semua situs (keluarga HB-676 add. 20–29).
+- Barrel `services/index.ts` kini mengekspor validator media
+  (`isAllowedMediaHost`, `isValidMediaDirectPath`,
+  `isValidMediaDownloadUrl`) + `MAX_HISTORY_SYNC_INFLATED_BYTES`
+  (cap inflate history-sync 256 MiB, HB-990).
+
+Verifikasi akhir: `npm run build` rc=0 (ESM + CJS + postbuild),
+`npm run test:types` rc=0, tes fix314 358/358 lulus. Suite penuh
+3036 tes: run terakhir 3034 lulus / 2 gagal — HB-962 (flake
+timing origin terdokumentasi, lulus terisolasi) dan HB-982
+komunitas (fixture oversize disesuaikan ke filter outcome
+HB-1007 add. 1, lulus sesudahnya); run sebelumnya 3025 tes /
+3024 lulus / 1 gagal HB-750 (flake timing beban, lulus
+terisolasi). Fixture lama yang mengkode perilaku pra-fix
+disesuaikan minimal dengan justifikasi tertulis di berkasnya,
+asersi tidak dilemahkan; dua regresi kode nyata ditemukan sweep
+(post-commit dispose/generasi HB-698, budget resolusi versi vs
+connectTimeout) diperbaiki di src.
+
+Tambahan pasca-kampanye (run-2551, sebelum rilis): HB-1004
+addendum 50 difix parent — refreshMediaConn menyimpan +
+mengembalikan snapshot cache (mutasi caller tak lagi meracuni
+host/auth/ttl), buildSticker menyerahkan salinan bytes ke upload
+port + content memakai salinan sticker terpisah, sound-sticker
+content memakai salinan sticker/audio. Tes
+`test/fix314-f3-media.test.mjs` 4/4; total antrean 3.0.14 =
+183/183 FIXED, tes fix314 362.

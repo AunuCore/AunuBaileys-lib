@@ -1,4 +1,4 @@
-import type { MediaType } from './media.js';
+import { type MediaType } from './media.js';
 export interface InspectedMedia {
     mediaKey?: Uint8Array;
     directPath?: string;

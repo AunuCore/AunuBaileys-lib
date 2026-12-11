@@ -3,11 +3,11 @@ export type PairingState = (typeof PAIRING_STATES)[number];
 export declare const PAIRING_EVENTS: readonly ["begin", "transport-open", "handshake-done", "scan-completed", "code-accepted", "validation-ok", "transport-lost", "attempt-failed", "attempts-exhausted", "retry", "reset", "challenge-reissued", "handshake-done-code", "close"];
 export type PairingEvent = (typeof PAIRING_EVENTS)[number];
 export interface PairingTransition {
-    from: PairingState;
-    event: PairingEvent;
-    to: PairingState;
+    readonly from: PairingState;
+    readonly event: PairingEvent;
+    readonly to: PairingState;
     /** Why this edge exists — recovery semantics live here, not in call sites. */
-    note: string;
+    readonly note: string;
 }
 export declare const PAIRING_TRANSITIONS: readonly PairingTransition[];
 /** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */

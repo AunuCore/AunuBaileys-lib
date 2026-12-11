@@ -18,10 +18,23 @@ export interface LatestWaVersion {
     isLatest: boolean;
 }
 /** The slice of a fetch response the version reader consumes — injectable so tests stay offline. */
+export interface WaVersionFetchReader {
+    read(): Promise<{
+        done: boolean;
+        value?: Uint8Array;
+    }>;
+    cancel?: () => Promise<void> | void;
+    releaseLock?: () => void;
+}
 export interface WaVersionFetchResponse {
     ok: boolean;
     status: number;
     text(): Promise<string>;
+    /** HB-1012: the body stream, when the fetch implementation exposes one — discarded/cancelled instead of leaking the connection, and read under a byte cap. */
+    body?: {
+        cancel?: () => Promise<void> | void;
+        getReader?: () => WaVersionFetchReader;
+    } | null;
 }
 export interface WaVersionFetchInit {
     signal: AbortSignal;

@@ -8,7 +8,7 @@
 import { CodecError } from '../errors.js';
 import { MAX_NODE_DEPTH } from './decode.js';
 import { parseJid, serverForDomainType } from './jid.js';
-import { TAG, TOKEN_LOOKUP } from './tokens.js';
+import { TAG, lookupToken } from './tokens.js';
 class ByteWriter {
     bytes = [];
     byte(value) {
@@ -97,7 +97,7 @@ const writeString = (writer, value) => {
         writeRawString(writer, value);
         return;
     }
-    const token = TOKEN_LOOKUP.get(value);
+    const token = lookupToken(value);
     if (token) {
         if (token.dict !== undefined) {
             writer.byte(TAG.DICTIONARY_0 + token.dict);

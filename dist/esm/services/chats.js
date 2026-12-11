@@ -33,6 +33,69 @@ const requireBoolean = (value, field) => {
 const MAX_FAVORITES_PER_PATCH = 256;
 /** Longest relative mute muteChatFor accepts (366 days, a local bound on caller arithmetic). */
 const MAX_MUTE_DURATION_SECONDS = 31_622_400;
+/**
+ * HB-1004 add. 49: snapshot the theme input field by field, each
+ * read exactly once, before validation — the validated content
+ * used to alias the caller's object, so mutating the input after
+ * the build rewrote the content (a valid theme could turn invalid,
+ * or silently change, between build and send). Byte fields are
+ * copied. A malformed shape passes through untouched so the shared
+ * builder still raises its own structured error for it.
+ */
+const copyChatThemeInput = (input) => {
+    if (typeof input !== 'object' || input === null) {
+        return input;
+    }
+    const record = input;
+    const settingTimestampMs = record['settingTimestampMs'];
+    const clearTheme = record['clearTheme'];
+    const colorSchemeId = record['colorSchemeId'];
+    const wallpaperRaw = record['wallpaper'];
+    const snapshot = {};
+    if (settingTimestampMs !== undefined) {
+        snapshot['settingTimestampMs'] = settingTimestampMs;
+    }
+    if (clearTheme !== undefined) {
+        snapshot['clearTheme'] = clearTheme;
+    }
+    if (colorSchemeId !== undefined) {
+        snapshot['colorSchemeId'] = colorSchemeId;
+    }
+    if (wallpaperRaw !== undefined) {
+        snapshot['wallpaper'] =
+            typeof wallpaperRaw === 'object' && wallpaperRaw !== null && !Array.isArray(wallpaperRaw)
+                ? copyChatThemeWallpaper(wallpaperRaw)
+                : wallpaperRaw;
+    }
+    return snapshot;
+};
+const copyChatThemeWallpaper = (record) => {
+    const snapshot = {};
+    for (const field of [
+        'kind',
+        'isDoodleEnabled',
+        'backgroundLightArgb',
+        'backgroundDarkArgb',
+        'doodleLightArgb',
+        'doodleDarkArgb',
+        'stockImageId',
+        'animatedWallpaperId',
+        'dimLevel',
+        'directPath'
+    ]) {
+        const value = record[field];
+        if (value !== undefined) {
+            snapshot[field] = value;
+        }
+    }
+    for (const field of ['mediaKey', 'fileEncSha256', 'fileSha256']) {
+        const value = record[field];
+        if (value !== undefined) {
+            snapshot[field] = value instanceof Uint8Array ? new Uint8Array(value) : value;
+        }
+    }
+    return snapshot;
+};
 export class ChatsService {
     bus;
     name = 'chats';
@@ -53,7 +116,9 @@ export class ChatsService {
         // index, so an empty-id patch was sent and reported as a
         // success. Every derived method (archive/pin/mute/
         // markRead/delete/clear/star) shares this one guard.
-        if (typeof jid !== 'string' || jid.length === 0) {
+        // HB-858 add. 1: whitespace-only is empty too — ' ' used to
+        // ride into every patch index and resolve as a success.
+        if (typeof jid !== 'string' || jid.trim().length === 0) {
             throw new KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {});
         }
         if (!mod || typeof mod !== 'object') {
@@ -70,9 +135,21 @@ export class ChatsService {
         // its early keys and only then refused a later bad key — the
         // caller saw a rejection for a call that had already taken
         // effect in part.
-        const archive = mod.archive !== undefined ? requireBoolean(mod.archive, 'archive') : undefined;
-        const pin = mod.pin !== undefined ? requireBoolean(mod.pin, 'pin') : undefined;
-        if (mod.mute !== undefined) {
+        // HB-1004 add. 16: snapshot every field exactly once.
+        // mute and star used to be re-read in their apply branches
+        // after validation, so a getter flipping between the reads
+        // sent the opposite action (mute validated, unmute sent)
+        // or a patch indexed by an empty message id.
+        const archiveRaw = mod.archive;
+        const pinRaw = mod.pin;
+        const muteRaw = mod.mute;
+        const markReadRaw = mod.markRead;
+        const deleteRaw = mod.delete;
+        const clearRaw = mod.clear;
+        const starRaw = mod.star;
+        const archive = archiveRaw !== undefined ? requireBoolean(archiveRaw, 'archive') : undefined;
+        const pin = pinRaw !== undefined ? requireBoolean(pinRaw, 'pin') : undefined;
+        if (muteRaw !== undefined) {
             // HB-707 (+ add. 1, add. 2) / HB-673: mute is null (unmute)
             // or a positive safe-integer end timestamp. Anything else —
             // 0, NaN, non-finite, fractional, or a wrong-typed truthy
@@ -81,33 +158,36 @@ export class ChatsService {
             // the raw value; refuse it at the boundary instead. An
             // explicit undefined never reaches here (the gate above),
             // so it can no longer masquerade as an unmute.
-            const mute = mod.mute;
+            const mute = muteRaw;
             if (mute !== null && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
                 throw new KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds', {});
             }
         }
-        const markRead = mod.markRead !== undefined ? requireBoolean(mod.markRead, 'markRead') : undefined;
-        const deleteValue = mod.delete !== undefined ? requireBoolean(mod.delete, 'delete') : undefined;
-        const clearValue = mod.clear !== undefined ? requireBoolean(mod.clear, 'clear') : undefined;
+        const markRead = markReadRaw !== undefined ? requireBoolean(markReadRaw, 'markRead') : undefined;
+        const deleteValue = deleteRaw !== undefined ? requireBoolean(deleteRaw, 'delete') : undefined;
+        const clearValue = clearRaw !== undefined ? requireBoolean(clearRaw, 'clear') : undefined;
         let star;
-        if (mod.star !== undefined) {
+        if (starRaw !== undefined) {
             // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
             // validated at the boundary — a malformed payload used to
             // send a patch whose index carried a null / non-string /
             // empty message id, a missing `starred` silently encoded
             // as an unstar, and a wrong-typed truthy `fromMe` claimed
             // the message was sent by the account owner.
-            const rawStar = mod.star;
+            const rawStar = starRaw;
             if (typeof rawStar !== 'object' || rawStar === null) {
                 throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {});
             }
-            if (typeof rawStar.messageId !== 'string' || rawStar.messageId.length === 0) {
+            const messageId = rawStar.messageId;
+            const starredRaw = rawStar.starred;
+            const fromMeRaw = rawStar.fromMe;
+            if (typeof messageId !== 'string' || messageId.length === 0) {
                 throw new KernelError('service/invalid-request', 'chatModify star.messageId must be a non-empty string', {});
             }
             star = {
-                messageId: rawStar.messageId,
-                starred: requireBoolean(rawStar.starred, 'star.starred'),
-                fromMe: rawStar.fromMe !== undefined ? requireBoolean(rawStar.fromMe, 'star.fromMe') : false
+                messageId,
+                starred: requireBoolean(starredRaw, 'star.starred'),
+                fromMe: fromMeRaw !== undefined ? requireBoolean(fromMeRaw, 'star.fromMe') : false
             };
         }
         let applied = false;
@@ -135,8 +215,8 @@ export class ChatsService {
             this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: pin }] });
             applied = true;
         }
-        if (mod.mute !== undefined) {
-            const mute = mod.mute;
+        if (muteRaw !== undefined) {
+            const mute = muteRaw;
             const writer = new ProtoWriter().boolField(1, mute !== null);
             if (mute) {
                 writer.varintField(2, mute);
@@ -263,15 +343,22 @@ export class ChatsService {
         return this.favoritesPatch(jids, 'REMOVE');
     }
     async favoritesPatch(jids, operation) {
-        if (!Array.isArray(jids) || jids.length === 0) {
+        // HB-1004 (+ add. 30): snapshot the caller's array once, at
+        // the head — batches used to be sliced from the live array
+        // after each await, so a mid-flight mutation sent
+        // unvalidated ids or dropped validated ones, and an element
+        // getter could flip between validation and the patch.
+        const jidList = Array.isArray(jids) ? [...jids] : jids;
+        if (!Array.isArray(jidList) || jidList.length === 0) {
             throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {});
         }
         // HB-857: every element is validated before any patch is
         // built — an empty-string id used to pass the proto
         // writer's string gate, so an empty-id favorite patch was
         // sent, resolved, and emitted as a chats.update.
-        for (const jid of jids) {
-            if (typeof jid !== 'string' || jid.length === 0) {
+        for (const jid of jidList) {
+            // HB-858 add. 1: same whitespace facet as chatModify.
+            if (typeof jid !== 'string' || jid.trim().length === 0) {
                 throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {});
             }
         }
@@ -280,8 +367,8 @@ export class ChatsService {
         // reached the server, so the event never claims chats the wire
         // never saw. A later batch that fails rejects with the earlier
         // batches already emitted — partial success stays observable.
-        for (let offset = 0; offset < jids.length; offset += MAX_FAVORITES_PER_PATCH) {
-            const batch = jids.slice(offset, offset + MAX_FAVORITES_PER_PATCH);
+        for (let offset = 0; offset < jidList.length; offset += MAX_FAVORITES_PER_PATCH) {
+            const batch = jidList.slice(offset, offset + MAX_FAVORITES_PER_PATCH);
             const writer = new ProtoWriter();
             for (const jid of batch) {
                 const favorite = new ProtoWriter().stringField(1, jid).finish();
@@ -307,7 +394,9 @@ export class ChatsService {
      * the builder's structured error, not at send time.
      */
     buildDirectChatThemeContent(input) {
-        const content = { chatTheme: input };
+        // HB-1004 add. 49: validate and return the snapshot, never
+        // the caller's live object (see copyChatThemeInput).
+        const content = { chatTheme: copyChatThemeInput(input) };
         buildMessageProto(content);
         return content;
     }

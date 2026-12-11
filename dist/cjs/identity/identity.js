@@ -46,7 +46,14 @@ exports.classifyAddress = classifyAddress;
  * no catalog entry at all has no basis for an entry here either
  * (invariant D).
  */
-exports.PN_ONLY_CONTENT_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list']);
+const PN_ONLY_CONTENT_KINDS_INTERNAL = new Set(['interactive', 'a2ui', 'buttons', 'list']);
+/**
+ * Defensive copy of the PN-only kinds (HB-988 add. 1): a Set cannot
+ * be frozen, so the export is a copy and `resolveOutboundAddress`
+ * reads the private set — deleting from the export cannot switch
+ * the PN-only rule off for the process.
+ */
+exports.PN_ONLY_CONTENT_KINDS = new Set(PN_ONLY_CONTENT_KINDS_INTERNAL);
 /**
  * Decide the wire address for an outbound content kind. When a PN-only
  * kind targets a LID and the PN form is known, the PN form wins. When it
@@ -57,27 +64,34 @@ exports.PN_ONLY_CONTENT_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list
  * TypeError from dereferencing caller data.
  */
 const resolveOutboundAddress = (input) => {
-    if (!input ||
-        typeof input !== 'object' ||
-        typeof input.address !== 'string' ||
-        input.address.length === 0 ||
-        typeof input.contentKind !== 'string' ||
-        (input.alternateAddress !== undefined && typeof input.alternateAddress !== 'string')) {
+    // HB-1004 addendum 24: snapshot every field exactly once. The
+    // guard, the classification, the PN-only rule and the returned
+    // address must all describe the same values — re-reading a
+    // changing getter retargeted the send to a different peer or
+    // let a PN-only kind slip through to the LID form unheld.
+    const address = input && typeof input === 'object' ? input.address : undefined;
+    const contentKind = input && typeof input === 'object' ? input.contentKind : undefined;
+    const alternateAddress = input && typeof input === 'object' ? input.alternateAddress : undefined;
+    const allowLidWhenPnUnknown = input && typeof input === 'object' ? input.allowLidWhenPnUnknown : undefined;
+    if (typeof address !== 'string' ||
+        address.length === 0 ||
+        typeof contentKind !== 'string' ||
+        (alternateAddress !== undefined && typeof alternateAddress !== 'string')) {
         throw new errors_js_1.KernelError('identity/invalid-outbound-input', 'outbound address input must be an object with a non-empty string address and a string contentKind');
     }
-    const kind = (0, exports.classifyAddress)(input.address);
-    if (kind === 'user-lid' && exports.PN_ONLY_CONTENT_KINDS.has(input.contentKind)) {
-        if (input.alternateAddress && (0, exports.classifyAddress)(input.alternateAddress) === 'user-pn') {
-            return { address: input.alternateAddress, rewritten: true, rule: 'pn-only-content' };
+    const kind = (0, exports.classifyAddress)(address);
+    if (kind === 'user-lid' && PN_ONLY_CONTENT_KINDS_INTERNAL.has(contentKind)) {
+        if (alternateAddress && (0, exports.classifyAddress)(alternateAddress) === 'user-pn') {
+            return { address: alternateAddress, rewritten: true, rule: 'pn-only-content' };
         }
         return {
-            address: input.address,
+            address,
             rewritten: false,
             rule: 'pn-only-content-unresolved',
-            held: input.allowLidWhenPnUnknown !== true
+            held: allowLidWhenPnUnknown !== true
         };
     }
-    return { address: input.address, rewritten: false };
+    return { address, rewritten: false };
 };
 exports.resolveOutboundAddress = resolveOutboundAddress;
 /**

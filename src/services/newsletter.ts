@@ -161,7 +161,7 @@ const strictForwardedCount = (value: unknown, field: 'serverMessageId' | 'forwar
 		return undefined
 	}
 
-	const parsed = typeof value === 'string' && value.trim().length > 0 ? Number(value) : value
+	const parsed = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
 	if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 0 || parsed > Number.MAX_SAFE_INTEGER) {
 		throw new KernelError('service/invalid-request', `forwarded newsletter ${field} must be a non-negative integer when present`, { field })
 	}
@@ -182,34 +182,45 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info must be an object', {})
 	}
 
-	if (typeof info.newsletterJid !== 'string' || classifyAddress(info.newsletterJid) !== 'newsletter') {
+	// HB-1004 add. 20: snapshot every field exactly once. The
+	// classify/type guards used to read one value and the
+	// assignment read the next, so a getter flipping between the
+	// reads smuggled a non-channel JID or a non-string field past
+	// the boundary into the normalised result.
+	const newsletterJid = info.newsletterJid
+	const newsletterName = info.newsletterName
+	const serverMessageId = info.serverMessageId
+	const forwardingScore = info.forwardingScore
+	const contentType = info.contentType
+	const accessibilityText = info.accessibilityText
+	if (typeof newsletterJid !== 'string' || classifyAddress(newsletterJid) !== 'newsletter') {
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a channel JID', {})
 	}
 
-	if (typeof info.newsletterName !== 'string' || info.newsletterName.length === 0) {
+	if (typeof newsletterName !== 'string' || newsletterName.length === 0) {
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a non-empty channel name', {})
 	}
 
 	const normalized: NormalizedForwardedNewsletterInfo = {
-		newsletterJid: info.newsletterJid,
-		newsletterName: info.newsletterName,
-		serverMessageId: strictForwardedCount(info.serverMessageId, 'serverMessageId') ?? 1,
-		forwardingScore: strictForwardedCount(info.forwardingScore, 'forwardingScore') ?? 1
+		newsletterJid,
+		newsletterName,
+		serverMessageId: strictForwardedCount(serverMessageId, 'serverMessageId') ?? 1,
+		forwardingScore: strictForwardedCount(forwardingScore, 'forwardingScore') ?? 1
 	}
-	if (info.contentType !== undefined) {
-		if (typeof info.contentType !== 'string') {
+	if (contentType !== undefined) {
+		if (typeof contentType !== 'string') {
 			throw new KernelError('service/invalid-request', 'forwarded newsletter contentType must be a string', {})
 		}
 
-		normalized.contentType = info.contentType
+		normalized.contentType = contentType
 	}
 
-	if (info.accessibilityText !== undefined) {
-		if (typeof info.accessibilityText !== 'string') {
+	if (accessibilityText !== undefined) {
+		if (typeof accessibilityText !== 'string') {
 			throw new KernelError('service/invalid-request', 'forwarded newsletter accessibilityText must be a string', {})
 		}
 
-		normalized.accessibilityText = info.accessibilityText
+		normalized.accessibilityText = accessibilityText
 	}
 
 	return normalized
@@ -253,20 +264,22 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
  * sent.
  */
 const strictNonNegativeInt = (value: unknown): number | undefined => {
-	if (typeof value !== 'number' && typeof value !== 'string') {
+	// HB-888 add. 2: only a plain decimal integer states a count or a
+	// stamp. Number() alone would also accept hex ('0x10'),
+	// fractions ('1.5'), exponents ('1e3'), whitespace (' ' -> 0)
+	// and unsafe integers (rounded), and truncating or clamping
+	// those would fabricate a value the server never sent — the
+	// same decimal-strict shape the group/community parsers use.
+	if (typeof value === 'number') {
+		return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+	}
+
+	if (typeof value !== 'string' || !/^\d+$/.test(value)) {
 		return undefined
 	}
 
-	if (typeof value === 'string' && value.trim().length === 0) {
-		return undefined
-	}
-
-	const parsed = typeof value === 'number' ? value : Number(value)
-	if (!Number.isFinite(parsed) || parsed < 0) {
-		return undefined
-	}
-
-	return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed))
+	const parsed = Number(value)
+	return Number.isSafeInteger(parsed) ? parsed : undefined
 }
 
 const stringField = (record: Record<string, unknown>, key: string): string | undefined => {
@@ -471,6 +484,9 @@ export const NEWSLETTER_BATCH_DEFAULT_DELAY_MS = 550
 /** Cap on entries taken from one subscribed-list answer (invariant A). */
 const MAX_SUBSCRIBED_ENTRIES = 1024
 
+/** 32-bit timer ceiling: a larger setTimeout delay overflows to ~1 ms (HB-963 add. 1). */
+const MAX_TIMER_MS = 2_147_483_647
+
 /**
  * Normalise a subscribed-list answer (D-1698-C): the payload is
  * either an array of channel metadata entries or an object carrying
@@ -531,7 +547,24 @@ export class NewsletterService implements DomainService {
 
 			try {
 				const raw = await this.iq.queryMex<unknown>(variables, queryId, DATA_PATHS.metadata)
-				return parseNewsletterMetadata(raw)
+				const metadata = parseNewsletterMetadata(raw)
+				// HB-1007 add. 1: the parsed identity was never
+				// checked against the request, so another channel's
+				// metadata was returned and the query-id rotation
+				// stopped at that first parse. A mismatch is a
+				// failed parse for this id — rotation continues.
+				// A bare id and its @newsletter form name the same
+				// channel.
+				const channelId = (id: string): string => (id.includes('@') ? id : `${id}@newsletter`)
+				if (channelId(metadata.id) !== channelId(jid)) {
+					throw new KernelError(
+						'service/invalid-response',
+						'newsletter metadata response named a different channel than requested',
+						{ requested: jid, received: metadata.id }
+					)
+				}
+
+				return metadata
 			} catch (err) {
 				lastError = err
 			}
@@ -661,18 +694,24 @@ export class NewsletterService implements DomainService {
 			throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${String(action)}"`, {})
 		}
 
-		if (!Array.isArray(jids) || jids.length === 0) {
+		// HB-1004 add. 30: snapshot the caller's array once, at the
+		// head — validation used to walk the live array and the
+		// batch loop read it again after each await, so an element
+		// getter (or a mid-flight mutation) could retarget a follow
+		// at a non-channel address the classify guard never saw.
+		const jidList = Array.isArray(jids) ? [...jids] : jids
+		if (!Array.isArray(jidList) || jidList.length === 0) {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {})
 		}
 
-		if (jids.length > MAX_NEWSLETTER_BATCH) {
-			throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jids.length}`, {
-				count: jids.length,
+		if (jidList.length > MAX_NEWSLETTER_BATCH) {
+			throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jidList.length}`, {
+				count: jidList.length,
 				max: MAX_NEWSLETTER_BATCH
 			})
 		}
 
-		for (const jid of jids) {
+		for (const jid of jidList) {
 			if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
 				throw new KernelError('service/invalid-request', 'newsletterBatchAction entries must be channel JIDs', {})
 			}
@@ -682,17 +721,27 @@ export class NewsletterService implements DomainService {
 		// every other boundary input in this method — a non-function
 		// sleep used to pass this head and throw a raw TypeError out
 		// of the batch loop, discarding every outcome collected.
-		if (options?.sleep !== undefined && typeof options.sleep !== 'function') {
+		// HB-1004 add. 20: snapshot the options fields exactly
+		// once — sleep was validated over two reads and assigned
+		// from a third, delayMs read four times, so a flipping
+		// getter handed the batch a non-function sleep or a
+		// negative/Infinity delay the guards never saw.
+		const sleepOption = options?.sleep
+		const delayOption = options?.delayMs
+		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction sleep must be a function when supplied', {})
 		}
 
+		// HB-963 add. 1: clamp to the 32-bit timer ceiling — a
+		// larger delay overflowed setTimeout to ~1 ms, silently
+		// dropping the inter-action pacing the host asked for.
 		const delayMs =
-			options?.delayMs === undefined
+			delayOption === undefined
 				? NEWSLETTER_BATCH_DEFAULT_DELAY_MS
-				: Number.isFinite(options.delayMs) && options.delayMs >= 0
-					? Math.trunc(options.delayMs)
+				: Number.isFinite(delayOption) && delayOption >= 0
+					? Math.min(Math.trunc(delayOption), MAX_TIMER_MS)
 					: NEWSLETTER_BATCH_DEFAULT_DELAY_MS
-		const sleep = options?.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)))
+		const sleep = sleepOption ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)))
 		const runOne = async (jid: string): Promise<void> => {
 			switch (action) {
 				case 'follow':
@@ -714,7 +763,7 @@ export class NewsletterService implements DomainService {
 		}
 
 		const outcomes: NewsletterBatchOutcome[] = []
-		for (const [index, jid] of jids.entries()) {
+		for (const [index, jid] of jidList.entries()) {
 			if (index > 0 && delayMs > 0) {
 				// HB-676 addendum 11: the inter-action delay sits
 				// between channels, outside runOne's per-item guard —

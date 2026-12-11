@@ -81,4 +81,13 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
 export interface HistorySyncRouteTarget {
     handleNotification(input: HistorySyncRouteInput): Promise<boolean>;
 }
+/**
+ * Cap on one inflated history chunk (HB-990): the media download
+ * cap bounds only the COMPRESSED blob, and deflate expands ~1000x,
+ * so an uncapped inflate let a small, well-formed blob expand to
+ * hundreds of gigabytes before the proto decoder ever refused it.
+ * 256 MiB matches the download cap's class and sits far above a
+ * legitimate history chunk (tens of megabytes).
+ */
+export declare const MAX_HISTORY_SYNC_INFLATED_BYTES: number;
 //# sourceMappingURL=history-pipeline.d.ts.map

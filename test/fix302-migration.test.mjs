@@ -8,6 +8,7 @@
 // Fully offline.
 
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -54,7 +55,7 @@ const convertOnly = async (record) => {
 
 test('SCAN-X1: a legacy state with 201 skipped keys is moved truncated to the newest 200', async () => {
 	const skipped = Array.from({ length: 201 }, (_, i) => i + 1)
-	const { result, entry } = await convertOnly(legacySenderKeyRecord({ skipped }))
+	const { result, entry } = await convertOnly(legacySenderKeyRecord({ iteration: 300, skipped }))
 	assert.equal(entry?.status, 'moved')
 	assert.equal(result.senderKeys.length, 1)
 	const state = result.senderKeys[0].state
@@ -76,7 +77,7 @@ test('SCAN-X1: a keyId above 2^32-1 is rejected per component, never moved', asy
 })
 
 test('SCAN-X1: a skipped entry with an out-of-range iteration is dropped, the state still moves', async () => {
-	const { result, entry } = await convertOnly(legacySenderKeyRecord({ skipped: [4, 2 ** 31, 5] }))
+	const { result, entry } = await convertOnly(legacySenderKeyRecord({ iteration: 10, skipped: [4, 2 ** 31, 5] }))
 	assert.equal(entry?.status, 'moved')
 	assert.deepEqual(
 		result.senderKeys[0].state.skippedMessageKeys.map((skipped) => skipped.iteration),
@@ -91,25 +92,39 @@ test('SCAN-X1: a truncated migrated state passes the provider load assertion and
 
 	const dist = await sender.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, '628222', dist.distributionMessage)
+	await sender.encryptForGroup(GROUP, enc.encode('group secret 0'))
 	const ciphertext = await sender.encryptForGroup(GROUP, enc.encode('group secret after truncation'))
 
 	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628222.1`)
 	assert.ok(state)
+	// A GENUINE over-cap skipped set, derived by stepping the
+	// sender chain the way the provider does (message key =
+	// HMAC(chain, 0x01), next chain = HMAC(chain, 0x02)): 201
+	// skipped keys 0..200 behind a chain at iteration 201, as a
+	// predecessor with a higher cap could have stored. (The
+	// original fixture invented skipped entries AHEAD of the
+	// chain; the provider now refuses those as a replay hole and
+	// the converter drops them, so only a behind-the-chain set
+	// can exercise truncation.)
+	let chainKey = state.chainKey
+	const senderMessageKeys = []
+	for (let iteration = 0; iteration <= 200; iteration += 1) {
+		senderMessageKeys.push({
+			iteration,
+			seed: b64(createHmac('sha256', chainKey).update(Buffer.from([0x01])).digest())
+		})
+		chainKey = createHmac('sha256', chainKey).update(Buffer.from([0x02])).digest()
+	}
 	const legacyState = {
 		_senderKeyStates: [
 			{
 				senderKeyId: state.keyId,
-				senderChainKey: { iteration: state.iteration, seed: b64(state.chainKey) },
+				senderChainKey: { iteration: 201, seed: b64(chainKey) },
 				senderSigningKey: {
 					public: b64(state.signingPublicKey),
 					...(state.signingPrivateKey ? { private: b64(state.signingPrivateKey) } : {})
 				},
-				// 201 well-formed skipped entries beyond the provider cap,
-				// at iterations far above the live chain.
-				senderMessageKeys: Array.from({ length: 201 }, (_, i) => ({
-					iteration: 500 + i,
-					seed: b64(new Uint8Array(32).fill(0xcc))
-				}))
+				senderMessageKeys
 			}
 		]
 	}
@@ -124,6 +139,7 @@ test('SCAN-X1: a truncated migrated state passes the provider load assertion and
 		const stored = await migratedStore.loadSenderKeyState(`peer:${GROUP}:628222.1`)
 		assert.equal(stored.skippedMessageKeys.length, 200)
 		const migratedReceiver = new EngineSignalProvider(migratedStore)
+		// Iteration 1 is inside the retained newest 200 (1..200).
 		assert.equal(dec.decode(await migratedReceiver.decryptFromGroup(GROUP, '628222', ciphertext)), 'group secret after truncation')
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true })

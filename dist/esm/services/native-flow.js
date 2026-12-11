@@ -190,13 +190,24 @@ export const validateReviewAndPayParams = (value) => {
         payment_settings: readPaymentSettings(record['payment_settings'])
     };
 };
+const stringifyParams = (value, what) => {
+    // HB-975 addendum 3: a circular or BigInt-bearing params
+    // object threw a raw TypeError out of JSON.stringify, against
+    // this module's structured-error contract.
+    try {
+        return JSON.stringify(value);
+    }
+    catch {
+        return fail('native-flow-invalid-button-params', `${what} is not JSON-serializable`, { what });
+    }
+};
 const parseJsonObjectParam = (value, what) => {
     let json;
     if (typeof value === 'string') {
         json = value;
     }
     else if (isRecord(value)) {
-        json = JSON.stringify(value);
+        json = stringifyParams(value, what);
     }
     else {
         return fail('native-flow-invalid-button-params', `${what} must be a JSON string or an object`, { what });
@@ -225,6 +236,14 @@ const validateFlow = (flow, wrappers) => {
     let messageParams = {};
     const rawParams = flow['messageParamsJson'];
     if (typeof rawParams === 'string') {
+        // HB-975 addendum 3: the message-level params carried no
+        // byte cap while button params are capped at 64 KB — a
+        // 200 KB messageParamsJson sailed through the relay gate.
+        if (byteLength(rawParams) > MAX_NATIVE_FLOW_PARAMS_BYTES) {
+            fail('native-flow-params-too-large', 'messageParamsJson exceeds the 64 KB params guard', {
+                bytes: byteLength(rawParams)
+            });
+        }
         try {
             messageParams = JSON.parse(rawParams);
         }
@@ -234,8 +253,13 @@ const validateFlow = (flow, wrappers) => {
         messageParamsJson = rawParams;
     }
     else if (isRecord(rawParams)) {
-        messageParams = rawParams;
-        messageParamsJson = JSON.stringify(rawParams);
+        messageParamsJson = stringifyParams(rawParams, 'messageParamsJson');
+        if (byteLength(messageParamsJson) > MAX_NATIVE_FLOW_PARAMS_BYTES) {
+            fail('native-flow-params-too-large', 'messageParamsJson exceeds the 64 KB params guard', {
+                bytes: byteLength(messageParamsJson)
+            });
+        }
+        messageParams = JSON.parse(messageParamsJson);
     }
     else if (rawParams !== undefined) {
         fail('native-flow-invalid-message-params', 'messageParamsJson must be a JSON string when present');
@@ -296,6 +320,7 @@ const flowOf = (node) => {
 export const prepareNativeFlowMessageForRelay = (input) => {
     const wrappers = [];
     const visited = new Set();
+    let depth = 0;
     let current = input;
     for (;;) {
         if (!isRecord(current)) {
@@ -321,6 +346,13 @@ export const prepareNativeFlowMessageForRelay = (input) => {
             }
         }
         if (wrapper === undefined) {
+            // HB-975 addendum 3: the plain message/content descent
+            // counted toward no cap — a 100-layer {message: ...}
+            // chain unwrapped freely while 17 wrapper layers were
+            // refused. One depth budget governs every layer.
+            if (depth >= MAX_UNWRAP_DEPTH) {
+                return fail('native-flow-wrapper-too-deep', `the wrapper chain exceeds ${MAX_UNWRAP_DEPTH} layers`);
+            }
             if (isRecord(node['message'])) {
                 next = node['message'];
             }
@@ -332,11 +364,12 @@ export const prepareNativeFlowMessageForRelay = (input) => {
             }
         }
         else {
-            if (wrappers.length >= MAX_UNWRAP_DEPTH) {
+            if (depth >= MAX_UNWRAP_DEPTH) {
                 return fail('native-flow-wrapper-too-deep', `the wrapper chain exceeds ${MAX_UNWRAP_DEPTH} layers`);
             }
             wrappers.push(wrapper);
         }
+        depth += 1;
         current = next;
     }
 };
@@ -474,11 +507,22 @@ const reqLegacyRecord = (value, what) => {
     }
     return value;
 };
-/** Context facets ride the conversion unchanged: a converted card keeps its mentions and quote. */
+/**
+ * Context facets ride the conversion unchanged: a converted card
+ * keeps its mentions and quote. groupStatus / spoiler ride along
+ * too (HB-1002): the encoder refuses both by name because their
+ * wire form is unrecorded, and dropping them here let the default
+ * converted send path silently strip a facet the legacy path
+ * refuses — a false success the encoder comment forbids.
+ */
 const copyLegacyContext = (source, target) => {
-    for (const key of ['mentions', 'quoted', 'forwardedNewsletter']) {
-        if (source[key] !== undefined) {
-            target[key] = source[key];
+    for (const key of ['mentions', 'quoted', 'forwardedNewsletter', 'groupStatus', 'spoiler']) {
+        // HB-1004 addendum 41: read each facet exactly once — the
+        // presence check used to read a valid mentions array and
+        // the copy a string from the same getter.
+        const value = source[key];
+        if (value !== undefined) {
+            target[key] = Array.isArray(value) ? [...value] : value;
         }
     }
 };
@@ -556,9 +600,9 @@ const convertList = (input) => {
 // checkNativeFlowButtons; an unrecorded name is a structured
 // rejection, never a silent pass-through.
 /** Button names this tree already carried before the farm deltas. */
-export const NATIVE_FLOW_BASE_BUTTON_NAMES = ['quick_reply', 'single_select', 'cta_url', 'cta_copy', 'review_and_pay'];
+export const NATIVE_FLOW_BASE_BUTTON_NAMES = Object.freeze(['quick_reply', 'single_select', 'cta_url', 'cta_copy', 'review_and_pay']);
 /** D-1710-B: 11 additional native-flow button variants. */
-export const NATIVE_FLOW_D1710B_BUTTON_NAMES = [
+export const NATIVE_FLOW_D1710B_BUTTON_NAMES = Object.freeze([
     'flow',
     'cta_reminder',
     'cta_cancel_reminder',
@@ -570,11 +614,11 @@ export const NATIVE_FLOW_D1710B_BUTTON_NAMES = [
     'payment_status',
     'transaction_details',
     'cta_open_webview'
-];
+]);
 /** D-1767-D: names beyond the base set and D-1710-B (the donor listed 13; 11 overlapped). */
-export const NATIVE_FLOW_D1767D_BUTTON_NAMES = ['cta_call', 'payment_info'];
+export const NATIVE_FLOW_D1767D_BUTTON_NAMES = Object.freeze(['cta_call', 'payment_info']);
 /** D-1767-D addendum 1: 17 further registry names from the second donor. */
-export const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES = [
+export const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES = Object.freeze([
     'booking_confirmation',
     'order_status',
     'payment_method',
@@ -592,16 +636,22 @@ export const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES = [
     'menu_options',
     'a2ui_reply_action',
     'mpm'
-];
+]);
 /** The full recorded native-flow button vocabulary. */
-export const NATIVE_FLOW_BUTTON_NAMES = new Set([
+// HB-988 addendum 5: the registries checkNativeFlowButtons
+// consults are private — the exported names are defensive
+// copies / frozen values. Deleting 'quick_reply' from the
+// exported set (or raising the exported limit) used to rewrite
+// the validation vocabulary for the whole process.
+const NATIVE_FLOW_BUTTON_NAMES_INTERNAL = new Set([
     ...NATIVE_FLOW_BASE_BUTTON_NAMES,
     ...NATIVE_FLOW_D1710B_BUTTON_NAMES,
     ...NATIVE_FLOW_D1767D_BUTTON_NAMES,
     ...NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES
 ]);
+export const NATIVE_FLOW_BUTTON_NAMES = new Set(NATIVE_FLOW_BUTTON_NAMES_INTERNAL);
 /** Flows the donor registry records as rendered by the web client (D-1767-D addendum 1); any other recorded name renders on Android only. */
-export const WEB_SUPPORTED_INTERACTIVE_FLOWS = new Set([
+const WEB_SUPPORTED_INTERACTIVE_FLOWS_INTERNAL = new Set([
     'quick_reply',
     'cta_call',
     'cta_url',
@@ -618,14 +668,20 @@ export const WEB_SUPPORTED_INTERACTIVE_FLOWS = new Set([
     'cta_app',
     'form_message'
 ]);
+export const WEB_SUPPORTED_INTERACTIVE_FLOWS = new Set(WEB_SUPPORTED_INTERACTIVE_FLOWS_INTERNAL);
 /** Recorded button-name → flow-name mappings (D-1767-D addendum 1, donor registry examples). */
 export const NATIVE_FLOW_BUTTON_TO_FLOW = new Map([
     ['review_and_pay', 'order_details'],
     ['review_order', 'order_status'],
     ['open_webview', 'message_with_link']
 ]);
+// (A Map cannot be frozen against set/delete; nothing in-tree
+// consults this export for validation, so it stays a plain
+// recorded table — the validated registries above are the
+// private-internal ones.)
 /** Recorded per-name button limits (D-1767-D addendum 1): quick_reply carries at most 10, every other name at most 3. */
-export const NATIVE_FLOW_BUTTON_LIMITS = { quickReply: 10, other: 3 };
+const NATIVE_FLOW_BUTTON_LIMITS_INTERNAL = { quickReply: 10, other: 3 };
+export const NATIVE_FLOW_BUTTON_LIMITS = Object.freeze({ ...NATIVE_FLOW_BUTTON_LIMITS_INTERNAL });
 /**
  * Validate a native-flow button list against the recorded vocabulary
  * (D-1710-B / D-1767-D + addendum 1): every name must be in the
@@ -638,19 +694,28 @@ export const checkNativeFlowButtons = (buttons) => {
     if (!Array.isArray(buttons) || buttons.length === 0) {
         fail('native-flow-invalid-button', 'a native-flow button list must be a non-empty array', {});
     }
+    // Snapshot the elements once (bounded): a getter-backed entry
+    // must not validate under one name and count under another.
+    const snapshot = [];
+    for (const entry of buttons) {
+        snapshot.push(entry);
+        if (snapshot.length > 256) {
+            fail('native-flow-invalid-button', 'a native-flow button list carries at most 256 buttons', {});
+        }
+    }
     const names = [];
     const counts = new Map();
-    for (const [index, raw] of buttons.entries()) {
+    for (const [index, raw] of snapshot.entries()) {
         const button = reqRecord(raw, 'native-flow-invalid-button', `buttons[${index}]`);
         const name = reqText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`);
-        if (!NATIVE_FLOW_BUTTON_NAMES.has(name)) {
+        if (!NATIVE_FLOW_BUTTON_NAMES_INTERNAL.has(name)) {
             fail('native-flow-unknown-button', `native-flow button name "${name}" is not in the recorded vocabulary`, { name });
         }
         names.push(name);
         counts.set(name, (counts.get(name) ?? 0) + 1);
     }
     for (const [name, count] of counts) {
-        const limit = name === 'quick_reply' ? NATIVE_FLOW_BUTTON_LIMITS.quickReply : NATIVE_FLOW_BUTTON_LIMITS.other;
+        const limit = name === 'quick_reply' ? NATIVE_FLOW_BUTTON_LIMITS_INTERNAL.quickReply : NATIVE_FLOW_BUTTON_LIMITS_INTERNAL.other;
         if (count > limit) {
             fail('native-flow-button-limit', `native-flow carries at most ${limit} "${name}" buttons, got ${count}`, { name, count, limit });
         }
@@ -660,7 +725,7 @@ export const checkNativeFlowButtons = (buttons) => {
     }
     const androidOnlyNames = [];
     for (const name of names) {
-        if (!WEB_SUPPORTED_INTERACTIVE_FLOWS.has(name) && !androidOnlyNames.includes(name)) {
+        if (!WEB_SUPPORTED_INTERACTIVE_FLOWS_INTERNAL.has(name) && !androidOnlyNames.includes(name)) {
             androidOnlyNames.push(name);
         }
     }

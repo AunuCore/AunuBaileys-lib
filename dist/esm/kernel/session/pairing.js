@@ -37,7 +37,10 @@ export const PAIRING_EVENTS = [
     'handshake-done-code',
     'close'
 ];
-export const PAIRING_TRANSITIONS = [
+// Frozen, entries included (HB-988): `can`/`dispatch` read this table
+// live, so a host writing through the export could otherwise rewire
+// the machine (for example straight to `registered`) process-wide.
+const PAIRING_TRANSITION_TABLE = [
     { from: 'idle', event: 'begin', to: 'connecting', note: 'start a fresh pairing attempt' },
     { from: 'connecting', event: 'transport-open', to: 'handshake', note: 'socket open, start the Noise handshake' },
     { from: 'handshake', event: 'handshake-done', to: 'awaiting-scan', note: 'QR channel: wait for the primary device to scan' },
@@ -93,6 +96,7 @@ export const PAIRING_TRANSITIONS = [
         note: 'caller closes the session; cancel timers and challenges, persist the final state'
     }))
 ];
+export const PAIRING_TRANSITIONS = Object.freeze(PAIRING_TRANSITION_TABLE.map((transition) => Object.freeze(transition)));
 const HISTORY_LIMIT = 64;
 /** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
 export const PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
@@ -122,15 +126,22 @@ export class PairingMachine {
             // config error as any other bad pairing config (S-1850).
             throw new SessionError('bad-pairing-config', 'PairingMachine options must be an object');
         }
-        this.maxAttempts = options.maxAttempts ?? 5;
+        // HB-1004 add. 14: read each option once into a local, then
+        // validate and store that local — a clock getter answering
+        // function, function, 42 used to pass validation and store
+        // the number, so dispatch threw a raw TypeError.
+        const maxAttempts = options.maxAttempts;
+        const attemptWindowMs = options.attemptWindowMs;
+        const nowOption = options.now;
+        this.maxAttempts = maxAttempts ?? 5;
         if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
-            throw new SessionError('bad-pairing-config', `maxAttempts must be a positive integer, got ${String(options.maxAttempts)}`);
+            throw new SessionError('bad-pairing-config', `maxAttempts must be a positive integer, got ${String(maxAttempts)}`);
         }
-        this.attemptWindowMs = options.attemptWindowMs ?? PAIRING_ATTEMPT_WINDOW_MS;
+        this.attemptWindowMs = attemptWindowMs ?? PAIRING_ATTEMPT_WINDOW_MS;
         if (!Number.isFinite(this.attemptWindowMs) || this.attemptWindowMs <= 0) {
-            throw new SessionError('bad-pairing-config', `attemptWindowMs must be a positive finite number, got ${String(options.attemptWindowMs)}`);
+            throw new SessionError('bad-pairing-config', `attemptWindowMs must be a positive finite number, got ${String(attemptWindowMs)}`);
         }
-        if (options.now !== undefined && typeof options.now !== 'function') {
+        if (nowOption !== undefined && typeof nowOption !== 'function') {
             throw new SessionError('bad-pairing-config', 'the pairing clock override must be a function');
         }
         // The injected clock's RETURN value is sanitized at this
@@ -141,7 +152,7 @@ export class PairingMachine {
         // becomes the permanent latch spec Bagian 10 forbids — and a
         // NaN window start would be persisted into the attempt-window
         // snapshot. Non-finite readings degrade to the wall clock.
-        const hostNow = options.now;
+        const hostNow = nowOption;
         this.now = hostNow
             ? () => {
                 const value = hostNow();
@@ -177,12 +188,17 @@ export class PairingMachine {
      * instead of silently re-arming.
      */
     restoreAttemptWindow(snapshot) {
+        // HB-1004 add. 14: snapshot both fields once — an attempts
+        // getter answering 1 then NaN stored NaN, and the budget
+        // never exhausted again.
+        const attempts = snapshot && typeof snapshot === 'object' ? snapshot.attempts : undefined;
+        const windowStartedAt = snapshot && typeof snapshot === 'object' ? snapshot.windowStartedAt : undefined;
         if (!snapshot ||
             typeof snapshot !== 'object' ||
-            !Number.isInteger(snapshot.attempts) ||
-            snapshot.attempts < 0 ||
-            !Number.isFinite(snapshot.windowStartedAt) ||
-            snapshot.windowStartedAt < 0) {
+            !Number.isInteger(attempts) ||
+            attempts < 0 ||
+            !Number.isFinite(windowStartedAt) ||
+            windowStartedAt < 0) {
             throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot needs a non-negative integer attempts count and a finite windowStartedAt');
         }
         // HB-907: a snapshot with attempts > 0 but windowStartedAt 0
@@ -197,8 +213,8 @@ export class PairingMachine {
         // that starts now — the treatment pruneWindow already gives
         // a future start: the spent budget still applies, but only
         // for one real window measured from the restore.
-        this._attempts = snapshot.attempts;
-        this._windowStartedAt = snapshot.windowStartedAt > 0 ? snapshot.windowStartedAt : snapshot.attempts > 0 ? this.now() : undefined;
+        this._attempts = attempts;
+        this._windowStartedAt = windowStartedAt > 0 ? windowStartedAt : attempts > 0 ? this.now() : undefined;
         this.pruneWindow();
         if (this._attempts >= this.maxAttempts && this._state === 'idle') {
             this._state = 'failed';

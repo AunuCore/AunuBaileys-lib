@@ -308,7 +308,10 @@ test('HB-954: control — a recorded action still departs as the stanza tag', as
 
 test('HB-982: participantsUpdate caps a 5000-entry response at 1024 outcomes and emit entries', async () => {
 	const port = new FakePort()
-	const many = Array.from({ length: 5000 }, (_, i) => node('participant', { jid: `${1000 + i}@s.whatsapp.net` }))
+	// HB-1007 (3.0.14) filters outcomes to the requested batch, so
+	// the oversize response names the requested jid throughout —
+	// the cap assertion itself is unchanged.
+	const many = Array.from({ length: 5000 }, () => node('participant', { jid: JID }))
 	port.responder = () => iqResult([node('add', {}, many)])
 	const bus = new TypedBus()
 	const events = []
@@ -323,7 +326,10 @@ test('HB-982: participantsUpdate caps a 5000-entry response at 1024 outcomes and
 
 test('HB-982: communityParticipantsUpdate caps a 5000-entry response at 1024 outcomes', async () => {
 	const port = new FakePort()
-	const many = Array.from({ length: 5000 }, (_, i) => node('participant', { jid: `${1000 + i}@s.whatsapp.net` }))
+	// HB-1007 add. 1 (3.0.14) filters outcomes to the requested
+	// batch, so the oversize response names the requested jid
+	// throughout — the cap assertion itself is unchanged.
+	const many = Array.from({ length: 5000 }, () => node('participant', { jid: JID }))
 	port.responder = () => iqResult([node('add', {}, many)])
 	const communities = new CommunitiesService(port)
 	const outcomes = await communities.communityParticipantsUpdate(GID, [JID], 'add')

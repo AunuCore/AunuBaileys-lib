@@ -317,11 +317,15 @@ test('signal store: capacity evictions are reported through onEvict with kind + 
 
 	// Pre-key eviction reports the numeric key id, with no key material
 	// in the event: the hook must never receive the evicted bytes.
-	const keyBytes = randomBytes(32)
+	// 33-byte prefixed public key / 32-byte private key: the store's
+	// exact-length save guard (HB-625 addendum 7) rejects any other
+	// length, so one shared 32-byte buffer no longer saves at all.
+	const publicKeyBytes = randomBytes(33)
+	const privateKeyBytes = randomBytes(32)
 	for (let keyId = 1; keyId <= 10_000; keyId += 1) {
-		await store.savePreKey({ keyId, keyPair: { publicKey: keyBytes, privateKey: keyBytes } })
+		await store.savePreKey({ keyId, keyPair: { publicKey: publicKeyBytes, privateKey: privateKeyBytes } })
 	}
-	await store.savePreKey({ keyId: 10_001, keyPair: { publicKey: keyBytes, privateKey: keyBytes } })
+	await store.savePreKey({ keyId: 10_001, keyPair: { publicKey: publicKeyBytes, privateKey: privateKeyBytes } })
 	assert.deepEqual(
 		evicted.filter((entry) => entry.kind === 'preKey'),
 		[{ kind: 'preKey', key: 1 }],

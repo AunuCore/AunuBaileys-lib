@@ -143,7 +143,11 @@ const optMentions = (value) => {
  * number; an unknown NAME is rejected at build, never silently
  * dropped. Wire fact — the recorded capability enum.
  */
-exports.BOT_CAPABILITY_TYPES = {
+// HB-988 addendum 5: the table the builder consults is private
+// and the export is a frozen copy — mutating the exported record
+// used to change the wire byte a capability name encodes to (or
+// delete the name into a build refusal) process-wide.
+const BOT_CAPABILITY_TYPES_INTERNAL = {
     UNKNOWN: 0,
     PROGRESS_INDICATOR: 1,
     RICH_RESPONSE_HEADING: 2,
@@ -236,6 +240,7 @@ exports.BOT_CAPABILITY_TYPES = {
     RICH_RESPONSE_SIDE_BY_SIDE_BUFFER_BOTH: 89,
     AI_MUSE_JARVIS_ENVELOPE_GZIP_ENABLED: 90
 };
+exports.BOT_CAPABILITY_TYPES = Object.freeze({ ...BOT_CAPABILITY_TYPES_INTERNAL });
 const CONTENT_KEYS = new Set([
     'text',
     'extendedText',
@@ -742,8 +747,8 @@ const normalizeRichTagCardCap = (cap, index) => {
         }
         return cap;
     }
-    if (typeof cap === 'string' && Object.prototype.hasOwnProperty.call(exports.BOT_CAPABILITY_TYPES, cap)) {
-        return exports.BOT_CAPABILITY_TYPES[cap];
+    if (typeof cap === 'string' && Object.prototype.hasOwnProperty.call(BOT_CAPABILITY_TYPES_INTERNAL, cap)) {
+        return BOT_CAPABILITY_TYPES_INTERNAL[cap];
     }
     // An unknown capability name is a build error, never a silent drop.
     return fail('invalid-rich-tag-card', `richTagCard.caps[${index}] is not a recorded bot capability name or number`, { index });
@@ -2012,7 +2017,9 @@ const EPHEMERAL_FIELD = 40;
  * exactly like the object-level spoiler facet (D-1506-A), and no
  * field number is invented for them.
  */
-exports.MESSAGE_ENVELOPE_KEYS = [
+// Frozen (HB-988 add. 6): unwrapMessageRecord iterates this list
+// live; splicing the export must not stop envelope unwrapping.
+exports.MESSAGE_ENVELOPE_KEYS = Object.freeze([
     'deviceSentMessage',
     'ephemeralMessage',
     'documentWithCaptionMessage',
@@ -2025,7 +2032,7 @@ exports.MESSAGE_ENVELOPE_KEYS = [
     'audioStickerMessage',
     'groupMentionedMessage',
     'spoilerMessage'
-];
+]);
 /**
  * Unwrap the envelope chain of a decoded message record (F1): each
  * envelope carries its inner message either under its `message`

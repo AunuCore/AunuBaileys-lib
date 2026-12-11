@@ -1,10 +1,10 @@
 /** Addressing domains for the compact JID wire form. */
-export declare const JID_DOMAIN: {
+export declare const JID_DOMAIN: Readonly<{
     readonly WHATSAPP: 0;
     readonly LID: 1;
     readonly HOSTED: 128;
     readonly HOSTED_LID: 129;
-};
+}>;
 export interface ParsedJid {
     user: string;
     server: string;

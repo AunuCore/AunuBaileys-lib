@@ -14,40 +14,59 @@ export class BoundedMap {
     ttlMs;
     onEvict;
     notifyingEvictions = false;
+    // HB-759 addendum 2: sticky suppression, the auth-state
+    // adapter pattern. The during-delivery flag alone cannot
+    // stop a hook that defers its rescue write (microtask /
+    // async): the write lands after delivery returns and the
+    // flag has cleared, so each rescue eviction was notified
+    // again and the ping-pong ran without bound. Suppression
+    // therefore holds after a delivered batch until a later
+    // set fits within the cap, or a set whose key was not in
+    // the last delivered batch (not a rescue hop) arrives.
+    evictionNoticeSuppressed = false;
+    lastNotifiedEvictedKeys = new Set();
     constructor(options) {
         if (!options || typeof options !== 'object') {
             throw new ConfigError('invalid-options', 'BoundedMap requires an options object', {
                 received: options === null ? 'null' : typeof options
             });
         }
-        if (!Number.isInteger(options.maxEntries) || options.maxEntries < 1) {
-            throw new ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer, got ${String(options.maxEntries)}`, { maxEntries: options.maxEntries });
+        // HB-1004 add. 12: read each option exactly once into a local,
+        // then validate and store that local. Reading a field again
+        // for the assignment let a getter that changed between reads
+        // smuggle an unvalidated cap (NaN) past the constructor, so
+        // eviction never ran and the collection grew without bound.
+        const maxEntries = options.maxEntries;
+        const ttlMs = options.ttlMs;
+        const now = options.now;
+        const onEvict = options.onEvict;
+        if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+            throw new ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer, got ${String(maxEntries)}`, { maxEntries });
         }
         // A NaN TTL would make entries immortal (now >= NaN is always
         // false), a negative one instantly dead, and Infinity immortal;
         // all are config mistakes, not policies, so reject them here.
-        if (options.ttlMs !== undefined &&
-            (typeof options.ttlMs !== 'number' || !Number.isFinite(options.ttlMs) || options.ttlMs < 0)) {
-            throw new ConfigError('invalid-ttl', `BoundedMap ttlMs must be a finite non-negative number, got ${String(options.ttlMs)}`, {
-                ttlMs: options.ttlMs
+        if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 0)) {
+            throw new ConfigError('invalid-ttl', `BoundedMap ttlMs must be a finite non-negative number, got ${String(ttlMs)}`, {
+                ttlMs
             });
         }
-        if (options.now !== undefined && typeof options.now !== 'function') {
+        if (now !== undefined && typeof now !== 'function') {
             throw new ConfigError('invalid-clock', 'BoundedMap now must be a function returning milliseconds', {
-                received: typeof options.now
+                received: typeof now
             });
         }
-        if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
+        if (onEvict !== undefined && typeof onEvict !== 'function') {
             throw new ConfigError('invalid-eviction-hook', 'BoundedMap onEvict must be a function', {
-                received: typeof options.onEvict
+                received: typeof onEvict
             });
         }
         // Snapshot the validated values: retaining the caller's options
         // object would let later mutation silently change the cap or TTL.
-        this.maxEntries = options.maxEntries;
-        this.ttlMs = options.ttlMs;
-        this.now = options.now ?? Date.now;
-        this.onEvict = options.onEvict;
+        this.maxEntries = maxEntries;
+        this.ttlMs = ttlMs;
+        this.now = now ?? Date.now;
+        this.onEvict = onEvict;
     }
     get size() {
         this.pruneExpired();
@@ -95,6 +114,16 @@ export class BoundedMap {
                 evicted.push({ key: oldestKey, value: oldest.value });
             }
         }
+        if (evicted.length === 0) {
+            // A set that fits breaks any rescue chain.
+            this.evictionNoticeSuppressed = false;
+        }
+        else if (this.evictionNoticeSuppressed && !this.lastNotifiedEvictedKeys.has(key)) {
+            // Not a rescue hop: a rescue writes back exactly a
+            // just-notified key, so this eviction is a fresh
+            // event the hook must hear.
+            this.evictionNoticeSuppressed = false;
+        }
         this.notifyEvictions(evicted);
     }
     /**
@@ -105,14 +134,25 @@ export class BoundedMap {
      * entry back would ping-pong evictions without bound.
      */
     notifyEvictions(evicted) {
-        if (!this.onEvict || evicted.length === 0 || this.notifyingEvictions) {
+        if (!this.onEvict || evicted.length === 0 || this.notifyingEvictions || this.evictionNoticeSuppressed) {
             return;
         }
         this.notifyingEvictions = true;
         try {
             for (const entry of evicted) {
                 try {
-                    this.onEvict(entry.key, entry.value);
+                    // HB-676 add. 22: an async hook is type-legal
+                    // (its promise is assignable to void); ignoring
+                    // the return left a rejection unhandled. Swallow
+                    // a thenable's rejection like the sync throw.
+                    const returned = this.onEvict(entry.key, entry.value);
+                    if (returned !== null && (typeof returned === 'object' || typeof returned === 'function')) {
+                        const catchFn = returned.catch;
+                        if (typeof catchFn === 'function') {
+                            const swallowed = catchFn.call(returned, () => undefined);
+                            void swallowed;
+                        }
+                    }
                 }
                 catch {
                     // Eviction already happened; a failing hook must not
@@ -122,6 +162,8 @@ export class BoundedMap {
         }
         finally {
             this.notifyingEvictions = false;
+            this.evictionNoticeSuppressed = true;
+            this.lastNotifiedEvictedKeys = new Set(evicted.map((entry) => entry.key));
         }
     }
     has(key) {

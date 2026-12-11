@@ -18,6 +18,7 @@
 // graphs terminate with an 'unavailable' verdict instead of hanging.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.inspectMediaDownload = exports.getMediaType = void 0;
+const media_js_1 = require("./media.js");
 const MAX_UNWRAP_DEPTH = 16;
 const WRAPPER_KEYS = [
     'deviceSentMessage',
@@ -61,7 +62,7 @@ const finiteNumber = (value) => (typeof value === 'number' && Number.isFinite(va
 /** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
 const stubReason = (node) => {
     const raw = node['messageStubParameters'];
-    const params = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+    const params = Array.isArray(raw) ? [...raw] : typeof raw === 'string' ? [raw] : [];
     for (const param of params) {
         if (typeof param !== 'string') {
             continue;
@@ -132,6 +133,25 @@ const findMedia = (node) => {
             }
         }
     }
+    // Product image (HB-984 addendum 1): the parsed shape nests the
+    // product's media under `product.image`, another slot the walk
+    // above never classified, so a fully keyed, located product
+    // image reported 'missing-media' and getMediaType returned
+    // undefined even though 'product' is a recorded media type.
+    // The stickerAudio completeness discipline applies: the image
+    // counts only when it carries what a download needs — a usable
+    // key (or the plaintext hash pair) plus a location the
+    // downloader accepts — so a product without a complete image
+    // stays 'missing-media' as before.
+    const product = node['product'];
+    const productImage = isRecord(product) ? product['image'] : undefined;
+    if (isRecord(productImage)) {
+        const image = productImage;
+        const { media, hasKey, hasLocation } = extractMedia(image);
+        if ((hasKey || isPlaintextMedia(media)) && hasLocation) {
+            return { mediaType: 'product', record: image };
+        }
+    }
     return undefined;
 };
 /**
@@ -153,20 +173,27 @@ const getMediaType = (input) => {
         if (found !== undefined) {
             return found.mediaType;
         }
+        // HB-1004 addendum 26: snapshot each descent slot
+        // exactly once — checking isRecord(value['message'])
+        // and then re-reading it let a getter answer the
+        // inner message first and a non-record second.
         let next;
         for (const key of WRAPPER_KEYS) {
             const value = current[key];
             if (isRecord(value)) {
-                next = isRecord(value['message']) ? value['message'] : value;
+                const inner = value['message'];
+                next = isRecord(inner) ? inner : value;
                 break;
             }
         }
         if (next === undefined) {
-            if (isRecord(current['content'])) {
-                next = current['content'];
+            const content = current['content'];
+            const message = current['message'];
+            if (isRecord(content)) {
+                next = content;
             }
-            else if (isRecord(current['message'])) {
-                next = current['message'];
+            else if (isRecord(message)) {
+                next = message;
             }
             else {
                 return undefined;
@@ -193,7 +220,19 @@ const findLocation = (node) => {
 };
 const extractMedia = (record) => {
     const media = {};
+    // HB-1004 addenda 8 + 17: snapshot every field exactly
+    // once and copy byte fields into the result. Re-reading a
+    // hash for the assignment let a getter validate as a
+    // 32-byte digest and assign a plain object, breaking the
+    // never-throws contract downstream; aliasing the input
+    // buffers let later mutation rewrite the verdict.
     const key = record['mediaKey'];
+    const directPathInput = record['directPath'];
+    const urlInput = record['url'];
+    const mimetypeInput = record['mimetype'];
+    const fileSha256Input = record['fileSha256'];
+    const fileEncSha256Input = record['fileEncSha256'];
+    const fileLengthInput = record['fileLength'];
     // Only a non-empty byte key is usable by a download: a string key
     // cannot be handed to the downloader as-is, so counting it as
     // present would report a 'ready' verdict whose media carries no
@@ -204,18 +243,28 @@ const extractMedia = (record) => {
     // equally strict, so a shorter or longer byte key classifies as
     // missing instead of earning a 'ready' verdict it cannot fulfil.
     const hasKey = key instanceof Uint8Array && key.byteLength === 32;
-    if (key instanceof Uint8Array && key.byteLength === 32) {
-        media.mediaKey = key;
+    if (hasKey) {
+        media.mediaKey = new Uint8Array(key);
     }
-    const directPath = nonEmptyString(record['directPath']);
+    // HB-633 addendum 5: a locator counts only when the downloader
+    // would accept its shape — a relative or parent-segment
+    // directPath, and an http or off-allowlist url, are refused by
+    // resolveDownloadUrl before any fetch, so counting them as a
+    // location earned a 'ready' verdict the returned media could
+    // not fulfil. An invalid locator is dropped from the returned
+    // media (the addendum 3 discipline for hashes), so a valid
+    // companion locator is what a host hands the downloader —
+    // the downloader gives directPath absolute priority, and an
+    // invalid one riding along would shadow a valid url.
+    const directPath = (0, media_js_1.isValidMediaDirectPath)(directPathInput) ? directPathInput : undefined;
     if (directPath !== undefined) {
         media.directPath = directPath;
     }
-    const url = nonEmptyString(record['url']);
+    const url = (0, media_js_1.isValidMediaDownloadUrl)(urlInput) ? urlInput : undefined;
     if (url !== undefined) {
         media.url = url;
     }
-    const mimetype = nonEmptyString(record['mimetype']);
+    const mimetype = nonEmptyString(mimetypeInput);
     if (mimetype !== undefined) {
         media.mimetype = mimetype;
     }
@@ -224,13 +273,13 @@ const extractMedia = (record) => {
     // shorter or longer digest would earn a 'ready' verdict the
     // returned media cannot fulfil — a wrong-length hash is not
     // returned, like the string key in HB-633 proper.
-    if (record['fileSha256'] instanceof Uint8Array && record['fileSha256'].byteLength === 32) {
-        media.fileSha256 = record['fileSha256'];
+    if (fileSha256Input instanceof Uint8Array && fileSha256Input.byteLength === 32) {
+        media.fileSha256 = new Uint8Array(fileSha256Input);
     }
-    if (record['fileEncSha256'] instanceof Uint8Array && record['fileEncSha256'].byteLength === 32) {
-        media.fileEncSha256 = record['fileEncSha256'];
+    if (fileEncSha256Input instanceof Uint8Array && fileEncSha256Input.byteLength === 32) {
+        media.fileEncSha256 = new Uint8Array(fileEncSha256Input);
     }
-    const fileLength = finiteNumber(record['fileLength']);
+    const fileLength = finiteNumber(fileLengthInput);
     if (fileLength !== undefined && fileLength >= 0) {
         media.fileLength = Math.trunc(fileLength);
     }
@@ -279,7 +328,8 @@ const inspectMediaDownload = (input) => {
         // treating mere presence as a mark would condemn ordinary
         // messages as view-once. The recorded truthy forms are the
         // boolean true and the numeric 1.
-        if (current['viewOnce'] === true || current['viewOnce'] === 1) {
+        const viewOnceFlag = current['viewOnce'];
+        if (viewOnceFlag === true || viewOnceFlag === 1) {
             viewOnce = true;
         }
         if (spoilerOf(current)) {
@@ -291,7 +341,8 @@ const inspectMediaDownload = (input) => {
         }
         const found = findMedia(current);
         if (found !== undefined) {
-            if (found.record['viewOnce'] === true || found.record['viewOnce'] === 1) {
+            const mediaViewOnceFlag = found.record['viewOnce'];
+            if (mediaViewOnceFlag === true || mediaViewOnceFlag === 1) {
                 viewOnce = true;
             }
             if (spoilerOf(found.record)) {
@@ -318,22 +369,27 @@ const inspectMediaDownload = (input) => {
         }
         // Descend one layer: a wrapper field, the parsed `content`
         // entry, or a bare `message` envelope, in that order.
+        // HB-1004 addendum 26: snapshot each descent slot
+        // exactly once, as in getMediaType above.
         let next;
         let wrapper;
         for (const key of WRAPPER_KEYS) {
             const value = current[key];
             if (isRecord(value)) {
                 wrapper = key;
-                next = isRecord(value['message']) ? value['message'] : value;
+                const inner = value['message'];
+                next = isRecord(inner) ? inner : value;
                 break;
             }
         }
         if (wrapper === undefined) {
-            if (isRecord(current['content'])) {
-                next = current['content'];
+            const content = current['content'];
+            const message = current['message'];
+            if (isRecord(content)) {
+                next = content;
             }
-            else if (isRecord(current['message'])) {
-                next = current['message'];
+            else if (isRecord(message)) {
+                next = message;
             }
             else {
                 break;

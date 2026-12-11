@@ -11,7 +11,10 @@ export interface EngineSignalProviderOptions {
      * peer session's — and the failure is surfaced here as a
      * structured `signal/store-failed` error instead of being
      * misreported as `signal/decrypt-failed`. A throwing callback
-     * is ignored: it must never lose a won plaintext either.
+     * is ignored: it must never lose a won plaintext either. An
+     * async callback is equally safe (HB-676 addendum 26): a
+     * rejected promise it returns is swallowed, never left as an
+     * unhandled rejection.
      */
     onStoreFailure?: (err: SignalError) => void;
 }
@@ -131,15 +134,24 @@ export declare class EngineSignalProvider implements SignalProvider {
     private seedPreKeysMinted;
     /**
      * The one-time pre-key id the last FLAGGED one-key bundle
-     * handed out (HB-980): while that key is still stored it has
-     * not been consumed, so the next flagged (recovery-receipt)
-     * bundle re-offers it instead of minting — see
-     * ownPreKeyBundleLocked. Only flagged mints are recorded, so a
-     * key a publication bundle handed out is never re-offered
-     * (HB-528 addendum). In-memory only, like the other marks: a
-     * fresh instance mints once, then reuses.
+     * handed out PER RECOVERING PEER (HB-980, addendum 1): while
+     * that key is still stored it has not been consumed, so the
+     * next flagged (recovery-receipt) bundle FOR THE SAME PEER
+     * re-offers it instead of minting — see ownPreKeyBundleLocked.
+     * The peer binding is the safety condition: re-offering one
+     * key to two different peers means the second peer's pre-key
+     * message fails `signal/missing-pre-key` once the first
+     * consumes it (the HB-528 addendum rule the unbound reuse
+     * violated). Only flagged mints are recorded, so a key a
+     * publication bundle handed out is never re-offered. Bounded
+     * (invariant A): at most 64 peers are remembered, oldest
+     * evicted first — an evicted peer simply mints on its next
+     * receipt. In-memory only, like the other marks: a fresh
+     * instance mints once per peer, then reuses. A caller that
+     * names no peer shares the single `undefined` slot, which is
+     * why the contract requires recovery callers to name theirs.
      */
-    private lastBundlePreKeyId;
+    private readonly lastBundlePreKeyByPeer;
     private readonly operationTimeoutMs;
     private readonly onStoreFailure;
     constructor(store?: SignalStore, options?: EngineSignalProviderOptions);
@@ -155,6 +167,16 @@ export declare class EngineSignalProvider implements SignalProvider {
      * still fails — the caller needs that answer to decide whether
      * a write deferred on this failure (HB-660 addendum 3) may run.
      */
+    /**
+     * Deliver one failure to the host seam (HB-676 addendum 26):
+     * the callback is documented as ignoring throws, and a host
+     * seam is naturally async — a returned promise that rejects
+     * must be swallowed too, or it escapes as an unhandled
+     * rejection from a path that already won its plaintext. A
+     * thenable whose `then` getter itself throws is treated the
+     * same as a synchronous throw: ignored.
+     */
+    private noteStoreFailure;
     private retryStoreWrite;
     /**
      * Race `operation` against the operation timeout (HB-577). The
@@ -377,6 +399,8 @@ export declare class EngineSignalProvider implements SignalProvider {
     ownPreKeyBundle(options: {
         oneTimeCount: number;
         rotateSignedPreKey?: boolean;
+        reuseUnconsumedOneTimeKey?: boolean;
+        reusePeerId?: string;
     }): Promise<OwnPreKeyBundle>;
     private ownPreKeyBundleLocked;
     /** Full structural validation of a peer bundle before the engine sees it. */

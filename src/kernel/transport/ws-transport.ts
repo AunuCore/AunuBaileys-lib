@@ -57,7 +57,10 @@ const positiveMsOr = (value: number | undefined, fallback: number): number => {
 	// Clamped to the 32-bit timer range (HB-542): an unclamped
 	// connectTimeoutMs above MAX_TIMER_MS overflows Node's setTimeout to
 	// ~1ms and aborts the connect almost immediately instead of waiting.
-	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback
+	// Floored at 1 ms (HB-542 add. 1): a positive fraction below 1
+	// handed raw to a timer fires at ~1 ms while the liveness math
+	// still compares against the fraction, killing a healthy socket.
+	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback
 }
 
 /** Every error leaving this transport is a TransportError; raw socket errors never cross the boundary. */
@@ -65,6 +68,22 @@ const wrapSocketError = (error: Error, code: string, context: string): Transport
 	return error instanceof TransportError
 		? error
 		: new TransportError(code, `${context}: ${error.message}`)
+}
+
+/** Invoke one handler, isolating sync throws and async rejections alike (HB-676 add. 25). */
+const invokeHandler = <T>(handler: Handler<T>, value: T): void => {
+	try {
+		const result: unknown = handler(value)
+		if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+			const then = (result as { then?: unknown }).then
+			if (typeof then === 'function') {
+				void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+			}
+		}
+	} catch {
+		// A handler failure must not crash the socket loop or starve
+		// the remaining handlers.
+	}
 }
 
 export class WsTransport implements Transport {
@@ -80,6 +99,8 @@ export class WsTransport implements Transport {
 	private disposed = false
 	private closeExpected = false
 	private lastAttemptFailed = false
+	/** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
+	private closeNotified = false
 	/** Last moment the peer proved liveness (any inbound message or a pong). */
 	private lastActivityAt = 0
 
@@ -116,6 +137,7 @@ export class WsTransport implements Transport {
 		this._state = 'connecting'
 		this.closeExpected = false
 		this.lastAttemptFailed = false
+		this.closeNotified = false
 		// HB-930 facet 2: a fresh connect attempt re-arms the
 		// reconnect timer — close() stops it, and without this a
 		// connect after close() could fail with no retry ever
@@ -153,8 +175,14 @@ export class WsTransport implements Transport {
 
 				settled = true
 				this.lastAttemptFailed = true
-				this.clearConnectTimer()
-				this._state = 'closed'
+				if (this.socket === socket) {
+					// Only the current socket may move shared state: a
+					// superseded attempt timing out must not stamp
+					// 'closed' over its live replacement (HB-1009).
+					this.clearConnectTimer()
+					this._state = 'closed'
+				}
+
 				this.emitError(error)
 				reject(error)
 			}
@@ -170,7 +198,21 @@ export class WsTransport implements Transport {
 			}, timeoutMs)
 
 			socket.on('open', () => {
-				if (this.socket !== socket || settled) {
+				if (this.socket !== socket) {
+					if (!settled) {
+						// Superseded before it opened: settle this
+						// attempt instead of leaving its promise to
+						// the connect timeout, whose fail() would
+						// then stamp state over the replacement
+						// (HB-1009).
+						settled = true
+						reject(new TransportError('superseded', 'connection attempt was superseded before it opened'))
+					}
+
+					return
+				}
+
+				if (settled) {
 					return
 				}
 
@@ -196,12 +238,11 @@ export class WsTransport implements Transport {
 				const bytes = toBytes(data)
 				if (bytes) {
 					for (const handler of [...this.dataHandlers]) {
-						try {
-							handler(bytes)
-						} catch {
-							// A throwing data handler must not crash the socket
-							// loop or starve the remaining handlers.
+						if (this.disposed) {
+							break
 						}
+
+						invokeHandler(handler, bytes)
 					}
 				}
 			})
@@ -235,6 +276,7 @@ export class WsTransport implements Transport {
 				this.lastAttemptFailed = false
 				this._state = 'closed'
 				this.socket = undefined
+				this.closeNotified = true
 				const info: TransportCloseInfo = {
 					code,
 					reason: reason.toString('utf8'),
@@ -250,16 +292,32 @@ export class WsTransport implements Transport {
 			throw new TransportError('not-open', `cannot send while transport is ${this._state}`)
 		}
 
-		this.socket.send(data, (err: Error | undefined) => {
-			if (err) {
-				this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`))
-			}
-		})
+		if (!(data instanceof Uint8Array)) {
+			// A JS host sending a non-byte value must meet the same
+			// structured boundary as every other failure here, not a
+			// raw socket TypeError or a silently coerced frame
+			// (HB-986).
+			throw new TransportError('bad-data', 'send requires a Uint8Array')
+		}
+
+		try {
+			this.socket.send(data, (err: Error | undefined) => {
+				if (err) {
+					this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`))
+				}
+			})
+		} catch (err) {
+			throw wrapSocketError(err as Error, 'send-failed', `send on connection to ${this.options.url} failed`)
+		}
 	}
 
 	sendTracked(data: Uint8Array): Promise<void> {
 		if (this._state !== 'open' || !this.socket) {
 			return Promise.reject(new TransportError('not-open', `cannot send while transport is ${this._state}`))
+		}
+
+		if (!(data instanceof Uint8Array)) {
+			return Promise.reject(new TransportError('bad-data', 'sendTracked requires a Uint8Array'))
 		}
 
 		const socket = this.socket
@@ -291,7 +349,10 @@ export class WsTransport implements Transport {
 		this.clearConnectTimer()
 		const socket = this.socket
 		if (!socket) {
-			this._state = 'closed'
+			if (this._state !== 'connecting' && this._state !== 'open') {
+				this._state = 'closed'
+			}
+
 			return
 		}
 
@@ -319,15 +380,32 @@ export class WsTransport implements Transport {
 				// The peer never answered the close handshake. Unregister
 				// the socket before terminating it, so its late 'close'
 				// event is recognised as stale and can never run against
-				// a newer connection (HB-571).
+				// a newer connection (HB-571) — but the close itself
+				// must still be notified exactly once (HB-994):
+				// unregistering first used to make the socket's own
+				// close handler return at the identity guard before
+				// emitClose, so a failure close against a blackholed
+				// peer left the owner zombie-open with no reconnect
+				// signal at all. Emit a synthetic close for the socket
+				// being force-closed when it is still current and its
+				// real close was never notified.
+				const notify = this.socket === socket && !this.closeNotified && !this.disposed
+				const unexpected = !this.closeExpected || this.lastAttemptFailed
 				if (this.socket === socket) {
 					this.socket = undefined
+					this._state = 'closed'
+					this.closeNotified = true
+					this.lastAttemptFailed = false
 				}
 
 				try {
 					socket.terminate()
 				} catch {
 					// already gone
+				}
+
+				if (notify) {
+					this.emitClose({ code: 1006, reason: 'close handshake timed out', unexpected })
 				}
 
 				resolve()
@@ -338,7 +416,14 @@ export class WsTransport implements Transport {
 			this.socket = undefined
 		}
 
-		this._state = 'closed'
+		// A close handler may have started a replacement connection
+		// synchronously during emitClose (HB-1009): this continuation
+		// must not stamp 'closed' over that live attempt, or a third
+		// connect() would be admitted alongside it. Only settle the
+		// state when this close still owns it.
+		if (this.socket === undefined && this._state === 'closing') {
+			this._state = 'closed'
+		}
 	}
 
 	dispose(): void {
@@ -364,18 +449,49 @@ export class WsTransport implements Transport {
 	}
 
 	onData(handler: Handler<Uint8Array>): () => void {
+		this.requireHandler(handler)
+		if (this.disposed) {
+			// A handler registered on a disposed transport can never
+			// fire; accepting it silently strands the subscriber
+			// (HB-989), exactly like subscribing on a disposed bus.
+			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
+		}
+
 		this.dataHandlers.add(handler)
 		return () => this.dataHandlers.delete(handler)
 	}
 
 	onClose(handler: Handler<TransportCloseInfo>): () => void {
+		this.requireHandler(handler)
+		if (this.disposed) {
+			// A handler registered on a disposed transport can never
+			// fire; accepting it silently strands the subscriber
+			// (HB-989), exactly like subscribing on a disposed bus.
+			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
+		}
+
 		this.closeHandlers.add(handler)
 		return () => this.closeHandlers.delete(handler)
 	}
 
 	onError(handler: Handler<Error>): () => void {
+		this.requireHandler(handler)
+		if (this.disposed) {
+			// A handler registered on a disposed transport can never
+			// fire; accepting it silently strands the subscriber
+			// (HB-989), exactly like subscribing on a disposed bus.
+			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
+		}
+
 		this.errorHandlers.add(handler)
 		return () => this.errorHandlers.delete(handler)
+	}
+
+	/** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
+	private requireHandler(handler: unknown): void {
+		if (typeof handler !== 'function') {
+			throw new TransportError('bad-handler', 'a transport handler must be a function')
+		}
 	}
 
 	/** Number of currently registered external handlers (lifecycle assertions in tests). */
@@ -439,10 +555,19 @@ export class WsTransport implements Transport {
 		// Clamped to the 32-bit timer range (HB-542): an unclamped
 		// keepAliveMs above MAX_TIMER_MS overflows Node's setInterval
 		// to ~1ms and turns the keep-alive into a ping storm.
-		const interval = Math.min(this.options.keepAliveMs ?? 0, MAX_TIMER_MS)
-		if (!Number.isFinite(interval) || interval <= 0 || !this.socket) {
+		const configured = this.options.keepAliveMs ?? 0
+		if (!Number.isFinite(configured) || configured <= 0 || !this.socket) {
 			return
 		}
+
+		// HB-542 add. 1: a fractional keepalive (0.5 ms) pinged at
+		// ~1 ms while liveness compared against 1.5 ms and
+		// terminated a healthy connection before its pong could
+		// land; even a 1 ms floor ping-storms enough to delay pongs
+		// past the 3x window. The interval floors at 50 ms, the
+		// smallest cadence whose liveness window can distinguish a
+		// dead peer from ordinary round-trip jitter.
+		const interval = Math.min(Math.max(50, Math.round(configured)), MAX_TIMER_MS)
 
 		this.keepAliveTimer = setInterval(() => {
 			const socket = this.socket
@@ -498,25 +623,30 @@ export class WsTransport implements Transport {
 
 	private emitError(error: Error): void {
 		for (const handler of [...this.errorHandlers]) {
-			try {
-				handler(error)
-			} catch {
-				// error handlers must not cascade
+			if (this.disposed) {
+				return
 			}
+
+			invokeHandler(handler, error)
 		}
 	}
 
 	/** Notify close subscribers, then engage the reconnect policy for an unexpected close. */
 	private emitClose(info: TransportCloseInfo): void {
+		// HB-1004 add. 5: decide unexpectedness BEFORE the handler
+		// loop and hand each handler its own copy — the first handler
+		// mutating the shared info object used to cancel the
+		// reconnect (and rewrite what later handlers saw).
+		const unexpected = info.unexpected
 		for (const handler of [...this.closeHandlers]) {
-			try {
-				handler(info)
-			} catch {
-				// close handlers must not cascade into the socket loop
+			if (this.disposed) {
+				return
 			}
+
+			invokeHandler(handler, { ...info, unexpected })
 		}
 
-		if (info.unexpected && this.reconnectTimer && !this.disposed) {
+		if (unexpected && this.reconnectTimer && !this.disposed) {
 			this.reconnectTimer.schedule()
 		}
 	}

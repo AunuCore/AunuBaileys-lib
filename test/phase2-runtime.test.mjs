@@ -38,7 +38,14 @@ const NEWSLETTER = '120363000@newsletter'
 
 // ---------------------------------------------------------------- D: reconnect
 
-const makeFakeSocket = () => {
+// HB-985 fixture note: a socket whose connect() succeeds resets the
+// manager's consecutive-failure streak, so backoff escalation and
+// the maxAttempts budget are only observable across FAILED connects.
+// The two tests below therefore script failing connects (each still
+// reporting its unexpected close) instead of connect-then-drop
+// cycles; their assertions are unchanged from the lifetime-attempt
+// era.
+const makeFakeSocket = ({ failConnect = false } = {}) => {
 	const handlers = new Map()
 	return {
 		handlers,
@@ -56,6 +63,10 @@ const makeFakeSocket = () => {
 		},
 		async connect() {
 			this.connectCalls += 1
+			if (failConnect) {
+				handlers.get('close')?.({ unexpected: true, code: 408 })
+				throw new Error('connect failed')
+			}
 		},
 		async end() {
 			this.endCalls += 1
@@ -95,20 +106,19 @@ test('D: unexpected closes reconnect with the recorded 1s, 2s, 4s backoff (30s c
 	const delays = []
 	const manager = createReconnectManager({
 		connect: () => {
-			const socket = makeFakeSocket()
+			// Three consecutive failed connects escalate the backoff;
+			// the fourth connects and parks, so the recorded delays
+			// are exactly the three failure waits.
+			const socket = makeFakeSocket({ failConnect: sockets.length < 3 })
 			sockets.push(socket)
 			return socket
 		},
 		sleep: async (ms) => {
 			delays.push(ms)
+			await flush()
 		}
 	})
 	await manager.start()
-	for (let round = 0; round < 3; round += 1) {
-		sockets[sockets.length - 1].emitClose({ unexpected: true, code: 408 })
-		await flush()
-		await flush()
-	}
 
 	assert.deepEqual(delays, [1000, 2000, 4000])
 	assert.equal(sockets.length, 4)
@@ -185,22 +195,18 @@ test('D: maxAttempts bounds the retries and reports give-up', async () => {
 	const giveUps = []
 	const manager = createReconnectManager({
 		connect: () => {
-			const socket = makeFakeSocket()
+			const socket = makeFakeSocket({ failConnect: true })
 			sockets.push(socket)
 			return socket
 		},
 		maxAttempts: 2,
 		onGiveUp: (code) => giveUps.push(code),
-		sleep: async () => {}
+		sleep: async () => {
+			await flush()
+		}
 	})
+	// start() settles when the loop gives up without ever connecting.
 	await manager.start()
-	sockets[0].emitClose({ unexpected: true, code: 500 })
-	await flush()
-	await flush()
-	assert.equal(sockets.length, 2)
-	sockets[1].emitClose({ unexpected: true, code: 500 })
-	await flush()
-	await flush()
 	assert.equal(sockets.length, 2)
 	assert.equal(giveUps.length, 1)
 	await manager.dispose()
@@ -581,7 +587,7 @@ const viewOnceImage = (overrides = {}) => ({
 	viewOnce: 'v2',
 	content: {
 		image: {
-			url: 'https://media.example/vo1',
+			url: 'https://mmg.whatsapp.net/vo1',
 			mimetype: 'image/jpeg',
 			fileSha256: new Uint8Array(32),
 			mediaKey: new Uint8Array(32).fill(7),
@@ -602,7 +608,7 @@ test('K: downloads a view-once image through the media port and returns type/dat
 	assert.deepEqual([...result.data], [1, 2, 3])
 	assert.equal(result.caption, 'sekali lihat')
 	assert.equal(requests[0].mediaType, 'image')
-	assert.equal(requests[0].url, 'https://media.example/vo1')
+	assert.equal(requests[0].url, 'https://mmg.whatsapp.net/vo1')
 })
 
 test('K: a reply resolves through the quoted message; missing key is the recorded clear error', async () => {

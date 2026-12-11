@@ -15,6 +15,25 @@ export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | '
  * is introduced.
  */
 export declare const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>>;
+export declare const isAllowedMediaHost: (hostname: string) => boolean;
+/**
+ * Whether a directPath is shaped the way the downloader accepts
+ * (HB-633 addendum 5 / HB-853 addendum 4): an absolute path with no
+ * parent segment. Shared so the readiness classifier and the
+ * view-once credential predicate judge a locator by exactly the
+ * rule resolveDownloadUrl enforces, instead of a looser copy that
+ * reports 'ready' / 'usable' for a locator the download then
+ * refuses before any fetch.
+ */
+export declare const isValidMediaDirectPath: (value: unknown) => value is string;
+/**
+ * Whether a download url is shaped the way the downloader accepts
+ * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
+ * an allowlisted media host — the resolveDownloadUrl url branch,
+ * as a predicate. The placeholder host passes: the downloader
+ * folds it to the default host (D-1698-A).
+ */
+export declare const isValidMediaDownloadUrl: (value: unknown) => value is string;
 export interface MediaFetchResponse {
     ok: boolean;
     status: number;
@@ -187,7 +206,7 @@ export declare class MediaService implements DomainService {
         mediaKey?: Uint8Array;
         newsletter?: boolean;
     }): Promise<UploadResult>;
-    downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
+    downloadMedia(callerRequest: DownloadRequest): Promise<Uint8Array>;
     /**
      * One download against one resolved url (the single-attempt
      * branches of downloadMedia), with the HB-876 addendum 3

@@ -94,13 +94,21 @@ const reqJids = (value) => {
  * iq 'id' attribute on send, exactly as with the sibling services.
  */
 export const buildUsernameQueryNode = (jids, options = {}) => {
+    // HB-997: a null/non-object options used to deref raw below
+    // (the default only covers undefined) and escape as a
+    // TypeError without a code, against this module's header
+    // promise. Snapshot the sid exactly once while guarding.
+    if (typeof options !== 'object' || options === null) {
+        fail('invalid-input', 'username query options must be an object when provided');
+    }
+    const sidOption = options.sid;
     const users = reqJids(jids);
     if (users.length > MAX_USERNAME_QUERY_USERS) {
         fail('too-many-users', `one usync username query carries at most ${MAX_USERNAME_QUERY_USERS} users, got ${users.length}`, {
             count: users.length
         });
     }
-    const sid = options.sid !== undefined ? reqJid(options.sid, 'username query sid') : randomBytes(8).toString('hex');
+    const sid = sidOption !== undefined ? reqJid(sidOption, 'username query sid') : randomBytes(8).toString('hex');
     return {
         tag: 'iq',
         attrs: { to: SERVER_JID, type: 'get', xmlns: 'usync' },
@@ -129,11 +137,17 @@ export const parseUsernameList = (listNode) => {
         fail('invalid-response', 'a usync username response must carry a list node');
     }
     const results = [];
+    // HB-591 add. 9: dedup first-wins. A duplicated <user> entry
+    // used to survive parsing, and the two consumers then answered
+    // contradictorily from the same reply — queryUsernames' Map
+    // kept the LAST entry, queryUsername's find kept the FIRST.
+    const seen = new Set();
     for (const user of childrenNamed(listNode, 'user')) {
         const jid = attrOf(user, 'jid');
-        if (!jid) {
+        if (!jid || seen.has(jid)) {
             continue;
         }
+        seen.add(jid);
         const usernameNode = childOf(user, 'username');
         const text = usernameNode ? textOf(usernameNode) : undefined;
         results.push({ jid, username: text !== undefined && text.length > 0 ? text : null });
@@ -149,7 +163,18 @@ export class UsernameService {
         if (!port || typeof port !== 'object' || typeof port.query !== 'function') {
             fail('invalid-port', 'UsernameService requires a session port with a query function');
         }
-        this.sidGenerator = options.sidGenerator;
+        // HB-997: a null/non-object options, or a non-function
+        // sidGenerator, used to be stored verbatim and surface as a
+        // raw TypeError without a code on first use. Snapshot and
+        // validate at the boundary, per the module header.
+        if (typeof options !== 'object' || options === null) {
+            fail('invalid-input', 'UsernameService options must be an object when provided');
+        }
+        const sidGenerator = options.sidGenerator;
+        if (sidGenerator !== undefined && typeof sidGenerator !== 'function') {
+            fail('invalid-input', 'UsernameService sidGenerator must be a function when provided');
+        }
+        this.sidGenerator = sidGenerator;
     }
     start() { }
     dispose() { }
@@ -175,8 +200,22 @@ export class UsernameService {
         const results = [];
         for (let offset = 0; offset < users.length; offset += MAX_USERNAME_QUERY_USERS) {
             const batch = users.slice(offset, offset + MAX_USERNAME_QUERY_USERS);
+            // HB-997: a sidGenerator that throws when called is a
+            // host failure like any other boundary input — wrap it
+            // structured instead of letting it escape raw.
+            let sid;
+            if (this.sidGenerator) {
+                try {
+                    sid = this.sidGenerator();
+                }
+                catch (error) {
+                    fail('sid-generator-failed', 'the username sid generator threw when called', {
+                        reason: error instanceof Error ? error.message : String(error)
+                    });
+                }
+            }
             const node = buildUsernameQueryNode(batch, {
-                ...(this.sidGenerator ? { sid: this.sidGenerator() } : {})
+                ...(sid !== undefined ? { sid } : {})
             });
             // Send the prebuilt node through the port so the golden
             // node shape is exactly what leaves; validate the reply

@@ -1,5 +1,5 @@
 /** Control tags used by the codec. Values are wire constants. */
-export declare const TAG: {
+export declare const TAG: Readonly<{
     readonly LIST_EMPTY: 0;
     readonly DICTIONARY_0: 236;
     readonly DICTIONARY_1: 237;
@@ -17,14 +17,24 @@ export declare const TAG: {
     readonly BINARY_32: 254;
     readonly NIBBLE_8: 255;
     readonly PACKED_MAX: 127;
-};
+}>;
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
 export declare const SINGLE_TOKENS: readonly string[];
 /** Double-byte dictionaries: encoded as a DICTIONARY_n tag byte followed by the index byte. */
 export declare const DOUBLE_TOKENS: readonly (readonly string[])[];
-/** Lookup built from the dictionaries: string -> { dict?: number, index: number }. */
-export declare const TOKEN_LOOKUP: ReadonlyMap<string, {
-    dict?: number;
-    index: number;
-}>;
+/** One dictionary placement: which double-byte dictionary (absent for single-byte) and the index byte. */
+export interface TokenLookupEntry {
+    readonly dict?: number;
+    readonly index: number;
+}
+/**
+ * Lookup built from the dictionaries: string -> { dict?: number,
+ * index: number }. A defensive copy (HB-988): a Map cannot be
+ * frozen, so the export is a copy with copied entries and the
+ * encoder reads the private map through `lookupToken` — writing
+ * through the export cannot change the bytes encode emits.
+ */
+export declare const TOKEN_LOOKUP: ReadonlyMap<string, TokenLookupEntry>;
+/** The encoder's read of the private lookup (HB-988); never the exported copy. */
+export declare const lookupToken: (value: string) => TokenLookupEntry | undefined;
 //# sourceMappingURL=tokens.d.ts.map

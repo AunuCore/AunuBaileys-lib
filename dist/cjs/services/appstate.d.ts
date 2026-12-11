@@ -2,7 +2,7 @@ import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/node.js';
 import type { DomainService } from './host.js';
 /** SyncActionValue field numbers (wire facts from the generated schema). */
-export declare const SYNC_ACTION_FIELD: {
+export declare const SYNC_ACTION_FIELD: Readonly<{
     readonly star: 2;
     readonly contact: 3;
     readonly mute: 4;
@@ -12,7 +12,7 @@ export declare const SYNC_ACTION_FIELD: {
     readonly clearChat: 21;
     readonly deleteChat: 22;
     readonly favorites: 56;
-};
+}>;
 /** Mutation operation values (wire facts): SET = 0, REMOVE = 1. */
 export type PatchOperation = 'SET' | 'REMOVE';
 export interface AppStateKeyMaterial {
@@ -64,6 +64,8 @@ export declare class AppStatePatcher implements DomainService {
     private readonly states;
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     private readonly applyQueue;
+    /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
+    private generation;
     constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined);
     start(): void;
     dispose(): void;
@@ -101,6 +103,15 @@ export declare class AppStatePatcher implements DomainService {
      * is copied in; later patches build on it.
      */
     resyncCollection(collection: string, snapshot: AppStateCollectionState): void;
+    /**
+     * HB-1004 add. 44: read every spec field exactly once into a
+     * plain copy. The guards and the encoder used to re-read the
+     * caller's object (index elements, timestampMs, deviceIndex,
+     * collection), so a getter flipping between reads defeated
+     * the index-element guard, fed NaN to the timestamp varint,
+     * or committed the patch against a different collection.
+     */
+    private snapshotSpec;
     /**
      * Compute the patch node and the post-patch state for a spec,
      * without touching live state. Everything is folded on copies of

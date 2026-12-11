@@ -178,6 +178,22 @@ const makeRig = async () => {
 		return origReset(...args)
 	}
 
+	// HB-1004 snapshot: the service binds the provider methods it
+	// validated at construction, so fault injection installed
+	// afterwards is invisible to it. The bundle failure is armed
+	// through this delegating wrapper, installed BEFORE the
+	// service is constructed; tests toggle the flag instead of
+	// replacing the method. Assertions are unchanged.
+	const bundleFault = { armed: false }
+	const origBundle = a.ownPreKeyBundle.bind(a)
+	a.ownPreKeyBundle = async (...args) => {
+		if (bundleFault.armed) {
+			throw new Error('bundle unavailable')
+		}
+
+		return origBundle(...args)
+	}
+
 	await a.processPeerBundle(B_ID, await bundleFor(b))
 	await b.processPeerBundle(A_ID, await bundleFor(a, 100))
 	const port = new FakePort(a, A_JID)
@@ -189,7 +205,7 @@ const makeRig = async () => {
 	bus.on('messages.session-reset-failed', (e) => events.resetFailed.push(e))
 	const service = new MessagesService(port, bus, { store: new MemoryMessageStore(), sleep: instantSleep })
 	service.start()
-	return { a, b, port, bus, events, service, resets: () => resets }
+	return { a, b, port, bus, events, service, bundleFault, resets: () => resets }
 }
 
 const stanzaFromB = async (b, text, id, corrupt = false) => {
@@ -233,10 +249,7 @@ test('HB-609 add.1: a bundle that cannot be built aborts recovery — no reset, 
 
 	// Fault injection: our own bundle cannot be built (the HB-608
 	// failure mode — a corrupt signed pre-key on our side).
-	const origBundle = a.ownPreKeyBundle.bind(a)
-	a.ownPreKeyBundle = async () => {
-		throw new Error('bundle unavailable')
-	}
+	rig.bundleFault.armed = true
 
 	// A genuine first message on B's new chain lands first: a
 	// corrupted FIRST message on a provably fresh chain is
@@ -265,7 +278,7 @@ test('HB-609 add.1: a bundle that cannot be built aborts recovery — no reset, 
 	port.inject(fresh)
 	await waitFor(() => events.upserts.some((m) => m.id === 'NEW-1'), 'fresh message decrypts under the surviving session')
 
-	a.ownPreKeyBundle = origBundle
+	rig.bundleFault.armed = false
 	service.dispose()
 })
 
@@ -274,10 +287,7 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 	const { a, b, port, events, service } = rig
 	await steadyState(rig)
 
-	const origBundle = a.ownPreKeyBundle.bind(a)
-	a.ownPreKeyBundle = async () => {
-		throw new Error('bundle unavailable')
-	}
+	rig.bundleFault.armed = true
 
 	// Same add. 40 boundary as the sibling test above: the
 	// genuine first message on B's new chain commits, so the
@@ -301,7 +311,7 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 
 	// The bundle heals; failure 6 is the next multiple of the
 	// threshold, so recovery runs again — this time to completion.
-	a.ownPreKeyBundle = origBundle
+	rig.bundleFault.armed = false
 	port.inject(await stanzaFromB(b, 'pesan FAIL-6', 'FAIL-6', true))
 	await waitFor(() => port.retryReceipts().length === 1, 'recovery retry receipt at the second arming')
 	await settle()
@@ -360,6 +370,37 @@ class HangOnceSignal {
 	}
 
 	async processGroupDistribution() {}
+
+	// HB-789 add. 3: the constructor now requires the full
+	// receive surface too, not only the send surface; the stub
+	// is completed so construction reaches the behaviour under
+	// test. Assertions are unchanged.
+	async resetPeer() {}
+
+	async ownPreKeyBundle() {
+		const pub = (fill) => {
+			const out = new Uint8Array(33)
+			out[0] = 5
+			out.fill(fill, 1)
+			return out
+		}
+
+		return {
+			signedPreKey: { keyId: 1, keyPair: { publicKey: pub(7), privateKey: new Uint8Array(32).fill(8) }, signature: new Uint8Array(64).fill(9) },
+			preKeys: [{ keyId: 2, keyPair: { publicKey: pub(10), privateKey: new Uint8Array(32).fill(11) } }]
+		}
+	}
+
+	async identityKeyPair() {
+		const out = new Uint8Array(33)
+		out[0] = 5
+		out.fill(12, 1)
+		return { publicKey: out, privateKey: new Uint8Array(32).fill(13) }
+	}
+
+	async registrationId() {
+		return 4242
+	}
 }
 
 test('K5: a send that never settles abandons its per-chat lock at 10x the bound; the chat unwedges', async () => {

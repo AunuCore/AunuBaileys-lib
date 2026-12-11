@@ -24,6 +24,7 @@ import {
 	snapshotCredentials,
 	type Credentials,
 	type CredsStore,
+	type PairingAttemptWindow,
 	type PairingWindowStore,
 	type RawCredentials
 } from '../kernel/session/creds.js'
@@ -31,7 +32,7 @@ import { generateX25519KeyPair } from '../kernel/session/crypto.js'
 import {
 	FrameReassembler,
 	NoiseInitiator,
-	STREAM_HEADER,
+	copyStreamHeader,
 	buildStreamIntro,
 	frameMessage,
 	type TransportCipher
@@ -51,7 +52,7 @@ import { lowPreKeyCountFromNotification } from '../services/notifications.js'
 import type { OwnPreKeyBundle } from '../signal/provider.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import type { FetchLatestVersion } from '../services/version-store.js'
-import { composeClientPayload, type ClientPayloadOptions, type RegistrationMaterial } from './payload.js'
+import { composeClientPayload, snapshotClientPayloadOptions, type ClientPayloadOptions, type RegistrationMaterial } from './payload.js'
 import { BUNDLED_WA_VERSION, createConnectVersionResolver, type ConnectVersionResolver } from './wa-version.js'
 
 /**
@@ -109,34 +110,35 @@ export interface PublicCredentialsView {
  * TypeError deep inside the handshake, and never a silent pass.
  */
 const normalizeLoadedCreds = (stored: Credentials): Credentials => {
+	const identityKey = stored && typeof stored === 'object' ? stored.identityKey : undefined
+	const noiseKey = stored && typeof stored === 'object' ? stored.noiseKey : undefined
 	if (
 		!stored ||
 		typeof stored !== 'object' ||
-		!stored.identityKey ||
-		typeof stored.identityKey !== 'object' ||
-		!stored.noiseKey ||
-		typeof stored.noiseKey !== 'object'
+		!identityKey ||
+		typeof identityKey !== 'object' ||
+		!noiseKey ||
+		typeof noiseKey !== 'object'
 	) {
 		throw new SessionError('bad-credentials', 'credentials loaded from the store are missing the identityKey or noiseKey pair')
 	}
 
-	// HB-611 addendum: a stored creds set carrying provisional
-	// pairing-code markers was mid-request when the process stopped.
-	// The pending state itself is in-memory only, so the pairing
-	// cannot resume after a restart — and its provisional `me` was
-	// never acknowledged by the server. Drop that `me` together with
-	// the markers (the allowlist below never carried them) so the
-	// honest loaded state is unregistered and a fresh code can be
-	// requested; a marker-free `me` is a real registration and loads
-	// as one.
+	const identityPublic = identityKey.publicKey
+	const identityPrivate = identityKey.privateKey
+	const noisePublic = noiseKey.publicKey
+	const noisePrivate = noiseKey.privateKey
+	const registrationId = stored.registrationId
+	const me = stored.me
+	const advSecretKey = stored.advSecretKey
+	const accountDetails = stored.accountDetails
 	const provisionalPairing = hasProvisionalPairingMarkers(stored)
 	return normalizeCredentials({
-		identityKey: { public: stored.identityKey.publicKey, private: stored.identityKey.privateKey },
-		noiseKey: { public: stored.noiseKey.publicKey, private: stored.noiseKey.privateKey },
-		registrationId: stored.registrationId,
-		...(stored.me && !provisionalPairing ? { me: stored.me } : {}),
-		...(stored.advSecretKey !== undefined ? { advSecretKey: stored.advSecretKey } : {}),
-		...(stored.accountDetails !== undefined ? { accountDetails: stored.accountDetails } : {})
+		identityKey: { public: identityPublic, private: identityPrivate },
+		noiseKey: { public: noisePublic, private: noisePrivate },
+		registrationId,
+		...(me && !provisionalPairing ? { me } : {}),
+		...(advSecretKey !== undefined ? { advSecretKey } : {}),
+		...(accountDetails !== undefined ? { accountDetails } : {})
 	})
 }
 
@@ -433,7 +435,9 @@ const sanitizeRotationMs = (value: number | undefined): number => {
 		return 0
 	}
 
-	return Math.min(Math.round(value), MAX_TIMER_MS)
+	// HB-547 add. 3: a positive fraction below 0.5 must not round
+	// to 0 and silently disable rotation; explicit 0 above disables.
+	return Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS)
 }
 
 interface PrewarmJob {
@@ -477,7 +481,9 @@ const sanitizePartialFrameTimeoutMs = (value: number | undefined): number | unde
 		return 0
 	}
 
-	return Math.min(Math.round(value), MAX_TIMER_MS)
+	// HB-547 add. 3: floor positive fractions at 1 ms; explicit 0
+	// above remains the documented disable.
+	return Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS)
 }
 
 const sanitizePositiveMs = (value: number | undefined): number | undefined => {
@@ -485,8 +491,10 @@ const sanitizePositiveMs = (value: number | undefined): number | undefined => {
 	// MAX_TIMER_MS overflows Node's setTimeout to ~1ms, so a huge
 	// connectTimeoutMs would abort the handshake almost immediately
 	// instead of waiting. The keep-alive caller caps further to 1 hour.
+	// HB-547 add. 3: floor positive fractions at 1 ms — 0.4 used
+	// to round to a 0 ms timeout/keepalive.
 	return value !== undefined && Number.isFinite(value) && value > 0
-		? Math.min(Math.round(value), MAX_TIMER_MS)
+		? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS)
 		: undefined
 }
 
@@ -574,23 +582,49 @@ function assertOwnPreKeyBundleShape(bundle: unknown): asserts bundle is OwnPreKe
 	}
 }
 
-/**
- * The shape a host-supplied creds store must have before the
- * client may store it (HB-845): an object carrying the two
- * function members the connect path dereferences — `load` is
- * invoked while its result is being passed INTO the timeout
- * race, so a shapeless store used to throw a raw TypeError out
- * of connect() before any structured path could run. The
- * optional pairing-window members are NOT required: they are
- * typeof-checked at their use sites already.
- */
-const hasCredsStoreShape = (value: unknown): value is CredsStore => {
-	if (value === null || typeof value !== 'object') {
-		return false
+/** Deep-copy raw seed credentials out of caller reach without validating them (see constructor). */
+const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
+	if (!raw || typeof raw !== 'object') {
+		return raw
 	}
 
-	const candidate = value as { load?: unknown; save?: unknown }
-	return typeof candidate.load === 'function' && typeof candidate.save === 'function'
+	const copyMaterial = (value: unknown): unknown => (value instanceof Uint8Array ? Buffer.from(value) : value)
+	const copyPair = (pair: unknown): unknown => {
+		if (!pair || typeof pair !== 'object') {
+			return pair
+		}
+
+		const record = pair as { public?: unknown; private?: unknown }
+		const publicMaterial = record.public
+		const privateMaterial = record.private
+		return { public: copyMaterial(publicMaterial), private: copyMaterial(privateMaterial) }
+	}
+	const identityKey = raw.identityKey
+	const noiseKey = raw.noiseKey
+	const registrationId = raw.registrationId
+	const me = raw.me
+	const advSecretKey = raw.advSecretKey
+	const accountDetails = raw.accountDetails
+	const pairingCode = raw.pairingCode
+	const pairingEphemeralKeyPair = raw.pairingEphemeralKeyPair
+	const pairingCodeRef = raw.pairingCodeRef
+	const pairingCodeGeneratedAt = raw.pairingCodeGeneratedAt
+	return {
+		identityKey: copyPair(identityKey) as RawCredentials['identityKey'],
+		noiseKey: copyPair(noiseKey) as RawCredentials['noiseKey'],
+		registrationId,
+		...(me !== undefined
+			? { me: me && typeof me === 'object' ? { id: me.id, ...(me.name !== undefined ? { name: me.name } : {}) } : me }
+			: {}),
+		...(advSecretKey !== undefined ? { advSecretKey: copyMaterial(advSecretKey) as NonNullable<RawCredentials['advSecretKey']> } : {}),
+		...(accountDetails !== undefined ? { accountDetails: copyMaterial(accountDetails) as Uint8Array } : {}),
+		...(pairingCode !== undefined ? { pairingCode } : {}),
+		...(pairingEphemeralKeyPair !== undefined
+			? { pairingEphemeralKeyPair: copyPair(pairingEphemeralKeyPair) as NonNullable<RawCredentials['pairingEphemeralKeyPair']> }
+			: {}),
+		...(pairingCodeRef !== undefined ? { pairingCodeRef: copyMaterial(pairingCodeRef) as Uint8Array } : {}),
+		...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {})
+	}
 }
 
 class ClientFacade implements Client, SessionPort {
@@ -599,7 +633,7 @@ class ClientFacade implements Client, SessionPort {
 	readonly identity = new IdentityMap()
 
 	private readonly url: string
-	private readonly credsStore: CredsStore
+	private readonly credsStore: CredsStore & Partial<PairingWindowStore>
 	private readonly initialCreds: RawCredentials | undefined
 	private readonly transportFactory: (url: string) => Transport
 	private readonly routingInfo: Uint8Array | undefined
@@ -725,81 +759,136 @@ class ClientFacade implements Client, SessionPort {
 	private unpublishedSignedRotation = false
 
 	constructor(options: ClientOptions) {
-		if (!options || typeof options.url !== 'string' || options.url.length === 0) {
+		if (!options || typeof options !== 'object') {
 			throw new ConfigError('bad-client-options', 'createClient requires a non-empty url')
 		}
 
-		this.url = options.url
-		if (options.credsStore !== undefined && !hasCredsStoreShape(options.credsStore)) {
-			// HB-845: validated at construction, mirroring the
-			// transport factory's shape discipline (HB-797) — a
-			// shapeless store is a configuration failure here, not
-			// a raw TypeError out of the first connect().
-			throw new ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions')
+		// HB-1004 add. 5/14: read every option once into a local,
+		// validate that local, and store a snapshot of it. Getters
+		// answering validly for validation and differently for the
+		// assignment (url -> '', credsStore -> {}) used to defeat
+		// construction validation, and live options/headers/bytes/
+		// payloadOptions/backoff objects mutated between reconnects
+		// rewrote a client already in service.
+		const url = options.url
+		const credsStoreOption = options.credsStore
+		const initialCredsOption = options.initialCreds
+		const signalProviderOption = options.signalProvider
+		const transportFactoryOption = options.transportFactory
+		const headersOption = options.headers
+		const routingInfoOption = options.routingInfo
+		const payloadOptionsOption = options.payloadOptions
+		const fetchLatestVersionOption = options.fetchLatestVersion
+		const pairingModeOption = options.pairingMode
+		const pairingCodeTimeoutMsOption = options.pairingCodeTimeoutMs
+		const connectTimeoutMsOption = options.connectTimeoutMs
+		const credsLoadTimeoutMsOption = options.credsLoadTimeoutMs
+		const sendTimeoutMsOption = options.sendTimeoutMs
+		const keepAliveIntervalMsOption = options.keepAliveIntervalMs
+		const partialFrameTimeoutMsOption = options.partialFrameTimeoutMs
+		const signedPreKeyRotationMsOption = options.signedPreKeyRotationMs
+		const prewarmDelayMsOption = options.prewarmDelayMs
+		const flushTimeoutMsOption = options.flushTimeoutMs
+		const reconnectOption = options.reconnect
+		const certRootPublicKeyOption = options.certRootPublicKey
+		const certRootSerialOption = options.certRootSerial
+		const certNowSecondsOption = options.certNowSeconds
+		if (typeof url !== 'string' || url.length === 0) {
+			throw new ConfigError('bad-client-options', 'createClient requires a non-empty url')
 		}
 
-		this.credsStore = options.credsStore ?? new MemoryCredsStore()
-		this.initialCreds = options.initialCreds
-		if (options.signalProvider) {
-			this.signal = options.signalProvider
+		this.url = url
+		if (credsStoreOption !== undefined) {
+			const store = credsStoreOption as CredsStore & Partial<PairingWindowStore>
+			const load = store && typeof store === 'object' ? store.load : undefined
+			const save = store && typeof store === 'object' ? store.save : undefined
+			const clear = store && typeof store === 'object' ? store.clear : undefined
+			const loadPairingWindow = store && typeof store === 'object' ? store.loadPairingWindow : undefined
+			const savePairingWindow = store && typeof store === 'object' ? store.savePairingWindow : undefined
+			const clearPairingWindow = store && typeof store === 'object' ? store.clearPairingWindow : undefined
+			if (typeof load !== 'function' || typeof save !== 'function') {
+				throw new ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions')
+			}
+
+			this.credsStore = {
+				load: () => load.call(store),
+				save: (creds) => save.call(store, creds),
+				clear: typeof clear === 'function' ? () => clear.call(store) : async () => {},
+				...(typeof loadPairingWindow === 'function'
+					? { loadPairingWindow: () => loadPairingWindow.call(store) }
+					: {}),
+				...(typeof savePairingWindow === 'function'
+					? { savePairingWindow: (window: PairingAttemptWindow) => savePairingWindow.call(store, window) }
+					: {}),
+				...(typeof clearPairingWindow === 'function'
+					? { clearPairingWindow: () => clearPairingWindow.call(store) }
+					: {})
+			}
+		} else {
+			this.credsStore = new MemoryCredsStore()
+		}
+
+		// Snapshot seed creds at construction (HB-1004 add. 5): the
+		// stored copy is ours, so later mutation of the caller's raw
+		// object (or its key bytes) cannot change the identity we
+		// connect with. Normalization itself stays on the load path
+		// (HB-567): an invalid seed must fail connect attempts and
+		// consume the attempt budget, not throw at construction.
+		this.initialCreds = initialCredsOption === undefined ? undefined : snapshotRawCredentials(initialCredsOption)
+		if (signalProviderOption) {
+			this.signal = signalProviderOption
 			this.ownedSignalProvider = undefined
 		} else {
-			// The default provider is OURS, so the client owns its
-			// identity seeding (HB-733): left unseeded it would
-			// generate its own identity and registrationId, diverging
-			// from the credentials the ClientHello advertises.
 			const provider = new EngineSignalProvider()
 			this.signal = provider
 			this.ownedSignalProvider = provider
 		}
+
+		const headersSnapshot = headersOption ? { ...headersOption } : {}
 		this.transportFactory =
-			options.transportFactory ??
-			((url) =>
+			transportFactoryOption ??
+			((transportUrl) =>
 				new WsTransport({
-					url,
-					// The gateway refuses the WebSocket upgrade unless the
-					// Origin header names the web client origin (HB-962):
-					// without it the connection dies before the Noise
-					// handshake and no login can ever start. Host headers
-					// merge over this wire default.
-					headers: { Origin: DEFAULT_WS_ORIGIN, ...(options.headers ?? {}) },
+					url: transportUrl,
+					headers: { Origin: DEFAULT_WS_ORIGIN, ...headersSnapshot },
 					keepAliveMs: this.keepAliveIntervalMs,
 					...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
-					// The host's partial-frame deadline must reach BOTH
-					// enforcement layers (HB-527 add. 2): without this
-					// pass-through the transport's stall timer kept its
-					// own 30 s default and silently capped any larger
-					// configured deadline at 30 s.
 					...(this.partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs: this.partialFrameTimeoutMs } : {})
 				}))
-		this.routingInfo = options.routingInfo
-		this.payloadOptions = options.payloadOptions ?? {}
+		this.routingInfo = routingInfoOption instanceof Uint8Array ? Buffer.from(routingInfoOption) : routingInfoOption
+		this.payloadOptions = snapshotClientPayloadOptions(payloadOptionsOption ?? {})
 		this.versionResolver = createConnectVersionResolver(
-			options.fetchLatestVersion !== undefined ? { fetchLatest: options.fetchLatestVersion } : {}
+			fetchLatestVersionOption !== undefined ? { fetchLatest: fetchLatestVersionOption } : {}
 		)
-		// HB-881: the declared union type is the only policing a
-		// plain-JS caller gets — an unrecognized mode used to fall
-		// through to the QR branch at handshake time and silently
-		// behave as 'scan'. Refuse it at construction, the same
-		// discipline switchPairingChannel applies to its channel.
-		if (options.pairingMode !== undefined && options.pairingMode !== 'scan' && options.pairingMode !== 'code') {
-			throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${String(options.pairingMode)}`)
+		if (pairingModeOption !== undefined && pairingModeOption !== 'scan' && pairingModeOption !== 'code') {
+			throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${String(pairingModeOption)}`)
 		}
 
-		this.pairingMode = options.pairingMode ?? 'scan'
-		this.connectTimeoutMs = sanitizePositiveMs(options.connectTimeoutMs)
-		this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(options.partialFrameTimeoutMs)
-		this.credsLoadTimeoutMs = sanitizePositiveMs(options.credsLoadTimeoutMs) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS
-		this.sendTimeoutMs = sanitizePositiveMs(options.sendTimeoutMs) ?? DEFAULT_SEND_TIMEOUT_MS
-		this.keepAliveIntervalMs = sanitizeKeepAliveMs(options.keepAliveIntervalMs)
-		this.signedPreKeyRotationMs = sanitizeRotationMs(options.signedPreKeyRotationMs)
-		this.prewarmDelayMs = sanitizePrewarmDelayMs(options.prewarmDelayMs)
-		this.flushTimeoutMs = sanitizeFlushTimeout(options.flushTimeoutMs)
-		this.reconnectEnabled = options.reconnect?.enabled ?? true
-		this.certRootPublicKey = options.certRootPublicKey
-		this.certRootSerial = options.certRootSerial
-		this.certNowSeconds = options.certNowSeconds
-		this.pairingCodeTimeoutMs = sanitizePairingCodeTimeoutMs(options.pairingCodeTimeoutMs)
+		this.pairingMode = pairingModeOption ?? 'scan'
+		this.connectTimeoutMs = sanitizePositiveMs(connectTimeoutMsOption)
+		this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMsOption)
+		this.credsLoadTimeoutMs = sanitizePositiveMs(credsLoadTimeoutMsOption) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS
+		this.sendTimeoutMs = sanitizePositiveMs(sendTimeoutMsOption) ?? DEFAULT_SEND_TIMEOUT_MS
+		this.keepAliveIntervalMs = sanitizeKeepAliveMs(keepAliveIntervalMsOption)
+		this.signedPreKeyRotationMs = sanitizeRotationMs(signedPreKeyRotationMsOption)
+		this.prewarmDelayMs = sanitizePrewarmDelayMs(prewarmDelayMsOption)
+		this.flushTimeoutMs = sanitizeFlushTimeout(flushTimeoutMsOption)
+		const reconnectEnabledOption = reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.enabled : undefined
+		const reconnectBackoffOption = reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.backoff : undefined
+		const reconnectBaseMs = reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.baseMs : undefined
+		const reconnectFactor = reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.factor : undefined
+		const reconnectMaxMs = reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.maxMs : undefined
+		const reconnectBackoff: BackoffOptions = {
+			...(reconnectBaseMs !== undefined ? { baseMs: reconnectBaseMs } : {}),
+			...(reconnectFactor !== undefined ? { factor: reconnectFactor } : {}),
+			...(reconnectMaxMs !== undefined ? { maxMs: reconnectMaxMs } : {})
+		}
+		this.reconnectEnabled = reconnectEnabledOption ?? true
+		this.certRootPublicKey =
+			certRootPublicKeyOption instanceof Uint8Array ? Buffer.from(certRootPublicKeyOption) : certRootPublicKeyOption
+		this.certRootSerial = certRootSerialOption
+		this.certNowSeconds = certNowSecondsOption
+		this.pairingCodeTimeoutMs = sanitizePairingCodeTimeoutMs(pairingCodeTimeoutMsOption)
 		this.pairingCodeManager = new PairingCodeManager({
 			port: {
 				query: (node, timeoutMs) => this.query(node, timeoutMs),
@@ -853,7 +942,7 @@ class ClientFacade implements Client, SessionPort {
 		this.onNode('link_code_companion_reg', (node) => {
 			this.pairingCodeManager.handleLinkCodeNotification(node)
 		})
-		this.reconnectTimer = new ReconnectTimer(options.reconnect?.backoff ?? {}, () => {
+		this.reconnectTimer = new ReconnectTimer(reconnectBackoff, () => {
 			void this.runConnect(true).catch(() => {
 				// Timer-driven attempts report through events; nothing may
 				// escape the timer callback as an unhandled rejection.
@@ -1149,6 +1238,35 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	/**
+	 * Failure-close a transport without letting a broken host close()
+	 * cancel the recovery (HB-895 add. 6): a close() that throws
+	 * synchronously, returns a non-promise, or rejects will never
+	 * deliver the close event the recovery hangs off, so the close
+	 * path is driven synthetically instead. The identity guard in
+	 * onTransportClosed makes a real close arriving afterwards (or
+	 * one that already ran during close()) a ghost, so recovery runs
+	 * exactly once either way.
+	 */
+	private closeTransportQuietly(transport: Transport): void {
+		let result: unknown
+		try {
+			result = transport.close()
+		} catch {
+			this.onTransportClosed(transport, { unexpected: true })
+			return
+		}
+
+		if (result === null || (typeof result !== 'object' && typeof result !== 'function') || typeof (result as { then?: unknown }).then !== 'function') {
+			this.onTransportClosed(transport, { unexpected: true })
+			return
+		}
+
+		void Promise.resolve(result as PromiseLike<unknown>).catch(() => {
+			this.onTransportClosed(transport, { unexpected: true })
+		})
+	}
+
+	/**
 	 * HB-891: a handoff that failed after its frame was encrypted
 	 * leaves the Noise send counter ahead of the peer's receive
 	 * counter — the session is desynchronized and no later frame on
@@ -1170,9 +1288,7 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.failureClose = true
-		void transport.close().catch(() => {
-			// the close handler owns the fallout
-		})
+		this.closeTransportQuietly(transport)
 	}
 
 	query(node: BinaryNode, timeoutMs: number = DEFAULT_QUERY_TIMEOUT_MS): Promise<BinaryNode> {
@@ -1250,6 +1366,18 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	onNode(tag: string, handler: (node: BinaryNode) => void): () => void {
+		// HB-989 add. 1: registration after end/dispose, or with a
+		// non-string tag / non-function handler, is a dead
+		// registration accepted silently — refuse it structured,
+		// mirroring the bus and transport boundaries.
+		if (this.ended) {
+			throw new SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' })
+		}
+
+		if (typeof tag !== 'string' || tag.length === 0 || typeof handler !== 'function') {
+			throw new SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function')
+		}
+
 		let set = this.nodeHandlers.get(tag)
 		if (!set) {
 			set = new Set()
@@ -1259,6 +1387,9 @@ class ClientFacade implements Client, SessionPort {
 		set.add(handler)
 		return () => {
 			set.delete(handler)
+			if (set.size === 0 && this.nodeHandlers.get(tag) === set) {
+				this.nodeHandlers.delete(tag)
+			}
 		}
 	}
 
@@ -1455,6 +1586,28 @@ class ClientFacade implements Client, SessionPort {
 				}
 			}
 		}
+		// HB-948 add. 3: join the pairing-window write chain too —
+		// a healthy-but-slow window write used to land after end()
+		// returned, so a successor on the shared store read a stale
+		// budget and a burned attempt was refunded. Bounded by the
+		// same store budget each write already races.
+		{
+			let boundTimer: ReturnType<typeof setTimeout> | undefined
+			const bound = new Promise<void>((resolve) => {
+				boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs)
+				boundTimer.unref?.()
+			})
+			try {
+				await Promise.race([this.pairingWindowWriteChain, bound])
+			} finally {
+				if (boundTimer !== undefined) {
+					clearTimeout(boundTimer)
+				}
+			}
+		}
+
+		// HB-989 add. 1: dispose leaves zero node handlers behind.
+		this.nodeHandlers.clear()
 		this.reconnectTimer.stop()
 		this.cancelScheduledPrewarm('client-ended')
 		this.stopSignedPreKeyRotation()
@@ -1509,28 +1662,33 @@ class ClientFacade implements Client, SessionPort {
 	// ---- pairing port ------------------------------------------------------
 
 	supplyChallenge(challenge: PairingChallenge): void {
-		if (!challenge || (challenge.kind !== 'qr' && challenge.kind !== 'code') || typeof challenge.value !== 'string' || challenge.value.length === 0) {
+		// HB-1004 add. 5: snapshot the challenge before validation —
+		// transition() emits synchronously, and a listener mutating
+		// the caller's object used to change the emitted value after
+		// it had been validated (pairingCode: '' in awaiting-scan).
+		const kind = challenge && typeof challenge === 'object' ? challenge.kind : undefined
+		const value = challenge && typeof challenge === 'object' ? challenge.value : undefined
+		const expiresAt = challenge && typeof challenge === 'object' ? challenge.expiresAt : undefined
+		if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.length === 0) {
 			throw new SessionError('bad-challenge', 'a pairing challenge needs a kind (qr|code) and a non-empty value')
 		}
 
-		const expectedState = challenge.kind === 'qr' ? 'awaiting-scan' : 'awaiting-code'
+		const expectedState = kind === 'qr' ? 'awaiting-scan' : 'awaiting-code'
 		if (this.machine.state !== expectedState) {
-			throw new SessionError('bad-challenge-state', `a ${challenge.kind} challenge cannot be issued while pairing is ${this.machine.state}`, {
+			throw new SessionError('bad-challenge-state', `a ${kind} challenge cannot be issued while pairing is ${this.machine.state}`, {
 				state: this.machine.state,
-				kind: challenge.kind
+				kind
 			})
 		}
 
-		// Spec Bagian 5: a (re-)issued challenge is a self-transition in
-		// the awaiting state — the new challenge replaces the old one.
 		this.transition('challenge-reissued')
-		if (challenge.kind === 'qr') {
+		if (kind === 'qr') {
 			this.events.emit('qr', {
-				value: challenge.value,
-				...(challenge.expiresAt !== undefined ? { expiresAt: challenge.expiresAt } : {})
+				value,
+				...(expiresAt !== undefined ? { expiresAt } : {})
 			})
 		} else {
-			this.events.emit('pairingCode', { code: challenge.value })
+			this.events.emit('pairingCode', { code: value })
 		}
 	}
 
@@ -1597,13 +1755,16 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	private async finishPairing(rawCreds: RawCredentials, state: PairingState): Promise<void> {
+		// HB-1004 add. 5: normalize BEFORE announcing the transition
+		// — a pairingState listener mutating rawCreds used to change
+		// the credentials that were then registered and saved.
+		const normalized = normalizeCredentials(rawCreds)
 		if (state === 'awaiting-scan') {
 			this.transition('scan-completed')
 		} else if (state === 'awaiting-code') {
 			this.transition('code-accepted')
 		}
 
-		const normalized = normalizeCredentials(rawCreds)
 		this.currentCreds = normalized
 		// HB-820: the credentials the server just issued may carry
 		// a DIFFERENT identity than the set loaded at connect time
@@ -2846,18 +3007,28 @@ class ClientFacade implements Client, SessionPort {
 				tertiary: version[2] ?? BUNDLED_WA_VERSION[2] ?? 0
 			}
 		})))
+		// The resolution budget is the SMALLER of the credential-store
+		// budget and the connect budget: every later handshake phase
+		// (transport connect, bundle build, server-hello wait) is
+		// bounded by connectTimeoutMs, so a version fetch allowed to
+		// run for the full credential-store budget made a host's
+		// explicit short connectTimeoutMs meaningless — connect()
+		// sat in resolution for seconds before the first bounded
+		// phase even started. Degrading to the bundled floor at the
+		// connect budget keeps the phase discipline uniform.
+		const budgetMs = Math.min(this.credsLoadTimeoutMs, this.connectTimeoutMs ?? this.credsLoadTimeoutMs)
 		try {
 			// A host fetchLatestVersion that never settles must not
 			// park the handshake forever (HB-748): the resolution races
-			// the credential-store budget, and a timeout degrades to
+			// the budget above, and a timeout degrades to
 			// the bundled floor exactly like a failed fetch — the
 			// documented "resolution can never fail the connect"
 			// contract. The memo is dropped so the next attempt
 			// re-resolves instead of re-joining the wedged promise.
 			return await this.raceWithBound(
 				memo,
-				this.credsLoadTimeoutMs,
-				new SessionError('version-resolve-timeout', `resolving the latest wire version did not settle within ${this.credsLoadTimeoutMs}ms`)
+				budgetMs,
+				new SessionError('version-resolve-timeout', `resolving the latest wire version did not settle within ${budgetMs}ms`)
 			)
 		} catch {
 			if (this.versionResolution === memo) {
@@ -2925,7 +3096,7 @@ class ClientFacade implements Client, SessionPort {
 			// header (HB-716): the routing prefix is wire framing only and
 			// never enters the handshake hash. Authenticating the routed
 			// intro instead made every routed handshake fail its MAC.
-			prologue: STREAM_HEADER,
+			prologue: copyStreamHeader(),
 			clientPayload: composeClientPayload(creds, payloadOptions, registration),
 			...(this.certRootPublicKey !== undefined ? { certRootPublicKey: this.certRootPublicKey } : {}),
 			...(this.certRootSerial !== undefined ? { certRootSerial: this.certRootSerial } : {}),
@@ -3081,9 +3252,7 @@ class ClientFacade implements Client, SessionPort {
 		this.failureClose = true
 		const transport = this.transport
 		if (transport) {
-			void transport.close().catch(() => {
-				// the close handler owns the fallout
-			})
+			this.closeTransportQuietly(transport)
 		}
 	}
 
@@ -3095,9 +3264,22 @@ class ClientFacade implements Client, SessionPort {
 	 * bounds the wedge on its own.
 	 */
 	private syncPartialFrameSignal(): void {
-		const candidate = this.transport as unknown as { notePartialFramePending?: unknown } | undefined
-		if (candidate && typeof candidate.notePartialFramePending === 'function') {
-			candidate.notePartialFramePending(this.reassembler.partialTimeoutPending)
+		try {
+			const candidate = this.transport as unknown as { notePartialFramePending?: unknown } | undefined
+			if (candidate && typeof candidate.notePartialFramePending === 'function') {
+				const result: unknown = (candidate.notePartialFramePending as (pending: boolean) => unknown).call(candidate, this.reassembler.partialTimeoutPending)
+				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+					const then = (result as { then?: unknown }).then
+					if (typeof then === 'function') {
+						void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+					}
+				}
+			}
+		} catch {
+			// The hook is advisory (HB-895 add. 7): a throwing getter
+			// or hook must not cancel the failure close that follows
+			// it, nor drop a valid frame before decryption. The
+			// reassembler deadline still bounds the wedge.
 		}
 	}
 
@@ -3125,14 +3307,17 @@ class ClientFacade implements Client, SessionPort {
 			// a clean shutdown — flag it so the close path runs the
 			// recovery semantics instead of early-returning as if the
 			// host had called end() (HB-525).
-			this.reassembler.reset()
+			try {
+				this.reassembler.reset()
+			} catch {
+				// Already disposed by end(); the failure close below stands.
+			}
+
 			this.syncPartialFrameSignal()
 			this.failureClose = true
 			const transport = this.transport
 			if (transport) {
-				void transport.close().catch(() => {
-					// the close handler owns the fallout
-				})
+				this.closeTransportQuietly(transport)
 			}
 
 			return
@@ -3197,9 +3382,7 @@ class ClientFacade implements Client, SessionPort {
 			this.failureClose = true
 			const transport = this.transport
 			if (transport && !closeAlreadyArmed) {
-				void transport.close().catch(() => {
-					// the close handler owns the fallout
-				})
+				this.closeTransportQuietly(transport)
 			}
 
 			return false
@@ -3271,7 +3454,15 @@ class ClientFacade implements Client, SessionPort {
 		if (handlers) {
 			for (const handler of [...handlers]) {
 				try {
-					handler(node)
+					const result: unknown = handler(node)
+					if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+						const then = (result as { then?: unknown }).then
+						if (typeof then === 'function') {
+							// An async handler is legal for a void type;
+							// its rejection must not orphan (HB-676 add. 25).
+							void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+						}
+					}
 				} catch {
 					// A throwing stanza handler must not break the receive loop.
 				}
@@ -3279,7 +3470,29 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
-	private onTransportClosed(transport: Transport, info: TransportCloseInfo): void {
+	private onTransportClosed(transport: Transport, rawInfo: TransportCloseInfo): void {
+		// Normalise the close info at the door (HB-895 add. 6): a
+		// host transport reporting null, a non-object, or an object
+		// whose getters throw must not raise a raw TypeError before
+		// the close path runs — an unreadable close is unexpected.
+		let info: TransportCloseInfo
+		try {
+			if (rawInfo === null || typeof rawInfo !== 'object') {
+				info = { unexpected: true }
+			} else {
+				const unexpected = rawInfo.unexpected
+				const code = rawInfo.code
+				const reason = rawInfo.reason
+				info = {
+					unexpected: typeof unexpected === 'boolean' ? unexpected : true,
+					...(typeof code === 'number' && Number.isFinite(code) ? { code } : {}),
+					...(typeof reason === 'string' ? { reason } : {})
+				}
+			}
+		} catch {
+			info = { unexpected: true }
+		}
+
 		// HB-899 addendum 1: a close from a transport that is not the
 		// one currently attached is a ghost — its handler survived a
 		// detach whose unsubscribe was missing (a host transport that

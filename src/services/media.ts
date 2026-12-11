@@ -80,7 +80,11 @@ const MEDIA_PATH: Partial<Record<MediaType, string>> = {
  * path is the recorded newsletter image path — no new URL pattern
  * is introduced.
  */
-export const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>> = {
+// HB-988 addendum 3: frozen — this table is interpolated into an
+// upload URL that carries the connection auth, so a same-process
+// mutation of the exported object must not be able to re-point
+// uploads (auth included) at a foreign host.
+export const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>> = Object.freeze({
 	image: '/newsletter/newsletter-image',
 	video: '/newsletter/newsletter-video',
 	document: '/newsletter/newsletter-document',
@@ -94,7 +98,7 @@ export const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>> = {
 	// path is the recorded newsletter video path — no new URL
 	// pattern is introduced.
 	gif: '/newsletter/newsletter-video'
-}
+})
 
 const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net'
 /**
@@ -118,13 +122,45 @@ const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
  */
 const ALLOWED_MEDIA_HOST_SUFFIXES = ['.whatsapp.net', '.fbcdn.net'] as const
 
-const isAllowedMediaHost = (hostname: string): boolean => {
+export const isAllowedMediaHost = (hostname: string): boolean => {
 	const host = hostname.toLowerCase()
 	return (
 		host === 'whatsapp.net' ||
 		host === 'fbcdn.net' ||
 		ALLOWED_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
 	)
+}
+
+/**
+ * Whether a directPath is shaped the way the downloader accepts
+ * (HB-633 addendum 5 / HB-853 addendum 4): an absolute path with no
+ * parent segment. Shared so the readiness classifier and the
+ * view-once credential predicate judge a locator by exactly the
+ * rule resolveDownloadUrl enforces, instead of a looser copy that
+ * reports 'ready' / 'usable' for a locator the download then
+ * refuses before any fetch.
+ */
+export const isValidMediaDirectPath = (value: unknown): value is string =>
+	typeof value === 'string' && value.startsWith('/') && !value.split('/').includes('..')
+
+/**
+ * Whether a download url is shaped the way the downloader accepts
+ * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
+ * an allowlisted media host — the resolveDownloadUrl url branch,
+ * as a predicate. The placeholder host passes: the downloader
+ * folds it to the default host (D-1698-A).
+ */
+export const isValidMediaDownloadUrl = (value: unknown): value is string => {
+	if (typeof value !== 'string' || value.length === 0) {
+		return false
+	}
+
+	try {
+		const parsed = new URL(value)
+		return parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)
+	} catch {
+		return false
+	}
 }
 
 /**
@@ -281,7 +317,7 @@ const sanitizeCustomUploadHosts = (value: string[] | undefined): string[] => {
 
 	const seen = new Set<string>()
 	const hosts: string[] = []
-	for (const entry of value) {
+	for (const entry of [...value]) {
 		if (typeof entry !== 'string') {
 			continue
 		}
@@ -370,8 +406,7 @@ const mediaTooLargeLimit = (error: unknown): number | undefined => {
 }
 
 /** Parse a content-length header value; anything malformed or negative is treated as unreported. */
-const parseContentLength = (response: MediaFetchResponse): number | undefined => {
-	const raw = response.headers?.get('content-length')
+const parseContentLength = (raw: string | null | undefined): number | undefined => {
 	if (typeof raw !== 'string') {
 		return undefined
 	}
@@ -381,8 +416,7 @@ const parseContentLength = (response: MediaFetchResponse): number | undefined =>
 }
 
 /** Parse a content-range header into its start/end/total triple; unreported when absent or malformed. */
-const parseContentRange = (response: MediaFetchResponse): { start: number; end: number; total: number } | undefined => {
-	const range = response.headers?.get('content-range')
+const parseContentRange = (range: string | null | undefined): { start: number; end: number; total: number } | undefined => {
 	if (typeof range !== 'string') {
 		return undefined
 	}
@@ -396,13 +430,17 @@ const parseContentRange = (response: MediaFetchResponse): { start: number; end: 
  * total in its content-range header when present, else the range
  * start plus its content-length. Unreported when neither parses.
  */
-const parseRangedTotal = (response: MediaFetchResponse, rangeStart: number): number | undefined => {
-	const range = parseContentRange(response)
+const parseRangedTotal = (
+	rangeHeader: string | null | undefined,
+	lengthHeader: string | null | undefined,
+	rangeStart: number
+): number | undefined => {
+	const range = parseContentRange(rangeHeader)
 	if (range) {
 		return range.total
 	}
 
-	const length = parseContentLength(response)
+	const length = parseContentLength(lengthHeader)
 	return length === undefined ? undefined : rangeStart + length
 }
 
@@ -431,6 +469,19 @@ export interface MediaConnInfo {
 	ttlSeconds: number
 	fetchedAt: number
 }
+
+/**
+ * HB-1004 addendum 50: a media-conn snapshot with the hosts array
+ * and each host entry copied, so a caller mutating the returned
+ * info can never poison the cached entry (host, auth or ttl) that
+ * later uploads and the download-host allowlist read.
+ */
+const snapshotMediaConn = (info: MediaConnInfo): MediaConnInfo => ({
+	hosts: info.hosts.map((host) => ({ ...host })),
+	auth: info.auth,
+	ttlSeconds: info.ttlSeconds,
+	fetchedAt: info.fetchedAt
+})
 
 export interface UploadResult {
 	directPath: string
@@ -577,6 +628,8 @@ const MAX_REDIRECT_HOPS = 5
 
 interface TimedFetch {
 	response: MediaFetchResponse
+	/** response.url read exactly once, at the allowlist check (HB-1004 addendum 45). */
+	finalUrl?: string
 	signal: AbortSignal
 	/** Release the timeout timer; the caller must run this once the body has been fully read (or abandoned). */
 	finish: () => void
@@ -584,6 +637,29 @@ interface TimedFetch {
 
 const mediaTimeoutError = (timeoutMs: number): KernelError =>
 	new KernelError('service/media-timeout', `media fetch timed out after ${timeoutMs} ms`, { timeoutMs })
+
+/**
+ * Release a response body nobody will read (HB-1010): a redirect
+ * hop, an HTTP error, a refused redirect, or a fetch that lost the
+ * timeout race. With redirects handled manually, an unread,
+ * uncancelled body holds its connection/socket open — and the
+ * timeout timer is already released by then, so nothing else ever
+ * aborts it; failover/resume multiply the leak per call.
+ * Best-effort and fire-and-forget, mirroring readBoundedBody's
+ * reader cancel: a body without a cancel, a synchronously throwing
+ * cancel, and a rejecting cancel are all equally ignored, and the
+ * rejection handler keeps it from becoming an orphan rejection.
+ */
+const discardBody = (response: MediaFetchResponse): void => {
+	try {
+		const body = response?.body
+		if (body && typeof body.cancel === 'function') {
+			void Promise.resolve(body.cancel()).catch(() => {})
+		}
+	} catch {
+		// A synchronously throwing cancel is equally best-effort.
+	}
+}
 
 export class MediaService implements DomainService {
 	readonly name = 'media'
@@ -616,6 +692,17 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {})
 		}
 
+		// HB-1004 addendum 17: snapshot every option exactly once,
+		// then validate and store the snapshot. Validating
+		// options.fetch and then re-reading it for the assignment
+		// let a getter answer a function twice and a non-function
+		// third, so construction passed and every download failed
+		// as a fake host outage.
+		const fetchOption = options.fetch
+		const nowOption = options.now
+		const maxDownloadBytesOption = options.maxDownloadBytes
+		const timeoutMsOption = options.timeoutMs
+		const customUploadHostsOption = options.customUploadHosts
 		this.iq = new IqClient(port)
 		// The injected fetch is validated like the injected clock
 		// below (HB-676 addendum 12): a non-function fetch used to
@@ -623,25 +710,25 @@ export class MediaService implements DomainService {
 		// surfacing as misleading host-failure codes
 		// ('service/download-failed' / 'service/upload-failed')
 		// indistinguishable from a real outage.
-		if (options.fetch !== undefined && typeof options.fetch !== 'function') {
+		if (fetchOption !== undefined && typeof fetchOption !== 'function') {
 			throw new KernelError('service/invalid-request', 'MediaService fetch must be a function when supplied', {
-				received: typeof options.fetch
+				received: typeof fetchOption
 			})
 		}
 
-		this.fetchFn = options.fetch ?? defaultFetch
+		this.fetchFn = fetchOption ?? defaultFetch
 		// The injected clock is validated like every other injected
 		// function in this batch (HB-676 addendum 1): a non-function
 		// `now` would otherwise escape refreshMediaConn/uploadMedia
 		// as a raw TypeError with no code.
-		if (options.now !== undefined && typeof options.now !== 'function') {
+		if (nowOption !== undefined && typeof nowOption !== 'function') {
 			throw new KernelError('service/invalid-request', 'MediaService now must be a function when supplied', {
-				received: typeof options.now
+				received: typeof nowOption
 			})
 		}
 
-		this.now = options.now ?? Date.now
-		const configuredCap = options.maxDownloadBytes
+		this.now = nowOption ?? Date.now
+		const configuredCap = maxDownloadBytesOption
 		// An invalid cap is a host misconfiguration of a security
 		// bound: it is rejected with the same structured discipline
 		// timeoutMs gets below, never silently replaced by the
@@ -653,7 +740,7 @@ export class MediaService implements DomainService {
 		}
 
 		this.maxDownloadBytes = configuredCap ?? DEFAULT_MAX_DOWNLOAD_BYTES
-		const configuredTimeout = options.timeoutMs
+		const configuredTimeout = timeoutMsOption
 		if (configuredTimeout !== undefined && (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0)) {
 			throw new KernelError('service/invalid-request', 'timeoutMs must be a finite positive number of milliseconds', {
 				timeoutMs: configuredTimeout
@@ -664,7 +751,7 @@ export class MediaService implements DomainService {
 			configuredTimeout === undefined
 				? DEFAULT_MEDIA_TIMEOUT_MS
 				: Math.max(1, Math.min(MAX_TIMER_MS, Math.round(configuredTimeout)))
-		this.customUploadHosts = sanitizeCustomUploadHosts(options.customUploadHosts)
+		this.customUploadHosts = sanitizeCustomUploadHosts(customUploadHostsOption)
 	}
 
 	start(): void {}
@@ -723,6 +810,14 @@ export class MediaService implements DomainService {
 				Promise.resolve(this.fetchFn(target, { ...requestInit, signal: controller.signal })).then(
 					(value) => {
 						controller.signal.removeEventListener('abort', onAbort)
+						// HB-1010: a fetch that resolves after losing
+						// the timeout race is discarded by the race —
+						// its body must still be cancelled, or the
+						// connection it holds is never released.
+						if (controller.signal.aborted) {
+							discardBody(value)
+						}
+
 						resolve(value)
 					},
 					(error: unknown) => {
@@ -741,12 +836,25 @@ export class MediaService implements DomainService {
 			let currentInit = init
 			for (let hop = 0; ; hop += 1) {
 				const response = await raceFetch(currentUrl, currentInit)
-				const redirect = this.redirectTarget(response, currentUrl, currentInit, hop)
-				if (redirect === undefined) {
-					this.assertFinalUrlAllowed(response, currentUrl)
-					return { response, signal: controller.signal, finish }
+				let redirect: ReturnType<MediaService['redirectTarget']>
+				try {
+					redirect = this.redirectTarget(response, currentUrl, currentInit, hop)
+					if (redirect === undefined) {
+						const finalUrl = this.assertFinalUrlAllowed(response, currentUrl)
+						return { response, ...(finalUrl !== undefined ? { finalUrl } : {}), signal: controller.signal, finish }
+					}
+				} catch (error) {
+					// HB-1010: a refused redirect / landing discards
+					// this response unread — cancel its body before
+					// the refusal propagates.
+					discardBody(response)
+					throw error
 				}
 
+				// HB-1010: the hop response is discarded unread;
+				// cancel its body so its connection is released
+				// before the next hop is fetched.
+				discardBody(response)
 				currentUrl = redirect.url
 				currentInit = redirect.init
 			}
@@ -789,7 +897,12 @@ export class MediaService implements DomainService {
 		init: { method: string; headers?: Record<string, string>; body?: Uint8Array },
 		hop: number
 	): { url: string; init: { method: string; headers?: Record<string, string>; body?: Uint8Array } } | undefined {
-		if (!REDIRECT_STATUSES.has(response.status)) {
+		// HB-1004 addendum 45: snapshot the status once — re-reading
+		// it for the 307/308 replay decision let a getter answer
+		// 302 at the gate and 307 at the decision, replaying an
+		// upload POST past the method-rewrite refusal below.
+		const status = response.status
+		if (!REDIRECT_STATUSES.has(status)) {
 			return undefined
 		}
 
@@ -829,13 +942,13 @@ export class MediaService implements DomainService {
 			})
 		}
 
-		if (response.status === 307 || response.status === 308) {
+		if (status === 307 || status === 308) {
 			return { url: target.toString(), init }
 		}
 
 		if (init.method !== 'GET') {
 			throw new KernelError('service/download-failed', 'media fetch redirect would change the request method; refusing to follow', {
-				status: response.status
+				status
 			})
 		}
 
@@ -849,10 +962,15 @@ export class MediaService implements DomainService {
 	 * the bytes came from somewhere the allowlist never approved,
 	 * and the response is refused like a bad hop.
 	 */
-	private assertFinalUrlAllowed(response: MediaFetchResponse, requestUrl: string): void {
+	private assertFinalUrlAllowed(response: MediaFetchResponse, requestUrl: string): string | undefined {
+		// HB-1004 addendum 45: read response.url exactly once and
+		// hand the snapshot to the caller — the download cap is
+		// charged against this same value, so a getter flipping
+		// the URL after this check cannot swap the serving host
+		// (and its advertised limit) for another one.
 		const finalUrl = response.url
 		if (typeof finalUrl !== 'string' || finalUrl.length === 0) {
-			return
+			return undefined
 		}
 
 		let parsed: URL
@@ -861,7 +979,7 @@ export class MediaService implements DomainService {
 			parsed = new URL(finalUrl)
 			requested = new URL(requestUrl)
 		} catch {
-			return
+			return finalUrl
 		}
 
 		// HB-878 addendum 2: the scheme is judged BEFORE the
@@ -888,7 +1006,7 @@ export class MediaService implements DomainService {
 		}
 
 		if (parsed.hostname === requested.hostname) {
-			return
+			return finalUrl
 		}
 
 		if (!this.isMediaRedirectHost(parsed.hostname)) {
@@ -896,6 +1014,8 @@ export class MediaService implements DomainService {
 				host: parsed.hostname
 			})
 		}
+
+		return finalUrl
 	}
 
 	/**
@@ -976,7 +1096,7 @@ export class MediaService implements DomainService {
 
 	async refreshMediaConn(force = false): Promise<MediaConnInfo> {
 		if (!force && this.cachedConn && this.clockNow() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
-			return this.cachedConn
+			return snapshotMediaConn(this.cachedConn)
 		}
 
 		const result = await this.iq.queryIq({
@@ -1015,7 +1135,9 @@ export class MediaService implements DomainService {
 			ttlSeconds: sanitizeInt(attrOf(connNode, 'ttl'), 3600, 60, 86_400),
 			fetchedAt: this.clockNow()
 		}
-		this.cachedConn = info
+		// HB-1004 addendum 50: the cache holds its own snapshot —
+		// the returned info is the caller's to mutate.
+		this.cachedConn = snapshotMediaConn(info)
 		return info
 	}
 
@@ -1041,16 +1163,26 @@ export class MediaService implements DomainService {
 		// guard: a plain record lookup would resolve prototype-inherited
 		// names ('toString', 'constructor', '__proto__', ...) to truthy
 		// values and bypass the unsupported rejection below (HB-592).
-		const pathMap = options.newsletter === true ? NEWSLETTER_MEDIA_PATH : MEDIA_PATH
-		const path = Object.prototype.hasOwnProperty.call(pathMap, options.mediaType) ? pathMap[options.mediaType] : undefined
+		// HB-1004 addenda 1 + 17: snapshot the options exactly
+		// once. Re-reading mediaType for key derivation let a
+		// getter validate as 'image' and derive under 'bogus'
+		// (a false-success upload nothing can decrypt), and
+		// re-reading the newsletter flag per attempt let a
+		// mutation mid-failover stamp server_thumb_gen=1 onto a
+		// regular /mms/ path.
+		const mediaType = options.mediaType
+		const newsletter = options.newsletter === true
+		const suppliedMediaKey = options.mediaKey
+		const pathMap = newsletter ? NEWSLETTER_MEDIA_PATH : MEDIA_PATH
+		const path = Object.prototype.hasOwnProperty.call(pathMap, mediaType) ? pathMap[mediaType] : undefined
 		if (!path) {
-			throw new KernelError('service/unsupported', `media type "${options.mediaType}" has no recorded ${options.newsletter === true ? 'newsletter ' : ''}upload path`, {
-				mediaType: options.mediaType
+			throw new KernelError('service/unsupported', `media type "${mediaType}" has no recorded ${newsletter ? 'newsletter ' : ''}upload path`, {
+				mediaType
 			})
 		}
 
-		const mediaKey = resolveUploadMediaKey(options.mediaKey)
-		const keys = deriveMediaKeys(mediaKey, options.mediaType)
+		const mediaKey = resolveUploadMediaKey(suppliedMediaKey)
+		const keys = deriveMediaKeys(mediaKey, mediaType)
 		const encBytes = encryptMedia(bytes, keys)
 		const fileSha256 = new Uint8Array(createHash('sha256').update(bytes).digest())
 		const fileEncSha256 = new Uint8Array(createHash('sha256').update(encBytes).digest())
@@ -1157,7 +1289,7 @@ export class MediaService implements DomainService {
 			attempts += 1
 			lastHost = host
 			attempted = true
-			const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}${options.newsletter === true ? '&server_thumb_gen=1' : ''}`
+			const url = `https://${host}${path}/${fileEncSha256B64}?auth=${encodeURIComponent(conn.auth)}&token=${fileEncSha256B64}${newsletter ? '&server_thumb_gen=1' : ''}`
 			try {
 				const timed = await this.fetchWithTimeout(url, {
 					method: 'POST',
@@ -1166,8 +1298,12 @@ export class MediaService implements DomainService {
 				})
 				try {
 					const response = timed.response
-					if (!response.ok) {
-						throw new KernelError('service/upload-failed', `media upload failed with HTTP ${response.status}`, { status: response.status })
+					const responseOk = response.ok
+					const responseStatus = response.status
+					if (!responseOk) {
+						// HB-1010: the error body is never read.
+						discardBody(response)
+						throw new KernelError('service/upload-failed', `media upload failed with HTTP ${responseStatus}`, { status: responseStatus })
 					}
 
 					// The response body is read through the same
@@ -1196,8 +1332,16 @@ export class MediaService implements DomainService {
 					}
 
 					const record = payload as Record<string, unknown>
-					const directPath = typeof record.direct_path === 'string' ? record.direct_path : undefined
-					const mediaUrl = typeof record.url === 'string' ? record.url : undefined
+					// HB-878 addendum 6: an empty-string locator is an
+					// absent locator — the presence check below already
+					// treats '' as absent (`!directPath && !mediaUrl`),
+					// so normalise it away at extraction instead of
+					// letting the shape validation below condemn a
+					// response whose other locator is perfectly valid
+					// as terminally malformed.
+					const directPath =
+						typeof record.direct_path === 'string' && record.direct_path.length > 0 ? record.direct_path : undefined
+					const mediaUrl = typeof record.url === 'string' && record.url.length > 0 ? record.url : undefined
 					if (!directPath && !mediaUrl) {
 						throw new KernelError('service/invalid-response', 'media upload response carried neither direct_path nor url', {})
 					}
@@ -1221,7 +1365,7 @@ export class MediaService implements DomainService {
 					// response-shape verdicts above.
 					if (
 						directPath !== undefined &&
-						(!directPath.startsWith('/') || directPath.split('/').includes('..'))
+						!isValidMediaDirectPath(directPath)
 					) {
 						throw new KernelError('service/invalid-response', 'media upload response carried a malformed direct_path', {})
 					}
@@ -1335,10 +1479,31 @@ export class MediaService implements DomainService {
 		throw new KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost })
 	}
 
-	async downloadMedia(request: DownloadRequest): Promise<Uint8Array> {
-		if (!request || typeof request !== 'object') {
+	async downloadMedia(callerRequest: DownloadRequest): Promise<Uint8Array> {
+		if (!callerRequest || typeof callerRequest !== 'object') {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {})
 		}
+
+		// HB-1004 addenda 1 + 17: snapshot the request exactly
+		// once — every field read a single time, byte fields
+		// copied — and validate and use only the snapshot.
+		// Reading the caller's object again after the fetch await
+		// let a mutation (or a getter flipping between the
+		// validation reads and the interpolation read) defeat
+		// the checks above: a hash pair mutated to a substituted
+		// blob's digest accepted the substitution, and a
+		// directPath flipping to '@evil…' after validation
+		// steered the fetch past the host allowlist.
+		const copyBytes = (value: unknown): unknown => (value instanceof Uint8Array ? new Uint8Array(value) : value)
+		const request = {
+			url: callerRequest.url,
+			directPath: callerRequest.directPath,
+			mediaKey: copyBytes(callerRequest.mediaKey),
+			mediaType: callerRequest.mediaType,
+			mediaHost: callerRequest.mediaHost,
+			fileSha256: copyBytes(callerRequest.fileSha256),
+			fileEncSha256: copyBytes(callerRequest.fileEncSha256)
+		} as DownloadRequest
 
 		// A non-string directPath is truthy host data that would
 		// otherwise reach `startsWith` in resolveDownloadUrl and
@@ -1389,7 +1554,6 @@ export class MediaService implements DomainService {
 
 		return this.downloadWithFailover(request)
 	}
-
 	/**
 	 * One download against one resolved url (the single-attempt
 	 * branches of downloadMedia), with the HB-876 addendum 3
@@ -1447,6 +1611,24 @@ export class MediaService implements DomainService {
 				}
 
 				return blob
+			}
+
+			// HB-957 addendum 1: a supplied fileEncSha256 names the
+			// stored blob itself, and it was never checked against
+			// the blob that arrived — the MAC binds the blob to the
+			// media key, not to its advertised identity, so with a
+			// reused key a substituted blob decrypted cleanly and,
+			// when only the enc hash was supplied, was returned
+			// silently. Hold the blob to its advertised hash before
+			// decrypting, like the plaintext branch holds its blob
+			// to fileSha256. (The plaintext pair never reaches here:
+			// equal hashes took the branch above, where the same
+			// digest is already verified.)
+			if (request.fileEncSha256 !== undefined) {
+				const blobDigest = new Uint8Array(createHash('sha256').update(blob).digest())
+				if (!timingSafeEqual(Buffer.from(blobDigest), Buffer.from(request.fileEncSha256))) {
+					throw new KernelError('service/media-hash-mismatch', 'encrypted media blob hash verification failed; refusing to decrypt', {})
+				}
 			}
 
 			const keys = deriveMediaKeys(new Uint8Array(request.mediaKey as Uint8Array), request.mediaType)
@@ -1533,10 +1715,30 @@ export class MediaService implements DomainService {
 				throw new KernelError('service/download-failed', 'media download fetch failed', {})
 			}
 
+			// HB-1010: until the body read starts, every throw out of
+			// this attempt (HTTP error, range/total validation, the
+			// segment cap) discards the response unread, so the catch
+			// below cancels its body. Once reading starts,
+			// readBoundedBody owns the stream and cancels its reader.
+			let bodyReadStarted = false
 			try {
 				const response = timed.response
-				if (!response.ok && response.status !== 206) {
-					throw new KernelError('service/download-failed', `media download failed with HTTP ${response.status}`, { status: response.status })
+				// HB-1004 addendum 45: snapshot ok/status and both
+				// length headers exactly once. Re-reading status
+				// for the ranged decision let a getter pass the
+				// gate as 206 and then be treated as a complete
+				// 200 body, skipping content-range validation;
+				// re-reading content-range for the parse let a
+				// null first answer become a valid range second.
+				const responseOk = response.ok
+				const responseStatus = response.status
+				const rangeHeader = response.headers?.get('content-range')
+				const lengthHeader = response.headers?.get('content-length')
+				if (!responseOk && responseStatus !== 206) {
+					// HB-1010: the error body is never read; the
+					// catch below cancels it (bodyReadStarted is
+					// still false).
+					throw new KernelError('service/download-failed', `media download failed with HTTP ${responseStatus}`, { status: responseStatus })
 				}
 
 				// A 200 reply to a ranged request means the host
@@ -1548,7 +1750,7 @@ export class MediaService implements DomainService {
 				// that carried no Range at all (offset 0), where the
 				// old offset gate let it pass as a complete body
 				// with its content-range never even read.
-				const ranged = response.status === 206
+				const ranged = responseStatus === 206
 				const base = ranged ? offset : 0
 				// The parsed range of a ranged reply, kept for the
 				// segment-length validation after the body is read
@@ -1563,8 +1765,7 @@ export class MediaService implements DomainService {
 					// the wrong offset and surface only downstream
 					// as a misleading hash/MAC mismatch. Refuse it
 					// here, before a byte is appended.
-					const rangeHeader = response.headers?.get('content-range')
-					const range = parseContentRange(response)
+					const range = parseContentRange(rangeHeader)
 					if (typeof rangeHeader === 'string' && range === undefined) {
 						throw new KernelError('service/download-failed', 'media download resume reply carried an unparseable content-range', {})
 					}
@@ -1590,7 +1791,7 @@ export class MediaService implements DomainService {
 					segmentRange = range
 				}
 
-				expectedTotal = ranged ? parseRangedTotal(response, offset) : parseContentLength(response)
+				expectedTotal = ranged ? parseRangedTotal(rangeHeader, lengthHeader, offset) : parseContentLength(lengthHeader)
 				if (expectedTotal !== undefined) {
 					// HB-877 addendum 1: a ranged total that
 					// contradicts the bytes already held, or the
@@ -1661,9 +1862,13 @@ export class MediaService implements DomainService {
 				// roomier serving host would have served, and a
 				// serving host's own smaller limit binds instead.
 				let attemptLimit = limit
-				if (typeof response.url === 'string' && response.url.length > 0) {
+				// HB-1004 addendum 45: charge the cap against the
+				// finalUrl snapshot taken at the allowlist check,
+				// never a fresh response.url read.
+				const finalUrl = timed.finalUrl
+				if (typeof finalUrl === 'string' && finalUrl.length > 0) {
 					try {
-						attemptLimit = this.downloadLimitBytes(new URL(response.url).hostname)
+						attemptLimit = this.downloadLimitBytes(new URL(finalUrl).hostname)
 					} catch {
 						attemptLimit = limit
 					}
@@ -1676,6 +1881,7 @@ export class MediaService implements DomainService {
 
 				const partial: { bytes: Uint8Array } = { bytes: new Uint8Array(0) }
 				let segment: Uint8Array
+				bodyReadStarted = true
 				try {
 					segment = await this.readBoundedBody(response, timed.signal, segmentLimit, 'media download', partial)
 				} catch (error) {
@@ -1708,6 +1914,18 @@ export class MediaService implements DomainService {
 					}
 
 					accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment
+					// HB-877 addendum 9: a stream that fails AFTER
+					// delivering the final byte (a reset right at
+					// the end) already handed over the complete
+					// blob — resuming would ask for
+					// `Range: bytes=<total>-`, a correct host
+					// answers 416, and a complete download fails.
+					// The held bytes are judged by the MAC/hash
+					// checks downstream exactly like a clean read.
+					if (knownTotal !== undefined && accumulated.length === knownTotal) {
+						return accumulated
+					}
+
 					if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
 						throw new KernelError('service/download-failed', 'media download body failed', {})
 					}
@@ -1785,6 +2003,12 @@ export class MediaService implements DomainService {
 				}
 
 				return accumulated
+			} catch (error) {
+				if (!bodyReadStarted) {
+					discardBody(timed.response)
+				}
+
+				throw error
 			} finally {
 				timed.finish()
 			}
@@ -1931,7 +2155,7 @@ export class MediaService implements DomainService {
 				})
 			}
 
-			if (!request.directPath.startsWith('/') || request.directPath.split('/').includes('..')) {
+			if (!isValidMediaDirectPath(request.directPath)) {
 				throw new KernelError(
 					'service/invalid-request',
 					'directPath must be an absolute path without parent segments',
@@ -1988,11 +2212,7 @@ export class MediaService implements DomainService {
 				// preferring an explicit well-formed directPath when
 				// the request carries one, and otherwise keeping the
 				// url's own path and query under the default host.
-				if (
-					typeof request.directPath === 'string' &&
-					request.directPath.startsWith('/') &&
-					!request.directPath.split('/').includes('..')
-				) {
+				if (isValidMediaDirectPath(request.directPath)) {
 					return `https://${DEFAULT_MEDIA_HOST}${request.directPath}`
 				}
 

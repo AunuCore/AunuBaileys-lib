@@ -62,7 +62,24 @@ class FakePort {
 			},
 			processPeerBundle: async () => {
 				throw new Error('signal is not used by these tests')
-			}
+			},
+			// Receive-side surface: required at construction since
+			// HB-789 addendum 3 / HB-778 addendum 1 (batch C2).
+			decryptFromPeer: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			decryptFromGroup: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			processGroupDistribution: async () => {},
+			resetPeer: async () => {},
+			ownPreKeyBundle: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			identityKeyPair: async () => {
+				throw new Error('signal is not used by these tests')
+			},
+			registrationId: async () => 4242
 		}
 	}
 
@@ -103,9 +120,9 @@ class FakePort {
 	}
 }
 
-const groupResponse = () =>
+const groupResponse = (id = '12345@g.us') =>
 	iqResult([
-		node('group', { id: '12345@g.us', subject: 'Test Group', creator: '111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
+		node('group', { id, subject: 'Test Group', creator: '111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
 			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
 			node('participant', { jid: '222@s.whatsapp.net' })
 		])
@@ -402,9 +419,13 @@ test('D-1703-B: a newsletter upload uses the recorded newsletter path and thumb 
 test('D-1703-C: group metadata is cached, coalesced and invalidated by the service own mutations', async () => {
 	const port = new FakePort()
 	let queries = 0
+	// The responder answers for the group actually queried: the
+	// service refuses metadata naming a different group than
+	// requested (HB-1007), so a fixed-id reply to the 99999 fetch
+	// below is a fixture error, not a coalescing result.
 	port.responder = (queried) => {
 		queries += 1
-		return groupResponse()
+		return groupResponse(queried.attrs.to)
 	}
 	const groups = new GroupsService(port)
 	const first = await groups.getGroupMetadata('12345@g.us')
@@ -412,9 +433,16 @@ test('D-1703-C: group metadata is cached, coalesced and invalidated by the servi
 	assert.equal(queries, 1, 'the second fetch is served from the cache')
 	assert.deepEqual(second, first)
 
-	const [a, b] = await Promise.all([groups.getGroupMetadata('99999@g.us', { fresh: true }), groups.getGroupMetadata('99999@g.us')])
-	assert.equal(a.id, '12345@g.us')
-	assert.equal(b.id, '12345@g.us')
+	// Two plain concurrent fetches coalesce into one query; a fresh
+	// fetch deliberately bypasses both cache and coalescing, so it
+	// queries again (the old fresh+plain pair never coalesced).
+	const [a, b] = await Promise.all([groups.getGroupMetadata('99999@g.us'), groups.getGroupMetadata('99999@g.us')])
+	assert.equal(a.id, '99999@g.us')
+	assert.equal(b.id, '99999@g.us')
+	assert.equal(queries, 2, 'the concurrent fetches coalesced into one query')
+	const freshFetch = await groups.getGroupMetadata('99999@g.us', { fresh: true })
+	assert.equal(freshFetch.id, '99999@g.us')
+	assert.equal(queries, 3, 'the fresh fetch bypassed the cache and queried again')
 
 	port.responder = (queried) => {
 		queries += 1
@@ -422,7 +450,7 @@ test('D-1703-C: group metadata is cached, coalesced and invalidated by the servi
 			return iqResult([node('add', {}, [node('participant', { jid: '222@s.whatsapp.net' })])])
 		}
 
-		return groupResponse()
+		return groupResponse(queried.attrs.to)
 	}
 	const before = queries
 	await groups.participantsUpdate('12345@g.us', ['222@s.whatsapp.net'], 'add')

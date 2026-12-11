@@ -227,7 +227,7 @@ const makeReactions = (overrides = {}) => {
 	const reactions = new PhotoReactions({
 		// HB-974: a healthy upload answer carries the full descriptor
 		// (url + fileSha256); a bare-url answer is refused at prepare().
-		upload: async () => ({ url: 'https://example.invalid/sticker.webp', fileSha256: new Uint8Array(32).fill(7) }),
+		upload: async () => ({ url: 'https://example.invalid/sticker.webp', mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(7) }),
 		send: async (chatId, content) => {
 			sent.push({ chatId, content })
 		},
@@ -371,7 +371,10 @@ test('HB-676 add. 8 control: a healthy clock keeps the media cache and the recen
 	const store = new RecentMessageStore({ now: () => 1_000_000 })
 	const message = { id: 'M1', chatId: PEER, content: { text: 'x' } }
 	store.remember(message)
-	assert.equal(store.get(PEER, 'M1'), message)
+	// HB-1004 addendum 8: the store keeps and returns copies,
+	// never the caller's live object.
+	assert.deepEqual(store.get(PEER, 'M1'), message)
+	assert.notEqual(store.get(PEER, 'M1'), message)
 })
 
 test('HB-676 add. 12: a non-function injected fetch is refused at construction', () => {

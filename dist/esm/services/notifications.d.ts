@@ -40,10 +40,20 @@ export declare const lowPreKeyCountFromNotification: (node: BinaryNode, from: st
 export declare class NotificationsService implements DomainService {
     private readonly port;
     private readonly bus?;
-    private readonly options;
     readonly name = "notifications";
     private readonly offs;
+    private readonly options;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: NotificationsOptions);
+    /**
+     * HB-676 add. 27: host callbacks may be async (the option types
+     * are `=> void`, which an async function satisfies), so a
+     * rejecting callback used to escape as an unhandled rejection —
+     * handle()'s try/catch only ever saw synchronous throws. Capture
+     * the return value and swallow a thenable's rejection; a
+     * synchronous throw is isolated the same way so one bad callback
+     * cannot drop the stanza's remaining children.
+     */
+    private invokeCallback;
     start(): void;
     dispose(): void;
     private handle;

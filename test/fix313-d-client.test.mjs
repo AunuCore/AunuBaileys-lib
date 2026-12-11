@@ -601,8 +601,12 @@ test('HB-948: dispose() waits for a manager save that already lost its timeout r
 	// fails on the race (and rolls back) while save #1 is STILL in
 	// flight — there is no race promise left for dispose() to join.
 	await assert.rejects(() => manager.requestPairingCode('6281234567890'), isSessionCode('creds-save-failed'))
-	assert.equal(harness.saveCalls, 1, 'the store has only been entered once: the rollback save is serialized behind the parked save #1')
-	assert.equal(harness.landed.length, 0, 'no save has landed yet: save #1 is still parked')
+	// HB-949 add. 1 superseded the old serialization assertion: the
+	// chain link for parked save #1 is bounded by the save budget,
+	// so the rollback save enters the store (and lands) instead of
+	// wedging behind the loser. Dispose must still join save #1.
+	assert.equal(harness.saveCalls, 2, 'the rollback save entered the store after the chain bound')
+	assert.equal(harness.landed.length, 1, 'the rollback landed; save #1 is still parked')
 
 	let disposeResolved = false
 	const disposing = manager.dispose().then(() => {

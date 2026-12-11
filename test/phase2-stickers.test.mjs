@@ -151,7 +151,10 @@ test('E: parse-first discipline — a string ending in an allowed suffix but par
 	// URL parse reaches attacker.test (fragment/userinfo tricks).
 	assert.equal(isMusicHostAllowed('https://attacker.test/#@example.test', allow), false)
 	assert.equal(isMusicHostAllowed('https://example.test@attacker.test/a', allow), false)
-	assert.equal(parseMusicUrlHost('https://music.example.test:8443/a?x=1'), 'music.example.test')
+	assert.equal(parseMusicUrlHost('https://music.example.test/a?x=1'), 'music.example.test')
+	// HB-878 add. 7: a non-default port is refused, not parsed away.
+	assert.equal(isMusicHostAllowed('https://music.example.test:8443/a', allow), false)
+	structured(() => parseMusicUrlHost('https://music.example.test:8443/a?x=1'), 'content/music-invalid-url')
 })
 
 test('E: non-https, credentialed, and malformed urls are not allowed and parse-rejected structured', () => {

@@ -37,7 +37,7 @@ import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { assertIqOk, attrOf, stanzaErrorOf } from './iq.js'
 import { buildMessageProto, contentKindOf, parseMessageProto, type ContentInput } from './message-proto.js'
-import { generateMessageId } from './messages.js'
+import { assertSendableMedia, generateMessageId } from './messages.js'
 import type { NewsletterMetadata } from './newsletter.js'
 
 // ---- guards -----------------------------------------------------------------
@@ -454,9 +454,20 @@ export class ChannelStatusService implements DomainService {
 			return fail('type-required', `channel status content of kind "${kind}" needs an explicit type`, { kind })
 		}
 
+		// HB-973 addendum 3: channel status posting encodes
+		// content without passing through send(), so the keyless
+		// non-plaintext media gate must run here too — otherwise
+		// undecryptable media posts as a false success.
+		assertSendableMedia(content)
+
 		const metadata = await this.fetchMetadata(jid)
-		const role =
-			metadata && typeof metadata === 'object' && typeof metadata.viewerRole === 'string' ? metadata.viewerRole : undefined
+		// HB-1004 add. 25: read viewerRole exactly once — the typeof
+		// check and the assignment used to read it separately, so a
+		// getter returning 'GUEST' at the check and 'OWNER' at the
+		// assignment walked straight through the fail-closed admin
+		// gate below.
+		const viewerRole = metadata && typeof metadata === 'object' ? metadata.viewerRole : undefined
+		const role = typeof viewerRole === 'string' ? viewerRole : undefined
 		if (role !== 'OWNER' && role !== 'ADMIN') {
 			fail('not-admin', 'only the channel owner or an admin may post a channel status', { role: role ?? null })
 		}
@@ -540,6 +551,18 @@ export interface NewsletterStatusSender {
  * follows the recorded pattern end to end — port.query, the shared
  * reply validation, then the ack parser.
  */
+/**
+ * HB-973 addendum 3: the factory sends below encode content
+ * without passing through send(), so they run the same keyless
+ * non-plaintext media gate before building or sending anything.
+ * A missing content value stays the builder's own verdict.
+ */
+const assertStatusContentSendable = (input: unknown): void => {
+	if (isRecord(input) && input['content'] !== undefined) {
+		assertSendableMedia(input['content'] as ContentInput)
+	}
+}
+
 export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusSender => {
 	if (!port || typeof port !== 'object' || typeof port.sendNode !== 'function' || typeof port.query !== 'function') {
 		fail('invalid-port', 'makeNewsletterStatusSender requires a session port with sendNode and query')
@@ -547,6 +570,7 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 
 	return {
 		sendStatus(input: NewsletterStatusInput): BinaryNode {
+			assertStatusContentSendable(input)
 			const node = buildNewsletterStatusNode(input)
 			port.sendNode(node)
 			return node
@@ -563,6 +587,7 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 			return node
 		},
 		publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode {
+			assertStatusContentSendable(input)
 			const node = buildChannelStatusPublishNode(input)
 			port.sendNode(node)
 			return node

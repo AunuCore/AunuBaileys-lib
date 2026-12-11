@@ -9,12 +9,15 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.isJid = exports.formatJid = exports.parseJid = exports.serverForDomainType = exports.JID_DOMAIN = void 0;
 const errors_js_1 = require("../errors.js");
 /** Addressing domains for the compact JID wire form. */
-exports.JID_DOMAIN = {
+// Frozen (HB-988 addendum 4): `as const` is type-level only, and the
+// decoder reads these values live — one host mutation used to break
+// AD_JID decoding for a whole domain process-wide.
+exports.JID_DOMAIN = Object.freeze({
     WHATSAPP: 0,
     LID: 1,
     HOSTED: 128,
     HOSTED_LID: 129
-};
+});
 const SERVER_TO_DOMAIN = {
     's.whatsapp.net': exports.JID_DOMAIN.WHATSAPP,
     lid: exports.JID_DOMAIN.LID,

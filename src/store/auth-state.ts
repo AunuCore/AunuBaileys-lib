@@ -102,6 +102,43 @@ const checkValue = (value: string): void => {
 	}
 }
 
+// HB-1015: a backend's RETURN values are untrusted input exactly
+// like its stored records. A host client answering a non-string
+// value, a null row/document, or a non-string key used to leak
+// verbatim through get/loadSession or throw a raw TypeError out of
+// list — validate the shape at the boundary and refuse with the
+// same structured corrupt-record error the decode paths use. The
+// key list is snapshotted element by element so a getter element
+// cannot change between validation and use.
+const checkBackendValue = (value: unknown, what: string): string | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (typeof value !== 'string') {
+		fail('corrupt-record', `${what} must be a string or undefined`, { what })
+	}
+
+	return value as string
+}
+
+const checkBackendKeys = (value: unknown, what: string): string[] => {
+	if (!Array.isArray(value)) {
+		fail('corrupt-record', `${what} must be an array of key strings`, { what })
+	}
+
+	const keys: string[] = []
+	for (const entry of value as unknown[]) {
+		if (typeof entry !== 'string') {
+			fail('corrupt-record', `${what} must be an array of key strings`, { what })
+		}
+
+		keys.push(entry as string)
+	}
+
+	return keys
+}
+
 /**
  * The one persistence contract every backend implements. Keys and
  * values are strings; byte material is base64 inside JSON records
@@ -145,27 +182,46 @@ export class MemoryAuthKeyValueStore implements AuthKeyValueStore {
 // ---- credential / record codecs ----------------------------------------------
 
 const credentialsToRawView = (creds: Credentials): RawCredentials => {
-	if (!creds || typeof creds !== 'object' || !creds.identityKey || typeof creds.identityKey !== 'object' || !creds.noiseKey || typeof creds.noiseKey !== 'object') {
+	// HB-1004 add. 22/39: read each pair and field exactly once.
+	// Guarding one read of identityKey/noiseKey/
+	// pairingEphemeralKeyPair and dereferencing a later read let a
+	// getter returning a pair then null throw a raw TypeError past
+	// this structured guard.
+	const identityKey = creds && typeof creds === 'object' ? creds.identityKey : undefined
+	const noiseKey = creds && typeof creds === 'object' ? creds.noiseKey : undefined
+	if (!identityKey || typeof identityKey !== 'object' || !noiseKey || typeof noiseKey !== 'object') {
 		fail('invalid-credentials', 'cannot save credentials without identityKey and noiseKey pairs')
 	}
 
+	const identity = identityKey as { publicKey: Uint8Array; privateKey: Uint8Array }
+	const noise = noiseKey as { publicKey: Uint8Array; privateKey: Uint8Array }
+	const registrationId = creds.registrationId
+	const me = creds.me
+	const advSecretKey = creds.advSecretKey
+	const accountDetails = creds.accountDetails
+	const pairingCode = creds.pairingCode
+	const pairingEphemeralKeyPair = creds.pairingEphemeralKeyPair
+	const pairingCodeRef = creds.pairingCodeRef
+	const pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt
+	const ephemeralPublic = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined
+	const ephemeralPrivate = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined
 	return {
-		identityKey: { public: creds.identityKey.publicKey, private: creds.identityKey.privateKey },
-		noiseKey: { public: creds.noiseKey.publicKey, private: creds.noiseKey.privateKey },
-		registrationId: creds.registrationId,
-		...(creds.me ? { me: creds.me } : {}),
-		...(creds.advSecretKey ? { advSecretKey: creds.advSecretKey } : {}),
-		...(creds.accountDetails ? { accountDetails: creds.accountDetails } : {}),
+		identityKey: { public: identity.publicKey, private: identity.privateKey },
+		noiseKey: { public: noise.publicKey, private: noise.privateKey },
+		registrationId,
+		...(me ? { me } : {}),
+		...(advSecretKey ? { advSecretKey } : {}),
+		...(accountDetails ? { accountDetails } : {}),
 		// The provisional pairing markers travel with the creds (SCAN-S1):
 		// dropping them here silently promoted a never-registered
 		// placeholder `me` to a registration on the next load, defeating
 		// the HB-611 load-side defence for every adapter-backed store.
-		...(creds.pairingCode !== undefined ? { pairingCode: creds.pairingCode } : {}),
-		...(creds.pairingEphemeralKeyPair
-			? { pairingEphemeralKeyPair: { public: creds.pairingEphemeralKeyPair.publicKey, private: creds.pairingEphemeralKeyPair.privateKey } }
+		...(pairingCode !== undefined ? { pairingCode } : {}),
+		...(pairingEphemeralKeyPair
+			? { pairingEphemeralKeyPair: { public: ephemeralPublic as Uint8Array, private: ephemeralPrivate as Uint8Array } }
 			: {}),
-		...(creds.pairingCodeRef !== undefined ? { pairingCodeRef: creds.pairingCodeRef } : {}),
-		...(creds.pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt: creds.pairingCodeGeneratedAt } : {})
+		...(pairingCodeRef !== undefined ? { pairingCodeRef } : {}),
+		...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {})
 	}
 }
 
@@ -265,11 +321,16 @@ const decodeCredentials = (text: string): Credentials => {
 	return normalizeCredentials(raw)
 }
 
-const encodePair = (pair: { publicKey: Uint8Array; privateKey: Uint8Array }): string =>
-	JSON.stringify({
-		public: encodeB64(reqKeyBytes(pair.publicKey, 'identity public key')),
-		private: encodeB64(reqKeyBytes(pair.privateKey, 'identity private key'))
+const encodePair = (pair: { publicKey: Uint8Array; privateKey: Uint8Array }): string => {
+	// HB-1004 add. 39: read each key once, so the stored pair is
+	// the pair the caller handed in, not a getter's second answer.
+	const publicKey = pair.publicKey
+	const privateKey = pair.privateKey
+	return JSON.stringify({
+		public: encodeB64(reqKeyBytes(publicKey, 'identity public key')),
+		private: encodeB64(reqKeyBytes(privateKey, 'identity private key'))
 	})
+}
 
 const decodePair = (text: string, what: string): { publicKey: Buffer; privateKey: Buffer } => {
 	const record = parseJsonRecord(text, what)
@@ -304,18 +365,27 @@ const reqKeyBytes = (value: unknown, what: string): Uint8Array => {
 }
 
 const encodePreKey = (record: PreKeyRecord, signed: boolean): string => {
-	if (!isRecord(record) || !isRecord(record.keyPair)) {
+	// HB-1004 add. 39: read keyPair (and each field) exactly once.
+	// Guarding one read of record.keyPair and dereferencing a later
+	// read let a getter returning a pair then null throw a raw
+	// TypeError past the invalid-record guard.
+	const keyPair = isRecord(record) ? record['keyPair'] : undefined
+	if (!isRecord(keyPair)) {
 		fail('invalid-record', 'a pre-key record needs a keyPair object')
 	}
 
-	const pair = record.keyPair as { publicKey: unknown; privateKey: unknown }
+	const pair = keyPair as { publicKey: unknown; privateKey: unknown }
+	const keyId = (record as PreKeyRecord).keyId
+	const publicKey = pair.publicKey
+	const privateKey = pair.privateKey
+	const signature = signed ? (record as SignedPreKeyRecord).signature : undefined
 	const out: Record<string, unknown> = {
-		keyId: reqId(record.keyId, 'pre-key id'),
-		public: encodeB64(reqKeyBytes(pair.publicKey, 'pre-key public key')),
-		private: encodeB64(reqKeyBytes(pair.privateKey, 'pre-key private key'))
+		keyId: reqId(keyId, 'pre-key id'),
+		public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key')),
+		private: encodeB64(reqKeyBytes(privateKey, 'pre-key private key'))
 	}
 	if (signed) {
-		out['signature'] = encodeB64(reqKeyBytes((record as SignedPreKeyRecord).signature, 'signed pre-key signature'))
+		out['signature'] = encodeB64(reqKeyBytes(signature, 'signed pre-key signature'))
 	}
 
 	return JSON.stringify(out)
@@ -344,33 +414,47 @@ const encodeSenderKeyState = (state: SenderKeyState): string => {
 		fail('invalid-record', 'a sender-key state must be an object')
 	}
 
-	if (!Array.isArray(state.skippedMessageKeys)) {
+	// HB-1004 add. 27/39: snapshot every field exactly once, then
+	// validate and encode those locals. Guarding one read of
+	// skippedMessageKeys/signingPrivateKey and using a later read
+	// let a changing getter throw a raw TypeError or store bytes
+	// that were never the ones checked.
+	const skippedMessageKeys = state.skippedMessageKeys
+	const keyId = state.keyId
+	const iteration = state.iteration
+	const chainKey = state.chainKey
+	const signingPublicKey = state.signingPublicKey
+	const signingPrivateKey = state.signingPrivateKey
+	const distributionMessage = state.distributionMessage
+	if (!Array.isArray(skippedMessageKeys)) {
 		fail('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
 	}
 
 	const out: Record<string, unknown> = {
-		keyId: reqId(state.keyId, 'sender-key id'),
-		iteration: reqId(state.iteration, 'sender-key iteration'),
-		chainKey: encodeB64(reqKeyBytes(state.chainKey, 'sender-key chain key')),
-		signingPublicKey: encodeB64(reqKeyBytes(state.signingPublicKey, 'sender-key signing public key')),
-		skippedMessageKeys: state.skippedMessageKeys.map((entry) => {
+		keyId: reqId(keyId, 'sender-key id'),
+		iteration: reqId(iteration, 'sender-key iteration'),
+		chainKey: encodeB64(reqKeyBytes(chainKey, 'sender-key chain key')),
+		signingPublicKey: encodeB64(reqKeyBytes(signingPublicKey, 'sender-key signing public key')),
+		skippedMessageKeys: [...skippedMessageKeys].map((entry) => {
 			if (!isRecord(entry)) {
 				fail('invalid-record', 'a skipped message key entry must be an object')
 			}
 
 			const rec = entry as { iteration: unknown; messageKey: unknown }
+			const entryIteration = rec.iteration
+			const entryMessageKey = rec.messageKey
 			return {
-				iteration: reqId(rec.iteration, 'skipped message-key iteration'),
-				messageKey: encodeB64(reqKeyBytes(rec.messageKey, 'skipped message key'))
+				iteration: reqId(entryIteration, 'skipped message-key iteration'),
+				messageKey: encodeB64(reqKeyBytes(entryMessageKey, 'skipped message key'))
 			}
 		})
 	}
-	if (state.signingPrivateKey !== undefined) {
-		out['signingPrivateKey'] = encodeB64(reqKeyBytes(state.signingPrivateKey, 'sender-key signing private key'))
+	if (signingPrivateKey !== undefined) {
+		out['signingPrivateKey'] = encodeB64(reqKeyBytes(signingPrivateKey, 'sender-key signing private key'))
 	}
 
-	if (state.distributionMessage !== undefined) {
-		out['distributionMessage'] = encodeB64(reqKeyBytes(state.distributionMessage, 'sender-key distribution message'))
+	if (distributionMessage !== undefined) {
+		out['distributionMessage'] = encodeB64(reqKeyBytes(distributionMessage, 'sender-key distribution message'))
 	}
 
 	return JSON.stringify(out)
@@ -477,16 +561,35 @@ const resolveNamespace = (options: AuthStateOptions): string => {
 	return namespace
 }
 
-const checkStoreShape = (store: AuthKeyValueStore): void => {
-	if (
-		!store ||
-		typeof store !== 'object' ||
-		typeof store.get !== 'function' ||
-		typeof store.set !== 'function' ||
-		typeof store.delete !== 'function' ||
-		typeof store.list !== 'function'
-	) {
+interface StoreMethods {
+	get: AuthKeyValueStore['get']
+	set: AuthKeyValueStore['set']
+	delete: AuthKeyValueStore['delete']
+	list: AuthKeyValueStore['list']
+	dispose: (() => void) | undefined
+}
+
+const checkStoreShape = (store: AuthKeyValueStore): StoreMethods => {
+	// HB-1004 add. 18: read each method exactly once, validate the
+	// locals, and hand back bound snapshots. Validating one read
+	// and re-reading the method on every operation let a getter
+	// returning a function then a string throw a raw TypeError
+	// past this constructor guard.
+	const get = store && typeof store === 'object' ? store.get : undefined
+	const set = store && typeof store === 'object' ? store.set : undefined
+	const del = store && typeof store === 'object' ? store.delete : undefined
+	const list = store && typeof store === 'object' ? store.list : undefined
+	const dispose = store && typeof store === 'object' ? store.dispose : undefined
+	if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof list !== 'function') {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods')
+	}
+
+	return {
+		get: get.bind(store),
+		set: set.bind(store),
+		delete: del.bind(store),
+		list: list.bind(store),
+		dispose: typeof dispose === 'function' ? dispose.bind(store) : undefined
 	}
 }
 
@@ -513,12 +616,16 @@ const checkOptionsShape = (options: AuthStateOptions): void => {
 
 const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, ownsStore: boolean): AuthState => {
 	checkOptionsShape(options)
-	checkStoreShape(store)
-	if (options.onEvict !== undefined && typeof options.onEvict !== 'function') {
-		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof options.onEvict })
+	const storeMethods = checkStoreShape(store)
+	// HB-1004 add. 22: read onEvict once; validating one read and
+	// storing a later read let a getter swap the hook for a
+	// non-function whose throw was swallowed at notify time, so
+	// evictions were counted but never delivered.
+	const onEvict = options.onEvict
+	if (onEvict !== undefined && typeof onEvict !== 'function') {
+		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict })
 	}
 
-	const onEvict = options.onEvict
 	const evictionCountsByKind = new Map<AuthStoreEvictionKind, number>()
 	const namespace = resolveNamespace(options)
 	const prefix = `${namespace}:`
@@ -563,7 +670,16 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		try {
 			for (const fullKey of fullKeys) {
 				try {
-					onEvict({ kind, key: fullKey.slice(prefix.length) })
+					// HB-676 add. 22: swallow an async hook's
+					// rejection like its sync throw.
+					const returned: unknown = onEvict({ kind, key: fullKey.slice(prefix.length) })
+					if (returned !== null && (typeof returned === 'object' || typeof returned === 'function')) {
+						const catchFn = (returned as { catch?: unknown }).catch
+						if (typeof catchFn === 'function') {
+							const swallowed = (catchFn as (onRejected: () => void) => unknown).call(returned, () => undefined)
+							void swallowed
+						}
+					}
 				} catch {
 					// The count above already recorded the eviction; a
 					// failing hook must not break the save in progress.
@@ -584,19 +700,22 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	const key = (inner: string): string => `${prefix}${inner}`
 	const get = async (inner: string): Promise<string | undefined> => {
 		assertOpen()
-		return store.get(key(inner))
+		// HB-1015: validate the backend's answer here, the one
+		// funnel every load path shares, so a non-string value can
+		// never leak out typed as a stored string.
+		return checkBackendValue(await storeMethods.get(key(inner)), 'a stored value')
 	}
 	const set = async (inner: string, value: string): Promise<void> => {
 		assertOpen()
-		await store.set(key(inner), value)
+		await storeMethods.set(key(inner), value)
 	}
 	const del = async (inner: string): Promise<void> => {
 		assertOpen()
-		await store.delete(key(inner))
+		await storeMethods.delete(key(inner))
 	}
 	const listInner = async (innerPrefix: string): Promise<string[]> => {
 		assertOpen()
-		const full = await store.list(key(innerPrefix))
+		const full = checkBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list')
 		return full.filter((entry) => entry.startsWith(key(innerPrefix)))
 	}
 
@@ -678,6 +797,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		kind: AuthStoreEvictionKind,
 		protectedFullKey: string
 	): Promise<void> => {
+		// HB-725 add. 3: victims already deleted when a later delete
+		// fails must still be counted and notified; the catch below
+		// reports this subset instead of dropping it silently.
+		const deletedVictims: string[] = []
+		let evictionsNoted = false
 		try {
 			// HB-725 addendum 1, second half: stamp the just-saved key
 			// with this instance's write order BEFORE victims are
@@ -775,14 +899,22 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// writes cannot interleave with this loop's deletions.
 			for (const victim of victims) {
 				assertOpen()
-				await store.delete(victim)
+				await storeMethods.delete(victim)
+				deletedVictims.push(victim)
 			}
 
+			evictionsNoted = true
 			noteEvictions(kind, victims)
 		} catch {
 			// Eviction is bookkeeping after a successful save (HB-725):
 			// its failure is reported through the missing trim, never
 			// by rejecting the save whose record is already stored.
+			// The victims that DID get deleted are still surfaced
+			// (HB-725 add. 3) — a partial failure must not turn a
+			// real eviction into a silent one.
+			if (!evictionsNoted && deletedVictims.length > 0) {
+				noteEvictions(kind, deletedVictims)
+			}
 		}
 	}
 
@@ -801,11 +933,20 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	// failed save so it cannot poison later saves of the collection;
 	// the caller still receives its own rejection through the
 	// returned promise. The chain map is bounded by construction —
-	// its only keys are the six collection prefixes.
+	// its only keys are the six collection prefixes plus the
+	// pairing-window slot (HB-732 addendum 1).
 	const collectionTails = new Map<string, Promise<void>>()
+	// HB-1014: clearAll bumps this generation before waiting the
+	// chains out. A serialized task issued before the clear but
+	// still queued behind a slow predecessor observes the newer
+	// generation when its turn comes and is skipped, so a save
+	// issued before a logout can never land after the clear that
+	// reported the namespace empty.
+	let clearEpoch = 0
 	const serializeCollection = <T>(innerPrefix: string, task: () => Promise<T>): Promise<T> => {
+		const epoch = clearEpoch
 		const previous = collectionTails.get(innerPrefix) ?? Promise.resolve()
-		const result = previous.then(task)
+		const result = previous.then(() => (epoch === clearEpoch ? task() : (undefined as T)))
 		collectionTails.set(
 			innerPrefix,
 			result.then(
@@ -843,59 +984,82 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return { attempts: attempts as number, windowStartedAt: windowStartedAt as number }
 		},
 		async savePairingWindow(window: PairingAttemptWindow): Promise<void> {
+			// HB-1004 add. 9/22: snapshot attempts/windowStartedAt
+			// once at the head, validate the locals, and store those
+			// locals. Reading the caller's object again after the
+			// monotonic-guard await (or through a changing getter)
+			// stored a window that was never validated — a refunded
+			// attempt budget, or a record loadPairingWindow refuses.
+			const attempts = window && typeof window === 'object' ? window.attempts : undefined
+			const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined
 			if (
-				!window ||
-				typeof window !== 'object' ||
-				!Number.isInteger(window.attempts) ||
-				window.attempts < 0 ||
-				!Number.isFinite(window.windowStartedAt) ||
-				window.windowStartedAt < 0
+				typeof attempts !== 'number' ||
+				!Number.isInteger(attempts) ||
+				attempts < 0 ||
+				typeof windowStartedAt !== 'number' ||
+				!Number.isFinite(windowStartedAt) ||
+				windowStartedAt < 0
 			) {
 				fail('invalid-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt')
 			}
 
-			// Monotonic guard (HB-732), the same discipline the pre-key
-			// high-water mark below already follows: the client persists
-			// the window fire-and-forget, so two writes issued in order
-			// can LAND out of order on an async backend, and the stale
-			// one would silently refund pairing attempts (or cancel a
-			// reset) after a restart. A write is stale when its window
-			// started earlier than the stored one, or — same window —
-			// its attempt count is lower. The cleared state
-			// (windowStartedAt 0, written by reset/validation) is never
-			// stale: it carries no window to be older than.
-			if (window.windowStartedAt !== 0) {
-				const currentText = await get('pairing-window')
-				if (currentText !== undefined) {
-					let current: PairingAttemptWindow | undefined
-					try {
-						const record = parseJsonRecord(currentText, 'pairing window')
-						const attempts = record['attempts']
-						const startedAt = record['windowStartedAt']
-						if (typeof attempts === 'number' && Number.isInteger(attempts) && attempts >= 0 && typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt >= 0) {
-							current = { attempts, windowStartedAt: startedAt }
+			const snapshot = { attempts: attempts as number, windowStartedAt: windowStartedAt as number }
+			// HB-732 addendum 1: the guard read and the write it
+			// protects must be atomic against other pairing-window
+			// writes. Unserialized, two fire-and-forget saves both
+			// read the same stored window, both passed the monotonic
+			// guard, and the stale attempts=1 write landing last
+			// refunded the budget attempts=2 had already spent. The
+			// save (and the clear below) join one serialization chain
+			// for this slot, like the signal collections.
+			await serializeCollection('pairing-window', async () => {
+				// Monotonic guard (HB-732), the same discipline the pre-key
+				// high-water mark below already follows: the client persists
+				// the window fire-and-forget, so two writes issued in order
+				// can LAND out of order on an async backend, and the stale
+				// one would silently refund pairing attempts (or cancel a
+				// reset) after a restart. A write is stale when its window
+				// started earlier than the stored one, or — same window —
+				// its attempt count is lower. The cleared state
+				// (windowStartedAt 0, written by reset/validation) is never
+				// stale: it carries no window to be older than.
+				if (snapshot.windowStartedAt !== 0) {
+					const currentText = await get('pairing-window')
+					if (currentText !== undefined) {
+						let current: PairingAttemptWindow | undefined
+						try {
+							const record = parseJsonRecord(currentText, 'pairing window')
+							const currentAttempts = record['attempts']
+							const startedAt = record['windowStartedAt']
+							if (typeof currentAttempts === 'number' && Number.isInteger(currentAttempts) && currentAttempts >= 0 && typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt >= 0) {
+								current = { attempts: currentAttempts, windowStartedAt: startedAt }
+							}
+						} catch {
+							// A corrupt stored window is loadPairingWindow's
+							// error to report; a save must not be blocked by
+							// it — overwriting is the recovery.
+							current = undefined
 						}
-					} catch {
-						// A corrupt stored window is loadPairingWindow's
-						// error to report; a save must not be blocked by
-						// it — overwriting is the recovery.
-						current = undefined
-					}
 
-					if (
-						current !== undefined &&
-						current.windowStartedAt !== 0 &&
-						(window.windowStartedAt < current.windowStartedAt || (window.windowStartedAt === current.windowStartedAt && window.attempts < current.attempts))
-					) {
-						return
+						if (
+							current !== undefined &&
+							current.windowStartedAt !== 0 &&
+							(snapshot.windowStartedAt < current.windowStartedAt || (snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))
+						) {
+							return
+						}
 					}
 				}
-			}
 
-			await set('pairing-window', JSON.stringify({ attempts: window.attempts, windowStartedAt: window.windowStartedAt }))
+				await set('pairing-window', JSON.stringify(snapshot))
+			})
 		},
 		async clearPairingWindow(): Promise<void> {
-			await del('pairing-window')
+			// HB-732 addendum 1: the clear joins the same chain, so
+			// it cannot be overtaken by a save issued before it.
+			await serializeCollection('pairing-window', async () => {
+				await del('pairing-window')
+			})
 		}
 	}
 
@@ -905,11 +1069,16 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return text === undefined ? undefined : decodePair(text, 'identity')
 		},
 		async saveIdentity(identity: StoredIdentityKeyPair): Promise<void> {
-			if (!identity || !(identity.publicKey instanceof Uint8Array) || !(identity.privateKey instanceof Uint8Array)) {
+			// HB-1004 add. 39: read each key once; guarding one read
+			// and encoding a later read stored a pair whose halves
+			// never coexisted in the caller's object.
+			const publicKey = identity && typeof identity === 'object' ? identity.publicKey : undefined
+			const privateKey = identity && typeof identity === 'object' ? identity.privateKey : undefined
+			if (!(publicKey instanceof Uint8Array) || !(privateKey instanceof Uint8Array)) {
 				fail('invalid-record', 'an identity key pair needs byte-array public and private keys')
 			}
 
-			await set('identity', encodePair(identity))
+			await set('identity', encodePair({ publicKey: publicKey as Uint8Array, privateKey: privateKey as Uint8Array }))
 		},
 		async loadRegistrationId(): Promise<number | undefined> {
 			const text = await get('registration-id')
@@ -933,9 +1102,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return text === undefined ? undefined : (decodePreKey(text, id, false) as PreKeyRecord)
 		},
 		async savePreKey(record: PreKeyRecord): Promise<void> {
-			const inner = `pre-key:${reqId(record?.keyId, 'pre-key id')}`
+			// HB-1004 add. 2/22: snapshot keyId/keyPair once and
+			// encode synchronously at the head. Encoding inside the
+			// serialized task read the caller's record after a queue
+			// wait, so a mutation (or changing getter) stored a body
+			// whose keyId did not match its store key.
+			const keyId = reqId(record?.keyId, 'pre-key id')
+			const keyPair = record.keyPair
+			const encoded = encodePreKey({ keyId, keyPair }, false)
+			const inner = `pre-key:${keyId}`
 			await serializeCollection('pre-key:', async () => {
-				await set(inner, encodePreKey(record, false))
+				await set(inner, encoded)
 				await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner))
 			})
 		},
@@ -954,8 +1131,13 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			const ids: number[] = []
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('pre-key:').length)
-				if (/^\d+$/.test(suffix)) {
-					ids.push(Number(suffix))
+				// HB-1015: a digit suffix too large for a safe integer
+				// (a foreign or corrupt key in the namespace) used to
+				// surface as Infinity and poison the caller's id
+				// arithmetic; skip it like any non-id suffix.
+				const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN
+				if (Number.isSafeInteger(id)) {
+					ids.push(id)
 				}
 			}
 
@@ -975,11 +1157,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			let newest: number | undefined
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('signed-pre-key:').length)
-				if (/^\d+$/.test(suffix)) {
-					const id = Number(suffix)
-					if (newest === undefined || id > newest) {
-						newest = id
-					}
+				// HB-1015: same safe-integer suffix discipline as
+				// preKeyIds — an oversized digit suffix is not an id
+				// this store minted and must not win "newest".
+				const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN
+				if (Number.isSafeInteger(id) && (newest === undefined || id > newest)) {
+					newest = id
 				}
 			}
 
@@ -991,9 +1174,15 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return text === undefined ? undefined : (decodePreKey(text, newest, true) as SignedPreKeyRecord)
 		},
 		async saveSignedPreKey(record: SignedPreKeyRecord): Promise<void> {
-			const inner = `signed-pre-key:${reqId(record?.keyId, 'signed pre-key id')}`
+			// HB-1004 add. 2/22: snapshot + encode at the head, like
+			// savePreKey above.
+			const keyId = reqId(record?.keyId, 'signed pre-key id')
+			const keyPair = record.keyPair
+			const signature = record.signature
+			const encoded = encodePreKey({ keyId, keyPair, signature } as SignedPreKeyRecord, true)
+			const inner = `signed-pre-key:${keyId}`
 			await serializeCollection('signed-pre-key:', async () => {
-				await set(inner, encodePreKey(record, true))
+				await set(inner, encoded)
 				await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner))
 			})
 		},
@@ -1006,8 +1195,13 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			const ids: number[] = []
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('signed-pre-key:').length)
-				if (/^\d+$/.test(suffix)) {
-					ids.push(Number(suffix))
+				// HB-1015: a digit suffix too large for a safe integer
+				// (a foreign or corrupt key in the namespace) used to
+				// surface as Infinity and poison the caller's id
+				// arithmetic; skip it like any non-id suffix.
+				const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN
+				if (Number.isSafeInteger(id)) {
+					ids.push(id)
 				}
 			}
 
@@ -1021,12 +1215,18 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return get(`session:${address}`)
 		},
 		async saveSession(address: string, serialized: string): Promise<void> {
-			// HB-625 addendum 5: an EMPTY serialized string passes a
-			// bare typeof check and is then stored verbatim over a
-			// working session, where it only fails later as a
-			// misleading corrupt-session error at encrypt time —
-			// reject it at the save boundary like the non-string case.
-			if (typeof address !== 'string' || address.length === 0 || typeof serialized !== 'string' || serialized.length === 0) {
+			// HB-625 addenda 5/6: an EMPTY or whitespace-only
+			// serialized string passes a bare typeof check and is
+			// then stored verbatim over a working session, where it
+			// only fails later as a misleading corrupt-session error
+			// at encrypt time — reject it at the save boundary like
+			// the non-string case.
+			if (
+				typeof address !== 'string' ||
+				address.length === 0 ||
+				typeof serialized !== 'string' ||
+				serialized.trim().length === 0
+			) {
 				fail('invalid-record', 'a session save needs a non-empty address and a non-empty serialized string')
 			}
 
@@ -1055,8 +1255,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				fail('invalid-record', 'a peer identity save needs a non-empty identifier and a non-empty byte-array key')
 			}
 
+			// HB-1004 add. 2: encode at the head; the caller's byte
+			// array could be mutated while this save queued behind
+			// a slow one, storing a pin that was never validated.
+			const encoded = encodeB64(identityKey)
 			await serializeCollection('peer-identity:', async () => {
-				await set(`peer-identity:${identifier}`, encodeB64(identityKey))
+				await set(`peer-identity:${identifier}`, encoded)
 				await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`))
 			})
 		},
@@ -1124,8 +1328,10 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				fail('invalid-id', 'a sender-key state key must be a non-empty string')
 			}
 
+			// HB-1004 add. 2: encode at the head, like savePreKey.
+			const encoded = encodeSenderKeyState(state)
 			await serializeCollection('sender-key:', async () => {
-				await set(`sender-key:${stateKey}`, encodeSenderKeyState(state))
+				await set(`sender-key:${stateKey}`, encoded)
 				await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`))
 			})
 		},
@@ -1202,10 +1408,20 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		},
 		async clearAll(): Promise<void> {
 			assertOpen()
-			const keys = await store.list(prefix)
+			// HB-1014: join the serialization chains instead of
+			// racing them. Bumping the generation first makes every
+			// still-queued collection task skip itself (see
+			// serializeCollection); waiting the tails out then lets
+			// the one in-flight task per collection land BEFORE the
+			// delete sweep below, so nothing issued before this
+			// clear can resurrect a record after it resolves — the
+			// same discipline HB-913 gave single-record removals.
+			clearEpoch += 1
+			await Promise.all([...collectionTails.values()])
+			const keys = checkBackendKeys(await storeMethods.list(prefix), 'a backend key list')
 			for (const fullKey of keys) {
 				if (fullKey.startsWith(prefix)) {
-					await store.delete(fullKey)
+					await storeMethods.delete(fullKey)
 				}
 			}
 		},
@@ -1216,7 +1432,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// sibling namespaces share killed every sibling with
 			// `auth-state/closed` when ONE namespace logged out.
 			if (ownsStore) {
-				store.dispose?.()
+				storeMethods.dispose?.()
 			}
 		}
 	}
@@ -1556,6 +1772,25 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 						fail('corrupt-file', 'the single-file auth store carries a non-string entry', { path: this.path, key: entryKey })
 					}
 
+					// HB-1008: enforce the same key/value caps the
+					// set path enforces. Accepting an oversized key
+					// or value from disk loaded a record this store
+					// could never write itself — list() returned a
+					// key get()/delete() then refused, wedging
+					// clearAll() before it reached the creds.
+					if (
+						entryKey.length === 0 ||
+						entryKey.length > MAX_KEY_LENGTH ||
+						entryKey.includes('\0') ||
+						(entryValue as string).length > MAX_VALUE_LENGTH
+					) {
+						fail('corrupt-file', 'the single-file auth store carries an entry outside the key/value caps', {
+							path: this.path,
+							keyLength: entryKey.length,
+							valueLength: (entryValue as string).length
+						})
+					}
+
 					entries.set(entryKey, entryValue as string)
 				}
 
@@ -1881,11 +2116,12 @@ export const useSingleFileAuthState = (path: string, options: SingleFileAuthStat
 	// HB-808: options.fileLockTimeoutMs is dereferenced below, before
 	// buildAuthState's own guard can run.
 	checkOptionsShape(options)
+	// HB-1004 add. 27: read fileLockTimeoutMs once; the ternary
+	// read it twice, so a getter answering a short deadline then
+	// NaN silently fell back to the 60 s default.
+	const fileLockTimeoutMs = options.fileLockTimeoutMs
 	return buildAuthState(
-		new SingleFileKeyValueStore(
-			path,
-			options.fileLockTimeoutMs === undefined ? undefined : { fileLockTimeoutMs: options.fileLockTimeoutMs }
-		),
+		new SingleFileKeyValueStore(path, fileLockTimeoutMs === undefined ? undefined : { fileLockTimeoutMs }),
 		options,
 		true
 	)
@@ -1913,20 +2149,33 @@ type SqlDialect = 'sqlite' | 'mysql' | 'postgres'
 
 const TABLE_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 
-const checkSqlClient = (client: SqlAuthClient, factory: string): void => {
-	if (!client || typeof client !== 'object' || typeof client.execute !== 'function' || typeof client.query !== 'function') {
+interface SqlClientMethods {
+	execute: SqlAuthClient['execute']
+	query: SqlAuthClient['query']
+}
+
+const checkSqlClient = (client: SqlAuthClient, factory: string): SqlClientMethods => {
+	// HB-1004 add. 18: read execute/query once, validate the
+	// locals, and return bound snapshots — re-reading them per
+	// operation let a changing getter throw a raw TypeError past
+	// this constructor guard.
+	const execute = client && typeof client === 'object' ? client.execute : undefined
+	const query = client && typeof client === 'object' ? client.query : undefined
+	if (typeof execute !== 'function' || typeof query !== 'function') {
 		throw new ConfigError('invalid-sql-client', `${factory} needs a SqlAuthClient with execute/query methods`)
 	}
+
+	return { execute: execute.bind(client), query: query.bind(client) }
 }
 
 export class SqlKeyValueStore implements AuthKeyValueStore {
-	private readonly client: SqlAuthClient
+	private readonly client: SqlClientMethods
 	private readonly dialect: SqlDialect
 	private readonly table: string
 	private ready: Promise<void> | undefined
 
 	constructor(client: SqlAuthClient, dialect: SqlDialect, table = 'auth_state') {
-		checkSqlClient(client, 'SqlKeyValueStore')
+		const methods = checkSqlClient(client, 'SqlKeyValueStore')
 		// HB-824: the shape test alone is not a type check —
 		// RegExp.test coerces its argument, so null/true/['a'] all
 		// "passed" as the identifiers "null"/"true"/"a" and were
@@ -1941,7 +2190,7 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 			throw new ConfigError('invalid-dialect', 'auth-state dialect must be one of sqlite, mysql, postgres', { dialect })
 		}
 
-		this.client = client
+		this.client = methods
 		this.dialect = dialect
 		this.table = table
 	}
@@ -1976,7 +2225,20 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 		checkKey(key)
 		await this.ensureTable()
 		const rows = await this.client.query(`SELECT k AS k, v AS v FROM ${this.table} WHERE k = ${this.placeholder(1)}`, [key])
-		return rows[0]?.v
+		// HB-1015: the host client's rows are untrusted — a null
+		// row or a non-string v used to leak verbatim (or throw a
+		// raw TypeError) instead of the structured corrupt-record
+		// refusal every other decode path gives.
+		if (!Array.isArray(rows)) {
+			fail('corrupt-record', 'a SQL auth-state query must answer an array of rows')
+		}
+
+		const row: unknown = rows[0]
+		if (row === undefined) {
+			return undefined
+		}
+
+		return checkBackendValue(isRecord(row) ? row['v'] : 0, 'a stored SQL value')
 	}
 
 	async set(key: string, value: string): Promise<void> {
@@ -2005,7 +2267,23 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 		// (thousands, not millions), so a full key scan filtered here is
 		// proportionate and keeps the SQL identical across dialects.
 		const rows = await this.client.query(`SELECT k AS k, v AS v FROM ${this.table}`, [])
-		return rows.map((row) => row.k).filter((entry) => entry.startsWith(prefix))
+		// HB-1015: validate each row's shape (see get) — a null
+		// row used to throw a raw TypeError out of the map.
+		if (!Array.isArray(rows)) {
+			fail('corrupt-record', 'a SQL auth-state query must answer an array of rows')
+		}
+
+		const keys: string[] = []
+		for (const row of rows as unknown[]) {
+			const rowKey = isRecord(row) ? row['k'] : undefined
+			if (typeof rowKey !== 'string') {
+				fail('corrupt-record', 'a SQL auth-state row must carry a string k')
+			}
+
+			keys.push(rowKey as string)
+		}
+
+		return keys.filter((entry) => entry.startsWith(prefix))
 	}
 }
 
@@ -2013,7 +2291,8 @@ const makeSqlAuthState = (client: SqlAuthClient, dialect: SqlDialect, options: S
 	// HB-808: options.table is dereferenced here, before
 	// buildAuthState's own guard can run.
 	checkOptionsShape(options)
-	return buildAuthState(new SqlKeyValueStore(client, dialect, options.table ?? 'auth_state'), options, true)
+	const table = options.table
+	return buildAuthState(new SqlKeyValueStore(client, dialect, table ?? 'auth_state'), options, true)
 }
 
 export const useSqliteAuthState = (client: SqlAuthClient, options: SqlAuthStateOptions = {}): AuthState => makeSqlAuthState(client, 'sqlite', options)
@@ -2042,43 +2321,72 @@ export interface MongoAuthCollection {
 }
 
 export class MongoKeyValueStore implements AuthKeyValueStore {
-	private readonly collection: MongoAuthCollection
+	private readonly findOne: MongoAuthCollection['findOne']
+	private readonly updateOne: MongoAuthCollection['updateOne']
+	private readonly deleteOne: MongoAuthCollection['deleteOne']
+	private readonly find: MongoAuthCollection['find']
 
 	constructor(collection: MongoAuthCollection) {
-		if (
-			!collection ||
-			typeof collection !== 'object' ||
-			typeof collection.findOne !== 'function' ||
-			typeof collection.updateOne !== 'function' ||
-			typeof collection.deleteOne !== 'function' ||
-			typeof collection.find !== 'function'
-		) {
+		// HB-1004 add. 39: read each method once, validate the
+		// locals, and keep bound snapshots — re-reading per
+		// operation let a changing getter throw a raw TypeError
+		// past this constructor guard.
+		const findOne = collection && typeof collection === 'object' ? collection.findOne : undefined
+		const updateOne = collection && typeof collection === 'object' ? collection.updateOne : undefined
+		const deleteOne = collection && typeof collection === 'object' ? collection.deleteOne : undefined
+		const find = collection && typeof collection === 'object' ? collection.find : undefined
+		if (typeof findOne !== 'function' || typeof updateOne !== 'function' || typeof deleteOne !== 'function' || typeof find !== 'function') {
 			throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState needs a MongoAuthCollection with findOne/updateOne/deleteOne/find methods')
 		}
 
-		this.collection = collection
+		this.findOne = findOne.bind(collection)
+		this.updateOne = updateOne.bind(collection)
+		this.deleteOne = deleteOne.bind(collection)
+		this.find = find.bind(collection)
 	}
 
 	async get(key: string): Promise<string | undefined> {
 		checkKey(key)
-		const doc = await this.collection.findOne({ _id: key })
-		return doc?.value
+		const doc: unknown = await this.findOne({ _id: key })
+		if (doc === null || doc === undefined) {
+			return undefined
+		}
+
+		// HB-1015: a document whose value is not a string used to
+		// leak verbatim typed as a stored string.
+		return checkBackendValue(isRecord(doc) ? doc['value'] : 0, 'a stored document value')
 	}
 
 	async set(key: string, value: string): Promise<void> {
 		checkKey(key)
 		checkValue(value)
-		await this.collection.updateOne({ _id: key }, { $set: { value } }, { upsert: true })
+		await this.updateOne({ _id: key }, { $set: { value } }, { upsert: true })
 	}
 
 	async delete(key: string): Promise<void> {
 		checkKey(key)
-		await this.collection.deleteOne({ _id: key })
+		await this.deleteOne({ _id: key })
 	}
 
 	async list(prefix: string): Promise<string[]> {
-		const docs = await this.collection.find({}).toArray()
-		return docs.map((doc) => doc._id).filter((entry) => entry.startsWith(prefix))
+		const docs: unknown = await this.find({}).toArray()
+		// HB-1015: a null document (or non-string _id) used to
+		// throw a raw TypeError out of the map.
+		if (!Array.isArray(docs)) {
+			fail('corrupt-record', 'a document auth-state query must answer an array of documents')
+		}
+
+		const keys: string[] = []
+		for (const doc of docs as unknown[]) {
+			const docId = isRecord(doc) ? doc['_id'] : undefined
+			if (typeof docId !== 'string') {
+				fail('corrupt-record', 'a document auth-state entry must carry a string _id')
+			}
+
+			keys.push(docId as string)
+		}
+
+		return keys.filter((entry) => entry.startsWith(prefix))
 	}
 }
 
@@ -2104,11 +2412,20 @@ export interface RedisAuthStateOptions extends AuthStateOptions {
 const REDIS_PREFIX_SHAPE = /^[^\s*?[\]\\]{1,64}$/
 
 export class RedisKeyValueStore implements AuthKeyValueStore {
-	private readonly client: RedisAuthClient
+	private readonly getCommand: RedisAuthClient['get']
+	private readonly setCommand: RedisAuthClient['set']
+	private readonly delCommand: RedisAuthClient['del']
+	private readonly keysCommand: RedisAuthClient['keys']
 	private readonly keyPrefix: string
 
 	constructor(client: RedisAuthClient, keyPrefix = 'auth:') {
-		if (!client || typeof client !== 'object' || typeof client.get !== 'function' || typeof client.set !== 'function' || typeof client.del !== 'function' || typeof client.keys !== 'function') {
+		// HB-1004 add. 39: read each method once, validate the
+		// locals, and keep bound snapshots (see MongoKeyValueStore).
+		const get = client && typeof client === 'object' ? client.get : undefined
+		const set = client && typeof client === 'object' ? client.set : undefined
+		const del = client && typeof client === 'object' ? client.del : undefined
+		const keys = client && typeof client === 'object' ? client.keys : undefined
+		if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof keys !== 'function') {
 			throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs a RedisAuthClient with get/set/del/keys methods')
 		}
 
@@ -2116,30 +2433,50 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 			throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix must be 1-64 characters without whitespace or glob characters', { keyPrefix: String(keyPrefix) })
 		}
 
-		this.client = client
+		this.getCommand = get.bind(client)
+		this.setCommand = set.bind(client)
+		this.delCommand = del.bind(client)
+		this.keysCommand = keys.bind(client)
 		this.keyPrefix = keyPrefix
 	}
 
 	async get(key: string): Promise<string | undefined> {
 		checkKey(key)
-		const value = await this.client.get(`${this.keyPrefix}${key}`)
-		return value ?? undefined
+		const value: unknown = await this.getCommand(`${this.keyPrefix}${key}`)
+		if (value === null || value === undefined) {
+			return undefined
+		}
+
+		// HB-1015: a non-string answer used to leak verbatim typed
+		// as a stored string.
+		return checkBackendValue(value, 'a stored redis value')
 	}
 
 	async set(key: string, value: string): Promise<void> {
 		checkKey(key)
 		checkValue(value)
-		await this.client.set(`${this.keyPrefix}${key}`, value)
+		await this.setCommand(`${this.keyPrefix}${key}`, value)
 	}
 
 	async delete(key: string): Promise<void> {
 		checkKey(key)
-		await this.client.del(`${this.keyPrefix}${key}`)
+		await this.delCommand(`${this.keyPrefix}${key}`)
 	}
 
 	async list(prefix: string): Promise<string[]> {
-		const keys = await this.client.keys(`${this.keyPrefix}${prefix}*`)
-		return keys.filter((entry) => entry.startsWith(this.keyPrefix)).map((entry) => entry.slice(this.keyPrefix.length))
+		// HB-995: the prefix is a literal key prefix (the
+		// AuthKeyValueStore contract), not a glob pattern. Escape
+		// glob metacharacters before handing it to KEYS, and filter
+		// the answer to the literal prefix as well, so a prefix
+		// carrying `*`/`?`/`[...]` can never list another namespace.
+		const escaped = prefix.replace(/[*?[\]\\]/g, '\\$&')
+		// HB-1015: a non-string key in the answer used to throw a
+		// raw TypeError out of the startsWith filter below.
+		const keys = checkBackendKeys(await this.keysCommand(`${this.keyPrefix}${escaped}*`), 'a redis key list')
+		return keys
+			.filter((entry) => entry.startsWith(this.keyPrefix))
+			.map((entry) => entry.slice(this.keyPrefix.length))
+			.filter((entry) => entry.startsWith(prefix))
 	}
 }
 
@@ -2147,5 +2484,6 @@ export const useRedisAuthState = (client: RedisAuthClient, options: RedisAuthSta
 	// HB-808: options.keyPrefix is dereferenced here, before
 	// buildAuthState's own guard can run.
 	checkOptionsShape(options)
-	return buildAuthState(new RedisKeyValueStore(client, options.keyPrefix ?? 'auth:'), options, true)
+	const keyPrefix = options.keyPrefix
+	return buildAuthState(new RedisKeyValueStore(client, keyPrefix ?? 'auth:'), options, true)
 }

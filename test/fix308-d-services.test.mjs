@@ -167,7 +167,7 @@ test('HB-884: sendStickerReaction with a bare sticker buffer and null opts resol
 	const reactions = new PhotoReactions({
 		// HB-974: a healthy upload answer carries the full descriptor
 		// (url + fileSha256); a bare-url answer is refused at prepare().
-		upload: async () => ({ url: 'https://example.invalid/sticker.webp', fileSha256: new Uint8Array(32).fill(7) }),
+		upload: async () => ({ url: 'https://example.invalid/sticker.webp', mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(7) }),
 		send: async (chatId, content) => {
 			sent.push({ chatId, content })
 		}

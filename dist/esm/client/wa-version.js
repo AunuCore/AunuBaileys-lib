@@ -48,7 +48,9 @@ import { compareVersions, createVersionStore } from '../services/version-store.j
  * [2,3000,1043857760] is retired: the server had already started
  * rejecting it as too old (405).
  */
-export const BUNDLED_WA_VERSION = [2, 3000, 1056665813];
+// Frozen (HB-988): the floor is read live on the connect path, so a
+// host writing through the export must not lower it process-wide.
+export const BUNDLED_WA_VERSION = Object.freeze([2, 3000, 1056665813]);
 /** The service worker WhatsApp Web itself serves; its `client_revision` is the primary version authority. */
 export const WA_WEB_SW_URL = 'https://web.whatsapp.com/sw.js';
 /** The public source of the pinned reference version (secondary source; see spec/protocol-strings-audit.md). */
@@ -59,6 +61,59 @@ const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 const WA_WEB_SW_HEADERS = {
     'sec-fetch-site': 'none',
     'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+};
+/** HB-1012: largest version-source body read into memory; anything bigger is a compromised or wrong endpoint, not a version line. */
+const MAX_VERSION_BODY_BYTES = 4 * 1024 * 1024;
+const discardBody = async (response) => {
+    try {
+        await response.body?.cancel?.();
+    }
+    catch {
+        // Best-effort: the fallback answer stands either way.
+    }
+};
+const readBodyCapped = async (response) => {
+    const body = response.body;
+    if (body && typeof body.getReader === 'function') {
+        const reader = body.getReader();
+        const decoder = new TextDecoder();
+        let total = 0;
+        let text = '';
+        try {
+            for (;;) {
+                const chunk = await reader.read();
+                if (chunk.done) {
+                    break;
+                }
+                const value = chunk.value;
+                if (!(value instanceof Uint8Array)) {
+                    return undefined;
+                }
+                total += value.length;
+                if (total > MAX_VERSION_BODY_BYTES) {
+                    try {
+                        await reader.cancel?.();
+                    }
+                    catch {
+                        // Best-effort cancel; the cap verdict stands.
+                    }
+                    return undefined;
+                }
+                text += decoder.decode(value, { stream: true });
+            }
+        }
+        finally {
+            try {
+                reader.releaseLock?.();
+            }
+            catch {
+                // Already released/cancelled.
+            }
+        }
+        return text + decoder.decode();
+    }
+    const text = await response.text();
+    return typeof text === 'string' && text.length <= MAX_VERSION_BODY_BYTES ? text : undefined;
 };
 const WA_WEB_REVISION_PATTERN = /\\?"client_revision\\?":\s*(\d+)/;
 const PIN_VERSION_LINE_PATTERN = /const version = \[(\d+),\s*(\d+),\s*(\d+)\]/;
@@ -78,15 +133,17 @@ const isSaneVersion = (value) => Array.isArray(value) &&
     value.every((part) => typeof part === 'number' && isSaneVersionComponent(part));
 const resolveFetchOptions = (options) => {
     const opts = options ?? {};
-    if (opts.fetchImpl !== undefined && typeof opts.fetchImpl !== 'function') {
-        throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof opts.fetchImpl}`);
+    const fetchImplOption = opts.fetchImpl;
+    const timeoutMsOption = opts.timeoutMs;
+    if (fetchImplOption !== undefined && typeof fetchImplOption !== 'function') {
+        throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`);
     }
-    if (opts.timeoutMs !== undefined && (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1 || opts.timeoutMs > 60_000)) {
-        throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${String(opts.timeoutMs)}`);
+    if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
+        throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${String(timeoutMsOption)}`);
     }
     return {
-        fetchImpl: opts.fetchImpl ?? ((url, init) => fetch(url, init)),
-        timeoutMs: opts.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
+        fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init)),
+        timeoutMs: timeoutMsOption ?? DEFAULT_FETCH_TIMEOUT_MS
     };
 };
 /**
@@ -101,9 +158,15 @@ export const fetchLatestWaWebVersion = async (options = {}) => {
     try {
         const response = await fetchImpl(WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: WA_WEB_SW_HEADERS });
         if (!response || !response.ok) {
+            if (response) {
+                await discardBody(response);
+            }
             return fallbackLatest();
         }
-        const body = await response.text();
+        const body = await readBodyCapped(response);
+        if (body === undefined) {
+            return fallbackLatest();
+        }
         const match = WA_WEB_REVISION_PATTERN.exec(body);
         if (!match?.[1]) {
             return fallbackLatest();
@@ -129,9 +192,15 @@ export const fetchLatestBaileysVersion = async (options = {}) => {
     try {
         const response = await fetchImpl(WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) });
         if (!response || !response.ok) {
+            if (response) {
+                await discardBody(response);
+            }
             return fallbackLatest();
         }
-        const body = await response.text();
+        const body = await readBodyCapped(response);
+        if (body === undefined) {
+            return fallbackLatest();
+        }
         const match = PIN_VERSION_LINE_PATTERN.exec(body);
         if (!match) {
             return fallbackLatest();
@@ -181,14 +250,16 @@ export const fetchLatestWaVersion = async (options = {}) => {
  */
 export const createConnectVersionResolver = (options = {}) => {
     const opts = options ?? {};
+    const storageOption = opts.storage;
+    const fetchLatestOption = opts.fetchLatest;
     let memory = JSON.stringify({ version: [...BUNDLED_WA_VERSION] });
-    const storage = opts.storage ?? {
+    const storage = storageOption ?? {
         read: async () => memory,
         write: async (text) => {
             memory = text;
         }
     };
-    const fetchLatest = opts.fetchLatest ??
+    const fetchLatest = fetchLatestOption ??
         (async () => {
             const latest = await fetchLatestWaVersion();
             return latest.version;

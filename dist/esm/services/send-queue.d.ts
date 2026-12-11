@@ -38,6 +38,12 @@ export declare class SendQueue {
     private running;
     private disposed;
     private idleWaiters;
+    /** Resolved by dispose(); races an injected pacing sleep (HB-996). */
+    private readonly disposedSignal;
+    private resolveDisposed;
+    /** The default pacing timer and its resolver, while a wait runs (HB-996). */
+    private pacingTimer;
+    private pacingResolve;
     constructor(port: SendQueuePort, options?: SendQueueOptions);
     /** Entries waiting to be sent (the in-flight entry is not counted). */
     get pending(): number;
@@ -49,7 +55,12 @@ export declare class SendQueue {
     send(chatId: string, content: ContentInput): Promise<unknown>;
     /** Resolve when nothing is waiting and no send is in flight. */
     idle(): Promise<void>;
-    /** Reject every waiting entry and stop the queue. An in-flight send settles on its own. */
+    /**
+     * Reject every waiting entry and stop the queue. An in-flight send
+     * settles on its own; an entry still in its pacing wait is cut
+     * short and rejected at once (HB-996) instead of hanging — with
+     * `idle()` — until the pacing timer happens to expire.
+     */
     dispose(): void;
     private pump;
     /**
@@ -64,6 +75,15 @@ export declare class SendQueue {
     private safeNow;
     /** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
     private waitForSlot;
+    /**
+     * One pacing wait, interruptible by dispose() (HB-996). The
+     * default wait is a queue-owned timer dispose() clears, so no
+     * timer survives the queue; an injected sleep cannot be
+     * cancelled from here, so it is raced against the dispose signal
+     * (its own timer stays the injector's to own) and the entry
+     * settles immediately either way.
+     */
+    private pacingSleep;
     private notifyIdle;
 }
 /** Recorded one-call surface: build a send queue over a send port. */

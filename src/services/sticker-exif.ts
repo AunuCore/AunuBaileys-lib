@@ -273,31 +273,40 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
 		return invalid('sticker EXIF metadata must be an object')
 	}
 
+	// HB-1004 addendum 31: snapshot every field exactly once,
+	// the emojis elements included, before validating — a
+	// getter element answering a string at validation and a
+	// number at the spread published {"emojis":[42]}.
 	const record = input as Record<string, unknown>
+	const packId = record['packId']
+	const packName = record['packName']
+	const packPublisher = record['packPublisher']
+	const emojisInput = record['emojis']
+	const soundSha256Input = record['soundSha256']
 	const document: Record<string, unknown> = {}
-	if (record['packId'] !== undefined) {
-		document['sticker-pack-id'] = reqNonEmptyString(record['packId'], 'packId')
+	if (packId !== undefined) {
+		document['sticker-pack-id'] = reqNonEmptyString(packId, 'packId')
 	}
 
-	if (record['packName'] !== undefined) {
-		document['sticker-pack-name'] = reqNonEmptyString(record['packName'], 'packName')
+	if (packName !== undefined) {
+		document['sticker-pack-name'] = reqNonEmptyString(packName, 'packName')
 	}
 
-	if (record['packPublisher'] !== undefined) {
-		document['sticker-pack-publisher'] = reqNonEmptyString(record['packPublisher'], 'packPublisher')
+	if (packPublisher !== undefined) {
+		document['sticker-pack-publisher'] = reqNonEmptyString(packPublisher, 'packPublisher')
 	}
 
-	if (record['emojis'] !== undefined) {
-		const emojis = record['emojis']
-		if (!Array.isArray(emojis) || emojis.some((emoji) => typeof emoji !== 'string')) {
+	if (emojisInput !== undefined) {
+		const emojis: unknown[] = Array.isArray(emojisInput) ? [...emojisInput] : []
+		if (!Array.isArray(emojisInput) || emojis.some((emoji) => typeof emoji !== 'string')) {
 			return invalid('sticker EXIF emojis must be an array of strings')
 		}
 
-		document['emojis'] = [...(emojis as string[])]
+		document['emojis'] = emojis as string[]
 	}
 
-	if (record['soundSha256'] !== undefined) {
-		const soundSha256 = record['soundSha256']
+	if (soundSha256Input !== undefined) {
+		const soundSha256 = soundSha256Input
 		if (typeof soundSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(soundSha256)) {
 			return invalid('sticker EXIF soundSha256 must be a hex SHA-256 digest')
 		}

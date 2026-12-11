@@ -47,11 +47,11 @@ export declare const backoffDelay: (attempt: number, options?: BackoffOptions) =
  * that is already pending.
  */
 export declare class ReconnectTimer {
-    private readonly options;
     private readonly callback;
     private timer;
     private attempt;
     private stopped;
+    private readonly options;
     constructor(options: BackoffOptions, callback: () => void);
     get attempts(): number;
     get pending(): boolean;

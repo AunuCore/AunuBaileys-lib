@@ -94,7 +94,8 @@ test('SW CH: ADMIN posts a non-text status with an explicit type', async () => {
 		image: {
 			url: 'https://example.invalid/status.jpg',
 			mimetype: 'image/jpeg',
-			fileSha256: new Uint8Array(32)
+			fileSha256: new Uint8Array(32),
+			mediaKey: new Uint8Array(32).fill(9)
 		}
 	}
 	const result = await service.postStatus({ jid: CHANNEL_JID, content, type: 'image' })
@@ -137,7 +138,8 @@ test('SW CH: non-text content without a type is refused as type-required', async
 		image: {
 			url: 'https://example.invalid/status.jpg',
 			mimetype: 'image/jpeg',
-			fileSha256: new Uint8Array(32)
+			fileSha256: new Uint8Array(32),
+			mediaKey: new Uint8Array(32).fill(9)
 		}
 	}
 	await assert.rejects(service.postStatus({ jid: CHANNEL_JID, content }), hasCode('newsletter-status/type-required'))

@@ -46,7 +46,9 @@ test('HB-984: a sound sticker with both halves keyed and located is ready, repor
 	assert.equal(result.status, 'ready')
 	assert.equal(result.mediaType, 'sticker', 'the sticker half wins over the audio half')
 	assert.equal(result.media.url, 'https://mmg.whatsapp.net/mms/image/s')
-	assert.equal(result.media.mediaKey, KEY)
+	// HB-1004 add. 8/17: byte fields are copied into the result,
+	// so equality is by value, not reference.
+	assert.deepEqual(result.media.mediaKey, KEY)
 	assert.equal(getMediaType(message), 'sticker')
 })
 

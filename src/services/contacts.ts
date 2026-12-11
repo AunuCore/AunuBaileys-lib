@@ -133,6 +133,14 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'onWhatsApp requires an array of phone numbers', {})
 		}
 
+		// HB-1004 (+ add. 30): snapshot the caller's array once,
+		// before validation. The batches used to be sliced from the
+		// live array (the old `cleaned` was an alias, not a copy)
+		// after each await, so a mid-flight truncation silently
+		// left numbers unchecked and an element getter could flip
+		// between validation and the wire.
+		const numberList = [...numbers]
+
 		// Every element is validated at the boundary instead of
 		// filtered silently (HB-591 addendum 5): a non-string
 		// element, an empty string or a string with no digit used
@@ -142,7 +150,7 @@ export class ContactsService implements DomainService {
 		// digit-less string used to fall through the unverified
 		// fallback's digits guard as well). Refuse loudly with
 		// 'service/invalid-request', the HB-851/852/857 shape.
-		for (const [index, entry] of numbers.entries()) {
+		for (const [index, entry] of numberList.entries()) {
 			if (typeof entry !== 'string' || entry.length === 0 || !/\d/.test(entry)) {
 				throw new KernelError('service/invalid-request', 'onWhatsApp entries must be non-empty strings containing at least one digit', {
 					index,
@@ -151,7 +159,7 @@ export class ContactsService implements DomainService {
 			}
 		}
 
-		const cleaned = numbers
+		const cleaned = numberList
 		// One usync query carries at most MAX_USYNC_USERS users: query a
 		// larger list as successive batches and merge the results, so no
 		// requested number is silently left unchecked.
@@ -368,13 +376,23 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'addOrEditContact requires a non-empty string jid', {})
 		}
 
-		if (!contact || typeof contact.fullName !== 'string' || contact.fullName.length === 0) {
+		// HB-1004 add. 16: snapshot the name fields exactly once —
+		// fullName used to be re-read by the writer and the emit
+		// after validation, so a getter flipping to '' sent and
+		// announced an empty contact name.
+		const fullName = contact?.fullName
+		const firstName = contact?.firstName
+		if (typeof fullName !== 'string' || fullName.length === 0) {
 			throw new KernelError('service/invalid-request', 'addOrEditContact requires a fullName', {})
 		}
 
-		const writer = new ProtoWriter().stringField(1, contact.fullName)
-		if (contact.firstName) {
-			writer.stringField(2, contact.firstName)
+		if (firstName !== undefined && typeof firstName !== 'string') {
+			throw new KernelError('service/invalid-request', 'addOrEditContact firstName must be a string when present', {})
+		}
+
+		const writer = new ProtoWriter().stringField(1, fullName)
+		if (firstName) {
+			writer.stringField(2, firstName)
 		}
 
 		writer.stringField(5, jid)
@@ -387,7 +405,7 @@ export class ContactsService implements DomainService {
 			actionInner: writer.finish()
 		})
 		this.bus?.emit('contacts.upsert', {
-			contacts: [{ jid, name: contact.fullName, ...(contact.firstName ? { firstName: contact.firstName } : {}) }]
+			contacts: [{ jid, name: fullName, ...(firstName ? { firstName } : {}) }]
 		})
 	}
 

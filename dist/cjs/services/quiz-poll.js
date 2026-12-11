@@ -45,29 +45,43 @@ const buildQuizPoll = (input) => {
         fail('quiz-invalid-input', 'buildQuizPoll requires an input object');
     }
     const record = input;
-    if (typeof record['name'] !== 'string' || record['name'].length === 0) {
+    // HB-1004 addendum 41: snapshot every field exactly once.
+    // The name getter used to answer validation with a real name
+    // and the descriptor/pollCreation reads with '' and a number.
+    const name = record['name'];
+    if (typeof name !== 'string' || name.length === 0) {
         fail('quiz-invalid-input', 'a quiz poll requires a non-empty name');
     }
     const values = record['values'];
-    if (!Array.isArray(values) || values.length < 2 || values.length > MAX_POLL_OPTIONS) {
+    if (!Array.isArray(values) || values.length < 2) {
         fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
             count: Array.isArray(values) ? values.length : -1
         });
     }
+    const valuesSnapshot = [];
     for (const value of values) {
+        valuesSnapshot.push(value);
+        if (valuesSnapshot.length > MAX_POLL_OPTIONS) {
+            fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
+                count: valuesSnapshot.length
+            });
+        }
+    }
+    for (const value of valuesSnapshot) {
         if (typeof value !== 'string' || value.length === 0) {
             fail('quiz-invalid-input', 'every quiz poll option must be a non-empty string');
         }
     }
-    const options = [...values];
+    const options = valuesSnapshot;
+    const correctAnswer = record['correctAnswer'];
     let correctAnswerIndex;
-    if (record['correctAnswer'] !== undefined) {
-        if (typeof record['correctAnswer'] !== 'string') {
+    if (correctAnswer !== undefined) {
+        if (typeof correctAnswer !== 'string') {
             fail('quiz-invalid-input', 'correctAnswer must be a string when present');
         }
-        correctAnswerIndex = options.indexOf(record['correctAnswer']);
+        correctAnswerIndex = options.indexOf(correctAnswer);
         if (correctAnswerIndex < 0) {
-            fail('quiz-answer-not-an-option', 'correctAnswer must be one of the poll options', { correctAnswer: record['correctAnswer'] });
+            fail('quiz-answer-not-an-option', 'correctAnswer must be one of the poll options', { correctAnswer: correctAnswer });
         }
     }
     // The two flags are validated as booleans, never coerced: a
@@ -83,16 +97,18 @@ const buildQuizPoll = (input) => {
         }
         return value;
     };
+    const hideVoter = record['hideVoter'];
+    const canAddOption = record['canAddOption'];
     const descriptor = {
-        name: record['name'],
-        values: options,
+        name: name,
+        values: [...options],
         pollCreation: {
-            name: record['name'],
+            name: name,
             options: [...options],
             ...(correctAnswerIndex !== undefined ? { selectableCount: 1 } : {})
         },
-        hideVoters: optFlag(record['hideVoter'], 'hideVoter'),
-        canAddOption: optFlag(record['canAddOption'], 'canAddOption')
+        hideVoters: optFlag(hideVoter, 'hideVoter'),
+        canAddOption: optFlag(canAddOption, 'canAddOption')
     };
     if (correctAnswerIndex !== undefined) {
         descriptor.correctAnswerIndex = correctAnswerIndex;
@@ -100,6 +116,60 @@ const buildQuizPoll = (input) => {
     return descriptor;
 };
 exports.buildQuizPoll = buildQuizPoll;
+const copyDescriptor = (descriptor) => {
+    const record = descriptor;
+    const name = record['name'];
+    const values = record['values'];
+    const pollCreation = record['pollCreation'];
+    const correctAnswerIndex = record['correctAnswerIndex'];
+    const hideVoters = record['hideVoters'];
+    const canAddOption = record['canAddOption'];
+    if (typeof name !== 'string' ||
+        name.length === 0 ||
+        !Array.isArray(values) ||
+        values.length === 0 ||
+        !pollCreation ||
+        typeof pollCreation !== 'object' ||
+        typeof hideVoters !== 'boolean' ||
+        typeof canAddOption !== 'boolean') {
+        fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll');
+    }
+    const valuesSnapshot = [...values];
+    for (const value of valuesSnapshot) {
+        if (typeof value !== 'string' || value.length === 0) {
+            fail('quiz-invalid-input', 'a quiz descriptor values must be non-empty strings');
+        }
+    }
+    if (correctAnswerIndex !== undefined &&
+        (typeof correctAnswerIndex !== 'number' ||
+            !Number.isSafeInteger(correctAnswerIndex) ||
+            correctAnswerIndex < 0 ||
+            correctAnswerIndex >= valuesSnapshot.length)) {
+        fail('quiz-invalid-input', 'a quiz descriptor correctAnswerIndex must index its values');
+    }
+    const creation = pollCreation;
+    const creationName = creation['name'];
+    const creationOptions = creation['options'];
+    const selectableCount = creation['selectableCount'];
+    if (typeof creationName !== 'string' || !Array.isArray(creationOptions)) {
+        fail('quiz-invalid-input', 'a quiz descriptor pollCreation must carry a name and options');
+    }
+    const copy = {
+        name: name,
+        values: [...valuesSnapshot],
+        pollCreation: {
+            name: creationName,
+            options: [...creationOptions],
+            ...(typeof selectableCount === 'number' ? { selectableCount } : {})
+        },
+        hideVoters: hideVoters,
+        canAddOption: canAddOption
+    };
+    if (correctAnswerIndex !== undefined) {
+        copy.correctAnswerIndex = correctAnswerIndex;
+    }
+    return copy;
+};
 /**
  * Tracks quiz descriptors alongside a PollManager. Register the
  * descriptor under the sent poll's id after creating the poll
@@ -123,10 +193,15 @@ class QuizPollTracker {
         if (typeof pollId !== 'string' || pollId.length === 0 || !descriptor || typeof descriptor !== 'object') {
             fail('quiz-invalid-input', 'register requires a poll id and a descriptor built by buildQuizPoll');
         }
-        this.descriptors.set(pollId, descriptor);
+        // HB-1004 addendum 41: store a snapshot, not the caller's
+        // live descriptor — mutating the alias after register used
+        // to un-hide voters and rewrite the correct answer, so a
+        // legitimate voter graded incorrect.
+        this.descriptors.set(pollId, copyDescriptor(descriptor));
     }
     descriptorFor(pollId) {
-        return this.descriptors.get(pollId);
+        const descriptor = this.descriptors.get(pollId);
+        return descriptor === undefined ? undefined : copyDescriptor(descriptor);
     }
     /**
      * Results for one poll. For a hidden-voter poll the result carries

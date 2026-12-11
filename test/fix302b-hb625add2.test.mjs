@@ -24,9 +24,13 @@ const rejectsWithCode = async (promise, code) => {
 	})
 }
 
+// Public keys are the 33-byte prefixed form: the store's exact-length
+// save guard (HB-625 addendum 7) rejects the raw 32-byte form, so the
+// valid-record controls below must carry prefixed keys or they fail
+// for the wrong reason and never reach the id validation under test.
 const preKey = (keyId) => ({
 	keyId,
-	keyPair: { publicKey: bytes(32, 1), privateKey: bytes(32, 2) }
+	keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) }
 })
 
 const signedPreKey = (keyId) => ({
@@ -38,7 +42,7 @@ const senderKeyState = (overrides = {}) => ({
 	keyId: 7,
 	iteration: 0,
 	chainKey: bytes(32, 4),
-	signingPublicKey: bytes(32, 5),
+	signingPublicKey: bytes(33, 5),
 	skippedMessageKeys: [],
 	...overrides
 })
@@ -94,7 +98,7 @@ test('HB-625 add.2: InMemorySignalStore rejects non-integer pre-key and signed p
 	await store.savePreKey(preKey(5))
 	const loaded = await store.loadPreKey(5)
 	assert.equal(loaded.keyId, 5, 'a valid pre-key still saves and loads')
-	assert.ok(sameBytes(loaded.keyPair.publicKey, bytes(32, 1)), 'the stored public key survived')
+	assert.ok(sameBytes(loaded.keyPair.publicKey, bytes(33, 1)), 'the stored public key survived')
 
 	await store.saveSignedPreKey(signedPreKey(9))
 	const signed = await store.loadSignedPreKey(9)

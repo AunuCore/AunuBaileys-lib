@@ -6,7 +6,10 @@
 // (spec/protocol-strings-audit.md).
 
 /** Control tags used by the codec. Values are wire constants. */
-export const TAG = {
+// The tables in this module are frozen, nested entries included
+// (HB-988 add. 6): encode/decode read them live, so writing through
+// an export must not rewire the codec for the whole process.
+export const TAG = Object.freeze({
 	LIST_EMPTY: 0,
 	DICTIONARY_0: 236,
 	DICTIONARY_1: 237,
@@ -24,10 +27,10 @@ export const TAG = {
 	BINARY_32: 254,
 	NIBBLE_8: 255,
 	PACKED_MAX: 127
-} as const
+} as const)
 
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
-export const SINGLE_TOKENS: readonly string[] = [
+export const SINGLE_TOKENS: readonly string[] = Object.freeze([
 	'', 'xmlstreamstart', 'xmlstreamend', 's.whatsapp.net', 'type', 'participant',
 	'from', 'receipt', 'id', 'notification', 'disappearing_mode', 'status',
 	'jid', 'broadcast', 'user', 'devices', 'device_hash', 'to',
@@ -68,10 +71,10 @@ export const SINGLE_TOKENS: readonly string[] = [
 	'readreceipts', 'appointment_only', 'address', 'expected_ts', 'privacy', '7',
 	'android', 'interactive', 'device-identity', 'enabled', 'attribute_padding', '1080',
 	'03', 'screen_height'
-]
+])
 
 /** Double-byte dictionaries: encoded as a DICTIONARY_n tag byte followed by the index byte. */
-export const DOUBLE_TOKENS: readonly (readonly string[])[] = [
+export const DOUBLE_TOKENS: readonly (readonly string[])[] = Object.freeze([
 	[
 		'read-self', 'active', 'fbns', 'protocol', 'reaction', 'screen_width',
 		'heartbeat', 'deviceid', '2:47DEQpj8', 'uploadfieldstat', 'voip_settings', 'retry',
@@ -252,22 +255,41 @@ export const DOUBLE_TOKENS: readonly (readonly string[])[] = [
 		'387', '1468', '1706', '2186', '2261', '471',
 		'728', '1147', '1372', '1961'
 	]
-]
+].map((dictionary) => Object.freeze(dictionary)))
 
-/** Lookup built from the dictionaries: string -> { dict?: number, index: number }. */
-export const TOKEN_LOOKUP: ReadonlyMap<string, { dict?: number; index: number }> = (() => {
-	const map = new Map()
+/** One dictionary placement: which double-byte dictionary (absent for single-byte) and the index byte. */
+export interface TokenLookupEntry {
+	readonly dict?: number
+	readonly index: number
+}
+
+const TOKEN_LOOKUP_INTERNAL: ReadonlyMap<string, TokenLookupEntry> = (() => {
+	const map = new Map<string, TokenLookupEntry>()
 	SINGLE_TOKENS.forEach((token, index) => {
 		if (index > 0 && token && !map.has(token)) {
-			map.set(token, { index })
+			map.set(token, Object.freeze({ index }))
 		}
 	})
 	DOUBLE_TOKENS.forEach((dict, dictIndex) => {
 		dict.forEach((token, index) => {
 			if (token && !map.has(token)) {
-				map.set(token, { dict: dictIndex, index })
+				map.set(token, Object.freeze({ dict: dictIndex, index }))
 			}
 		})
 	})
 	return map
 })()
+
+/**
+ * Lookup built from the dictionaries: string -> { dict?: number,
+ * index: number }. A defensive copy (HB-988): a Map cannot be
+ * frozen, so the export is a copy with copied entries and the
+ * encoder reads the private map through `lookupToken` — writing
+ * through the export cannot change the bytes encode emits.
+ */
+export const TOKEN_LOOKUP: ReadonlyMap<string, TokenLookupEntry> = new Map(
+	[...TOKEN_LOOKUP_INTERNAL].map(([token, entry]) => [token, Object.freeze({ ...entry })] as [string, TokenLookupEntry])
+)
+
+/** The encoder's read of the private lookup (HB-988); never the exported copy. */
+export const lookupToken = (value: string): TokenLookupEntry | undefined => TOKEN_LOOKUP_INTERNAL.get(value)

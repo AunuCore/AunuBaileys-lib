@@ -35,7 +35,7 @@ export declare class PairingRateLimitError extends SessionError {
     readonly isRateLimited = true;
     readonly retryable = false;
     readonly retryAfterMs: number | undefined;
-    constructor(retryAfterMs: number | undefined, message?: string);
+    constructor(retryAfterMsInput: number | undefined, message?: string);
 }
 /**
  * The single phone normalization point for the pairing-code channel

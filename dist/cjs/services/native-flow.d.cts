@@ -107,17 +107,14 @@ export declare const NATIVE_FLOW_D1710B_BUTTON_NAMES: readonly string[];
 export declare const NATIVE_FLOW_D1767D_BUTTON_NAMES: readonly string[];
 /** D-1767-D addendum 1: 17 further registry names from the second donor. */
 export declare const NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES: readonly string[];
-/** The full recorded native-flow button vocabulary. */
 export declare const NATIVE_FLOW_BUTTON_NAMES: ReadonlySet<string>;
-/** Flows the donor registry records as rendered by the web client (D-1767-D addendum 1); any other recorded name renders on Android only. */
 export declare const WEB_SUPPORTED_INTERACTIVE_FLOWS: ReadonlySet<string>;
 /** Recorded button-name → flow-name mappings (D-1767-D addendum 1, donor registry examples). */
 export declare const NATIVE_FLOW_BUTTON_TO_FLOW: ReadonlyMap<string, string>;
-/** Recorded per-name button limits (D-1767-D addendum 1): quick_reply carries at most 10, every other name at most 3. */
-export declare const NATIVE_FLOW_BUTTON_LIMITS: {
-    readonly quickReply: 10;
-    readonly other: 3;
-};
+export declare const NATIVE_FLOW_BUTTON_LIMITS: Readonly<{
+    quickReply: 10;
+    other: 3;
+}>;
 export interface NativeFlowButtonCheck {
     /** Every button name, in order. */
     names: string[];

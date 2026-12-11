@@ -96,7 +96,15 @@ export const compareVersions = (a: number[], b: number[]): number => {
 }
 
 /** The newer of two versions (the first wins ties). */
-export const newerVersion = (a: number[], b: number[]): number[] => (compareVersions(a, b) >= 0 ? [...a] : [...b])
+export const newerVersion = (a: number[], b: number[]): number[] => {
+	// HB-1004 add. 32: return the SANITIZED snapshot, never a spread
+	// of the caller's array — a getter element that changed between
+	// compareVersions' validation read and the spread used to smuggle
+	// an unsanitized component (e.g. -9) into the winner.
+	const left = sanitizeVersion(a, 'left version')
+	const right = sanitizeVersion(b, 'right version')
+	return compareVersions(left, right) >= 0 ? left : right
+}
 
 const fileStorage = (file: string): VersionStorage => ({
 	read: async () => {
@@ -116,21 +124,34 @@ const fileStorage = (file: string): VersionStorage => ({
 })
 
 const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
-	if (options.storage !== undefined) {
+	const storageOption = options.storage
+	if (storageOption !== undefined) {
 		// HB-802: an injected storage port is shape-validated at
 		// construction, exactly like fetchLatest below — a null or
 		// method-less port used to pass construction and throw a
 		// raw TypeError on the first remembered()/resolve() call.
-		const storage = options.storage
-		if (!storage || typeof storage !== 'object' || typeof storage.read !== 'function' || typeof storage.write !== 'function') {
+		const storage = storageOption
+		// HB-1004 addendum 46: read read/write exactly once,
+		// validate the locals, and bind those locals. Validating
+		// one read and snapshotting a second let a getter answer a
+		// function for the HB-802 shape check and a non-function
+		// for the snapshot, so remembered() swallowed the raw
+		// TypeError as "nothing stored" and resolve() silently
+		// lost the remembered floor.
+		const read: unknown = storage && typeof storage === 'object' ? storage.read : undefined
+		const write: unknown = storage && typeof storage === 'object' ? storage.write : undefined
+		if (typeof read !== 'function' || typeof write !== 'function') {
 			fail('version-invalid-options', 'storage must be a port with read/write functions when present')
 		}
 
-		return storage
+		const readFn = read as VersionStorage['read']
+		const writeFn = write as VersionStorage['write']
+		return { read: () => readFn.call(storage), write: (text: string) => writeFn.call(storage, text) }
 	}
 
-	if (typeof options.file === 'string' && options.file.length > 0) {
-		return fileStorage(options.file)
+	const file = options.file
+	if (typeof file === 'string' && file.length > 0) {
+		return fileStorage(file)
 	}
 
 	return fail('version-invalid-options', 'createVersionStore requires a file path or a storage port')
@@ -139,6 +160,8 @@ const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
 class VersionStoreImpl implements VersionStore {
 	private readonly storage: VersionStorage
 	private readonly fetchLatest: FetchLatestVersion | undefined
+	/** Serializes the compare-and-persist commit of resolve() (HB-1000); never rejects. */
+	private commitChain: Promise<void> = Promise.resolve()
 
 	constructor(options: VersionStoreOptions) {
 		if (!options || typeof options !== 'object') {
@@ -147,11 +170,12 @@ class VersionStoreImpl implements VersionStore {
 
 		this.storage = resolveStorage(options)
 
-		if (options.fetchLatest !== undefined && typeof options.fetchLatest !== 'function') {
+		const fetchLatest = options.fetchLatest
+		if (fetchLatest !== undefined && typeof fetchLatest !== 'function') {
 			fail('version-invalid-options', 'fetchLatest must be a function when present')
 		}
 
-		this.fetchLatest = options.fetchLatest
+		this.fetchLatest = fetchLatest
 	}
 
 	async remembered(): Promise<number[] | undefined> {
@@ -193,7 +217,7 @@ class VersionStoreImpl implements VersionStore {
 			return fail('version-unavailable', 'no version is remembered and no fetchLatest port is configured')
 		}
 
-		let fetched: number[] | undefined
+		let fetched: number[]
 		try {
 			fetched = sanitizeVersion(await this.fetchLatest(), 'fetched version')
 		} catch (error) {
@@ -205,9 +229,13 @@ class VersionStoreImpl implements VersionStore {
 			}
 
 			// A failed fetch never falls back to an older revision:
-			// the remembered version is the floor.
-			if (stored !== undefined) {
-				return stored
+			// the remembered version is the floor. Re-read it: a
+			// concurrent resolve may have remembered a newer one
+			// while this fetch was in flight (HB-1000).
+			const current = await this.remembered()
+			const floor = current !== undefined && (stored === undefined || compareVersions(current, stored) > 0) ? current : stored
+			if (floor !== undefined) {
+				return floor
 			}
 
 			return fail('version-unavailable', 'the version fetch failed and no version is remembered', {
@@ -215,25 +243,35 @@ class VersionStoreImpl implements VersionStore {
 			})
 		}
 
-		if (stored === undefined || compareVersions(fetched as number[], stored) > 0) {
-			// HB-872: persistence is best-effort — a failed write
-			// must not discard the newer version just learned.
-			// Returning it keeps this process at the newest known
-			// revision; the write is retried on the next resolve.
-			// (Before this, the rejection propagated and the client
-			// resolver fell back to the bundled floor — BELOW the
-			// version this store had already remembered.)
-			try {
-				await this.storage.write(JSON.stringify({ version: fetched }))
-			} catch {
-				// The fetched version is returned regardless.
+		// HB-1000: the compare-and-persist commit is serialized and
+		// re-reads the remembered version inside the lock. Two
+		// concurrent resolves used to compare against their stale
+		// pre-fetch snapshot, so the older fetch answer landing last
+		// overwrote (and returned) a downgrade of the newer one.
+		const commit = this.commitChain.then(async (): Promise<number[]> => {
+			const current = await this.remembered()
+			const floor = current !== undefined && (stored === undefined || compareVersions(current, stored) > 0) ? current : stored
+			if (floor === undefined || compareVersions(fetched, floor) > 0) {
+				// HB-872: persistence is best-effort — a failed write
+				// must not discard the newer version just learned.
+				try {
+					await this.storage.write(JSON.stringify({ version: fetched }))
+				} catch {
+					// The fetched version is returned regardless.
+				}
+
+				return fetched
 			}
 
-			return fetched as number[]
-		}
-
-		return stored
+			return floor
+		})
+		this.commitChain = commit.then(
+			() => undefined,
+			() => undefined
+		)
+		return commit
 	}
+
 }
 
 /** Create a version memory store (recorded surface, entry J). */

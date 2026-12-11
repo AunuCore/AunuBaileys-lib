@@ -193,11 +193,14 @@ const resolveSoundStickerOptions = (input?: SoundStickerOptions): ResolvedSoundS
 
 	const mentions = record['mentions']
 	if (mentions !== undefined) {
-		if (!Array.isArray(mentions) || mentions.some((jid) => typeof jid !== 'string')) {
+		// HB-1004 addendum 31: snapshot before validating, as
+		// on the plain sticker surface.
+		const snapshot: unknown[] = Array.isArray(mentions) ? [...mentions] : []
+		if (!Array.isArray(mentions) || snapshot.some((jid) => typeof jid !== 'string')) {
 			return invalid('stickerAudio.mentions must be an array of JID strings')
 		}
 
-		resolved.mentions = [...(mentions as string[])]
+		resolved.mentions = snapshot as string[]
 	}
 
 	return resolved
@@ -212,7 +215,11 @@ const reqMediaBytes = (value: unknown, what: string, maxBytes: number): Uint8Arr
 		return invalid(`a sound sticker's ${what} is capped at ${maxBytes} bytes`, { length: value.length })
 	}
 
-	return value as Uint8Array
+	// HB-1004 addendum 8: return a copy — the sound hash is
+	// stamped before the upload await, so uploading the
+	// caller's live audio buffer let a mid-upload mutation
+	// make the uploaded audio disagree with its stamped hash.
+	return new Uint8Array(value)
 }
 
 const validateUploadedMedia = (raw: unknown, what: string): SoundStickerUploadedMedia => {
@@ -220,54 +227,62 @@ const validateUploadedMedia = (raw: unknown, what: string): SoundStickerUploaded
 		return invalid(`the sound sticker upload port must answer a ${what} media descriptor object`)
 	}
 
+	// HB-1004 addendum 21: snapshot every field exactly once
+	// (byte fields copied), then validate and use the snapshot,
+	// as on the plain sticker surface.
 	const record = raw as Record<string, unknown>
-	if (typeof record['url'] !== 'string' || (record['url'] as string).length === 0) {
+	const url = record['url']
+	const fileSha256 = record['fileSha256']
+	const fileEncSha256 = record['fileEncSha256']
+	const mediaKey = record['mediaKey']
+	const directPath = record['directPath']
+	const mediaKeyTimestamp = record['mediaKeyTimestamp']
+	if (typeof url !== 'string' || url.length === 0) {
 		return invalid(`the sound sticker upload port must answer a ${what} descriptor with a non-empty url`)
 	}
 
-	if (!(record['fileSha256'] instanceof Uint8Array)) {
+	if (!(fileSha256 instanceof Uint8Array)) {
 		return invalid(`the sound sticker upload port must answer a ${what} descriptor with fileSha256 bytes`)
 	}
 
 	const descriptor: SoundStickerUploadedMedia = {
-		url: record['url'] as string,
-		fileSha256: record['fileSha256'] as Uint8Array
+		url,
+		fileSha256: new Uint8Array(fileSha256)
 	}
-	if (record['fileEncSha256'] !== undefined) {
-		if (!(record['fileEncSha256'] instanceof Uint8Array)) {
+	if (fileEncSha256 !== undefined) {
+		if (!(fileEncSha256 instanceof Uint8Array)) {
 			return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-byte fileEncSha256`)
 		}
 
-		descriptor.fileEncSha256 = record['fileEncSha256'] as Uint8Array
+		descriptor.fileEncSha256 = new Uint8Array(fileEncSha256)
 	}
 
-	if (record['mediaKey'] !== undefined) {
-		if (!(record['mediaKey'] instanceof Uint8Array)) {
+	if (mediaKey !== undefined) {
+		if (!(mediaKey instanceof Uint8Array)) {
 			return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-byte mediaKey`)
 		}
 
-		descriptor.mediaKey = record['mediaKey'] as Uint8Array
+		descriptor.mediaKey = new Uint8Array(mediaKey)
 	}
 
-	if (record['directPath'] !== undefined) {
-		if (typeof record['directPath'] !== 'string') {
+	if (directPath !== undefined) {
+		if (typeof directPath !== 'string') {
 			return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-string directPath`)
 		}
 
-		descriptor.directPath = record['directPath'] as string
+		descriptor.directPath = directPath
 	}
 
-	if (record['mediaKeyTimestamp'] !== undefined) {
-		if (typeof record['mediaKeyTimestamp'] !== 'number' || !Number.isFinite(record['mediaKeyTimestamp'])) {
+	if (mediaKeyTimestamp !== undefined) {
+		if (typeof mediaKeyTimestamp !== 'number' || !Number.isFinite(mediaKeyTimestamp)) {
 			return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-finite mediaKeyTimestamp`)
 		}
 
-		descriptor.mediaKeyTimestamp = record['mediaKeyTimestamp'] as number
+		descriptor.mediaKeyTimestamp = mediaKeyTimestamp
 	}
 
 	return descriptor
 }
-
 /**
  * Builds a sound sticker end to end, short of delivery: validates the
  * raw media and options, computes the audio SHA-256, stamps it into
@@ -306,11 +321,27 @@ export const buildSoundSticker = async (
 		return invalid(`a sound sticker is capped at ${SOUND_STICKER_MAX_STICKER_BYTES} bytes`, { length: stampedSticker.length })
 	}
 
+	// HB-676 addendum 20: each upload start is wrapped so a
+	// SYNCHRONOUS throw from the port becomes a rejection before
+	// Promise.all is constructed — evaluating the argument array
+	// bare meant a sync throw from the second upload left the
+	// first upload's promise with no handler anywhere, and its
+	// late rejection became an unhandled rejection. Adopting the
+	// return with Promise.resolve also covers a port that answers
+	// a plain value instead of a promise.
+	const startUpload = (start: () => Promise<SoundStickerUploadedMedia>): Promise<unknown> => {
+		try {
+			return Promise.resolve(start())
+		} catch (error) {
+			return Promise.reject(error)
+		}
+	}
+
 	let uploaded: [unknown, unknown]
 	try {
 		uploaded = await Promise.all([
-			upload(stampedSticker, 'sticker', uploadOptions),
-			upload(audioBytes, options.ptt === true ? 'ptt' : 'audio', uploadOptions)
+			startUpload(() => upload(stampedSticker, 'sticker', uploadOptions)),
+			startUpload(() => upload(audioBytes, options.ptt === true ? 'ptt' : 'audio', uploadOptions))
 		])
 	} catch (error) {
 		return fail('sound-sticker-upload-failed', 'the sound sticker upload port failed', {
@@ -343,11 +374,14 @@ export const buildSoundSticker = async (
 		...(options.seconds !== undefined ? { seconds: options.seconds } : {}),
 		...(options.ptt !== undefined ? { ptt: options.ptt } : {})
 	}
+	// HB-1004 addendum 50: content carries its own sticker/audio
+	// copies — mutating the returned objects must not rewrite the
+	// content the proto bytes were built from.
 	const stickerAudio: StickerAudioInput = {
-		sticker,
-		audio,
+		sticker: { ...sticker },
+		audio: { ...audio },
 		soundSha256,
-		...(options.mentions !== undefined && options.mentions.length > 0 ? { mentions: options.mentions } : {})
+		...(options.mentions !== undefined && options.mentions.length > 0 ? { mentions: [...options.mentions] } : {})
 	}
 	const content: ContentInput = { stickerAudio }
 	const protoBytes = buildMessageProto(content)

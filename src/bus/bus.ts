@@ -129,7 +129,20 @@ export class TypedBus<Events extends Record<string, unknown>> {
 	private reportError(error: unknown, event: keyof Events): void {
 		if (this.onListenerError) {
 			try {
-				this.onListenerError(error, event)
+				const result: unknown = this.onListenerError(error, event)
+				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+					const then = (result as { then?: unknown }).then
+					if (typeof then === 'function') {
+						// An async hook is legal for a void type; a late
+						// rejection counts like a synchronous throw
+						// instead of orphaning (HB-676 add. 25).
+						void Promise.resolve(result as PromiseLike<unknown>).catch(() => {
+							if (!this.disposed) {
+								this.listenerErrorCount += 1
+							}
+						})
+					}
+				}
 			} catch {
 				this.listenerErrorCount += 1
 			}

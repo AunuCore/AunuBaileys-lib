@@ -33,6 +33,7 @@
 import type { SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import type { ContentInput } from './message-proto.js'
 import { STATUS_BROADCAST_JID } from './status-store.js'
@@ -50,6 +51,25 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 	}
 
 	return value as Record<string, unknown>
+}
+
+/**
+ * HB-977 addendum 1: the own-status check compares user + server,
+ * ignoring the device part — the device form (`628222:5@...`, the
+ * usual creds.me.id shape) and the bare author form name the same
+ * person, and an exact-string comparison let both the view and
+ * the react through (the react audience then listed one person
+ * twice). Unparseable values fall back to exact equality; the
+ * domain check refuses them separately where it applies.
+ */
+const isSameUser = (a: string, b: string): boolean => {
+	if (a === b) {
+		return true
+	}
+
+	const parsedA = parseJid(a)
+	const parsedB = parseJid(b)
+	return parsedA !== undefined && parsedB !== undefined && parsedA.user === parsedB.user && parsedA.server === parsedB.server
 }
 
 const reqString = (value: unknown, what: string): string => {
@@ -99,7 +119,7 @@ export const buildStatusViewReceiptNode = (input: StatusViewInput): BinaryNode =
 	const own = record['own']
 	if (own !== undefined) {
 		reqString(own, 'status view own')
-		if (own === author) {
+		if (isSameUser(own as string, author)) {
 			fail('own-status', 'a status view on one\'s own status is skipped: the owner is never shown as a viewer of their own post')
 		}
 	}
@@ -159,7 +179,7 @@ export const buildStatusReactionPlan = (input: StatusReactionInput): StatusReact
 	const id = reqString(record['id'], 'status reaction id')
 	const author = reqString(record['author'], 'status reaction author')
 	const own = reqString(record['own'], 'status reaction own')
-	if (own === author) {
+	if (isSameUser(own, author)) {
 		fail('own-status', 'a reaction on one\'s own status is skipped: the owner is never shown as a liker of their own post')
 	}
 

@@ -44,6 +44,67 @@ const KEY_TYPE_BYTE = 5;
 const DEFAULT_DEVICE_PROPS_PLATFORM_TYPE = 1;
 /** deviceProps.version: the companion device-props version on the wire. */
 const DEVICE_PROPS_VERSION = { primary: 10, secondary: 15, tertiary: 7 };
+/** HB-1004 add. 5/35: copy payload options (appVersion included) out of caller reach, reading each field once. */
+export const snapshotClientPayloadOptions = (options) => {
+    const raw = options ?? {};
+    const appVersionRaw = raw.appVersion;
+    let appVersion = appVersionRaw;
+    if (appVersionRaw && typeof appVersionRaw === 'object') {
+        const primary = appVersionRaw.primary;
+        const secondary = appVersionRaw.secondary;
+        const tertiary = appVersionRaw.tertiary;
+        const quaternary = appVersionRaw.quaternary;
+        const quinary = appVersionRaw.quinary;
+        appVersion = {
+            primary,
+            secondary,
+            tertiary,
+            ...(quaternary !== undefined ? { quaternary } : {}),
+            ...(quinary !== undefined ? { quinary } : {})
+        };
+    }
+    const passive = raw.passive;
+    const platform = raw.platform;
+    const mcc = raw.mcc;
+    const mnc = raw.mnc;
+    const osVersion = raw.osVersion;
+    const manufacturer = raw.manufacturer;
+    const device = raw.device;
+    const osBuildNumber = raw.osBuildNumber;
+    const phoneId = raw.phoneId;
+    const releaseChannel = raw.releaseChannel;
+    const localeLanguageIso6391 = raw.localeLanguageIso6391;
+    const countryCode = raw.countryCode;
+    const webSubPlatform = raw.webSubPlatform;
+    const connectType = raw.connectType;
+    const connectReason = raw.connectReason;
+    const pushName = raw.pushName;
+    const devicePropsOs = raw.devicePropsOs;
+    const devicePropsPlatformType = raw.devicePropsPlatformType;
+    const requireFullSync = raw.requireFullSync;
+    return {
+        ...(appVersion !== undefined ? { appVersion } : {}),
+        ...(passive !== undefined ? { passive } : {}),
+        ...(platform !== undefined ? { platform } : {}),
+        ...(mcc !== undefined ? { mcc } : {}),
+        ...(mnc !== undefined ? { mnc } : {}),
+        ...(osVersion !== undefined ? { osVersion } : {}),
+        ...(manufacturer !== undefined ? { manufacturer } : {}),
+        ...(device !== undefined ? { device } : {}),
+        ...(osBuildNumber !== undefined ? { osBuildNumber } : {}),
+        ...(phoneId !== undefined ? { phoneId } : {}),
+        ...(releaseChannel !== undefined ? { releaseChannel } : {}),
+        ...(localeLanguageIso6391 !== undefined ? { localeLanguageIso6391 } : {}),
+        ...(countryCode !== undefined ? { countryCode } : {}),
+        ...(webSubPlatform !== undefined ? { webSubPlatform } : {}),
+        ...(connectType !== undefined ? { connectType } : {}),
+        ...(connectReason !== undefined ? { connectReason } : {}),
+        ...(pushName !== undefined ? { pushName } : {}),
+        ...(devicePropsOs !== undefined ? { devicePropsOs } : {}),
+        ...(devicePropsPlatformType !== undefined ? { devicePropsPlatformType } : {}),
+        ...(requireFullSync !== undefined ? { requireFullSync } : {})
+    };
+};
 const requireVersionPart = (value, label) => {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
         throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${String(value)}`);
@@ -115,50 +176,61 @@ const encodeBigEndian = (value, width, label) => {
     return out;
 };
 const resolveAppVersion = (options) => {
-    if (options.appVersion === undefined) {
+    const appVersion = options.appVersion;
+    if (appVersion === undefined) {
         return {
             primary: BUNDLED_WA_VERSION[0] ?? 0,
             secondary: BUNDLED_WA_VERSION[1] ?? 0,
             tertiary: BUNDLED_WA_VERSION[2] ?? 0
         };
     }
-    if (typeof options.appVersion !== 'object' || options.appVersion === null) {
+    if (typeof appVersion !== 'object' || appVersion === null) {
         throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts');
     }
+    const primary = appVersion.primary;
+    const secondary = appVersion.secondary;
+    const tertiary = appVersion.tertiary;
+    const quaternary = appVersion.quaternary;
+    const quinary = appVersion.quinary;
     const version = {
-        primary: requireVersionPart(options.appVersion.primary, 'primary'),
-        secondary: requireVersionPart(options.appVersion.secondary, 'secondary'),
-        tertiary: requireVersionPart(options.appVersion.tertiary, 'tertiary')
+        primary: requireVersionPart(primary, 'primary'),
+        secondary: requireVersionPart(secondary, 'secondary'),
+        tertiary: requireVersionPart(tertiary, 'tertiary')
     };
-    if (options.appVersion.quaternary !== undefined) {
-        version.quaternary = requireVersionPart(options.appVersion.quaternary, 'quaternary');
+    if (quaternary !== undefined) {
+        version.quaternary = requireVersionPart(quaternary, 'quaternary');
     }
-    if (options.appVersion.quinary !== undefined) {
-        version.quinary = requireVersionPart(options.appVersion.quinary, 'quinary');
+    if (quinary !== undefined) {
+        version.quinary = requireVersionPart(quinary, 'quinary');
     }
     return version;
 };
-const composeDeviceProps = (opts) => ({
-    os: opts.devicePropsOs !== undefined ? requireStringField(opts.devicePropsOs, 'devicePropsOs') : 'Chrome',
-    version: { ...DEVICE_PROPS_VERSION },
-    platformType: opts.devicePropsPlatformType !== undefined
-        ? requireNonNegativeInt(opts.devicePropsPlatformType, 'devicePropsPlatformType')
-        : DEFAULT_DEVICE_PROPS_PLATFORM_TYPE,
-    requireFullSync: opts.requireFullSync ?? false,
-    historySyncConfig: {
-        storageQuotaMb: 10240,
-        inlineInitialPayloadInE2EeMsg: true,
-        supportCallLogHistory: false,
-        supportBotUserAgentChatHistory: true,
-        supportCagReactionsAndPolls: true,
-        supportBizHostedMsg: true,
-        supportRecentSyncChunkMessageCountTuning: true,
-        supportHostedGroupMsg: true,
-        supportFbidBotChatHistory: true,
-        supportMessageAssociation: true,
-        supportGroupHistory: false
-    }
-});
+const composeDeviceProps = (opts) => {
+    const devicePropsOs = opts.devicePropsOs;
+    const devicePropsPlatformType = opts.devicePropsPlatformType;
+    const requireFullSync = opts.requireFullSync;
+    return {
+        os: devicePropsOs !== undefined ? requireStringField(devicePropsOs, 'devicePropsOs') : 'Chrome',
+        version: { ...DEVICE_PROPS_VERSION },
+        platformType: devicePropsPlatformType !== undefined
+            ? requireNonNegativeInt(devicePropsPlatformType, 'devicePropsPlatformType')
+            : DEFAULT_DEVICE_PROPS_PLATFORM_TYPE,
+        requireFullSync: requireFullSync ?? false,
+        historySyncConfig: {
+            storageQuotaMb: 10240,
+            inlineInitialPayloadInE2EeMsg: true,
+            supportCallLogHistory: false,
+            supportBotUserAgentChatHistory: true,
+            supportCagReactionsAndPolls: true,
+            supportBizHostedMsg: true,
+            supportRecentSyncChunkMessageCountTuning: true,
+            supportHostedGroupMsg: true,
+            supportFbidBotChatHistory: true,
+            supportMessageAssociation: true,
+            supportGroupHistory: false
+        }
+    };
+};
 /**
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same
@@ -170,7 +242,7 @@ const composeDeviceProps = (opts) => ({
 export const composeClientPayload = (creds, options = {}, registration) => {
     // A null options object from an untyped caller counts as no options;
     // dereferencing it would leak a raw TypeError across the boundary.
-    const opts = options ?? {};
+    const opts = snapshotClientPayloadOptions(options);
     // The credentials claim to be normalized, but a hand-assembled
     // object from a JS host may not be: validate the shape this
     // composer actually reads — exactly like the store-load boundary
@@ -180,18 +252,26 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     if (!creds || typeof creds !== 'object') {
         throw new SessionError('bad-credentials', 'cannot compose a client payload without credentials');
     }
-    if (creds.me !== undefined && creds.me !== null) {
-        if (typeof creds.me !== 'object' || typeof creds.me.id !== 'string') {
+    const meRaw = creds.me;
+    let me;
+    if (meRaw !== undefined && meRaw !== null) {
+        if (typeof meRaw !== 'object') {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a string');
         }
-        if (creds.me.name !== undefined && typeof creds.me.name !== 'string') {
-            throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof creds.me.name}`);
+        const meId = meRaw.id;
+        const meName = meRaw.name;
+        if (typeof meId !== 'string') {
+            throw new SessionError('bad-credentials', 'credentials.me.id must be a string');
         }
+        if (meName !== undefined && typeof meName !== 'string') {
+            throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`);
+        }
+        me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
     }
-    if (opts.passive !== undefined && typeof opts.passive !== 'boolean') {
-        throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof opts.passive}`);
+    const passive = opts.passive;
+    if (passive !== undefined && typeof passive !== 'boolean') {
+        throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof passive}`);
     }
-    const me = creds.me ?? undefined;
     const appVersion = resolveAppVersion(opts);
     const userAgent = {
         platform: opts.platform !== undefined ? requireNonNegativeInt(opts.platform, 'platform') : DEFAULT_PLATFORM,
@@ -212,7 +292,7 @@ export const composeClientPayload = (creds, options = {}, registration) => {
         userAgent.phoneId = requireStringField(opts.phoneId, 'phoneId');
     }
     const payload = {
-        passive: opts.passive ?? me !== undefined,
+        passive: passive ?? me !== undefined,
         userAgent,
         webInfo: {
             webSubPlatform: opts.webSubPlatform !== undefined ? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform') : DEFAULT_WEB_SUB_PLATFORM
@@ -240,16 +320,24 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // Registration mode: the pairing material is mandatory. Composing
     // without it would emit a payload the server cannot pair against —
     // the exact silent failure HB-715 documented — so fail loudly.
-    if (!registration || typeof registration !== 'object' || !registration.signedPreKey || typeof registration.signedPreKey !== 'object') {
+    const signedPreKeyRaw = registration && typeof registration === 'object' ? registration.signedPreKey : undefined;
+    if (!registration || typeof registration !== 'object' || !signedPreKeyRaw || typeof signedPreKeyRaw !== 'object') {
         throw new SessionError('bad-credentials', 'an unregistered payload requires the signed pre-key registration material (composeClientPayload third argument)');
     }
-    const signedPreKey = registration.signedPreKey;
+    const signedPreKey = {
+        keyId: signedPreKeyRaw.keyId,
+        publicKey: signedPreKeyRaw.publicKey,
+        signature: signedPreKeyRaw.signature
+    };
+    const registrationId = creds.registrationId;
+    const identityKeyRaw = creds.identityKey;
+    const identityPublicKey = identityKeyRaw && typeof identityKeyRaw === 'object' ? identityKeyRaw.publicKey : undefined;
     const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`;
     payload.pull = false;
     payload.devicePairingData = {
-        eRegid: encodeBigEndian(creds.registrationId, 4, 'registrationId'),
+        eRegid: encodeBigEndian(registrationId, 4, 'registrationId'),
         eKeytype: Uint8Array.of(KEY_TYPE_BYTE),
-        eIdent: requireKeyBytes(creds.identityKey?.publicKey, 'identityKey.publicKey', [32]),
+        eIdent: requireKeyBytes(identityPublicKey, 'identityKey.publicKey', [32]),
         eSkeyId: encodeBigEndian(signedPreKey.keyId, 3, 'signedPreKey.keyId'),
         eSkeyVal: requireKeyBytes(signedPreKey.publicKey, 'signedPreKey.publicKey', [32, 33]),
         eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature', [64]),

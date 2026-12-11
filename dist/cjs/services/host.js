@@ -27,18 +27,30 @@ class ServiceHost {
      * and starts on the next startAll() call.
      */
     register(service) {
-        if (!service ||
-            typeof service !== 'object' ||
-            typeof service.name !== 'string' ||
-            service.name.length === 0 ||
-            typeof service.start !== 'function' ||
-            typeof service.dispose !== 'function') {
+        // HB-1004 addenda 8 + 31: snapshot name/start/dispose
+        // exactly once and store the snapshot, never the caller's
+        // live object. Re-reading service.name for the duplicate
+        // check (and again at fault time) let a getter register
+        // as 'media2' and then answer 'media', defeating the
+        // duplicate-service refusal; a later mutation likewise
+        // renamed a running service.
+        const name = service && typeof service === 'object' ? service.name : undefined;
+        const start = service && typeof service === 'object' ? service.start : undefined;
+        const dispose = service && typeof service === 'object' ? service.dispose : undefined;
+        if (typeof name !== 'string' ||
+            name.length === 0 ||
+            typeof start !== 'function' ||
+            typeof dispose !== 'function') {
             throw new errors_js_1.ConfigError('invalid-service', 'a service must be an object with a non-empty string name and start/dispose functions');
         }
-        if (this.services.some((s) => s.name === service.name)) {
-            throw new errors_js_1.ConfigError('duplicate-service', `a service named "${service.name}" is already registered`);
+        if (this.services.some((s) => s.name === name)) {
+            throw new errors_js_1.ConfigError('duplicate-service', `a service named "${name}" is already registered`);
         }
-        this.services.push(service);
+        this.services.push({
+            name,
+            start: () => start.call(service),
+            dispose: () => dispose.call(service)
+        });
     }
     /**
      * Start every not-yet-running service in registration order; faults are

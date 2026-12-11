@@ -176,12 +176,17 @@ const parseAllowlistHost = (raw: unknown): string => {
 
 /** Validate and normalise a caller-supplied allowlist: 1..MAX entries of plain hostnames, deduplicated. */
 export const buildMusicAllowlist = (hosts: readonly string[]): readonly string[] => {
-	if (!Array.isArray(hosts) || hosts.length === 0 || hosts.length > MAX_MUSIC_ALLOWED_HOSTS) {
-		fail('music-invalid-allowlist', `a music allowlist must hold 1..${MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: Array.isArray(hosts) ? hosts.length : -1 })
+	// HB-1004 addendum 45: snapshot the entries before the cap
+	// check and judge the snapshot. Checking hosts.length first
+	// let a Proxy answer a small length at the gate and then
+	// iterate past the cap.
+	const snapshot: unknown[] = Array.isArray(hosts) ? [...hosts] : []
+	if (!Array.isArray(hosts) || snapshot.length === 0 || snapshot.length > MAX_MUSIC_ALLOWED_HOSTS) {
+		fail('music-invalid-allowlist', `a music allowlist must hold 1..${MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: Array.isArray(hosts) ? snapshot.length : -1 })
 	}
 
 	const seen = new Set<string>()
-	for (const entry of hosts as readonly unknown[]) {
+	for (const entry of snapshot) {
 		seen.add(parseAllowlistHost(entry))
 	}
 
@@ -213,6 +218,17 @@ export const parseMusicUrlHost = (rawUrl: unknown): string => {
 
 	if (parsed.username.length > 0 || parsed.password.length > 0) {
 		fail('music-invalid-url', 'a music url must not carry credentials', {})
+	}
+
+	// HB-878 addendum 7: an explicit non-default port is refused
+	// too — the allowlist decision is hostname-only, so an
+	// allowlisted host on an arbitrary port passed verbatim, while
+	// parseAllowlistHost above already refuses a ported allowlist
+	// ENTRY in this same file. (The URL parser normalises the
+	// default https port away, so any surviving port is
+	// non-default.)
+	if (parsed.port.length > 0) {
+		fail('music-invalid-url', 'a music url must not carry a non-default port', { port: parsed.port })
 	}
 
 	if (parsed.hostname.length === 0) {

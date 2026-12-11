@@ -40,10 +40,33 @@ export interface StoredMessage {
     secureMetaServiceLabel?: boolean;
     /** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
     botMsmsg?: boolean;
+    /**
+     * Receive-side only (HB-1013): the 1:1 peer's username as the
+     * stanza itself carried it — the `username` attribute on an
+     * inbound peer stanza, the `peer_recipient_username` attribute
+     * on an own-device echo (where it names the RECIPIENT peer,
+     * never ourselves). Absent when the stanza carried none, and
+     * never present on a group record (see participantUsername).
+     */
+    remoteJidUsername?: string;
+    /**
+     * Receive-side only (HB-1013): a group/broadcast/channel
+     * author's username from the stanza's `participant_username`
+     * attribute. Absent when the stanza carried none.
+     */
+    participantUsername?: string;
 }
 export interface MessageStore {
-    upsert(chatId: string, message: StoredMessage): void;
-    get(chatId: string, id: string): StoredMessage | undefined;
+    /**
+     * Commit one record. A host store backed by a database may
+     * answer asynchronously (HB-676 addendum 28): every pipeline
+     * site awaits the result before dedup, receipt or announce,
+     * so a rejected commit is a commit failure — never a receipt
+     * for an uncommitted message.
+     */
+    upsert(chatId: string, message: StoredMessage): void | Promise<void>;
+    /** Read one record; may answer asynchronously like upsert (HB-676 addendum 28). */
+    get(chatId: string, id: string): StoredMessage | undefined | Promise<StoredMessage | undefined>;
     /**
      * The INBOUND record under an id, when the store keeps one
      * record per direction (HB-910): get() answers retry receipts
@@ -53,7 +76,7 @@ export interface MessageStore {
      * a host store without it falls back to get() (the old,
      * shadow-blind behaviour for colliding ids only).
      */
-    getInbound?(chatId: string, id: string): StoredMessage | undefined;
+    getInbound?(chatId: string, id: string): StoredMessage | undefined | Promise<StoredMessage | undefined>;
 }
 export declare class MemoryMessageStore implements MessageStore {
     private readonly chats;
@@ -349,7 +372,7 @@ export interface MessagesServiceOptions {
         chatId: string;
         id: string;
         sender: string;
-    }) => Uint8Array | undefined;
+    }) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
     /**
      * Opt-in resend for unavailable view-once messages (D-1505-A).
      * Default: false — view-once-unavailable notices are surfaced as
@@ -390,6 +413,13 @@ export declare const generateMessageId: () => string;
  * (review_and_pay maps to 'order_details').
  */
 export declare const buildBizCompanionNode: (content: ContentInput, privacyModeTs: string) => BinaryNode;
+/**
+ * The HB-973 gate, shared with the other generate surfaces that
+ * encode content without passing through send() (HB-973 addendum
+ * 3: channel status posting). Exported for those in-tree callers;
+ * relay paths deliberately never call it.
+ */
+export declare const assertSendableMedia: (content: ContentInput) => void;
 /** The signal peer id for a JID: its user part, device-stripped. */
 export declare const peerIdFromJid: (jid: string) => string;
 export declare class MessagesService implements DomainService {
@@ -407,6 +437,16 @@ export declare class MessagesService implements DomainService {
     private readonly port;
     private readonly bus;
     private readonly store;
+    private readonly portOnNode;
+    private readonly portCredsFn;
+    private readonly portSendNode;
+    private readonly portSendNodeTracked;
+    private readonly portIdentity;
+    private readonly busOn;
+    private readonly storeUpsertFn;
+    private readonly storeGetFn;
+    private readonly storeGetInboundFn;
+    private readonly signal;
     private readonly sleep;
     private readonly lockTimeoutMs;
     private readonly lockAbandonMs;
@@ -590,11 +630,13 @@ export declare class MessagesService implements DomainService {
     private readonly viewOnceResend;
     /** Optional history-sync processor (Batch J); see MessagesServiceOptions. */
     private readonly historySyncProcessor;
+    private readonly historyHandleNotification;
     private notificationUnsubscribe;
     private unsubscribe;
     private receiptUnsubscribe;
     private settingsUnsubscribe;
     private disposed;
+    private started;
     /**
      * Generation counter (HB-698 addendum 4): bumped by every
      * dispose(). Lock and receive-queue entries are stamped with
@@ -674,6 +716,17 @@ export declare class MessagesService implements DomainService {
      */
     private portCreds;
     deadLetters(): DeadLetterEntry[];
+    private copyDeadLetterEntry;
+    /**
+     * Invoke the content hook with full isolation (HB-676
+     * addendum 23): a synchronous throw and an asynchronous
+     * rejection are both swallowed — the hook's declared type is
+     * void, but an async host hook still returns a promise, and
+     * ignoring it orphaned the rejection.
+     */
+    private invokeOnContent;
+    /** Call one host unsubscribe defensively (HB-899 addendum 3): a non-function or throwing unsubscribe must not stop teardown halfway. */
+    private callUnsubscribe;
     start(): void;
     dispose(): void;
     send(chatJid: string, content: ContentInput, opts?: SendOptions): Promise<StoredMessage>;
@@ -690,6 +743,15 @@ export declare class MessagesService implements DomainService {
      * fire-and-forget by design and never feed a delivery record.
      */
     private sendStanza;
+    /**
+     * Fire-and-forget receipt handoff (HB-676 addendum 29): a
+     * synchronous throw and an async rejection both surface on
+     * 'messages.receipt-failed'; onConfirmed runs only once the
+     * handoff is known good (immediately for a synchronous port,
+     * on resolution for a thenable one), so dedup marking never
+     * claims a receipt the port failed to take.
+     */
+    private sendReceiptNode;
     /**
      * The retry backoff wait, guarded (HB-676 addendum 5): an
      * injected sleep that throws when called used to escape the
@@ -775,6 +837,7 @@ export declare class MessagesService implements DomainService {
     private resetCorruptPeer;
     private isSelfAddress;
     private ensureGroupDistribution;
+    private ensureGroupDistributionLocked;
     /**
      * Encrypt one distribution for one member and send it, with its own
      * bounded retry budget. The send is tracked when the port offers
@@ -827,7 +890,18 @@ export declare class MessagesService implements DomainService {
      * 'messages.receipt-failed', never thrown into the stanza route.
      */
     private handleViewOnceUnavailableNotice;
-    /** The decrypt-failure counter key for one channel: chat + canonical sender (HB-630). */
+    /**
+     * The decrypt-failure counter key for one channel: chat +
+     * canonical sender (HB-630). For a 1:1 chat the chat component
+     * is canonicalised to the sender too (HB-630 addendum 1,
+     * mirroring uncommittedRecordKeyOf): the raw chat form split a
+     * linked peer's counter in two — a success under one address
+     * form did not break the other form's run, so non-consecutive
+     * failures escalated into a reset of a healthy session, while
+     * alternating-form failures never reached the threshold at
+     * all. Group and broadcast chats keep the chat verbatim: there
+     * the chat is not the sender.
+     */
     private failureKeyOf;
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
@@ -854,6 +928,44 @@ export declare class MessagesService implements DomainService {
      */
     private alternateFormsOf;
     private buildReceiptNode;
+    /**
+     * Awaited store access (HB-676 addendum 28): a host store may
+     * answer asynchronously, and every site must see the settled
+     * result — an unawaited commit rejection used to leave dedup,
+     * receipt and announce running as if the message had
+     * committed, and an unawaited read answered a truthy Promise
+     * that read as "already committed". A settled value that is
+     * not a record object is no record.
+     */
+    private storeGet;
+    /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
+    private storeGetInbound;
+    /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
+    private storeUpsert;
+    /**
+     * Whether a stored record's author is this stanza's sender, in
+     * any linked address form (HB-627 addendum 5): the durable
+     * committed-check keyed only chat+id, so a group participant's
+     * message was swallowed — and receipted — over ANOTHER
+     * participant's record under the same id. A record by anyone
+     * else is not evidence this stanza committed. The comparison
+     * walks every form of both spellings, device suffixes
+     * included, exactly like dedupKeysFor.
+     */
+    private storedSenderMatches;
+    /**
+     * The username fields one stanza carries for its message key
+     * (HB-1013): a 1:1 peer stanza names the sender in the
+     * `username` attribute; an own-device echo names the
+     * RECIPIENT peer in `peer_recipient_username` (the `username`
+     * attribute there would be our own and is never mapped); a
+     * group/broadcast/channel stanza names its author in
+     * `participant_username`. Values are sanitised at the
+     * boundary — a non-string, blank, whitespace-bearing or
+     * overlong attribute maps to nothing rather than rejecting
+     * the message over a display field.
+     */
+    private stanzaUsernames;
     /**
      * Every dedup key form of one incoming message (Bagian 5 +
      * MS-002): the canonical sender form, the raw form the stanza
@@ -1337,9 +1449,13 @@ export declare class MessagesService implements DomainService {
     /**
      * Send read receipts for messages present in the store. Ids with no
      * committed message are skipped; the return value is the number of
-     * receipts actually sent, so the skip stays observable.
+     * receipts actually sent, so the skip stays observable. With an
+     * asynchronous store (HB-676 addendum 28) the count settles
+     * asynchronously and a Promise of it is returned instead — an
+     * unawaited read used to fabricate a receipt for a message that
+     * was never shown to exist.
      */
-    readMessages(chatId: string, ids: string[]): number;
+    readMessages(chatId: string, ids: string[]): number | Promise<number>;
     private recordDeadLetter;
     /**
      * Per-chat mutex with a bounded wait AND a bounded hold (Bagian 6).

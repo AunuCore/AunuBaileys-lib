@@ -112,7 +112,8 @@ const createDestinationKeys = () => ({
     sessionAddresses: new Set(),
     senderKeyStates: new Set(),
     lidPns: new Set(),
-    lidLids: new Set()
+    lidLids: new Set(),
+    appStateKeyIds: new Set()
 });
 /**
  * Normalise one legacy peer-identity identifier to the provider
@@ -327,15 +328,16 @@ const convertCreds = async (dir, report) => {
         const signature = checkedKeyBytes(signedRaw['signature'], 64, 'signedPreKey.signature');
         const keyIdRaw = signedRaw['keyId'];
         const keyId = typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw >= 0 ? keyIdRaw : 1;
-        if (typeof keyIdRaw === 'number' && Number.isInteger(keyIdRaw) && keyIdRaw > MAX_PRE_KEY_ID) {
-            // HB-923: an in-range-shaped but out-of-provider-range
-            // id passed this gate verbatim and was stored, after
-            // which EVERY provider load rejected the record
-            // (signal/corrupt-signed-pre-key) — bundle upload and
-            // reseed wedged permanently, with no in-tree removal
-            // surface. Reject it here like the pre-key file path
-            // does; the provider mints a fresh signed pre-key.
-            report.add('creds/signed-pre-key', 'rejected', `signed pre-key id is outside the provider key id range (0-${MAX_PRE_KEY_ID})`);
+        if (typeof keyIdRaw !== 'number' || !Number.isInteger(keyIdRaw) || keyIdRaw < 0 || keyIdRaw > MAX_PRE_KEY_ID) {
+            // HB-923 / HB-923 add. 1: an out-of-provider-range id stored
+            // verbatim wedged every provider load, and a missing or
+            // malformed keyId (string,
+            // negative, fraction, null) used to be silently
+            // fabricated as 1 and reported moved, publishing the
+            // material under an id the legacy life never issued.
+            // Reject it like the out-of-range case below; the
+            // provider mints a fresh signed pre-key.
+            report.add('creds/signed-pre-key', 'rejected', 'signed pre-key id is missing or is not an integer inside the provider key id range');
         }
         else if (!pair || !signature) {
             report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey does not carry a usable key pair and 64-byte signature');
@@ -656,10 +658,16 @@ const senderKeyStateFromRecord = (value) => {
             }
             const entryIteration = entry['iteration'];
             const messageKey = checkedKeyBytes(entry['seed'], 32, 'senderMessageKey.seed');
+            // A skipped key at or ahead of the chain iteration is
+            // not a state the provider can load (its guard refuses
+            // it as a replay hole): production only buffers skipped
+            // keys BEHIND the chain position. Drop such entries
+            // here, like the out-of-range ones, instead of reporting
+            // a moved state that wedges on every load.
             if (typeof entryIteration === 'number' &&
                 Number.isInteger(entryIteration) &&
                 entryIteration >= 0 &&
-                entryIteration <= MAX_PROVIDER_CHAIN_ITERATION &&
+                entryIteration < iterationRaw &&
                 messageKey) {
                 state.skippedMessageKeys.push({ iteration: entryIteration, messageKey });
             }
@@ -750,7 +758,7 @@ const appStateKeyIdBytes = (stem) => {
     const bytes = Buffer.from(padded, 'base64');
     return bytes.length > 0 ? bytes : undefined;
 };
-const convertAppStateKeyFile = async (dir, name, keyId, result, report) => {
+const convertAppStateKeyFile = async (dir, name, keyId, result, report, seen) => {
     if (result.appStateSyncKeys.length >= MAX_APP_STATE_KEYS) {
         report.add(`app-state-sync-key/${keyId}`, 'rejected', 'app-state sync key budget is exhausted', name);
         return;
@@ -770,7 +778,18 @@ const convertAppStateKeyFile = async (dir, name, keyId, result, report) => {
     // bytes (HB-663), never the filename stem: the stem carries the
     // predecessor's filename escaping, which is not valid base64 for
     // any key id whose encoding contains a `/`.
-    result.appStateSyncKeys.push({ keyId: Buffer.from(keyIdBytes).toString('base64'), keyIdBytes, keyData });
+    const canonicalKeyId = Buffer.from(keyIdBytes).toString('base64');
+    // HB-991: two filename spellings can decode to the same key id
+    // (padded vs unpadded stem); dedup on the canonical id like
+    // every other collection, first entry wins, instead of
+    // carrying two entries whose later application would silently
+    // overwrite the first key.
+    if (seen.appStateKeyIds.has(canonicalKeyId)) {
+        report.add(`app-state-sync-key/${keyId}`, 'rejected', 'another app-state sync key file already produced this key id; the first key is kept and this file does not overwrite it', name);
+        return;
+    }
+    seen.appStateKeyIds.add(canonicalKeyId);
+    result.appStateSyncKeys.push({ keyId: canonicalKeyId, keyIdBytes, keyData });
     report.add(`app-state-sync-key/${keyId}`, 'moved', 'app-state sync key carried over as conversion data (the v3 store contract has no slot for it yet; the host keeps it or feeds an app-state keys provider)', name);
 };
 const convertAppStateVersionFile = async (dir, name, collection, result, report) => {
@@ -903,7 +922,7 @@ const convertLegacyAuthState = async (sourceDir) => {
             await convertSenderKeyFile(sourceDir, name, stem.slice('sender-key-'.length), credsOutcome.meUser, result, report, seen);
         }
         else if (stem.startsWith('app-state-sync-key-')) {
-            await convertAppStateKeyFile(sourceDir, name, stem.slice('app-state-sync-key-'.length), result, report);
+            await convertAppStateKeyFile(sourceDir, name, stem.slice('app-state-sync-key-'.length), result, report, seen);
         }
         else if (stem.startsWith('app-state-sync-version-')) {
             await convertAppStateVersionFile(sourceDir, name, stem.slice('app-state-sync-version-'.length), result, report);
@@ -929,65 +948,258 @@ exports.convertLegacyAuthState = convertLegacyAuthState;
  * for the host (see the note on MigrationResult).
  */
 const applyMigration = async (result, targets) => {
-    if (!result || typeof result !== 'object' || !targets || typeof targets !== 'object' || !targets.credsStore || !targets.signalStore) {
-        throw migrationError('bad-targets', 'applyMigration needs a conversion result plus credsStore and signalStore targets');
+    // HB-975 add. 2 + HB-1004 add. 27: snapshot the targets and
+    // their methods exactly once, validate the locals, and call
+    // only the bound snapshots. Guarding truthiness and re-reading
+    // targets.credsStore/signalStore/identityMap (or their methods)
+    // at each use let a malformed or changing-getter target throw
+    // a raw TypeError after partial writes had landed.
+    const credsStoreRaw = targets && typeof targets === 'object' ? targets.credsStore : undefined;
+    const signalStoreRaw = targets && typeof targets === 'object' ? targets.signalStore : undefined;
+    const identityMapRaw = targets && typeof targets === 'object' ? targets.identityMap : undefined;
+    const badTargets = () => {
+        throw migrationError('bad-targets', 'applyMigration needs a conversion result plus credsStore and signalStore targets with their save methods');
+    };
+    if (!result || typeof result !== 'object' || !credsStoreRaw || typeof credsStoreRaw !== 'object' || !signalStoreRaw || typeof signalStoreRaw !== 'object') {
+        badTargets();
     }
-    // HB-975: the result is a public input — a hand-built or foreign
-    // (plain-JS host) result is not guaranteed to carry the shape
-    // the converter produces, and this function used to dereference
-    // it unchecked (creds.identityKey.publicKey, signedPreKey
-    // .keyPair, iteration over the collections) AFTER the first
-    // writes had already landed, surfacing a raw TypeError with
-    // partial state applied. Validate the whole shape up front, so
-    // a malformed result fails with a structured migration error
-    // before anything is written.
-    const credsShape = result.creds;
-    const isKeyPairShape = (value) => isRecord(value) &&
-        value['publicKey'] instanceof Uint8Array &&
-        value['publicKey'].length === 32 &&
-        value['privateKey'] instanceof Uint8Array &&
-        value['privateKey'].length === 32;
-    if (!isRecord(credsShape) ||
-        !isKeyPairShape(credsShape['identityKey']) ||
-        !isKeyPairShape(credsShape['noiseKey']) ||
-        typeof credsShape['registrationId'] !== 'number' ||
-        !Number.isInteger(credsShape['registrationId']) ||
-        credsShape['registrationId'] < 0) {
-        throw migrationError('bad-result', 'applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
+    const credsStore = credsStoreRaw;
+    const signalStore = signalStoreRaw;
+    const saveCreds = credsStore.save;
+    const saveIdentity = signalStore.saveIdentity;
+    const saveRegistrationId = signalStore.saveRegistrationId;
+    const savePreKey = signalStore.savePreKey;
+    const saveSignedPreKey = signalStore.saveSignedPreKey;
+    const saveSession = signalStore.saveSession;
+    const savePeerIdentity = signalStore.savePeerIdentity;
+    const saveSenderKeyState = signalStore.saveSenderKeyState;
+    const savePreKeyHighWater = signalStore.savePreKeyHighWater;
+    const linkIdentity = identityMapRaw && typeof identityMapRaw === 'object' ? identityMapRaw.link : undefined;
+    if (typeof saveCreds !== 'function' ||
+        typeof saveIdentity !== 'function' ||
+        typeof saveRegistrationId !== 'function' ||
+        typeof savePreKey !== 'function' ||
+        typeof saveSignedPreKey !== 'function' ||
+        typeof saveSession !== 'function' ||
+        typeof savePeerIdentity !== 'function' ||
+        typeof saveSenderKeyState !== 'function' ||
+        (savePreKeyHighWater !== undefined && typeof savePreKeyHighWater !== 'function') ||
+        (identityMapRaw !== undefined && typeof linkIdentity !== 'function')) {
+        badTargets();
     }
-    for (const field of ['preKeys', 'sessions', 'peerIdentities', 'senderKeys', 'lidMappings']) {
-        if (!Array.isArray(result[field])) {
-            throw migrationError('bad-result', `applyMigration needs result.${field} to be an array`, { field });
+    // HB-975 + add. 1, HB-1004 add. 2/9/18, HB-1004 add. 32,
+    // HB-1004 add. 39: the result is a
+    // public input — a hand-built or getter-bearing result is not
+    // guaranteed to carry the shape the converter produces. Read
+    // every field exactly once, validate and deep-snapshot the
+    // locals (collections, entries, key bytes) up front, and apply
+    // only the snapshots, so a malformed result fails with a
+    // structured migration error before anything is written and a
+    // caller mutating the result mid-apply cannot change what
+    // lands or what the summary reports.
+    const credsRaw = result.creds;
+    const preKeysRaw = result.preKeys;
+    const signedPreKeyRaw = result.signedPreKey;
+    const sessionsRaw = result.sessions;
+    const peerIdentitiesRaw = result.peerIdentities;
+    const senderKeysRaw = result.senderKeys;
+    const lidMappingsRaw = result.lidMappings;
+    const appStateSyncKeysRaw = result.appStateSyncKeys;
+    const appStateSyncVersionsRaw = result.appStateSyncVersions;
+    const nextPreKeyIdRaw = result.nextPreKeyId;
+    const badResult = (message, field) => {
+        throw migrationError('bad-result', message, field === undefined ? undefined : { field });
+    };
+    const isKeyPairShape = (value) => {
+        if (!isRecord(value)) {
+            return false;
         }
+        const publicKey = value['publicKey'];
+        const privateKey = value['privateKey'];
+        return (publicKey instanceof Uint8Array &&
+            publicKey.length === 32 &&
+            privateKey instanceof Uint8Array &&
+            privateKey.length === 32);
+    };
+    if (!isRecord(credsRaw) ||
+        !isKeyPairShape(credsRaw['identityKey']) ||
+        !isKeyPairShape(credsRaw['noiseKey']) ||
+        typeof credsRaw['registrationId'] !== 'number' ||
+        !Number.isInteger(credsRaw['registrationId']) ||
+        credsRaw['registrationId'] < 0) {
+        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
-    if (result.appStateSyncKeys !== undefined && !Array.isArray(result.appStateSyncKeys)) {
-        throw migrationError('bad-result', 'applyMigration needs result.appStateSyncKeys to be an array when present', { field: 'appStateSyncKeys' });
-    }
-    if (result.appStateSyncVersions !== undefined && !Array.isArray(result.appStateSyncVersions)) {
-        throw migrationError('bad-result', 'applyMigration needs result.appStateSyncVersions to be an array when present', { field: 'appStateSyncVersions' });
-    }
-    if (result.signedPreKey !== undefined) {
-        const spkShape = result.signedPreKey;
-        if (!isRecord(spkShape) ||
-            !isRecord(spkShape['keyPair']) ||
-            !(spkShape['keyPair']['publicKey'] instanceof Uint8Array) ||
-            (spkShape['keyPair']['publicKey'].length !== 32 && spkShape['keyPair']['publicKey'].length !== 33) ||
-            !(spkShape['keyPair']['privateKey'] instanceof Uint8Array) ||
-            typeof spkShape['keyId'] !== 'number' ||
-            !Number.isInteger(spkShape['keyId']) ||
-            spkShape['keyId'] < 0 ||
-            !(spkShape['signature'] instanceof Uint8Array)) {
-            throw migrationError('bad-result', 'applyMigration needs result.signedPreKey to carry a keyPair, a non-negative integer keyId and a signature when present');
+    const creds = (() => {
+        try {
+            return (0, creds_js_1.snapshotCredentials)(credsRaw);
         }
+        catch {
+            return badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
+        }
+    })();
+    // The snapshot is the value that will be saved and seeded from;
+    // re-check its shape so a getter that changed between the
+    // validation read and the snapshot read cannot slip a short
+    // key or a bad registrationId into the stores.
+    if (creds.identityKey.publicKey.length !== 32 ||
+        creds.identityKey.privateKey.length !== 32 ||
+        creds.noiseKey.publicKey.length !== 32 ||
+        creds.noiseKey.privateKey.length !== 32 ||
+        !Number.isInteger(creds.registrationId) ||
+        creds.registrationId < 0) {
+        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
-    if (result.nextPreKeyId !== undefined &&
-        (typeof result.nextPreKeyId !== 'number' || !Number.isInteger(result.nextPreKeyId) || result.nextPreKeyId < 1 || result.nextPreKeyId > 0x7fffffff)) {
-        throw migrationError('bad-result', 'applyMigration needs result.nextPreKeyId to be an integer inside the pre-key id space when present', {
-            field: 'nextPreKeyId'
+    const collectionOf = (value, field) => {
+        if (!Array.isArray(value)) {
+            badResult(`applyMigration needs result.${field} to be an array`, field);
+        }
+        return [...value];
+    };
+    const preKeyEntries = collectionOf(preKeysRaw, 'preKeys');
+    const sessionEntries = collectionOf(sessionsRaw, 'sessions');
+    const peerIdentityEntries = collectionOf(peerIdentitiesRaw, 'peerIdentities');
+    const senderKeyEntries = collectionOf(senderKeysRaw, 'senderKeys');
+    const lidMappingEntries = collectionOf(lidMappingsRaw, 'lidMappings');
+    if (appStateSyncKeysRaw !== undefined && !Array.isArray(appStateSyncKeysRaw)) {
+        badResult('applyMigration needs result.appStateSyncKeys to be an array when present', 'appStateSyncKeys');
+    }
+    if (appStateSyncVersionsRaw !== undefined && !Array.isArray(appStateSyncVersionsRaw)) {
+        badResult('applyMigration needs result.appStateSyncVersions to be an array when present', 'appStateSyncVersions');
+    }
+    const isIdInRange = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_PRE_KEY_ID;
+    const copyBytes = (value) => value instanceof Uint8Array && value.length > 0 ? new Uint8Array(value) : undefined;
+    const snapshotPair = (value) => {
+        if (!isRecord(value)) {
+            return undefined;
+        }
+        const publicKey = copyBytes(value['publicKey']);
+        const privateKey = copyBytes(value['privateKey']);
+        return publicKey && privateKey ? { publicKey, privateKey } : undefined;
+    };
+    // HB-975 add. 1: validate and snapshot every collection entry,
+    // not just the containers — a null or malformed entry used to
+    // deref into a raw TypeError after creds/identity had landed.
+    const preKeys = [];
+    for (const entry of preKeyEntries) {
+        const keyId = isRecord(entry) ? entry['keyId'] : undefined;
+        const keyPair = isRecord(entry) ? snapshotPair(entry['keyPair']) : undefined;
+        if (!isIdInRange(keyId) ||
+            !keyPair ||
+            (keyPair.publicKey.length !== 32 && keyPair.publicKey.length !== 33) ||
+            keyPair.privateKey.length !== 32) {
+            badResult('applyMigration needs every result.preKeys entry to carry an in-range keyId and a key pair', 'preKeys');
+        }
+        preKeys.push({ keyId: keyId, keyPair: keyPair });
+    }
+    let signedPreKey;
+    if (signedPreKeyRaw !== undefined) {
+        const keyId = isRecord(signedPreKeyRaw) ? signedPreKeyRaw['keyId'] : undefined;
+        const keyPair = isRecord(signedPreKeyRaw) ? snapshotPair(signedPreKeyRaw['keyPair']) : undefined;
+        const signature = isRecord(signedPreKeyRaw) ? copyBytes(signedPreKeyRaw['signature']) : undefined;
+        // HB-975 add. 1: match the provider's stored-record rules
+        // (private 32, signature 64, keyId inside the provider
+        // range) so a poisoned record is refused here instead of
+        // wedging every later provider load.
+        if (!isIdInRange(keyId) ||
+            !keyPair ||
+            (keyPair.publicKey.length !== 32 && keyPair.publicKey.length !== 33) ||
+            keyPair.privateKey.length !== 32 ||
+            !signature ||
+            signature.length !== 64) {
+            badResult('applyMigration needs result.signedPreKey to carry a keyPair, an in-range integer keyId and a 64-byte signature when present', 'signedPreKey');
+        }
+        signedPreKey = {
+            keyId: keyId,
+            keyPair: keyPair,
+            signature: signature
+        };
+    }
+    const sessions = [];
+    for (const entry of sessionEntries) {
+        const address = isRecord(entry) ? entry['address'] : undefined;
+        const serialized = isRecord(entry) ? entry['serialized'] : undefined;
+        if (typeof address !== 'string' || address.length === 0 || typeof serialized !== 'string' || serialized.length === 0) {
+            badResult('applyMigration needs every result.sessions entry to carry a non-empty address and serialized string', 'sessions');
+        }
+        sessions.push({ address: address, serialized: serialized });
+    }
+    const peerIdentities = [];
+    for (const entry of peerIdentityEntries) {
+        const identifier = isRecord(entry) ? entry['identifier'] : undefined;
+        const identityKey = isRecord(entry) ? copyBytes(entry['identityKey']) : undefined;
+        if (typeof identifier !== 'string' || identifier.length === 0 || !identityKey) {
+            badResult('applyMigration needs every result.peerIdentities entry to carry a non-empty identifier and identity key bytes', 'peerIdentities');
+        }
+        peerIdentities.push({ identifier: identifier, identityKey: identityKey });
+    }
+    const senderKeys = [];
+    for (const entry of senderKeyEntries) {
+        const stateKey = isRecord(entry) ? entry['stateKey'] : undefined;
+        const stateRaw = isRecord(entry) ? entry['state'] : undefined;
+        if (typeof stateKey !== 'string' || stateKey.length === 0 || !isRecord(stateRaw)) {
+            badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys');
+        }
+        const state = stateRaw;
+        const stateKeyId = state['keyId'];
+        const iteration = state['iteration'];
+        const chainKey = copyBytes(state['chainKey']);
+        const signingPublicKey = copyBytes(state['signingPublicKey']);
+        const signingPrivateKeyRaw = state['signingPrivateKey'];
+        const distributionMessageRaw = state['distributionMessage'];
+        const skippedRaw = state['skippedMessageKeys'];
+        if (typeof stateKeyId !== 'number' ||
+            !Number.isSafeInteger(stateKeyId) ||
+            stateKeyId < 0 ||
+            typeof iteration !== 'number' ||
+            !Number.isSafeInteger(iteration) ||
+            iteration < 0 ||
+            !chainKey ||
+            !signingPublicKey ||
+            !Array.isArray(skippedRaw)) {
+            badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys');
+        }
+        const skippedMessageKeys = [];
+        for (const skipped of [...skippedRaw]) {
+            const skippedIteration = isRecord(skipped) ? skipped['iteration'] : undefined;
+            const messageKey = isRecord(skipped) ? copyBytes(skipped['messageKey']) : undefined;
+            if (typeof skippedIteration !== 'number' || !Number.isSafeInteger(skippedIteration) || skippedIteration < 0 || !messageKey) {
+                badResult('applyMigration needs every skipped message key to carry an iteration and message key bytes', 'senderKeys');
+            }
+            skippedMessageKeys.push({ iteration: skippedIteration, messageKey: messageKey });
+        }
+        const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw);
+        const distributionMessage = distributionMessageRaw === undefined ? undefined : copyBytes(distributionMessageRaw);
+        if ((signingPrivateKeyRaw !== undefined && !signingPrivateKey) || (distributionMessageRaw !== undefined && !distributionMessage)) {
+            badResult('applyMigration needs sender-key signingPrivateKey/distributionMessage to be byte arrays when present', 'senderKeys');
+        }
+        senderKeys.push({
+            stateKey: stateKey,
+            state: {
+                keyId: stateKeyId,
+                iteration: iteration,
+                chainKey: chainKey,
+                signingPublicKey: signingPublicKey,
+                skippedMessageKeys,
+                ...(signingPrivateKey ? { signingPrivateKey } : {}),
+                ...(distributionMessage ? { distributionMessage } : {})
+            }
         });
     }
-    await targets.credsStore.save(result.creds);
-    const store = targets.signalStore;
+    const lidMappings = [];
+    for (const entry of lidMappingEntries) {
+        const pnJid = isRecord(entry) ? entry['pnJid'] : undefined;
+        const lidJid = isRecord(entry) ? entry['lidJid'] : undefined;
+        if (typeof pnJid !== 'string' || pnJid.length === 0 || typeof lidJid !== 'string' || lidJid.length === 0) {
+            badResult('applyMigration needs every result.lidMappings entry to carry non-empty pnJid and lidJid strings', 'lidMappings');
+        }
+        lidMappings.push({ pnJid: pnJid, lidJid: lidJid });
+    }
+    if (nextPreKeyIdRaw !== undefined &&
+        (typeof nextPreKeyIdRaw !== 'number' || !Number.isInteger(nextPreKeyIdRaw) || nextPreKeyIdRaw < 1 || nextPreKeyIdRaw > MAX_PRE_KEY_ID)) {
+        badResult('applyMigration needs result.nextPreKeyId to be an integer inside the pre-key id space when present', 'nextPreKeyId');
+    }
+    const nextPreKeyId = nextPreKeyIdRaw;
+    await saveCreds.call(credsStore, creds);
     // Representation translation at this boundary: credentials hold the
     // identity public key as 32 raw bytes (the creds normalization
     // contract), while the signal store holds the 33-byte prefixed form
@@ -996,25 +1208,41 @@ const applyMigration = async (result, targets) => {
     // identity is indistinguishable from a native one.
     const identityPublicKey = new Uint8Array(33);
     identityPublicKey[0] = 0x05;
-    identityPublicKey.set(result.creds.identityKey.publicKey, 1);
-    await store.saveIdentity({
+    identityPublicKey.set(creds.identityKey.publicKey, 1);
+    await saveIdentity.call(signalStore, {
         publicKey: identityPublicKey,
-        privateKey: new Uint8Array(result.creds.identityKey.privateKey)
+        privateKey: new Uint8Array(creds.identityKey.privateKey)
     });
-    await store.saveRegistrationId(result.creds.registrationId);
+    await saveRegistrationId.call(signalStore, creds.registrationId);
     // The summary counts distinct destination keys actually applied:
     // a result carrying two records for one key (only possible for a
     // hand-built result — the converter rejects collisions) applies
     // the first and does not count the phantom duplicate.
     const appliedPreKeyIds = new Set();
-    let preKeys = 0;
-    for (const record of result.preKeys) {
+    let preKeyCount = 0;
+    for (const record of preKeys) {
         if (appliedPreKeyIds.has(record.keyId)) {
             continue;
         }
         appliedPreKeyIds.add(record.keyId);
-        await store.savePreKey(record);
-        preKeys += 1;
+        // HB-608 addendum 1: the same representation translation
+        // the identity and signed pre-key get below. The converter
+        // carries one-time pre-key public keys as 32 raw bytes;
+        // stored verbatim, every pkmsg naming a migrated id failed
+        // deterministically as corrupt-pre-key. Prefix a 32-byte
+        // key; an already-prefixed record crosses unchanged.
+        let publicKey = record.keyPair.publicKey;
+        if (publicKey.length === 32) {
+            const prefixed = new Uint8Array(33);
+            prefixed[0] = 0x05;
+            prefixed.set(publicKey, 1);
+            publicKey = prefixed;
+        }
+        await savePreKey.call(signalStore, {
+            keyId: record.keyId,
+            keyPair: { publicKey, privateKey: record.keyPair.privateKey }
+        });
+        preKeyCount += 1;
     }
     // Seed the one-time pre-key high-water mark (O-1490-A): the
     // provider re-seeds its in-memory mark from the stored ids plus
@@ -1033,7 +1261,7 @@ const applyMigration = async (result, targets) => {
     // provider's bootstrap re-minted ids 1..30 the legacy life had
     // already published; ids in the gap above the highest stored
     // id were re-minted the same way.
-    const counterFloor = result.nextPreKeyId !== undefined ? result.nextPreKeyId - 1 : 0;
+    const counterFloor = nextPreKeyId !== undefined ? nextPreKeyId - 1 : 0;
     let maxMigratedId = 0;
     for (const id of appliedPreKeyIds) {
         if (id > maxMigratedId) {
@@ -1041,10 +1269,10 @@ const applyMigration = async (result, targets) => {
         }
     }
     const highWaterSeed = Math.max(maxMigratedId, counterFloor);
-    if (highWaterSeed > 0 && typeof store.savePreKeyHighWater === 'function') {
-        await store.savePreKeyHighWater(highWaterSeed);
+    if (highWaterSeed > 0 && savePreKeyHighWater !== undefined) {
+        await savePreKeyHighWater.call(signalStore, highWaterSeed);
     }
-    if (result.signedPreKey) {
+    if (signedPreKey) {
         // Same representation translation as the identity key above
         // (HB-608): the converter carries the signed pre-key public
         // key as 32 raw bytes, while the provider requires the
@@ -1053,71 +1281,70 @@ const applyMigration = async (result, targets) => {
         // bundle upload and rotation for migrated clients. Prefix a
         // 32-byte key here; a record that already carries the
         // prefixed form crosses unchanged.
-        const spk = result.signedPreKey;
-        let publicKey = spk.keyPair.publicKey;
+        let publicKey = signedPreKey.keyPair.publicKey;
         if (publicKey.length === 32) {
             const prefixed = new Uint8Array(33);
             prefixed[0] = 0x05;
             prefixed.set(publicKey, 1);
             publicKey = prefixed;
         }
-        await store.saveSignedPreKey({
-            keyId: spk.keyId,
-            keyPair: { publicKey, privateKey: spk.keyPair.privateKey },
-            signature: spk.signature
+        await saveSignedPreKey.call(signalStore, {
+            keyId: signedPreKey.keyId,
+            keyPair: { publicKey, privateKey: signedPreKey.keyPair.privateKey },
+            signature: signedPreKey.signature
         });
     }
     const appliedSessionAddresses = new Set();
-    let sessions = 0;
-    for (const session of result.sessions) {
+    let sessionCount = 0;
+    for (const session of sessions) {
         if (appliedSessionAddresses.has(session.address)) {
             continue;
         }
         appliedSessionAddresses.add(session.address);
-        await store.saveSession(session.address, session.serialized);
-        sessions += 1;
+        await saveSession.call(signalStore, session.address, session.serialized);
+        sessionCount += 1;
     }
     const appliedPeerIdentifiers = new Set();
-    let peerIdentities = 0;
-    for (const identity of result.peerIdentities) {
+    let peerIdentityCount = 0;
+    for (const identity of peerIdentities) {
         if (appliedPeerIdentifiers.has(identity.identifier)) {
             continue;
         }
         appliedPeerIdentifiers.add(identity.identifier);
-        await store.savePeerIdentity(identity.identifier, identity.identityKey);
-        peerIdentities += 1;
+        await savePeerIdentity.call(signalStore, identity.identifier, identity.identityKey);
+        peerIdentityCount += 1;
     }
     const appliedSenderKeyStates = new Set();
-    let senderKeys = 0;
-    for (const senderKey of result.senderKeys) {
+    let senderKeyCount = 0;
+    for (const senderKey of senderKeys) {
         if (appliedSenderKeyStates.has(senderKey.stateKey)) {
             continue;
         }
         appliedSenderKeyStates.add(senderKey.stateKey);
-        await store.saveSenderKeyState(senderKey.stateKey, senderKey.state);
-        senderKeys += 1;
+        await saveSenderKeyState.call(signalStore, senderKey.stateKey, senderKey.state);
+        senderKeyCount += 1;
     }
-    let lidMappings = 0;
-    if (targets.identityMap) {
+    let lidMappingCount = 0;
+    if (identityMapRaw !== undefined && linkIdentity !== undefined) {
         const appliedLidPns = new Set();
         const appliedLidLids = new Set();
-        for (const mapping of result.lidMappings) {
+        for (const mapping of lidMappings) {
             if (appliedLidPns.has(mapping.pnJid) || appliedLidLids.has(mapping.lidJid)) {
                 continue;
             }
             appliedLidPns.add(mapping.pnJid);
             appliedLidLids.add(mapping.lidJid);
-            targets.identityMap.link(mapping.pnJid, mapping.lidJid);
-            lidMappings += 1;
+            linkIdentity.call(identityMapRaw, mapping.pnJid, mapping.lidJid);
+            lidMappingCount += 1;
         }
     }
     return {
-        preKeys,
-        signedPreKey: result.signedPreKey !== undefined,
-        sessions,
-        peerIdentities,
-        senderKeys,
-        lidMappings
+        preKeys: preKeyCount,
+        signedPreKey: signedPreKey !== undefined,
+        sessions: sessionCount,
+        peerIdentities: peerIdentityCount,
+        senderKeys: senderKeyCount,
+        lidMappings: lidMappingCount
     };
 };
 exports.applyMigration = applyMigration;

@@ -65,6 +65,13 @@ export interface ParticipantOutcome {
     status: string;
 }
 export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
+/**
+ * HB-794: callers never receive the cached object itself — a host that
+ * mutates a returned metadata would otherwise poison the cache for
+ * every later fetch. GroupMetadata is a flat record plus a flat
+ * participant list, so a two-level copy is a complete copy.
+ */
+export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export declare const parseGroupNode: (group: BinaryNode | undefined) => GroupMetadata;
 export interface GroupsServiceOptions {
@@ -157,6 +164,12 @@ export declare class GroupsService implements DomainService {
      */
     private mergeGroupUpdate;
     private groupQuery;
+    /**
+     * HB-849 add. 3: queries addressed to the group server itself
+     * (create / leave / invite) bypass normalizeGroupId, which now
+     * refuses the bare server address as a caller-supplied group id.
+     */
+    private groupServerQuery;
     getGroupMetadata(jid: string, options?: {
         fresh?: boolean;
     }): Promise<GroupMetadata>;

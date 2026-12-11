@@ -209,14 +209,25 @@ const validateDeferredPrimitive = (kind, record, what) => {
  */
 const compileRichMessage = (primitives) => {
     const raw = primitives;
-    if (!Array.isArray(raw) || raw.length === 0 || raw.length > exports.MAX_RICH_PRIMITIVES) {
+    if (!Array.isArray(raw) || raw.length === 0) {
         fail('rich-invalid-primitives', `a rich message needs 1..${exports.MAX_RICH_PRIMITIVES} primitives`, {
             count: Array.isArray(raw) ? raw.length : -1
         });
     }
+    // HB-1004 addendum 34: snapshot the elements once (bounded
+    // by the cap) — a Proxy length answered the cap check with 1
+    // and the index loop with 100.
+    const list = [];
+    for (const entry of raw) {
+        list.push(entry);
+        if (list.length > exports.MAX_RICH_PRIMITIVES) {
+            fail('rich-invalid-primitives', `a rich message needs 1..${exports.MAX_RICH_PRIMITIVES} primitives`, {
+                count: list.length
+            });
+        }
+    }
     const texts = [];
     const deferred = [];
-    const list = raw;
     for (let index = 0; index < list.length; index += 1) {
         const what = `primitives[${index}]`;
         const record = reqRecord(list[index], what);
@@ -226,13 +237,15 @@ const compileRichMessage = (primitives) => {
         }
         if (kind === 'text') {
             const text = reqText(record['text'], `${what}.text`);
-            validateCitations(record['citations'], text.length, `${what}.citations`);
-            validateEntities(record['entities'], text.length, `${what}.entities`);
+            const citations = record['citations'];
+            const entities = record['entities'];
+            validateCitations(citations, text.length, `${what}.citations`);
+            validateEntities(entities, text.length, `${what}.entities`);
             texts.push(text);
-            if (Array.isArray(record['citations']) && record['citations'].length > 0) {
+            if (Array.isArray(citations) && citations.length > 0) {
                 deferred.push({ index, kind: 'citation', reason: DEFERRED_REASON });
             }
-            if (Array.isArray(record['entities']) && record['entities'].length > 0) {
+            if (Array.isArray(entities) && entities.length > 0) {
                 deferred.push({ index, kind: 'inlineEntity', reason: DEFERRED_REASON });
             }
             continue;

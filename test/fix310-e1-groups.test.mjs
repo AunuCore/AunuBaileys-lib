@@ -580,7 +580,7 @@ const viewOnceImage = (overrides = {}, envelope = {}) => ({
 	...envelope,
 	content: {
 		image: {
-			url: 'https://media.example/vo1',
+			url: 'https://mmg.whatsapp.net/vo1',
 			mimetype: 'image/jpeg',
 			fileSha256: new Uint8Array(32),
 			mediaKey: new Uint8Array(32).fill(7),
@@ -626,7 +626,7 @@ const rawWithShortKey = (keyLength) => {
 	const good = buildMessageProto(
 		{
 			image: {
-				url: 'https://media.example/raw1',
+				url: 'https://mmg.whatsapp.net/raw1',
 				mimetype: 'image/jpeg',
 				fileSha256: new Uint8Array(32).fill(3),
 				mediaKey: new Uint8Array(32).fill(9)
@@ -676,7 +676,7 @@ test('HB-853 add. 3 control (T7c): a good raw copy downloads as before', async (
 	const goodRaw = buildMessageProto(
 		{
 			image: {
-				url: 'https://media.example/raw1',
+				url: 'https://mmg.whatsapp.net/raw1',
 				mimetype: 'image/jpeg',
 				fileSha256: new Uint8Array(32).fill(3),
 				mediaKey: new Uint8Array(32).fill(9)

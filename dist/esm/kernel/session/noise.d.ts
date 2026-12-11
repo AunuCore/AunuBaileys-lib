@@ -1,14 +1,27 @@
 import { SessionError } from '../errors.js';
 import { type KeyPairBytes } from './crypto.js';
 import { type CertChain, type ClientPayloadData } from './proto.js';
-/** Stream header prepended to the first frame: 'WA', protocol 6, dictionary 3. Wire fact. */
+/**
+ * Defensive copy of the stream header (HB-988): a typed array cannot
+ * be frozen, so the export is a copy and every internal path reads
+ * the private bytes — mutating the export cannot poison the intro
+ * or the handshake prologue of any session in the process.
+ */
 export declare const STREAM_HEADER: Uint8Array;
-/** Pinned certificate root the server chain must anchor to. Wire fact — see spec/protocol-strings-audit.md. */
-export declare const PINNED_CERT_ROOT: {
-    readonly serial: 0;
-    readonly issuer: "WhatsAppLongTerm1";
-    readonly publicKey: Buffer<ArrayBuffer>;
-};
+/** Fresh copy of the private stream-header bytes, for internal callers (HB-988). */
+export declare const copyStreamHeader: () => Uint8Array;
+/**
+ * The pinned root as hosts may inspect it (HB-988): the object is
+ * frozen and its key bytes are a defensive copy — the verification
+ * path reads the private key above, so writing through this export
+ * cannot re-anchor certificate verification for the process. A host
+ * that wants another root uses the explicit per-client override.
+ */
+export declare const PINNED_CERT_ROOT: Readonly<{
+    serial: 0;
+    issuer: "WhatsAppLongTerm1";
+    publicKey: Buffer<ArrayBuffer>;
+}>;
 /** Largest frame payload accepted on the receive path. */
 export declare const MAX_FRAME_SIZE: number;
 /**
@@ -69,6 +82,7 @@ export declare class FrameReassembler {
     /** Whether the partial-frame deadline timer is currently armed (lifecycle assertions in tests). */
     get partialTimeoutPending(): boolean;
     reset(): void;
+    private clearBuffer;
     /** Release the deadline timer this instance owns. Idempotent; no timer may outlive it. */
     dispose(): void;
     /**
@@ -96,10 +110,10 @@ export declare class FrameReassembler {
 }
 /** Post-handshake frame cipher: per-direction keys and counters, no AAD. */
 export declare class TransportCipher {
-    private readonly sendKey;
-    private readonly recvKey;
     private sendCounter;
     private recvCounter;
+    private readonly sendKey;
+    private readonly recvKey;
     constructor(sendKey: Buffer, recvKey: Buffer, initialCounters?: {
         send?: number;
         receive?: number;
@@ -129,9 +143,13 @@ export interface InitiatorOptions {
 }
 /** Client side of the XX handshake. One instance per connection attempt. */
 export declare class NoiseInitiator {
-    private readonly options;
     private readonly core;
     private readonly ephemeral;
+    private readonly identity;
+    private readonly clientPayloadBytes;
+    private readonly certRootPublicKey;
+    private readonly certRootSerial;
+    private readonly certNowSeconds;
     private serverIdentity;
     private stage;
     constructor(options: InitiatorOptions);
@@ -157,9 +175,10 @@ export interface ResponderOptions {
 }
 /** Server side of the XX handshake — used by the offline test rig. */
 export declare class NoiseResponder {
-    private readonly options;
     private readonly core;
     private readonly ephemeral;
+    private readonly identity;
+    private readonly certChainBytes;
     private clientIdentity;
     private clientPayloadBytes;
     private stage;

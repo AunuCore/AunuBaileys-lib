@@ -5,7 +5,10 @@
 // not implementation code, and are recorded in the protocol strings audit
 // (spec/protocol-strings-audit.md).
 /** Control tags used by the codec. Values are wire constants. */
-export const TAG = {
+// The tables in this module are frozen, nested entries included
+// (HB-988 add. 6): encode/decode read them live, so writing through
+// an export must not rewire the codec for the whole process.
+export const TAG = Object.freeze({
     LIST_EMPTY: 0,
     DICTIONARY_0: 236,
     DICTIONARY_1: 237,
@@ -23,9 +26,9 @@ export const TAG = {
     BINARY_32: 254,
     NIBBLE_8: 255,
     PACKED_MAX: 127
-};
+});
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
-export const SINGLE_TOKENS = [
+export const SINGLE_TOKENS = Object.freeze([
     '', 'xmlstreamstart', 'xmlstreamend', 's.whatsapp.net', 'type', 'participant',
     'from', 'receipt', 'id', 'notification', 'disappearing_mode', 'status',
     'jid', 'broadcast', 'user', 'devices', 'device_hash', 'to',
@@ -66,9 +69,9 @@ export const SINGLE_TOKENS = [
     'readreceipts', 'appointment_only', 'address', 'expected_ts', 'privacy', '7',
     'android', 'interactive', 'device-identity', 'enabled', 'attribute_padding', '1080',
     '03', 'screen_height'
-];
+]);
 /** Double-byte dictionaries: encoded as a DICTIONARY_n tag byte followed by the index byte. */
-export const DOUBLE_TOKENS = [
+export const DOUBLE_TOKENS = Object.freeze([
     [
         'read-self', 'active', 'fbns', 'protocol', 'reaction', 'screen_width',
         'heartbeat', 'deviceid', '2:47DEQpj8', 'uploadfieldstat', 'voip_settings', 'retry',
@@ -249,22 +252,31 @@ export const DOUBLE_TOKENS = [
         '387', '1468', '1706', '2186', '2261', '471',
         '728', '1147', '1372', '1961'
     ]
-];
-/** Lookup built from the dictionaries: string -> { dict?: number, index: number }. */
-export const TOKEN_LOOKUP = (() => {
+].map((dictionary) => Object.freeze(dictionary)));
+const TOKEN_LOOKUP_INTERNAL = (() => {
     const map = new Map();
     SINGLE_TOKENS.forEach((token, index) => {
         if (index > 0 && token && !map.has(token)) {
-            map.set(token, { index });
+            map.set(token, Object.freeze({ index }));
         }
     });
     DOUBLE_TOKENS.forEach((dict, dictIndex) => {
         dict.forEach((token, index) => {
             if (token && !map.has(token)) {
-                map.set(token, { dict: dictIndex, index });
+                map.set(token, Object.freeze({ dict: dictIndex, index }));
             }
         });
     });
     return map;
 })();
+/**
+ * Lookup built from the dictionaries: string -> { dict?: number,
+ * index: number }. A defensive copy (HB-988): a Map cannot be
+ * frozen, so the export is a copy with copied entries and the
+ * encoder reads the private map through `lookupToken` — writing
+ * through the export cannot change the bytes encode emits.
+ */
+export const TOKEN_LOOKUP = new Map([...TOKEN_LOOKUP_INTERNAL].map(([token, entry]) => [token, Object.freeze({ ...entry })]));
+/** The encoder's read of the private lookup (HB-988); never the exported copy. */
+export const lookupToken = (value) => TOKEN_LOOKUP_INTERNAL.get(value);
 //# sourceMappingURL=tokens.js.map

@@ -33,6 +33,8 @@ export declare class BoundedMap<K, V> {
     private readonly ttlMs;
     private readonly onEvict;
     private notifyingEvictions;
+    private evictionNoticeSuppressed;
+    private lastNotifiedEvictedKeys;
     constructor(options: BoundedMapOptions<K, V>);
     get size(): number;
     get(key: K): V | undefined;

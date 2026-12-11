@@ -57,17 +57,20 @@ const DEVICE_CHANGE_TAGS = ['add', 'remove', 'update'];
  * the server never sent.
  */
 const strictNonNegativeInt = (value) => {
-    if (typeof value !== 'number' && typeof value !== 'string') {
+    // HB-874 add. 1: only a plain decimal integer states a count or a
+    // stamp. Number() alone would also accept hex ('0x10'),
+    // fractions ('1.5'), exponents ('1e3'), whitespace (' ' -> 0)
+    // and unsafe integers (rounded), and truncating or clamping
+    // those would fabricate a value the server never sent — the
+    // same decimal-strict shape the group/community parsers use.
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    }
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) {
         return undefined;
     }
-    if (typeof value === 'string' && value.trim().length === 0) {
-        return undefined;
-    }
-    const parsed = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-        return undefined;
-    }
-    return Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(parsed));
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
 };
 const isParticipantAction = (tag) => PARTICIPANT_ACTIONS.includes(tag);
 /**
@@ -96,13 +99,12 @@ exports.lowPreKeyCountFromNotification = lowPreKeyCountFromNotification;
 class NotificationsService {
     port;
     bus;
-    options;
     name = 'notifications';
     offs = [];
+    options;
     constructor(port, bus, options = {}) {
         this.port = port;
         this.bus = bus;
-        this.options = options;
         // HB-786: a null port used to be stored verbatim and surface
         // as a raw TypeError on the first start() (port.onNode), so
         // refuse it at construction with a structured error instead
@@ -117,6 +119,48 @@ class NotificationsService {
         // silently. Refuse it at construction instead.
         if (typeof options !== 'object' || options === null) {
             throw new errors_js_1.KernelError('service/invalid-request', 'NotificationsService options must be an object when provided', {});
+        }
+        // HB-775 add. 1 / HB-1004 add. 7: snapshot each callback
+        // exactly once and validate it here. A non-function callback
+        // used to be stored verbatim; its first deref threw a
+        // TypeError that handle() swallowed, dropping every later
+        // child of the stanza while still acking it — and a caller
+        // mutating the options object after construction reached
+        // the same hole with a callback that was valid at the gate.
+        const snapshot = {};
+        for (const field of ['onAppStateDirty', 'onDevicesUpdate', 'onPreKeyCountLow', 'onDisappearingMode']) {
+            const callback = options[field];
+            if (callback !== undefined && typeof callback !== 'function') {
+                throw new errors_js_1.KernelError('service/invalid-request', `NotificationsService options.${field} must be a function when provided`, { field });
+            }
+            if (callback !== undefined) {
+                Object.assign(snapshot, { [field]: callback });
+            }
+        }
+        this.options = snapshot;
+    }
+    /**
+     * HB-676 add. 27: host callbacks may be async (the option types
+     * are `=> void`, which an async function satisfies), so a
+     * rejecting callback used to escape as an unhandled rejection —
+     * handle()'s try/catch only ever saw synchronous throws. Capture
+     * the return value and swallow a thenable's rejection; a
+     * synchronous throw is isolated the same way so one bad callback
+     * cannot drop the stanza's remaining children.
+     */
+    invokeCallback(callback, ...args) {
+        if (callback === undefined) {
+            return;
+        }
+        try {
+            const result = callback(...args);
+            if (result && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+                void Promise.resolve(result).catch(() => { });
+            }
+        }
+        catch {
+            // A host callback failure never costs the stanza its ack
+            // or its remaining children.
         }
     }
     start() {
@@ -201,22 +245,42 @@ class NotificationsService {
             this.bus?.emit('chats.update', { chats: [{ id: from }] });
         }
         else if (type === 'account_sync') {
-            this.parseAccountSync(node);
+            // HB-657 add. 1: sender authority per type, like the
+            // group branch above. Account/server sync marks and Mex
+            // pushes are server statements; a newsletter stanza is
+            // authoritative only from the channel it describes; a
+            // devices stanza names a peer (user/LID address); a
+            // picture stanza describes its sender, never the server
+            // itself. Any other sender is acked but never turned
+            // into events or host callbacks.
+            if (from === iq_js_1.SERVER_JID) {
+                this.parseAccountSync(node);
+            }
         }
         else if (type === 'server_sync') {
-            this.parseServerSync(node);
+            if (from === iq_js_1.SERVER_JID) {
+                this.parseServerSync(node);
+            }
         }
         else if (type === 'picture') {
-            this.parsePicture(node, from);
+            if (from !== iq_js_1.SERVER_JID) {
+                this.parsePicture(node, from);
+            }
         }
         else if (type === 'newsletter') {
-            this.parseNewsletterNotification(node, from);
+            if (from.endsWith('@newsletter')) {
+                this.parseNewsletterNotification(node, from);
+            }
         }
         else if (type === 'mex') {
-            this.parseMexNotification(node);
+            if (from === iq_js_1.SERVER_JID) {
+                this.parseMexNotification(node);
+            }
         }
         else if (type === 'devices') {
-            this.parseDevicesNotification(node, from);
+            if (from.endsWith('@s.whatsapp.net') || from.endsWith('@lid')) {
+                this.parseDevicesNotification(node, from);
+            }
         }
         else if (type === 'encrypt') {
             this.parseEncryptNotification(node, from);
@@ -415,7 +479,7 @@ class NotificationsService {
                 }
                 const name = (0, iq_js_1.attrOf)(child, 'name');
                 if (name) {
-                    this.options.onAppStateDirty?.(name);
+                    this.invokeCallback(this.options.onAppStateDirty, name);
                 }
             }
             else if (child.tag === 'disappearing_mode') {
@@ -431,7 +495,7 @@ class NotificationsService {
                 const t = tAttr === undefined ? 0 : strictNonNegativeInt(tAttr);
                 if (duration !== undefined && t !== undefined) {
                     this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] });
-                    this.options.onDisappearingMode?.(duration, t);
+                    this.invokeCallback(this.options.onDisappearingMode, duration, t);
                 }
             }
             else if (child.tag === 'blocklist') {
@@ -453,7 +517,7 @@ class NotificationsService {
         for (const collection of (0, iq_js_1.childrenNamed)(node, 'collection').slice(0, MAX_CHILDREN)) {
             const name = (0, iq_js_1.attrOf)(collection, 'name');
             if (name) {
-                this.options.onAppStateDirty?.(name);
+                this.invokeCallback(this.options.onAppStateDirty, name);
             }
         }
     }
@@ -466,8 +530,15 @@ class NotificationsService {
         }
         this.bus?.emit('contacts.update', { contacts: [{ id: from, imgUrl: setNode ? 'changed' : 'removed' }] });
         if (from.endsWith('@g.us')) {
+            // HB-672 add. 5: a picture delete (or a set carrying no
+            // id) has no group field to report — emitting a bare
+            // { id } groups.update reports a change with nothing in
+            // it and still bumps the metadata cache sequence. The
+            // contacts.update above already carries the removal.
             const pictureId = setNode ? (0, iq_js_1.attrOf)(setNode, 'id') : undefined;
-            this.bus?.emit('groups.update', { groups: [{ id: from, ...(pictureId ? { pictureId } : {}) }] });
+            if (pictureId) {
+                this.bus?.emit('groups.update', { groups: [{ id: from, pictureId }] });
+            }
         }
     }
     /** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
@@ -620,14 +691,14 @@ class NotificationsService {
             }
         }
         if (devices.length > 0) {
-            this.options.onDevicesUpdate?.({ user: from, action: change.tag, devices });
+            this.invokeCallback(this.options.onDevicesUpdate, { user: from, action: change.tag, devices });
         }
     }
     /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
     parseEncryptNotification(node, from) {
         const count = (0, exports.lowPreKeyCountFromNotification)(node, from);
         if (count !== undefined) {
-            this.options.onPreKeyCountLow?.(count);
+            this.invokeCallback(this.options.onPreKeyCountLow, count);
         }
     }
 }

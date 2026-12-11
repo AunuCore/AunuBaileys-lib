@@ -7,6 +7,12 @@ export declare const RECONNECT_VERSION_TIMEOUT_MS = 10000;
 export declare const RECONNECT_CONNECT_TIMEOUT_MS = 30000;
 /** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
 export declare const RECONNECT_END_TIMEOUT_MS = 5000;
+/** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
+export declare const RECONNECT_ANTI_BAN_THRESHOLD = 3;
+/** Default window dangerous closes are counted over (HB-992). */
+export declare const RECONNECT_ANTI_BAN_WINDOW_MS = 600000;
+/** Default cooldown waited out before reconnecting resumes (HB-992). */
+export declare const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900000;
 export interface ReconnectCloseInfo {
     unexpected?: boolean;
     code?: number;
@@ -28,6 +34,28 @@ export interface ReconnectSocket {
     };
     connect(): Promise<void>;
     end?(): Promise<void> | void;
+}
+/** Anti-ban waiting policy (HB-992); `false` disables it entirely. */
+export interface ReconnectAntiBanOptions {
+    /** Close codes treated as dangerous. Default [503]. */
+    codes?: number[];
+    /** Dangerous closes inside the window that trigger waiting. Default 3. */
+    threshold?: number;
+    /** Window dangerous closes are counted over, in ms. Default 600000. */
+    windowMs?: number;
+    /** Cooldown waited out in the loop before resuming, in ms. Default 900000. */
+    cooldownMs?: number;
+}
+/** Surfaced to the host when the loop enters anti-ban waiting (HB-992). */
+export interface ReconnectWaitingInfo {
+    /** The dangerous close code that triggered the wait, when known. */
+    code?: number;
+    /** How long the cooldown wait lasts, in ms. */
+    cooldownMs: number;
+    /** Epoch ms at which the cooldown ends and reconnecting resumes. */
+    resumesAt: number;
+    /** Dangerous closes counted inside the window at trigger time. */
+    dangerousCloses: number;
 }
 export interface ReconnectManagerOptions {
     /** Build one fresh socket; receives the latest known version when a provider supplied one. */
@@ -52,6 +80,12 @@ export interface ReconnectManagerOptions {
     endTimeoutMs?: number;
     /** Injectable wait; tests pass an instant or scripted one. Defaults to a real timer owned by the instance. */
     sleep?: (ms: number) => Promise<void>;
+    /** Anti-ban waiting policy (HB-992). Absent means the defaults; `false` disables waiting. */
+    antiBan?: ReconnectAntiBanOptions | false;
+    /** Called when the loop enters anti-ban waiting, with the cooldown end; reconnecting resumes automatically after it (HB-992). */
+    onWaiting?: (info: ReconnectWaitingInfo) => void;
+    /** Clock for the dangerous-close window and the cooldown end; tests inject one. Default Date.now. */
+    now?: () => number;
 }
 export interface ReconnectManager {
     start(): Promise<void>;
@@ -60,6 +94,8 @@ export interface ReconnectManager {
     readonly attempts: number;
     /** True between start() and give-up/dispose. */
     readonly running: boolean;
+    /** The anti-ban cooldown currently being waited out, or undefined when not waiting (HB-992). */
+    readonly waiting: ReconnectWaitingInfo | undefined;
 }
 /** Create a reconnect manager over a caller-supplied socket factory (recorded surface, entry D). */
 export declare const createReconnectManager: (options: ReconnectManagerOptions) => ReconnectManager;

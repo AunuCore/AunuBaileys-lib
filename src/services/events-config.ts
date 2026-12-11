@@ -17,7 +17,11 @@
 // the client lifecycle facts that do have a name here
 // ('connection.update', 'creds.update').
 
-export const SERVICE_EVENT_NAMES = [
+// HB-988 add. 2: frozen — `as const` is type-level only, and the
+// diagnostics recorder reads this list live at attach time, so one
+// host splice of the export silently dropped an event from every
+// later recorder in the process.
+export const SERVICE_EVENT_NAMES = Object.freeze([
 	'connection.update',
 	'creds.update',
 	'messaging-history.set',
@@ -57,7 +61,7 @@ export const SERVICE_EVENT_NAMES = [
 	'settings.update',
 	'interop',
 	'session.watchdog'
-] as const
+] as const)
 
 export type ServiceEventName = (typeof SERVICE_EVENT_NAMES)[number]
 

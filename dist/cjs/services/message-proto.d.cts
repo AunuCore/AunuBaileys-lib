@@ -10,6 +10,16 @@ export interface MessageKeyInput {
     id: string;
     fromMe?: boolean;
     participant?: string;
+    /**
+     * The 1:1 peer's username as the stanza carried it (HB-1013):
+     * the sender's on an inbound stanza, the recipient peer's on
+     * an own-device echo. A stanza-level fact, not a proto field,
+     * so the proto parser never fills it — the receive pipeline
+     * maps it from the stanza attributes onto the stored record.
+     */
+    remoteJidUsername?: string;
+    /** A group/broadcast author's username from the stanza (HB-1013); stanza-level like remoteJidUsername. */
+    participantUsername?: string;
 }
 /**
  * Channel-forward attribution carried on a content's context
@@ -244,12 +254,6 @@ export interface AiRichInput extends Contextual {
     /** Further text sub-messages, in order, after the primary text sub-message. The rich shape carries repeated sub-messages; the surface keeps the first one as `text` so single-text values stay unchanged. */
     additionalTexts?: string[];
 }
-/**
- * Bot capability names and their recorded wire values, offered on the
- * rich tag card's bot metadata. A caller may use a name or the raw
- * number; an unknown NAME is rejected at build, never silently
- * dropped. Wire fact — the recorded capability enum.
- */
 export declare const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>>;
 export interface RichTagCardSubmessage {
     /** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */

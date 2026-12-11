@@ -280,7 +280,7 @@ test('HB-717 add.1: InMemorySignalStore rejects zero-length key material on ever
 	await rejectsWithCode(
 		store.saveSignedPreKey({
 			keyId: 7,
-			keyPair: { publicKey: bytes(32, 1), privateKey: bytes(32, 1) },
+			keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 1) },
 			signature: empty
 		}),
 		code
@@ -292,19 +292,21 @@ test('HB-717 add.1: InMemorySignalStore rejects zero-length key material on ever
 	assert.equal(await store.loadSignedPreKey(7), undefined, 'no poisoned empty signed pre-key was persisted')
 	assert.equal(await store.loadPeerIdentity('peer@s.whatsapp.net'), undefined, 'no poisoned empty pin was persisted')
 
-	// Control: well-formed material still round-trips on all four paths.
-	await store.saveIdentity({ publicKey: bytes(32, 1), privateKey: bytes(32, 2) })
-	assert.equal((await store.loadIdentity())?.publicKey.length, 32)
-	await store.savePreKey({ keyId: 7, keyPair: { publicKey: bytes(32, 1), privateKey: bytes(32, 2) } })
-	assert.equal((await store.loadPreKey(7))?.keyPair.publicKey.length, 32)
+	// Control: well-formed material still round-trips on all four
+	// paths. Public keys carry the 33-byte prefixed form the
+	// provider validates (HB-625 addendum 7 exact lengths).
+	await store.saveIdentity({ publicKey: bytes(33, 1), privateKey: bytes(32, 2) })
+	assert.equal((await store.loadIdentity())?.publicKey.length, 33)
+	await store.savePreKey({ keyId: 7, keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) } })
+	assert.equal((await store.loadPreKey(7))?.keyPair.publicKey.length, 33)
 	await store.saveSignedPreKey({
 		keyId: 7,
-		keyPair: { publicKey: bytes(32, 1), privateKey: bytes(32, 2) },
+		keyPair: { publicKey: bytes(33, 1), privateKey: bytes(32, 2) },
 		signature: bytes(64, 3)
 	})
 	assert.equal((await store.loadSignedPreKey(7))?.signature.length, 64)
-	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(32, 4))
-	assert.equal((await store.loadPeerIdentity('peer@s.whatsapp.net'))?.length, 32)
+	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 4))
+	assert.equal((await store.loadPeerIdentity('peer@s.whatsapp.net'))?.length, 33)
 })
 
 // ---- HB-645 / SCAN-T4: total node cap in the codec decoder ------------------

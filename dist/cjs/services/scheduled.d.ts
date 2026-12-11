@@ -24,13 +24,6 @@ export declare const scheduledTargetKindOf: (chatId: unknown) => ScheduledTarget
  * 30 days for a newsletter.
  */
 export declare const validateScheduleWindow: (chatId: unknown, sendAtSeconds: unknown, nowSeconds: unknown) => ScheduleWindow;
-/**
- * Count the media attachments of one content value under the recorded
- * rule (at most 1 per scheduled message): a single media shape counts
- * 1, an album counts its items (or its declared expected counts when
- * it carries no items), a product with an image counts 1, every other
- * shape counts 0.
- */
 export declare const countScheduledMedia: (content: ContentInput) => number;
 /** Mint a fresh 32-byte reveal key. */
 export declare const generateRevealKey: () => Uint8Array;
@@ -146,13 +139,6 @@ export interface ScheduledEntry {
     sendAtSeconds: number;
     envelope: ScheduledEnvelope;
 }
-/**
- * Per-instance registry of scheduled entries. It enforces the
- * recorded per-chat cap of 30: the 31st entry for one chat is a
- * structured 'scheduled/chat-cap-exceeded', never a silent eviction —
- * dropping someone's scheduled message quietly is worse than
- * refusing it. State lives on the instance; dispose() empties it.
- */
 export declare class ScheduledMessageRegistry {
     private readonly chats;
     private sequence;

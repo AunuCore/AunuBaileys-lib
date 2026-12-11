@@ -44,6 +44,8 @@ export interface StickerReactionOptions {
  */
 export declare class PhotoReactions {
     private readonly uploadCache;
+    /** In-flight prepares by sticker hash (HB-998), cleaned up as each settles. */
+    private readonly prepareInFlight;
     private readonly options;
     private disposed;
     constructor(options: PhotoReactionsOptions);
@@ -58,6 +60,7 @@ export declare class PhotoReactions {
     /** Clear the upload cache and refuse further sends. */
     dispose(): void;
     private prepare;
+    private prepareOnce;
 }
 export interface ReactionTapEvent {
     key: MessageKeyInput;

@@ -30,6 +30,8 @@ export declare class WsTransport implements Transport {
     private disposed;
     private closeExpected;
     private lastAttemptFailed;
+    /** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
+    private closeNotified;
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     private lastActivityAt;
     constructor(options: WsTransportOptions);
@@ -42,6 +44,8 @@ export declare class WsTransport implements Transport {
     onData(handler: Handler<Uint8Array>): () => void;
     onClose(handler: Handler<TransportCloseInfo>): () => void;
     onError(handler: Handler<Error>): () => void;
+    /** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
+    private requireHandler;
     /** Number of currently registered external handlers (lifecycle assertions in tests). */
     get handlerCount(): number;
     /** Delay the reconnect policy would use for the next attempt (diagnostics/tests). */

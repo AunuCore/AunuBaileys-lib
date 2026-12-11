@@ -50,11 +50,15 @@ const buildForBuilder = (holder, content, deferred) => {
         legacyInteractive: true
     });
     if (outgoing.messageSecret !== undefined) {
-        holder.pinnedSecret = outgoing.messageSecret;
+        // HB-1004 addendum 11: the pin and the returned secret
+        // are separate copies — flipping a byte of the returned
+        // secret used to rewrite the pin, so the next build
+        // stamped different bytes under the parity promise.
+        holder.pinnedSecret = new Uint8Array(outgoing.messageSecret);
     }
     const built = { content, protoBytes: outgoing.protoBytes, deferred };
     if (outgoing.messageSecret !== undefined) {
-        built.messageSecret = outgoing.messageSecret;
+        built.messageSecret = new Uint8Array(outgoing.messageSecret);
     }
     return built;
 };
@@ -389,18 +393,44 @@ export class CarouselBuilder {
         return this;
     }
     addCard(cards) {
-        if (!Array.isArray(cards) || cards.length === 0) {
+        // HB-1004 addendum 31: snapshot the elements before
+        // validating and store the snapshot — validating the
+        // caller's array and then spreading it let a getter
+        // element answer a real card at validation and null
+        // at the spread, so build() died with a raw TypeError.
+        const snapshot = Array.isArray(cards) ? [...cards] : [];
+        if (!Array.isArray(cards) || snapshot.length === 0) {
             fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' });
         }
-        for (const card of cards) {
+        // HB-1003: validating only `content` let a forged card
+        // without `deferred` into the state, where build() spread
+        // it into a raw TypeError, and a non-string imageUrl
+        // satisfied build()'s media rule by merely being defined.
+        // Validate the whole card shape here and store a snapshot
+        // copy, so later mutation of the caller's object cannot
+        // reintroduce either failure at build() time.
+        const validated = [];
+        for (const card of snapshot) {
             if (!isRecord(card) || !isRecord(card['content'])) {
                 fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
             }
+            const record = card;
+            if (!Array.isArray(record['deferred'])) {
+                fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' });
+            }
+            const stored = {
+                content: record['content'],
+                deferred: [...record['deferred']]
+            };
+            if (record['imageUrl'] !== undefined) {
+                stored.imageUrl = reqUrl(record['imageUrl'], 'cards.imageUrl');
+            }
+            validated.push(stored);
         }
-        if (this.state.cards.length + cards.length > MAX_CAROUSEL_CARDS) {
+        if (this.state.cards.length + validated.length > MAX_CAROUSEL_CARDS) {
             fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' });
         }
-        this.state.cards.push(...cards);
+        this.state.cards.push(...validated);
         return this;
     }
     build() {

@@ -52,7 +52,9 @@ class StubSignal {
 	}
 
 	async encryptForPeer(peerId, plaintext) {
-		return { type: 'pkmsg', body: plaintext }
+		// HB-1011: encrypt results are validated as { kind, body };
+		// the stub's old { type } shape is malformed now.
+		return { kind: 'pkmsg', body: plaintext }
 	}
 
 	async decryptFromPeer() {
@@ -87,6 +89,21 @@ class StubSignal {
 		}
 
 		return buildOutgoing({ text: 'grup' }).protoBytes
+	}
+
+	// HB-789 add. 3: the constructor now requires the full
+	// receive surface too, not only the send surface; the stub
+	// is completed so construction reaches the behaviour under
+	// test. Assertions are unchanged.
+	async identityKeyPair() {
+		const out = new Uint8Array(33)
+		out[0] = 5
+		out.fill(12, 1)
+		return { publicKey: out, privateKey: new Uint8Array(32).fill(13) }
+	}
+
+	async registrationId() {
+		return 4242
 	}
 }
 

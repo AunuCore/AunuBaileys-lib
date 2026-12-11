@@ -40,7 +40,9 @@ export declare class InMemorySignalStore implements SignalStore {
      */
     evictionCounts(): Record<SignalStoreEvictionKind, number>;
     private notifyingEvictions;
-    private noteEviction;
+    private evictionNoticeSuppressed;
+    private lastNotifiedEvictedKeys;
+    private noteEvictions;
     loadIdentity(): Promise<StoredIdentityKeyPair | undefined>;
     saveIdentity(identity: StoredIdentityKeyPair): Promise<void>;
     loadRegistrationId(): Promise<number | undefined>;

@@ -30,6 +30,7 @@
 // single-domain audience list — and the view receipt, which is a
 // plain stanza and is sent through the session port directly.
 import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
 import { STATUS_BROADCAST_JID } from './status-store.js';
 const fail = (code, message, context) => {
@@ -41,6 +42,23 @@ const reqRecord = (value, what) => {
         fail('invalid-input', `${what} must be an object`, { what });
     }
     return value;
+};
+/**
+ * HB-977 addendum 1: the own-status check compares user + server,
+ * ignoring the device part — the device form (`628222:5@...`, the
+ * usual creds.me.id shape) and the bare author form name the same
+ * person, and an exact-string comparison let both the view and
+ * the react through (the react audience then listed one person
+ * twice). Unparseable values fall back to exact equality; the
+ * domain check refuses them separately where it applies.
+ */
+const isSameUser = (a, b) => {
+    if (a === b) {
+        return true;
+    }
+    const parsedA = parseJid(a);
+    const parsedB = parseJid(b);
+    return parsedA !== undefined && parsedB !== undefined && parsedA.user === parsedB.user && parsedA.server === parsedB.server;
 };
 const reqString = (value, what) => {
     if (typeof value !== 'string' || value.length === 0) {
@@ -73,7 +91,7 @@ export const buildStatusViewReceiptNode = (input) => {
     const own = record['own'];
     if (own !== undefined) {
         reqString(own, 'status view own');
-        if (own === author) {
+        if (isSameUser(own, author)) {
             fail('own-status', 'a status view on one\'s own status is skipped: the owner is never shown as a viewer of their own post');
         }
     }
@@ -109,7 +127,7 @@ export const buildStatusReactionPlan = (input) => {
     const id = reqString(record['id'], 'status reaction id');
     const author = reqString(record['author'], 'status reaction author');
     const own = reqString(record['own'], 'status reaction own');
-    if (own === author) {
+    if (isSameUser(own, author)) {
         fail('own-status', 'a reaction on one\'s own status is skipped: the owner is never shown as a liker of their own post');
     }
     const authorDomain = domainOf(author, 'status reaction author');

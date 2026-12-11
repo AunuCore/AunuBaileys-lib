@@ -31,6 +31,12 @@
 // socket should still disable the socket's own reconnect where they
 // can; the end-on-close here is the enforcement when they do not.
 //
+// Anti-ban waiting (HB-992): repeated dangerous closes (by default
+// stream-error code 503) inside a window do not hot-retry and do not
+// throw out of the loop. The loop enters a cooldown wait in place,
+// surfaces the waiting state to the host, then resumes on its own;
+// the wait consumes no attempt budget, and dispose() cuts it short.
+//
 // All state lives in the manager instance (no module singleton).
 // Every timer is owned by the instance and cancelled by dispose();
 // dispose() returns the manager to zero subscriptions and zero
@@ -54,6 +60,12 @@ export const RECONNECT_CONNECT_TIMEOUT_MS = 30_000
 /** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
 export const RECONNECT_END_TIMEOUT_MS = 5_000
 const MAX_TIMER_MS = 2_147_483_647
+/** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
+export const RECONNECT_ANTI_BAN_THRESHOLD = 3
+/** Default window dangerous closes are counted over (HB-992). */
+export const RECONNECT_ANTI_BAN_WINDOW_MS = 600_000
+/** Default cooldown waited out before reconnecting resumes (HB-992). */
+export const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900_000
 
 export interface ReconnectCloseInfo {
 	unexpected?: boolean
@@ -80,6 +92,30 @@ export interface ReconnectSocket {
 	end?(): Promise<void> | void
 }
 
+/** Anti-ban waiting policy (HB-992); `false` disables it entirely. */
+export interface ReconnectAntiBanOptions {
+	/** Close codes treated as dangerous. Default [503]. */
+	codes?: number[]
+	/** Dangerous closes inside the window that trigger waiting. Default 3. */
+	threshold?: number
+	/** Window dangerous closes are counted over, in ms. Default 600000. */
+	windowMs?: number
+	/** Cooldown waited out in the loop before resuming, in ms. Default 900000. */
+	cooldownMs?: number
+}
+
+/** Surfaced to the host when the loop enters anti-ban waiting (HB-992). */
+export interface ReconnectWaitingInfo {
+	/** The dangerous close code that triggered the wait, when known. */
+	code?: number
+	/** How long the cooldown wait lasts, in ms. */
+	cooldownMs: number
+	/** Epoch ms at which the cooldown ends and reconnecting resumes. */
+	resumesAt: number
+	/** Dangerous closes counted inside the window at trigger time. */
+	dangerousCloses: number
+}
+
 export interface ReconnectManagerOptions {
 	/** Build one fresh socket; receives the latest known version when a provider supplied one. */
 	connect: (info: { version?: number[] }) => ReconnectSocket | Promise<ReconnectSocket>
@@ -101,6 +137,12 @@ export interface ReconnectManagerOptions {
 	endTimeoutMs?: number
 	/** Injectable wait; tests pass an instant or scripted one. Defaults to a real timer owned by the instance. */
 	sleep?: (ms: number) => Promise<void>
+	/** Anti-ban waiting policy (HB-992). Absent means the defaults; `false` disables waiting. */
+	antiBan?: ReconnectAntiBanOptions | false
+	/** Called when the loop enters anti-ban waiting, with the cooldown end; reconnecting resumes automatically after it (HB-992). */
+	onWaiting?: (info: ReconnectWaitingInfo) => void
+	/** Clock for the dangerous-close window and the cooldown end; tests inject one. Default Date.now. */
+	now?: () => number
 }
 
 export interface ReconnectManager {
@@ -110,6 +152,8 @@ export interface ReconnectManager {
 	readonly attempts: number
 	/** True between start() and give-up/dispose. */
 	readonly running: boolean
+	/** The anti-ban cooldown currently being waited out, or undefined when not waiting (HB-992). */
+	readonly waiting: ReconnectWaitingInfo | undefined
 }
 
 const sanitizeAttempts = (value: unknown): number | undefined => {
@@ -133,7 +177,95 @@ const sanitizeTimeoutMs = (value: unknown, fallback: number, name: string): numb
 		fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: String(value) })
 	}
 
-	return Math.min(Math.round(value as number), MAX_TIMER_MS)
+	// Floor at 1 ms: a positive fraction below 0.5 must not round to
+	// a 0 ms bound that settles instantly (HB-547 add. 4).
+	return Math.min(Math.max(1, Math.round(value as number)), MAX_TIMER_MS)
+}
+
+interface AntiBanPolicy {
+	codes: ReadonlySet<number>
+	threshold: number
+	windowMs: number
+	cooldownMs: number
+}
+
+const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): AntiBanPolicy | undefined => {
+	if (value === false) {
+		return undefined
+	}
+
+	if (value !== undefined && (value === null || typeof value !== 'object')) {
+		fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: String(value) })
+	}
+
+	const opts: ReconnectAntiBanOptions = value ?? {}
+	// HB-1004 add. 47: snapshot each option once — validating through
+	// repeated reads of a getter-backed options object and then
+	// storing a later read let an unvalidated codes set / NaN
+	// threshold into the policy (anti-ban silently dead, or waiting
+	// on the first dangerous close).
+	let codes: number[] = [503]
+	const rawCodes = opts.codes
+	if (rawCodes !== undefined) {
+		if (!Array.isArray(rawCodes) || rawCodes.length === 0 || rawCodes.length > 32) {
+			fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
+		}
+
+		const snapshot: number[] = []
+		for (const code of rawCodes) {
+			if (typeof code !== 'number' || !Number.isSafeInteger(code)) {
+				fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
+			}
+
+			snapshot.push(code)
+		}
+
+		codes = snapshot
+	}
+
+	let threshold = RECONNECT_ANTI_BAN_THRESHOLD
+	const rawThreshold = opts.threshold
+	if (rawThreshold !== undefined) {
+		if (typeof rawThreshold !== 'number' || !Number.isSafeInteger(rawThreshold) || rawThreshold < 1) {
+			fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: String(rawThreshold) })
+		}
+
+		threshold = rawThreshold
+	}
+
+	return {
+		codes: new Set(codes),
+		threshold,
+		windowMs: sanitizeTimeoutMs(opts.windowMs, RECONNECT_ANTI_BAN_WINDOW_MS, 'antiBan.windowMs'),
+		cooldownMs: sanitizeTimeoutMs(opts.cooldownMs, RECONNECT_ANTI_BAN_COOLDOWN_MS, 'antiBan.cooldownMs')
+	}
+}
+
+/**
+ * Snapshot one close info at the boundary (HB-791 add. 2): reading
+ * `unexpected`/`code`/`reason` off a host object whose getters throw
+ * — or off a null/non-object value — must not kill the loop silently
+ * with `running` still true and onGiveUp never called. A snapshot
+ * that cannot be read is an unexpected close with no code.
+ */
+const snapshotCloseInfo = (value: unknown): ReconnectCloseInfo => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return { unexpected: true }
+		}
+
+		const info = value as ReconnectCloseInfo
+		const unexpected = info.unexpected
+		const code = info.code
+		const reason = info.reason
+		return {
+			...(typeof unexpected === 'boolean' ? { unexpected } : { unexpected: true }),
+			...(typeof code === 'number' && Number.isFinite(code) ? { code } : {}),
+			...(typeof reason === 'string' ? { reason } : {})
+		}
+	} catch {
+		return { unexpected: true }
+	}
 }
 
 /**
@@ -173,13 +305,19 @@ const sanitizeVersion = (value: unknown): number[] | undefined => {
 		return undefined
 	}
 
+	// HB-1004 add. 47: build the result during validation — spreading
+	// the provider's array afterwards re-read element getters, so a
+	// part validated as 2 could reach the factory as -9.
+	const parts: number[] = []
 	for (const part of value as unknown[]) {
 		if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 0) {
 			return undefined
 		}
+
+		parts.push(part)
 	}
 
-	return [...(value as number[])]
+	return parts
 }
 
 /**
@@ -204,6 +342,12 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private disposed = false
 	private gaveUp = false
 	private attemptCount = 0
+	/** Failures since the last successful connect: the backoff exponent and the maxAttempts budget (HB-985). Total attempts stay in attemptCount. */
+	private consecutiveFailures = 0
+	private readonly antiBan: AntiBanPolicy | undefined
+	/** Timestamps of recent dangerous closes, pruned to the policy window (HB-992). Bounded by the window. */
+	private dangerousCloseTimes: number[] = []
+	private waitingInfo: ReconnectWaitingInfo | undefined
 	private generation = 0
 	private cancelWait: (() => void) | undefined
 	/** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
@@ -223,11 +367,20 @@ class ReconnectManagerImpl implements ReconnectManager {
 			fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof options.sleep })
 		}
 
+		if (options.now !== undefined && typeof options.now !== 'function') {
+			fail('reconnect-invalid-options', 'now must be a function when present', { now: typeof options.now })
+		}
+
+		if (options.onWaiting !== undefined && typeof options.onWaiting !== 'function') {
+			fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof options.onWaiting })
+		}
+
 		this.options = options
 		this.maxAttempts = sanitizeAttempts(options.maxAttempts)
 		this.versionTimeoutMs = sanitizeTimeoutMs(options.versionTimeoutMs, RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs')
 		this.connectTimeoutMs = sanitizeTimeoutMs(options.connectTimeoutMs, RECONNECT_CONNECT_TIMEOUT_MS, 'connectTimeoutMs')
 		this.endTimeoutMs = sanitizeTimeoutMs(options.endTimeoutMs, RECONNECT_END_TIMEOUT_MS, 'endTimeoutMs')
+		this.antiBan = sanitizeAntiBan(options.antiBan)
 		this.disposedSignal = new Promise<void>((resolve) => {
 			this.resolveDisposed = resolve
 		})
@@ -239,6 +392,19 @@ class ReconnectManagerImpl implements ReconnectManager {
 
 	get running(): boolean {
 		return this.started && !this.disposed && !this.gaveUp
+	}
+
+	get waiting(): ReconnectWaitingInfo | undefined {
+		return this.waitingInfo
+	}
+
+	private safeNow(): number {
+		try {
+			const value = this.options.now !== undefined ? this.options.now() : Date.now()
+			return typeof value === 'number' && Number.isFinite(value) ? value : Date.now()
+		} catch {
+			return Date.now()
+		}
 	}
 
 	async start(): Promise<void> {
@@ -267,6 +433,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 
 		this.disposed = true
+		this.waitingInfo = undefined
 		this.generation += 1
 		this.resolveDisposed()
 		this.cancelWait?.()
@@ -303,39 +470,35 @@ class ReconnectManagerImpl implements ReconnectManager {
 					return
 				}
 
-				if (outcome.kind === 'connected') {
-					const info = outcome.closeInfo
-					if (info?.unexpected === false) {
-						// A deliberate close is not a reconnect trigger:
-						// the loop ends, the manager stays started.
-						return
-					}
+				const info = outcome.closeInfo
+				if (outcome.kind === 'connected' && info?.unexpected === false) {
+					// A deliberate close is not a reconnect trigger:
+					// the loop ends, the manager stays started.
+					return
+				}
 
-					if (this.options.isLoggedOutClose !== undefined && this.safeIsLoggedOut(info)) {
-						this.giveUp(info?.code)
-						return
-					}
+				// A close that accompanied a failed attempt may still
+				// carry the logout signal: a logged-out session is
+				// never reconnected, whichever surface reported the
+				// failure first. Logout outranks anti-ban waiting.
+				if (info !== undefined && this.options.isLoggedOutClose !== undefined && this.safeIsLoggedOut(info)) {
+					this.giveUp(info.code)
+					return
+				}
 
-					if (!(await this.backoffOrGiveUp(info?.code))) {
-						return
-					}
-				} else {
-					// A close that accompanied the failed attempt may
-					// still carry the logout signal: a logged-out
-					// session is never reconnected, whichever surface
-					// reported the failure first.
-					if (
-						outcome.closeInfo !== undefined &&
-						this.options.isLoggedOutClose !== undefined &&
-						this.safeIsLoggedOut(outcome.closeInfo)
-					) {
-						this.giveUp(outcome.closeInfo?.code)
-						return
-					}
+				if (info !== undefined) {
+					const waited = await this.maybeAntiBanWait(info)
+					if (waited !== undefined) {
+						if (!waited) {
+							return
+						}
 
-					if (!(await this.backoffOrGiveUp(undefined))) {
-						return
+						continue
 					}
+				}
+
+				if (!(await this.backoffOrGiveUp(info?.code))) {
+					return
 				}
 			}
 		} catch {
@@ -381,6 +544,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private async attemptOnce(): Promise<AttemptOutcome> {
 		const generation = this.generation
 		this.attemptCount += 1
+		this.consecutiveFailures += 1
 		let version: number[] | undefined
 		if (this.options.versionProvider !== undefined) {
 			try {
@@ -460,8 +624,8 @@ class ReconnectManagerImpl implements ReconnectManager {
 			this.unsubscribes.push(
 				socket.events.on('close', (info) => {
 					if (closeInfo === undefined) {
-						closeInfo = info
-						resolveClose(info)
+						closeInfo = snapshotCloseInfo(info)
+						resolveClose(closeInfo)
 					}
 				})
 			)
@@ -515,6 +679,12 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return { kind: 'failed', closeInfo }
 		}
 
+		// A successful connect resets the failure streak (HB-985):
+		// backoff and the attempt budget count consecutive failures,
+		// so a session that connected and later dropped restarts at
+		// the base delay with a fresh budget instead of pinning at
+		// the cap — or giving up — for the rest of the run.
+		this.consecutiveFailures = 0
 		// The first successful connect settles start().
 		this.settleFirst?.()
 		if (closeInfo !== undefined) {
@@ -574,6 +744,69 @@ class ReconnectManagerImpl implements ReconnectManager {
 	}
 
 	/**
+	 * Anti-ban waiting (HB-992). A dangerous close is recorded; once
+	 * the streak inside the window reaches the threshold, the loop
+	 * waits the cooldown out IN PLACE — never throwing, never
+	 * hot-retrying — surfaces the waiting state, and then resumes.
+	 * The wait replaces this cycle's backoff and consumes no attempt
+	 * budget. Returns undefined when this close does not trigger
+	 * waiting (the caller falls through to the normal backoff), true
+	 * when the cooldown was waited out and the loop should continue,
+	 * and false when the loop must stop (disposed mid-wait, or the
+	 * injected sleep broke its contract, surfaced as a give-up like
+	 * a broken backoff sleep).
+	 */
+	private async maybeAntiBanWait(info: ReconnectCloseInfo): Promise<boolean | undefined> {
+		const policy = this.antiBan
+		if (policy === undefined || info.unexpected === false || info.code === undefined || !policy.codes.has(info.code)) {
+			return undefined
+		}
+
+		const now = this.safeNow()
+		this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => now - at < policy.windowMs)
+		this.dangerousCloseTimes.push(now)
+		if (this.dangerousCloseTimes.length < policy.threshold) {
+			return undefined
+		}
+
+		const generation = this.generation
+		const waiting: ReconnectWaitingInfo = {
+			code: info.code,
+			cooldownMs: policy.cooldownMs,
+			resumesAt: now + policy.cooldownMs,
+			dangerousCloses: this.dangerousCloseTimes.length
+		}
+		this.waitingInfo = waiting
+		try {
+			const result: unknown = this.options.onWaiting?.(waiting)
+			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+				const then = (result as { then?: unknown }).then
+				if (typeof then === 'function') {
+					void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+				}
+			}
+		} catch {
+			// Host hook failures are isolated; waiting proceeds.
+		}
+
+		const waited = await this.wait(policy.cooldownMs)
+		if (this.waitingInfo === waiting) {
+			this.waitingInfo = undefined
+		}
+
+		if (!this.running || generation !== this.generation) {
+			return false
+		}
+
+		if (!waited) {
+			this.giveUp(info.code)
+			return false
+		}
+
+		return true
+	}
+
+	/**
 	 * The single backoff decision after a finished cycle: give up when
 	 * the attempt budget is spent (carrying the close code when the
 	 * cycle ended in a close), otherwise wait the recorded backoff
@@ -585,13 +818,13 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return false
 		}
 
-		if (this.maxAttempts !== undefined && this.attemptCount >= this.maxAttempts) {
+		if (this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
 			this.giveUp(closeCode)
 			return false
 		}
 
 		const generation = this.generation
-		const delay = Math.min(backoffDelay(this.attemptCount - 1, { baseMs: RECONNECT_BASE_DELAY_MS, factor: 2, maxMs: RECONNECT_MAX_DELAY_MS }), MAX_TIMER_MS)
+		const delay = Math.min(backoffDelay(Math.max(0, this.consecutiveFailures - 1), { baseMs: RECONNECT_BASE_DELAY_MS, factor: 2, maxMs: RECONNECT_MAX_DELAY_MS }), MAX_TIMER_MS)
 		if (!(await this.wait(delay))) {
 			// The injected sleep broke the backoff contract (HB-676
 			// add. 6): surface it as a give-up instead of letting the
@@ -610,6 +843,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 
 		this.gaveUp = true
+		this.waitingInfo = undefined
 		this.teardownSocket()
 		try {
 			this.options.onGiveUp?.(code)

@@ -386,7 +386,14 @@ test('O-1490-A: applyMigration seeds the high-water mark, so consumed migrated i
 		// The migrated keys themselves keep their material, and a bundle
 		// over the migrated store continues strictly after them.
 		const migrated = await store.loadPreKey(1)
-		assert.ok(sameBytes(migrated.keyPair.publicKey, result.preKeys[0].keyPair.publicKey))
+		// applyMigration stores one-time pre-keys in the 33-byte
+		// prefixed form (like the signed pre-key, HB-608), because
+		// the store's exact-length save guard rejects the raw
+		// 32-byte form the converter carries; the raw material
+		// follows the prefix unchanged.
+		assert.equal(migrated.keyPair.publicKey.length, 33)
+		assert.equal(migrated.keyPair.publicKey[0], 0x05)
+		assert.ok(sameBytes(migrated.keyPair.publicKey.slice(1), result.preKeys[0].keyPair.publicKey))
 		const provider = new EngineSignalProvider(store)
 		const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 2 })
 		assert.deepEqual(

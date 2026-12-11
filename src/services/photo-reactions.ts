@@ -153,12 +153,39 @@ const requireKey = (key: unknown): MessageKeyInput => {
 		fail('photo-reaction-invalid-key', 'a sticker reaction needs the target message key object')
 	}
 
+	// HB-1004 addendum 1: snapshot the key fields exactly once
+	// and return the snapshot. Returning the caller's live
+	// object let a mutation during the prepare await retarget
+	// the reaction to a chat that was never validated.
 	const record = key as Record<string, unknown>
-	if (typeof record['chat'] !== 'string' || (record['chat'] as string).length === 0 || typeof record['id'] !== 'string' || (record['id'] as string).length === 0) {
+	const chat = record['chat']
+	const id = record['id']
+	const fromMe = record['fromMe']
+	const participant = record['participant']
+	if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
 		fail('photo-reaction-invalid-key', 'the target message key needs a non-empty chat and id')
 	}
 
-	return key as MessageKeyInput
+	return {
+		chat: chat as string,
+		id: id as string,
+		...(typeof fromMe === 'boolean' ? { fromMe } : {}),
+		...(typeof participant === 'string' ? { participant } : {})
+	}
+}
+
+/**
+ * HB-1004 addendum 1: a descriptor snapshot with byte fields
+ * copied, so neither the upload port's later mutation nor a
+ * consumer's can poison the cached entry.
+ */
+const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
+	const copy: Record<string, unknown> = {}
+	for (const [field, value] of Object.entries(descriptor as unknown as Record<string, unknown>)) {
+		copy[field] = value instanceof Uint8Array ? new Uint8Array(value) : value
+	}
+
+	return copy as unknown as StickerInput
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -173,11 +200,21 @@ const defaultSleep = (ms: number): Promise<void> =>
  */
 export class PhotoReactions {
 	private readonly uploadCache: BoundedMap<string, StickerInput>
+	/** In-flight prepares by sticker hash (HB-998), cleaned up as each settles. */
+	private readonly prepareInFlight = new Map<string, Promise<StickerInput>>()
 	private readonly options: PhotoReactionsOptions
 	private disposed = false
 
 	constructor(options: PhotoReactionsOptions) {
-		if (!options || typeof options !== 'object' || typeof options.upload !== 'function' || typeof options.send !== 'function') {
+		// HB-1004 addendum 1: snapshot the ports exactly once;
+		// retaining the caller's options object let a later
+		// mutation swap the upload/send ports mid-flight.
+		const upload = options && typeof options === 'object' ? options.upload : undefined
+		const send = options && typeof options === 'object' ? options.send : undefined
+		const convertToSticker = options && typeof options === 'object' ? options.convertToSticker : undefined
+		const sleepOption = options && typeof options === 'object' ? options.sleep : undefined
+		const nowOption = options && typeof options === 'object' ? options.now : undefined
+		if (typeof upload !== 'function' || typeof send !== 'function') {
 			fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports')
 		}
 
@@ -185,15 +222,29 @@ export class PhotoReactions {
 		// the upload/send ports — a truthy non-function sleep used
 		// to pass construction and escape the send loop as a raw
 		// "sleep is not a function" TypeError with no code.
-		if (options.sleep !== undefined && typeof options.sleep !== 'function') {
+		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
 			fail('photo-reaction-invalid-options', 'PhotoReactions sleep must be a function when supplied')
 		}
 
-		this.options = options
+		if (convertToSticker !== undefined && typeof convertToSticker !== 'function') {
+			fail('photo-reaction-invalid-options', 'PhotoReactions convertToSticker must be a function when supplied')
+		}
+
+		if (nowOption !== undefined && typeof nowOption !== 'function') {
+			fail('photo-reaction-invalid-options', 'PhotoReactions now must be a function when supplied')
+		}
+
+		this.options = {
+			upload: upload as StickerUploadPort,
+			send: send as ReactionSendPort,
+			...(convertToSticker !== undefined ? { convertToSticker } : {}),
+			...(sleepOption !== undefined ? { sleep: sleepOption } : {}),
+			...(nowOption !== undefined ? { now: nowOption } : {})
+		}
 		this.uploadCache = new BoundedMap<string, StickerInput>({
 			maxEntries: MAX_UPLOAD_CACHE_ENTRIES,
 			ttlMs: PHOTO_REACTION_CACHE_TTL_MS,
-			...(options.now !== undefined ? { now: options.now } : {})
+			...(nowOption !== undefined ? { now: nowOption } : {})
 		})
 	}
 
@@ -216,10 +267,16 @@ export class PhotoReactions {
 		// null from a JS caller used to reach the opts.count deref
 		// below as a raw TypeError. Normalise it to the same empty
 		// options the default stands for.
-		const options: StickerReactionOptions = opts ?? {}
+		const rawOptions: StickerReactionOptions = opts ?? {}
+		const countOption = rawOptions.count
+		const delayOption = rawOptions.delayMs
+		const options: StickerReactionOptions = {
+			...(countOption !== undefined ? { count: countOption } : {}),
+			...(delayOption !== undefined ? { delayMs: delayOption } : {})
+		}
 
 		const target = requireKey(key)
-		const list = Array.isArray(stickers) ? stickers : [stickers]
+		const list = Array.isArray(stickers) ? [...stickers] : [stickers]
 		if (list.length === 0) {
 			fail('photo-reaction-invalid-input', 'sendStickerReaction needs at least one sticker buffer')
 		}
@@ -233,10 +290,16 @@ export class PhotoReactions {
 				fail('photo-reaction-invalid-input', 'every sticker must be a non-empty Uint8Array')
 			}
 
-			const hash = createHash('sha256').update(item).digest('hex')
+			// HB-1004 addendum 1: copy the bytes the distinct
+			// verdict was computed from. Keeping the caller's
+			// buffer let a mutation during the first prepare
+			// await turn the second sticker into a copy of the
+			// first, sent twice from cache as if distinct.
+			const snapshot = new Uint8Array(item)
+			const hash = createHash('sha256').update(snapshot).digest('hex')
 			if (!seen.has(hash)) {
 				seen.add(hash)
-				distinct.push(item)
+				distinct.push(snapshot)
 			}
 		}
 
@@ -288,14 +351,40 @@ export class PhotoReactions {
 	dispose(): void {
 		this.disposed = true
 		this.uploadCache.clear()
+		this.prepareInFlight.clear()
 	}
 
 	private async prepare(bytes: Uint8Array): Promise<StickerInput> {
 		const hash = createHash('sha256').update(bytes).digest('hex')
 		const cached = this.uploadCache.get(hash)
 		if (cached !== undefined) {
-			return cached
+			return snapshotDescriptor(cached)
 		}
+
+		// HB-998: concurrent prepares of the same sticker share one
+		// in-flight upload — check-then-await-then-set without this
+		// map let two simultaneous sends of identical bytes both
+		// miss the cache and upload twice, against the recorded
+		// uploaded-once fact. The entry is removed as it settles
+		// (success leaves the cached descriptor behind; failure
+		// leaves nothing, so a retry uploads again).
+		const inFlight = this.prepareInFlight.get(hash)
+		if (inFlight !== undefined) {
+			return snapshotDescriptor(await inFlight)
+		}
+
+		const pending = this.prepareOnce(bytes, hash)
+		this.prepareInFlight.set(hash, pending)
+		try {
+			return await pending
+		} finally {
+			if (this.prepareInFlight.get(hash) === pending) {
+				this.prepareInFlight.delete(hash)
+			}
+		}
+	}
+
+	private async prepareOnce(bytes: Uint8Array, hash: string): Promise<StickerInput> {
 
 		let webp = bytes
 		if (!isWebp(bytes)) {
@@ -344,32 +433,64 @@ export class PhotoReactions {
 		// failed at encode time on the missing fileSha256 and
 		// every retry reused the same poisoned entry instead of
 		// uploading again.
-		if (!uploaded || typeof uploaded !== 'object' || typeof (uploaded as StickerInput).url !== 'string' || (uploaded as StickerInput).url.length === 0) {
+		if (!uploaded || typeof uploaded !== 'object') {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input')
 		}
 
+		// HB-1004 addendum 1: validate and cache a snapshot, so
+		// the port's object cannot change under the cache.
+		uploaded = snapshotDescriptor(uploaded)
+		if (typeof uploaded.url !== 'string' || uploaded.url.length === 0) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input')
+		}
+
+		// HB-974 addendum 1: the guard must be as strict as the
+		// encoder that consumes the descriptor (writeMediaCore):
+		// a non-empty mimetype, the three byte fields exactly 32
+		// bytes when present, and a non-negative mediaKeyTimestamp.
+		// Anything looser still cached a descriptor every send
+		// then failed to encode, for the full 6-hour window.
 		const descriptor = uploaded as StickerInput
-		if (!(descriptor.fileSha256 instanceof Uint8Array) || descriptor.fileSha256.length === 0) {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no fileSha256 bytes')
+		if (typeof descriptor.mimetype !== 'string' || descriptor.mimetype.length === 0) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no mimetype')
 		}
 
-		if (descriptor.fileEncSha256 !== undefined && !(descriptor.fileEncSha256 instanceof Uint8Array)) {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-byte fileEncSha256')
+		if (!(descriptor.fileSha256 instanceof Uint8Array) || descriptor.fileSha256.length !== 32) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no 32-byte fileSha256')
 		}
 
-		if (descriptor.mediaKey !== undefined && !(descriptor.mediaKey instanceof Uint8Array)) {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-byte mediaKey')
+		if (
+			descriptor.fileEncSha256 !== undefined &&
+			(!(descriptor.fileEncSha256 instanceof Uint8Array) || descriptor.fileEncSha256.length !== 32)
+		) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a fileEncSha256 that is not 32 bytes')
+		}
+
+		if (descriptor.mediaKey !== undefined && (!(descriptor.mediaKey instanceof Uint8Array) || descriptor.mediaKey.length !== 32)) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a mediaKey that is not 32 bytes')
 		}
 
 		if (descriptor.directPath !== undefined && typeof descriptor.directPath !== 'string') {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-string directPath')
 		}
 
-		if (descriptor.mediaKeyTimestamp !== undefined && (typeof descriptor.mediaKeyTimestamp !== 'number' || !Number.isFinite(descriptor.mediaKeyTimestamp))) {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a non-finite mediaKeyTimestamp')
+		if (
+			descriptor.mediaKeyTimestamp !== undefined &&
+			(typeof descriptor.mediaKeyTimestamp !== 'number' ||
+				!Number.isFinite(descriptor.mediaKeyTimestamp) ||
+				descriptor.mediaKeyTimestamp < 0)
+		) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid mediaKeyTimestamp')
 		}
 
-		this.uploadCache.set(hash, uploaded)
+		if (
+			descriptor.fileLength !== undefined &&
+			(typeof descriptor.fileLength !== 'number' || !Number.isFinite(descriptor.fileLength) || descriptor.fileLength < 0)
+		) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid fileLength')
+		}
+
+		this.uploadCache.set(hash, snapshotDescriptor(uploaded))
 		return uploaded
 	}
 }

@@ -601,7 +601,9 @@ const makeSignal = () => ({
 	resetPeer: async () => {},
 	ownPreKeyBundle: async () => ({ preKeys: [], signedPreKey: undefined }),
 	identityKeyPair: async () => ({ publicKey: new Uint8Array(33).fill(5) }),
-	registrationId: async () => 1234
+	registrationId: async () => 1234,
+	// HB-789 add. 3: full receive surface required at construction.
+	processGroupDistribution: async () => {}
 })
 
 const makeMessagePort = () => {

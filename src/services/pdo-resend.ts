@@ -83,8 +83,42 @@ const isParticipantMe = (ownJids: readonly (string | undefined)[], candidates: r
  * the one field no candidate can be formed without.
  */
 export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => {
-	if (!input || typeof input !== 'object' || typeof input.targetId !== 'string' || input.targetId.length === 0) {
+	if (!input || typeof input !== 'object') {
 		throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {})
+	}
+
+	// Snapshot every caller field once (HB-1004 addendum 40):
+	// validating one read and using a later one let a getter-backed
+	// input smuggle an empty id, a string ownJids (raw TypeError)
+	// or a string fromMe past the checks below.
+	const targetId: unknown = input.targetId
+	const targetRemoteJid: unknown = input.targetRemoteJid
+	const altRemoteJid: unknown = input.altRemoteJid
+	const targetParticipant: unknown = input.targetParticipant
+	const altParticipant: unknown = input.altParticipant
+	const fallbackParticipant: unknown = input.fallbackParticipant
+	const targetFromMe: unknown = input.targetFromMe
+	const ownJidsInput: unknown = input.ownJids
+	const resolveAltJid: unknown = input.resolveAltJid
+	if (typeof targetId !== 'string' || targetId.length === 0) {
+		throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {})
+	}
+
+	// HB-806 addendum 1: the JID fields join the boundary checks —
+	// a number/object remoteJid or participant used to land verbatim
+	// in the result keys, which then match no stored record.
+	// Null/undefined stay tolerated as "omitted".
+	const jidFields: ReadonlyArray<readonly [string, unknown]> = [
+		['targetRemoteJid', targetRemoteJid],
+		['altRemoteJid', altRemoteJid],
+		['targetParticipant', targetParticipant],
+		['altParticipant', altParticipant],
+		['fallbackParticipant', fallbackParticipant]
+	]
+	for (const [field, value] of jidFields) {
+		if (value !== undefined && value !== null && (typeof value !== 'string' || value.length === 0)) {
+			throw new KernelError('pdo-resend/invalid-input', `${field} must be a non-empty JID string when present`, {})
+		}
 	}
 
 	// HB-806: the optional direction inputs are shape-checked at
@@ -93,26 +127,29 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 	// targetFromMe leaked verbatim into every result key's fromMe.
 	// Null stays tolerated as "omitted", matching the existing
 	// ?? / uncertain semantics below.
-	if (input.ownJids !== undefined && input.ownJids !== null && !Array.isArray(input.ownJids)) {
+	if (ownJidsInput !== undefined && ownJidsInput !== null && !Array.isArray(ownJidsInput)) {
 		throw new KernelError('pdo-resend/invalid-input', 'ownJids must be an array of JID strings when present', {})
 	}
 
-	if (input.targetFromMe !== undefined && input.targetFromMe !== null && typeof input.targetFromMe !== 'boolean') {
+	if (targetFromMe !== undefined && targetFromMe !== null && typeof targetFromMe !== 'boolean') {
 		throw new KernelError('pdo-resend/invalid-input', 'targetFromMe must be a boolean when present', {})
 	}
 
-	const { targetId, targetRemoteJid, targetParticipant, fallbackParticipant } = input
-	const resolveAlt = (jid: string | undefined, supplied: string | undefined): string | undefined => {
-		if (supplied !== undefined && supplied.length > 0) {
+	const ownJids: readonly (string | undefined)[] = Array.isArray(ownJidsInput) ? [...(ownJidsInput as (string | undefined)[])] : []
+	const remoteJid = (targetRemoteJid ?? undefined) as string | undefined
+	const participant = (targetParticipant ?? undefined) as string | undefined
+	const fallback = (fallbackParticipant ?? undefined) as string | undefined
+	const resolveAlt = (jid: string | undefined, supplied: unknown): string | undefined => {
+		if (typeof supplied === 'string' && supplied.length > 0) {
 			return supplied
 		}
 
-		if (jid === undefined || jid.length === 0 || typeof input.resolveAltJid !== 'function') {
+		if (jid === undefined || jid.length === 0 || typeof resolveAltJid !== 'function') {
 			return undefined
 		}
 
 		try {
-			const resolved = input.resolveAltJid(jid)
+			const resolved: unknown = (resolveAltJid as (jid: string) => unknown)(jid)
 			return typeof resolved === 'string' && resolved.length > 0 ? resolved : undefined
 		} catch {
 			// A failing resolver degrades to "no alternate form known";
@@ -121,11 +158,11 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		}
 	}
 
-	const resolvedAltRemoteJid = resolveAlt(targetRemoteJid, input.altRemoteJid)
-	const resolvedAltParticipant = resolveAlt(targetParticipant, input.altParticipant)
-	const uncertainFromMe = input.targetFromMe === undefined || input.targetFromMe === null
+	const resolvedAltRemoteJid = resolveAlt(remoteJid, altRemoteJid)
+	const resolvedAltParticipant = resolveAlt(participant, altParticipant)
+	const uncertainFromMe = targetFromMe === undefined || targetFromMe === null
 	const computedFromMe =
-		input.targetFromMe ?? isParticipantMe(input.ownJids ?? [], [targetParticipant, resolvedAltParticipant, fallbackParticipant])
+		(targetFromMe as boolean | undefined) ?? isParticipantMe(ownJids, [participant, resolvedAltParticipant, fallback])
 
 	const keys: PdoResendKey[] = []
 	const seen = new Set<string>()
@@ -140,30 +177,30 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 	}
 
 	const baseKey: PdoResendKey = {
-		...(targetRemoteJid !== undefined ? { remoteJid: targetRemoteJid } : {}),
+		...(remoteJid !== undefined ? { remoteJid: remoteJid } : {}),
 		id: targetId,
 		fromMe: computedFromMe,
-		...(targetParticipant !== undefined ? { participant: targetParticipant } : {})
+		...(participant !== undefined ? { participant: participant } : {})
 	}
 	push(baseKey)
-	if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+	if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== participant) {
 		push({
-			...(targetRemoteJid !== undefined ? { remoteJid: targetRemoteJid } : {}),
+			...(remoteJid !== undefined ? { remoteJid: remoteJid } : {}),
 			id: targetId,
 			fromMe: computedFromMe,
 			participant: resolvedAltParticipant
 		})
 	}
 
-	const altRemoteDiffers = resolvedAltRemoteJid !== undefined && resolvedAltRemoteJid !== targetRemoteJid
+	const altRemoteDiffers = resolvedAltRemoteJid !== undefined && resolvedAltRemoteJid !== remoteJid
 	if (altRemoteDiffers) {
 		push({
 			remoteJid: resolvedAltRemoteJid as string,
 			id: targetId,
 			fromMe: computedFromMe,
-			...(targetParticipant !== undefined ? { participant: targetParticipant } : {})
+			...(participant !== undefined ? { participant: participant } : {})
 		})
-		if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+		if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== participant) {
 			push({ remoteJid: resolvedAltRemoteJid as string, id: targetId, fromMe: computedFromMe, participant: resolvedAltParticipant })
 		}
 	}
@@ -180,7 +217,7 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		// record sits under the participant's alternate form AND the
 		// flipped direction; omitting those two combinations left
 		// such records unreachable by any enumerated key.
-		if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+		if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== participant) {
 			push({ ...baseKey, participant: resolvedAltParticipant, fromMe: !computedFromMe })
 		}
 
@@ -189,9 +226,9 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 				remoteJid: resolvedAltRemoteJid as string,
 				id: targetId,
 				fromMe: !computedFromMe,
-				...(targetParticipant !== undefined ? { participant: targetParticipant } : {})
+				...(participant !== undefined ? { participant: participant } : {})
 			})
-			if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== targetParticipant) {
+			if (resolvedAltParticipant !== undefined && resolvedAltParticipant !== participant) {
 				push({
 					remoteJid: resolvedAltRemoteJid as string,
 					id: targetId,

@@ -121,9 +121,18 @@ const newKey = (): string => randomBytes(10).toString('hex')
  * its query had already departed — so refuse it at this choke
  * point with a structured error instead.
  */
-const normalizeGroupId = (id: string): string => {
+const normalizeGroupId = (id: string, errorCode = 'service/invalid-request'): string => {
 	if (typeof id !== 'string') {
-		throw new KernelError('service/invalid-request', 'a group id must be a string', {})
+		throw new KernelError(errorCode, 'a group id must be a string', {})
+	}
+
+	// HB-849 add. 3: an empty or whitespace-only id used to
+	// normalize to the group server address itself ('@g.us') or a
+	// whitespace userpart (' @g.us'), so the query departed to the
+	// server address and resolved as a success. An id with no
+	// userpart, no domain, or any whitespace names no group.
+	if (id.length === 0 || /\s/.test(id) || id.startsWith('@') || id.endsWith('@')) {
+		throw new KernelError(errorCode, 'a group id must carry a non-empty userpart', {})
 	}
 
 	return id.includes('@') ? id : `${id}@g.us`
@@ -135,7 +144,7 @@ const normalizeGroupId = (id: string): string => {
  * every later fetch. GroupMetadata is a flat record plus a flat
  * participant list, so a two-level copy is a complete copy.
  */
-const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => ({
+export const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => ({
 	...metadata,
 	participants: metadata.participants.map((participant) => ({ ...participant })),
 	...(metadata.encryptionKeys !== undefined
@@ -216,7 +225,10 @@ const parseGroupEncryptionKey = (node: BinaryNode | undefined): GroupEncryptionK
 	return {
 		keyId,
 		keyUpdateTime,
-		key: node.content
+		// HB-1004 add. 49: copy the wire bytes — the parsed key used
+		// to alias the response node's own buffer, so mutating the
+		// metadata key rewrote the node (and every re-parse of it).
+		key: new Uint8Array(node.content)
 	}
 }
 
@@ -231,7 +243,7 @@ export const parseGroupNode = (group: BinaryNode | undefined): GroupMetadata => 
 		throw new KernelError('groups/invalid-response', 'group node carried no id', {})
 	}
 
-	const id = normalizeGroupId(rawId)
+	const id = normalizeGroupId(rawId, 'groups/invalid-response')
 	const descNode = childOf(group, 'description')
 	const participants: GroupParticipant[] = []
 	for (const entry of childrenNamed(group, 'participant').slice(0, MAX_PARTICIPANTS)) {
@@ -455,8 +467,18 @@ export class GroupsService implements DomainService {
 
 		if (this.unsubscribeGroupParticipantsUpdate === undefined) {
 			this.unsubscribeGroupParticipantsUpdate = this.bus.on('group-participants.update', (payload) => {
-				if (typeof payload.id === 'string') {
-					this.invalidateGroupMetadata(payload.id)
+				// HB-1004 add. 44: snapshot the id once — a getter that
+				// flips between the type check and the invalidation
+				// used to invalidate a different group than the one
+				// the event named.
+				const payloadId = payload.id
+				if (typeof payloadId === 'string') {
+					try {
+						this.invalidateGroupMetadata(payloadId)
+					} catch {
+						// A malformed id names no cached group; a bus
+						// listener must not throw back into the emitter.
+					}
 				}
 			})
 		}
@@ -606,12 +628,61 @@ export class GroupsService implements DomainService {
 		}
 
 		const record = update as Record<string, unknown>
-		if (Array.isArray(record.participants)) {
+		// HB-1004 add. 44: snapshot every field exactly once. Each
+		// field used to be read twice (type check, then assignment),
+		// so a getter flipping between the reads wrote wrong-typed
+		// values (subject 42, announce "false") into the cache, and
+		// a flipping id retargeted the merge to another group.
+		const participants = record.participants
+		if (Array.isArray(participants)) {
 			return
 		}
 
-		const id = typeof record.id === 'string' ? record.id : undefined
-		if (id === undefined) {
+		const id = record.id
+		if (typeof id !== 'string') {
+			return
+		}
+
+		const subject = record.subject
+		const description = record.description
+		const descriptionId = record.descriptionId
+		const announce = record.announce
+		const restrict = record.restrict
+		const joinApprovalMode = record.joinApprovalMode
+		const ephemeralDuration = record.ephemeralDuration
+		const memberAddMode = record.memberAddMode
+		// HB-912 add. 2: ephemeralDuration was merged on a bare
+		// typeof check, so NaN / negative / fractional / huge
+		// values landed in the cache and were served as fact. Only
+		// the range toggleEphemeral itself accepts may merge.
+		const ephemeralValid =
+			typeof ephemeralDuration === 'number' &&
+			Number.isSafeInteger(ephemeralDuration) &&
+			ephemeralDuration >= 0 &&
+			ephemeralDuration <= MAX_EPHEMERAL_DURATION_SECONDS
+		const hasMergeableField =
+			typeof subject === 'string' ||
+			typeof description === 'string' ||
+			typeof descriptionId === 'string' ||
+			typeof announce === 'boolean' ||
+			typeof restrict === 'boolean' ||
+			typeof joinApprovalMode === 'boolean' ||
+			ephemeralValid ||
+			memberAddMode === 'admin' ||
+			memberAddMode === 'all_member'
+		// HB-672 add. 5: an update carrying no mergeable field (the
+		// picture-delete { id } shape) merged nothing yet still
+		// bumped the write sequence and retired an in-flight
+		// fetch's ticket. A merge that changes no metadata field
+		// must leave the cache generation untouched.
+		if (!hasMergeableField) {
+			return
+		}
+
+		let key: string
+		try {
+			key = normalizeGroupId(id)
+		} catch {
 			return
 		}
 
@@ -624,7 +695,6 @@ export class GroupsService implements DomainService {
 		// leaving any trace, and the in-flight fetch (or a stale
 		// bulk result) then wrote its pre-merge snapshot over a
 		// change it never saw.
-		const key = normalizeGroupId(id)
 		this.metadataFetchTicket.delete(key)
 		this.bumpCacheSeq(key)
 
@@ -633,29 +703,29 @@ export class GroupsService implements DomainService {
 			return
 		}
 
-		if (typeof record.subject === 'string') {
-			cached.subject = record.subject
+		if (typeof subject === 'string') {
+			cached.subject = subject
 		}
-		if (typeof record.description === 'string') {
-			cached.description = record.description
+		if (typeof description === 'string') {
+			cached.description = description
 		}
-		if (typeof record.descriptionId === 'string') {
-			cached.descriptionId = record.descriptionId
+		if (typeof descriptionId === 'string') {
+			cached.descriptionId = descriptionId
 		}
-		if (typeof record.announce === 'boolean') {
-			cached.announce = record.announce
+		if (typeof announce === 'boolean') {
+			cached.announce = announce
 		}
-		if (typeof record.restrict === 'boolean') {
-			cached.restrict = record.restrict
+		if (typeof restrict === 'boolean') {
+			cached.restrict = restrict
 		}
-		if (typeof record.joinApprovalMode === 'boolean') {
-			cached.joinApprovalMode = record.joinApprovalMode
+		if (typeof joinApprovalMode === 'boolean') {
+			cached.joinApprovalMode = joinApprovalMode
 		}
-		if (typeof record.ephemeralDuration === 'number') {
-			cached.ephemeralDuration = record.ephemeralDuration
+		if (ephemeralValid) {
+			cached.ephemeralDuration = ephemeralDuration as number
 		}
-		if (record.memberAddMode === 'admin' || record.memberAddMode === 'all_member') {
-			cached.memberAddMode = record.memberAddMode
+		if (memberAddMode === 'admin' || memberAddMode === 'all_member') {
+			cached.memberAddMode = memberAddMode
 		}
 
 		// The ticket retirement and sequence move for this merge
@@ -676,12 +746,25 @@ export class GroupsService implements DomainService {
 		return this.iq.queryIq({ to: normalizeGroupId(jid), xmlns: 'w:g2', type, children })
 	}
 
+	/**
+	 * HB-849 add. 3: queries addressed to the group server itself
+	 * (create / leave / invite) bypass normalizeGroupId, which now
+	 * refuses the bare server address as a caller-supplied group id.
+	 */
+	private groupServerQuery(type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
+		return this.iq.queryIq({ to: GROUP_SERVER_JID, xmlns: 'w:g2', type, children })
+	}
+
 	async getGroupMetadata(jid: string, options?: { fresh?: boolean }): Promise<GroupMetadata> {
 		// HB-793: the cache is keyed by the normalized id parseGroupNode
 		// produces, so lookups, coalescing and the query itself must use
 		// that form — a bare caller id otherwise never hits the cache.
 		const key = normalizeGroupId(jid)
-		if (options?.fresh !== true) {
+		// Snapshot once (HB-1004 addendum 25): a getter-backed options
+		// object answering false then true skipped both the cache
+		// check's in-flight registration and coalescing.
+		const fresh = options?.fresh === true
+		if (!fresh) {
 			const cached = this.metadataCache.get(key)
 			if (cached !== undefined) {
 				// LRU touch: a hit makes the entry the most recent.
@@ -705,13 +788,24 @@ export class GroupsService implements DomainService {
 		const fetch = (async (): Promise<GroupMetadata> => {
 			const result = await this.groupQuery(key, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }])
 			const metadata = parseMetadataResponse(result)
+			// HB-1007: the response identity was never checked against
+			// the request — metadata for a different group was
+			// returned to this caller and cached under the other id,
+			// while the requested group stayed uncached. A response
+			// naming another group answers a question nobody asked.
+			if (metadata.id !== key) {
+				throw new KernelError('groups/invalid-response', 'group metadata response named a different group than requested', {
+					requested: key,
+					received: metadata.id
+				})
+			}
 			if (this.metadataFetchTicket.get(key) === ticket) {
 				this.cacheMetadata(metadata)
 			}
 
 			return metadata
 		})()
-		if (options?.fresh !== true) {
+		if (!fresh) {
 			this.metadataInFlight.set(key, fetch)
 		}
 
@@ -746,11 +840,17 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'createGroup requires an array of participant jids', {})
 		}
 
+		// HB-1004 add. 30: snapshot the elements once, before
+		// validation — the wire map used to re-read the caller's
+		// array, so an element getter valid at validation could
+		// depart as an empty or retargeted jid.
+		const participantList = [...participants]
+
 		// HB-851 (+ add. 1): an element that is not a non-empty
 		// string used to go out as a <participant> whose jid the
 		// encoder dropped (or an empty jid verbatim), so the group
 		// was created without that member while the call resolved.
-		for (const participant of participants) {
+		for (const participant of participantList) {
 			if (typeof participant !== 'string' || participant.length === 0) {
 				throw new KernelError('service/invalid-request', 'createGroup participants must be non-empty string jids', {})
 			}
@@ -760,19 +860,19 @@ export class GroupsService implements DomainService {
 		// oversize participant list cannot be batched the way list-shaped
 		// calls are: splitting it would create several groups, or one
 		// group silently missing members. Refuse it loudly instead.
-		if (participants.length > MAX_PARTICIPANTS) {
+		if (participantList.length > MAX_PARTICIPANTS) {
 			throw new KernelError(
 				'service/invalid-request',
-				`createGroup accepts at most ${MAX_PARTICIPANTS} participants per group, got ${participants.length}`,
-				{ count: participants.length, max: MAX_PARTICIPANTS }
+				`createGroup accepts at most ${MAX_PARTICIPANTS} participants per group, got ${participantList.length}`,
+				{ count: participantList.length, max: MAX_PARTICIPANTS }
 			)
 		}
 
-		const result = await this.groupQuery(GROUP_SERVER_JID, 'set', [
+		const result = await this.groupServerQuery('set', [
 			{
 				tag: 'create',
 				attrs: { subject, key: newKey() },
-				content: participants.map((jid) => ({ tag: 'participant', attrs: { jid } }))
+				content: participantList.map((jid) => ({ tag: 'participant', attrs: { jid } }))
 			}
 		])
 		let metadata: GroupMetadata
@@ -792,17 +892,19 @@ export class GroupsService implements DomainService {
 				'create group response carried no usable group node; the group may already exist on the server',
 				{
 					subject,
-					participants: [...participants],
+					participants: [...participantList],
 					recovery: 'fetchAllParticipating',
 					parseError: error instanceof Error ? error.message : String(error)
 				}
 			)
 		}
 
-		// HB-794: the cache holds a copy — the returned/emitted object
-		// stays reachable by the host and its listeners.
+		// HB-794: the cache holds a copy — the returned object stays
+		// reachable by the host. HB-1004 add. 49: the emit carries
+		// its own copy too, so a listener mutating the upsert
+		// cannot poison the object this caller receives.
 		this.cacheMetadata(copyGroupMetadata(metadata))
-		this.bus?.emit('groups.upsert', { groups: [metadata] })
+		this.bus?.emit('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
 		return metadata
 	}
 
@@ -815,7 +917,7 @@ export class GroupsService implements DomainService {
 		// query departs (HB-804's departed-then-failed facet).
 		const id = normalizeGroupId(jid)
 		try {
-			await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id } }] }])
+			await this.groupServerQuery('set', [{ tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id } }] }])
 		} catch (error) {
 			// HB-865 add. 1: a failure here can mean the response was
 			// lost AFTER the server applied the leave, so the cached
@@ -913,7 +1015,14 @@ export class GroupsService implements DomainService {
 	}
 
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
-		if (!Array.isArray(participants) || participants.length === 0) {
+		// HB-1004 (+ add. 30): snapshot the caller's array once, at
+		// the head. Validation used to run over the live array and
+		// each batch was sliced from it after the previous batch's
+		// await, so a mutation mid-flight sent unvalidated elements
+		// (or silently dropped validated ones), and an element
+		// getter could flip between validation and the wire.
+		const participantList = Array.isArray(participants) ? [...participants] : participants
+		if (!Array.isArray(participantList) || participantList.length === 0) {
 			throw new KernelError('service/invalid-request', 'participantsUpdate requires at least one participant', {})
 		}
 
@@ -925,7 +1034,7 @@ export class GroupsService implements DomainService {
 		// and a batch of only such elements still emitted a
 		// group-participants.update naming nobody. Validate the
 		// whole list before any stanza is sent.
-		for (const participant of participants) {
+		for (const participant of participantList) {
 			if (typeof participant !== 'string' || participant.length === 0) {
 				throw new KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {})
 			}
@@ -950,8 +1059,8 @@ export class GroupsService implements DomainService {
 		// no requested participant is silently dropped.
 		const outcomes: ParticipantOutcome[] = []
 		try {
-			for (let offset = 0; offset < participants.length; offset += MAX_PARTICIPANTS) {
-				const batch = participants.slice(offset, offset + MAX_PARTICIPANTS)
+			for (let offset = 0; offset < participantList.length; offset += MAX_PARTICIPANTS) {
+				const batch = participantList.slice(offset, offset + MAX_PARTICIPANTS)
 				const result = await this.groupQuery(jid, 'set', [
 					{
 						tag: action,
@@ -972,9 +1081,19 @@ export class GroupsService implements DomainService {
 				// parser (parseGroupNode) — an anomalous response naming
 				// far more participants than were requested must not
 				// grow the outcomes or the emit without bound.
+				// HB-1007: an outcome naming a jid this batch never
+				// requested was accepted and, at status '200', emitted
+				// as applied. Only requested jids earn outcomes; a
+				// bare requested id matches its full-jid answer form.
+				const requested = new Set(batch)
+				const requestedBare = new Set(batch.filter((entry) => !entry.includes('@')))
 				for (const entry of childrenNamed(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
 					const entryJid = attrOf(entry, 'jid')
 					if (!entryJid) {
+						continue
+					}
+
+					if (!requested.has(entryJid) && !requestedBare.has(entryJid.split('@')[0] ?? '')) {
 						continue
 					}
 
@@ -1071,7 +1190,7 @@ export class GroupsService implements DomainService {
 
 	async acceptInvite(code: string): Promise<string> {
 		this.assertInviteCode(code)
-		const result = await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'invite', attrs: { code } }])
+		const result = await this.groupServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		const joined = attrOf(childOf(result, 'group'), 'jid')
 		if (!joined) {
 			// HB-883: the invite was already consumed by the query
@@ -1093,7 +1212,7 @@ export class GroupsService implements DomainService {
 
 	async acceptInviteWithStatus(code: string): Promise<{ status: 'joined' | 'pending'; jid?: string }> {
 		this.assertInviteCode(code)
-		const result = await this.groupQuery(GROUP_SERVER_JID, 'set', [{ tag: 'invite', attrs: { code } }])
+		const result = await this.groupServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		const groupNode = childOf(result, 'group')
 		if (groupNode) {
 			const joined: { status: 'joined' | 'pending'; jid?: string } = { status: 'joined' }
@@ -1130,7 +1249,7 @@ export class GroupsService implements DomainService {
 
 	async getInviteInfo(code: string): Promise<GroupMetadata> {
 		this.assertInviteCode(code)
-		const result = await this.groupQuery(GROUP_SERVER_JID, 'get', [{ tag: 'invite', attrs: { code } }])
+		const result = await this.groupServerQuery('get', [{ tag: 'invite', attrs: { code } }])
 		return parseMetadataResponse(result)
 	}
 
@@ -1146,11 +1265,19 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'group settingUpdate requires a setting object', {})
 		}
 
-		if (setting.announce !== undefined && typeof setting.announce !== 'boolean') {
+		// HB-1004 add. 16: snapshot each field exactly once.
+		// Validation, the empty check, the wire tag and the emit
+		// used to re-read the caller's object, so a getter flipping
+		// after validation reversed the command (announce false
+		// departed as 'announcement') and emitted the flipped value.
+		const announce = setting.announce
+		const restrict = setting.restrict
+		const memberAddMode = setting.memberAddMode
+		if (announce !== undefined && typeof announce !== 'boolean') {
 			throw new KernelError('service/invalid-request', 'group settingUpdate announce must be a boolean when present', {})
 		}
 
-		if (setting.restrict !== undefined && typeof setting.restrict !== 'boolean') {
+		if (restrict !== undefined && typeof restrict !== 'boolean') {
 			throw new KernelError('service/invalid-request', 'group settingUpdate restrict must be a boolean when present', {})
 		}
 
@@ -1160,7 +1287,7 @@ export class GroupsService implements DomainService {
 		// out, the member-add mode was silently dropped. Accept the
 		// key with the same validation and wire shape as the dedicated
 		// memberAddMode method below.
-		if (setting.memberAddMode !== undefined && setting.memberAddMode !== 'admin' && setting.memberAddMode !== 'all_member') {
+		if (memberAddMode !== undefined && memberAddMode !== 'admin' && memberAddMode !== 'all_member') {
 			throw new KernelError(
 				'service/invalid-request',
 				"group settingUpdate memberAddMode must be 'admin' or 'all_member' when present",
@@ -1171,7 +1298,7 @@ export class GroupsService implements DomainService {
 		// HB-729 add. 4: an empty setting (or one whose keys are all
 		// undefined) used to resolve as a success while sending
 		// nothing; refuse it like chatModify refuses an empty mod.
-		if (setting.announce === undefined && setting.restrict === undefined && setting.memberAddMode === undefined) {
+		if (announce === undefined && restrict === undefined && memberAddMode === undefined) {
 			throw new KernelError('service/invalid-request', 'group settingUpdate requires at least one defined setting', {})
 		}
 
@@ -1190,28 +1317,28 @@ export class GroupsService implements DomainService {
 		const applied: { announce?: boolean; restrict?: boolean; memberAddMode?: 'admin' | 'all_member' } = {}
 		let attempted = false
 		try {
-			if (setting.announce !== undefined) {
+			if (announce !== undefined) {
 				attempted = true
-				await this.groupQuery(jid, 'set', [{ tag: setting.announce ? 'announcement' : 'not_announcement', attrs: {} }])
-				applied.announce = setting.announce
+				await this.groupQuery(jid, 'set', [{ tag: announce ? 'announcement' : 'not_announcement', attrs: {} }])
+				applied.announce = announce
 			}
 
-			if (setting.restrict !== undefined) {
+			if (restrict !== undefined) {
 				attempted = true
-				await this.groupQuery(jid, 'set', [{ tag: setting.restrict ? 'locked' : 'unlocked', attrs: {} }])
-				applied.restrict = setting.restrict
+				await this.groupQuery(jid, 'set', [{ tag: restrict ? 'locked' : 'unlocked', attrs: {} }])
+				applied.restrict = restrict
 			}
 
-			if (setting.memberAddMode !== undefined) {
+			if (memberAddMode !== undefined) {
 				attempted = true
 				await this.groupQuery(jid, 'set', [
 					{
 						tag: 'member_add_mode',
 						attrs: {},
-						content: setting.memberAddMode === 'all_member' ? 'all_member_add' : 'admin_add'
+						content: memberAddMode === 'all_member' ? 'all_member_add' : 'admin_add'
 					}
 				])
-				applied.memberAddMode = setting.memberAddMode
+				applied.memberAddMode = memberAddMode
 			}
 		} finally {
 			if (attempted) {
@@ -1367,9 +1494,22 @@ export class GroupsService implements DomainService {
 		// merging the emit into its store must not regress a newer
 		// value it already applied from a notification.
 		const staleIds = new Set<string>()
+		// HB-795 add. 7: a duplicated id inside one bulk response
+		// used to stale itself — the first copy's cache write moved
+		// the sequence, so the second copy read as stale, was
+		// filtered from the emit, yet still won the return value:
+		// return, cache and emit gave three answers. The first
+		// copy of an id wins everywhere; later duplicates are
+		// skipped before they can touch any of the three.
+		const seenIds = new Set<string>()
 		for (const groupNode of childrenNamed(groupsNode, 'group').slice(0, MAX_PARTICIPATING_GROUPS)) {
 			try {
 				const meta = parseGroupNode(groupNode)
+				if (seenIds.has(meta.id)) {
+					continue
+				}
+
+				seenIds.add(meta.id)
 				data[meta.id] = meta
 				// HB-795: this bulk result is newer than a single
 				// fetch that was already in flight when the bulk
@@ -1405,7 +1545,14 @@ export class GroupsService implements DomainService {
 			}
 		}
 
-		this.bus?.emit('groups.update', { groups: Object.values(data).filter((meta) => !staleIds.has(meta.id)) })
+		// HB-1004 add. 49: emit copies so a listener cannot poison
+		// the records this caller receives (the cache already holds
+		// its own copies).
+		this.bus?.emit('groups.update', {
+			groups: Object.values(data)
+				.filter((meta) => !staleIds.has(meta.id))
+				.map(copyGroupMetadata)
+		})
 		return data
 	}
 }

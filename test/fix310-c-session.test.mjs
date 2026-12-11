@@ -1062,6 +1062,14 @@ class MsgStubSignal {
 		return this.plaintext
 	}
 
+	// Receive-side group surface: required at construction since
+	// HB-789 addendum 3 / HB-778 addendum 1 (batch C2).
+	async decryptFromGroup() {
+		throw new Error('not used by these tests')
+	}
+
+	async processGroupDistribution() {}
+
 	async ownPreKeyBundle() {
 		const pub = (fill) => {
 			const out = new Uint8Array(33)
@@ -1473,12 +1481,21 @@ const patchSpec = {
 	actionInner: boolAction(true)
 }
 
+// Fixture note: index values are full 32-byte value MACs — a short
+// value is refused at adoption (HB-593 add. 1), so the deep-copy
+// probes below carry real-width MACs with marker bytes.
+const valueMac = (markers) => {
+	const mac = new Uint8Array(32)
+	mac.set(markers)
+	return mac
+}
+
 test('HB-928: resyncCollection deep-copies the snapshot index values', () => {
 	const patcher = new AppStatePatcher(appOkPort, { keys: () => appKeys })
 	const snapshot = {
 		version: 3,
 		hash: new Uint8Array(128),
-		indexValueMap: new Map([['k1', new Uint8Array([1, 2, 3])]])
+		indexValueMap: new Map([['k1', valueMac([1, 2, 3])]])
 	}
 	patcher.resyncCollection('regular_low', snapshot)
 	snapshot.indexValueMap.get('k1')[0] = 99
@@ -1491,7 +1508,7 @@ test('HB-928: collectionState returns a deep copy — mutating it does not corru
 	patcher.resyncCollection('regular_low', {
 		version: 3,
 		hash: new Uint8Array(128),
-		indexValueMap: new Map([['k1', new Uint8Array([1, 2, 3])]])
+		indexValueMap: new Map([['k1', valueMac([1, 2, 3])]])
 	})
 	const snapshot = patcher.collectionState('regular_low')
 	snapshot.indexValueMap.get('k1')[1] = 77
@@ -1502,7 +1519,7 @@ test('HB-928: a keys-provider state is deep-copied when adopted', () => {
 	const provided = {
 		version: 5,
 		hash: new Uint8Array(128).fill(0xab),
-		indexValueMap: new Map([['k9', new Uint8Array([9, 9])]])
+		indexValueMap: new Map([['k9', valueMac([9, 9])]])
 	}
 	const provider = { keys: () => appKeys, state: () => provided }
 	const patcher = new AppStatePatcher(appOkPort, provider)

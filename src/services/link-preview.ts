@@ -92,18 +92,24 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 		extended.description = description
 	}
 
-	if (record['jpegThumbnail'] !== undefined) {
-		if (!(record['jpegThumbnail'] instanceof Uint8Array) || (record['jpegThumbnail'] as Uint8Array).length === 0) {
+	// HB-1004 addendum 17: snapshot the thumbnail exactly once
+	// (and copy it) — validating one read and assigning a later
+	// one let a getter swap in an empty buffer that failed
+	// downstream with a different code than the plain control.
+	const jpegThumbnail = record['jpegThumbnail']
+	if (jpegThumbnail !== undefined) {
+		if (!(jpegThumbnail instanceof Uint8Array) || jpegThumbnail.length === 0) {
 			return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
 				what: 'socialPreview.jpegThumbnail'
 			})
 		}
 
-		extended.jpegThumbnail = record['jpegThumbnail'] as Uint8Array
+		extended.jpegThumbnail = new Uint8Array(jpegThumbnail)
 	}
 
 	const deferred: SocialPreviewDeferred[] = []
-	if (record['videoEndCard'] !== undefined && record['videoEndCard'] !== null) {
+	const videoEndCard = record['videoEndCard']
+	if (videoEndCard !== undefined && videoEndCard !== null) {
 		deferred.push({ kind: 'videoEndCard', reason: VIDEO_END_CARD_DEFERRED_REASON })
 	}
 

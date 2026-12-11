@@ -31,9 +31,18 @@ const newKey = () => (0, node_crypto_1.randomBytes)(10).toString('hex');
  * non-string id is refused here with a structured error instead of
  * surfacing later as a raw TypeError.
  */
-const normalizeId = (id) => {
+const normalizeId = (id, errorCode = 'service/invalid-request') => {
     if (typeof id !== 'string') {
-        throw new errors_js_1.KernelError('service/invalid-request', 'a community id must be a string', {});
+        throw new errors_js_1.KernelError(errorCode, 'a community id must be a string', {});
+    }
+    // HB-849 add. 4: a whitespace-only id or the bare server
+    // address ('@g.us') used to pass through as ' @g.us' / the
+    // server address itself, so the query departed there and
+    // resolved, and the wire parser fabricated the same id into
+    // metadata. An id with no userpart, no domain, or any
+    // whitespace names no community.
+    if (id.length === 0 || /\s/.test(id) || id.startsWith('@') || id.endsWith('@')) {
+        throw new errors_js_1.KernelError(errorCode, 'a community id must carry a non-empty userpart', {});
     }
     return id.includes('@') ? id : `${id}@g.us`;
 };
@@ -55,14 +64,20 @@ const assertParticipants = (participants, what) => {
     if (!Array.isArray(participants) || participants.length === 0) {
         throw new errors_js_1.KernelError('service/invalid-request', `${what} requires at least one participant`, {});
     }
-    for (const participant of participants) {
+    // HB-1004 add. 30: snapshot the elements once, before
+    // validation — callers used to map the live array onto the
+    // wire after this check, so an element getter valid here
+    // could depart as an empty or retargeted jid.
+    const participantList = [...participants];
+    for (const participant of participantList) {
         if (typeof participant !== 'string' || participant.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {});
         }
     }
-    if (participants.length > MAX_PARTICIPANTS) {
-        throw new errors_js_1.KernelError('service/invalid-request', `${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${participants.length}`, { count: participants.length, max: MAX_PARTICIPANTS });
+    if (participantList.length > MAX_PARTICIPANTS) {
+        throw new errors_js_1.KernelError('service/invalid-request', `${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${participantList.length}`, { count: participantList.length, max: MAX_PARTICIPANTS });
     }
+    return participantList;
 };
 /**
  * Strict non-negative integer parse for server-supplied values that
@@ -96,7 +111,7 @@ const parseCommunityNode = (community) => {
     if (!rawId) {
         throw new errors_js_1.KernelError('communities/invalid-response', 'community node carried no id', {});
     }
-    const id = normalizeId(rawId);
+    const id = normalizeId(rawId, 'communities/invalid-response');
     const participants = [];
     for (const entry of (0, iq_js_1.childrenNamed)(community, 'participant').slice(0, MAX_PARTICIPANTS)) {
         const participantId = (0, iq_js_1.participantIdOf)(entry);
@@ -192,8 +207,19 @@ const parseCommunityNode = (community) => {
     return metadata;
 };
 exports.parseCommunityNode = parseCommunityNode;
+/**
+ * HB-1004 add. 49: the emitted object and the returned object used
+ * to be the same instance, so a bus listener mutating the emit
+ * poisoned the caller's result. CommunityMetadata is a flat record
+ * plus a flat participant list, so a two-level copy is complete
+ * (mirrors copyGroupMetadata).
+ */
+const copyCommunityMetadata = (metadata) => ({
+    ...metadata,
+    participants: metadata.participants.map((participant) => ({ ...participant }))
+});
 /** Read the per-participant outcomes under one named response node. */
-const parseParticipantOutcomes = (node, operation) => {
+const parseParticipantOutcomes = (node, operation, participantList) => {
     if (!node) {
         throw new errors_js_1.KernelError('communities/invalid-response', `${operation} response carried no outcome node`, {});
     }
@@ -201,11 +227,21 @@ const parseParticipantOutcomes = (node, operation) => {
     // outcome at all — reporting it with the default '200' would
     // fabricate a success the server never stated.
     const outcomes = [];
+    // HB-1007 add. 1: an outcome naming a jid this call never
+    // requested was accepted and, at status '200', emitted as
+    // applied (mirrors the HB-1007 group filter). Only requested
+    // jids earn outcomes; a bare requested id matches its
+    // full-jid answer form.
+    const requested = new Set(participantList);
+    const requestedBare = new Set(participantList.filter((entry) => !entry.includes('@')));
     // HB-982: cap the response like every sibling parser — an
     // anomalous response must not grow the outcomes without bound.
     for (const entry of (0, iq_js_1.childrenNamed)(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
         const jid = (0, iq_js_1.participantIdOf)(entry);
         if (!jid) {
+            continue;
+        }
+        if (!requested.has(jid) && !requestedBare.has(jid.split('@')[0] ?? '')) {
             continue;
         }
         outcomes.push({ jid, status: (0, iq_js_1.attrOf)(entry, 'error') ?? '200' });
@@ -237,11 +273,47 @@ class CommunitiesService {
         // is refused before anything is sent.
         return this.iq.queryIq({ to: normalizeId(jid), xmlns: 'w:g2', type, children });
     }
+    /**
+     * HB-849 add. 4: queries addressed to the group server itself
+     * (create / leave / invite / participating) bypass
+     * normalizeId, which now refuses the bare server address as a
+     * caller-supplied community id.
+     */
+    communityServerQuery(type, children) {
+        return this.iq.queryIq({ to: iq_js_1.GROUP_SERVER_JID, xmlns: 'w:g2', type, children });
+    }
+    /**
+     * HB-865 add. 3: a community is the same @g.us id the group
+     * service caches metadata for, but community mutators used to
+     * succeed silently — no emit, no invalidation — so the cached
+     * subject/roster stayed stale forever after an own write.
+     * Announce the change on the same bus events the group
+     * mutators use: a partial groups.update merges the changed
+     * scalar fields into the cached entry, and a
+     * group-participants.update drops the entry so the next read
+     * refetches the roster.
+     */
+    emitCommunityUpdate(update) {
+        this.bus?.emit('groups.update', { groups: [update] });
+    }
     async communityMetadata(jid) {
         assertNonEmptyString(jid, 'communityMetadata jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
         const metadata = (0, exports.parseCommunityNode)((0, iq_js_1.childOf)(result, 'community'));
-        this.bus?.emit('groups.upsert', { groups: [metadata] });
+        // HB-1007 add. 1: the response identity was never checked
+        // against the request — metadata for a different community
+        // was returned to this caller and emitted as an upsert
+        // (mirrors the HB-1007 group check).
+        const requested = normalizeId(jid);
+        if (metadata.id !== requested) {
+            throw new errors_js_1.KernelError('communities/invalid-response', 'community metadata response named a different community than requested', {
+                requested,
+                received: metadata.id
+            });
+        }
+        // HB-1004 add. 49: emit a copy so a listener cannot poison
+        // the object this caller receives.
+        this.bus?.emit('groups.upsert', { groups: [copyCommunityMetadata(metadata)] });
         return metadata;
     }
     async communityCreate(subject, body) {
@@ -249,7 +321,7 @@ class CommunitiesService {
         if (body !== undefined && typeof body !== 'string') {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityCreate body must be a string when present', {});
         }
-        const result = await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'set', [
+        const result = await this.communityServerQuery('set', [
             {
                 tag: 'create',
                 attrs: { subject },
@@ -282,19 +354,21 @@ class CommunitiesService {
                 parseError: error instanceof Error ? error.message : String(error)
             });
         }
-        this.bus?.emit('groups.upsert', { groups: [metadata] });
+        // HB-1004 add. 49: emit a copy so a listener cannot poison
+        // the object this caller receives.
+        this.bus?.emit('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] });
         return metadata;
     }
     async communityCreateGroup(subject, participants, parentCommunityJid) {
         assertNonEmptyString(subject, 'communityCreateGroup subject');
-        assertParticipants(participants, 'communityCreateGroup');
+        const participantList = assertParticipants(participants, 'communityCreateGroup');
         assertNonEmptyString(parentCommunityJid, 'communityCreateGroup parentCommunityJid');
-        const result = await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'set', [
+        const result = await this.communityServerQuery('set', [
             {
                 tag: 'create',
                 attrs: { subject, key: newKey() },
                 content: [
-                    ...participants.map((jid) => ({ tag: 'participant', attrs: { jid } })),
+                    ...participantList.map((jid) => ({ tag: 'participant', attrs: { jid } })),
                     // HB-968: the linked_parent child carries a group
                     // id too — normalize it like the query target.
                     { tag: 'linked_parent', attrs: { jid: normalizeId(parentCommunityJid) } }
@@ -310,12 +384,14 @@ class CommunitiesService {
         catch (error) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'create community group response carried no usable group node; the group may already exist on the server', {
                 subject,
-                participants: [...participants],
+                participants: [...participantList],
                 recovery: 'fetchAllParticipating',
                 parseError: error instanceof Error ? error.message : String(error)
             });
         }
-        this.bus?.emit('groups.upsert', { groups: [metadata] });
+        // HB-1004 add. 49: emit a copy so a listener cannot poison
+        // the object this caller receives.
+        this.bus?.emit('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] });
         return metadata;
     }
     async communityLinkGroup(groupJid, communityJid) {
@@ -339,7 +415,19 @@ class CommunitiesService {
      */
     async fetchGroupMetadata(jid) {
         const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
-        return (0, groups_js_1.parseGroupNode)((0, iq_js_1.childOf)(result, 'group'));
+        const metadata = (0, groups_js_1.parseGroupNode)((0, iq_js_1.childOf)(result, 'group'));
+        // HB-1007 add. 1: an unchecked response identity let a
+        // different group's linked_parent retarget the second
+        // query at a community nobody asked about (mirrors the
+        // HB-1007 group check).
+        const requested = normalizeId(jid);
+        if (metadata.id !== requested) {
+            throw new errors_js_1.KernelError('communities/invalid-response', 'group metadata response named a different group than requested', {
+                requested,
+                received: metadata.id
+            });
+        }
+        return metadata;
     }
     async communityFetchLinkedGroups(jid) {
         assertNonEmptyString(jid, 'communityFetchLinkedGroups jid');
@@ -357,7 +445,18 @@ class CommunitiesService {
             if (!rawId) {
                 continue;
             }
-            const entry = { id: normalizeId(rawId), subject: (0, iq_js_1.attrOf)(groupNode, 'subject') ?? '' };
+            // HB-849 add. 4: a linked-group entry whose id has no
+            // userpart (' ', '@g.us') names no group — skip it like
+            // an id-less entry instead of fabricating the server
+            // address into the listing.
+            let linkedId;
+            try {
+                linkedId = normalizeId(rawId);
+            }
+            catch {
+                continue;
+            }
+            const entry = { id: linkedId, subject: (0, iq_js_1.attrOf)(groupNode, 'subject') ?? '' };
             // HB-964: parse strictly like the metadata parsers —
             // Number() with only a NaN guard surfaced Infinity,
             // negatives, fractions, hex and rounded unsafe values
@@ -388,14 +487,19 @@ class CommunitiesService {
         // HB-968: the <community id> child carries the caller's id
         // too — a bare id used to ride here verbatim while the
         // query target was normalized (mirrors the group leave).
-        await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'set', [
-            { tag: 'leave', attrs: {}, content: [{ tag: 'community', attrs: { id: normalizeId(id) } }] }
+        const communityId = normalizeId(id);
+        await this.communityServerQuery('set', [
+            { tag: 'leave', attrs: {}, content: [{ tag: 'community', attrs: { id: communityId } }] }
         ]);
+        // HB-865 add. 3: the left community's cached metadata must
+        // not keep being served as if still a member.
+        this.bus?.emit('group-participants.update', { id: communityId, action: 'remove' });
     }
     async communityUpdateSubject(jid, subject) {
         assertNonEmptyString(jid, 'communityUpdateSubject jid');
         assertNonEmptyString(subject, 'communityUpdateSubject subject');
         await this.communityQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }]);
+        this.emitCommunityUpdate({ id: normalizeId(jid), subject });
     }
     async communityRequestParticipantsList(jid) {
         assertNonEmptyString(jid, 'communityRequestParticipantsList jid');
@@ -421,7 +525,7 @@ class CommunitiesService {
     }
     async communityRequestParticipantsUpdate(jid, participants, action) {
         assertNonEmptyString(jid, 'communityRequestParticipantsUpdate jid');
-        assertParticipants(participants, 'communityRequestParticipantsUpdate');
+        const participantList = assertParticipants(participants, 'communityRequestParticipantsUpdate');
         if (action !== 'approve' && action !== 'reject') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityRequestParticipantsUpdate action must be 'approve' or 'reject'", {});
         }
@@ -433,17 +537,28 @@ class CommunitiesService {
                     {
                         tag: action,
                         attrs: {},
-                        content: participants.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
+                        content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
                     }
                 ]
             }
         ]);
         const actionNode = (0, iq_js_1.childOf)((0, iq_js_1.childOf)(result, 'membership_requests_action'), action);
-        return parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate');
+        const outcomes = parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList);
+        // HB-865 add. 3: an approved request changes the roster the
+        // group cache serves; announce the applied subset.
+        const applied = outcomes.filter((entry) => entry.status === '200');
+        if (applied.length > 0) {
+            this.bus?.emit('group-participants.update', {
+                id: normalizeId(jid),
+                participants: applied.map((entry) => entry.jid),
+                action
+            });
+        }
+        return outcomes;
     }
     async communityParticipantsUpdate(jid, participants, action) {
         assertNonEmptyString(jid, 'communityParticipantsUpdate jid');
-        assertParticipants(participants, 'communityParticipantsUpdate');
+        const participantList = assertParticipants(participants, 'communityParticipantsUpdate');
         if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityParticipantsUpdate action must be 'add', 'remove', 'promote' or 'demote'", {});
         }
@@ -451,10 +566,22 @@ class CommunitiesService {
             {
                 tag: action,
                 attrs: {},
-                content: participants.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
+                content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
             }
         ]);
-        return parseParticipantOutcomes((0, iq_js_1.childOf)(result, action), 'communityParticipantsUpdate');
+        const outcomes = parseParticipantOutcomes((0, iq_js_1.childOf)(result, action), 'communityParticipantsUpdate', participantList);
+        // HB-865 add. 3: announce the applied subset on the same
+        // event the group mutator uses, so the cached roster is
+        // dropped instead of serving the pre-write participants.
+        const applied = outcomes.filter((entry) => entry.status === '200');
+        if (applied.length > 0) {
+            this.bus?.emit('group-participants.update', {
+                id: normalizeId(jid),
+                participants: applied.map((entry) => entry.jid),
+                action
+            });
+        }
+        return outcomes;
     }
     async communityUpdateDescription(jid, description) {
         assertNonEmptyString(jid, 'communityUpdateDescription jid');
@@ -492,6 +619,7 @@ class CommunitiesService {
                 { tag: 'description', attrs: { id, delete: 'true', ...(prev ? { prev } : {}) } }
             ]);
         }
+        this.emitCommunityUpdate({ id: normalizeId(jid), description: description ?? '', descriptionId: id });
         return id;
     }
     async communityInviteCode(jid) {
@@ -514,7 +642,7 @@ class CommunitiesService {
     }
     async communityAcceptInvite(code) {
         assertNonEmptyString(code, 'communityAcceptInvite code');
-        const result = await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'set', [{ tag: 'invite', attrs: { code } }]);
+        const result = await this.communityServerQuery('set', [{ tag: 'invite', attrs: { code } }]);
         const joined = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'community'), 'jid');
         if (!joined) {
             // HB-979: the invite was already consumed by the query
@@ -539,23 +667,36 @@ class CommunitiesService {
         if (typeof key !== 'object' || key === null) {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message key', {});
         }
-        assertNonEmptyString(key.chat, 'communityAcceptInviteV4 key.chat');
         if (typeof inviteMessage !== 'object' || inviteMessage === null) {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message', {});
         }
-        assertNonEmptyString(inviteMessage.groupJid, 'communityAcceptInviteV4 inviteMessage.groupJid');
-        assertNonEmptyString(inviteMessage.inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode');
-        if (inviteMessage.inviteExpiration !== undefined &&
-            (typeof inviteMessage.inviteExpiration !== 'number' || !Number.isFinite(inviteMessage.inviteExpiration))) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 inviteExpiration must be a finite number when present', {});
+        // HB-1004 add. 16: snapshot every field exactly once.
+        // Validation and the wire attributes used to re-read the
+        // caller's objects, so a getter flipping after validation
+        // retargeted the accept to another group with an empty
+        // code and a bogus expiration.
+        const admin = key.chat;
+        const groupJid = inviteMessage.groupJid;
+        const inviteCode = inviteMessage.inviteCode;
+        const inviteExpiration = inviteMessage.inviteExpiration;
+        assertNonEmptyString(admin, 'communityAcceptInviteV4 key.chat');
+        assertNonEmptyString(groupJid, 'communityAcceptInviteV4 inviteMessage.groupJid');
+        assertNonEmptyString(inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode');
+        // HB-1005: the expiration was guarded only by Number.isFinite
+        // and stringified verbatim, so a negative, fractional or
+        // exponent-form value (-5, 1.5, 1e21) departed as the wire
+        // attribute. Only a non-negative safe integer is a stamp.
+        if (inviteExpiration !== undefined &&
+            (typeof inviteExpiration !== 'number' || !Number.isSafeInteger(inviteExpiration) || inviteExpiration < 0)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 inviteExpiration must be a non-negative safe integer when present', {});
         }
-        const result = await this.communityQuery(inviteMessage.groupJid, 'set', [
+        const result = await this.communityQuery(groupJid, 'set', [
             {
                 tag: 'accept',
                 attrs: {
-                    code: inviteMessage.inviteCode,
-                    ...(inviteMessage.inviteExpiration ? { expiration: String(inviteMessage.inviteExpiration) } : {}),
-                    admin: key.chat
+                    code: inviteCode,
+                    ...(inviteExpiration ? { expiration: String(inviteExpiration) } : {}),
+                    admin
                 }
             }
         ]);
@@ -567,7 +708,7 @@ class CommunitiesService {
     }
     async communityGetInviteInfo(code) {
         assertNonEmptyString(code, 'communityGetInviteInfo code');
-        const result = await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'get', [{ tag: 'invite', attrs: { code } }]);
+        const result = await this.communityServerQuery('get', [{ tag: 'invite', attrs: { code } }]);
         return (0, exports.parseCommunityNode)((0, iq_js_1.childOf)(result, 'community'));
     }
     async communityToggleEphemeral(jid, expiration) {
@@ -580,6 +721,7 @@ class CommunitiesService {
         }
         const child = expiration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(expiration) } } : { tag: 'not_ephemeral', attrs: {} };
         await this.communityQuery(jid, 'set', [child]);
+        this.emitCommunityUpdate({ id: normalizeId(jid), ephemeralDuration: expiration });
     }
     async communitySettingUpdate(jid, setting) {
         assertNonEmptyString(jid, 'communitySettingUpdate jid');
@@ -587,6 +729,12 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('service/invalid-request', "communitySettingUpdate setting must be 'announcement', 'not_announcement', 'locked' or 'unlocked'", {});
         }
         await this.communityQuery(jid, 'set', [{ tag: setting, attrs: {} }]);
+        this.emitCommunityUpdate({
+            id: normalizeId(jid),
+            ...(setting === 'announcement' || setting === 'not_announcement'
+                ? { announce: setting === 'announcement' }
+                : { restrict: setting === 'locked' })
+        });
     }
     async communityMemberAddMode(jid, mode) {
         assertNonEmptyString(jid, 'communityMemberAddMode jid');
@@ -594,6 +742,7 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('service/invalid-request', "communityMemberAddMode mode must be 'admin_add' or 'all_member_add'", {});
         }
         await this.communityQuery(jid, 'set', [{ tag: 'member_add_mode', attrs: {}, content: mode }]);
+        this.emitCommunityUpdate({ id: normalizeId(jid), memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' });
     }
     async communityJoinApprovalMode(jid, mode) {
         assertNonEmptyString(jid, 'communityJoinApprovalMode jid');
@@ -609,9 +758,10 @@ class CommunitiesService {
                 content: [{ tag: 'community_join', attrs: { state: mode } }]
             }
         ]);
+        this.emitCommunityUpdate({ id: normalizeId(jid), joinApprovalMode: mode === 'on' });
     }
     async communityFetchAllParticipating() {
-        const result = await this.communityQuery(iq_js_1.GROUP_SERVER_JID, 'get', [
+        const result = await this.communityServerQuery('get', [
             {
                 tag: 'participating',
                 attrs: {},
@@ -636,7 +786,9 @@ class CommunitiesService {
                 continue;
             }
         }
-        this.bus?.emit('groups.update', { groups: Object.values(data) });
+        // HB-1004 add. 49: emit copies so a listener cannot poison
+        // the records this caller receives.
+        this.bus?.emit('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) });
         return data;
     }
 }

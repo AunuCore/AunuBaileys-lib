@@ -65,7 +65,13 @@ export class PairingRateLimitError extends SessionError {
     isRateLimited = true;
     retryable = false;
     retryAfterMs;
-    constructor(retryAfterMs, message) {
+    constructor(retryAfterMsInput, message) {
+        // HB-547 add. 5: clamp to the timer ceiling — a stanza value
+        // above it overflowed the host's setTimeout(retryAfterMs) to
+        // ~1 ms, and seconds*1000 could leave safe-integer range.
+        const retryAfterMs = retryAfterMsInput !== undefined && Number.isFinite(retryAfterMsInput) && retryAfterMsInput >= 0
+            ? Math.min(Math.floor(retryAfterMsInput), MAX_TIMER_MS)
+            : undefined;
         super('rate-limited', message ??
             'pairing-code request was rate-limited by the server; retry manually after the indicated delay — this request is not retried automatically', {
             status: 429,
@@ -201,36 +207,54 @@ export const buildPairingCompanionHelloNode = (input) => {
         ]
     };
 };
-const childrenOf = (node) => {
-    if (!node || !Array.isArray(node.content)) {
+const snapshotNode = (node, snapshots) => {
+    const cached = snapshots?.get(node);
+    if (cached) {
+        return cached;
+    }
+    // HB-1004 add. 42: read tag/content once per node per walk — a
+    // content getter answering the ref bytes then a swapped string
+    // (or an array then null) used to change the extracted ref or
+    // throw a raw TypeError on a later read in the same walk.
+    const snapshot = { tag: node.tag, content: node.content };
+    snapshots?.set(node, snapshot);
+    return snapshot;
+};
+const childrenOf = (node, snapshots) => {
+    if (!node || typeof node !== 'object') {
         return [];
     }
-    return node.content.filter((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
+    const content = snapshotNode(node, snapshots).content;
+    if (!Array.isArray(content)) {
+        return [];
+    }
+    return content.filter((entry) => typeof entry === 'object' && entry !== null && typeof snapshotNode(entry, snapshots).tag === 'string');
 };
-const findDescendant = (node, tag) => {
+const findDescendant = (node, tag, snapshots) => {
     if (!node || typeof node !== 'object') {
         return undefined;
     }
-    if (node.tag === tag) {
+    if (snapshotNode(node, snapshots).tag === tag) {
         return node;
     }
-    for (const child of childrenOf(node)) {
-        const found = findDescendant(child, tag);
+    for (const child of childrenOf(node, snapshots)) {
+        const found = findDescendant(child, tag, snapshots);
         if (found) {
             return found;
         }
     }
     return undefined;
 };
-const bytesOf = (node) => {
+const bytesOf = (node, snapshots) => {
     if (!node) {
         return undefined;
     }
-    if (node.content instanceof Uint8Array) {
-        return refToBuffer(node.content);
+    const content = snapshotNode(node, snapshots).content;
+    if (content instanceof Uint8Array) {
+        return refToBuffer(content);
     }
-    if (typeof node.content === 'string' && node.content.length > 0) {
-        return refToBuffer(node.content);
+    if (typeof content === 'string' && content.length > 0) {
+        return refToBuffer(content);
     }
     return undefined;
 };
@@ -242,11 +266,13 @@ const bytesOf = (node) => {
  * as a failed request, never as an empty-but-usable ref.
  */
 export const extractPairingReference = (node) => {
-    const linkNode = findDescendant(node, 'link_code_companion_reg');
+    const snapshots = new WeakMap();
+    const linkNode = findDescendant(node, 'link_code_companion_reg', snapshots);
     if (!linkNode) {
         return undefined;
     }
-    return bytesOf(childrenOf(linkNode).find((entry) => entry.tag === 'ref')) ?? bytesOf(linkNode);
+    const refNode = childrenOf(linkNode, snapshots).find((entry) => snapshotNode(entry, snapshots).tag === 'ref');
+    return bytesOf(refNode, snapshots) ?? bytesOf(linkNode, snapshots);
 };
 /**
  * The companion-finish stanza (PARTIAL sub-shape: the record fixes the
@@ -289,11 +315,16 @@ const attrsOfErrorSource = (input) => {
     const candidate = input;
     if (typeof candidate.tag === 'string') {
         // A stanza: the <error> child wins, then the stanza's own attrs.
-        const errorChild = childrenOf(candidate).find((entry) => entry.tag === 'error');
+        // HB-1004 add. 47: match on the snapshot tag childrenOf already
+        // took (add. 42) — a direct entry.tag re-read let a tag getter
+        // hide a real error child or fabricate one from a non-error.
+        const snapshots = new WeakMap();
+        const errorChild = childrenOf(candidate, snapshots).find((entry) => snapshotNode(entry, snapshots).tag === 'error');
         return errorChild?.attrs ?? candidate.attrs;
     }
-    if (candidate.attrs && typeof candidate.attrs === 'object') {
-        return candidate.attrs;
+    const attrs = candidate.attrs;
+    if (attrs && typeof attrs === 'object') {
+        return attrs;
     }
     // A plain attrs record (the classifier's documented input shape).
     const record = input;
@@ -316,15 +347,20 @@ export const classifyNodeError = (input) => {
     if (!attrs) {
         return undefined;
     }
-    const code = typeof attrs['code'] === 'string' && attrs['code'].length > 0 ? attrs['code'] : undefined;
-    const text = typeof attrs['text'] === 'string' && attrs['text'].length > 0 ? attrs['text'] : undefined;
+    const codeRaw = attrs['code'];
+    const textRaw = attrs['text'];
+    const code = typeof codeRaw === 'string' && codeRaw.length > 0 ? codeRaw : undefined;
+    const text = typeof textRaw === 'string' && textRaw.length > 0 ? textRaw : undefined;
     if (code === undefined && text === undefined) {
         return undefined;
     }
     if (code === '429' || text === 'rate-overlimit') {
-        const retryAfterMs = parseNonNegativeInt(attrs['retry_after_ms']) ?? (() => {
-            const seconds = parseNonNegativeInt(attrs['retry_after']);
-            return seconds !== undefined ? seconds * 1000 : undefined;
+        const retryAfterMsRaw = attrs['retry_after_ms'];
+        const retryAfterRaw = attrs['retry_after'];
+        const retryAfterMs = parseNonNegativeInt(retryAfterMsRaw) ?? (() => {
+            const seconds = parseNonNegativeInt(retryAfterRaw);
+            // HB-547 add. 5: clamp after the seconds conversion.
+            return seconds !== undefined ? Math.min(seconds * 1000, MAX_TIMER_MS) : undefined;
         })();
         return new PairingRateLimitError(retryAfterMs);
     }
@@ -385,61 +421,73 @@ export class PairingCodeManager {
     savesInFlight = new Set();
     constructor(options) {
         if (!options || typeof options !== 'object') {
-            // A null options object from a JS host is a configuration
-            // failure, not a raw TypeError (HB-783).
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host');
         }
-        // Injected function options are validated at construction
-        // (sweep fix, session): a non-function clock or timer would
-        // otherwise escape a public pairing request as a raw
-        // TypeError when first called, mid-request.
-        for (const name of ['now', 'setTimer', 'clearTimer']) {
-            if (options[name] !== undefined && typeof options[name] !== 'function') {
+        // HB-1004 add. 35/42: read every option and method once, then
+        // validate and store bound snapshots. A saveTimeoutMs getter
+        // answering 5000 x3 then NaN stored NaN; port/host method
+        // getters answering a function then 42 passed HB-840
+        // validation and threw raw TypeErrors mid-request.
+        const nowOption = options.now;
+        const setTimerOption = options.setTimer;
+        const clearTimerOption = options.clearTimer;
+        const timeoutMsOption = options.timeoutMs;
+        const saveTimeoutMsOption = options.saveTimeoutMs;
+        for (const [name, value] of [
+            ['now', nowOption],
+            ['setTimer', setTimerOption],
+            ['clearTimer', clearTimerOption]
+        ]) {
+            if (value !== undefined && typeof value !== 'function') {
                 throw new SessionError('bad-pairing-code-options', `PairingCodeManager option "${name}" must be a function when supplied`, {
-                    received: typeof options[name]
+                    received: typeof value
                 });
             }
         }
-        // The port and the creds host are validated with the same
-        // discipline (HB-840): a missing or method-less port/host
-        // used to pass construction and throw a raw TypeError on
-        // first use, deep inside a pairing request.
         const port = options.port;
-        if (!port || typeof port !== 'object' || typeof port.query !== 'function' || typeof port.sendNode !== 'function') {
+        const portQuery = port && typeof port === 'object' ? port.query : undefined;
+        const portSendNode = port && typeof port === 'object' ? port.sendNode : undefined;
+        if (!port || typeof port !== 'object' || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions');
         }
         const host = options.host;
+        const hostGetCreds = host && typeof host === 'object' ? host.getCreds : undefined;
+        const hostSetCreds = host && typeof host === 'object' ? host.setCreds : undefined;
+        const hostSaveCreds = host && typeof host === 'object' ? host.saveCreds : undefined;
+        const hostIsRegistered = host && typeof host === 'object' ? host.isRegistered : undefined;
         if (!host ||
             typeof host !== 'object' ||
-            typeof host.getCreds !== 'function' ||
-            typeof host.setCreds !== 'function' ||
-            typeof host.saveCreds !== 'function' ||
-            typeof host.isRegistered !== 'function') {
+            typeof hostGetCreds !== 'function' ||
+            typeof hostSetCreds !== 'function' ||
+            typeof hostSaveCreds !== 'function' ||
+            typeof hostIsRegistered !== 'function') {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a creds host with getCreds/setCreds/saveCreds/isRegistered functions');
         }
-        this.port = port;
-        this.host = host;
-        // HB-547 add. 1: the timeout is sanitized HERE, not trusted
-        // to the caller — a raw value above Node's timer ceiling
-        // (or NaN/Infinity) used to overflow the pending expiry
-        // timer to ~1 ms for direct users of this public export.
-        // The client's own path was already sanitized upstream;
-        // the clamp is idempotent for it.
-        this.timeoutMs = sanitizePairingCodeTimeoutMs(options.timeoutMs);
+        this.port = {
+            query: (node, timeoutMs) => portQuery.call(port, node, timeoutMs),
+            sendNode: (node) => portSendNode.call(port, node)
+        };
+        this.host = {
+            getCreds: () => hostGetCreds.call(host),
+            setCreds: (creds) => hostSetCreds.call(host, creds),
+            saveCreds: (creds) => hostSaveCreds.call(host, creds),
+            isRegistered: () => hostIsRegistered.call(host)
+        };
+        this.timeoutMs = sanitizePairingCodeTimeoutMs(timeoutMsOption);
         this.saveTimeoutMs =
-            options.saveTimeoutMs !== undefined && Number.isFinite(options.saveTimeoutMs) && options.saveTimeoutMs > 0
-                ? Math.min(Math.round(options.saveTimeoutMs), MAX_TIMER_MS)
+            saveTimeoutMsOption !== undefined && Number.isFinite(saveTimeoutMsOption) && saveTimeoutMsOption > 0
+                ? Math.min(Math.max(1, Math.round(saveTimeoutMsOption)), MAX_TIMER_MS)
                 : DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS;
-        this.now = options.now ?? (() => Date.now());
+        this.now = nowOption ?? (() => Date.now());
         this.setTimer =
-            options.setTimer ??
+            setTimerOption ??
                 ((fn, ms) => {
                     const handle = setTimeout(fn, ms);
                     handle.unref?.();
                     return handle;
                 });
         this.clearTimer =
-            options.clearTimer ??
+            clearTimerOption ??
                 ((handle) => {
                     clearTimeout(handle);
                 });
@@ -541,10 +589,15 @@ export class PairingCodeManager {
         provisional.me = { id: `${phone}@s.whatsapp.net` };
         provisional.pairingCode = code;
         provisional.pairingEphemeralKeyPair = ephemeral;
+        // HB-1004 add. 5: keep a private copy before handing the
+        // provisional set to the host — the object given to setCreds
+        // used to be re-read after the query, so a host mutating it
+        // mid-flight rewrote the saved code/me.
+        const provisionalSnapshot = snapshotCredentials(provisional);
         this.host.setCreds(provisional);
         let response;
         try {
-            response = await this.port.query(buildPairingCompanionHelloNode({ phone, code, ephemeralPublicKey: ephemeral.publicKey }), this.timeoutMs);
+            response = await this.port.query(buildPairingCompanionHelloNode({ phone, code, ephemeralPublicKey: provisionalSnapshot.pairingEphemeralKeyPair?.publicKey ?? ephemeral.publicKey }), this.timeoutMs);
         }
         catch (err) {
             await this.rollbackUnlessRegistered(snapshot, code);
@@ -602,7 +655,7 @@ export class PairingCodeManager {
             await this.rollbackUnlessRegistered(snapshot, code);
             throw error;
         }
-        const withRef = snapshotCredentials(provisional);
+        const withRef = snapshotCredentials(provisionalSnapshot);
         withRef.pairingCodeRef = Buffer.from(ref);
         withRef.pairingCodeGeneratedAt = generatedAt;
         this.host.setCreds(withRef);
@@ -910,9 +963,33 @@ export class PairingCodeManager {
         // below is unchanged: it bounds the CALLER's wait from the
         // moment the save is issued, not the write's landing.
         const underlying = this.saveChain.then(() => this.host.saveCreds(snapshot));
-        this.saveChain = underlying.catch(() => {
-            // The chain only serializes; a failed save surfaces to
-            // its own caller through the race below, never here.
+        // HB-949 add. 1: bound each chain link by the save budget,
+        // mirroring runPairingWindowWrite — one never-settling save
+        // used to park every later save (rollback and provisional
+        // alike) behind it for the life of the manager, even though
+        // the caller race below had already timed out. The chain
+        // advances at the bound; a late landing is handled by the
+        // HB-924 repair below.
+        let chainTimer;
+        const chainBound = new Promise((resolve) => {
+            chainTimer = this.setTimer(resolve, this.saveTimeoutMs);
+        });
+        this.saveChain = Promise.race([
+            underlying.catch(() => {
+                // The chain only serializes; a failed save surfaces to
+                // its own caller through the race below, never here.
+            }),
+            chainBound
+        ]).then(() => {
+            if (chainTimer !== undefined) {
+                try {
+                    this.clearTimer(chainTimer);
+                }
+                catch {
+                    // A throwing injected clearTimer must not reject
+                    // the chain (HB-841): the link has already settled.
+                }
+            }
         });
         this.savesInFlight.add(underlying);
         let timedOut = false;

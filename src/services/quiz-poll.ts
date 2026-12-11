@@ -74,33 +74,48 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 	}
 
 	const record = input as unknown as Record<string, unknown>
-	if (typeof record['name'] !== 'string' || (record['name'] as string).length === 0) {
+	// HB-1004 addendum 41: snapshot every field exactly once.
+	// The name getter used to answer validation with a real name
+	// and the descriptor/pollCreation reads with '' and a number.
+	const name = record['name']
+	if (typeof name !== 'string' || name.length === 0) {
 		fail('quiz-invalid-input', 'a quiz poll requires a non-empty name')
 	}
 
 	const values = record['values']
-	if (!Array.isArray(values) || values.length < 2 || values.length > MAX_POLL_OPTIONS) {
+	if (!Array.isArray(values) || values.length < 2) {
 		fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
 			count: Array.isArray(values) ? values.length : -1
 		})
 	}
 
+	const valuesSnapshot: unknown[] = []
 	for (const value of values as unknown[]) {
+		valuesSnapshot.push(value)
+		if (valuesSnapshot.length > MAX_POLL_OPTIONS) {
+			fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
+				count: valuesSnapshot.length
+			})
+		}
+	}
+
+	for (const value of valuesSnapshot) {
 		if (typeof value !== 'string' || value.length === 0) {
 			fail('quiz-invalid-input', 'every quiz poll option must be a non-empty string')
 		}
 	}
 
-	const options = [...(values as string[])]
+	const options = valuesSnapshot as string[]
+	const correctAnswer = record['correctAnswer']
 	let correctAnswerIndex: number | undefined
-	if (record['correctAnswer'] !== undefined) {
-		if (typeof record['correctAnswer'] !== 'string') {
+	if (correctAnswer !== undefined) {
+		if (typeof correctAnswer !== 'string') {
 			fail('quiz-invalid-input', 'correctAnswer must be a string when present')
 		}
 
-		correctAnswerIndex = options.indexOf(record['correctAnswer'] as string)
+		correctAnswerIndex = options.indexOf(correctAnswer as string)
 		if (correctAnswerIndex < 0) {
-			fail('quiz-answer-not-an-option', 'correctAnswer must be one of the poll options', { correctAnswer: record['correctAnswer'] as string })
+			fail('quiz-answer-not-an-option', 'correctAnswer must be one of the poll options', { correctAnswer: correctAnswer as string })
 		}
 	}
 
@@ -120,16 +135,18 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 		return value as boolean
 	}
 
+	const hideVoter = record['hideVoter']
+	const canAddOption = record['canAddOption']
 	const descriptor: QuizPollDescriptor = {
-		name: record['name'] as string,
-		values: options,
+		name: name as string,
+		values: [...options],
 		pollCreation: {
-			name: record['name'] as string,
+			name: name as string,
 			options: [...options],
 			...(correctAnswerIndex !== undefined ? { selectableCount: 1 } : {})
 		},
-		hideVoters: optFlag(record['hideVoter'], 'hideVoter'),
-		canAddOption: optFlag(record['canAddOption'], 'canAddOption')
+		hideVoters: optFlag(hideVoter, 'hideVoter'),
+		canAddOption: optFlag(canAddOption, 'canAddOption')
 	}
 	if (correctAnswerIndex !== undefined) {
 		descriptor.correctAnswerIndex = correctAnswerIndex
@@ -143,6 +160,70 @@ export interface QuizPollResults extends PollResults {
 	voters?: string[]
 	/** The correct option name for graded quizzes. */
 	correctAnswer?: string
+}
+
+const copyDescriptor = (descriptor: QuizPollDescriptor): QuizPollDescriptor => {
+	const record = descriptor as unknown as Record<string, unknown>
+	const name = record['name']
+	const values = record['values']
+	const pollCreation = record['pollCreation']
+	const correctAnswerIndex = record['correctAnswerIndex']
+	const hideVoters = record['hideVoters']
+	const canAddOption = record['canAddOption']
+	if (
+		typeof name !== 'string' ||
+		name.length === 0 ||
+		!Array.isArray(values) ||
+		values.length === 0 ||
+		!pollCreation ||
+		typeof pollCreation !== 'object' ||
+		typeof hideVoters !== 'boolean' ||
+		typeof canAddOption !== 'boolean'
+	) {
+		fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll')
+	}
+
+	const valuesSnapshot: unknown[] = [...(values as unknown[])]
+	for (const value of valuesSnapshot) {
+		if (typeof value !== 'string' || value.length === 0) {
+			fail('quiz-invalid-input', 'a quiz descriptor values must be non-empty strings')
+		}
+	}
+
+	if (
+		correctAnswerIndex !== undefined &&
+		(typeof correctAnswerIndex !== 'number' ||
+			!Number.isSafeInteger(correctAnswerIndex) ||
+			correctAnswerIndex < 0 ||
+			correctAnswerIndex >= valuesSnapshot.length)
+	) {
+		fail('quiz-invalid-input', 'a quiz descriptor correctAnswerIndex must index its values')
+	}
+
+	const creation = pollCreation as unknown as Record<string, unknown>
+	const creationName = creation['name']
+	const creationOptions = creation['options']
+	const selectableCount = creation['selectableCount']
+	if (typeof creationName !== 'string' || !Array.isArray(creationOptions)) {
+		fail('quiz-invalid-input', 'a quiz descriptor pollCreation must carry a name and options')
+	}
+
+	const copy: QuizPollDescriptor = {
+		name: name as string,
+		values: [...(valuesSnapshot as string[])],
+		pollCreation: {
+			name: creationName as string,
+			options: [...(creationOptions as string[])],
+			...(typeof selectableCount === 'number' ? { selectableCount } : {})
+		},
+		hideVoters: hideVoters as boolean,
+		canAddOption: canAddOption as boolean
+	}
+	if (correctAnswerIndex !== undefined) {
+		copy.correctAnswerIndex = correctAnswerIndex as number
+	}
+
+	return copy
 }
 
 export type QuizGrade = 'correct' | 'incorrect' | 'no-vote' | 'ungraded'
@@ -171,11 +252,16 @@ export class QuizPollTracker {
 			fail('quiz-invalid-input', 'register requires a poll id and a descriptor built by buildQuizPoll')
 		}
 
-		this.descriptors.set(pollId, descriptor)
+		// HB-1004 addendum 41: store a snapshot, not the caller's
+		// live descriptor — mutating the alias after register used
+		// to un-hide voters and rewrite the correct answer, so a
+		// legitimate voter graded incorrect.
+		this.descriptors.set(pollId, copyDescriptor(descriptor))
 	}
 
 	descriptorFor(pollId: string): QuizPollDescriptor | undefined {
-		return this.descriptors.get(pollId)
+		const descriptor = this.descriptors.get(pollId)
+		return descriptor === undefined ? undefined : copyDescriptor(descriptor)
 	}
 
 	/**

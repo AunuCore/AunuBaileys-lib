@@ -52,14 +52,21 @@ const validateBroadcastJidList = (input) => {
     if (!Array.isArray(input) || input.length === 0) {
         return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs');
     }
-    if (input.length > exports.MAX_BROADCAST_JIDS) {
-        return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
-            count: input.length
-        });
+    // HB-1004 addendum 34: snapshot the elements once (bounded
+    // by the cap) — a Proxy length answered the cap check with 1
+    // and the iterator with 300.
+    const snapshot = [];
+    for (const entry of input) {
+        snapshot.push(entry);
+        if (snapshot.length > exports.MAX_BROADCAST_JIDS) {
+            return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
+                count: snapshot.length
+            });
+        }
     }
     const seen = new Set();
     const jids = [];
-    for (const entry of input) {
+    for (const entry of snapshot) {
         if (typeof entry !== 'string' || entry.length === 0) {
             return serviceFail('broadcast-invalid-list', 'every broadcast JID must be a non-empty string');
         }
@@ -94,6 +101,11 @@ class BroadcastRelay {
             return serviceFail('invalid-request', 'broadcast relay legacyInteractive must be a boolean when supplied');
         }
         const legacyInteractive = legacyOption !== false;
+        // HB-1004 addendum 4: snapshot the content once — the
+        // validation build, every per-JID send and the reported
+        // protoBytes must name the same message, not whatever a
+        // caller mutation during an earlier send turned it into.
+        content = (0, content_js_1.snapshotPlainValue)(content);
         // Built once through the shared outgoing builder: an unencodable
         // content fails here, before any per-JID send is attempted. The
         // build carries the caller's legacy decision (HB-753): with
@@ -123,7 +135,10 @@ class BroadcastRelay {
                 // the shape and reconciles mentions through its
                 // identity map, and the returned protoBytes then
                 // named bytes no recipient ever received.
-                await sender.send(jid, content, {
+                // A fresh copy per recipient: a sender mutating the
+                // content it was handed must not rewrite the next
+                // recipient's message (HB-1004 addendum 4).
+                await sender.send(jid, (0, content_js_1.snapshotPlainValue)(content), {
                     legacyInteractive,
                     mentionFormat: 'keep',
                     ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
@@ -235,18 +250,25 @@ const validateKeepMessageKey = (input) => {
         }
         return value;
     };
+    // HB-1004 addendum 28: snapshot each field exactly once —
+    // fromMe used to validate as true and land on the port as a
+    // string from the same getter.
+    const chat = record['chat'];
+    const id = record['id'];
+    const fromMe = record['fromMe'];
+    const participant = record['participant'];
     const key = {
-        chat: reqKeyString(record['chat'], 'key.chat'),
-        id: reqKeyString(record['id'], 'key.id')
+        chat: reqKeyString(chat, 'key.chat'),
+        id: reqKeyString(id, 'key.id')
     };
-    if (record['fromMe'] !== undefined) {
-        if (typeof record['fromMe'] !== 'boolean') {
+    if (fromMe !== undefined) {
+        if (typeof fromMe !== 'boolean') {
             return serviceFail('keep-in-chat-invalid-key', 'key.fromMe must be a boolean when present');
         }
-        key.fromMe = record['fromMe'];
+        key.fromMe = fromMe;
     }
-    if (record['participant'] !== undefined) {
-        key.participant = reqKeyString(record['participant'], 'key.participant');
+    if (participant !== undefined) {
+        key.participant = reqKeyString(participant, 'key.participant');
     }
     return key;
 };
@@ -456,8 +478,31 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
     if (typeof textInput !== 'string' || textInput.length === 0) {
         return contentFail('sticker-reaction-invalid-text', 'a sticker reaction needs a non-empty reaction text (emoji)');
     }
+    // HB-1004 addendum 34: snapshot the key fields exactly once
+    // and validate them — the caller's live key used to encode
+    // one chat into protoBytes and aim the sender at another.
+    const keyRecord = keyInput;
+    const keyChat = keyRecord['chat'];
+    const keyId = keyRecord['id'];
+    const keyFromMe = keyRecord['fromMe'];
+    const keyParticipant = keyRecord['participant'];
+    if (typeof keyChat !== 'string' || keyChat.length === 0 || typeof keyId !== 'string' || keyId.length === 0) {
+        return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key needs non-empty chat and id strings');
+    }
+    if (keyFromMe !== undefined && typeof keyFromMe !== 'boolean') {
+        return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key fromMe must be a boolean when present');
+    }
+    if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0)) {
+        return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key participant must be a non-empty string when present');
+    }
+    const key = {
+        chat: keyChat,
+        id: keyId,
+        ...(keyFromMe !== undefined ? { fromMe: keyFromMe } : {}),
+        ...(keyParticipant !== undefined ? { participant: keyParticipant } : {})
+    };
     const reaction = {
-        key: keyInput,
+        key,
         text: textInput
     };
     if (senderTimestampMsInput !== undefined) {

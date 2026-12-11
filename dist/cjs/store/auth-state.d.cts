@@ -253,7 +253,10 @@ export interface MongoAuthCollection {
     };
 }
 export declare class MongoKeyValueStore implements AuthKeyValueStore {
-    private readonly collection;
+    private readonly findOne;
+    private readonly updateOne;
+    private readonly deleteOne;
+    private readonly find;
     constructor(collection: MongoAuthCollection);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
@@ -273,7 +276,10 @@ export interface RedisAuthStateOptions extends AuthStateOptions {
     keyPrefix?: string;
 }
 export declare class RedisKeyValueStore implements AuthKeyValueStore {
-    private readonly client;
+    private readonly getCommand;
+    private readonly setCommand;
+    private readonly delCommand;
+    private readonly keysCommand;
     private readonly keyPrefix;
     constructor(client: RedisAuthClient, keyPrefix?: string);
     get(key: string): Promise<string | undefined>;

@@ -24,7 +24,57 @@ import { convertLegacyInteractive } from './native-flow.js'
  * proto must carry a stamped messageSecret. Mirrors the catalog relay
  * requirements (spec/content-catalog.md entries 4.3 and 31).
  */
-export const BIZ_REQUIRED_KINDS: ReadonlySet<string> = new Set(['interactive', 'a2ui', 'buttons', 'list'])
+// HB-988 addendum 3: the set the builder consults is private —
+// a Set cannot be frozen against add/delete, so the exported
+// name is a defensive copy. Deleting 'buttons' from the export
+// used to switch off the <biz>/messageSecret obligation.
+const BIZ_REQUIRED_KINDS_INTERNAL: ReadonlySet<string> = new Set(['interactive', 'a2ui', 'buttons', 'list'])
+export const BIZ_REQUIRED_KINDS: ReadonlySet<string> = new Set(BIZ_REQUIRED_KINDS_INTERNAL)
+
+/**
+ * Deep snapshot of plain caller data (HB-1004 addenda 4/11/13/28):
+ * every field and element is read exactly once and byte fields are
+ * copied, so a getter-backed or later-mutated caller object cannot
+ * make the validated value differ from the value that is encoded,
+ * committed or dead-lettered. Cycle-safe; nesting past the encoder's
+ * own cap is refused structurally instead of recursing without bound.
+ */
+export const snapshotPlainValue = (value: unknown, seen = new Map<object, unknown>(), depth = 0): unknown => {
+	if (value instanceof Uint8Array) {
+		return new Uint8Array(value)
+	}
+
+	if (value === null || typeof value !== 'object') {
+		return value
+	}
+
+	if (depth > 64) {
+		throw new KernelError('content/invalid-shape', 'content nesting exceeds the snapshot bound', {})
+	}
+
+	const existing = seen.get(value)
+	if (existing !== undefined) {
+		return existing
+	}
+
+	if (Array.isArray(value)) {
+		const copy: unknown[] = []
+		seen.set(value, copy)
+		for (const entry of value as unknown[]) {
+			copy.push(snapshotPlainValue(entry, seen, depth + 1))
+		}
+
+		return copy
+	}
+
+	const copy: Record<string, unknown> = {}
+	seen.set(value, copy)
+	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+		copy[key] = snapshotPlainValue(entry, seen, depth + 1)
+	}
+
+	return copy
+}
 
 export interface BuildOutgoingOptions {
 	/** Fixed 32-byte secret, stamped verbatim. Callers supply it for tests and for poll creation (secret = poll encKey). Generated when a biz-required kind has none. */
@@ -65,7 +115,7 @@ export interface BuildOutgoingOptions {
  * a fresh secret per attempt under a pinned id.
  */
 export const kindStampsMessageSecret = (kind: string, secureMetaServiceLabel?: boolean): boolean =>
-	BIZ_REQUIRED_KINDS.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard'
+	BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard'
 
 export interface BuildOutgoingResult {
 	protoBytes: Uint8Array
@@ -103,18 +153,46 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 		})
 	}
 
+	// Snapshot every option exactly once (HB-1004 addendum 28 /
+	// HB-960 addendum 3): a getter-backed options object used to
+	// answer the requiresBiz read with true and the secret-stamp
+	// read with false, and a non-boolean legacyInteractive was
+	// silently read as "keep legacy" here while send() converted.
+	const legacyInteractive: unknown = options.legacyInteractive
+	const mentionReconciler = options.mentionReconciler
+	const chatJid = options.chatJid
+	const mentionFormat = options.mentionFormat
+	const secureMetaServiceLabel: unknown = options.secureMetaServiceLabel
+	const suppliedSecret = options.messageSecret
+	const viewOnce = options.viewOnce
+	const aiLabel: unknown = options.aiLabel
+	const ephemeral: unknown = options.ephemeral
+	for (const [name, value] of [
+		['legacyInteractive', legacyInteractive],
+		['secureMetaServiceLabel', secureMetaServiceLabel],
+		['aiLabel', aiLabel],
+		['ephemeral', ephemeral]
+	] as const) {
+		if (value !== undefined && typeof value !== 'boolean') {
+			throw new KernelError('content/invalid-options', `buildOutgoing option ${name} must be a boolean when supplied`, {
+				option: name,
+				optionType: typeof value
+			})
+		}
+	}
+
 	// Send-path shims, in order: a legacy shape is converted first so its
 	// mentions ride the converted card, then mentions are reconciled.
 	// Builders and relay pass legacyInteractive: true and no reconciler, so
 	// a constructed or relayed shape is never rewritten behind the caller.
 	let effective = content
-	if (options.legacyInteractive === false) {
+	if (legacyInteractive === false) {
 		effective = convertLegacyInteractive(content)
 	}
 
-	if (options.mentionReconciler !== undefined) {
+	if (mentionReconciler !== undefined) {
 		try {
-			effective = options.mentionReconciler.reconcile(effective, options.chatJid, options.mentionFormat ?? 'pn')
+			effective = mentionReconciler.reconcile(effective, chatJid, mentionFormat ?? 'pn')
 		} catch {
 			// Fail-open: a reconciler fault must never fail a send — the
 			// message leaves with its mentions as the caller supplied them.
@@ -122,19 +200,19 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	}
 
 	const kind = contentKindOf(effective)
-	const requiresBiz = BIZ_REQUIRED_KINDS.has(kind) || options.secureMetaServiceLabel === true
-	let secret = options.messageSecret
+	const requiresBiz = BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true
+	let secret = suppliedSecret
 	if (secret !== undefined) {
 		secret = validateSecret(secret)
-	} else if (kindStampsMessageSecret(kind, options.secureMetaServiceLabel)) {
+	} else if (kindStampsMessageSecret(kind, secureMetaServiceLabel as boolean | undefined)) {
 		secret = new Uint8Array(randomBytes(32))
 	}
 
 	const protoBytes = buildMessageProto(effective, {
 		...(secret !== undefined ? { messageSecret: secret } : {}),
-		...(options.viewOnce !== undefined ? { viewOnce: options.viewOnce } : {}),
-		...(options.aiLabel !== undefined ? { aiLabel: options.aiLabel } : {}),
-		...(options.ephemeral !== undefined ? { ephemeral: options.ephemeral } : {})
+		...(viewOnce !== undefined ? { viewOnce } : {}),
+		...(aiLabel !== undefined ? { aiLabel: aiLabel as boolean } : {}),
+		...(ephemeral !== undefined ? { ephemeral: ephemeral as boolean } : {})
 	})
 	const result: BuildOutgoingResult = { protoBytes, requiresBiz }
 	if (secret !== undefined) {
@@ -184,8 +262,9 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 		merged.ephemeral = ephemeral
 	}
 
-	if (options.secureMetaServiceLabel !== undefined) {
-		merged.secureMetaServiceLabel = options.secureMetaServiceLabel
+	const secureMetaServiceLabel = options.secureMetaServiceLabel
+	if (secureMetaServiceLabel !== undefined) {
+		merged.secureMetaServiceLabel = secureMetaServiceLabel
 	} else if (parsed.secureMetaServiceLabel === true) {
 		// The label is not a proto field, but the parser recovers it by
 		// inference from the stamp it forced (see message-proto.ts): a
@@ -716,23 +795,28 @@ export class MentionReconciler {
 			throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler needs an options object with an identity map')
 		}
 
-		this.identity = reqIdentity(options.identity)
-		if (options.refreshGroupParticipants !== undefined && typeof options.refreshGroupParticipants !== 'function') {
+		// Snapshot each option once: a getter-backed options object
+		// must not validate one refresh callback and store another.
+		const identity = options.identity
+		const refreshGroupParticipants = options.refreshGroupParticipants
+		const now = options.now
+		this.identity = reqIdentity(identity)
+		if (refreshGroupParticipants !== undefined && typeof refreshGroupParticipants !== 'function') {
 			throw new ConfigError(
 				'invalid-mention-reconciler',
 				'refreshGroupParticipants must be a function when present'
 			)
 		}
 
-		if (options.now !== undefined && typeof options.now !== 'function') {
+		if (now !== undefined && typeof now !== 'function') {
 			throw new ConfigError('invalid-mention-reconciler', 'now must be a function when present')
 		}
 
-		if (options.refreshGroupParticipants !== undefined) {
-			this.refreshGroupParticipants = options.refreshGroupParticipants
+		if (refreshGroupParticipants !== undefined) {
+			this.refreshGroupParticipants = refreshGroupParticipants
 		}
 
-		this.now = options.now ?? Date.now
+		this.now = now ?? Date.now
 		this.lastRefresh = new BoundedMap({ maxEntries: MAX_MENTION_REFRESH_GROUPS })
 	}
 
@@ -769,7 +853,19 @@ export class MentionReconciler {
 
 		this.lastRefresh.set(chatJid, stamp)
 		try {
-			this.refreshGroupParticipants(chatJid)
+			// HB-676 addendum 24: the callback type is `=> void`, so
+			// an async refresh is type-legal — its rejection used to
+			// escape as an unhandled rejection (a host crash), which
+			// is not the fail-open the option documents. Observe a
+			// thenable result and swallow its failure the same way a
+			// synchronous throw is swallowed.
+			const result: unknown = this.refreshGroupParticipants(chatJid)
+			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+				const then = (result as { then?: unknown }).then
+				if (typeof then === 'function') {
+					;(result as PromiseLike<unknown>).then(undefined, () => {})
+				}
+			}
 		} catch {
 			return first.content
 		}

@@ -41,12 +41,14 @@
 // ESM/CJS build may load two copies of this module in one process).
 // The pause timer is owned by the service and cleared by dispose().
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.HistorySyncService = exports.processHistoryDocument = exports.HISTORY_SYNC_PAUSED_TIMEOUT_MS = exports.PROCESSABLE_HISTORY_TYPES = void 0;
+exports.MAX_HISTORY_SYNC_INFLATED_BYTES = exports.HistorySyncService = exports.processHistoryDocument = exports.HISTORY_SYNC_PAUSED_TIMEOUT_MS = exports.PROCESSABLE_HISTORY_TYPES = void 0;
 const node_zlib_1 = require("node:zlib");
 const errors_js_1 = require("../kernel/errors.js");
 const history_proto_js_1 = require("./history-proto.js");
 /** Sync types the pipeline processes (recorded list, in recorded order). */
-exports.PROCESSABLE_HISTORY_TYPES = [0, 4, 3, 2, 6, 5, 1];
+// Frozen (HB-988 add. 6): the gate in handleNotification reads this
+// list live; mutating the export must not admit or refuse sync types.
+exports.PROCESSABLE_HISTORY_TYPES = Object.freeze([0, 4, 3, 2, 6, 5, 1]);
 /** Default pause horizon for a RECENT sync: a chunk arriving later than this after the previous one reads as paused. */
 exports.HISTORY_SYNC_PAUSED_TIMEOUT_MS = 120_000;
 const SYNC_TYPE_INITIAL_BOOTSTRAP = 0;
@@ -330,7 +332,17 @@ class HistorySyncService {
         if (!accepted) {
             return false;
         }
-        const document = (0, history_proto_js_1.decodeHistorySync)(await this.fetchChunkBytes(notification));
+        const chunkBytes = await this.fetchChunkBytes(notification);
+        // HB-987: dispose() during the download must stop the
+        // pipeline here — the disposed check at the head of this
+        // method ran before the await, so a chunk whose download
+        // was in flight at shutdown was still decoded, emitted,
+        // and status-tracked (re-arming the pause timer) after
+        // dispose, against the dispose contract.
+        if (this.disposed) {
+            return false;
+        }
+        const document = (0, history_proto_js_1.decodeHistorySync)(chunkBytes);
         const processed = (0, exports.processHistoryDocument)(document);
         const isLatest = !this.processedAnyChunk;
         this.processedAnyChunk = true;
@@ -417,6 +429,9 @@ class HistorySyncService {
             this.recentPausedReported = true;
             this.bus.emit('messaging-history.status', { syncType: SYNC_TYPE_RECENT, status: 'paused', explicit: false });
         }, this.pausedTimeoutMs);
+        // HB-987: the pause report must not keep the host process
+        // alive on its own for the whole horizon.
+        timer.unref?.();
         this.recentTimer = timer;
     }
     clearRecentTimer() {
@@ -427,11 +442,25 @@ class HistorySyncService {
     }
 }
 exports.HistorySyncService = HistorySyncService;
+/**
+ * Cap on one inflated history chunk (HB-990): the media download
+ * cap bounds only the COMPRESSED blob, and deflate expands ~1000x,
+ * so an uncapped inflate let a small, well-formed blob expand to
+ * hundreds of gigabytes before the proto decoder ever refused it.
+ * 256 MiB matches the download cap's class and sits far above a
+ * legitimate history chunk (tens of megabytes).
+ */
+exports.MAX_HISTORY_SYNC_INFLATED_BYTES = 256 * 1024 * 1024;
 const inflateHistoryBytes = (bytes) => {
     try {
-        return (0, node_zlib_1.inflateSync)(bytes);
+        return (0, node_zlib_1.inflateSync)(bytes, { maxOutputLength: exports.MAX_HISTORY_SYNC_INFLATED_BYTES });
     }
-    catch {
+    catch (error) {
+        if (error?.code === 'ERR_BUFFER_TOO_LARGE') {
+            return fail('invalid-history-sync', 'the history chunk inflates past the size cap', {
+                limit: exports.MAX_HISTORY_SYNC_INFLATED_BYTES
+            });
+        }
         return fail('invalid-history-sync', 'the history chunk is not a valid zlib stream');
     }
 };

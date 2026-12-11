@@ -64,6 +64,8 @@ export interface RegistrationMaterial {
         signature: Uint8Array;
     };
 }
+/** HB-1004 add. 5/35: copy payload options (appVersion included) out of caller reach, reading each field once. */
+export declare const snapshotClientPayloadOptions: (options: ClientPayloadOptions) => ClientPayloadOptions;
 /**
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same

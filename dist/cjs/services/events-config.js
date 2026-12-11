@@ -19,7 +19,11 @@
 // ('connection.update', 'creds.update').
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.EXCLUDED_CONFIG_OPTIONS = exports.SERVICE_EVENT_NAMES = void 0;
-exports.SERVICE_EVENT_NAMES = [
+// HB-988 add. 2: frozen — `as const` is type-level only, and the
+// diagnostics recorder reads this list live at attach time, so one
+// host splice of the export silently dropped an event from every
+// later recorder in the process.
+exports.SERVICE_EVENT_NAMES = Object.freeze([
     'connection.update',
     'creds.update',
     'messaging-history.set',
@@ -59,7 +63,7 @@ exports.SERVICE_EVENT_NAMES = [
     'settings.update',
     'interop',
     'session.watchdog'
-];
+]);
 /** Options deliberately NOT carried into v3, each with its reason. */
 exports.EXCLUDED_CONFIG_OPTIONS = [
     {

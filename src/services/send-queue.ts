@@ -110,10 +110,9 @@ const sanitizeQueueSize = (value: unknown): number => {
 	return Math.floor(value as number)
 }
 
-const defaultSleep = (ms: number): Promise<void> =>
-	new Promise<void>((resolve) => {
-		setTimeout(resolve, ms)
-	})
+// The default pacing wait is owned by the queue instance (below) so
+// dispose() can clear its timer; there is no module-level sleep whose
+// timer would outlive the queue (HB-996, invariant A).
 
 /** A paced, serial send queue over an injected send port. */
 export class SendQueue {
@@ -123,7 +122,7 @@ export class SendQueue {
 	private readonly maxPerMinute: number | undefined
 	private readonly maxQueueSize: number
 	private readonly now: () => number
-	private readonly sleep: (ms: number) => Promise<void>
+	private readonly sleep: ((ms: number) => Promise<void>) | undefined
 	private readonly entries: QueueEntry[] = []
 	private readonly lastChatStartAt = new BoundedMap<string, number>({ maxEntries: MAX_CHAT_TIMESTAMPS })
 	private readonly recentStarts: number[] = []
@@ -131,6 +130,12 @@ export class SendQueue {
 	private running = false
 	private disposed = false
 	private idleWaiters: Array<() => void> = []
+	/** Resolved by dispose(); races an injected pacing sleep (HB-996). */
+	private readonly disposedSignal: Promise<void>
+	private resolveDisposed: () => void = () => {}
+	/** The default pacing timer and its resolver, while a wait runs (HB-996). */
+	private pacingTimer: ReturnType<typeof setTimeout> | undefined
+	private pacingResolve: (() => void) | undefined
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
 		if (typeof port !== 'function') {
@@ -144,25 +149,37 @@ export class SendQueue {
 			fail('send-queue-invalid-options', 'SendQueue options must be an object when present')
 		}
 
+		// HB-1004 addendum 28: snapshot every option exactly
+		// once — a getter `now` used to validate as a function
+		// and store 42, so every send rejected at pump time.
+		const minDelayMs = options.minDelayMs
+		const perChatDelayMs = options.perChatDelayMs
+		const maxPerMinute = options.maxPerMinute
+		const maxQueueSize = options.maxQueueSize
+		const nowOption = options.now
+		const sleepOption = options.sleep
 		this.port = port
-		this.minDelayMs = sanitizeGap(options.minDelayMs, 'minDelayMs')
-		this.perChatDelayMs = sanitizeGap(options.perChatDelayMs, 'perChatDelayMs')
-		this.maxPerMinute = sanitizePerMinute(options.maxPerMinute)
-		this.maxQueueSize = sanitizeQueueSize(options.maxQueueSize)
+		this.minDelayMs = sanitizeGap(minDelayMs, 'minDelayMs')
+		this.perChatDelayMs = sanitizeGap(perChatDelayMs, 'perChatDelayMs')
+		this.maxPerMinute = sanitizePerMinute(maxPerMinute)
+		this.maxQueueSize = sanitizeQueueSize(maxQueueSize)
 		// The injected clock/wait are validated like the port (HB-676):
 		// a non-function now/sleep used to pass construction and then
 		// throw inside pump(), where the failure dropped a shifted
 		// entry and orphaned the caller's promise.
-		if (options.now !== undefined && typeof options.now !== 'function') {
-			fail('send-queue-invalid-options', 'now must be a function when supplied', { now: typeof options.now })
+		if (nowOption !== undefined && typeof nowOption !== 'function') {
+			fail('send-queue-invalid-options', 'now must be a function when supplied', { now: typeof nowOption })
 		}
 
-		if (options.sleep !== undefined && typeof options.sleep !== 'function') {
-			fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof options.sleep })
+		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
+			fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof sleepOption })
 		}
 
-		this.now = options.now ?? Date.now
-		this.sleep = options.sleep ?? defaultSleep
+		this.now = nowOption ?? Date.now
+		this.sleep = sleepOption
+		this.disposedSignal = new Promise<void>((resolve) => {
+			this.resolveDisposed = resolve
+		})
 	}
 
 	/** Entries waiting to be sent (the in-flight entry is not counted). */
@@ -217,13 +234,27 @@ export class SendQueue {
 		})
 	}
 
-	/** Reject every waiting entry and stop the queue. An in-flight send settles on its own. */
+	/**
+	 * Reject every waiting entry and stop the queue. An in-flight send
+	 * settles on its own; an entry still in its pacing wait is cut
+	 * short and rejected at once (HB-996) instead of hanging — with
+	 * `idle()` — until the pacing timer happens to expire.
+	 */
 	dispose(): void {
 		if (this.disposed) {
 			return
 		}
 
 		this.disposed = true
+		this.resolveDisposed()
+		if (this.pacingTimer !== undefined) {
+			clearTimeout(this.pacingTimer)
+			this.pacingTimer = undefined
+		}
+
+		const pacingResolve = this.pacingResolve
+		this.pacingResolve = undefined
+		pacingResolve?.()
 		const waiting = this.entries.splice(0, this.entries.length)
 		for (const entry of waiting) {
 			entry.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
@@ -344,8 +375,34 @@ export class SendQueue {
 				return
 			}
 
-			await this.sleep(waitMs)
+			await this.pacingSleep(waitMs)
+			if (this.disposed) {
+				return
+			}
 		}
+	}
+
+	/**
+	 * One pacing wait, interruptible by dispose() (HB-996). The
+	 * default wait is a queue-owned timer dispose() clears, so no
+	 * timer survives the queue; an injected sleep cannot be
+	 * cancelled from here, so it is raced against the dispose signal
+	 * (its own timer stays the injector's to own) and the entry
+	 * settles immediately either way.
+	 */
+	private pacingSleep(ms: number): Promise<void> {
+		if (this.sleep !== undefined) {
+			return Promise.race([this.sleep(ms), this.disposedSignal])
+		}
+
+		return new Promise<void>((resolve) => {
+			this.pacingResolve = resolve
+			this.pacingTimer = setTimeout(() => {
+				this.pacingTimer = undefined
+				this.pacingResolve = undefined
+				resolve()
+			}, ms)
+		})
 	}
 
 	private notifyIdle(): void {

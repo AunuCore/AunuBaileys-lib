@@ -27,6 +27,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
+import { snapshotPlainValue } from './content.js';
 import { stanzaErrorOf } from './iq.js';
 import { buildMessageProto, contentKindOf, parseMessageProto } from './message-proto.js';
 // ---- recorded limits ---------------------------------------------------------
@@ -111,7 +112,13 @@ const SINGLE_MEDIA_KINDS = new Set(['image', 'video', 'audio', 'document', 'stic
  * it carries no items), a product with an image counts 1, every other
  * shape counts 0.
  */
-export const countScheduledMedia = (content) => {
+const countScheduledMediaAtDepth = (content, depth) => {
+    // The encoder caps content nesting at 32 levels and refuses
+    // beyond it; mirroring the cap keeps a cyclic forward chain
+    // from recursing forever here before the encoder ever runs.
+    if (depth > 32) {
+        return 0;
+    }
     const kind = contentKindOf(content);
     if (SINGLE_MEDIA_KINDS.has(kind)) {
         return 1;
@@ -133,6 +140,21 @@ export const countScheduledMedia = (content) => {
         const videos = typeof album['expectedVideoCount'] === 'number' ? album['expectedVideoCount'] : 0;
         return images + videos;
     }
+    // HB-999: a forward encodes its inner content recursively,
+    // so media inside it counts toward the cap exactly like
+    // top-level media — an album wrapped in a forward used to
+    // count 0 and sail past the 1-attachment cap.
+    if (kind === 'forward') {
+        const forward = content.forward;
+        if (!isRecord(forward)) {
+            throw new KernelError('content/invalid-shape', 'forward content must be an object', { what: 'forward' });
+        }
+        const inner = forward['content'];
+        if (inner === null || typeof inner !== 'object') {
+            throw new KernelError('content/invalid-shape', 'forward content must carry an inner content value', { what: 'forward.content' });
+        }
+        return countScheduledMediaAtDepth(inner, depth + 1);
+    }
     if (kind === 'product') {
         const product = content.product;
         // HB-929: same inner-shape guard as the album branch.
@@ -143,6 +165,7 @@ export const countScheduledMedia = (content) => {
     }
     return 0;
 };
+export const countScheduledMedia = (content) => countScheduledMediaAtDepth(content, 0);
 const enforceMediaCap = (content) => {
     const count = countScheduledMedia(content);
     if (count > SCHEDULED_MAX_MEDIA_ATTACHMENTS) {
@@ -169,20 +192,25 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
     if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
         fail('invalid-input', 'encryptWithRevealKey requires a non-empty Uint8Array plaintext');
     }
+    // HB-1004 addendum 28: read the IV exactly once and copy
+    // the key/plaintext/IV bytes — a getter IV used to validate
+    // at 12 bytes and encrypt at 5, producing a payload this
+    // module itself could not decrypt.
+    const suppliedIv = options.iv;
     let iv;
-    if (options.iv !== undefined) {
-        if (!(options.iv instanceof Uint8Array) || options.iv.length !== GCM_IV_LENGTH) {
+    if (suppliedIv !== undefined) {
+        if (!(suppliedIv instanceof Uint8Array) || suppliedIv.length !== GCM_IV_LENGTH) {
             fail('reveal-iv-invalid', `a supplied reveal IV must be exactly ${GCM_IV_LENGTH} bytes`, {
-                length: options.iv instanceof Uint8Array ? options.iv.length : -1
+                length: suppliedIv instanceof Uint8Array ? suppliedIv.length : -1
             });
         }
-        iv = options.iv;
+        iv = new Uint8Array(suppliedIv);
     }
     else {
         iv = new Uint8Array(randomBytes(GCM_IV_LENGTH));
     }
-    const cipher = createCipheriv('aes-256-gcm', Buffer.from(key), Buffer.from(iv));
-    const body = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
+    const cipher = createCipheriv('aes-256-gcm', Buffer.from(new Uint8Array(key)), Buffer.from(iv));
+    const body = Buffer.concat([cipher.update(Buffer.from(new Uint8Array(plaintext))), cipher.final()]);
     const tag = cipher.getAuthTag();
     const out = new Uint8Array(iv.length + body.length + tag.length);
     out.set(iv, 0);
@@ -232,16 +260,25 @@ const fNum = (fields, field) => {
  */
 export const encodeScheduledMessage = (input, revealKey) => {
     const record = reqRecord(input, 'schedule input');
+    // HB-1004 addenda 28 + 11: snapshot every field exactly
+    // once, and deep-snapshot the content — the registry key,
+    // the envelope chatId, the media cap and the encoded bytes
+    // must all name the same message. A getter chatId used to
+    // register under one chat and encode another, and a getter
+    // album items list passed the 1-media cap then encoded 2.
     const chatId = reqString(record['chatId'], 'scheduled chatId');
     const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled sendAtSeconds');
     const nowSeconds = reqSafeInt(record['nowSeconds'], 'scheduled nowSeconds');
+    const rawContent = record['content'];
+    const rawId = record['id'];
+    const rawIv = record['iv'];
     validateScheduleWindow(chatId, sendAtSeconds, nowSeconds);
-    const content = record['content'];
+    const content = snapshotPlainValue(rawContent);
     enforceMediaCap(content);
-    const id = record['id'] !== undefined ? reqString(record['id'], 'scheduled id') : undefined;
+    const id = rawId !== undefined ? reqString(rawId, 'scheduled id') : undefined;
     const protoBytes = buildMessageProto(content);
     const payload = encryptWithRevealKey(protoBytes, revealKey, {
-        ...(record['iv'] !== undefined ? { iv: record['iv'] } : {})
+        ...(rawIv !== undefined ? { iv: rawIv } : {})
     });
     const writer = new ProtoWriter().stringField(1, chatId).varintField(2, BigInt(sendAtSeconds)).bytesField(3, payload);
     if (id !== undefined) {
@@ -367,14 +404,71 @@ export const isScheduledNack419 = (err) => err instanceof KernelError && err.cod
  * dropping someone's scheduled message quietly is worse than
  * refusing it. State lives on the instance; dispose() empties it.
  */
+// HB-1004 addendum 11: registry entries leave as copies —
+// mutating a returned entry (or its envelope) used to rewrite
+// the registry's own chatId/envelope while count() disagreed.
+const copyEntry = (entry) => ({
+    id: entry.id,
+    chatId: entry.chatId,
+    sendAtSeconds: entry.sendAtSeconds,
+    envelope: {
+        bytes: new Uint8Array(entry.envelope.bytes),
+        chatId: entry.envelope.chatId,
+        sendAtSeconds: entry.envelope.sendAtSeconds,
+        ...(entry.envelope.id !== undefined ? { id: entry.envelope.id } : {})
+    }
+});
 export class ScheduledMessageRegistry {
     chats = new Map();
     sequence = 0;
     /** Validate, encode and register one scheduled message under the reveal key. */
     add(input, revealKey) {
         const record = reqRecord(input, 'schedule input');
-        const chatId = reqString(record['chatId'], 'scheduled chatId');
-        let chat = this.chats.get(chatId);
+        // Snapshot the input once (HB-1004 addendum 28): the
+        // registry key below and the envelope encode must read
+        // the same chatId/content, not two getter answers.
+        const rawId = record['id'];
+        const rawIv = record['iv'];
+        const snapshotInput = {
+            chatId: record['chatId'],
+            content: record['content'],
+            sendAtSeconds: record['sendAtSeconds'],
+            nowSeconds: record['nowSeconds'],
+            ...(rawId !== undefined ? { id: rawId } : {}),
+            ...(rawIv !== undefined ? { iv: rawIv } : {})
+        };
+        const chatId = reqString(snapshotInput.chatId, 'scheduled chatId');
+        const existing = this.chats.get(chatId);
+        if (existing !== undefined && existing.size >= SCHEDULED_PER_CHAT_CAP) {
+            fail('chat-cap-exceeded', `chat ${chatId} already holds the recorded cap of ${SCHEDULED_PER_CHAT_CAP} scheduled messages`, {
+                chatId,
+                cap: SCHEDULED_PER_CHAT_CAP,
+                count: existing.size
+            });
+        }
+        // HB-993: validate and encode BEFORE inserting anything.
+        // Inserting the empty per-chat map first meant every
+        // refused add (bad window, bad content, bad key) left a
+        // permanent ghost chat behind — invisible to count() /
+        // list() / dueEntries(), yet consuming one of the
+        // MAX_REGISTRY_CHATS slots until the registry refused
+        // valid adds as full while functionally empty.
+        const envelope = encodeScheduledMessage(snapshotInput, revealKey);
+        let id = envelope.id;
+        if (id !== undefined) {
+            if (existing?.has(id)) {
+                fail('duplicate-id', `a scheduled entry with id "${id}" already exists for chat ${chatId}`, { chatId, id });
+            }
+        }
+        else {
+            // HB-993: the automatic id must skip ids the host
+            // already registered manually in this chat instead of
+            // colliding with one and losing the entry.
+            do {
+                id = `sched-${++this.sequence}`;
+            } while (existing?.has(id));
+        }
+        let chat = existing;
         if (chat === undefined) {
             if (this.chats.size >= MAX_REGISTRY_CHATS) {
                 fail('registry-full', `the scheduled registry already tracks ${MAX_REGISTRY_CHATS} chats`);
@@ -382,21 +476,9 @@ export class ScheduledMessageRegistry {
             chat = new Map();
             this.chats.set(chatId, chat);
         }
-        if (chat.size >= SCHEDULED_PER_CHAT_CAP) {
-            fail('chat-cap-exceeded', `chat ${chatId} already holds the recorded cap of ${SCHEDULED_PER_CHAT_CAP} scheduled messages`, {
-                chatId,
-                cap: SCHEDULED_PER_CHAT_CAP,
-                count: chat.size
-            });
-        }
-        const envelope = encodeScheduledMessage(input, revealKey);
-        const id = envelope.id ?? `sched-${++this.sequence}`;
-        if (chat.has(id)) {
-            fail('duplicate-id', `a scheduled entry with id "${id}" already exists for chat ${chatId}`, { chatId, id });
-        }
         const entry = { id, chatId, sendAtSeconds: envelope.sendAtSeconds, envelope };
         chat.set(id, entry);
-        return entry;
+        return copyEntry(entry);
     }
     /** Cancel one entry from an unschedule descriptor; true when an entry was actually removed. */
     cancel(descriptor) {
@@ -432,7 +514,7 @@ export class ScheduledMessageRegistry {
         for (const chat of this.chats.values()) {
             for (const entry of chat.values()) {
                 if (entry.sendAtSeconds <= now) {
-                    due.push(entry);
+                    due.push(copyEntry(entry));
                 }
             }
         }
@@ -442,7 +524,7 @@ export class ScheduledMessageRegistry {
         return this.chats.get(chatId)?.size ?? 0;
     }
     list(chatId) {
-        return [...(this.chats.get(chatId)?.values() ?? [])];
+        return [...(this.chats.get(chatId)?.values() ?? [])].map(copyEntry);
     }
     dispose() {
         this.chats.clear();

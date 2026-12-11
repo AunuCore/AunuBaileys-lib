@@ -50,7 +50,9 @@ import { compareVersions, createVersionStore, type FetchLatestVersion, type Vers
  * [2,3000,1043857760] is retired: the server had already started
  * rejecting it as too old (405).
  */
-export const BUNDLED_WA_VERSION: readonly number[] = [2, 3000, 1056665813]
+// Frozen (HB-988): the floor is read live on the connect path, so a
+// host writing through the export must not lower it process-wide.
+export const BUNDLED_WA_VERSION: readonly number[] = Object.freeze([2, 3000, 1056665813])
 
 /** The service worker WhatsApp Web itself serves; its `client_revision` is the primary version authority. */
 export const WA_WEB_SW_URL = 'https://web.whatsapp.com/sw.js'
@@ -74,10 +76,79 @@ export interface LatestWaVersion {
 }
 
 /** The slice of a fetch response the version reader consumes — injectable so tests stay offline. */
+export interface WaVersionFetchReader {
+	read(): Promise<{ done: boolean; value?: Uint8Array }>
+	cancel?: () => Promise<void> | void
+	releaseLock?: () => void
+}
+
 export interface WaVersionFetchResponse {
 	ok: boolean
 	status: number
 	text(): Promise<string>
+	/** HB-1012: the body stream, when the fetch implementation exposes one — discarded/cancelled instead of leaking the connection, and read under a byte cap. */
+	body?: {
+		cancel?: () => Promise<void> | void
+		getReader?: () => WaVersionFetchReader
+	} | null
+}
+
+/** HB-1012: largest version-source body read into memory; anything bigger is a compromised or wrong endpoint, not a version line. */
+const MAX_VERSION_BODY_BYTES = 4 * 1024 * 1024
+
+const discardBody = async (response: WaVersionFetchResponse): Promise<void> => {
+	try {
+		await response.body?.cancel?.()
+	} catch {
+		// Best-effort: the fallback answer stands either way.
+	}
+}
+
+const readBodyCapped = async (response: WaVersionFetchResponse): Promise<string | undefined> => {
+	const body = response.body
+	if (body && typeof body.getReader === 'function') {
+		const reader = body.getReader()
+		const decoder = new TextDecoder()
+		let total = 0
+		let text = ''
+		try {
+			for (;;) {
+				const chunk = await reader.read()
+				if (chunk.done) {
+					break
+				}
+
+				const value = chunk.value
+				if (!(value instanceof Uint8Array)) {
+					return undefined
+				}
+
+				total += value.length
+				if (total > MAX_VERSION_BODY_BYTES) {
+					try {
+						await reader.cancel?.()
+					} catch {
+						// Best-effort cancel; the cap verdict stands.
+					}
+
+					return undefined
+				}
+
+				text += decoder.decode(value, { stream: true })
+			}
+		} finally {
+			try {
+				reader.releaseLock?.()
+			} catch {
+				// Already released/cancelled.
+			}
+		}
+
+		return text + decoder.decode()
+	}
+
+	const text = await response.text()
+	return typeof text === 'string' && text.length <= MAX_VERSION_BODY_BYTES ? text : undefined
 }
 
 export interface WaVersionFetchInit {
@@ -117,17 +188,19 @@ const isSaneVersion = (value: unknown): value is number[] =>
 
 const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl: WaVersionFetchImpl; timeoutMs: number } => {
 	const opts: FetchLatestWaVersionOptions = options ?? {}
-	if (opts.fetchImpl !== undefined && typeof opts.fetchImpl !== 'function') {
-		throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof opts.fetchImpl}`)
+	const fetchImplOption = opts.fetchImpl
+	const timeoutMsOption = opts.timeoutMs
+	if (fetchImplOption !== undefined && typeof fetchImplOption !== 'function') {
+		throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`)
 	}
 
-	if (opts.timeoutMs !== undefined && (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1 || opts.timeoutMs > 60_000)) {
-		throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${String(opts.timeoutMs)}`)
+	if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
+		throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${String(timeoutMsOption)}`)
 	}
 
 	return {
-		fetchImpl: opts.fetchImpl ?? ((url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>),
-		timeoutMs: opts.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
+		fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>),
+		timeoutMs: timeoutMsOption ?? DEFAULT_FETCH_TIMEOUT_MS
 	}
 }
 
@@ -143,10 +216,17 @@ export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptio
 	try {
 		const response = await fetchImpl(WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: WA_WEB_SW_HEADERS })
 		if (!response || !response.ok) {
+			if (response) {
+				await discardBody(response)
+			}
+
 			return fallbackLatest()
 		}
 
-		const body = await response.text()
+		const body = await readBodyCapped(response)
+		if (body === undefined) {
+			return fallbackLatest()
+		}
 		const match = WA_WEB_REVISION_PATTERN.exec(body)
 		if (!match?.[1]) {
 			return fallbackLatest()
@@ -174,10 +254,17 @@ export const fetchLatestBaileysVersion = async (options: FetchLatestWaVersionOpt
 	try {
 		const response = await fetchImpl(WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) })
 		if (!response || !response.ok) {
+			if (response) {
+				await discardBody(response)
+			}
+
 			return fallbackLatest()
 		}
 
-		const body = await response.text()
+		const body = await readBodyCapped(response)
+		if (body === undefined) {
+			return fallbackLatest()
+		}
 		const match = PIN_VERSION_LINE_PATTERN.exec(body)
 		if (!match) {
 			return fallbackLatest()
@@ -242,15 +329,17 @@ export interface ConnectVersionResolverOptions {
  */
 export const createConnectVersionResolver = (options: ConnectVersionResolverOptions = {}): ConnectVersionResolver => {
 	const opts: ConnectVersionResolverOptions = options ?? {}
+	const storageOption = opts.storage
+	const fetchLatestOption = opts.fetchLatest
 	let memory: string | undefined = JSON.stringify({ version: [...BUNDLED_WA_VERSION] })
-	const storage: VersionStorage = opts.storage ?? {
+	const storage: VersionStorage = storageOption ?? {
 		read: async () => memory,
 		write: async (text: string) => {
 			memory = text
 		}
 	}
 	const fetchLatest: FetchLatestVersion =
-		opts.fetchLatest ??
+		fetchLatestOption ??
 		(async () => {
 			const latest = await fetchLatestWaVersion()
 			return latest.version

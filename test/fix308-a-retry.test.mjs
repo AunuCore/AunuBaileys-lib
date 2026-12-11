@@ -50,7 +50,9 @@ class StubSignal {
 	}
 
 	async encryptForPeer(peerId, plaintext) {
-		return { type: 'pkmsg', body: plaintext }
+		// HB-1011: encrypt results are validated as { kind, body };
+		// the stub's old { type } shape is malformed now.
+		return { kind: 'pkmsg', body: plaintext }
 	}
 
 	async decryptFromPeer() {

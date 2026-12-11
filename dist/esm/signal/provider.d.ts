@@ -78,6 +78,17 @@ export interface SignalProvider {
          * on the shared key fails once the first consumes it.
          */
         reuseUnconsumedOneTimeKey?: boolean;
+        /**
+         * The recovering peer the flagged bundle is for (HB-980
+         * addendum 1). Reuse is bound to this peer: the still-
+         * unconsumed key is re-offered only to the peer it was
+         * first handed to, and a different peer mints its own —
+         * an unbound re-offer handed one key to two peers, and
+         * the second peer's session failed once the first
+         * consumed it. Recovery-receipt callers MUST name the
+         * peer; omitting it shares one anonymous slot.
+         */
+        reusePeerId?: string;
     }): Promise<OwnPreKeyBundle>;
     processPeerBundle(peerId: string, bundle: PeerPreKeyBundle): Promise<void>;
     /**

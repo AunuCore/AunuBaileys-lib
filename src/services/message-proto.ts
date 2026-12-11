@@ -190,6 +190,16 @@ export interface MessageKeyInput {
 	id: string
 	fromMe?: boolean
 	participant?: string
+	/**
+	 * The 1:1 peer's username as the stanza carried it (HB-1013):
+	 * the sender's on an inbound stanza, the recipient peer's on
+	 * an own-device echo. A stanza-level fact, not a proto field,
+	 * so the proto parser never fills it — the receive pipeline
+	 * maps it from the stanza attributes onto the stored record.
+	 */
+	remoteJidUsername?: string
+	/** A group/broadcast author's username from the stanza (HB-1013); stanza-level like remoteJidUsername. */
+	participantUsername?: string
 }
 
 /**
@@ -451,7 +461,11 @@ export interface AiRichInput extends Contextual {
  * number; an unknown NAME is rejected at build, never silently
  * dropped. Wire fact — the recorded capability enum.
  */
-export const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>> = {
+// HB-988 addendum 5: the table the builder consults is private
+// and the export is a frozen copy — mutating the exported record
+// used to change the wire byte a capability name encodes to (or
+// delete the name into a build refusal) process-wide.
+const BOT_CAPABILITY_TYPES_INTERNAL: Readonly<Record<string, number>> = {
 	UNKNOWN: 0,
 	PROGRESS_INDICATOR: 1,
 	RICH_RESPONSE_HEADING: 2,
@@ -544,6 +558,8 @@ export const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>> = {
 	RICH_RESPONSE_SIDE_BY_SIDE_BUFFER_BOTH: 89,
 	AI_MUSE_JARVIS_ENVELOPE_GZIP_ENABLED: 90
 }
+
+export const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>> = Object.freeze({ ...BOT_CAPABILITY_TYPES_INTERNAL })
 
 export interface RichTagCardSubmessage {
 	/** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */
@@ -1397,8 +1413,8 @@ const normalizeRichTagCardCap = (cap: unknown, index: number): number => {
 		return cap as number
 	}
 
-	if (typeof cap === 'string' && Object.prototype.hasOwnProperty.call(BOT_CAPABILITY_TYPES, cap)) {
-		return BOT_CAPABILITY_TYPES[cap as string] as number
+	if (typeof cap === 'string' && Object.prototype.hasOwnProperty.call(BOT_CAPABILITY_TYPES_INTERNAL, cap)) {
+		return BOT_CAPABILITY_TYPES_INTERNAL[cap as string] as number
 	}
 
 	// An unknown capability name is a build error, never a silent drop.
@@ -2901,7 +2917,9 @@ const EPHEMERAL_FIELD = 40
  * exactly like the object-level spoiler facet (D-1506-A), and no
  * field number is invented for them.
  */
-export const MESSAGE_ENVELOPE_KEYS: readonly string[] = [
+// Frozen (HB-988 add. 6): unwrapMessageRecord iterates this list
+// live; splicing the export must not stop envelope unwrapping.
+export const MESSAGE_ENVELOPE_KEYS: readonly string[] = Object.freeze([
 	'deviceSentMessage',
 	'ephemeralMessage',
 	'documentWithCaptionMessage',
@@ -2914,7 +2932,7 @@ export const MESSAGE_ENVELOPE_KEYS: readonly string[] = [
 	'audioStickerMessage',
 	'groupMentionedMessage',
 	'spoilerMessage'
-]
+])
 
 export interface UnwrappedMessageRecord {
 	/** The innermost record after every envelope layer is removed. */

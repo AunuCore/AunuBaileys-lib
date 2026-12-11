@@ -58,7 +58,9 @@ const sanitizePositiveMs = (value: number | undefined, fallback: number): number
 	// cap above MAX_TIMER_MS overflows Node's setTimeout to ~1ms, so a
 	// huge configured backoff would fire almost immediately instead of
 	// waiting — the same overflow HB-542 clamped in the socket layer.
-	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback
+	// A positive fraction below 0.5 must not round to a 0 ms timer
+	// (HB-547 add. 4): floor every accepted value at 1 ms.
+	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback
 }
 
 export const backoffDelay = (attempt: number, options: BackoffOptions = {}): number => {
@@ -69,9 +71,15 @@ export const backoffDelay = (attempt: number, options: BackoffOptions = {}): num
 	// the `= {}` default only covers undefined, and dereferencing null
 	// would leak a raw TypeError out of a public function (HB-782).
 	const opts: BackoffOptions = options && typeof options === 'object' ? options : {}
-	const base = sanitizePositiveMs(opts.baseMs, 1000)
-	const factor = opts.factor !== undefined && Number.isFinite(opts.factor) && opts.factor >= 1 ? opts.factor : 2
-	const cap = sanitizePositiveMs(opts.maxMs, 60_000)
+	// HB-1004 add. 35: read each field once — a factor getter that
+	// answered 2 for the validation reads and 0.5 for the use read
+	// defeated the sub-1 guard and collapsed the reconnect delay.
+	const baseMs = opts.baseMs
+	const factorValue = opts.factor
+	const maxMs = opts.maxMs
+	const base = sanitizePositiveMs(baseMs, 1000)
+	const factor = factorValue !== undefined && Number.isFinite(factorValue) && factorValue >= 1 ? factorValue : 2
+	const cap = sanitizePositiveMs(maxMs, 60_000)
 	if (!Number.isFinite(attempt) || attempt < 0) {
 		return base
 	}
@@ -81,7 +89,7 @@ export const backoffDelay = (attempt: number, options: BackoffOptions = {}): num
 		return cap
 	}
 
-	return Math.min(cap, Math.round(raw))
+	return Math.max(1, Math.min(cap, Math.round(raw)))
 }
 
 /**
@@ -95,11 +103,22 @@ export class ReconnectTimer {
 	private timer: ReturnType<typeof setTimeout> | undefined
 	private attempt = 0
 	private stopped = false
+	private readonly options: BackoffOptions
 
-	constructor(
-		private readonly options: BackoffOptions,
-		private readonly callback: () => void
-	) {}
+	constructor(options: BackoffOptions, private readonly callback: () => void) {
+		// HB-1004 add. 5: snapshot the backoff fields at construction;
+		// a live options object mutated between reconnects used to
+		// rewrite the schedule of a timer already in service.
+		const opts: BackoffOptions = options && typeof options === 'object' ? options : {}
+		const baseMs = opts.baseMs
+		const factor = opts.factor
+		const maxMs = opts.maxMs
+		this.options = {
+			...(baseMs !== undefined ? { baseMs } : {}),
+			...(factor !== undefined ? { factor } : {}),
+			...(maxMs !== undefined ? { maxMs } : {})
+		}
+	}
 
 	get attempts(): number {
 		return this.attempt
@@ -124,7 +143,15 @@ export class ReconnectTimer {
 		this.timer = setTimeout(() => {
 			this.timer = undefined
 			try {
-				this.callback()
+				const result: unknown = this.callback()
+				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+					const then = (result as { then?: unknown }).then
+					if (typeof then === 'function') {
+						// An async callback is legal for a void type; its
+						// rejection must not orphan (HB-676 add. 25).
+						void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+					}
+				}
 			} catch {
 				// A throwing callback must not take the process down as an
 				// uncaught exception; the owner surfaces failures through

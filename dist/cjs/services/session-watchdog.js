@@ -37,7 +37,11 @@ const MAX_TIMER_MS = 2_147_483_647;
  * interval above it (a 30-day check interval is plausible) would
  * otherwise overflow Node's timer to ~1 ms and hot-spin checkNow().
  */
-const sanitisePositiveMs = (value, fallback) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(value, MAX_TIMER_MS) : fallback;
+const sanitisePositiveMs = (value, fallback) => 
+// Floor at 1 ms: a positive fraction below 0.5 handed raw to
+// setInterval spins checkNow() at ~1 ms forever (HB-547 add. 4 /
+// HB-963 add. 2 — checkIntervalMs shares this sanitizer).
+typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback;
 const probeOrFalse = (probe) => {
     try {
         return probe();
@@ -51,7 +55,7 @@ const probeOrFalse = (probe) => {
 };
 class SessionWatchdogService {
     name = 'session-watchdog';
-    bus;
+    emit;
     quietAfterMs;
     checkIntervalMs;
     isConnected;
@@ -62,10 +66,16 @@ class SessionWatchdogService {
     timer;
     constructor(options) {
         const bus = options?.bus;
-        if (typeof bus !== 'object' || bus === null || typeof bus.emit !== 'function') {
+        // HB-1004 add. 47: snapshot emit once, bound — storing the live
+        // bus and re-reading emit at report time let a getter swap in a
+        // non-function after validation, so checkNow threw a raw
+        // TypeError with the episode already marked fired and the deaf
+        // report burned.
+        const emit = typeof bus === 'object' && bus !== null ? bus.emit : undefined;
+        if (typeof emit !== 'function') {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {});
         }
-        this.bus = bus;
+        this.emit = emit.bind(bus);
         this.quietAfterMs = sanitisePositiveMs(options.quietAfterMs, exports.DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS);
         this.checkIntervalMs = sanitisePositiveMs(options.checkIntervalMs, exports.DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS);
         this.isConnected = typeof options.isConnected === 'function' ? options.isConnected : () => true;
@@ -101,7 +111,7 @@ class SessionWatchdogService {
         this.lastInboundAt = this.safeNow();
         if (this.firedForEpisode) {
             this.firedForEpisode = false;
-            this.bus.emit('session.watchdog', { state: 'recovered' });
+            this.emit('session.watchdog', { state: 'recovered' });
         }
     }
     /** One synchronous check; returns true exactly when it emitted a deaf report. */
@@ -114,7 +124,7 @@ class SessionWatchdogService {
             return false;
         }
         this.firedForEpisode = true;
-        this.bus.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
+        this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
         return true;
     }
     getState() {

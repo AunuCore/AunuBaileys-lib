@@ -48,9 +48,14 @@ const normalizePair = (pair, label) => {
     if (!pair || typeof pair !== 'object') {
         throw new SessionError('bad-credentials', `credentials are missing the ${label} key pair`);
     }
+    // HB-1004 add. 18: read each field once; a getter changing
+    // between a validation read and a use read must not substitute
+    // unvalidated material for the value that was checked.
+    const publicMaterial = pair.public;
+    const privateMaterial = pair.private;
     return {
-        publicKey: normalizeKeyMaterial(pair.public, 32, `${label}.public`),
-        privateKey: normalizeKeyMaterial(pair.private, 32, `${label}.private`)
+        publicKey: normalizeKeyMaterial(publicMaterial, 32, `${label}.public`),
+        privateKey: normalizeKeyMaterial(privateMaterial, 32, `${label}.private`)
     };
 };
 /**
@@ -63,60 +68,93 @@ export const normalizeCredentials = (raw) => {
     if (!raw || typeof raw !== 'object') {
         throw new SessionError('bad-credentials', 'credentials are missing or not an object');
     }
-    const identityKey = normalizePair(raw.identityKey, 'identityKey');
-    const noiseKey = normalizePair(raw.noiseKey, 'noiseKey');
-    if (!Number.isInteger(raw.registrationId) || raw.registrationId < 0 || raw.registrationId > 16383) {
-        throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(raw.registrationId)}`);
+    // HB-1004 add. 18: snapshot every field exactly once into a
+    // local, then validate and store that local. The previous shape
+    // validated one read of a field and stored a later read, so a
+    // getter that changed between reads smuggled an out-of-range
+    // registrationId, an empty me.id, or string key material past
+    // this boundary.
+    const identityKeyRaw = raw.identityKey;
+    const noiseKeyRaw = raw.noiseKey;
+    const registrationId = raw.registrationId;
+    const meRaw = raw.me;
+    const advSecretKeyRaw = raw.advSecretKey;
+    const accountDetailsRaw = raw.accountDetails;
+    const pairingCodeRaw = raw.pairingCode;
+    const pairingEphemeralRaw = raw.pairingEphemeralKeyPair;
+    const pairingCodeRefRaw = raw.pairingCodeRef;
+    const pairingCodeGeneratedAtRaw = raw.pairingCodeGeneratedAt;
+    const identityKey = normalizePair(identityKeyRaw, 'identityKey');
+    const noiseKey = normalizePair(noiseKeyRaw, 'noiseKey');
+    if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
+        throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(registrationId)}`);
     }
-    const creds = { identityKey, noiseKey, registrationId: raw.registrationId };
-    if (raw.me) {
-        if (typeof raw.me.id !== 'string' || raw.me.id.length === 0) {
+    const creds = { identityKey, noiseKey, registrationId };
+    if (meRaw) {
+        const meId = meRaw.id;
+        const meName = meRaw.name;
+        if (typeof meId !== 'string' || meId.length === 0) {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
-        if (raw.me.name !== undefined && typeof raw.me.name !== 'string') {
-            throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof raw.me.name}`);
+        if (meName !== undefined && typeof meName !== 'string') {
+            throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`);
         }
-        creds.me = { id: raw.me.id, ...(raw.me.name !== undefined ? { name: raw.me.name } : {}) };
+        creds.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
     }
-    if (raw.advSecretKey !== undefined) {
-        creds.advSecretKey = normalizeKeyMaterial(raw.advSecretKey, 32, 'advSecretKey');
+    if (advSecretKeyRaw !== undefined) {
+        creds.advSecretKey = normalizeKeyMaterial(advSecretKeyRaw, 32, 'advSecretKey');
     }
-    if (raw.accountDetails !== undefined) {
-        if (!(raw.accountDetails instanceof Uint8Array)) {
-            throw new SessionError('bad-credentials', 'credentials.accountDetails must be bytes');
+    if (accountDetailsRaw !== undefined) {
+        // HB-717 add. 2: a 0-byte blob encoded to an empty base64
+        // string the adapter load path refuses as corrupt, so a
+        // save here could never be read back. Reject it at this
+        // boundary, like pairingCodeRef below.
+        if (!(accountDetailsRaw instanceof Uint8Array) || accountDetailsRaw.length === 0) {
+            throw new SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes');
         }
-        if (raw.accountDetails.length > MAX_ACCOUNT_DETAILS_BYTES) {
-            throw new SessionError('bad-credentials', `credentials.accountDetails is ${raw.accountDetails.length} bytes, above the ${MAX_ACCOUNT_DETAILS_BYTES}-byte cap`);
+        if (accountDetailsRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
+            throw new SessionError('bad-credentials', `credentials.accountDetails is ${accountDetailsRaw.length} bytes, above the ${MAX_ACCOUNT_DETAILS_BYTES}-byte cap`);
         }
-        creds.accountDetails = Buffer.from(raw.accountDetails);
+        creds.accountDetails = Buffer.from(accountDetailsRaw);
     }
-    if (raw.pairingCode !== undefined) {
-        if (typeof raw.pairingCode !== 'string' || raw.pairingCode.length === 0) {
+    if (pairingCodeRaw !== undefined) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.length === 0) {
             throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
-        creds.pairingCode = raw.pairingCode;
+        creds.pairingCode = pairingCodeRaw;
     }
-    if (raw.pairingEphemeralKeyPair !== undefined) {
-        creds.pairingEphemeralKeyPair = normalizePair(raw.pairingEphemeralKeyPair, 'pairingEphemeralKeyPair');
+    if (pairingEphemeralRaw !== undefined) {
+        creds.pairingEphemeralKeyPair = normalizePair(pairingEphemeralRaw, 'pairingEphemeralKeyPair');
     }
-    if (raw.pairingCodeRef !== undefined) {
-        if (!(raw.pairingCodeRef instanceof Uint8Array) || raw.pairingCodeRef.length === 0 || raw.pairingCodeRef.length > MAX_ACCOUNT_DETAILS_BYTES) {
+    if (pairingCodeRefRaw !== undefined) {
+        if (!(pairingCodeRefRaw instanceof Uint8Array) || pairingCodeRefRaw.length === 0 || pairingCodeRefRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
             throw new SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
         }
-        creds.pairingCodeRef = Buffer.from(raw.pairingCodeRef);
+        creds.pairingCodeRef = Buffer.from(pairingCodeRefRaw);
     }
-    if (raw.pairingCodeGeneratedAt !== undefined) {
-        if (!Number.isFinite(raw.pairingCodeGeneratedAt) || raw.pairingCodeGeneratedAt < 0) {
+    if (pairingCodeGeneratedAtRaw !== undefined) {
+        if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {
             throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp');
         }
-        creds.pairingCodeGeneratedAt = raw.pairingCodeGeneratedAt;
+        creds.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw;
     }
     return creds;
 };
 const requirePairShape = (pair, label) => {
-    if (!pair || typeof pair !== 'object' || !(pair.publicKey instanceof Uint8Array) || !(pair.privateKey instanceof Uint8Array)) {
-        throw new SessionError('bad-credentials', `credentials.${label} must be a key pair of byte arrays`);
+    // HB-1004 add. 18/27: read publicKey/privateKey once and hand
+    // the validated locals back, so the copy is made from the same
+    // values that passed the shape check.
+    const publicKey = pair && typeof pair === 'object' ? pair.publicKey : undefined;
+    const privateKey = pair && typeof pair === 'object' ? pair.privateKey : undefined;
+    // HB-975 add. 4: length is part of the shape — a 1-byte key
+    // used to snapshot cleanly and only fail deep in the handshake.
+    if (!(publicKey instanceof Uint8Array) ||
+        publicKey.length !== 32 ||
+        !(privateKey instanceof Uint8Array) ||
+        privateKey.length !== 32) {
+        throw new SessionError('bad-credentials', `credentials.${label} must be a key pair of 32-byte arrays`);
     }
+    return { publicKey, privateKey };
 };
 /** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
 export const snapshotCredentials = (creds) => {
@@ -127,70 +165,109 @@ export const snapshotCredentials = (creds) => {
     if (!creds || typeof creds !== 'object') {
         throw new SessionError('bad-credentials', 'cannot snapshot missing or non-object credentials');
     }
-    requirePairShape(creds.identityKey, 'identityKey');
-    requirePairShape(creds.noiseKey, 'noiseKey');
-    if (creds.advSecretKey !== undefined && !(creds.advSecretKey instanceof Uint8Array)) {
-        throw new SessionError('bad-credentials', 'credentials.advSecretKey must be bytes');
+    // HB-1004 add. 18/27: snapshot every field exactly once, then
+    // validate and copy that local — a getter changing between the
+    // check and the copy used to store string bytes as key material.
+    const identityPair = requirePairShape(creds.identityKey, 'identityKey');
+    const noisePair = requirePairShape(creds.noiseKey, 'noiseKey');
+    const registrationId = creds.registrationId;
+    const meRaw = creds.me;
+    const advSecretKeyRaw = creds.advSecretKey;
+    const accountDetailsRaw = creds.accountDetails;
+    const pairingCodeRaw = creds.pairingCode;
+    const pairingEphemeralRaw = creds.pairingEphemeralKeyPair;
+    const pairingCodeRefRaw = creds.pairingCodeRef;
+    const pairingCodeGeneratedAtRaw = creds.pairingCodeGeneratedAt;
+    // HB-975 add. 4: snapshot validation matches normalizeCredentials
+    // — registrationId range, me shape, and the byte-field lengths
+    // were previously unchecked here, so a hand-assembled object
+    // with a string registrationId or numeric me.id snapshotted
+    // cleanly and poisoned every later consumer.
+    if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
+        throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(registrationId)}`);
     }
-    if (creds.accountDetails !== undefined && !(creds.accountDetails instanceof Uint8Array)) {
-        throw new SessionError('bad-credentials', 'credentials.accountDetails must be bytes');
+    if (advSecretKeyRaw !== undefined && (!(advSecretKeyRaw instanceof Uint8Array) || advSecretKeyRaw.length !== 32)) {
+        throw new SessionError('bad-credentials', 'credentials.advSecretKey must be 32 bytes');
+    }
+    if (accountDetailsRaw !== undefined &&
+        (!(accountDetailsRaw instanceof Uint8Array) || accountDetailsRaw.length === 0 || accountDetailsRaw.length > MAX_ACCOUNT_DETAILS_BYTES)) {
+        throw new SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes within the size cap');
     }
     const copy = {
         identityKey: {
-            publicKey: Buffer.from(creds.identityKey.publicKey),
-            privateKey: Buffer.from(creds.identityKey.privateKey)
+            publicKey: Buffer.from(identityPair.publicKey),
+            privateKey: Buffer.from(identityPair.privateKey)
         },
         noiseKey: {
-            publicKey: Buffer.from(creds.noiseKey.publicKey),
-            privateKey: Buffer.from(creds.noiseKey.privateKey)
+            publicKey: Buffer.from(noisePair.publicKey),
+            privateKey: Buffer.from(noisePair.privateKey)
         },
-        registrationId: creds.registrationId
+        registrationId
     };
-    if (creds.me) {
-        copy.me = { ...creds.me };
+    if (meRaw) {
+        if (typeof meRaw !== 'object') {
+            throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
+        }
+        const meId = meRaw.id;
+        const meName = meRaw.name;
+        if (typeof meId !== 'string' || meId.length === 0) {
+            throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
+        }
+        if (meName !== undefined && typeof meName !== 'string') {
+            throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`);
+        }
+        copy.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
     }
-    if (creds.advSecretKey) {
-        copy.advSecretKey = Buffer.from(creds.advSecretKey);
+    if (advSecretKeyRaw) {
+        copy.advSecretKey = Buffer.from(advSecretKeyRaw);
     }
-    if (creds.accountDetails) {
-        copy.accountDetails = Buffer.from(creds.accountDetails);
+    if (accountDetailsRaw) {
+        copy.accountDetails = Buffer.from(accountDetailsRaw);
     }
-    if (creds.pairingCode !== undefined) {
-        if (typeof creds.pairingCode !== 'string' || creds.pairingCode.length === 0) {
+    if (pairingCodeRaw !== undefined) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.length === 0) {
             throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
-        copy.pairingCode = creds.pairingCode;
+        copy.pairingCode = pairingCodeRaw;
     }
-    if (creds.pairingEphemeralKeyPair !== undefined) {
-        requirePairShape(creds.pairingEphemeralKeyPair, 'pairingEphemeralKeyPair');
+    if (pairingEphemeralRaw !== undefined) {
+        const ephemeralPair = requirePairShape(pairingEphemeralRaw, 'pairingEphemeralKeyPair');
         copy.pairingEphemeralKeyPair = {
-            publicKey: Buffer.from(creds.pairingEphemeralKeyPair.publicKey),
-            privateKey: Buffer.from(creds.pairingEphemeralKeyPair.privateKey)
+            publicKey: Buffer.from(ephemeralPair.publicKey),
+            privateKey: Buffer.from(ephemeralPair.privateKey)
         };
     }
-    if (creds.pairingCodeRef !== undefined) {
-        if (!(creds.pairingCodeRef instanceof Uint8Array)) {
-            throw new SessionError('bad-credentials', 'credentials.pairingCodeRef must be bytes');
+    if (pairingCodeRefRaw !== undefined) {
+        if (!(pairingCodeRefRaw instanceof Uint8Array) ||
+            pairingCodeRefRaw.length === 0 ||
+            pairingCodeRefRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
+            throw new SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
         }
-        copy.pairingCodeRef = Buffer.from(creds.pairingCodeRef);
+        copy.pairingCodeRef = Buffer.from(pairingCodeRefRaw);
     }
-    if (creds.pairingCodeGeneratedAt !== undefined) {
-        if (!Number.isFinite(creds.pairingCodeGeneratedAt) || creds.pairingCodeGeneratedAt < 0) {
+    if (pairingCodeGeneratedAtRaw !== undefined) {
+        if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {
             throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp');
         }
-        copy.pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt;
+        copy.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw;
     }
     return copy;
 };
 const assertPairingWindowShape = (window) => {
-    if (!window ||
-        typeof window !== 'object' ||
-        !Number.isInteger(window.attempts) ||
-        window.attempts < 0 ||
-        !Number.isFinite(window.windowStartedAt) ||
-        window.windowStartedAt < 0) {
+    // HB-1004 add. 22: read attempts/windowStartedAt once and return
+    // the validated snapshot; storing a later read let a changing
+    // getter persist a window this same store then refused to load.
+    const attempts = window && typeof window === 'object' ? window.attempts : undefined;
+    const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined;
+    if (typeof attempts !== 'number' ||
+        !Number.isInteger(attempts) ||
+        attempts < 0 ||
+        typeof windowStartedAt !== 'number' ||
+        !Number.isFinite(windowStartedAt) ||
+        windowStartedAt < 0) {
         throw new SessionError('bad-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt');
     }
+    return { attempts, windowStartedAt };
 };
 /**
  * In-memory CredsStore. Saves and loads pass through snapshot copies, so a
@@ -204,7 +281,7 @@ export class MemoryCredsStore {
         return this.pairingWindow ? { ...this.pairingWindow } : undefined;
     }
     async savePairingWindow(window) {
-        assertPairingWindowShape(window);
+        const snapshot = assertPairingWindowShape(window);
         // Monotonic guard (HB-732), mirroring the auth-state adapter:
         // window writes are issued fire-and-forget and can land out of
         // order on an async backend, so a stale write — an earlier
@@ -214,14 +291,14 @@ export class MemoryCredsStore {
         // (windowStartedAt 0, written by reset/validation) is never
         // stale: it carries no window to be older than.
         const current = this.pairingWindow;
-        if (window.windowStartedAt !== 0 &&
+        if (snapshot.windowStartedAt !== 0 &&
             current !== undefined &&
             current.windowStartedAt !== 0 &&
-            (window.windowStartedAt < current.windowStartedAt ||
-                (window.windowStartedAt === current.windowStartedAt && window.attempts < current.attempts))) {
+            (snapshot.windowStartedAt < current.windowStartedAt ||
+                (snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))) {
             return;
         }
-        this.pairingWindow = { attempts: window.attempts, windowStartedAt: window.windowStartedAt };
+        this.pairingWindow = snapshot;
     }
     async clearPairingWindow() {
         this.pairingWindow = undefined;
@@ -230,32 +307,50 @@ export class MemoryCredsStore {
         return this.stored ? snapshotCredentials(this.stored) : undefined;
     }
     async save(creds) {
-        // Guard the shape before dereferencing it into the raw view below:
-        // a null or pair-less object from a JS host must fail with the
-        // structured boundary error, not a raw TypeError.
-        if (!creds || typeof creds !== 'object' || !creds.identityKey || typeof creds.identityKey !== 'object' || !creds.noiseKey || typeof creds.noiseKey !== 'object') {
+        // HB-1004 add. 22/39: read each pair and field exactly once
+        // into locals. The previous shape guarded one read of
+        // identityKey/noiseKey/pairingEphemeralKeyPair and dereferenced
+        // a later read, so a getter returning a pair then null threw
+        // a raw TypeError past the structured guard.
+        const identityKey = creds && typeof creds === 'object' ? creds.identityKey : undefined;
+        const noiseKey = creds && typeof creds === 'object' ? creds.noiseKey : undefined;
+        if (!identityKey || typeof identityKey !== 'object' || !noiseKey || typeof noiseKey !== 'object') {
             throw new SessionError('bad-credentials', 'cannot save credentials without identityKey and noiseKey pairs');
         }
+        const identityPublic = identityKey.publicKey;
+        const identityPrivate = identityKey.privateKey;
+        const noisePublic = noiseKey.publicKey;
+        const noisePrivate = noiseKey.privateKey;
+        const registrationId = creds.registrationId;
+        const me = creds.me;
+        const advSecretKey = creds.advSecretKey;
+        const accountDetails = creds.accountDetails;
+        const pairingCode = creds.pairingCode;
+        const pairingEphemeralKeyPair = creds.pairingEphemeralKeyPair;
+        const pairingCodeRef = creds.pairingCodeRef;
+        const pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt;
+        const ephemeralPublic = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined;
+        const ephemeralPrivate = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined;
         // Re-run the normalization boundary on the way in: a Credentials
         // object assembled by hand is validated exactly like raw input.
         const rawView = {
-            identityKey: { public: creds.identityKey.publicKey, private: creds.identityKey.privateKey },
-            noiseKey: { public: creds.noiseKey.publicKey, private: creds.noiseKey.privateKey },
-            registrationId: creds.registrationId,
-            ...(creds.me ? { me: creds.me } : {}),
-            ...(creds.advSecretKey ? { advSecretKey: creds.advSecretKey } : {}),
-            ...(creds.accountDetails ? { accountDetails: creds.accountDetails } : {}),
-            ...(creds.pairingCode !== undefined ? { pairingCode: creds.pairingCode } : {}),
-            ...(creds.pairingEphemeralKeyPair
+            identityKey: { public: identityPublic, private: identityPrivate },
+            noiseKey: { public: noisePublic, private: noisePrivate },
+            registrationId,
+            ...(me ? { me } : {}),
+            ...(advSecretKey ? { advSecretKey } : {}),
+            ...(accountDetails ? { accountDetails } : {}),
+            ...(pairingCode !== undefined ? { pairingCode } : {}),
+            ...(pairingEphemeralKeyPair
                 ? {
                     pairingEphemeralKeyPair: {
-                        public: creds.pairingEphemeralKeyPair.publicKey,
-                        private: creds.pairingEphemeralKeyPair.privateKey
+                        public: ephemeralPublic,
+                        private: ephemeralPrivate
                     }
                 }
                 : {}),
-            ...(creds.pairingCodeRef ? { pairingCodeRef: creds.pairingCodeRef } : {}),
-            ...(creds.pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt: creds.pairingCodeGeneratedAt } : {})
+            ...(pairingCodeRef ? { pairingCodeRef } : {}),
+            ...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {})
         };
         this.stored = snapshotCredentials(normalizeCredentials(rawView));
     }

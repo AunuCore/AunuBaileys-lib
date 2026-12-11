@@ -35,7 +35,7 @@ const viewOnceImage = (overrides = {}, envelope = {}) => ({
 	...envelope,
 	content: {
 		image: {
-			url: 'https://media.example/vo1',
+			url: 'https://mmg.whatsapp.net/vo1',
 			mimetype: 'image/jpeg',
 			fileSha256: new Uint8Array(32),
 			mediaKey: new Uint8Array(32).fill(7),
@@ -112,7 +112,7 @@ const rawViewOnceBytes = () =>
 	buildMessageProto(
 		{
 			image: {
-				url: 'https://media.example/raw1',
+				url: 'https://mmg.whatsapp.net/raw1',
 				mimetype: 'image/jpeg',
 				fileSha256: new Uint8Array(32).fill(3),
 				mediaKey: new Uint8Array(32).fill(9),
@@ -129,7 +129,7 @@ test('D-1709-A: extractViewOnceFromRawMessage recovers view-once credentials fro
 	assert.ok(recovered, 'raw view-once bytes must recover a stored message')
 	assert.equal(recovered.viewOnce, 'v2')
 	assert.deepEqual(recovered.content.image.mediaKey, new Uint8Array(32).fill(9))
-	assert.equal(recovered.content.image.url, 'https://media.example/raw1')
+	assert.equal(recovered.content.image.url, 'https://mmg.whatsapp.net/raw1')
 	assert.equal(hasUsableMediaCredentials(recovered), true)
 })
 
@@ -174,7 +174,7 @@ test('D-1709-A add.: onPlaceholderResend unwraps a deviceSentMessage envelope be
 	assert.equal(downloader.onPlaceholderResend([wrapped]), 1)
 	const remembered = downloader.recentMessages.get(CHAT, 'PH2')
 	assert.ok(remembered)
-	assert.equal(remembered.content.image.url, 'https://media.example/vo1', 'the remembered copy carries the unwrapped media content')
+	assert.equal(remembered.content.image.url, 'https://mmg.whatsapp.net/vo1', 'the remembered copy carries the unwrapped media content')
 	assert.equal(hasUsableMediaCredentials(remembered), true)
 })
 

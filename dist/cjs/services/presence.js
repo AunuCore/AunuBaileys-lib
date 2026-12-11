@@ -150,15 +150,21 @@ class PresenceService {
             // phantom presence.update with an empty id. The chatstate
             // branch below refuses the same state, so refuse here too.
             const me = this.port.creds()?.me;
-            if (!me?.id) {
+            // HB-1004 add. 37: snapshot the identity fields exactly
+            // once — the guard read me.id and the emit read it again,
+            // so a getter flipping to '' between the reads emitted
+            // the phantom empty-id presence.update HB-686 prevents
+            // (and a non-string name would throw raw on replace).
+            const meId = me?.id;
+            const name = me?.name;
+            if (typeof meId !== 'string' || meId.length === 0) {
                 throw new errors_js_1.KernelError('service/not-authenticated', 'cannot send a presence update before the session identity is known', {});
             }
-            const name = me.name;
             this.port.sendNode({
                 tag: 'presence',
-                attrs: { type, ...(name ? { name: name.replace(/@/g, '') } : {}) }
+                attrs: { type, ...(typeof name === 'string' && name ? { name: name.replace(/@/g, '') } : {}) }
             });
-            this.bus?.emit('presence.update', { id: me.id, presences: {} });
+            this.bus?.emit('presence.update', { id: meId, presences: {} });
             return;
         }
         // HB-761: only the recorded chatstate types may reach the

@@ -22,7 +22,11 @@ import { KernelError } from '../kernel/errors.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
 import { SERVER_JID, stanzaErrorOf } from './iq.js';
 /** SyncActionValue field numbers (wire facts from the generated schema). */
-export const SYNC_ACTION_FIELD = {
+// HB-988 add. 2: frozen — `as const` is type-level only, and the
+// live reads in chats/contacts meant one host mutation of this
+// export (archive: 17 -> 2) silently retargeted every later patch
+// in the process at the wrong action field.
+export const SYNC_ACTION_FIELD = Object.freeze({
     star: 2,
     contact: 3,
     mute: 4,
@@ -32,7 +36,7 @@ export const SYNC_ACTION_FIELD = {
     clearChat: 21,
     deleteChat: 22,
     favorites: 56
-};
+});
 const OPERATION_VALUE = { SET: 0, REMOVE: 1 };
 /** MAC operation byte (construction fact): SET = 0x01, REMOVE = 0x02. */
 const OPERATION_MAC_BYTE = { SET: 0x01, REMOVE: 0x02 };
@@ -108,14 +112,48 @@ const freshState = () => {
  * poison the collection's LT-hash without any signal (HB-593).
  */
 const assertValidCollectionState = (collection, state) => {
+    // HB-1004 add. 44: snapshot each field exactly once and return
+    // the copy. The assert used to read version/hash/indexValueMap
+    // and the storage path read them again, so a getter flipping
+    // after the assert stored version -9, a 4-byte hash, or a map
+    // built from a string — and the next patch then threw a raw
+    // RangeError folding over the short hash.
+    const version = state?.version;
+    const hash = state?.hash;
+    const indexValueMap = state?.indexValueMap;
     if (!state ||
-        !Number.isInteger(state.version) ||
-        state.version < 0 ||
-        !(state.hash instanceof Uint8Array) ||
-        state.hash.length !== HASH_WIDTH ||
-        !(state.indexValueMap instanceof Map)) {
+        typeof version !== 'number' ||
+        !Number.isInteger(version) ||
+        version < 0 ||
+        // HB-593 add. 2: cap below the uint32 wrap. The MACs fold
+        // versionBytes' low word while the iq attr, the patch
+        // varint and the stored state carry the full value, so a
+        // version at or past 2^32 - 1 builds a patch whose MAC the
+        // server can never verify against the version it sees.
+        version > 0xfffffffe ||
+        !(hash instanceof Uint8Array) ||
+        hash.length !== HASH_WIDTH ||
+        !(indexValueMap instanceof Map)) {
         throw new KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
     }
+    // HB-593 add. 1: every entry must be a non-empty index key
+    // naming a full 32-byte value MAC. A non-bytes or short value
+    // used to be coerced by the copy into an empty/short MAC while
+    // the version was kept, so the next patch folded expandMac
+    // over a fabricated MAC and poisoned the LT-hash silently.
+    // Snapshot the entries once so validation and the copy read
+    // the same values.
+    const entries = [...indexValueMap];
+    for (const [key, value] of entries) {
+        if (typeof key !== 'string' || key.length === 0 || !(value instanceof Uint8Array) || value.length !== 32) {
+            throw new KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
+        }
+    }
+    return {
+        version,
+        hash: new Uint8Array(hash),
+        indexValueMap: new Map(entries.map(([key, value]) => [key, new Uint8Array(value)]))
+    };
 };
 export class AppStatePatcher {
     port;
@@ -124,6 +162,8 @@ export class AppStatePatcher {
     states = new Map();
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     applyQueue = new Map();
+    /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
+    generation = 0;
     constructor(port, keysProvider) {
         this.port = port;
         this.keysProvider = keysProvider;
@@ -139,6 +179,15 @@ export class AppStatePatcher {
     dispose() {
         this.states.clear();
         this.applyQueue.clear();
+        // HB-631 add. 2: clearing the queue map does not cancel the
+        // promise chains already scheduled on it. A patch queued
+        // behind an in-flight one used to compute and SEND after
+        // dispose from a fresh version-0 state the server never
+        // held, resurrecting state in the disposed patcher. The
+        // generation bump makes every queued run refuse before it
+        // computes; a call made after dispose captures the new
+        // generation and works as before.
+        this.generation += 1;
     }
     /** True when key material is available and patches can be sent. */
     get hasKeys() {
@@ -173,10 +222,28 @@ export class AppStatePatcher {
         }
     }
     requireKeys() {
-        const keys = this.callKeys();
-        if (!keys) {
+        const provided = this.callKeys();
+        if (!provided || typeof provided !== 'object') {
             throw new KernelError('service/requires-app-state-keys', 'app-state patches need app-state sync keys, which the v3 credentials do not carry yet; supply an AppStateKeysProvider to enable this surface', {});
         }
+        // HB-1004 add. 25: snapshot each field exactly once (and
+        // copy the bytes). The gates below used to read the
+        // provider's object and the encoder read it again, so a
+        // valueEncryptionKey getter returning 32 bytes at the gate
+        // and 16 at aesEncryptPrefixed surfaced the raw crypto
+        // RangeError the length gate exists to prevent.
+        const snapshotField = (field) => {
+            const value = provided[field];
+            return value instanceof Uint8Array ? new Uint8Array(value) : value;
+        };
+        const keys = {
+            keyId: snapshotField('keyId'),
+            indexKey: snapshotField('indexKey'),
+            valueEncryptionKey: snapshotField('valueEncryptionKey'),
+            valueMacKey: snapshotField('valueMacKey'),
+            snapshotMacKey: snapshotField('snapshotMacKey'),
+            patchMacKey: snapshotField('patchMacKey')
+        };
         for (const field of ['indexKey', 'valueEncryptionKey', 'valueMacKey', 'snapshotMacKey', 'patchMacKey']) {
             if (!(keys[field] instanceof Uint8Array) || keys[field].length === 0) {
                 throw new KernelError('service/requires-app-state-keys', `app-state key material is missing a usable ${field}`, { field });
@@ -204,16 +271,7 @@ export class AppStatePatcher {
             throw new KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection });
         }
         const provided = this.callState(collection);
-        if (provided) {
-            assertValidCollectionState(collection, provided);
-        }
-        const state = provided
-            ? {
-                version: provided.version,
-                hash: new Uint8Array(provided.hash),
-                indexValueMap: copyIndexValueMap(provided.indexValueMap)
-            }
-            : freshState();
+        const state = provided ? assertValidCollectionState(collection, provided) : freshState();
         this.states.set(collection, state);
         return state;
     }
@@ -249,7 +307,7 @@ export class AppStatePatcher {
         if (typeof collection !== 'string' || collection.length === 0) {
             throw new KernelError('service/invalid-request', 'resync needs a non-empty collection name', {});
         }
-        assertValidCollectionState(collection, snapshot);
+        const adopted = assertValidCollectionState(collection, snapshot);
         // The collection budget binds every path that stores a state,
         // not just the patch path: a resync of a NEW collection past
         // the cap is rejected, while replacing an already-tracked
@@ -257,11 +315,34 @@ export class AppStatePatcher {
         if (!this.states.has(collection) && this.states.size >= MAX_COLLECTIONS) {
             throw new KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection });
         }
-        this.states.set(collection, {
-            version: snapshot.version,
-            hash: new Uint8Array(snapshot.hash),
-            indexValueMap: copyIndexValueMap(snapshot.indexValueMap)
-        });
+        this.states.set(collection, adopted);
+    }
+    /**
+     * HB-1004 add. 44: read every spec field exactly once into a
+     * plain copy. The guards and the encoder used to re-read the
+     * caller's object (index elements, timestampMs, deviceIndex,
+     * collection), so a getter flipping between reads defeated
+     * the index-element guard, fed NaN to the timestamp varint,
+     * or committed the patch against a different collection.
+     */
+    snapshotSpec(spec) {
+        if (!spec || typeof spec !== 'object') {
+            return spec;
+        }
+        const index = spec.index;
+        const actionInner = spec.actionInner;
+        const timestampMs = spec.timestampMs;
+        const deviceIndex = spec.deviceIndex;
+        return {
+            collection: spec.collection,
+            index: Array.isArray(index) ? [...index] : index,
+            apiVersion: spec.apiVersion,
+            operation: spec.operation,
+            actionField: spec.actionField,
+            actionInner: actionInner instanceof Uint8Array ? new Uint8Array(actionInner) : actionInner,
+            ...(timestampMs !== undefined ? { timestampMs } : {}),
+            ...(deviceIndex !== undefined ? { deviceIndex } : {})
+        };
     }
     /**
      * Compute the patch node and the post-patch state for a spec,
@@ -270,6 +351,7 @@ export class AppStatePatcher {
      * `nextState` only after the server accepts the patch.
      */
     computePatch(spec) {
+        spec = this.snapshotSpec(spec);
         const keys = this.requireKeys();
         if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0 || !Array.isArray(spec.index) || spec.index.length === 0) {
             throw new KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
@@ -380,11 +462,20 @@ export class AppStatePatcher {
      * the server accepts the patch.
      */
     async applyPatch(spec) {
+        spec = this.snapshotSpec(spec);
         if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0) {
             throw new KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
         }
+        const generation = this.generation;
         const prior = this.applyQueue.get(spec.collection) ?? Promise.resolve();
-        const run = prior.catch(() => { }).then(() => this.applyPatchOnce(spec));
+        const run = prior.catch(() => { }).then(() => {
+            if (generation !== this.generation) {
+                throw new KernelError('service/disposed', 'the app-state patcher was disposed before this patch ran', {
+                    collection: spec.collection
+                });
+            }
+            return this.applyPatchOnce(spec);
+        });
         this.applyQueue.set(spec.collection, run);
         void run.then(() => {
             if (this.applyQueue.get(spec.collection) === run)

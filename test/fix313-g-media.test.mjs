@@ -533,6 +533,27 @@ class StubSignal {
 			preKeys: [{ keyId: 2, keyPair: { publicKey: pub(10), privateKey: new Uint8Array(32).fill(11) } }]
 		}
 	}
+
+	// HB-789 add. 3: the constructor now requires the full
+	// receive surface too, not only the send surface; the stub
+	// is completed so construction reaches the behaviour under
+	// test. Assertions are unchanged.
+	async decryptFromPeer() {
+		throw new Error('not used by these tests')
+	}
+
+	async resetPeer() {}
+
+	async identityKeyPair() {
+		const out = new Uint8Array(33)
+		out[0] = 5
+		out.fill(12, 1)
+		return { publicKey: out, privateKey: new Uint8Array(32).fill(13) }
+	}
+
+	async registrationId() {
+		return 4242
+	}
 }
 
 const makeMsgService = () => {
