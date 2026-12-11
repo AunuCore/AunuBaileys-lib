@@ -5693,3 +5693,76 @@ copyLegacyContext. Tes test/fix316-b-queue.test.mjs
 (b1-b5) 51/51; tes fix316 total 54 (3 keepalive + 51).
 Satu rig fix315-k diselaraskan (passive iq HB-1023 bukan
 upload pre-key). Item run berikutnya antrean 3.0.17.
+
+Batch 3.0.19 ditutup 74 item + HB-1035 FIXED di pohon
+(11-12 Des 2026, order Aunu: selam dulu, temukan semua bug,
+baru up; rilis oleh parent). HB-1035 HIGH: ib
+offline_preview dibalas ib offline_batch count=100 dan ack
+message/notification/receipt di client core (call tidak,
+CallsService host-wired sudah ack; NotificationsService
+berhenti ack agar tidak dobel) — diskriminator idle >5 mnt
+sesi registered belum dijalankan, jangan klaim FIXED
+lapangan sebelum diag Tenka. Inventaris stanza masuk di
+heartbeat-tmp/batch319-inventory.md: F1 edge_routing
+routing_info tak disimpan (dampak belum terbukti), F2 ib
+dirty tak dibalas clean (tak ada permukaan app-state sync /
+instance groups / slot timestamp account-sync di core —
+clean akan berbohong), F4 ack class=message tak teramati.
+Item lain: HB-1018 add. 19-27 kontrol C0/DEL identifier
+semua jalur + parseJid; HB-982 add. 3-21 cap koleksi
+pra-materialisasi/total; HB-1004 add. 58-71 getter/alias/
+shadow length-byteLength dipin/intrinsik; HB-676 add.
+32-41 spin/thenable/then-return diisolasi; HB-625 add.
+12-14 save-boundary sender-key konsisten + kunci bersih +
+cap distributionMessage adapter; HB-1007 add. 3-4 identitas
+respons USync/record store; HB-1025 add. 1-2 prune skipped
+200 + cap load sesi; HB-1031 envelope scheduled; HB-1032
+binding from stanza sesi + ref QR + kode close desimal;
+HB-1033 switch scan memulai rantai QR; HB-1034 gate penulis
+edit terenkripsi; HB-520 add. 2 iq error tak dipercaya
+count/digest; HB-895 add. 8 return provider upload
+divalidasi; HB-974 add. 3 descriptor photo-reactions;
+HB-811 add. 2 retry participant; HB-970 add. 1 cap
+groupMembers pra-iterasi; HB-1012 add. 1 timeout body versi;
+HB-1014 add. 3 clearAll lintas instance; HB-1000 add. 1
+VersionStore lintas instance; HB-1015 add. 4 decode
+auth-state bercap. HB-1030 dilewati (fitur Mex belum
+teralokasi). Tes test/fix319-a..h 118/118; build dual rc 0;
+test:types rc 0; fix316/317/318 231/232 (HB-1023 flake
+timing beban, 3/3 terisolasi). Fixture suite lama yang
+menanam sender-key tak-konsisten diselaraskan ke state
+genuine/raw-plant (HB-625 add. 12). Suite penuh belum
+selesai di batch ini (terbunuh timeout 30 mnt di bawah
+beban; log hilang) — parent menjalankan suite publish.
+Koreksi suite publish parent (12 Des 2026): 3473 tes,
+3441 pass, 32 fail. Klasifikasi: 5 flake timing dikenal
+(HB-1023 x3, HB-750, unexpected-drop reconnect; semua
+lulus terisolasi, kode tidak diubah); 21 fixture
+sender-key tak-konsisten vs boundary HB-625 add. 12 yang
+terlewat penyelarasan koordinator (D-1481-A x7, HB-560
+x2, HB-566 x2, HB-578 x5, HB-936 x4, HB-975 control,
+migration (b)) diselaraskan genuine/raw-plant tanpa
+melemahkan boundary; 2 tes ack fix315-f (HB-1007 add. 2,
+HB-657 add. 2) diselaraskan ke kontrak ack client core
+HB-1035; 3 regresi nyata diperbaiki di kode: HB-1018
+receipt retry whitespace tidak lagi mengemit
+retry-not-found chatId kosong, HB-960 add. 1 oversize
+content di jalur send kembali ke kode refusal builder
+session/bad-protobuf-value (cap snapshot HB-982 add. 14
+tetap), HB-635 loop datar 200 siklus beranggaran tidak
+lagi dipotong guard spin HB-676 add. 33 (guard hanya
+untuk loop tanpa maxAttempts). HB-1035 add. 2 (run-2632)
+dilipat ke batch ini: handleIb kini binding isServerStanza
++ koalesensi offline_batch per jendela drain 30 dtk
+(ib/offline me-rearm), ack client core menunggu handler
+async settle dengan batas 5 dtk lalu ack transport;
+2 tes regresi baru di fix319-a. HB-1004 add. 79 dan
+HB-542 add. 2 run-2632 tidak masuk, antre 3.0.20.
+Verifikasi: build dual rc 0, test:types rc 0, fix319
+120/120, dan 14 berkas yang tadinya gagal semua lulus
+terisolasi (client 18, fix305-client 29, fix310-a2 25,
+fix313-b 13, fix313-c 16, fix314-b1 17, fix315-f 4,
+fix315-i 6, fix316-a 3, fixall301-migration 7,
+fixpost-migration-collisions 13, fixr2-pairing 10,
+migration 10, phase2-auth-proto 16; fail 0 semua).
+Suite penuh ulang oleh parent saat publish.

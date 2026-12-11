@@ -119,6 +119,15 @@ test('migration (a): golden fixture converts to the expected result, byte-for-by
 
 test('migration (b): applied state loads the v3 stores and the client reaches registered with no pairing', async () => {
 	const result = await convertLegacyAuthState(FIXTURE_DIR)
+	// HB-625 add. 12: the golden fixture's sender-key signing pair
+	// is synthetic (unrelated fills) and the save boundary now
+	// refuses it, so swap in a genuine pair; the converter result
+	// itself stays byte-identical to the fixture (test (a)).
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	for (const entry of result.senderKeys) {
+		entry.state.signingPublicKey = signing.publicKey
+		entry.state.signingPrivateKey = signing.privateKey
+	}
 	const credsStore = new MemoryCredsStore()
 	const signalStore = new InMemorySignalStore()
 	const identityMap = new IdentityMap()

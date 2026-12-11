@@ -375,7 +375,9 @@ test('HB-775 control: valid options construct and the dirty callback still fires
 	)
 	await flush()
 	assert.deepEqual(dirty, ['regular_low'])
-	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 1)
+	// HB-1035 add. 1 (F3): the client core owns the notification
+	// ack; the service sends none, so this count is 0.
+	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
@@ -421,7 +423,7 @@ test('HB-672 add.1: a newsletter participant change carries user, new_role and a
 	assert.deepEqual(events, [
 		{ jid: CHANNEL, action: 'add', user: '62877000222@s.whatsapp.net', new_role: 'admin', author: ACTOR }
 	])
-	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 1)
+	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-672 add.1 control: a bare participant change still emits only the fields the stanza carried', async () => {

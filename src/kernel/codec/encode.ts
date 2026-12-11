@@ -12,6 +12,9 @@ import { parseJid, serverForDomainType } from './jid.js'
 import type { BinaryNode } from './node.js'
 import { TAG, lookupToken } from './tokens.js'
 
+/** Attribute-pair cap from the 16-bit wire list header: 1 + 2 * attrs + content <= 0xffff (HB-982 addendum 15). */
+const MAX_NODE_ATTRS = 0x7fff
+
 class ByteWriter {
 	private readonly bytes: number[] = []
 
@@ -214,6 +217,24 @@ const writeNode = (writer: ByteWriter, node: BinaryNode, depth = 0): void => {
 			throw new CodecError('invalid-attrs', `node "${node.tag}" attributes must be a plain string record`, {
 				received: Array.isArray(node.attrs) ? 'array' : typeof node.attrs
 			})
+		}
+	}
+
+	// HB-982 addendum 15: count attribute keys with an early exit
+	// before Object.entries materializes every pair (and reads every
+	// value getter) only for the list-size cap to refuse the node.
+	// The wire list header bounds pairs at (0xffff - 2) / 2.
+	if (node.attrs !== undefined && node.attrs !== null) {
+		let attrCount = 0
+		for (const key in node.attrs) {
+			if (!Object.prototype.hasOwnProperty.call(node.attrs, key)) {
+				continue
+			}
+
+			attrCount += 1
+			if (attrCount > MAX_NODE_ATTRS) {
+				throw new CodecError('list-too-large', `attribute count exceeds the 16-bit wire list header`, { size: attrCount })
+			}
 		}
 	}
 

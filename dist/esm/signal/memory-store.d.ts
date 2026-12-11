@@ -1,5 +1,5 @@
 import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js';
-import type { SenderKeyState, SignalStore, StoredIdentityKeyPair } from './signal-store.js';
+import { type SenderKeyState, type SignalStore, type StoredIdentityKeyPair } from './signal-store.js';
 /**
  * Which collection an eviction came from. The event carries the kind
  * and the key only — never the evicted value, which is key material

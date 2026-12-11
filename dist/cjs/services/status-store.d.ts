@@ -26,6 +26,8 @@ export interface StatusStore {
 }
 /** Default entry bound for the status store (invariant A: every collection is bounded). */
 export declare const MAX_STATUS_ENTRIES = 1000;
+/** Largest batch fetchStatuses pulls from its iterable in one call (HB-982 addendum 12). */
+export declare const MAX_STATUS_FETCH_BATCH = 10000;
 /** Create a bounded status store (D-1709-B): the oldest entries are evicted past the bound. */
 export declare const makeStatusStore: (options?: {
     maxEntries?: number;

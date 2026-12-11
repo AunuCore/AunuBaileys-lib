@@ -16,7 +16,7 @@ import { ProtoWriter } from '../kernel/session/proto.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, textOf } from './iq.js'
+import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, isCleanIdentifier, textOf } from './iq.js'
 import {
 	buildBusinessQueryElement,
 	buildBusinessUserElement,
@@ -57,8 +57,27 @@ export interface OnWhatsAppResult {
  * text (a contact name) refuses only a trim-empty value, so internal
  * spaces stay legal.
  */
-const isNonBlankId = (value: unknown): value is string =>
-	typeof value === 'string' && value.length > 0 && !/\s/.test(value)
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate).
+const isNonBlankId = isCleanIdentifier
+
+/**
+ * HB-1007 addendum 3: a USync answer naming a different user than
+ * the one asked about is not that user's fact — status/business/
+ * sidelist/feature data for 999 was returned as 6281's. A present
+ * returned jid must equal the requested jid; an absent one keeps
+ * the recorded fallback (the answer node is still the only user
+ * the query named).
+ */
+const assertReturnedUser = (user: BinaryNode | undefined, jid: string, operation: string): void => {
+	const returnedJid = attrOf(user, 'jid')
+	if (returnedJid !== undefined && returnedJid !== jid) {
+		throw new KernelError('service/invalid-response', `usync ${operation} response named a different user than requested`, {
+			requested: jid,
+			received: returnedJid
+		})
+	}
+}
 
 const reqNonBlankId = (value: unknown, message: string): string => {
 	if (!isNonBlankId(value)) {
@@ -155,20 +174,18 @@ export class ContactsService implements DomainService {
 		reqNonBlankId(jid, 'fetchStatus requires a non-empty string jid')
 
 		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }])
-		const user = childrenNamed(list, 'user')[0]
+		const user = childrenNamed(list, 'user', 1)[0]
 		const statusNode = childOf(user, 'status')
 		if (!user || !statusNode) {
 			throw new KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid })
 		}
 
 		// HB-1018 addendum 13: a returned jid that is present but
-		// blank names nobody — surface it as a malformed response
-		// instead of resolving a status for the ghost ' '. An absent
-		// jid still falls back to the requested one.
+		// blank names nobody. HB-1007 addendum 3: a present jid
+		// naming someone else is their status, not the requested
+		// user's. An absent jid still falls back to the requested one.
+		assertReturnedUser(user, jid, 'status')
 		const returnedJid = attrOf(user, 'jid')
-		if (returnedJid !== undefined && !isNonBlankId(returnedJid)) {
-			throw new KernelError('service/invalid-response', 'usync status response carried a blank user jid', { jid })
-		}
 
 		const rawStatus = textOf(statusNode)
 		const setAt = statusSetAt(attrOf(statusNode, 't'))
@@ -230,7 +247,14 @@ export class ContactsService implements DomainService {
 				return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] }
 			})
 			const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users)
-			for (const user of childrenNamed(list, 'user')) {
+			// HB-1007 addendum 3: only numbers this batch asked about
+			// may earn a verdict — an unrequested <user> entry minted
+			// an exists:true for a stranger and left the requested
+			// number to a contradictory unverified fallback.
+			const requestedJids = new Set(
+				batch.map((number) => `${(number.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '')}@s.whatsapp.net`)
+			)
+			for (const user of childrenNamed(list, 'user', MAX_USYNC_USERS * 4)) {
 				const contactNode = childOf(user, 'contact')
 				const jid = attrOf(user, 'jid')
 				// HB-591 add. 1: a <user> entry without a <contact> child
@@ -242,6 +266,12 @@ export class ContactsService implements DomainService {
 				// the unverified fallback instead of minting a result
 				// for the ghost ' '.
 				if (!isNonBlankId(jid) || !contactNode) {
+					continue
+				}
+
+				const contactTextEarly = textOf(contactNode)
+				const contactDigits = contactTextEarly ? contactTextEarly.replace(/\D/g, '') : ''
+				if (!requestedJids.has(jid) && !(contactDigits.length > 0 && requestedJids.has(`${contactDigits}@s.whatsapp.net`))) {
 					continue
 				}
 
@@ -257,12 +287,8 @@ export class ContactsService implements DomainService {
 				}
 
 				answered.add(jid)
-				const contactText = textOf(contactNode)
-				if (contactText) {
-					const digits = contactText.replace(/\D/g, '')
-					if (digits.length > 0) {
-						answered.add(`${digits}@s.whatsapp.net`)
-					}
+				if (contactDigits.length > 0) {
+					answered.add(`${contactDigits}@s.whatsapp.net`)
 				}
 
 				results.push({ jid, exists: attrOf(contactNode, 'type') === 'in' })
@@ -306,7 +332,9 @@ export class ContactsService implements DomainService {
 		reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid')
 
 		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })])
-		return parseBusinessUser(childrenNamed(list, 'user')[0])
+		const user = childrenNamed(list, 'user', 1)[0]
+		assertReturnedUser(user, jid, 'business')
+		return parseBusinessUser(user)
 	}
 
 	/** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
@@ -315,7 +343,9 @@ export class ContactsService implements DomainService {
 		reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid')
 
 		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }])
-		return parseSidelistUser(childrenNamed(list, 'user')[0])
+		const user = childrenNamed(list, 'user', 1)[0]
+		assertReturnedUser(user, jid, 'sidelist')
+		return parseSidelistUser(user)
 	}
 
 	/**
@@ -338,7 +368,9 @@ export class ContactsService implements DomainService {
 		reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid')
 
 		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }])
-		return parseFeatureUser(childrenNamed(list, 'user')[0])
+		const user = childrenNamed(list, 'user', 1)[0]
+		assertReturnedUser(user, jid, 'feature')
+		return parseFeatureUser(user)
 	}
 
 	async profilePictureUrl(jid: string, type: 'preview' | 'image' = 'preview'): Promise<string | undefined> {
@@ -373,8 +405,7 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-response', 'blocklist response carried no list node', {})
 		}
 
-		const blocklist = childrenNamed(listNode, 'item')
-			.slice(0, MAX_BLOCKLIST_ENTRIES)
+		const blocklist = childrenNamed(listNode, 'item', MAX_BLOCKLIST_ENTRIES)
 			.map((entry) => attrOf(entry, 'jid'))
 			// HB-1018 addendum 13: a blank item jid names nobody and
 			// must not ride into the returned/emitted blocklist.

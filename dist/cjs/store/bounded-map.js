@@ -149,13 +149,11 @@ class BoundedMap {
                     // the return left a rejection unhandled. Swallow
                     // a thenable's rejection like the sync throw.
                     const returned = this.onEvict(entry.key, entry.value);
-                    if (returned !== null && (typeof returned === 'object' || typeof returned === 'function')) {
-                        const catchFn = returned.catch;
-                        if (typeof catchFn === 'function') {
-                            const swallowed = catchFn.call(returned, () => undefined);
-                            void swallowed;
-                        }
-                    }
+                    // HB-676 addendum 39: assimilate through
+                    // Promise.resolve — a thenable without catch, or a
+                    // catch returning a rejected promise, escaped the
+                    // isolation as an unhandled rejection.
+                    void Promise.resolve(returned).then(() => undefined, () => undefined);
                 }
                 catch {
                     // Eviction already happened; a failing hook must not

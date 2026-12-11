@@ -195,10 +195,21 @@ export const buildExifChunkData = (document) => {
     exif.set(payload, 26);
     return exif;
 };
-const reqNonEmptyString = (value, field) => {
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// trim check alone let them ride into EXIF fields verbatim. An
+// identifier field (packId) additionally carries no whitespace;
+// display fields (pack name/publisher) keep their spaces.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+/** Emoji entries per sticker (HB-982 addendum 11): the encoder's sticker-emoji bound, checked before any copy of the caller's array. */
+const MAX_STICKER_EXIF_EMOJIS = 64;
+const reqNonEmptyString = (value, field, identifier = false) => {
     // HB-1018 addendum 15: whitespace-only is empty — a blank
     // pack field written into EXIF names no pack.
-    if (typeof value !== 'string' || value.trim().length === 0) {
+    if (typeof value !== 'string' ||
+        value.trim().length === 0 ||
+        CONTROL.test(value) ||
+        (identifier && CONTROL_OR_SPACE.test(value))) {
         return invalid(`sticker EXIF ${field} must be a non-empty string`);
     }
     return value;
@@ -225,7 +236,7 @@ export const buildStickerExifPayload = (input) => {
     const soundSha256Input = record['soundSha256'];
     const document = {};
     if (packId !== undefined) {
-        document['sticker-pack-id'] = reqNonEmptyString(packId, 'packId');
+        document['sticker-pack-id'] = reqNonEmptyString(packId, 'packId', true);
     }
     if (packName !== undefined) {
         document['sticker-pack-name'] = reqNonEmptyString(packName, 'packName');
@@ -234,8 +245,19 @@ export const buildStickerExifPayload = (input) => {
         document['sticker-pack-publisher'] = reqNonEmptyString(packPublisher, 'packPublisher');
     }
     if (emojisInput !== undefined) {
-        const emojis = Array.isArray(emojisInput) ? [...emojisInput] : [];
-        if (!Array.isArray(emojisInput) || emojis.some((emoji) => typeof emoji !== 'string' || emoji.trim().length === 0)) {
+        // HB-982 addendum 11: the cap is checked on the pinned
+        // length before any element is read — spreading first
+        // materialised a caller-sized array whole. HB-1018
+        // addendum 25: a control-bearing entry names no emoji.
+        const emojiCount = Array.isArray(emojisInput) ? emojisInput.length : -1;
+        if (emojiCount < 0 || emojiCount > MAX_STICKER_EXIF_EMOJIS) {
+            return invalid('sticker EXIF emojis must be an array of strings');
+        }
+        const emojis = [];
+        for (let index = 0; index < emojiCount; index += 1) {
+            emojis.push(emojisInput[index]);
+        }
+        if (emojis.some((emoji) => typeof emoji !== 'string' || emoji.trim().length === 0 || CONTROL.test(emoji))) {
             return invalid('sticker EXIF emojis must be an array of strings');
         }
         document['emojis'] = emojis;

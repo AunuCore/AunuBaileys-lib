@@ -19,7 +19,7 @@ import test from 'node:test'
 import { MemoryCredsStore, normalizeCredentials, snapshotCredentials } from '../dist/esm/kernel/session/creds.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/convert.js'
 import { extractStatusEntry, makeStatusStore } from '../dist/esm/services/status-store.js'
-import { InMemorySignalStore } from '../dist/esm/signal/memory-store.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const b32 = (n) => new Uint8Array(32).fill(n)
 const pub33 = () => {
@@ -120,7 +120,17 @@ test('HB-975 add. 5: a normal migration still applies in full', async () => {
 	const result = baseResult()
 	result.sessions = [{ address: '62812.1', serialized: '{"x":1}' }]
 	result.peerIdentities = [{ identifier: '62812.1', identityKey: pub33() }]
-	result.senderKeys = [{ stateKey: 'g:62812.1', state: senderState({ signingPrivateKey: b32(8) }) }]
+	// HB-625 add. 12: a normal migration carries a consistent
+	// sender-key state, so the signing pair is a genuine one (a
+	// provider identity pair) instead of two unrelated fills the
+	// save boundary now refuses.
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	result.senderKeys = [
+		{
+			stateKey: 'g:62812.1',
+			state: senderState({ signingPublicKey: signing.publicKey, signingPrivateKey: signing.privateKey })
+		}
+	]
 	const summary = await applyMigration(result, { credsStore, signalStore })
 	assert.equal(summary.sessions, 1)
 	assert.equal(summary.peerIdentities, 1)

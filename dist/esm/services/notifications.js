@@ -3,19 +3,24 @@
 // The server pushes state changes as <notification> stanzas: group
 // membership and metadata changes, chat changes, and app-state dirty
 // marks. Without a subscriber these stanzas fall through the session
-// router unparsed and unacknowledged — and an unacknowledged
-// notification is redelivered, so every stanza handled here is acked
-// in a finally block, parse outcome regardless.
+// router unparsed. The ack is NOT this service's to send: the client
+// core acks every notification stanza after the stanza handlers ran
+// (HB-1035 addendum 1), whether or not a host constructs this
+// service, so acking here as well would ack the same stanza twice.
+// This service only parses and emits; a host wiring it over a port
+// whose core does not ack notifications must ack them itself.
 //
 // Notifications are peer input: every attribute and child is guarded
 // before use, malformed shapes skip only the part they corrupt, and
 // nothing in the parse path may throw out of the handler.
 import { KernelError } from '../kernel/errors.js';
 import { parseGroupNode } from './groups.js';
-import { SERVER_JID, isServerJid, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, textOf } from './iq.js';
+import { SERVER_JID, isCleanIdentifier, isServerJid, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, textOf } from './iq.js';
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024;
 const MAX_PARTICIPANTS = 1024;
+/** HB-982 addendum 10: total participant/item ids one stanza may emit across all its children. */
+const MAX_TOTAL_PARTICIPANTS = 65_536;
 /** Remaining pre-key count below which the server asks for a top-up (recorded threshold). */
 const MIN_PREKEY_COUNT = 5;
 /** Longest disappearing-message duration the server offers (90 days). */
@@ -44,7 +49,10 @@ const hasUserpart = (jid) => jid.indexOf('@') > 0;
  * shape); display text (a group subject, a reaction) refuses only
  * a trim-empty value.
  */
-const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate) — a stanza
+// from/to a control-byte address is neither emitted nor acked.
+const isNonBlankId = isCleanIdentifier;
 const isNonBlankText = (value) => typeof value === 'string' && value.trim().length > 0;
 const isGroupNotificationSender = (node, from) => {
     if (isServerJid(from)) {
@@ -177,7 +185,7 @@ export class NotificationsService {
             }
         }
         catch {
-            // A host callback failure never costs the stanza its ack
+            // A host callback failure never costs the stanza its core ack
             // or its remaining children.
         }
     }
@@ -187,9 +195,9 @@ export class NotificationsService {
         }
         const off = this.port.onNode('notification', (node) => {
             void this.handle(node).catch(() => {
-                // handle() guards its whole body and acks in a finally;
-                // this catch is the last line against an orphaned
-                // rejection escaping into the receive loop.
+                // handle() guards its whole body; this catch is the
+                // last line against an orphaned rejection escaping
+                // into the receive loop.
             });
         });
         this.offs.push(off);
@@ -207,40 +215,18 @@ export class NotificationsService {
             // parsed and emitted yet could never be acked (an ack
             // names the stanza by id), so every redelivery re-emitted
             // the same events forever. An ack without an id is not a
-            // recorded wire shape, so the stanza is skipped entirely
-            // instead — not applied, not acked, like a stanza with
-            // no sender.
+            // recorded wire shape — the core ack cannot name such a
+            // stanza either — so it is skipped entirely instead, like
+            // a stanza with no sender. The ack itself is the client
+            // core's (HB-1035 addendum 1); see the file header.
             if (isNonBlankId(from) && isNonBlankId(id)) {
                 this.parse(node, from);
             }
         }
         catch {
             // The parse helpers are defensive by construction; anything
-            // that still slips through must not cost the stanza its ack.
-        }
-        finally {
-            if (isNonBlankId(from) && isNonBlankId(id)) {
-                this.sendAck(node, from, id);
-            }
-        }
-    }
-    sendAck(node, from, id) {
-        try {
-            const type = attrOf(node, 'type');
-            const participant = attrOf(node, 'participant');
-            this.port.sendNode({
-                tag: 'ack',
-                attrs: {
-                    class: 'notification',
-                    id,
-                    to: from,
-                    ...(isNonBlankId(type) ? { type } : {}),
-                    ...(isNonBlankId(participant) ? { participant } : {})
-                }
-            });
-        }
-        catch {
-            // A failed ack is a missed redelivery guard, never a crash.
+            // that still slips through must not break the receive loop
+            // or cost the stanza the core ack that follows the handlers.
         }
     }
     parse(node, from) {
@@ -308,7 +294,7 @@ export class NotificationsService {
         else if (type === 'encrypt') {
             this.parseEncryptNotification(node, from);
         }
-        // Unknown types carry no event; the ack in handle() still applies.
+        // Unknown types carry no event; the core ack still applies.
     }
     parseGroupNotification(node, from) {
         // HB-926: the stanza's participant attribute names the ACTOR
@@ -330,10 +316,15 @@ export class NotificationsService {
             ...(isNonBlankId(authorPn) ? { authorPn } : {}),
             ...(isNonBlankId(authorUsername) ? { authorUsername } : {})
         };
-        for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
+        // HB-982 addendum 10: nested caps multiplied — 1024 children
+        // x 1024 participants emitted over a million ids from one
+        // stanza. Participant ids (and create-roster entries) share
+        // one total budget for the stanza.
+        let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        for (const child of childrenOf(node, MAX_CHILDREN)) {
             if (isParticipantAction(child.tag)) {
                 const participants = [];
-                for (const entry of childrenNamed(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
+                for (const entry of childrenNamed(child, 'participant', Math.min(MAX_PARTICIPANTS, participantBudget))) {
                     const participantId = participantIdOf(entry);
                     if (participantId) {
                         participants.push(participantId);
@@ -342,6 +333,7 @@ export class NotificationsService {
                 // HB-682 add. 1: an action naming no participant is not a
                 // participant change — emitting an empty list would report
                 // a change with nobody in it (same guard as HB-682).
+                participantBudget -= participants.length;
                 if (participants.length > 0) {
                     this.bus?.emit('group-participants.update', { id: from, participants, action: child.tag, ...actorFields });
                 }
@@ -350,7 +342,7 @@ export class NotificationsService {
                 // A participant changed number: same payload shape as the
                 // participant-action branch, with 'modify' as the action.
                 const participants = [];
-                for (const entry of childrenNamed(child, 'participant').slice(0, MAX_PARTICIPANTS)) {
+                for (const entry of childrenNamed(child, 'participant', Math.min(MAX_PARTICIPANTS, participantBudget))) {
                     const participantId = participantIdOf(entry);
                     if (participantId) {
                         participants.push(participantId);
@@ -358,6 +350,7 @@ export class NotificationsService {
                 }
                 // HB-682 add. 1: same empty-participants guard as the
                 // participant-action branch above.
+                participantBudget -= participants.length;
                 if (participants.length > 0) {
                     this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify', ...actorFields });
                 }
@@ -370,7 +363,8 @@ export class NotificationsService {
                 const groupNode = childOf(child, 'group');
                 if (groupNode) {
                     try {
-                        const metadata = parseGroupNode(groupNode);
+                        const metadata = parseGroupNode(groupNode, participantBudget);
+                        participantBudget -= metadata.participants.length;
                         // HB-1007 addendum 2: the embedded <group> id
                         // was upserted unchecked — a create stanza
                         // from group A could plant group B's metadata
@@ -513,7 +507,10 @@ export class NotificationsService {
         }
     }
     parseAccountSync(node) {
-        for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
+        // HB-982 addendum 10: blocklist items share one total budget
+        // across the stanza's children, like group participants.
+        let itemBudget = MAX_TOTAL_PARTICIPANTS;
+        for (const child of childrenOf(node, MAX_CHILDREN)) {
             if (child.tag === 'collection') {
                 if (attrOf(child, 'type') !== 'dirty') {
                     continue;
@@ -545,7 +542,9 @@ export class NotificationsService {
             else if (child.tag === 'blocklist') {
                 // HB-713: per-item blocklist deltas, mirroring the
                 // outbound updateBlockStatus event shape.
-                for (const item of childrenNamed(child, 'item').slice(0, MAX_PARTICIPANTS)) {
+                const items = childrenNamed(child, 'item', Math.min(MAX_PARTICIPANTS, itemBudget));
+                itemBudget -= items.length;
+                for (const item of items) {
                     const jid = attrOf(item, 'jid');
                     if (!isNonBlankId(jid)) {
                         continue;
@@ -558,7 +557,7 @@ export class NotificationsService {
     }
     /** HB-667/HB-713: the server asks for one app-state collection to be refetched — the same dirty route account_sync uses. */
     parseServerSync(node) {
-        for (const collection of childrenNamed(node, 'collection').slice(0, MAX_CHILDREN)) {
+        for (const collection of childrenNamed(node, 'collection', MAX_CHILDREN)) {
             const name = attrOf(collection, 'name');
             if (isNonBlankId(name)) {
                 this.invokeCallback(this.options.onAppStateDirty, name);
@@ -588,7 +587,7 @@ export class NotificationsService {
     }
     /** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
     parseNewsletterNotification(node, from) {
-        for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
+        for (const child of childrenOf(node, MAX_CHILDREN)) {
             if (child.tag === 'reaction') {
                 const reactionNode = childOf(child, 'reaction');
                 const rawCode = attrOf(reactionNode, 'code') ?? textOf(reactionNode);
@@ -727,7 +726,7 @@ export class NotificationsService {
     }
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     parseDevicesNotification(node, from) {
-        const change = childrenOf(node)[0];
+        const change = childrenOf(node, 1)[0];
         if (!change) {
             return;
         }
@@ -740,7 +739,7 @@ export class NotificationsService {
             return;
         }
         const devices = [];
-        for (const device of childrenNamed(change, 'device').slice(0, MAX_PARTICIPANTS)) {
+        for (const device of childrenNamed(change, 'device', MAX_PARTICIPANTS)) {
             const jid = attrOf(device, 'jid');
             if (isNonBlankId(jid)) {
                 devices.push(jid);

@@ -57,7 +57,6 @@ export declare class NotificationsService implements DomainService {
     start(): void;
     dispose(): void;
     private handle;
-    private sendAck;
     private parse;
     private parseGroupNotification;
     private parseAccountSync;

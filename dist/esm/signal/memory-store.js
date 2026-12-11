@@ -4,6 +4,7 @@
 // the oldest entry is evicted. Key material is copied on the way in
 // and out so callers can never mutate stored bytes by aliasing.
 import { ConfigError, SignalError } from '../kernel/errors.js';
+import { assertSenderKeyStateConsistent, intrinsicByteLength } from './signal-store.js';
 const MAX_PRE_KEYS = 10_000;
 const MAX_SIGNED_PRE_KEYS = 1_000;
 // Session-map budget: spec/resource-budget.md Bagian 4 sets 2.000
@@ -49,7 +50,11 @@ const reqBytes = (value, what, exactLength, maxLength) => {
     if (!(value instanceof Uint8Array)) {
         throw new SignalError('invalid-record', `${what} must be a byte array`, { what });
     }
-    if (value.byteLength === 0) {
+    // HB-1004 addendum 66: measure the view intrinsically — a
+    // shadowed byteLength claimed an exact length the view does
+    // not have, poisoning the slot it overwrote.
+    const byteLength = intrinsicByteLength(value);
+    if (byteLength === 0) {
         throw new SignalError('invalid-record', `${what} must not be empty`, { what });
     }
     // HB-625 addendum 7: key material has exactly one legitimate
@@ -57,12 +62,12 @@ const reqBytes = (value, what, exactLength, maxLength) => {
     // private/chain/message keys, 64-byte signatures). A 1-byte
     // record used to overwrite a healthy slot and only fail at
     // provider load, wedging the slot it replaced.
-    if (exactLength !== undefined && value.byteLength !== exactLength) {
+    if (exactLength !== undefined && byteLength !== exactLength) {
         throw new SignalError('invalid-record', `${what} must be exactly ${exactLength} bytes`, { what });
     }
     // HB-625 addendum 11: the one variable-length byte field (the
     // distribution snapshot) carries a ceiling, not just a floor.
-    if (maxLength !== undefined && value.byteLength > maxLength) {
+    if (maxLength !== undefined && byteLength > maxLength) {
         throw new SignalError('invalid-record', `${what} must be at most ${maxLength} bytes`, { what });
     }
     return value;
@@ -75,8 +80,18 @@ const reqBytes = (value, what, exactLength, maxLength) => {
  * An over-cap key overwrote a healthy slot under an address no
  * adapter-backed load could ever name.
  */
+// HB-625 addendum 13 / HB-1018 addendum 26: whitespace or a C0/DEL
+// control ANYWHERE in the key (padded, internal, embedded) keys a
+// ghost slot no real peer lookup can ever name — refuse it like the
+// whitespace-only shape, in both stores.
+const ENTRY_KEY_FORBIDDEN = /[\s\u0000-\u001f\u007f]/;
 const reqEntryKey = (value, what) => {
-    if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_ENTRY_KEY_LENGTH) {
+    // HB-982 addendum 16: the length cap binds before trim/regex
+    // scan the whole caller string.
+    if (typeof value !== 'string' ||
+        value.length > MAX_ENTRY_KEY_LENGTH ||
+        value.trim().length === 0 ||
+        ENTRY_KEY_FORBIDDEN.test(value)) {
         throw new SignalError('invalid-record', `${what} must be a non-empty string of at most ${MAX_ENTRY_KEY_LENGTH} characters`);
     }
     return value;
@@ -167,12 +182,15 @@ const copySenderKeyState = (state) => {
     if (!Array.isArray(skippedRaw)) {
         throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
     }
-    // Snapshot the entries once: the cap check and the copy below
-    // must describe the same list (HB-625 addendum 7 cap included).
-    const skippedEntries = [...skippedRaw];
-    if (skippedEntries.length > MAX_SKIPPED_MESSAGE_KEYS) {
+    // HB-982 addendum 12: the cap binds BEFORE the snapshot spread
+    // materialises the whole caller array — a 20.000-entry list was
+    // read element by element only to be refused whole.
+    if (skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
         throw new SignalError('invalid-record', `a sender-key state holds at most ${MAX_SKIPPED_MESSAGE_KEYS} skipped message keys`);
     }
+    // Snapshot the entries once: the copy below must describe the
+    // same list the cap just measured.
+    const skippedEntries = [...skippedRaw];
     const out = {
         keyId: reqId(keyId, 'sender-key id', 0, 0xffffffff),
         iteration: reqId(iteration, 'sender-key iteration', 0, 0x7fffffff),
@@ -208,6 +226,12 @@ const copySenderKeyState = (state) => {
     if (distributionMessage !== undefined) {
         out.distributionMessage = copy(reqBytes(distributionMessage, 'sender-key distribution message', undefined, MAX_DISTRIBUTION_MESSAGE_LENGTH));
     }
+    // HB-625 addendum 12: shape is not consistency — refuse a state
+    // the provider would refuse on every load, before it can
+    // overwrite a healthy slot.
+    assertSenderKeyStateConsistent(out, (reason) => {
+        throw new SignalError('invalid-record', `a sender-key state is inconsistent: ${reason}`);
+    });
     return out;
 };
 /**
@@ -321,13 +345,12 @@ export class InMemorySignalStore {
                     // HB-676 add. 22: an async hook's rejection must be
                     // swallowed like its sync throw, not left unhandled.
                     const returned = this.onEvict({ kind, key });
-                    if (returned !== null && (typeof returned === 'object' || typeof returned === 'function')) {
-                        const catchFn = returned.catch;
-                        if (typeof catchFn === 'function') {
-                            const swallowed = catchFn.call(returned, () => undefined);
-                            void swallowed;
-                        }
-                    }
+                    // HB-676 addendum 36: assimilate the return value
+                    // through Promise.resolve instead of hunting for a
+                    // .catch — a thenable without catch, or a catch
+                    // that itself returns a rejected promise, escaped
+                    // the isolation as an unhandled rejection.
+                    void Promise.resolve(returned).then(() => undefined, () => undefined);
                 }
                 catch {
                     // The count above already recorded the eviction; a
@@ -453,14 +476,13 @@ export class InMemorySignalStore {
         // passes that typeof check
         // and poisons the slot in exactly the same way (JSON.parse('')
         // throws), overwriting a working session — reject it too.
-        if (typeof serialized !== 'string' || serialized.trim().length === 0) {
+        // HB-982 addendum 16: the value ceiling binds before trim
+        // scans a multi-megabyte caller string whole.
+        if (typeof serialized !== 'string' || serialized.length > MAX_SESSION_VALUE_LENGTH || serialized.trim().length === 0) {
+            if (typeof serialized === 'string' && serialized.length > MAX_SESSION_VALUE_LENGTH) {
+                throw new SignalError('invalid-record', `a session record must be at most ${MAX_SESSION_VALUE_LENGTH} characters`);
+            }
             throw new SignalError('invalid-record', 'a session record must be a non-empty serialized string');
-        }
-        // HB-625 addendum 11: the adapter's value ceiling, mirrored
-        // — a multi-megabyte record must not overwrite a healthy
-        // session slot here either.
-        if (serialized.length > MAX_SESSION_VALUE_LENGTH) {
-            throw new SignalError('invalid-record', `a session record must be at most ${MAX_SESSION_VALUE_LENGTH} characters`);
         }
         this.noteEvictions('session', validAddress, setBounded(this.sessions, MAX_SESSIONS, validAddress, serialized));
     }
@@ -508,10 +530,12 @@ export class InMemorySignalStore {
         }
         // HB-625 addendum 7: cap the list at the provider's bound —
         // an unbounded array used to overwrite a healthy slot whole.
-        const snapshot = [...keyIds];
-        if (snapshot.length > MAX_RETIRED_SENDER_KEY_IDS) {
+        // HB-982 addendum 12: cap before the snapshot spread, like
+        // the skipped-key list above.
+        if (keyIds.length > MAX_RETIRED_SENDER_KEY_IDS) {
             throw new SignalError('invalid-record', `retired sender-key ids hold at most ${MAX_RETIRED_SENDER_KEY_IDS} entries`);
         }
+        const snapshot = [...keyIds];
         const copied = snapshot.map((id) => reqId(id, 'retired sender-key id', 0, 0xffffffff));
         // HB-788 add. 1: the eviction hook rides along, exactly as
         // saveSenderKeyState above — a retired-id eviction used to

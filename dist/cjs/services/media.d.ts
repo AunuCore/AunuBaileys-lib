@@ -16,15 +16,6 @@ export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | '
  */
 export declare const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>>;
 export declare const isAllowedMediaHost: (hostname: string) => boolean;
-/**
- * Whether a directPath is shaped the way the downloader accepts
- * (HB-633 addendum 5 / HB-853 addendum 4): an absolute path with no
- * parent segment. Shared so the readiness classifier and the
- * view-once credential predicate judge a locator by exactly the
- * rule resolveDownloadUrl enforces, instead of a looser copy that
- * reports 'ready' / 'usable' for a locator the download then
- * refuses before any fetch.
- */
 export declare const isValidMediaDirectPath: (value: unknown) => value is string;
 /**
  * Whether a download url is shaped the way the downloader accepts

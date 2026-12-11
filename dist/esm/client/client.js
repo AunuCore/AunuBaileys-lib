@@ -117,12 +117,18 @@ const MAX_KEEP_ALIVE_MS = 3_600_000;
 const PREKEY_SUFFICIENT_COUNT = 30;
 /** One-time pre-keys minted per replenishment upload (HB-528). */
 const PREKEY_UPLOAD_COUNT = 30;
+/** Largest pre-key list a provider bundle may carry into an upload (HB-895 addendum 8, invariant A). */
+const PREKEY_BUNDLE_MAX_ENTRIES = 1000;
 const DEFAULT_SIGNED_PREKEY_ROTATION_MS = 24 * 60 * 60 * 1000;
 /** First QR ref lifetime; later refs rotate faster (HB-1026). */
 const DEFAULT_QR_FIRST_TIMEOUT_MS = 60_000;
 const DEFAULT_QR_TIMEOUT_MS = 20_000;
 /** Bounded ref queue: a hostile or retrying server cannot grow it without limit (invariant A). */
 const QR_REF_LIMIT = 32;
+/** Per-ref character cap: a pairing ref is a short opaque token; an unbounded ref would ride verbatim into the QR payload (HB-1032). */
+const QR_REF_MAX_CHARS = 1024;
+/** Total queued-ref character cap, so the queue bound is a byte bound too, not only a count bound (HB-1032, invariant A). */
+const QR_REF_QUEUE_MAX_CHARS = QR_REF_LIMIT * QR_REF_MAX_CHARS;
 /**
  * Pairing QR payload prefix (wire fact, recorded in
  * spec/protocol-strings-audit.md): the phone scanner only accepts the
@@ -133,6 +139,48 @@ const PAIRING_QR_PREFIX = 'https://wa.me/settings/linked_devices#';
 const DEFAULT_COMPANION_PLATFORM_ID = 1;
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
+/** HB-1035 addendum 2: one offline_batch request per drain window; previews repeating inside it coalesce. */
+const OFFLINE_BATCH_COALESCE_MS = 30_000;
+/**
+ * HB-1035 addendum 2: bound on waiting for async stanza handlers to
+ * settle before the core ack goes out anyway — the ack means the
+ * stanza was processed, but a handler that never settles must not
+ * strand the ack (and the server's redelivery state) forever.
+ */
+const ACK_SETTLE_BOUND_MS = 5_000;
+/** Non-blank wire attribute: a string with at least one non-whitespace character. */
+const isNonBlankAttr = (value) => typeof value === 'string' && value.trim().length > 0;
+/**
+ * HB-1032: server session stanzas (pair-device/pair-success iq,
+ * success, failure, stream:error) are only authoritative from the
+ * server itself. An absent/empty `from`, or the bare server JID in
+ * either spelling (HB-1029), is the server; any peer `from` — or a
+ * non-string one — is not, however well-formed the stanza looks.
+ */
+const isServerStanza = (node) => {
+    const from = node.attrs?.from;
+    if (from === undefined) {
+        return true;
+    }
+    if (typeof from !== 'string') {
+        return false;
+    }
+    const bare = from.startsWith('@') ? from.slice(1) : from;
+    return bare.trim().length === 0 || bare === SERVER_JID;
+};
+/**
+ * HB-1032: a server close code is plain decimal digits in
+ * [400, 599]; Number() also accepted hex/exponent spellings
+ * ('0x191' read as 401), fabricating a verdict the server never
+ * sent. Anything else is the generic 500.
+ */
+const parseServerCloseCode = (raw) => {
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+        return 500;
+    }
+    const code = Number(raw);
+    return Number.isSafeInteger(code) && code >= 400 && code <= 599 ? code : 500;
+};
 const sanitizeKeyId = (value) => {
     return Number.isFinite(value) ? Math.trunc(value) : 0;
 };
@@ -245,7 +293,7 @@ const hasTransportShape = (value) => {
  * TypeError. Key bytes accept both wire forms used in this tree
  * (raw 32-byte and 0x05-prefixed 33-byte public keys).
  */
-function assertOwnPreKeyBundleShape(bundle) {
+function assertOwnPreKeyBundleShape(bundle, requirePreKeys = false) {
     const fail = (what) => {
         throw new SessionError('prekey-bundle-failed', `the signal provider resolved "ownPreKeyBundle" with a malformed bundle: ${what}`);
     };
@@ -273,6 +321,37 @@ function assertOwnPreKeyBundleShape(bundle) {
     }
     if (!Array.isArray(candidate.preKeys)) {
         fail('preKeys is not an array');
+    }
+    // HB-895 addendum 8: the entries themselves were never inspected,
+    // so a malformed pre-key rode into the upload stanza (keyId
+    // sanitized to 0, a 3-byte value) under a fabricated 'uploaded'
+    // success, and a null entry degraded to an unstructured
+    // 'unknown'. Every entry is judged like the signed pre-key.
+    // An empty list is only a failure when the caller asked the
+    // provider to mint one-time keys (requirePreKeys): the
+    // zero-count passes legitimately carry none.
+    const preKeys = candidate.preKeys;
+    if (requirePreKeys && preKeys.length === 0) {
+        fail('preKeys is empty but one-time keys were requested');
+    }
+    if (preKeys.length > PREKEY_BUNDLE_MAX_ENTRIES) {
+        fail('preKeys carries more entries than a bundle may publish');
+    }
+    for (const entry of preKeys) {
+        if (entry === null || typeof entry !== 'object') {
+            fail('a preKeys entry is not an object');
+        }
+        const preKey = entry;
+        if (typeof preKey.keyId !== 'number' || !Number.isInteger(preKey.keyId) || preKey.keyId < 0 || preKey.keyId > 2_147_483_647) {
+            fail('a preKeys entry keyId is not a valid key id');
+        }
+        if (preKey.keyPair === null || typeof preKey.keyPair !== 'object') {
+            fail('a preKeys entry keyPair is not an object');
+        }
+        const entryPublicKey = preKey.keyPair.publicKey;
+        if (!(entryPublicKey instanceof Uint8Array) || (entryPublicKey.length !== 32 && entryPublicKey.length !== 33)) {
+            fail('a preKeys entry publicKey is not a 32/33-byte key');
+        }
     }
 }
 /** Deep-copy raw seed credentials out of caller reach without validating them (see constructor). */
@@ -409,6 +488,14 @@ class ClientFacade {
     qrChainActive = false;
     /** HB-1026: server clock offset learned from success/pair stanzas, for the unified-session id. */
     serverTimeOffsetMs = 0;
+    /**
+     * HB-1035 addendum 2: wall-clock of the last offline_batch drain
+     * request; repeated offline_preview stanzas inside one drain
+     * window coalesce into that single request instead of one batch
+     * per preview. An ib/offline stanza (drain complete) or the
+     * window lapsing re-arms it.
+     */
+    offlineBatchRequestedAt = 0;
     /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
     pendingServerClose;
     /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
@@ -665,6 +752,14 @@ class ClientFacade {
         });
         this.onNode('stream:error', (node) => {
             this.handleStreamError(node);
+        });
+        // HB-1035: the server announces the offline backlog with an
+        // ib/offline_preview stanza and waits for an ib/offline_batch
+        // request before draining it; unanswered, the session sits in
+        // the offline-drain state and the server drops it on its idle
+        // timer (~55 s registered, field capture 2026-12-11).
+        this.onNode('ib', (node) => {
+            this.handleIb(node);
         });
         this.reconnectTimer = new ReconnectTimer(reconnectBackoff, () => {
             void this.runConnect(true).catch(() => {
@@ -1061,7 +1156,7 @@ class ClientFacade {
             throw new SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' });
         }
         // HB-1018 addendum 7: a whitespace tag names no stanza either.
-        if (typeof tag !== 'string' || tag.trim().length === 0 || /\s/.test(tag) || typeof handler !== 'function') {
+        if (typeof tag !== 'string' || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(tag) || typeof handler !== 'function') {
             throw new SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function');
         }
         let set = this.nodeHandlers.get(tag);
@@ -1333,7 +1428,7 @@ class ClientFacade {
         // HB-1018 addendum 7: a whitespace-only challenge value is no
         // challenge — it used to pass the length-only guard and only
         // fail on the state check (or emit a blank qr/code).
-        if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.trim().length === 0) {
+        if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(value)) {
             throw new SessionError('bad-challenge', 'a pairing challenge needs a kind (qr|code) and a non-empty value');
         }
         const expectedState = kind === 'qr' ? 'awaiting-scan' : 'awaiting-code';
@@ -1373,6 +1468,17 @@ class ClientFacade {
         // over; only the challenge channel changes.
         this.pairingMode = mode;
         this.transition('begin');
+        // HB-1033: refs queued while the code channel was active must
+        // start cycling as soon as the scan channel opens — nothing
+        // else re-triggers the chain until the next pair-device.
+        // Switching to code pauses the chain but keeps its refs, so
+        // switching back resumes instead of losing the queue.
+        if (mode === 'scan') {
+            this.maybeStartQrChain();
+        }
+        else {
+            this.pauseQrChain();
+        }
     }
     async completePairing(rawCreds) {
         if (this.ended) {
@@ -1703,6 +1809,16 @@ class ClientFacade {
             attrs: { to: SERVER_JID, type: 'get', xmlns: 'encrypt' },
             content: [{ tag: 'digest', attrs: {} }]
         });
+        // HB-520 addendum 2: an iq error reply carrying a digest child
+        // is still a refusal — trusting it skipped the upload fallback
+        // exactly like a healthy digest would.
+        try {
+            requireIqResult(reply, 'key-bundle-digest');
+        }
+        catch (err) {
+            await this.ensurePreKeyUpload();
+            throw err;
+        }
         const children = Array.isArray(reply.content) ? reply.content : [];
         const digest = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'digest');
         if (!digest) {
@@ -1718,7 +1834,7 @@ class ClientFacade {
      * were already settled in routeNode before handlers run.
      */
     handleServerIq(node) {
-        if (this.ended) {
+        if (this.ended || !isServerStanza(node)) {
             return;
         }
         const children = Array.isArray(node.content) ? node.content : [];
@@ -1758,10 +1874,20 @@ class ClientFacade {
                 : typeof entry.content === 'string'
                     ? entry.content
                     : undefined;
-            if (ref === undefined || ref.length === 0 || this.qrRefs.includes(ref)) {
+            // HB-1032: a ref rides verbatim into the comma-joined QR
+            // payload, so whitespace/control/comma bytes would corrupt
+            // its segment shape (or inject extra segments), and an
+            // unbounded ref makes an unbounded QR. Reject the shape,
+            // cap each ref, and cap the queue's total characters.
+            if (ref === undefined ||
+                ref.length === 0 ||
+                ref.length > QR_REF_MAX_CHARS ||
+                /[\s,\u0000-\u001f\u007f]/.test(ref) ||
+                this.qrRefs.includes(ref)) {
                 continue;
             }
-            if (this.qrRefs.length < QR_REF_LIMIT) {
+            const queuedChars = this.qrRefs.reduce((total, queued) => total + queued.length, 0);
+            if (this.qrRefs.length < QR_REF_LIMIT && queuedChars + ref.length <= QR_REF_QUEUE_MAX_CHARS) {
                 this.qrRefs.push(ref);
             }
         }
@@ -1848,6 +1974,14 @@ class ClientFacade {
         this.qrChainActive = false;
         this.qrRefs = [];
     }
+    /** HB-1033: halt QR rotation for a channel switch, keeping queued refs for the switch back. */
+    pauseQrChain() {
+        if (this.qrTimer !== undefined) {
+            clearTimeout(this.qrTimer);
+            this.qrTimer = undefined;
+        }
+        this.qrChainActive = false;
+    }
     /**
      * Login accepted. The stanza carries no identity of its own —
      * only the account LID — so record that mapping when both sides
@@ -1855,7 +1989,7 @@ class ClientFacade {
      * local identity updates nothing.
      */
     handleServerSuccess(node) {
-        if (this.ended) {
+        if (this.ended || !isServerStanza(node)) {
             return;
         }
         this.stopQrChain();
@@ -1873,25 +2007,130 @@ class ClientFacade {
     }
     /** Server refused the session: close with its code visible to the host, never swallowed. */
     handleServerFailure(node) {
-        if (this.ended) {
+        if (this.ended || !isServerStanza(node)) {
             return;
         }
         this.noteServerTime(node);
-        const raw = Number(node.attrs?.reason);
-        const code = Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : 500;
+        const code = parseServerCloseCode(node.attrs?.reason);
         this.closeForServer(code, `connection-failure-${code}`);
     }
     /** Stream-level refusal: the first child names the reason, the code attr (when sane) is the status. */
     handleStreamError(node) {
-        if (this.ended) {
+        if (this.ended || !isServerStanza(node)) {
             return;
         }
         const children = Array.isArray(node.content) ? node.content : [];
         const reasonNode = children.find((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
-        const reason = reasonNode?.tag ?? 'unknown';
-        const raw = Number(node.attrs?.code);
-        const code = Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : 500;
+        // HB-1032: the reason tag lands in the host-visible close
+        // reason; control bytes (a newline above all) would inject
+        // log lines, so only a plain token shape passes through.
+        const rawReason = reasonNode?.tag;
+        const reason = typeof rawReason === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(rawReason) ? rawReason : 'unknown';
+        const code = parseServerCloseCode(node.attrs?.code);
         this.closeForServer(code, `stream-error-${reason}`);
+    }
+    /**
+     * HB-1035: answer an ib/offline_preview with one ib/offline_batch
+     * request (count 100, the recorded wire shape) so the server
+     * drains the offline backlog. Only while open, best-effort: a
+     * failed send surfaces through the send-poison close path.
+     * Other ib children (offline, edge_routing, downgrade_webclient)
+     * carry no reply obligation in the recorded flow and pass
+     * through to host handlers untouched. The dirty child is
+     * deliberately not answered here either (F2): the recorded clean
+     * reply (iq set, xmlns urn:xmpp:whatsapp:dirty, clean type
+     * account_sync/groups) is only sent after the matching sync ran
+     * — an app-state sync for account_sync, a participating-groups
+     * fetch for groups — and the core owns neither (no app-state
+     * sync surface, no groups service instance, no persisted
+     * account-sync timestamp in the credentials). Cleaning without
+     * syncing would tell the server the mark is handled while the
+     * host never refreshed, so dirty passes to host handlers until
+     * a sync owner exists to trigger.
+     */
+    handleIb(node) {
+        // HB-1035 addendum 2: ib is a server session stanza like the
+        // HB-1032 set — only the server itself may start an offline
+        // drain; a peer-spoofed preview must not draw a batch request.
+        if (this.ended || !this.isOpen || !isServerStanza(node)) {
+            return;
+        }
+        const children = Array.isArray(node.content) ? node.content : [];
+        const hasChild = (tag) => children.some((entry) => typeof entry === 'object' && entry !== null && entry.tag === tag);
+        if (hasChild('offline')) {
+            // Drain complete: the next preview is a new drain window.
+            this.offlineBatchRequestedAt = 0;
+        }
+        if (!hasChild('offline_preview')) {
+            return;
+        }
+        // HB-1035 addendum 2: coalesce previews inside one drain
+        // window — one batch request per window, however many
+        // previews the server repeats while it drains. The window
+        // lapses on its own so a preview after a silent drain (no
+        // ib/offline ever arrived) still draws a fresh request.
+        const now = Date.now();
+        if (now - this.offlineBatchRequestedAt < OFFLINE_BATCH_COALESCE_MS) {
+            return;
+        }
+        this.offlineBatchRequestedAt = now;
+        try {
+            this.sendNode({
+                tag: 'ib',
+                attrs: {},
+                content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+            });
+        }
+        catch {
+            // Best-effort drain request; never crash the receive loop.
+        }
+    }
+    /**
+     * HB-1035 addendum 1: ack one inbound message/notification/receipt
+     * stanza from the client core — the recorded flow acks every such
+     * stanza, and without the ack the server keeps the session in its
+     * redelivery/offline state. Call stanzas are deliberately absent:
+     * the host-wired call service already acks each one it processes,
+     * so a core ack would double it. Only a stanza carrying both a
+     * non-blank id and from can be acked; participant/type/recipient
+     * echo when non-blank, and a message ack carries our own id as
+     * `from` when known (recorded wire shape). Best-effort, never a
+     * crash: a failed ack is a missed redelivery guard.
+     */
+    sendStanzaAck(node) {
+        if (this.ended || !this.isOpen) {
+            return;
+        }
+        const id = node.attrs?.id;
+        const from = node.attrs?.from;
+        if (!isNonBlankAttr(id) || !isNonBlankAttr(from)) {
+            return;
+        }
+        const attrs = { class: node.tag, id, to: from };
+        const participant = node.attrs?.participant;
+        if (isNonBlankAttr(participant)) {
+            attrs['participant'] = participant;
+        }
+        const recipient = node.attrs?.recipient;
+        if (isNonBlankAttr(recipient)) {
+            attrs['recipient'] = recipient;
+        }
+        const type = node.attrs?.type;
+        if (isNonBlankAttr(type)) {
+            attrs['type'] = type;
+        }
+        if (node.tag === 'message') {
+            const meId = this.currentCreds?.me?.id;
+            if (isNonBlankAttr(meId)) {
+                attrs['from'] = meId;
+            }
+        }
+        try {
+            this.sendNode({ tag: 'ack', attrs });
+        }
+        catch {
+            // Best-effort ack; the receive loop must not break on it.
+        }
     }
     /**
      * Close the transport for a server-side verdict, carrying the
@@ -2006,7 +2245,7 @@ class ClientFacade {
                 return;
             }
             const bundle = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: PREKEY_UPLOAD_COUNT }), 'ownPreKeyBundle');
-            assertOwnPreKeyBundleShape(bundle);
+            assertOwnPreKeyBundleShape(bundle, true);
             await this.boundPreKeyUpload(this.uploadPreKeyBundle(bundle));
             this.unpublishedSignedRotation = false;
             this.events.emit('prekeys.upload', {
@@ -2027,6 +2266,11 @@ class ClientFacade {
                 attrs: { to: SERVER_JID, type: 'get', xmlns: 'encrypt' },
                 content: [{ tag: 'count', attrs: {} }]
             });
+            // HB-520 addendum 2: an iq error reply carrying a count
+            // child is still a refusal; trusting it reported the pool
+            // sufficient and skipped replenishment. The throw lands in
+            // the catch below: undefined, and the caller uploads.
+            requireIqResult(reply, 'prekey-count');
             const children = Array.isArray(reply.content) ? reply.content : [];
             const countNode = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'count');
             const raw = countNode?.attrs?.value;
@@ -2047,8 +2291,33 @@ class ClientFacade {
         }
     }
     async uploadPreKeyBundle(bundle) {
-        const registrationId = await this.signal.registrationId();
-        const identity = await this.signal.identityKeyPair();
+        // HB-895 addendum 8: registrationId()/identityKeyPair() were
+        // bare awaits whose resolved values were encoded unchecked —
+        // a string registration id uploaded as [0,0,0,0], -1 wrapped,
+        // a 3-byte identity shipped, and a sync throw degraded to an
+        // unstructured 'unknown'. Both calls ride the same bounded
+        // host-call boundary as ownPreKeyBundle, and both resolved
+        // values are shape-judged before anything is encoded (the
+        // recovery-receipt validation pattern).
+        let registrationId;
+        let identity;
+        try {
+            registrationId = await this.boundPreKeyCall(() => this.signal.registrationId(), 'registrationId');
+            identity = await this.boundPreKeyCall(() => this.signal.identityKeyPair(), 'identityKeyPair');
+        }
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            throw new SessionError('prekey-bundle-failed', `the signal provider call failed during pre-key upload: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 0xff_ff_ff_ff) {
+            throw new SessionError('prekey-bundle-failed', 'the signal provider resolved "registrationId" with a value outside the unsigned 32-bit range');
+        }
+        const identityPublicKey = identity !== null && typeof identity === 'object' ? identity.publicKey : undefined;
+        if (!(identityPublicKey instanceof Uint8Array) || (identityPublicKey.length !== 32 && identityPublicKey.length !== 33)) {
+            throw new SessionError('prekey-bundle-failed', 'the signal provider resolved "identityKeyPair" without a 32/33-byte public key');
+        }
         // HB-1026: the recorded upload wire shape — registration, type,
         // identity, list and skey as siblings under the iq. The old
         // v3-invented wrapper (<key><registration-id>…) was never a
@@ -2061,7 +2330,7 @@ class ClientFacade {
             content: [
                 { tag: 'registration', attrs: {}, content: u32be(registrationId) },
                 { tag: 'type', attrs: {}, content: Uint8Array.of(5) },
-                { tag: 'identity', attrs: {}, content: rawKey(identity.publicKey) },
+                { tag: 'identity', attrs: {}, content: rawKey(identityPublicKey) },
                 {
                     tag: 'list',
                     attrs: {},
@@ -3300,6 +3569,8 @@ class ClientFacade {
                 // owns.
             }
         }
+        const ackable = node.tag === 'message' || node.tag === 'notification' || node.tag === 'receipt';
+        const handlerSettlements = [];
         const handlers = this.nodeHandlers.get(node.tag);
         if (handlers) {
             for (const handler of [...handlers]) {
@@ -3310,13 +3581,45 @@ class ClientFacade {
                         if (typeof then === 'function') {
                             // An async handler is legal for a void type;
                             // its rejection must not orphan (HB-676 add. 25).
-                            void Promise.resolve(result).catch(() => { });
+                            const settled = Promise.resolve(result).catch(() => { });
+                            if (ackable) {
+                                handlerSettlements.push(settled);
+                            }
                         }
                     }
                 }
                 catch {
                     // A throwing stanza handler must not break the receive loop.
                 }
+            }
+        }
+        // HB-1035 addendum 1: ack after the stanza handlers ran, so a
+        // host handler never sees its stanza acked before it processed
+        // it. Call is excluded (the call service acks its own).
+        // Addendum 2: "ran" includes async handlers settling — the ack
+        // waits for every handler promise, bounded by
+        // ACK_SETTLE_BOUND_MS so a handler that never settles cannot
+        // strand the ack; past the bound the ack goes out as a
+        // transport receipt. Synchronous handlers keep the immediate
+        // ack. Exactly one ack either way.
+        if (ackable) {
+            if (handlerSettlements.length === 0) {
+                this.sendStanzaAck(node);
+            }
+            else {
+                let acked = false;
+                const ackOnce = () => {
+                    if (!acked) {
+                        acked = true;
+                        this.sendStanzaAck(node);
+                    }
+                };
+                const bound = setTimeout(ackOnce, ACK_SETTLE_BOUND_MS);
+                bound.unref?.();
+                void Promise.allSettled(handlerSettlements).then(() => {
+                    clearTimeout(bound);
+                    ackOnce();
+                });
             }
         }
     }

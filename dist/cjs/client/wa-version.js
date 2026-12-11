@@ -67,55 +67,98 @@ const WA_WEB_SW_HEADERS = {
 };
 /** HB-1012: largest version-source body read into memory; anything bigger is a compromised or wrong endpoint, not a version line. */
 const MAX_VERSION_BODY_BYTES = 4 * 1024 * 1024;
-const discardBody = async (response) => {
+/**
+ * HB-1012 addendum 1: race one body-phase promise against the fetch
+ * timeout. The AbortSignal only reaches fetchImpl; a body that stalls
+ * after the headers (or a fetchImpl ignoring the signal) used to park
+ * the version fetch forever, one stuck reader per reconnect. The
+ * losing promise keeps the race's handlers, so a late settlement can
+ * never surface as an orphan rejection; the timer is always cleared.
+ * Resolves undefined when the bound elapses first.
+ */
+const raceBodyBound = async (pending, timeoutMs) => {
+    let timer;
     try {
-        await response.body?.cancel?.();
+        return await Promise.race([
+            pending,
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(undefined), timeoutMs);
+            })
+        ]);
+    }
+    finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
+    }
+};
+const discardBody = async (response, timeoutMs) => {
+    try {
+        await raceBodyBound(Promise.resolve(response.body?.cancel?.()), timeoutMs);
     }
     catch {
         // Best-effort: the fallback answer stands either way.
     }
 };
-const readBodyCapped = async (response) => {
+const readBodyCapped = async (response, timeoutMs) => {
     const body = response.body;
     if (body && typeof body.getReader === 'function') {
         const reader = body.getReader();
-        const decoder = new TextDecoder();
-        let total = 0;
-        let text = '';
-        try {
-            for (;;) {
-                const chunk = await reader.read();
-                if (chunk.done) {
-                    break;
-                }
-                const value = chunk.value;
-                if (!(value instanceof Uint8Array)) {
-                    return undefined;
-                }
-                total += value.length;
-                if (total > MAX_VERSION_BODY_BYTES) {
-                    try {
-                        await reader.cancel?.();
-                    }
-                    catch {
-                        // Best-effort cancel; the cap verdict stands.
-                    }
-                    return undefined;
-                }
-                text += decoder.decode(value, { stream: true });
-            }
-        }
-        finally {
+        // HB-1012 addendum 1: the whole read phase rides the same
+        // bound; on timeout the reader is cancelled best-effort
+        // (never awaited — a cancel that itself stalls must not
+        // re-park the caller) and the body counts as unreadable.
+        const readAll = async () => {
+            const decoder = new TextDecoder();
+            let total = 0;
+            let text = '';
             try {
-                reader.releaseLock?.();
+                for (;;) {
+                    const chunk = await reader.read();
+                    if (chunk.done) {
+                        break;
+                    }
+                    const value = chunk.value;
+                    if (!(value instanceof Uint8Array)) {
+                        return undefined;
+                    }
+                    total += value.length;
+                    if (total > MAX_VERSION_BODY_BYTES) {
+                        try {
+                            await reader.cancel?.();
+                        }
+                        catch {
+                            // Best-effort cancel; the cap verdict stands.
+                        }
+                        return undefined;
+                    }
+                    text += decoder.decode(value, { stream: true });
+                }
+            }
+            finally {
+                try {
+                    reader.releaseLock?.();
+                }
+                catch {
+                    // Already released/cancelled.
+                }
+            }
+            return text + decoder.decode();
+        };
+        const bodyText = await raceBodyBound(readAll(), timeoutMs);
+        if (bodyText === undefined) {
+            try {
+                void Promise.resolve(reader.cancel?.()).catch(() => {
+                    // Best-effort cancel of a stalled reader.
+                });
             }
             catch {
-                // Already released/cancelled.
+                // A throwing cancel must not break the fallback.
             }
         }
-        return text + decoder.decode();
+        return bodyText;
     }
-    const text = await response.text();
+    const text = await raceBodyBound(response.text(), timeoutMs);
     return typeof text === 'string' && text.length <= MAX_VERSION_BODY_BYTES ? text : undefined;
 };
 const WA_WEB_REVISION_PATTERN = /\\?"client_revision\\?":\s*(\d+)/;
@@ -163,14 +206,14 @@ const fetchLatestWaWebVersion = async (options = {}) => {
         // module-level record handed live to fetchImpl let one
         // fetch mutate/delete entries for every later fetch in the
         // process.
-        const response = await fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } });
+        const response = await raceBodyBound(fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } }), timeoutMs);
         if (!response || !response.ok) {
             if (response) {
-                await discardBody(response);
+                await discardBody(response, timeoutMs);
             }
             return fallbackLatest();
         }
-        const body = await readBodyCapped(response);
+        const body = await readBodyCapped(response, timeoutMs);
         if (body === undefined) {
             return fallbackLatest();
         }
@@ -198,14 +241,14 @@ exports.fetchLatestWaWebVersion = fetchLatestWaWebVersion;
 const fetchLatestBaileysVersion = async (options = {}) => {
     const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
     try {
-        const response = await fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) });
+        const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), timeoutMs);
         if (!response || !response.ok) {
             if (response) {
-                await discardBody(response);
+                await discardBody(response, timeoutMs);
             }
             return fallbackLatest();
         }
-        const body = await readBodyCapped(response);
+        const body = await readBodyCapped(response, timeoutMs);
         if (body === undefined) {
             return fallbackLatest();
         }

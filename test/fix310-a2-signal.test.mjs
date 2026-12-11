@@ -235,7 +235,12 @@ test('HB-936: a garbage distributionMessage snapshot fails the sender-key load g
 	const state = await store.loadSenderKeyState(`own:${GROUP}`)
 	assert.ok(state)
 	state.distributionMessage = new Uint8Array(32).fill(0xab)
-	await store.saveSenderKeyState(`own:${GROUP}`, state)
+	// HB-625 add. 12: the save boundary now refuses this state
+	// before it can be stored, so it is planted at the load
+	// boundary instead — this test exercises the provider's load
+	// guard, which must keep refusing a state however it reached
+	// the store.
+	store.loadSenderKeyState = async () => state
 	assert.equal(await codeOf(() => a.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
 	assert.equal(await codeOf(() => a.encryptForGroup(GROUP, enc.encode('x'))), 'signal/corrupt-sender-key-state')
 })

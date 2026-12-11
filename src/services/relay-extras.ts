@@ -38,11 +38,30 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const reqJid = (value: unknown, what: string): string => {
 	// HB-1018 addendum 1: a whitespace-bearing JID is no address.
-	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+	if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
 		return serviceFail('invalid-request', `${what} must be a non-empty string`, { what })
 	}
 
 	return value as string
+}
+
+// HB-1004 addenda 58/64: read a sender port's send method
+// exactly once and pin it for the whole call — a getter flip
+// split one logical send across two transports, and a
+// throwing second read escaped as a raw Error. Returns
+// undefined for a missing/throwing/non-function method; the
+// caller raises its own structured no-sender refusal.
+const pinSend = <S extends { send: (...args: never[]) => Promise<unknown> }>(sender: unknown): S['send'] | undefined => {
+	if (sender === null || sender === undefined || typeof sender !== 'object') {
+		return undefined
+	}
+
+	try {
+		const send = (sender as S).send
+		return typeof send === 'function' ? send : undefined
+	} catch {
+		return undefined
+	}
 }
 
 const reqFiniteInRange = (value: unknown, what: string, min: number, max: number, code: string): number => {
@@ -150,7 +169,7 @@ export const validateBroadcastJidList = (input: unknown): string[] => {
 	const seen = new Set<string>()
 	const jids: string[] = []
 	for (const entry of snapshot) {
-		if (typeof entry !== 'string' || entry.length === 0) {
+		if (typeof entry !== 'string' || entry.length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
 			return serviceFail('broadcast-invalid-list', 'every broadcast JID must be a non-empty string')
 		}
 
@@ -207,6 +226,9 @@ export class BroadcastRelay {
 		}
 
 		const sender = this.sender as BroadcastRelaySender
+		// HB-1004 addendum 58: pin send once for the whole relay
+		// instead of re-reading the getter per recipient.
+		const send = pinSend<BroadcastRelaySender>(sender)
 		const delivered: string[] = []
 		const failures: BroadcastRelayFailure[] = []
 		for (const jid of jids) {
@@ -234,7 +256,11 @@ export class BroadcastRelay {
 				// into the result, so the first sender's mutation
 				// rewrote what later recipients stamped and what
 				// the result reported.
-				await sender.send(jid, snapshotPlainValue(content) as ContentInput, {
+				if (send === undefined) {
+					return serviceFail('broadcast-no-sender', 'this broadcast relay sender port has no send() method')
+				}
+
+				await send.call(sender, jid, snapshotPlainValue(content) as ContentInput, {
 					legacyInteractive,
 					mentionFormat: 'keep',
 					...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
@@ -303,18 +329,18 @@ export const validateAudioNormalizeParams = (input?: AudioNormalizeParams): Reso
 	}
 
 	const record = (input ?? {}) as Record<string, unknown>
+	// HB-1004 addendum 64: pin each field from one read — the
+	// presence check and the range check used to read the same
+	// getter twice, so a flip/throw escaped raw.
+	const targetLufs = record['targetLufs']
+	const truePeakDbtp = record['truePeakDbtp']
+	const loudnessRangeLu = record['loudnessRangeLu']
 	const resolved: ResolvedAudioNormalizeParams = {
-		targetLufs:
-			record['targetLufs'] === undefined
-				? DEFAULT_TARGET_LUFS
-				: reqFiniteInRange(record['targetLufs'], 'targetLufs', -60, 0, 'audio-normalize-invalid-params'),
-		truePeakDbtp:
-			record['truePeakDbtp'] === undefined
-				? DEFAULT_TRUE_PEAK_DBTP
-				: reqFiniteInRange(record['truePeakDbtp'], 'truePeakDbtp', -20, 0, 'audio-normalize-invalid-params')
+		targetLufs: targetLufs === undefined ? DEFAULT_TARGET_LUFS : reqFiniteInRange(targetLufs, 'targetLufs', -60, 0, 'audio-normalize-invalid-params'),
+		truePeakDbtp: truePeakDbtp === undefined ? DEFAULT_TRUE_PEAK_DBTP : reqFiniteInRange(truePeakDbtp, 'truePeakDbtp', -20, 0, 'audio-normalize-invalid-params')
 	}
-	if (record['loudnessRangeLu'] !== undefined) {
-		resolved.loudnessRangeLu = reqFiniteInRange(record['loudnessRangeLu'], 'loudnessRangeLu', 1, 50, 'audio-normalize-invalid-params')
+	if (loudnessRangeLu !== undefined) {
+		resolved.loudnessRangeLu = reqFiniteInRange(loudnessRangeLu, 'loudnessRangeLu', 1, 50, 'audio-normalize-invalid-params')
 	}
 
 	return resolved
@@ -408,7 +434,7 @@ export const validateKeepMessageKey = (input: unknown): MessageKeyInput => {
 	const reqKeyString = (value: unknown, what: string): string => {
 		// HB-1018 addendum 1: a whitespace-bearing key field
 		// names no message — refuse it like the empty string.
-		if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+		if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
 			return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string`, { what })
 		}
 
@@ -574,7 +600,10 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 		return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text')
 	}
 
-	const buttonId = record['buttonId'] === undefined ? 'open-location' : record['buttonId']
+	// HB-1004 addendum 64: one read — presence check plus value
+	// read let a getter answer 'open' then throw raw.
+	const rawButtonId = record['buttonId']
+	const buttonId = rawButtonId === undefined ? 'open-location' : rawButtonId
 	if (typeof buttonId !== 'string' || buttonId.trim().length === 0) {
 		return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present')
 	}
@@ -619,7 +648,8 @@ export const sendLocationButtonCard = async (
 	// to throw a raw TypeError reading 'send' on the first send out
 	// of this public API, instead of the structured refusal the
 	// module's sibling surfaces give for a missing port.
-	if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+	const send = pinSend<BroadcastRelaySender>(sender)
+	if (send === undefined) {
 		return serviceFail('location-card-no-sender', 'sendLocationButtonCard requires a sender port with a send() method')
 	}
 
@@ -633,7 +663,7 @@ export const sendLocationButtonCard = async (
 	// HB-1004 add. 55: snapshots cross the sender port, never
 	// the objects this call returns — a sender mutating what
 	// it was handed used to rewrite the returned location/card.
-	const locationResult = await sender.send(jid, snapshotPlainValue(built.location) as ContentInput, {
+	const locationResult = await send.call(sender, jid, snapshotPlainValue(built.location) as ContentInput, {
 		legacyInteractive: true,
 		mentionFormat: 'keep'
 	})
@@ -654,7 +684,7 @@ export const sendLocationButtonCard = async (
 	}
 
 	try {
-		await sender.send(jid, snapshotPlainValue(built.card) as ContentInput, {
+		await send.call(sender, jid, snapshotPlainValue(built.card) as ContentInput, {
 			legacyInteractive: true,
 			mentionFormat: 'keep',
 			// A copy, not the build's live secret (HB-1004
@@ -781,7 +811,7 @@ export const buildStickerReaction = (keyInput: unknown, textInput: unknown, send
 	const keyFromMe = keyRecord['fromMe']
 	const keyParticipant = keyRecord['participant']
 	// HB-1018 addendum 1: whitespace in chat/id is no key.
-	if (typeof keyChat !== 'string' || keyChat.length === 0 || /\s/.test(keyChat) || typeof keyId !== 'string' || keyId.length === 0 || /\s/.test(keyId)) {
+	if (typeof keyChat !== 'string' || keyChat.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyChat) || typeof keyId !== 'string' || keyId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyId)) {
 		return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key needs non-empty chat and id strings')
 	}
 
@@ -789,7 +819,7 @@ export const buildStickerReaction = (keyInput: unknown, textInput: unknown, send
 		return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key fromMe must be a boolean when present')
 	}
 
-	if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0 || /\s/.test(keyParticipant))) {
+	if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyParticipant))) {
 		return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key participant must be a non-empty string when present')
 	}
 
@@ -829,7 +859,8 @@ export const sendStickerReaction = async (
 	// to throw a raw TypeError reading 'send' out of this public
 	// API; the module's sibling surfaces refuse a missing port
 	// structurally (broadcast-no-sender, view-once-no-sender).
-	if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+	const send = pinSend<BuilderSender>(sender)
+	if (send === undefined) {
 		return serviceFail('sticker-reaction-no-sender', 'sendStickerReaction requires a sender port with a send() method')
 	}
 
@@ -838,7 +869,7 @@ export const sendStickerReaction = async (
 	// HB-1004 add. 55: a snapshot crosses the sender port, so
 	// a sender mutating what it was handed cannot rewrite the
 	// content this call returns as sent.
-	await sender.send(jid, snapshotPlainValue(built.content) as ContentInput)
+	await send.call(sender, jid, snapshotPlainValue(built.content) as ContentInput)
 	return built
 }
 

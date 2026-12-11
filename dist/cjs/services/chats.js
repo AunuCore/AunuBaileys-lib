@@ -32,7 +32,9 @@ const textEncoder = new TextEncoder();
  * by message id ' ' and reported success.
  */
 const reqNonBlankId = (value, message) => {
-    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+    // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+    // overlong ids name nothing either (shared predicate).
+    if (!(0, iq_js_1.isCleanIdentifier)(value)) {
         throw new errors_js_1.KernelError('service/invalid-request', message, {});
     }
     return value;
@@ -134,7 +136,7 @@ class ChatsService {
         // ride into every patch index and resolve as a success.
         // HB-1018 add. 14: whitespace anywhere in the identifier
         // names no chat either — it departed verbatim.
-        if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+        if (!(0, iq_js_1.isCleanIdentifier)(jid)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {});
         }
         if (!mod || typeof mod !== 'object') {
@@ -373,7 +375,7 @@ class ChatsService {
         for (const jid of jidList) {
             // HB-858 add. 1: same whitespace facet as chatModify.
             // HB-1018 add. 14: whitespace anywhere neither.
-            if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+            if (!(0, iq_js_1.isCleanIdentifier)(jid)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {});
             }
         }

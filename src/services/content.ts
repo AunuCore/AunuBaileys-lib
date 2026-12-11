@@ -39,8 +39,56 @@ export const BIZ_REQUIRED_KINDS: ReadonlySet<string> = new Set(BIZ_REQUIRED_KIND
  * committed or dead-lettered. Cycle-safe; nesting past the encoder's
  * own cap is refused structurally instead of recursing without bound.
  */
-export const snapshotPlainValue = (value: unknown, seen = new Map<object, unknown>(), depth = 0): unknown => {
+// HB-982 addendum 14: depth alone did not bound the snapshot —
+// a flat extra array of 100,000 entries was copied (and every
+// getter read) in full before any shape validation ran. The
+// snapshot now carries a total node budget and a total
+// string/byte budget, checked between element reads so the
+// refusal happens at the bound, not after the materialisation.
+const MAX_SNAPSHOT_NODES = 16_384
+const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+
+// HB-1004 addendum 71: an own 'length' property shadows the
+// typed-array accessor, so a 20 MiB array could claim length 1
+// and ride under the snapshot byte budget while the copy carried
+// the real size (and a 1-byte secret could claim the exact 32 the
+// guards below require). The prototype getter reports the view's
+// real length; copies taken from it carry no shadow.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array.prototype) as object,
+	'length'
+)?.get
+const trueByteLength = (value: Uint8Array): number =>
+	typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+
+interface SnapshotBudget {
+	nodes: number
+	bytes: number
+}
+
+const chargeSnapshot = (budget: SnapshotBudget, nodes: number, bytes: number): void => {
+	budget.nodes += nodes
+	budget.bytes += bytes
+	if (budget.nodes > MAX_SNAPSHOT_NODES || budget.bytes > MAX_SNAPSHOT_BYTES) {
+		// The context names WHICH bound tripped: the send path maps
+		// a byte-bound refusal back to the builder's own oversize
+		// code (HB-960 addendum 1), while a node-bound refusal is
+		// this snapshot contract's own verdict everywhere.
+		throw new KernelError('content/invalid-shape', 'content exceeds the snapshot size bound', {
+			snapshotBound: budget.bytes > MAX_SNAPSHOT_BYTES ? 'bytes' : 'nodes'
+		})
+	}
+}
+
+export const snapshotPlainValue = (
+	value: unknown,
+	seen = new Map<object, unknown>(),
+	depth = 0,
+	budget: SnapshotBudget = { nodes: 0, bytes: 0 }
+): unknown => {
+	chargeSnapshot(budget, 1, typeof value === 'string' ? value.length : 0)
 	if (value instanceof Uint8Array) {
+		chargeSnapshot(budget, 0, trueByteLength(value))
 		return new Uint8Array(value)
 	}
 
@@ -61,7 +109,7 @@ export const snapshotPlainValue = (value: unknown, seen = new Map<object, unknow
 		const copy: unknown[] = []
 		seen.set(value, copy)
 		for (const entry of value as unknown[]) {
-			copy.push(snapshotPlainValue(entry, seen, depth + 1))
+			copy.push(snapshotPlainValue(entry, seen, depth + 1, budget))
 		}
 
 		return copy
@@ -69,8 +117,12 @@ export const snapshotPlainValue = (value: unknown, seen = new Map<object, unknow
 
 	const copy: Record<string, unknown> = {}
 	seen.set(value, copy)
-	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-		copy[key] = snapshotPlainValue(entry, seen, depth + 1)
+	// Keys first, then one value read per key with the budget
+	// checked between reads: Object.entries would read every
+	// getter before the first charge could refuse.
+	for (const key of Object.keys(value as Record<string, unknown>)) {
+		chargeSnapshot(budget, 0, key.length)
+		copy[key] = snapshotPlainValue((value as Record<string, unknown>)[key], seen, depth + 1, budget)
 	}
 
 	return copy
@@ -125,13 +177,15 @@ export interface BuildOutgoingResult {
 }
 
 const validateSecret = (secret: unknown): Uint8Array => {
-	if (!(secret instanceof Uint8Array) || secret.length !== 32) {
+	if (!(secret instanceof Uint8Array) || trueByteLength(secret) !== 32) {
 		throw new KernelError('content/invalid-message-secret', 'a message secret must be a 32-byte Uint8Array', {
-			length: secret instanceof Uint8Array ? secret.length : -1
+			length: secret instanceof Uint8Array ? trueByteLength(secret) : -1
 		})
 	}
 
-	return secret
+	// A copy, so a shadowed length cannot ride into the proto
+	// stamp's length prefix while the bytes carry the real size.
+	return new Uint8Array(secret)
 }
 
 /**
@@ -453,6 +507,9 @@ const MAX_MENTION_REFRESH_GROUPS = 1024
 /** Bound on forward-wrapper recursion while reconciling. */
 const MAX_MENTION_RECONCILE_DEPTH = 4
 
+/** Mention cap the encoder enforces (HB-982 addendum 21): reconciliation snapshots at most cap+1 entries and refuses past it, instead of scanning a caller-sized list whole before the encoder's cap can bite. */
+const MAX_RECONCILE_MENTIONS = 256
+
 /** Digits written as @digits with no other information: long digit strings are LIDs, short ones phone numbers. */
 const guessJidFromDigits = (digits: string): string => `${digits}@${digits.length >= 14 ? 'lid' : 's.whatsapp.net'}`
 
@@ -555,12 +612,37 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 	}
 
 	const mentionsRaw = inner['mentions']
+	// HB-982 addendum 21: snapshot at most cap+1 entries, one read
+	// each, before any whole-list scan — every/filter over a
+	// 100,000-entry getter-backed list read every element (three
+	// times over, with the persons loop) before the encoder's
+	// 256 cap refused it. Past the cap the refusal is the
+	// encoder's own structured error; buildOutgoing stays
+	// fail-open and the encoder then refuses the same list.
+	let mentionsSnapshot: unknown[] | undefined
+	if (Array.isArray(mentionsRaw)) {
+		mentionsSnapshot = []
+		const count = Math.min(mentionsRaw.length, MAX_RECONCILE_MENTIONS + 1)
+		for (let index = 0; index < count; index += 1) {
+			mentionsSnapshot.push((mentionsRaw as unknown[])[index])
+		}
+
+		if (mentionsSnapshot.length > MAX_RECONCILE_MENTIONS) {
+			throw new KernelError(
+				'content/invalid-mentions',
+				`mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`,
+				{ what: 'mentions', count: mentionsSnapshot.length }
+			)
+		}
+	}
+
 	const mentionsClean =
 		mentionsRaw === undefined ||
-		(Array.isArray(mentionsRaw) && (mentionsRaw as unknown[]).every((entry) => typeof entry === 'string'))
-	const explicit: string[] = Array.isArray(mentionsRaw)
-		? (mentionsRaw as unknown[]).filter((entry): entry is string => typeof entry === 'string')
-		: []
+		(mentionsSnapshot !== undefined && mentionsSnapshot.every((entry) => typeof entry === 'string'))
+	const explicit: string[] =
+		mentionsSnapshot === undefined
+			? []
+			: mentionsSnapshot.filter((entry): entry is string => typeof entry === 'string')
 	const textFields = MENTION_TEXT_FIELDS[kind] ?? []
 	const foundDigits: string[] = []
 	for (const field of textFields) {
@@ -740,7 +822,7 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 			}
 		}
 
-		const originalList = (mentionsRaw as string[] | undefined) ?? []
+		const originalList = (mentionsSnapshot as string[] | undefined) ?? []
 		if (deduped.length !== originalList.length || deduped.some((value, index) => value !== originalList[index])) {
 			newInner['mentions'] = deduped
 			changed = true
@@ -766,6 +848,25 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
  */
 export const reconcileMentions = (content: ContentInput, identity: IdentityMap, format: MentionFormat = 'pn'): ContentInput =>
 	reconcileOnce(content, reqIdentity(identity), reqMentionFormat(format)).content
+
+/**
+ * Observe a host thenable without orphaning either rejection
+ * channel (HB-676 addendum 41): the thenable's own rejection and
+ * a rejected promise RETURNED from its then() — the second used
+ * to escape unhandled because the then() result was discarded,
+ * and Promise.resolve(result) alone still ignores that return
+ * value. The MessagesService.settleThenable pattern.
+ */
+const settleThenable = (result: PromiseLike<unknown>): void => {
+	const returned: unknown = result.then(undefined, () => {})
+	if (
+		returned !== null &&
+		(typeof returned === 'object' || typeof returned === 'function') &&
+		typeof (returned as { then?: unknown }).then === 'function'
+	) {
+		void Promise.resolve(returned as PromiseLike<unknown>).then(undefined, () => {})
+	}
+}
 
 export interface MentionReconcilerOptions {
 	/** The identity map that resolves PN<->LID pairs. */
@@ -867,7 +968,7 @@ export class MentionReconciler {
 			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
 				const then = (result as { then?: unknown }).then
 				if (typeof then === 'function') {
-					;(result as PromiseLike<unknown>).then(undefined, () => {})
+					settleThenable(result as PromiseLike<unknown>)
 				}
 			}
 		} catch {

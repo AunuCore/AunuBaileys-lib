@@ -1,5 +1,5 @@
 import { type CredsStore, type PairingWindowStore } from '../kernel/session/creds.js';
-import type { SignalStore } from '../signal/signal-store.js';
+import { type SignalStore } from '../signal/signal-store.js';
 /**
  * The one persistence contract every backend implements. Keys and
  * values are strings; byte material is base64 inside JSON records
@@ -62,7 +62,16 @@ export interface AuthState {
     namespace: string;
     /** Capacity evictions so far, per collection kind — a read-only snapshot for hosts that poll instead of registering `onEvict`. */
     evictionCounts(): Record<AuthStoreEvictionKind, number>;
-    /** Deletes every record in this namespace (creds, pairing window and all signal keys). Other namespaces are untouched. */
+    /**
+     * Deletes every record in this namespace (creds, pairing window
+     * and all signal keys). Other namespaces are untouched.
+     * Instances built over the SAME backend object and namespace in
+     * this process share their serialization chains and clear epoch
+     * (HB-1014 addendum 3), so a sibling instance's in-flight save
+     * cannot resurrect records after this clear resolves. Separate
+     * backend objects (or processes) over one database are NOT
+     * coordinated: run one instance per namespace there.
+     */
     clearAll(): Promise<void>;
     /**
      * Closes this auth state. Later operations fail with

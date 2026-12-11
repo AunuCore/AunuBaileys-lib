@@ -115,10 +115,13 @@ exports.isAllowedMediaHost = isAllowedMediaHost;
  * reports 'ready' / 'usable' for a locator the download then
  * refuses before any fetch.
  */
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// /\s/ guard alone let them ride verbatim into fetches and protos.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
 const isValidMediaDirectPath = (value) => 
 // HB-1021: a whitespace-only remainder ('/   ') is not a locator —
 // it fetched verbatim and embedded into outgoing protos.
-typeof value === 'string' && value.startsWith('/') && !/\s/.test(value) && !value.split('/').includes('..');
+typeof value === 'string' && value.startsWith('/') && !CONTROL_OR_SPACE.test(value) && !value.split('/').includes('..');
 exports.isValidMediaDirectPath = isValidMediaDirectPath;
 /**
  * Whether a download url is shaped the way the downloader accepts
@@ -131,7 +134,7 @@ const isValidMediaDownloadUrl = (value) => {
     // HB-1018 addendum 15: whitespace anywhere is refused —
     // new URL silently trims padding, so a padded locator used
     // to pass here and ride verbatim into protos.
-    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+    if (typeof value !== 'string' || value.length === 0 || CONTROL_OR_SPACE.test(value)) {
         return false;
     }
     try {
@@ -156,7 +159,7 @@ exports.isValidMediaDownloadUrl = isValidMediaDownloadUrl;
  * allowlist, never the raw input.
  */
 const parseMediaHost = (raw) => {
-    if (typeof raw !== 'string' || raw.length === 0) {
+    if (typeof raw !== 'string' || raw.length === 0 || CONTROL_OR_SPACE.test(raw)) {
         throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a media host that is a plain hostname', {});
     }
     let parsed;
@@ -199,11 +202,17 @@ const plainHostnameOrUndefined = (raw) => {
  * decrypt it (SCAN-G1). A malformed supplied key is rejected with the
  * same error downloadMedia uses, never silently replaced.
  */
+// HB-1004 addendum 68: an own 'length' property shadows the
+// typed-array length, so a zero-byte key could claim 32 and pass
+// the gate below, encrypting under an empty key. The prototype
+// getter reports the real length without copying first.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
 const resolveUploadMediaKey = (provided) => {
     if (provided === undefined) {
         return new Uint8Array((0, node_crypto_1.randomBytes)(32));
     }
-    if (!(provided instanceof Uint8Array) || provided.length !== 32) {
+    if (!(provided instanceof Uint8Array) || trueByteLength(provided) !== 32) {
         throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia requires a 32-byte media key', {});
     }
     return new Uint8Array(provided);
@@ -245,13 +254,21 @@ const MAX_TIMER_MS = 2_147_483_647;
  * survive, duplicates collapse, order is preserved. Anything else is
  * ignored rather than trusted as a hostname.
  */
+// HB-982 addendum 11: host collections are capped before they are
+// materialised or retained — a wire/caller list of tens of
+// thousands was spread, deduplicated and cached whole, then
+// iterated on every attempt. Real lists are a handful of hosts.
+const MAX_MEDIA_HOSTS = 64;
+const MAX_MEDIA_HOST_SCAN = 256;
 const sanitizeCustomUploadHosts = (value) => {
     if (!Array.isArray(value)) {
         return [];
     }
     const seen = new Set();
     const hosts = [];
-    for (const entry of [...value]) {
+    const scan = Math.min(value.length, MAX_MEDIA_HOST_SCAN);
+    for (let index = 0; index < scan && hosts.length < MAX_MEDIA_HOSTS; index += 1) {
+        const entry = value[index];
         if (typeof entry !== 'string') {
             continue;
         }
@@ -278,6 +295,9 @@ const dedupHostnames = (conn) => {
     const seen = new Set();
     const hostnames = [];
     for (const entry of conn?.hosts ?? []) {
+        if (hostnames.length >= MAX_MEDIA_HOSTS) {
+            break;
+        }
         const hostname = plainHostnameOrUndefined(entry.hostname);
         if (hostname !== undefined && !seen.has(hostname)) {
             seen.add(hostname);
@@ -859,12 +879,21 @@ class MediaService {
     uploadHostnames(conn) {
         const seen = new Set();
         const hostnames = [];
-        for (const raw of [...this.customUploadHosts, ...conn.hosts.map((entry) => entry.hostname)]) {
+        const consider = (raw) => {
+            if (hostnames.length >= MAX_MEDIA_HOSTS) {
+                return;
+            }
             const hostname = plainHostnameOrUndefined(raw);
             if (hostname !== undefined && !seen.has(hostname)) {
                 seen.add(hostname);
                 hostnames.push(hostname);
             }
+        };
+        for (const raw of this.customUploadHosts) {
+            consider(raw);
+        }
+        for (const entry of conn.hosts) {
+            consider(entry.hostname);
         }
         return hostnames;
     }
@@ -903,17 +932,31 @@ class MediaService {
         const connNode = (0, iq_js_1.childOf)(result, 'media_conn');
         const auth = (0, iq_js_1.attrOf)(connNode, 'auth');
         // HB-1021: a whitespace-only auth is an absent auth.
-        if (!connNode || !auth || auth.trim().length === 0) {
+        // HB-1018 addendum 25: whitespace/control anywhere in the
+        // auth is refused, not encoded into the upload url.
+        if (!connNode || !auth || CONTROL_OR_SPACE.test(auth)) {
             throw new errors_js_1.KernelError('service/invalid-response', 'media_conn response is missing the media_conn node or its auth', {});
         }
+        // HB-982 addendum 11: cap the advertised hosts before
+        // mapping/retaining them in the cache snapshot.
+        // HB-1004 addendum 61: each attr is read exactly once —
+        // re-reading maxContentLengthBytes let a getter answer
+        // one limit to the presence check and another to the
+        // sanitiser.
         const hosts = (0, iq_js_1.childrenNamed)(connNode, 'host')
-            .map((entry) => ({
-            hostname: (0, iq_js_1.attrOf)(entry, 'hostname') ?? '',
-            ...((0, iq_js_1.attrOf)(entry, 'maxContentLengthBytes') !== undefined
-                ? { maxContentLengthBytes: (0, iq_js_1.sanitizeInt)((0, iq_js_1.attrOf)(entry, 'maxContentLengthBytes'), 0) }
-                : {})
-        }))
-            .filter((entry) => entry.hostname.length > 0);
+            .slice(0, MAX_MEDIA_HOST_SCAN)
+            .map((entry) => {
+            const hostname = (0, iq_js_1.attrOf)(entry, 'hostname') ?? '';
+            const maxContentLengthBytes = (0, iq_js_1.attrOf)(entry, 'maxContentLengthBytes');
+            return {
+                hostname,
+                ...(maxContentLengthBytes !== undefined
+                    ? { maxContentLengthBytes: (0, iq_js_1.sanitizeInt)(maxContentLengthBytes, 0) }
+                    : {})
+            };
+        })
+            .filter((entry) => entry.hostname.length > 0)
+            .slice(0, MAX_MEDIA_HOSTS);
         if (hosts.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-response', 'media_conn response carried no usable host', {});
         }
@@ -1159,7 +1202,7 @@ class MediaService {
                         if (
                         // HB-1018 addendum 15: a padded url is refused,
                         // not embedded verbatim (new URL trims it).
-                        /\s/.test(mediaUrl) ||
+                        CONTROL_OR_SPACE.test(mediaUrl) ||
                             parsedUrl === undefined ||
                             parsedUrl.protocol !== 'https:' ||
                             // HB-878 addendum 5: an explicit
@@ -1485,8 +1528,13 @@ class MediaService {
                 // null first answer become a valid range second.
                 const responseOk = response.ok;
                 const responseStatus = response.status;
-                const rangeHeader = response.headers?.get('content-range');
-                const lengthHeader = response.headers?.get('content-length');
+                // HB-1004 addendum 61: pin the headers object once —
+                // re-reading response.headers per header let a getter
+                // pair a range from one answer with a length from
+                // another.
+                const responseHeaders = response.headers;
+                const rangeHeader = responseHeaders?.get('content-range');
+                const lengthHeader = responseHeaders?.get('content-length');
                 if (!responseOk && responseStatus !== 206) {
                     // HB-1010: the error body is never read; the
                     // catch below cancels it (bodyReadStarted is
@@ -1900,6 +1948,13 @@ class MediaService {
             return `https://${host}${request.directPath}`;
         }
         if (request.url) {
+            // HB-1018 addendum 25: new URL strips tabs/newlines and
+            // trims padding, so a control-bearing url must be
+            // refused before parsing, not fetched as its cleaned
+            // form while the raw value rides elsewhere.
+            if (typeof request.url !== 'string' || CONTROL_OR_SPACE.test(request.url)) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a valid download url', {});
+            }
             let parsed;
             try {
                 parsed = new URL(request.url);
@@ -2036,7 +2091,7 @@ class MediaService {
                 // forever. The rejection handler keeps it from ever
                 // becoming an orphan rejection.
                 try {
-                    void reader.cancel().catch(() => { });
+                    void Promise.resolve(reader.cancel()).catch(() => { });
                 }
                 catch {
                     // A synchronously throwing cancel is equally best-effort.

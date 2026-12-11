@@ -123,7 +123,43 @@ const fileStorage = (file: string): VersionStorage => ({
 	}
 })
 
-const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
+// HB-1000 addendum 1: the commit chain is shared by every instance
+// over the same storage (the same injected port object, or the same
+// file path). Two instances each held a private chain, so an older
+// fetch answer whose write landed last regressed the remembered
+// version below a newer one a sibling had already persisted,
+// breaking the monotonic contract. Injected ports key weakly; file
+// paths key a small map whose entry is dropped once its chain
+// settles. Per-module-copy coordination only — separate processes
+// over one file still need a single writer.
+interface SharedCommitChain {
+	chain: Promise<void>
+}
+
+const sharedChainByStorage = new WeakMap<object, SharedCommitChain>()
+const sharedChainByFile = new Map<string, SharedCommitChain>()
+
+const sharedChainForStorage = (storage: object): SharedCommitChain => {
+	let shared = sharedChainByStorage.get(storage)
+	if (shared === undefined) {
+		shared = { chain: Promise.resolve() }
+		sharedChainByStorage.set(storage, shared)
+	}
+
+	return shared
+}
+
+const sharedChainForFile = (file: string): SharedCommitChain => {
+	let shared = sharedChainByFile.get(file)
+	if (shared === undefined) {
+		shared = { chain: Promise.resolve() }
+		sharedChainByFile.set(file, shared)
+	}
+
+	return shared
+}
+
+const resolveStorage = (options: VersionStoreOptions): { storage: VersionStorage; shared: SharedCommitChain; file?: string } => {
 	const storageOption = options.storage
 	if (storageOption !== undefined) {
 		// HB-802: an injected storage port is shape-validated at
@@ -146,12 +182,15 @@ const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
 
 		const readFn = read as VersionStorage['read']
 		const writeFn = write as VersionStorage['write']
-		return { read: () => readFn.call(storage), write: (text: string) => writeFn.call(storage, text) }
+		return {
+			storage: { read: () => readFn.call(storage), write: (text: string) => writeFn.call(storage, text) },
+			shared: sharedChainForStorage(storage as object)
+		}
 	}
 
 	const file = options.file
 	if (typeof file === 'string' && file.length > 0) {
-		return fileStorage(file)
+		return { storage: fileStorage(file), shared: sharedChainForFile(file), file }
 	}
 
 	return fail('version-invalid-options', 'createVersionStore requires a file path or a storage port')
@@ -160,15 +199,19 @@ const resolveStorage = (options: VersionStoreOptions): VersionStorage => {
 class VersionStoreImpl implements VersionStore {
 	private readonly storage: VersionStorage
 	private readonly fetchLatest: FetchLatestVersion | undefined
-	/** Serializes the compare-and-persist commit of resolve() (HB-1000); never rejects. */
-	private commitChain: Promise<void> = Promise.resolve()
+	/** Serializes the compare-and-persist commit of resolve() (HB-1000), shared across instances over one storage (addendum 1); never rejects. */
+	private readonly shared: SharedCommitChain
+	private readonly file: string | undefined
 
 	constructor(options: VersionStoreOptions) {
 		if (!options || typeof options !== 'object') {
 			fail('version-invalid-options', 'createVersionStore requires an options object')
 		}
 
-		this.storage = resolveStorage(options)
+		const resolved = resolveStorage(options)
+		this.storage = resolved.storage
+		this.shared = resolved.shared
+		this.file = resolved.file
 
 		const fetchLatest = options.fetchLatest
 		if (fetchLatest !== undefined && typeof fetchLatest !== 'function') {
@@ -248,7 +291,7 @@ class VersionStoreImpl implements VersionStore {
 		// concurrent resolves used to compare against their stale
 		// pre-fetch snapshot, so the older fetch answer landing last
 		// overwrote (and returned) a downgrade of the newer one.
-		const commit = this.commitChain.then(async (): Promise<number[]> => {
+		const commit = this.shared.chain.then(async (): Promise<number[]> => {
 			const current = await this.remembered()
 			const floor = current !== undefined && (stored === undefined || compareVersions(current, stored) > 0) ? current : stored
 			if (floor === undefined || compareVersions(fetched, floor) > 0) {
@@ -265,10 +308,24 @@ class VersionStoreImpl implements VersionStore {
 
 			return floor
 		})
-		this.commitChain = commit.then(
+		const tail = commit.then(
 			() => undefined,
 			() => undefined
 		)
+		this.shared.chain = tail
+		if (this.file !== undefined) {
+			const file = this.file
+			const shared = this.shared
+			void tail.then(() => {
+				// Drop the path entry once nothing is queued behind
+				// this tail, so the map cannot grow with every path
+				// a host ever named.
+				if (shared.chain === tail && sharedChainByFile.get(file) === shared) {
+					sharedChainByFile.delete(file)
+				}
+			})
+		}
+
 		return commit
 	}
 

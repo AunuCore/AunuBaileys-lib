@@ -435,6 +435,10 @@ const makeNotifications = () => {
 	return { port, events, service }
 }
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const acksOf = (port) => port.sent.filter((entry) => entry.tag === 'ack')
 
 test('HB-947: a notification with from but no id is neither applied nor acked, even on redelivery', async () => {
@@ -454,7 +458,7 @@ test('HB-947: a notification with from but no id is neither applied nor acked, e
 	service.dispose()
 })
 
-test('HB-947: controls — from+id is applied and acked; no-from stays untouched', async () => {
+test('HB-947: controls — from+id is applied and the service sends no ack; no-from stays untouched', async () => {
 	const { port, events, service } = makeNotifications()
 	port.emitNode(
 		'notification',
@@ -466,8 +470,7 @@ test('HB-947: controls — from+id is applied and acked; no-from stays untouched
 	await flush()
 	assert.equal(events.length, 1)
 	assert.equal(events[0].name, 'group-participants.update')
-	assert.equal(acksOf(port).length, 1)
-	assert.equal(acksOf(port)[0].attrs.id, 'N-1')
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 

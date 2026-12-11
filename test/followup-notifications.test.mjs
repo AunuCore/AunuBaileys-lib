@@ -1,7 +1,7 @@
 // Follow-up regression tests (HB-529): the NotificationsService must
 // subscribe to inbound <notification> stanzas, translate the recorded
-// shapes into the declared typed events, and ack every stanza that
-// carries a sender and an id — including malformed and unknown ones.
+// shapes into the declared typed events. It sends no ack of its
+// own: the client core acks notification stanzas (HB-1035 add. 1).
 // Fully offline, against a fake SessionPort in the domains-test shape.
 
 import assert from 'node:assert/strict'
@@ -107,11 +107,15 @@ const makeService = (options) => {
 	return { port, bus, events, service }
 }
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const acksOf = (port) => port.sent.filter((entry) => entry.tag === 'ack')
 
 // ---- tests ------------------------------------------------------------------
 
-test('group add notification emits group-participants.update and is acked', async () => {
+test('group add notification emits group-participants.update and the service sends no ack', async () => {
 	const { port, events } = makeService()
 	port.emitNode('notification', addNotification())
 	await flush()
@@ -119,23 +123,16 @@ test('group add notification emits group-participants.update and is acked', asyn
 		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } }
 	])
 	const acks = acksOf(port)
-	assert.equal(acks.length, 1)
-	assert.equal(acks[0].attrs.class, 'notification')
-	assert.equal(acks[0].attrs.id, 'NOTIF-1432-1')
-	assert.equal(acks[0].attrs.to, GROUP)
-	assert.equal(acks[0].attrs.type, 'w:gp2')
-	assert.equal(acks[0].attrs.participant, ACTOR)
+	assert.equal(acks.length, 0, 'no service ack; the core owns it')
 })
 
-test('group subject notification emits groups.update and is acked', async () => {
+test('group subject notification emits groups.update and the service sends no ack', async () => {
 	const { port, events } = makeService()
 	port.emitNode('notification', subjectNotification())
 	await flush()
 	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru', author: ACTOR }] } }])
 	const acks = acksOf(port)
-	assert.equal(acks.length, 1)
-	assert.equal(acks[0].attrs.id, 'NOTIF-1432-2')
-	assert.equal(acks[0].attrs.to, GROUP)
+	assert.equal(acks.length, 0, 'no service ack; the core owns it')
 })
 
 test('remove/promote/demote children map to their participant actions', async () => {
@@ -159,7 +156,7 @@ test('remove/promote/demote children map to their participant actions', async ()
 		assert.equal(entry.payload.id, GROUP)
 	}
 
-	assert.equal(acksOf(port).length, 3)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('join-request and member-tag children emit their declared events', async () => {
@@ -184,7 +181,7 @@ test('join-request and member-tag children emit their declared events', async ()
 		},
 		{ name: 'group.member-tag.update', payload: { id: GROUP, participant: ADDED } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('chat notification emits chats.update; account_sync dirty mark reaches the callback', async () => {
@@ -201,20 +198,19 @@ test('chat notification emits chats.update; account_sync dirty mark reaches the 
 	await flush()
 	assert.deepEqual(events, [{ name: 'chats.update', payload: { chats: [{ id: '222@s.whatsapp.net' }] } }])
 	assert.deepEqual(dirty, ['regular'])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
-test('unknown notification type is acked with no event', async () => {
+test('unknown notification type emits no event and the service sends no ack', async () => {
 	const { port, events } = makeService()
 	port.emitNode('notification', node('notification', { from: GROUP, id: 'N-unknown', type: 'w:other' }, [node('add', {}, [])]))
 	await flush()
 	assert.deepEqual(events, [])
 	const acks = acksOf(port)
-	assert.equal(acks.length, 1)
-	assert.equal(acks[0].attrs.type, 'w:other')
+	assert.equal(acks.length, 0, 'no service ack; the core owns it')
 })
 
-test('malformed stanzas never throw: bad content is skipped, ack still sent when from and id exist', async () => {
+test('malformed stanzas never throw: bad content is skipped, the service sends no ack (the core owns it)', async () => {
 	const { port, events } = makeService()
 	// content is a string, not an array of nodes
 	port.emitNode('notification', node('notification', { from: GROUP, id: 'N-bad-1', type: 'w:gp2' }, 'garbage'))
@@ -225,16 +221,14 @@ test('malformed stanzas never throw: bad content is skipped, ack still sent when
 			node('add', {}, [node('participant', {}), 'noise', node('participant', { jid: 42 })])
 		])
 	)
-	// no from/id at all: nothing to ack, still no throw
+	// no from/id at all: nothing the core could ack, still no throw
 	port.emitNode('notification', node('notification', {}, [node('add', {}, [])]))
 	await flush()
-	const acks = acksOf(port)
-	assert.deepEqual(
-		acks.map((ack) => ack.attrs.id),
-		['N-bad-1', 'N-bad-2']
-	)
+	// HB-1035 add. 1 (F3): malformed or not, the service sends no
+	// ack; the client core acks what it can name (from+id).
+	assert.deepEqual(acksOf(port), [])
 	// HB-682 add. 1: an add with no usable participant jids names
-	// nobody, so it emits nothing — the ack assertions above stand.
+	// nobody, so it emits nothing either.
 	assert.deepEqual(events, [])
 })
 

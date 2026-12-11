@@ -12,6 +12,7 @@ import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
+import { isCleanIdentifier } from './iq.js'
 
 export type PresenceType = 'available' | 'unavailable' | 'composing' | 'recording' | 'paused'
 
@@ -22,8 +23,9 @@ export type PresenceType = 'available' | 'unavailable' | 'composing' | 'recordin
  * Identifiers refuse whitespace anywhere (the chats/newsletter
  * shape), inbound and outbound alike.
  */
-const isNonBlankId = (value: unknown): value is string =>
-	typeof value === 'string' && value.length > 0 && !/\s/.test(value)
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate).
+const isNonBlankId = isCleanIdentifier
 
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerId = (node: BinaryNode): string | undefined => {

@@ -9,6 +9,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PresenceService = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const iq_js_1 = require("./iq.js");
 /**
  * HB-1018 addendum 13: a whitespace-only identifier names nobody,
  * yet the length-only/truthy guards below let ' ' depart as a
@@ -16,7 +17,9 @@ const errors_js_1 = require("../kernel/errors.js");
  * Identifiers refuse whitespace anywhere (the chats/newsletter
  * shape), inbound and outbound alike.
  */
-const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate).
+const isNonBlankId = iq_js_1.isCleanIdentifier;
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerId = (node) => {
     const from = node.attrs?.from;

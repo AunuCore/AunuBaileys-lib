@@ -104,8 +104,9 @@ export declare class ReactionTapWatcher {
     /** Handler failures observed (isolated and counted). */
     handlerErrorCount: number;
     private readonly lastTapAt;
-    private readonly unsubscribe;
-    private readonly options;
+    private unsubscribe;
+    private readonly allow;
+    private readonly cooldownMs;
     private readonly now;
     private stopped;
     constructor(source: ReactionTapSource, handler: (event: ReactionTapEvent) => void | Promise<void>, options?: ReactionTapOptions);

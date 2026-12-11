@@ -19,10 +19,18 @@ const fail = (code, message, context) => {
 };
 const VIDEO_END_CARD_DEFERRED_REASON = 'the videoEndCard facet is recorded by name only; no wire field or sub-shape for it is recorded in spec/content-catalog.md, so encoding it would require inventing wire fields';
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
-const reqText = (value, what) => {
+// HB-1018 addenda 20/25: a locator carries no whitespace and no
+// C0/DEL control anywhere — new URL silently strips tabs/newlines
+// and trims padding, so a padded or control-bearing url used to
+// pass parsing and ride verbatim into matchedText. Display text
+// (text/title/description) keeps its spaces.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+const reqText = (value, what, locator = false) => {
     // HB-1018 addendum 16: whitespace-only text/title/
     // description is empty, like '' already was.
-    if (typeof value !== 'string' || value.trim().length === 0) {
+    if (typeof value !== 'string' ||
+        value.trim().length === 0 ||
+        (locator && CONTROL_OR_SPACE.test(value))) {
         fail('social-preview-invalid-input', `${what} must be a non-empty string`, { what });
     }
     return value;
@@ -39,7 +47,7 @@ export const buildSocialPreview = (input) => {
     }
     const record = input;
     const text = reqText(record['text'], 'socialPreview.text');
-    const url = reqText(record['url'], 'socialPreview.url');
+    const url = reqText(record['url'], 'socialPreview.url', true);
     let parsed;
     try {
         parsed = new URL(url);

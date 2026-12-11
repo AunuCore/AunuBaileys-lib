@@ -73,7 +73,7 @@ export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
  */
 export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
-export declare const parseGroupNode: (group: BinaryNode | undefined) => GroupMetadata;
+export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number) => GroupMetadata;
 export interface GroupsServiceOptions {
     /**
      * D-1703-C: bound of the built-in group-metadata cache (LRU).

@@ -203,7 +203,7 @@ export class SendQueue {
 
 		// HB-1018 addendum 1: a whitespace-bearing chatId is no
 		// address — it used to ride through to the send port.
-		if (typeof chatId !== 'string' || chatId.length === 0 || /\s/.test(chatId)) {
+		if (typeof chatId !== 'string' || chatId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId)) {
 			return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a non-empty chatId'))
 		}
 
@@ -362,7 +362,23 @@ export class SendQueue {
 
 	/** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
 	private async waitForSlot(chatId: string): Promise<void> {
-		for (;;) {
+		// HB-676 addendum 32: a finite but frozen injected clock
+		// plus an instantly-resolving sleep left waitMs constant
+		// forever — a microtask spin that starved dispose() and
+		// every host timer. A wait that does not shrink across
+		// sleeps is a broken pacing shim, not a wait: fail this
+		// entry structurally instead of spinning. The iteration
+		// ceiling is the backstop for a wait shrinking too slowly
+		// to ever finish.
+		let previousWaitMs = Number.POSITIVE_INFINITY
+		let stagnantWaits = 0
+		let firstWaitMs: number | undefined
+		const waitStartedAt = Date.now()
+		for (let iteration = 0; ; iteration++) {
+			if (iteration > 10_000) {
+				fail('send-queue-wait-failed', 'the send queue pacing wait did not converge')
+			}
+
 			const now = this.safeNow()
 			let waitMs = 0
 			if (this.lastGlobalStartAt !== undefined) {
@@ -391,6 +407,25 @@ export class SendQueue {
 				return
 			}
 
+			if (waitMs >= previousWaitMs) {
+				stagnantWaits++
+				if (stagnantWaits >= 8) {
+					fail('send-queue-wait-failed', 'the send queue pacing clock did not advance across sleeps')
+				}
+			} else {
+				stagnantWaits = 0
+			}
+
+			if (firstWaitMs === undefined) {
+				firstWaitMs = waitMs
+			} else if (Date.now() - waitStartedAt > firstWaitMs + 1_000) {
+				// Real time already covers the whole first wait, yet
+				// the pacing clock still demands more: it is frozen
+				// behind a real sleep (the wedge facet).
+				fail('send-queue-wait-failed', 'the send queue pacing clock did not advance across sleeps')
+			}
+
+			previousWaitMs = waitMs
 			await this.pacingSleep(waitMs)
 			if (this.disposed) {
 				return

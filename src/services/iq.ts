@@ -25,25 +25,105 @@ export const isServerJid = (value: unknown): boolean =>
 /** The group server JID used by group-level iq addressing (wire fact). */
 export const GROUP_SERVER_JID = '@g.us'
 
+// ---- identifier shape --------------------------------------------------------
+
+// HB-1018 addendum 24 / HB-982 addendum 17: the whitespace-only guards
+// across the domain services let C0/DEL control bytes (which are not
+// \s) ride into ghost metadata, rosters, stanzas and patch indexes,
+// and no identifier carried a length cap, so a megabyte-long id
+// departed verbatim and was embedded whole in error context. One
+// shared predicate: a clean identifier is a non-empty string of at
+// most MAX_IDENTIFIER_LENGTH chars with no whitespace or control
+// byte anywhere. Display text keeps its trim-empty guard elsewhere.
+export const MAX_IDENTIFIER_LENGTH = 256
+
+const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f]/
+
+export const isCleanIdentifier = (value: unknown): value is string =>
+	typeof value === 'string' &&
+	value.length > 0 &&
+	value.length <= MAX_IDENTIFIER_LENGTH &&
+	!IDENTIFIER_FORBIDDEN.test(value)
+
 // ---- guarded node access ---------------------------------------------------
 
-/** Children of a node, or an empty list when the node carries none. */
-export const childrenOf = (node: BinaryNode | undefined): BinaryNode[] => {
-	if (!node || !Array.isArray(node.content)) {
-		return []
+/**
+ * HB-982 addendum 8 / HB-1004 addendum 60: the child helpers used to
+ * filter the WHOLE content array (re-reading node.content and every
+ * entry's tag) before callers sliced to their cap, and childOf
+ * rescanned from zero per tag — a 100k-participant group node cost
+ * ~20 full scans in one parse. Content is snapshotted once, entries
+ * are walked directly, and a cap stops the walk as soon as it is
+ * filled. iterateChildren yields each guarded entry with its tag
+ * read exactly once, for single-pass parsers.
+ */
+export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag: string; node: BinaryNode }> {
+	if (!node) {
+		return
 	}
 
-	return node.content.filter((entry): entry is BinaryNode => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string')
+	const content = node.content
+	if (!Array.isArray(content)) {
+		return
+	}
+
+	for (const entry of content) {
+		if (typeof entry !== 'object' || entry === null) {
+			continue
+		}
+
+		const tag: unknown = entry.tag
+		if (typeof tag === 'string') {
+			yield { tag, node: entry }
+		}
+	}
 }
 
-/** First child with the given tag, guarded. */
+/** Children of a node (at most cap), or an empty list when the node carries none. */
+export const childrenOf = (node: BinaryNode | undefined, cap = Number.POSITIVE_INFINITY): BinaryNode[] => {
+	const children: BinaryNode[] = []
+	if (cap <= 0) {
+		return children
+	}
+
+	for (const { node: entry } of iterateChildren(node)) {
+		children.push(entry)
+		if (children.length >= cap) {
+			break
+		}
+	}
+
+	return children
+}
+
+/** First child with the given tag, guarded; stops at the match. */
 export const childOf = (node: BinaryNode | undefined, tag: string): BinaryNode | undefined => {
-	return childrenOf(node).find((entry) => entry.tag === tag)
+	for (const entry of iterateChildren(node)) {
+		if (entry.tag === tag) {
+			return entry.node
+		}
+	}
+
+	return undefined
 }
 
-/** All children with the given tag, guarded. */
-export const childrenNamed = (node: BinaryNode | undefined, tag: string): BinaryNode[] => {
-	return childrenOf(node).filter((entry) => entry.tag === tag)
+/** All children with the given tag (at most cap), guarded. */
+export const childrenNamed = (node: BinaryNode | undefined, tag: string, cap = Number.POSITIVE_INFINITY): BinaryNode[] => {
+	const children: BinaryNode[] = []
+	if (cap <= 0) {
+		return children
+	}
+
+	for (const entry of iterateChildren(node)) {
+		if (entry.tag === tag) {
+			children.push(entry.node)
+			if (children.length >= cap) {
+				break
+			}
+		}
+	}
+
+	return children
 }
 
 /** Text payload of a node: string content, or UTF-8 decoded bytes. */
@@ -52,12 +132,15 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
 		return undefined
 	}
 
-	if (typeof node.content === 'string') {
-		return node.content
+	// HB-1004 addendum 60: snapshot content once — re-reading it per
+	// branch let a flipping getter change the answer's type mid-check.
+	const content = node.content
+	if (typeof content === 'string') {
+		return content
 	}
 
-	if (node.content instanceof Uint8Array) {
-		return new TextDecoder().decode(node.content)
+	if (content instanceof Uint8Array) {
+		return new TextDecoder().decode(content)
 	}
 
 	return undefined
@@ -74,25 +157,32 @@ export const participantIdOf = (node: BinaryNode | undefined): string | undefine
 	// participant — it used to pass through verbatim, so a ghost
 	// ' ' participant was emitted and entered the roster. Each
 	// branch treats trim-empty as absent, the empty pattern.
+	// HB-1018 addendum 24: internal whitespace and C0/DEL control
+	// bytes name nobody either — '6281 11@…' entered the roster
+	// verbatim under the trim-only guard. A jid/lid must be a clean
+	// identifier; a bare phone number may still carry formatting
+	// spaces (digits are extracted) but never control bytes.
 	const jid = attrOf(node, 'jid')
-	if (jid && jid.trim().length > 0) {
+	if (isCleanIdentifier(jid)) {
 		return jid
 	}
 
 	const phoneNumber = attrOf(node, 'phone_number')
-	if (phoneNumber && phoneNumber.trim().length > 0) {
+	if (phoneNumber && phoneNumber.length <= MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f]/.test(phoneNumber)) {
 		if (phoneNumber.includes('@')) {
-			return phoneNumber
-		}
-
-		const digits = phoneNumber.replace(/\D/g, '')
-		if (digits.length > 0) {
-			return `${digits}@s.whatsapp.net`
+			if (isCleanIdentifier(phoneNumber)) {
+				return phoneNumber
+			}
+		} else {
+			const digits = phoneNumber.replace(/\D/g, '')
+			if (digits.length > 0) {
+				return `${digits}@s.whatsapp.net`
+			}
 		}
 	}
 
 	const lid = attrOf(node, 'lid')
-	return lid && lid.trim().length > 0 ? lid : undefined
+	return isCleanIdentifier(lid) ? lid : undefined
 }
 
 /** Text payload of the first child with the given tag. */

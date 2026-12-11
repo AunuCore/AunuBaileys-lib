@@ -354,15 +354,25 @@ test('HB-1004 add. 15: bundle registrationId, reuse flag, copyPreKey pair and on
 // ---- HB-1004 addenda 19 + 39 (memory-store facet) -------------------------------
 
 test('HB-1004 add. 19/39: sender-key state fields are read once in the memory store', async () => {
-	const store = new InMemorySignalStore()
-	const state = senderKeyState()
+	// HB-625 add. 12: the save boundary now refuses an inconsistent
+	// state, so the fixture is a genuine provider state (real signing
+	// pair, real distribution snapshot) whose getters flip to junk
+	// after the first read — the checked values must be the stored
+	// ones, exactly as before.
+	const donorStore = new InMemorySignalStore()
+	const donor = new EngineSignalProvider(donorStore)
+	await donor.createGroupSession(GROUP)
+	const state = await donorStore.loadSenderKeyState(`own:${GROUP}`)
+	const genuinePrivate = state.signingPrivateKey
+	const genuineDistribution = state.distributionMessage
 	seqProp(state, 'skippedMessageKeys', [[], {}])
-	seqProp(state, 'signingPrivateKey', [bytes(32, 7), bytes(32, 9)])
-	seqProp(state, 'distributionMessage', [bytes(4, 5), bytes(4, 6)])
+	seqProp(state, 'signingPrivateKey', [genuinePrivate, bytes(32, 9)])
+	seqProp(state, 'distributionMessage', [genuineDistribution, bytes(4, 6)])
+	const store = new InMemorySignalStore()
 	await store.saveSenderKeyState('peer:g:111.1', state)
 	const stored = await store.loadSenderKeyState('peer:g:111.1')
-	assert.equal(stored.signingPrivateKey[0], 7, 'the checked signing key is the stored one')
-	assert.equal(stored.distributionMessage[0], 5)
+	assert.deepEqual(stored.signingPrivateKey, genuinePrivate, 'the checked signing key is the stored one')
+	assert.deepEqual(stored.distributionMessage, genuineDistribution)
 })
 
 test('HB-1004 add. 19: a changing chainKey getter cannot feed group encrypt an unvalidated chain', async () => {

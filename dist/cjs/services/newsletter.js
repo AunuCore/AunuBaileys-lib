@@ -69,6 +69,11 @@ const extractNewsletterInviteCode = (invite) => {
     if (typeof invite !== 'string') {
         throw new errors_js_1.KernelError('service/invalid-request', 'a newsletter invite must be a string', {});
     }
+    // HB-982 addendum 17: cap before trim/split — a megabyte of
+    // padding was trimmed and a megabyte code accepted.
+    if (invite.length > 256) {
+        throw new errors_js_1.KernelError('service/invalid-request', 'a newsletter invite carried no usable invite code', {});
+    }
     const trimmed = invite.trim();
     const code = trimmed.slice(trimmed.lastIndexOf('/') + 1);
     if (code.length === 0 || !INVITE_CODE_PATTERN.test(code)) {
@@ -111,7 +116,9 @@ const reqNonBlank = (value, message) => {
     return value;
 };
 const reqNonBlankId = (value, message, context = {}) => {
-    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+    // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+    // overlong ids name nothing either (shared predicate).
+    if (!(0, iq_js_1.isCleanIdentifier)(value)) {
         throw new errors_js_1.KernelError('service/invalid-request', message, context);
     }
     return value;
@@ -139,7 +146,7 @@ const normalizeForwardedNewsletterInfo = (info) => {
     const forwardingScore = info.forwardingScore;
     const contentType = info.contentType;
     const accessibilityText = info.accessibilityText;
-    if (typeof newsletterJid !== 'string' || (0, identity_js_1.classifyAddress)(newsletterJid) !== 'newsletter') {
+    if (!(0, iq_js_1.isCleanIdentifier)(newsletterJid) || (0, identity_js_1.classifyAddress)(newsletterJid) !== 'newsletter') {
         throw new errors_js_1.KernelError('service/invalid-request', 'forwarded newsletter info needs a channel JID', {});
     }
     reqNonBlank(newsletterName, 'forwarded newsletter info needs a non-empty channel name');
@@ -215,38 +222,57 @@ const stringField = (record, key) => {
     const value = record[key];
     return typeof value === 'string' && value.length > 0 ? value : undefined;
 };
-const nestedText = (record, key) => {
-    const nested = record[key];
-    if (isRecord(nested)) {
-        return stringField(nested, 'text');
-    }
-    return typeof nested === 'string' ? nested : undefined;
-};
 const parseNewsletterMetadata = (raw) => {
     if (!isRecord(raw)) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter metadata payload was not an object', {});
     }
-    const thread = isRecord(raw.thread_metadata) ? raw.thread_metadata : undefined;
-    const viewer = isRecord(raw.viewer_metadata) ? raw.viewer_metadata : undefined;
-    const id = stringField(raw, 'id') ?? (thread ? stringField(raw, 'id') : undefined);
+    // HB-1004 addendum 67: snapshot every field exactly once. Raw,
+    // thread and picture fields used to be re-read per branch, so a
+    // flipping getter could drop a valid picture silently or
+    // substitute a different id after the presence check.
+    const threadRaw = raw.thread_metadata;
+    const viewerRaw = raw.viewer_metadata;
+    const thread = isRecord(threadRaw) ? threadRaw : undefined;
+    const viewer = isRecord(viewerRaw) ? viewerRaw : undefined;
+    const idRaw = raw.id;
+    const id = typeof idRaw === 'string' && idRaw.length > 0 ? idRaw : undefined;
     if (!id) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter metadata payload carried no id', {});
     }
+    const threadPictureRaw = thread?.picture;
+    const rawPictureRaw = raw.picture;
+    const threadSubscribers = thread?.subscribers_count;
+    const rawSubscribers = raw.subscribers;
+    const threadCreation = thread?.creation_time;
+    const rawCreation = raw.creation_time;
+    const threadNameRaw = thread?.name;
+    const rawNameRaw = raw.name;
+    const threadDescriptionRaw = thread?.description;
+    const rawDescriptionRaw = raw.description;
+    const threadInviteRaw = thread?.invite;
+    const rawInviteRaw = raw.invite;
+    const threadVerificationRaw = thread?.verification;
+    const rawVerificationRaw = raw.verification;
+    const viewerMuteRaw = viewer?.mute;
+    const rawMuteStateRaw = raw.mute_state;
+    const viewerRoleRaw = viewer?.role;
+    const textValue = (value) => isRecord(value) ? stringField(value, 'text') : typeof value === 'string' ? value : undefined;
+    const stringValue = (value) => typeof value === 'string' && value.length > 0 ? value : undefined;
     // Each field resolves independently: a thread field that is present
     // wins, and one that is absent falls back to the flat field, so a
     // partial thread_metadata never discards flat data wholesale.
-    const picture = (thread && isRecord(thread.picture) ? thread.picture : undefined) ?? (isRecord(raw.picture) ? raw.picture : undefined);
-    const subscribersRaw = (thread ? thread.subscribers_count : undefined) ?? raw.subscribers;
-    const creationRaw = (thread ? thread.creation_time : undefined) ?? raw.creation_time;
+    const picture = (isRecord(threadPictureRaw) ? threadPictureRaw : undefined) ?? (isRecord(rawPictureRaw) ? rawPictureRaw : undefined);
+    const subscribersRaw = threadSubscribers ?? rawSubscribers;
+    const creationRaw = threadCreation ?? rawCreation;
     const metadata = {
         id,
-        name: (thread ? nestedText(thread, 'name') : undefined) ?? stringField(raw, 'name') ?? ''
+        name: textValue(threadNameRaw) ?? stringValue(rawNameRaw) ?? ''
     };
-    const description = (thread ? nestedText(thread, 'description') : undefined) ?? stringField(raw, 'description');
+    const description = textValue(threadDescriptionRaw) ?? stringValue(rawDescriptionRaw);
     if (description !== undefined) {
         metadata.description = description;
     }
-    const invite = (thread ? stringField(thread, 'invite') : undefined) ?? stringField(raw, 'invite');
+    const invite = stringValue(threadInviteRaw) ?? stringValue(rawInviteRaw);
     if (invite !== undefined) {
         metadata.invite = invite;
     }
@@ -272,24 +298,27 @@ const parseNewsletterMetadata = (raw) => {
         metadata.subscribers = subscribers;
     }
     if (picture) {
-        const directPath = stringField(picture, 'direct_path') ?? stringField(picture, 'directPath');
+        const directPathRaw = picture.direct_path;
+        const directPathCamelRaw = picture.directPath;
+        const directPath = stringValue(directPathRaw) ?? stringValue(directPathCamelRaw);
         if (directPath !== undefined) {
             metadata.pictureDirectPath = directPath;
         }
-        const pictureId = stringField(picture, 'id');
+        const pictureIdRaw = picture.id;
+        const pictureId = stringValue(pictureIdRaw);
         if (pictureId !== undefined) {
             metadata.pictureId = pictureId;
         }
     }
-    const verification = (thread ? stringField(thread, 'verification') : undefined) ?? stringField(raw, 'verification');
+    const verification = stringValue(threadVerificationRaw) ?? stringValue(rawVerificationRaw);
     if (verification !== undefined) {
         metadata.verification = verification;
     }
-    const muteState = viewer ? stringField(viewer, 'mute') : stringField(raw, 'mute_state');
+    const muteState = viewer ? stringValue(viewerMuteRaw) : stringValue(rawMuteStateRaw);
     if (muteState !== undefined) {
         metadata.muteState = muteState;
     }
-    const viewerRole = viewer ? stringField(viewer, 'role') : undefined;
+    const viewerRole = viewer ? stringValue(viewerRoleRaw) : undefined;
     if (viewerRole !== undefined) {
         metadata.viewerRole = viewerRole;
     }
@@ -308,7 +337,10 @@ const MAX_PENDING_INVITES = 1024;
  * structured refusal, never a fabricated empty result.
  */
 const parseNewsletterInsights = (raw) => {
-    const list = isRecord(raw) && Array.isArray(raw.insights) ? raw.insights : raw;
+    // HB-1004 addendum 60: snapshot raw.insights once — the guard
+    // and the value used to be two reads a getter could flip.
+    const insightsRaw = isRecord(raw) ? raw.insights : undefined;
+    const list = Array.isArray(insightsRaw) ? insightsRaw : raw;
     if (!Array.isArray(list)) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter insights payload was not a list', {});
     }
@@ -316,8 +348,17 @@ const parseNewsletterInsights = (raw) => {
         if (!isRecord(entry)) {
             throw new errors_js_1.KernelError('service/invalid-response', 'newsletter insights entry was not an object', {});
         }
-        const metricRaw = entry.metric ?? entry.metric_id ?? entry.id;
-        const metric = typeof metricRaw === 'number' && Number.isFinite(metricRaw) ? String(metricRaw) : stringField(entry, 'metric') ?? stringField(entry, 'metric_id') ?? stringField(entry, 'id');
+        // HB-1004 addendum 67: snapshot each entry field once —
+        // metric used to be read for the type check and again by
+        // stringField, so a flip changed the accepted metric.
+        const metricField = entry.metric;
+        const metricIdField = entry.metric_id;
+        const idField = entry.id;
+        const metricRaw = metricField ?? metricIdField ?? idField;
+        const stringValue = (value) => typeof value === 'string' && value.length > 0 ? value : undefined;
+        const metric = typeof metricRaw === 'number' && Number.isFinite(metricRaw)
+            ? String(metricRaw)
+            : stringValue(metricField) ?? stringValue(metricIdField) ?? stringValue(idField);
         const valueRaw = entry.value;
         if (metric === undefined || metric.length === 0 || (typeof valueRaw !== 'number' && typeof valueRaw !== 'string')) {
             throw new errors_js_1.KernelError('service/invalid-response', 'newsletter insights entry carried no metric id or numeric value', {});
@@ -342,7 +383,8 @@ exports.parseNewsletterInsights = parseNewsletterInsights;
  * structured refusal; string fields are taken only when present.
  */
 const parseNewsletterPendingInvites = (raw) => {
-    const list = isRecord(raw) && Array.isArray(raw.invites) ? raw.invites : raw;
+    const invitesRaw = isRecord(raw) ? raw.invites : undefined;
+    const list = Array.isArray(invitesRaw) ? invitesRaw : raw;
     if (!Array.isArray(list)) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter pending invites payload was not a list', {});
     }
@@ -385,7 +427,9 @@ const MAX_TIMER_MS = 2_147_483_647;
  * answer, so a malformed entry is a structured refusal.
  */
 const parseNewsletterSubscribedList = (raw) => {
-    const list = isRecord(raw) && Array.isArray(raw.newsletters) ? raw.newsletters : isRecord(raw) && Array.isArray(raw.subscribed) ? raw.subscribed : raw;
+    const newslettersRaw = isRecord(raw) ? raw.newsletters : undefined;
+    const subscribedRaw = isRecord(raw) ? raw.subscribed : undefined;
+    const list = Array.isArray(newslettersRaw) ? newslettersRaw : Array.isArray(subscribedRaw) ? subscribedRaw : raw;
     if (!Array.isArray(list)) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter subscribed payload was not a list', {});
     }
@@ -464,6 +508,14 @@ class NewsletterService {
         if (!Array.isArray(metrics) || metrics.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {});
         }
+        // HB-982 addendum 17: cap the metric count before mapping —
+        // 100k metrics built a ~789KB Mex body in one query.
+        if (metrics.length > MAX_INSIGHT_ENTRIES) {
+            throw new errors_js_1.KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
+                count: metrics.length,
+                max: MAX_INSIGHT_ENTRIES
+            });
+        }
         const metricIds = metrics.map((metric) => {
             if (typeof metric === 'number') {
                 if (!Number.isFinite(metric)) {
@@ -471,7 +523,13 @@ class NewsletterService {
                 }
                 return String(Math.trunc(metric));
             }
-            if (typeof metric === 'string' && metric.trim().length > 0) {
+            // A metric label may carry internal spaces (HB-1018
+            // add. 9 display-text shape); cap its length and refuse
+            // control bytes (HB-982 add. 17 / HB-1018 add. 24).
+            if (typeof metric === 'string' &&
+                metric.trim().length > 0 &&
+                metric.length <= 256 &&
+                !/[\u0000-\u001f\u007f]/.test(metric)) {
                 return metric;
             }
             throw new errors_js_1.KernelError('service/invalid-request', 'fetchInsights metric ids must be finite numbers or non-empty strings', {});
@@ -537,18 +595,21 @@ class NewsletterService {
         // batch loop read it again after each await, so an element
         // getter (or a mid-flight mutation) could retarget a follow
         // at a non-channel address the classify guard never saw.
+        // HB-982 addendum 9: cap on length BEFORE the snapshot
+        // spread — a 100k-entry array used to be copied in full
+        // before the batch cap refused it.
+        if (Array.isArray(jids) && jids.length > exports.MAX_NEWSLETTER_BATCH) {
+            throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${exports.MAX_NEWSLETTER_BATCH} channels, got ${jids.length}`, {
+                count: jids.length,
+                max: exports.MAX_NEWSLETTER_BATCH
+            });
+        }
         const jidList = Array.isArray(jids) ? [...jids] : jids;
         if (!Array.isArray(jidList) || jidList.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {});
         }
-        if (jidList.length > exports.MAX_NEWSLETTER_BATCH) {
-            throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${exports.MAX_NEWSLETTER_BATCH} channels, got ${jidList.length}`, {
-                count: jidList.length,
-                max: exports.MAX_NEWSLETTER_BATCH
-            });
-        }
         for (const jid of jidList) {
-            if (typeof jid !== 'string' || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
+            if (!(0, iq_js_1.isCleanIdentifier)(jid) || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
                 throw new errors_js_1.KernelError('service/invalid-request', 'newsletterBatchAction entries must be channel JIDs', {});
             }
         }
@@ -761,7 +822,7 @@ class NewsletterService {
         // as an iq with no target (or an empty one) instead of
         // failing at this boundary like the sibling channel
         // operations.
-        if (typeof jid !== 'string' || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
+        if (!(0, iq_js_1.isCleanIdentifier)(jid) || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
             throw new errors_js_1.KernelError('service/invalid-request', 'fetchMessages requires a channel JID', {});
         }
         const result = await this.iq.queryIq({
@@ -774,7 +835,7 @@ class NewsletterService {
         if (!updates) {
             throw new errors_js_1.KernelError('service/invalid-response', 'newsletter fetch response carried no message_updates node', {});
         }
-        const refs = (0, iq_js_1.childrenNamed)(updates, 'message').slice(0, MAX_FETCHED_MESSAGE_REFS).map((entry) => {
+        const refs = (0, iq_js_1.childrenNamed)(updates, 'message', MAX_FETCHED_MESSAGE_REFS).map((entry) => {
             const ref = {};
             const serverId = (0, iq_js_1.attrOf)(entry, 'server_id');
             if (serverId !== undefined) {
@@ -813,7 +874,7 @@ class NewsletterService {
      * structurally instead of being silently dropped.
      */
     async sendForwardChannel(jid, content, info, sender) {
-        if (typeof jid !== 'string' || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
+        if (!(0, iq_js_1.isCleanIdentifier)(jid) || (0, identity_js_1.classifyAddress)(jid) !== 'newsletter') {
             throw new errors_js_1.KernelError('service/invalid-request', 'sendForwardChannel requires a channel JID', {});
         }
         const merged = (0, exports.buildForwardChannelContent)(content, info);

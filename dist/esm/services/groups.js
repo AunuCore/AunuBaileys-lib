@@ -8,7 +8,7 @@
 // an error attribute keeps that status, never a fabricated '200'.
 import { randomBytes } from 'node:crypto';
 import { KernelError } from '../kernel/errors.js';
-import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, participantIdOf, textOf } from './iq.js';
+import { GROUP_SERVER_JID, IqClient, attrOf, childOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js';
 /**
  * Bot-product values recorded for the participant `bot_product`
  * attribute (D-1722-A): the closed set the wire schema names. A
@@ -30,6 +30,13 @@ export const GROUP_BOT_PRODUCTS = [
 ];
 const GROUP_BOT_PRODUCT_SET = new Set(GROUP_BOT_PRODUCTS);
 const MAX_PARTICIPANTS = 1024;
+/**
+ * HB-982 addendum 10: nested caps multiplied — 2048 groups x 1024
+ * participants materialised over two million participant objects in
+ * one bulk return (copied again into cache and emit). A bulk pass
+ * shares one total participant budget across every group it parses.
+ */
+const MAX_TOTAL_PARTICIPANTS = 65_536;
 /** Cap on groups taken from one participating-groups result (invariant A: every collection is bounded). */
 const MAX_PARTICIPATING_GROUPS = 2048;
 /** HB-795 add. 5: cap on write-sequence entries (cache keys plus invalidation/merge tombstones). */
@@ -53,7 +60,10 @@ const normalizeGroupId = (id, errorCode = 'service/invalid-request') => {
     // whitespace userpart (' @g.us'), so the query departed to the
     // server address and resolved as a success. An id with no
     // userpart, no domain, or any whitespace names no group.
-    if (id.length === 0 || /\s/.test(id) || id.startsWith('@') || id.endsWith('@')) {
+    // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+    // overlong ids name no group either — the shared predicate caps
+    // length before the split below and refuses both alphabets.
+    if (!isCleanIdentifier(id) || id.startsWith('@') || id.endsWith('@')) {
         throw new KernelError(errorCode, 'a group id must carry a non-empty userpart', {});
     }
     // HB-849 addendum 5: an id carrying '@' used to pass verbatim
@@ -133,7 +143,7 @@ const strictNonNegativeInt = (value) => {
  * identifiers refuse whitespace anywhere, display text refuses a
  * trim-empty value (the notifications add. 13 shape).
  */
-const nonBlankId = (value) => value !== undefined && !/\s/.test(value) ? value : undefined;
+const nonBlankId = (value) => isCleanIdentifier(value) ? value : undefined;
 const nonBlankText = (value) => value !== undefined && value.trim().length > 0 ? value : undefined;
 /**
  * Parse one recorded encryption-key child (D-1722-A): `key_id` /
@@ -169,7 +179,7 @@ const parseGroupEncryptionKey = (node) => {
     };
 };
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
-export const parseGroupNode = (group) => {
+export const parseGroupNode = (group, participantBudget = MAX_PARTICIPANTS) => {
     if (!group) {
         throw new KernelError('groups/invalid-response', 'group response carried no group node', {});
     }
@@ -178,32 +188,68 @@ export const parseGroupNode = (group) => {
         throw new KernelError('groups/invalid-response', 'group node carried no id', {});
     }
     const id = normalizeGroupId(rawId, 'groups/invalid-response');
-    const descNode = childOf(group, 'description');
+    // HB-982 addendum 8: one pass over the children collects the
+    // bounded participant list and every first-of-tag node the
+    // fields below need. The old shape rescanned the whole content
+    // per childOf (~9 scans) plus a full filter before the
+    // participant slice, so a huge roster cost ~20x its size in tag
+    // reads. The walk stops early once the participant cap is full
+    // and every wanted tag has been seen.
+    // HB-982 addendum 10: participantBudget is the caller's share of
+    // a bulk total; a single-group parse keeps the per-group cap.
+    const participantCap = Math.max(0, Math.min(MAX_PARTICIPANTS, Math.trunc(participantBudget) || 0));
+    const firstByTag = new Map();
+    const wantedTags = [
+        'description',
+        'announcement',
+        'locked',
+        'membership_approval_mode',
+        'parent',
+        'member_add_mode',
+        'ephemeral',
+        'linked_parent',
+        'encryption_keys'
+    ];
     const participants = [];
-    for (const entry of childrenNamed(group, 'participant').slice(0, MAX_PARTICIPANTS)) {
-        const participantId = participantIdOf(entry);
-        if (!participantId) {
-            continue;
+    let participantsSeen = 0;
+    for (const { tag, node: entry } of iterateChildren(group)) {
+        if (tag !== 'participant') {
+            if (wantedTags.includes(tag) && !firstByTag.has(tag)) {
+                firstByTag.set(tag, entry);
+            }
         }
-        const participant = { id: participantId };
-        const admin = nonBlankId(attrOf(entry, 'type'));
-        if (admin !== undefined) {
-            participant.admin = admin;
+        else if (participantsSeen < participantCap) {
+            participantsSeen += 1;
+            const participantId = participantIdOf(entry);
+            if (participantId) {
+                const participant = { id: participantId };
+                const admin = nonBlankId(attrOf(entry, 'type'));
+                if (admin !== undefined) {
+                    participant.admin = admin;
+                }
+                const phoneNumber = nonBlankId(attrOf(entry, 'phone_number'));
+                if (phoneNumber !== undefined) {
+                    participant.phoneNumber = phoneNumber;
+                }
+                const lid = nonBlankId(attrOf(entry, 'lid'));
+                if (lid !== undefined) {
+                    participant.lid = lid;
+                }
+                const botProduct = attrOf(entry, 'bot_product');
+                if (botProduct !== undefined && GROUP_BOT_PRODUCT_SET.has(botProduct)) {
+                    participant.botProduct = botProduct;
+                }
+                participants.push(participant);
+            }
         }
-        const phoneNumber = nonBlankId(attrOf(entry, 'phone_number'));
-        if (phoneNumber !== undefined) {
-            participant.phoneNumber = phoneNumber;
+        else {
+            participantsSeen += 1;
         }
-        const lid = nonBlankId(attrOf(entry, 'lid'));
-        if (lid !== undefined) {
-            participant.lid = lid;
+        if (participantsSeen >= participantCap && firstByTag.size >= wantedTags.length) {
+            break;
         }
-        const botProduct = attrOf(entry, 'bot_product');
-        if (botProduct !== undefined && GROUP_BOT_PRODUCT_SET.has(botProduct)) {
-            participant.botProduct = botProduct;
-        }
-        participants.push(participant);
     }
+    const descNode = firstByTag.get('description');
     // HB-897 add. 1: sanitizeInt CLAMPS a finite-but-invalid size
     // ("-5" -> 0, a huge value -> MAX_SAFE_INTEGER) instead of
     // falling back, fabricating a group size the server never
@@ -222,10 +268,10 @@ export const parseGroupNode = (group) => {
         subject: nonBlankText(attrOf(group, 'subject')) ?? '',
         size,
         participants,
-        announce: childOf(group, 'announcement') !== undefined,
-        restrict: childOf(group, 'locked') !== undefined,
-        joinApprovalMode: childOf(group, 'membership_approval_mode') !== undefined,
-        isCommunity: childOf(group, 'parent') !== undefined
+        announce: firstByTag.has('announcement'),
+        restrict: firstByTag.has('locked'),
+        joinApprovalMode: firstByTag.has('membership_approval_mode'),
+        isCommunity: firstByTag.has('parent')
     };
     // HB-914: the same binary coercion as the notification path —
     // any text other than 'all_member_add' used to parse as
@@ -233,7 +279,7 @@ export const parseGroupNode = (group) => {
     // texts state a mode; an absent child keeps the restrictive
     // 'admin' default, and a present-but-unrecorded text leaves
     // the field unstated instead of inventing one.
-    const memberAddText = textOf(childOf(group, 'member_add_mode'));
+    const memberAddText = textOf(firstByTag.get('member_add_mode'));
     if (memberAddText === undefined || memberAddText === 'admin_add') {
         metadata.memberAddMode = 'admin';
     }
@@ -253,7 +299,7 @@ export const parseGroupNode = (group) => {
             metadata.creation = parsed;
         }
     }
-    const ephemeral = attrOf(childOf(group, 'ephemeral'), 'expiration');
+    const ephemeral = attrOf(firstByTag.get('ephemeral'), 'expiration');
     if (ephemeral !== undefined) {
         // HB-897: same collapse as creation — a garbage expiration
         // used to surface as a fabricated "ephemeral off" (0).
@@ -275,7 +321,7 @@ export const parseGroupNode = (group) => {
             metadata.descriptionId = descriptionId;
         }
     }
-    const linkedParent = nonBlankId(attrOf(childOf(group, 'linked_parent'), 'jid'));
+    const linkedParent = nonBlankId(attrOf(firstByTag.get('linked_parent'), 'jid'));
     if (linkedParent !== undefined) {
         metadata.linkedParent = linkedParent;
     }
@@ -283,7 +329,7 @@ export const parseGroupNode = (group) => {
     // removed `light_e2ee` node. The group encryption key is the
     // required child — an `<encryption_keys>` node without a usable
     // one carries no recorded key material and surfaces nothing.
-    const encryptionKeysNode = childOf(group, 'encryption_keys');
+    const encryptionKeysNode = firstByTag.get('encryption_keys');
     if (encryptionKeysNode !== undefined) {
         const groupEncryptionKey = parseGroupEncryptionKey(childOf(encryptionKeysNode, 'group_encryption_key'));
         if (groupEncryptionKey !== undefined) {
@@ -718,6 +764,13 @@ export class GroupsService {
         if (!Array.isArray(participants)) {
             throw new KernelError('service/invalid-request', 'createGroup requires an array of participant jids', {});
         }
+        // HB-982 addendum 9: the cap is checked on length BEFORE
+        // the snapshot spread and per-element validation — a
+        // 100k-entry caller array used to be copied and validated
+        // in full before the 1024 cap refused it.
+        if (participants.length > MAX_PARTICIPANTS) {
+            throw new KernelError('service/invalid-request', `createGroup accepts at most ${MAX_PARTICIPANTS} participants per group, got ${participants.length}`, { count: participants.length, max: MAX_PARTICIPANTS });
+        }
         // HB-1004 add. 30: snapshot the elements once, before
         // validation — the wire map used to re-read the caller's
         // array, so an element getter valid at validation could
@@ -731,17 +784,15 @@ export class GroupsService {
             // HB-851 addendum 2: whitespace-only is not a jid.
             // HB-1018 add. 14: whitespace anywhere in an identifier
             // names nobody either — it departed verbatim.
-            if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
+            if (!isCleanIdentifier(participant)) {
                 throw new KernelError('service/invalid-request', 'createGroup participants must be non-empty string jids', {});
             }
         }
         // A create is a single stanza that makes a single group, so an
         // oversize participant list cannot be batched the way list-shaped
         // calls are: splitting it would create several groups, or one
-        // group silently missing members. Refuse it loudly instead.
-        if (participantList.length > MAX_PARTICIPANTS) {
-            throw new KernelError('service/invalid-request', `createGroup accepts at most ${MAX_PARTICIPANTS} participants per group, got ${participantList.length}`, { count: participantList.length, max: MAX_PARTICIPANTS });
-        }
+        // group silently missing members. It is refused above, before
+        // the snapshot (HB-982 addendum 9).
         const result = await this.groupServerQuery('set', [
             {
                 tag: 'create',
@@ -904,7 +955,7 @@ export class GroupsService {
             // HB-851 addendum 3: whitespace-only is not a jid.
             // HB-1018 add. 14: whitespace anywhere in an identifier
             // names nobody either — it departed verbatim.
-            if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
+            if (!isCleanIdentifier(participant)) {
                 throw new KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {});
             }
         }
@@ -959,7 +1010,7 @@ export class GroupsService {
                 // Bare answers count only on participant domains,
                 // and the first outcome per jid wins.
                 const seenOutcomeJids = new Set();
-                for (const entry of childrenNamed(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
+                for (const entry of childrenNamed(node, 'participant', MAX_PARTICIPANTS)) {
                     const entryJid = attrOf(entry, 'jid');
                     if (!entryJid || seenOutcomeJids.has(entryJid)) {
                         continue;
@@ -1050,7 +1101,7 @@ export class GroupsService {
     assertInviteCode(code) {
         // HB-851 addendum 3: a whitespace-only code names no invite.
         // HB-1018 add. 14: whitespace anywhere in the code neither.
-        if (typeof code !== 'string' || code.length === 0 || /\s/.test(code)) {
+        if (!isCleanIdentifier(code)) {
             throw new KernelError('service/invalid-request', 'an invite code must be a non-empty string', {});
         }
     }
@@ -1331,12 +1382,19 @@ export class GroupsService {
         // copy of an id wins everywhere; later duplicates are
         // skipped before they can touch any of the three.
         const seenIds = new Set();
-        for (const groupNode of childrenNamed(groupsNode, 'group').slice(0, MAX_PARTICIPATING_GROUPS)) {
+        // HB-982 addendum 10: one total participant budget for the
+        // whole bulk pass (return + cache copy + emit copy).
+        let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        for (const groupNode of childrenNamed(groupsNode, 'group', MAX_PARTICIPATING_GROUPS)) {
             try {
-                const meta = parseGroupNode(groupNode);
-                if (seenIds.has(meta.id)) {
+                // A duplicate id is skipped before parsing, so it
+                // cannot spend the shared budget either.
+                const rawId = attrOf(groupNode, 'id');
+                if (!rawId || seenIds.has(normalizeGroupId(rawId, 'groups/invalid-response'))) {
                     continue;
                 }
+                const meta = parseGroupNode(groupNode, participantBudget);
+                participantBudget -= meta.participants.length;
                 seenIds.add(meta.id);
                 data[meta.id] = meta;
                 // HB-795: this bulk result is newer than a single

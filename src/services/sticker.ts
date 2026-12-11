@@ -44,6 +44,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** Cap on the raw sticker bytes the helper accepts, matching the recorded sound-sticker sticker cap. */
 export const STICKER_MAX_BYTES = 5 * 1024 * 1024
 
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// /\s/ guard alone let them ride verbatim into locators and JIDs.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+// HB-982 addendum 11: mentions take the encoder's 256 bound,
+// checked before any copy of the caller's array is made.
+const MAX_MENTIONS = 256
+
 // ---- WebP probe ------------------------------------------------------------------------
 
 /** The metadata the helper reads out of a sticker WebP's own bytes. */
@@ -151,12 +158,16 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 
 	const record = input as Record<string, unknown>
 	const resolved: ResolvedBuildStickerOptions = {}
-	if (record['pack'] !== undefined) {
-		if (!isRecord(record['pack'])) {
+	// HB-1004 addendum 68: pin pack exactly once — validating one
+	// read and assigning a later one let a getter answer a record
+	// at the gate and anything else at the assignment.
+	const pack = record['pack']
+	if (pack !== undefined) {
+		if (!isRecord(pack)) {
 			return invalid('sticker.pack must be a sticker EXIF metadata object')
 		}
 
-		resolved.pack = record['pack'] as StickerExifData
+		resolved.pack = pack as StickerExifData
 	}
 
 	const isAvatar = record['isAvatar']
@@ -179,12 +190,24 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 
 	const mentions = record['mentions']
 	if (mentions !== undefined) {
+		// HB-982 addendum 11: the 256 cap is checked on the
+		// pinned length before any element is read — spreading
+		// first materialised a caller-sized array whole.
+		const mentionCount = Array.isArray(mentions) ? mentions.length : -1
+		if (mentionCount < 0 || mentionCount > MAX_MENTIONS) {
+			return invalid('sticker.mentions must be an array of JID strings')
+		}
+
 		// HB-1004 addendum 31: snapshot the elements before
 		// validating — validating the caller's array and then
 		// spreading it let a getter element answer a JID at
 		// validation and a non-string at the spread.
-		const snapshot: unknown[] = Array.isArray(mentions) ? [...mentions] : []
-		if (!Array.isArray(mentions) || snapshot.some((jid) => typeof jid !== 'string')) {
+		const snapshot: unknown[] = []
+		for (let index = 0; index < mentionCount; index += 1) {
+			snapshot.push((mentions as unknown[])[index])
+		}
+
+		if (snapshot.some((jid) => typeof jid !== 'string')) {
 			return invalid('sticker.mentions must be an array of JID strings')
 		}
 
@@ -213,7 +236,8 @@ const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
 	const mediaKeyTimestamp = record['mediaKeyTimestamp']
 	// HB-1018 addendum 15: whitespace anywhere in the locator
 	// is refused, not carried verbatim into the content.
-	if (typeof url !== 'string' || url.trim().length === 0 || /\s/.test(url)) {
+	// Addendum 25: the same for C0/DEL controls.
+	if (typeof url !== 'string' || url.length === 0 || CONTROL_OR_SPACE.test(url)) {
 		return invalid('the sticker upload port must answer a descriptor with a non-empty url')
 	}
 
@@ -349,11 +373,16 @@ export const sendSticker = async (
 	upload: StickerBytesUploadPort,
 	optionsInput?: BuildStickerOptions
 ): Promise<BuiltSticker> => {
-	if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+	// HB-1004 addendum 61: pin sender.send exactly once —
+	// validating it and re-reading it for the call let a getter
+	// flip to an unvalidated function (or throw raw) after the
+	// upload had already landed.
+	const send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined
+	if (typeof send !== 'function') {
 		return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method')
 	}
 
-	if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
+	if (typeof jidInput !== 'string' || jidInput.length === 0 || CONTROL_OR_SPACE.test(jidInput)) {
 		return invalid('sendSticker requires the target chat JID as a non-empty string')
 	}
 
@@ -363,6 +392,6 @@ export const sendSticker = async (
 	const uploadOptions: StickerUploadOptions | undefined =
 		classifyAddress(jidInput as string) === 'newsletter' ? { newsletter: true } : undefined
 	const built = await buildSticker(upload, bytesInput, optionsInput, uploadOptions)
-	await sender.send(jidInput as string, built.content)
+	await send.call(sender, jidInput as string, built.content)
 	return built
 }

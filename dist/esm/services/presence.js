@@ -6,6 +6,7 @@
 // require a target chat and carry the sender as `from`. 'recording' is
 // a composing chatstate with media="audio".
 import { KernelError } from '../kernel/errors.js';
+import { isCleanIdentifier } from './iq.js';
 /**
  * HB-1018 addendum 13: a whitespace-only identifier names nobody,
  * yet the length-only/truthy guards below let ' ' depart as a
@@ -13,7 +14,9 @@ import { KernelError } from '../kernel/errors.js';
  * Identifiers refuse whitespace anywhere (the chats/newsletter
  * shape), inbound and outbound alike.
  */
-const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate).
+const isNonBlankId = isCleanIdentifier;
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerId = (node) => {
     const from = node.attrs?.from;

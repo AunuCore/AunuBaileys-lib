@@ -27,6 +27,8 @@
 // opposite-direction pair when the direction is uncertain.
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
+/** Own identities accepted per enumeration (HB-982 addendum 13). */
+const MAX_OWN_JIDS = 64;
 /** Same user = same user part on the same server, device suffix ignored. */
 const isSameUser = (a, b) => {
     const parsedA = parseJid(a);
@@ -100,7 +102,23 @@ export const buildPdoResendKeys = (input) => {
     if (targetFromMe !== undefined && targetFromMe !== null && typeof targetFromMe !== 'boolean') {
         throw new KernelError('pdo-resend/invalid-input', 'targetFromMe must be a boolean when present', {});
     }
-    const ownJids = Array.isArray(ownJidsInput) ? [...ownJidsInput] : [];
+    // HB-982 addendum 13: the own-identity list is capped on its
+    // pinned length before any element is read — spreading and
+    // scanning a caller-sized list whole let one enumeration
+    // materialise (and parseJid-scan) without bound. An account
+    // carries a handful of own identities (phone-number, LID,
+    // hosted forms); 64 is generous headroom.
+    const ownCount = Array.isArray(ownJidsInput) ? ownJidsInput.length : 0;
+    if (ownCount > MAX_OWN_JIDS) {
+        throw new KernelError('pdo-resend/invalid-input', `ownJids must hold at most ${MAX_OWN_JIDS} identities`, {});
+    }
+    const ownJidsSnapshot = [];
+    if (Array.isArray(ownJidsInput)) {
+        for (let index = 0; index < ownCount; index += 1) {
+            ownJidsSnapshot.push(ownJidsInput[index]);
+        }
+    }
+    const ownJids = ownJidsSnapshot;
     const remoteJid = (targetRemoteJid ?? undefined);
     const participant = (targetParticipant ?? undefined);
     const fallback = (fallbackParticipant ?? undefined);

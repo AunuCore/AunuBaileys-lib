@@ -17,6 +17,8 @@ const errors_js_1 = require("../kernel/errors.js");
 const groups_js_1 = require("./groups.js");
 const iq_js_1 = require("./iq.js");
 const MAX_PARTICIPANTS = 1024;
+/** HB-982 addendum 10: one total participant budget per bulk pass (mirrors groups). */
+const MAX_TOTAL_PARTICIPANTS = 65_536;
 /** Cap on communities taken from one participating result (invariant A: every collection is bounded). */
 const MAX_COMMUNITIES = 2048;
 /** Cap on membership-approval requests read from one response. */
@@ -41,7 +43,8 @@ const normalizeId = (id, errorCode = 'service/invalid-request') => {
     // resolved, and the wire parser fabricated the same id into
     // metadata. An id with no userpart, no domain, or any
     // whitespace names no community.
-    if (id.length === 0 || /\s/.test(id) || id.startsWith('@') || id.endsWith('@')) {
+    // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and overlong ids neither (shared predicate).
+    if (!(0, iq_js_1.isCleanIdentifier)(id) || id.startsWith('@') || id.endsWith('@')) {
         throw new errors_js_1.KernelError(errorCode, 'a community id must carry a non-empty userpart', {});
     }
     // HB-849 addendum 5: mirror of the group choke point — a
@@ -71,7 +74,7 @@ const assertNonEmptyString = (value, what) => {
  * (subjects) keeps the trim-empty guard; identifiers use this.
  */
 const assertNonBlankId = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+    if (!(0, iq_js_1.isCleanIdentifier)(value)) {
         throw new errors_js_1.KernelError('service/invalid-request', `${what} must be a non-empty string`, {});
     }
     return value;
@@ -88,6 +91,12 @@ const assertParticipants = (participants, what) => {
     if (!Array.isArray(participants) || participants.length === 0) {
         throw new errors_js_1.KernelError('service/invalid-request', `${what} requires at least one participant`, {});
     }
+    // HB-982 addendum 9: cap on length BEFORE the snapshot spread
+    // and per-element validation — a 100k-entry array used to be
+    // copied and validated in full before the cap refused it.
+    if (participants.length > MAX_PARTICIPANTS) {
+        throw new errors_js_1.KernelError('service/invalid-request', `${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${participants.length}`, { count: participants.length, max: MAX_PARTICIPANTS });
+    }
     // HB-1004 add. 30: snapshot the elements once, before
     // validation — callers used to map the live array onto the
     // wire after this check, so an element getter valid here
@@ -96,12 +105,9 @@ const assertParticipants = (participants, what) => {
     for (const participant of participantList) {
         // HB-851 addendum 2: whitespace-only is not a jid.
         // HB-1018 add. 14: whitespace anywhere in an identifier neither.
-        if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
+        if (!(0, iq_js_1.isCleanIdentifier)(participant)) {
             throw new errors_js_1.KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {});
         }
-    }
-    if (participantList.length > MAX_PARTICIPANTS) {
-        throw new errors_js_1.KernelError('service/invalid-request', `${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${participantList.length}`, { count: participantList.length, max: MAX_PARTICIPANTS });
     }
     return participantList;
 };
@@ -113,7 +119,7 @@ const assertParticipants = (participants, what) => {
  * identifiers refuse whitespace anywhere, display text refuses a
  * trim-empty value (the notifications add. 13 shape).
  */
-const nonBlankId = (value) => value !== undefined && !/\s/.test(value) ? value : undefined;
+const nonBlankId = (value) => (0, iq_js_1.isCleanIdentifier)(value) ? value : undefined;
 const nonBlankText = (value) => value !== undefined && value.trim().length > 0 ? value : undefined;
 /**
  * Strict non-negative integer parse for server-supplied values that
@@ -139,7 +145,7 @@ const strictNonNegativeInt = (value) => {
     return Number.isSafeInteger(parsed) ? parsed : undefined;
 };
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-const parseCommunityNode = (community) => {
+const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS) => {
     if (!community) {
         throw new errors_js_1.KernelError('communities/invalid-response', 'community response carried no community node', {});
     }
@@ -148,26 +154,58 @@ const parseCommunityNode = (community) => {
         throw new errors_js_1.KernelError('communities/invalid-response', 'community node carried no id', {});
     }
     const id = normalizeId(rawId, 'communities/invalid-response');
+    // HB-982 addendum 8: single pass (mirrors parseGroupNode) —
+    // bounded participants plus every first-of-tag node, instead of
+    // a full rescan per childOf and a full filter before the slice.
+    // HB-982 addendum 10: participantBudget shares a bulk total.
+    const participantCap = Math.max(0, Math.min(MAX_PARTICIPANTS, Math.trunc(participantBudget) || 0));
+    const firstByTag = new Map();
+    const wantedTags = [
+        'announcement',
+        'locked',
+        'membership_approval_mode',
+        'parent',
+        'default_sub_community',
+        'linked_parent',
+        'member_add_mode',
+        'ephemeral',
+        'description',
+        'addressing_mode'
+    ];
     const participants = [];
-    for (const entry of (0, iq_js_1.childrenNamed)(community, 'participant').slice(0, MAX_PARTICIPANTS)) {
-        const participantId = (0, iq_js_1.participantIdOf)(entry);
-        if (!participantId) {
-            continue;
+    let participantsSeen = 0;
+    for (const { tag, node: entry } of (0, iq_js_1.iterateChildren)(community)) {
+        if (tag !== 'participant') {
+            if (wantedTags.includes(tag) && !firstByTag.has(tag)) {
+                firstByTag.set(tag, entry);
+            }
         }
-        const participant = { id: participantId };
-        const admin = nonBlankId((0, iq_js_1.attrOf)(entry, 'type'));
-        if (admin !== undefined) {
-            participant.admin = admin;
+        else if (participantsSeen < participantCap) {
+            participantsSeen += 1;
+            const participantId = (0, iq_js_1.participantIdOf)(entry);
+            if (participantId) {
+                const participant = { id: participantId };
+                const admin = nonBlankId((0, iq_js_1.attrOf)(entry, 'type'));
+                if (admin !== undefined) {
+                    participant.admin = admin;
+                }
+                const phoneNumber = nonBlankId((0, iq_js_1.attrOf)(entry, 'phone_number'));
+                if (phoneNumber !== undefined) {
+                    participant.phoneNumber = phoneNumber;
+                }
+                const lid = nonBlankId((0, iq_js_1.attrOf)(entry, 'lid'));
+                if (lid !== undefined) {
+                    participant.lid = lid;
+                }
+                participants.push(participant);
+            }
         }
-        const phoneNumber = nonBlankId((0, iq_js_1.attrOf)(entry, 'phone_number'));
-        if (phoneNumber !== undefined) {
-            participant.phoneNumber = phoneNumber;
+        else {
+            participantsSeen += 1;
         }
-        const lid = nonBlankId((0, iq_js_1.attrOf)(entry, 'lid'));
-        if (lid !== undefined) {
-            participant.lid = lid;
+        if (participantsSeen >= participantCap && firstByTag.size >= wantedTags.length) {
+            break;
         }
-        participants.push(participant);
     }
     // A size attribute that does not parse strictly is not a size
     // the server stated; fall back to the participant count, the
@@ -182,21 +220,19 @@ const parseCommunityNode = (community) => {
         subject: nonBlankText((0, iq_js_1.attrOf)(community, 'subject')) ?? '',
         size,
         participants,
-        announce: (0, iq_js_1.childOf)(community, 'announcement') !== undefined,
-        restrict: (0, iq_js_1.childOf)(community, 'locked') !== undefined,
-        joinApprovalMode: (0, iq_js_1.childOf)(community, 'membership_approval_mode') !== undefined,
+        announce: firstByTag.has('announcement'),
+        restrict: firstByTag.has('locked'),
+        joinApprovalMode: firstByTag.has('membership_approval_mode'),
         // A community node is marked by its <parent> child; a node
         // that instead names a default sub-community or a linked
         // parent is the same kind of node seen from the other side.
-        isCommunity: (0, iq_js_1.childOf)(community, 'parent') !== undefined ||
-            (0, iq_js_1.childOf)(community, 'default_sub_community') !== undefined ||
-            (0, iq_js_1.childOf)(community, 'linked_parent') !== undefined
+        isCommunity: firstByTag.has('parent') || firstByTag.has('default_sub_community') || firstByTag.has('linked_parent')
     };
     // Only the two recorded member_add_mode texts state a mode; an
     // absent child keeps the restrictive 'admin' default, and a
     // present-but-unrecorded text leaves the field unstated instead
     // of inventing one (mirrors the group parser).
-    const memberAddText = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(community, 'member_add_mode'));
+    const memberAddText = (0, iq_js_1.textOf)(firstByTag.get('member_add_mode'));
     if (memberAddText === undefined || memberAddText === 'admin_add') {
         metadata.memberAddMode = 'admin';
     }
@@ -214,7 +250,7 @@ const parseCommunityNode = (community) => {
             metadata.creation = parsed;
         }
     }
-    const ephemeral = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(community, 'ephemeral'), 'expiration');
+    const ephemeral = (0, iq_js_1.attrOf)(firstByTag.get('ephemeral'), 'expiration');
     if (ephemeral !== undefined) {
         const parsed = strictNonNegativeInt(ephemeral);
         // HB-912 add. 3: above the 90-day server maximum is not a
@@ -223,7 +259,7 @@ const parseCommunityNode = (community) => {
             metadata.ephemeralDuration = parsed;
         }
     }
-    const descNode = (0, iq_js_1.childOf)(community, 'description');
+    const descNode = firstByTag.get('description');
     if (descNode) {
         const description = nonBlankText((0, iq_js_1.textOf)((0, iq_js_1.childOf)(descNode, 'body')));
         if (description !== undefined) {
@@ -234,11 +270,11 @@ const parseCommunityNode = (community) => {
             metadata.descriptionId = descriptionId;
         }
     }
-    const linkedParent = nonBlankId((0, iq_js_1.attrOf)((0, iq_js_1.childOf)(community, 'linked_parent'), 'jid'));
+    const linkedParent = nonBlankId((0, iq_js_1.attrOf)(firstByTag.get('linked_parent'), 'jid'));
     if (linkedParent !== undefined) {
         metadata.linkedParent = linkedParent;
     }
-    const addressingMode = nonBlankId((0, iq_js_1.textOf)((0, iq_js_1.childOf)(community, 'addressing_mode')));
+    const addressingMode = nonBlankId((0, iq_js_1.textOf)(firstByTag.get('addressing_mode')));
     if (addressingMode !== undefined) {
         metadata.addressingMode = addressingMode;
     }
@@ -279,7 +315,7 @@ const parseParticipantOutcomes = (node, operation, participantList) => {
     // and the first outcome per jid wins over conflicting
     // duplicates (mirrors the group filter).
     const seenOutcomeJids = new Set();
-    for (const entry of (0, iq_js_1.childrenNamed)(node, 'participant').slice(0, MAX_PARTICIPANTS)) {
+    for (const entry of (0, iq_js_1.childrenNamed)(node, 'participant', MAX_PARTICIPANTS)) {
         const jid = (0, iq_js_1.participantIdOf)(entry);
         if (!jid || seenOutcomeJids.has(jid)) {
             continue;
@@ -537,7 +573,7 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('communities/invalid-response', 'linked groups response carried no sub_groups node', {});
         }
         const linkedGroups = [];
-        for (const groupNode of (0, iq_js_1.childrenNamed)(subGroupsNode, 'group').slice(0, MAX_COMMUNITIES)) {
+        for (const groupNode of (0, iq_js_1.childrenNamed)(subGroupsNode, 'group', MAX_COMMUNITIES)) {
             const rawId = (0, iq_js_1.attrOf)(groupNode, 'id');
             if (!rawId) {
                 continue;
@@ -609,8 +645,7 @@ class CommunitiesService {
         // The request entries are plain attribute records on the
         // wire; copy only string attributes into a fresh record so
         // the caller never receives the response node's own map.
-        return (0, iq_js_1.childrenNamed)(node, 'membership_approval_request')
-            .slice(0, MAX_APPROVAL_REQUESTS)
+        return (0, iq_js_1.childrenNamed)(node, 'membership_approval_request', MAX_APPROVAL_REQUESTS)
             .map((entry) => {
             const record = {};
             for (const [name, value] of Object.entries(entry.attrs ?? {})) {
@@ -946,9 +981,12 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('communities/invalid-response', 'participating response carried no communities node', {});
         }
         const data = {};
-        for (const communityNode of (0, iq_js_1.childrenNamed)(communitiesNode, 'community').slice(0, MAX_COMMUNITIES)) {
+        // HB-982 addendum 10: one total participant budget for the bulk pass.
+        let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        for (const communityNode of (0, iq_js_1.childrenNamed)(communitiesNode, 'community', MAX_COMMUNITIES)) {
             try {
-                const metadata = (0, exports.parseCommunityNode)(communityNode);
+                const metadata = (0, exports.parseCommunityNode)(communityNode, participantBudget);
+                participantBudget -= metadata.participants.length;
                 data[metadata.id] = metadata;
             }
             catch {

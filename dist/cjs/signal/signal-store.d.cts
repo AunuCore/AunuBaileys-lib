@@ -1,3 +1,5 @@
+/** The view's real byte length, immune to own-property shadowing. */
+export declare const intrinsicByteLength: (bytes: Uint8Array) => number;
 import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js';
 export interface StoredIdentityKeyPair {
     publicKey: Uint8Array;
@@ -144,4 +146,21 @@ export interface SignalStore {
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
 }
+/**
+ * Save-boundary consistency guard for sender-key states (HB-625
+ * addendum 12), shared by both bundled SignalStore implementations.
+ * Shape guards alone let a host save a state the provider then
+ * refuses on every load (`signal/corrupt-sender-key-state`): a
+ * skipped entry at or ahead of the chain iteration (a replay hole),
+ * a distribution snapshot that is garbage, belongs to another
+ * chain, leads this state, or is not its ancestor within one
+ * chain-jump budget, and a signing private key that is not the
+ * pair of the signing public key. This mirrors the provider's load
+ * guard exactly, so a state accepted here is a state a load will
+ * accept. Callers shape-validate first (exact lengths, ranges,
+ * duplicate skipped iterations, the distribution size cap); this
+ * guard assumes those shapes and reports through the caller's own
+ * structured error via `fail`.
+ */
+export declare const assertSenderKeyStateConsistent: (state: SenderKeyState, fail: (reason: string) => never) => void;
 //# sourceMappingURL=signal-store.d.ts.map

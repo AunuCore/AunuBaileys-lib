@@ -56,6 +56,20 @@ const copyFixtureSource = async (overrides = {}) => {
 
 const reportEntry = (result, component) => result.report.find((entry) => entry.component === component)
 
+// HB-625 add. 12: the golden fixture's sender-key signing pair is
+// synthetic (public/private are unrelated fills), and the save
+// boundary now refuses an inconsistent state, which would refuse
+// the whole migration. The converter keeps the entry (it must not
+// drop it silently); tests applying a fixture result swap in a
+// genuine signing pair so the migration under test is consistent.
+const makeSenderKeysConsistent = async (result) => {
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	for (const entry of result.senderKeys) {
+		entry.state.signingPublicKey = signing.publicKey
+		entry.state.signingPrivateKey = signing.privateKey
+	}
+}
+
 const bundleFor = async (provider, preKeyStart = 1) => {
 	const identity = await provider.identityKeyPair()
 	const registrationId = await provider.registrationId()
@@ -112,6 +126,7 @@ test('HB-560: device-1 sessions and group sender keys convert to the name.1 form
 		[`peer:${GROUP}:628222.1`]
 	)
 
+	await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 	const signalStore = new InMemorySignalStore()
 	await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore })
 	assert.ok(await signalStore.loadSession('628333.1'), 'session stored under the provider key')
@@ -142,6 +157,7 @@ test('HB-560 round-trip: a migrated 1:1 session continues through the provider a
 	const dir = await copyFixtureSource({ 'session-628333@s_whatsapp_net.json': serialized })
 	try {
 		const result = await convertLegacyAuthState(dir)
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const storeA2 = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: storeA2 })
 		const a2 = new EngineSignalProvider(storeA2)
@@ -204,6 +220,7 @@ test('HB-566: a _reverse lid-mapping file is skipped explicitly and never linked
 		assert.ok(entry, 'the skipped bookkeeping file is reported, not silently dropped')
 		assert.notEqual(entry.status, 'moved', 'the bookkeeping file is not reported as a moved mapping')
 
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const identityMap = new IdentityMap()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: new InMemorySignalStore(), identityMap })
 		assert.equal(summary.lidMappings, 1)
@@ -219,6 +236,7 @@ test('HB-566: a _reverse file with full-JID content does not make applyMigration
 	const dir = await copyFixtureSource({ 'lid-mapping-99887766554433_reverse.json': JSON.stringify('628111@s.whatsapp.net') })
 	try {
 		const result = await convertLegacyAuthState(dir)
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const identityMap = new IdentityMap()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: new InMemorySignalStore(), identityMap })
 		assert.equal(summary.lidMappings, 1)

@@ -114,8 +114,15 @@ const stanzaByteSize = (node) => {
         }
         size += currentNode.tag.length;
         if (currentNode.attrs !== undefined && typeof currentNode.attrs === 'object') {
-            for (const [key, value] of Object.entries(currentNode.attrs)) {
-                size += key.length + (typeof value === 'string' ? value.length : 0);
+            // HB-982 addendum 13: charge per attribute and stop
+            // at the budget instead of materialising every entry
+            // of a hostile attrs object first.
+            for (const key of Object.keys(currentNode.attrs)) {
+                const value = currentNode.attrs[key];
+                size += key.length + (typeof value === 'string' ? value.length : 0) + 32;
+                if (size > MAX_RECEIVE_QUEUE_BYTES) {
+                    return size;
+                }
             }
         }
         const content = currentNode.content;
@@ -126,7 +133,15 @@ const stanzaByteSize = (node) => {
             size += content.length;
         }
         else if (Array.isArray(content)) {
+            // HB-982 addendum 13: charge a per-child overhead and
+            // check the budget DURING the push — 100,000 children
+            // used to be read and stacked in full before the
+            // budget check below ever ran.
             for (const child of content) {
+                size += 128;
+                if (size > MAX_RECEIVE_QUEUE_BYTES) {
+                    return size;
+                }
                 stack.push(child);
             }
         }
@@ -363,6 +378,23 @@ const LOCK_ABANDON_MULTIPLE = 10;
 const MAX_DISTRIBUTION_ATTEMPTS = 3;
 /** Delivery records are an optimisation (re-sending a distribution is always safe), so the map is capped and evicts oldest-first. */
 const MAX_DISTRIBUTION_GROUPS = 1_000;
+/**
+ * Per-group cap on remembered distribution holders (HB-982
+ * addendum 14): the group map was capped but each group's
+ * member set grew across sends without bound. The record is
+ * an optimisation — evicting the oldest holder only costs a
+ * re-distribution, which is always safe.
+ */
+const MAX_DISTRIBUTION_MEMBERS = 1_024;
+const pruneDistributionMembers = (members) => {
+    while (members.size > MAX_DISTRIBUTION_MEMBERS) {
+        const oldest = members.values().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        members.delete(oldest);
+    }
+};
 /**
  * Cap on a caller-supplied group member list (HB-970): every
  * member costs one sequential 1:1 encryption plus one
@@ -639,9 +671,27 @@ const uintBytesBE = (value, bytes) => {
     }
     return out;
 };
+/**
+ * The true byte length of a Uint8Array (HB-1004 addendum 70):
+ * an own `byteLength` data property shadows the prototype
+ * accessor, so length checks that trust `value.byteLength`
+ * validate the claim while iteration/copying uses the real
+ * length. Read through the typed-array prototype getter.
+ */
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
+const actualByteLength = (value) => {
+    try {
+        return typedArrayByteLength !== undefined
+            ? typedArrayByteLength.call(value)
+            : new Uint8Array(value).byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
 /** Read a big-endian byte array back into a number; undefined when it is not a byte array of 1..6 bytes. */
 const uintFromBytesBE = (value) => {
-    if (!(value instanceof Uint8Array) || value.byteLength === 0 || value.byteLength > 6) {
+    if (!(value instanceof Uint8Array) || actualByteLength(value) === 0 || actualByteLength(value) > 6) {
         return undefined;
     }
     let result = 0;
@@ -660,10 +710,10 @@ const rawKeyBytes = (value) => {
     if (!(value instanceof Uint8Array)) {
         return undefined;
     }
-    if (value.byteLength === 32) {
+    if (actualByteLength(value) === 32) {
         return new Uint8Array(value);
     }
-    if (value.byteLength === 33 && value[0] === 5) {
+    if (actualByteLength(value) === 33 && value[0] === 5) {
         return new Uint8Array(value.subarray(1));
     }
     return undefined;
@@ -677,10 +727,10 @@ const prefixedKeyBytes = (value) => {
     if (!(value instanceof Uint8Array)) {
         return undefined;
     }
-    if (value.byteLength === 33 && value[0] === 5) {
+    if (actualByteLength(value) === 33 && value[0] === 5) {
         return new Uint8Array(value);
     }
-    if (value.byteLength === 32) {
+    if (actualByteLength(value) === 32) {
         const out = new Uint8Array(33);
         out[0] = 5;
         out.set(value, 1);
@@ -690,12 +740,49 @@ const prefixedKeyBytes = (value) => {
 };
 /** A key id that fits the retry-receipt 3-byte id form. Zero is not a key id (HB-614 addendum 13): the signal engine rejects signed/one-time pre-key id 0, so a parser that accepts it builds a bundle the engine will refuse — after the bundle has already suppressed the stale-registration reset and burned counted injection budget. Parser and engine ranges must agree. */
 const isKeyId = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0xff_ff_ff;
-/** The node children of a stanza node, shape-guarded: malformed (null / non-object) entries are dropped, never dereferenced. */
-const nodeChildrenOf = (node) => {
+/**
+ * Bounded node children (HB-982 addendum 13): stop reading the
+ * content array once `cap` object children are collected —
+ * filtering a 100,000-entry content array in full before a
+ * slice(0, cap) read every element getter for nothing.
+ */
+const nodeChildrenBounded = (node, cap) => {
     if (!Array.isArray(node.content)) {
         return [];
     }
-    return node.content.filter((child) => child !== null && typeof child === 'object');
+    const children = [];
+    for (const child of node.content) {
+        if (child !== null && typeof child === 'object') {
+            children.push(child);
+            if (children.length >= cap) {
+                break;
+            }
+        }
+    }
+    return children;
+};
+/**
+ * One stanza attribute, read exactly once and pinned
+ * (HB-1004 addendum 63): the typeof-check-then-read pattern
+ * read a getter-backed attribute two or three times, so a
+ * flip between reads (peer JID, then 42) threw a raw
+ * TypeError out of the receive/retry gates and the stanza
+ * vanished with no event. A throwing or non-string attribute
+ * is simply absent.
+ */
+const attrString = (node, name) => {
+    try {
+        const value = node.attrs?.[name];
+        return typeof value === 'string' ? value : undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+/** attrString plus the identifier predicate: blank or whitespace/control-bearing is absent (HB-1018 addenda 21/27). */
+const cleanAttrString = (node, name) => {
+    const value = attrString(node, name);
+    return value !== undefined && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
 };
 /**
  * Shape validation for a caller-supplied group member list
@@ -760,24 +847,25 @@ const assertValidGroupMembers = (members) => {
             groupMembersType: typeof members
         });
     }
+    let memberCount = 0;
     for (const member of members) {
+        // HB-970 addendum 1: the cap is checked DURING the
+        // iteration — validating all 100,000 elements first and
+        // only then refusing read every getter for nothing.
+        memberCount++;
+        if (memberCount > MAX_GROUP_MEMBERS) {
+            throw new errors_js_1.KernelError('messages/invalid-input', `send option groupMembers must contain at most ${MAX_GROUP_MEMBERS} members`, {
+                memberCount
+            });
+        }
         // HB-1018 addendum 1: a whitespace-bearing member is no
         // address either — the length-only guard distributed the
         // sender key to a ghost peer named ' '.
-        if (typeof member !== 'string' || member.length === 0 || /\s/.test(member)) {
+        if (typeof member !== 'string' || member.length === 0 || /[\s\u0000-\u001f\u007f]/.test(member)) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send option groupMembers must contain only non-empty string JIDs', {
                 memberType: typeof member
             });
         }
-    }
-    // The list length is capped (HB-970): distribution is one
-    // sequential encryption + stanza per member under the chat
-    // lock, so an oversized list is refused here, before the lock,
-    // like every other caller-input shape error above.
-    if (members.length > MAX_GROUP_MEMBERS) {
-        throw new errors_js_1.KernelError('messages/invalid-input', `send option groupMembers must contain at most ${MAX_GROUP_MEMBERS} members`, {
-            memberCount: members.length
-        });
     }
 };
 /** Content kinds whose slot carries a media descriptor (mirrors the media scope recorded in content.ts). */
@@ -959,6 +1047,20 @@ const stanzaTypeFor = (kind) => {
             return 'text';
     }
 };
+/**
+ * Attach settlement handlers to a host thenable and isolate
+ * whatever its then() returns (HB-676 addendum 40): a foreign
+ * then() may return a rejected promise, which Promise.resolve
+ * assimilation alone discards as an unhandled rejection.
+ */
+const settleThenable = (result, onFulfilled, onRejected) => {
+    const returned = result.then(onFulfilled, onRejected);
+    if (returned !== null &&
+        (typeof returned === 'object' || typeof returned === 'function') &&
+        typeof returned.then === 'function') {
+        void Promise.resolve(returned).then(undefined, () => { });
+    }
+};
 class MessagesService {
     name = 'messages';
     /**
@@ -1010,6 +1112,15 @@ class MessagesService {
         }
     });
     deadLetterList = [];
+    /**
+     * Per-stanza pinned attributes (HB-1004 addendum 63): the
+     * enqueue gate and the handler each read attrs.from, so a
+     * getter flipping between the two reads still split the
+     * decision. Each attribute of one stanza object is read
+     * exactly once for the whole pipeline; the WeakMap entry
+     * dies with the stanza.
+     */
+    pinnedNodeAttrs = new WeakMap();
     locks = new Map();
     /**
      * Per-sender receive queues (HB-540): stanzas from one sender are
@@ -1529,10 +1640,25 @@ class MessagesService {
      * claim this service may act on; anything else is the same
      * "no credentials known" result an unreadable creds() gives.
      */
+    pinnedAttr(node, name) {
+        let pinned = this.pinnedNodeAttrs.get(node);
+        if (pinned === undefined) {
+            pinned = new Map();
+            this.pinnedNodeAttrs.set(node, pinned);
+        }
+        if (!pinned.has(name)) {
+            pinned.set(name, attrString(node, name));
+        }
+        return pinned.get(name);
+    }
+    pinnedCleanAttr(node, name) {
+        const value = this.pinnedAttr(node, name);
+        return value !== undefined && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+    }
     selfJidOf() {
         try {
             const id = this.portCreds()?.me?.id;
-            return typeof id === 'string' && id.length > 0 && !/\s/.test(id) ? id : undefined;
+            return typeof id === 'string' && id.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(id) ? id : undefined;
         }
         catch {
             return undefined;
@@ -1550,7 +1676,7 @@ class MessagesService {
      * callers fall back to the JID they already hold.
      */
     identityFormOf(value) {
-        return typeof value === 'string' && value.length > 0 && !/\s/.test(value) ? value : undefined;
+        return typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
     }
     deadLetters() {
         // Copies, not the live entries (HB-1004 addendum 3): a
@@ -1578,8 +1704,7 @@ class MessagesService {
             if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
                 const then = result.then;
                 if (typeof then === 'function') {
-                    ;
-                    result.then(undefined, () => { });
+                    settleThenable(result, undefined, () => { });
                 }
             }
         }
@@ -1640,7 +1765,7 @@ class MessagesService {
                 // bound (HB-885) — they are handled as they arrive. The
                 // handler's own disposed check (HB-698 addendum 8)
                 // still applies to them.
-                if (node.attrs?.['type'] !== 'retry') {
+                if (this.pinnedAttr(node, 'type') !== 'retry') {
                     this.handleRetryReceipt(node).catch(() => {
                         // Nothing may escape as an orphaned rejection.
                     });
@@ -1732,7 +1857,7 @@ class MessagesService {
         // is no address — the length-only guard framed, encrypted
         // for and committed a ghost peer (' @s.whatsapp.net', ' '),
         // the send-side mirror of the receive-path rejection.
-        if (typeof chatJid !== 'string' || chatJid.length === 0 || /\s/.test(chatJid)) {
+        if (typeof chatJid !== 'string' || chatJid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatJid)) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send requires a non-empty chat JID');
         }
         // Snapshot the caller's opts and content exactly once, at
@@ -1778,16 +1903,48 @@ class MessagesService {
         }
         const groupMembers = rawOpts['groupMembers'];
         if (groupMembers !== undefined) {
-            snapshotOpts.groupMembers = Array.isArray(groupMembers)
-                ? [...groupMembers]
-                : groupMembers;
+            // HB-970 addendum 1: bounded snapshot (cap+1) — the full
+            // spread materialised a 100,000-element list before the
+            // cap check in assertValidGroupMembers could refuse it.
+            if (Array.isArray(groupMembers)) {
+                const bounded = [];
+                for (const member of groupMembers) {
+                    bounded.push(member);
+                    if (bounded.length > MAX_GROUP_MEMBERS) {
+                        break;
+                    }
+                }
+                snapshotOpts.groupMembers = bounded;
+            }
+            else {
+                snapshotOpts.groupMembers = groupMembers;
+            }
         }
         const groupPeerBundles = rawOpts['groupPeerBundles'];
         if (groupPeerBundles !== undefined) {
             snapshotOpts.groupPeerBundles = (0, content_js_1.snapshotPlainValue)(groupPeerBundles);
         }
         opts = snapshotOpts;
-        content = (0, content_js_1.snapshotPlainValue)(content);
+        try {
+            content = (0, content_js_1.snapshotPlainValue)(content);
+        }
+        catch (err) {
+            // HB-960 addendum 1: oversize content is the builder's
+            // deterministic refusal ('session/bad-protobuf-value',
+            // the writer's per-field byte cap) — permanent, no
+            // retry, no dead letter. The snapshot byte bound
+            // (HB-982 addendum 14) now trips first on this path, so
+            // its byte-bound refusal is re-labelled with the
+            // builder's code here to keep the public contract; the
+            // snapshot cap itself, its node-bound verdict, and
+            // every other caller's 'content/invalid-shape' stand.
+            if (err instanceof errors_js_1.KernelError &&
+                err.code === 'content/invalid-shape' &&
+                err.context?.snapshotBound === 'bytes') {
+                throw new errors_js_1.SessionError('bad-protobuf-value', err.message, { snapshotBound: 'bytes' });
+            }
+            throw err;
+        }
         // The content shape is validated up front (HB-809): a
         // malformed content value (not an object, no known shape
         // key, or several shape keys) used to sail through send()
@@ -1850,7 +2007,7 @@ class MessagesService {
         // HB-1018 addendum 1: a whitespace-bearing id is refused
         // the same way — it framed and committed verbatim under a
         // store key no receipt could ever name.
-        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0 || /\s/.test(opts.messageId))) {
+        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(opts.messageId))) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'send option messageId must be a non-empty string when supplied', {
                 messageIdType: typeof opts.messageId
             });
@@ -2325,8 +2482,7 @@ class MessagesService {
             if (result !== null &&
                 (typeof result === 'object' || typeof result === 'function') &&
                 typeof result.then === 'function') {
-                ;
-                result.then(() => onConfirmed?.(), (err) => {
+                settleThenable(result, () => onConfirmed?.(), (err) => {
                     // HB-698 addendum 19: the port promise can
                     // reject after dispose() — a dead service
                     // announces nothing on the shared bus.
@@ -3037,7 +3193,7 @@ class MessagesService {
         }
     }
     async ensureGroupDistributionLocked(groupId, opts, lockGenerations = []) {
-        const members = opts.groupMembers === undefined ? undefined : [...opts.groupMembers];
+        const members = opts.groupMembers === undefined ? undefined : opts.groupMembers.slice(0, MAX_GROUP_MEMBERS + 1);
         if (members !== undefined) {
             // Second line of the HB-762 validation for callers that
             // reach distribution without passing send()'s gate.
@@ -3140,6 +3296,7 @@ class MessagesService {
                     for (const member of delivered) {
                         current.members.add(member);
                     }
+                    pruneDistributionMembers(current.members);
                     return true;
                 }
                 // A different (newer) chain: the current record
@@ -3155,6 +3312,7 @@ class MessagesService {
                     this.distributionDelivered.delete(oldest);
                 }
             }
+            pruneDistributionMembers(delivered);
             this.distributionDelivered.set(groupId, { keyId, members: delivered });
             return true;
         };
@@ -3385,7 +3543,7 @@ class MessagesService {
      * handleIncoming rejects them with a structured event either way.
      */
     receiveKeyOf(node) {
-        const from = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
+        const from = this.pinnedAttr(node, 'from') ?? '';
         if (from.length === 0) {
             return '';
         }
@@ -3398,7 +3556,7 @@ class MessagesService {
         // handleIncoming already reads the sender this way (HB-688).
         const fromKind = (0, identity_js_1.classifyAddress)(from);
         if (fromKind === 'group' || fromKind === 'broadcast') {
-            const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : '';
+            const participant = this.pinnedAttr(node, 'participant') ?? '';
             if (participant.length === 0) {
                 return '';
             }
@@ -3449,8 +3607,8 @@ class MessagesService {
             // drop observably, never silently — the stanza gets no
             // receipt, so the server redelivers it once the queue
             // drains.
-            const dropChatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
-            const dropId = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
+            const dropChatId = this.pinnedAttr(node, 'from') ?? '';
+            const dropId = this.pinnedAttr(node, 'id') ?? '';
             this.bus.emit('messages.receive-queue-overflow', { chatId: dropChatId, id: dropId, code: 'messages/receive-queue-full' });
             return;
         }
@@ -3529,12 +3687,12 @@ class MessagesService {
         // against this, so a dispose+restart landing mid-await is
         // seen even though `disposed` is false again by then.
         const handlerGeneration = this.generation;
-        const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
-        const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
+        const chatId = this.pinnedAttr(node, 'from') ?? '';
+        const id = this.pinnedAttr(node, 'id') ?? '';
         // HB-1018: a whitespace-only from/id is no address at all —
         // length-only guards committed, decrypted and receipted a
         // ghost peer named ' '.
-        if (chatId.trim().length === 0 || id.trim().length === 0 || /\s/.test(chatId) || /\s/.test(id)) {
+        if (chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId) || /[\s\u0000-\u001f\u007f]/.test(id)) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-address' });
             return;
         }
@@ -3557,14 +3715,12 @@ class MessagesService {
             // to a channel (no receipt shape is recorded for channels).
             const plainChild = (Array.isArray(node.content) ? node.content : []).find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array);
             if (plainChild !== undefined) {
-                const sender = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0 && !/\s/.test(node.attrs['participant']) ? node.attrs['participant'] : chatId;
+                const sender = this.pinnedCleanAttr(node, 'participant') ?? chatId;
                 // HB-1018 addendum 10: an internally-whitespaced
                 // server_id ('a b') passed the trim-only check and
                 // committed under a ghost id; fall back to the stanza
                 // id, as for a blank one.
-                const messageId = typeof node.attrs?.['server_id'] === 'string' && node.attrs['server_id'].trim().length > 0 && !/\s/.test(node.attrs['server_id'])
-                    ? node.attrs['server_id']
-                    : id;
+                const messageId = this.pinnedCleanAttr(node, 'server_id') ?? id;
                 const dedupKeys = this.dedupKeysFor(chatId, sender, sender, messageId);
                 if (dedupKeys.some((key) => this.dedupHas(key))) {
                     return;
@@ -3611,7 +3767,8 @@ class MessagesService {
                     this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
                     return;
                 }
-                const tAttr = typeof node.attrs?.['t'] === 'string' ? Number(node.attrs['t']) : Number.NaN;
+                const tRaw = this.pinnedAttr(node, 't');
+                const tAttr = tRaw !== undefined ? Number(tRaw) : Number.NaN;
                 const stored = {
                     id: messageId,
                     chatId,
@@ -3672,9 +3829,9 @@ class MessagesService {
         // never existed, one shared failure counter across ALL
         // posters, and a retry receipt addressed to the broadcast.
         const isBroadcast = chatKind === 'broadcast';
-        const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
+        const participant = this.pinnedAttr(node, 'participant');
         const sender = isGroup || isBroadcast ? (participant ?? '') : chatId;
-        if (sender.trim().length === 0 || /\s/.test(sender)) {
+        if (sender.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(sender)) {
             this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
             return;
         }
@@ -3702,11 +3859,7 @@ class MessagesService {
         // HB-1018 add. 5: a whitespace-bearing recipient passed
         // the length-only check and committed the echo under a
         // ghost chat; fall back to chatId, as for a missing one.
-        const recipientAttr = typeof node.attrs?.['recipient'] === 'string' &&
-            node.attrs['recipient'].trim().length > 0 &&
-            !/\s/.test(node.attrs['recipient'])
-            ? node.attrs['recipient']
-            : undefined;
+        const recipientAttr = this.pinnedCleanAttr(node, 'recipient');
         const commitChatId = fromSelf && !isGroup && !isBroadcast && recipientAttr !== undefined ? recipientAttr : chatId;
         const children = Array.isArray(node.content) ? node.content : [];
         // Wire children are typed as nodes, but a malformed stanza can
@@ -3721,7 +3874,7 @@ class MessagesService {
         // before the enc lookup and decrypted on their own key schedule;
         // the ordinary enc flow below is untouched when one is present.
         const botNode = children.find((child) => isNodeChild(child) && child.tag === 'msmsg') ??
-            children.find((child) => isNodeChild(child) && child.tag === 'enc' && child.attrs?.['type'] === 'msmsg');
+            children.find((child) => isNodeChild(child) && child.tag === 'enc' && attrString(child, 'type') === 'msmsg');
         const encNode = children.find((child) => isNodeChild(child) && child.tag === 'enc' && child !== botNode);
         if (encNode === undefined || !(encNode.content instanceof Uint8Array)) {
             // Bot-only stanza (HB-580): the msmsg payload IS the
@@ -3963,7 +4116,7 @@ class MessagesService {
                 return;
             }
         }
-        const encTypeAttr = typeof encNode.attrs?.['type'] === 'string' ? encNode.attrs['type'] : undefined;
+        const encTypeAttr = attrString(encNode, 'type');
         const encType = encTypeAttr ?? 'msg';
         // A sender-key distribution in the clear: the chain key inside
         // would be visible to anyone routing the stanza, including the
@@ -4242,7 +4395,7 @@ class MessagesService {
         // also not announced: the 'lid-mapping.update' event tells
         // the host a mapping is in effect, and for a refused claim
         // none is.
-        const alternate = typeof node.attrs?.['participant_alt'] === 'string' ? node.attrs['participant_alt'] : undefined;
+        const alternate = this.pinnedAttr(node, 'participant_alt');
         if (alternate !== undefined) {
             try {
                 if ((0, identity_js_1.classifyAddress)(sender) === 'user-pn' && (0, identity_js_1.classifyAddress)(alternate) === 'user-lid') {
@@ -4515,26 +4668,30 @@ class MessagesService {
      * 'messages.receipt-failed', never thrown into the stanza route.
      */
     handleViewOnceUnavailableNotice(node) {
-        if (node.attrs?.['type'] !== 'view_once_unavailable_fanout') {
+        if (this.pinnedAttr(node, 'type') !== 'view_once_unavailable_fanout') {
             return;
         }
-        const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
-        const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
-        if (chatId.trim().length === 0 || id.trim().length === 0 || /\s/.test(chatId) || /\s/.test(id)) {
+        const chatId = this.pinnedAttr(node, 'from') ?? '';
+        const id = this.pinnedAttr(node, 'id') ?? '';
+        if (chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId) || /[\s\u0000-\u001f\u007f]/.test(id)) {
             return;
         }
-        const participant = typeof node.attrs?.['participant'] === 'string' ? node.attrs['participant'] : undefined;
+        const participant = this.pinnedAttr(node, 'participant');
         const key = { chatId, id };
-        if (participant !== undefined && participant.trim().length > 0 && !/\s/.test(participant)) {
+        if (participant !== undefined && participant.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(participant)) {
             key.participant = participant;
         }
         const payload = { key };
-        const rawTimestamp = typeof node.attrs?.['t'] === 'string' ? Number(node.attrs['t']) : Number.NaN;
+        const tRaw = this.pinnedAttr(node, 't');
+        const rawTimestamp = tRaw !== undefined ? Number(tRaw) : Number.NaN;
         if (Number.isFinite(rawTimestamp) && rawTimestamp > 0 && rawTimestamp <= MAX_WIRE_TIMESTAMP_SECONDS) {
             payload.timestamp = Math.trunc(rawTimestamp);
         }
-        const pushName = typeof node.attrs?.['pushName'] === 'string' ? node.attrs['pushName'] : undefined;
-        if (pushName !== undefined && pushName.length > 0) {
+        const pushName = this.pinnedAttr(node, 'pushName');
+        // HB-1018 addendum 27: pushName rode uncapped; a display
+        // name past the cap, or carrying control characters, is
+        // dropped like the username fields.
+        if (pushName !== undefined && pushName.length > 0 && pushName.length <= 256 && !/[\u0000-\u001f\u007f]/.test(pushName)) {
             payload.pushName = pushName;
         }
         this.bus.emit('messages.view-once-unavailable', payload);
@@ -4656,9 +4813,42 @@ class MessagesService {
      * that read as "already committed". A settled value that is
      * not a record object is no record.
      */
+    /**
+     * A store record is only the record that was asked for
+     * (HB-1007 addendum 4): a host store answering with another
+     * row's record — different id, or a chat that is no form of
+     * the requested chat — used to resend that record's content
+     * to the retry requester, swallow a stanza as already
+     * committed, and name another author in a read receipt.
+     * A wrong-row answer is no record.
+     */
+    validatedStoredRecord(stored, chatId, id) {
+        if (stored === null || typeof stored !== 'object') {
+            return undefined;
+        }
+        try {
+            const record = stored;
+            const recordId = record['id'];
+            const recordChatId = record['chatId'];
+            if (recordId !== id || typeof recordChatId !== 'string') {
+                return undefined;
+            }
+            const forms = this.addressFormsOf(chatId);
+            const recordBare = deviceStrippedJid(recordChatId);
+            if (recordChatId !== chatId &&
+                !forms.has(recordChatId) &&
+                (recordBare === undefined || !forms.has(recordBare))) {
+                return undefined;
+            }
+            return stored;
+        }
+        catch {
+            return undefined;
+        }
+    }
     async storeGet(chatId, id) {
         const stored = await this.storeGetFn(chatId, id);
-        return stored !== null && typeof stored === 'object' ? stored : undefined;
+        return this.validatedStoredRecord(stored, chatId, id);
     }
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
     async storeGetInbound(chatId, id) {
@@ -4666,7 +4856,7 @@ class MessagesService {
             return this.storeGet(chatId, id);
         }
         const stored = await this.storeGetInboundFn(chatId, id);
-        return stored !== null && typeof stored === 'object' ? stored : undefined;
+        return this.validatedStoredRecord(stored, chatId, id);
     }
     /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
     async storeUpsert(chatId, message) {
@@ -4707,12 +4897,12 @@ class MessagesService {
      */
     stanzaUsernames(node, isGroupOrBroadcast, fromSelf) {
         const clean = (name) => {
-            const value = node.attrs?.[name];
-            if (typeof value !== 'string') {
+            const value = this.pinnedAttr(node, name);
+            if (value === undefined) {
                 return undefined;
             }
             const trimmed = value.trim();
-            return trimmed.length > 0 && trimmed.length <= 64 && !/\s/.test(trimmed) ? trimmed : undefined;
+            return trimmed.length > 0 && trimmed.length <= 64 && !/[\s\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : undefined;
         };
         if (isGroupOrBroadcast) {
             const participantUsername = clean('participant_username');
@@ -4805,7 +4995,11 @@ class MessagesService {
         const wrapped = record['secretEncryptedMessage'];
         const node = typeof wrapped === 'object' && wrapped !== null ? wrapped : record;
         const keyRecord = node['targetMessageKey'];
-        const originalMsgId = typeof keyRecord === 'object' && keyRecord !== null ? keyRecord['id'] : undefined;
+        const keyFields = typeof keyRecord === 'object' && keyRecord !== null ? keyRecord : {};
+        const originalMsgId = keyFields['id'];
+        const targetChat = keyFields['chat'];
+        const targetParticipant = keyFields['participant'];
+        const targetFromMe = keyFields['fromMe'];
         // A store whose get() throws must not break the receive path
         // here either (HB-703 sister site): the message itself is
         // already committed and receipted — only the edit surface is
@@ -4816,7 +5010,7 @@ class MessagesService {
             // is no id — it used to reach the store lookup verbatim
             // (storeGet(' ')); treat it as an unknown original.
             original =
-                typeof originalMsgId === 'string' && originalMsgId.trim().length > 0 && !/\s/.test(originalMsgId)
+                typeof originalMsgId === 'string' && originalMsgId.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(originalMsgId)
                     ? await this.storeGet(stored.chatId, originalMsgId)
                     : undefined;
         }
@@ -4830,16 +5024,45 @@ class MessagesService {
         if (this.disposed) {
             return;
         }
+        // HB-1034: only the original author may edit. The edit
+        // key derives from (originalMsgId, sender, editor) plus
+        // the message secret every recipient holds, so any group
+        // member could forge a cryptographically valid edit of
+        // someone else's message — and a peer could "edit" our
+        // own. The editor must be the original record's author
+        // (any linked form), the original must exist under the
+        // named id, and the target key's chat/participant/fromMe
+        // must agree with that record when present.
+        const authorMatches = original !== undefined &&
+            original.id === originalMsgId &&
+            this.storedSenderMatches(original.from, editor, this.canonicalJid(editor)) &&
+            (targetChat === undefined ||
+                targetChat === '' ||
+                (typeof targetChat === 'string' &&
+                    (targetChat === stored.chatId || this.addressFormsOf(stored.chatId).has(targetChat)))) &&
+            (targetParticipant === undefined ||
+                (typeof targetParticipant === 'string' &&
+                    this.storedSenderMatches(original.from, targetParticipant, this.canonicalJid(targetParticipant)))) &&
+            (targetFromMe === undefined || targetFromMe === original.fromMe);
+        if (!authorMatches || original === undefined) {
+            this.bus.emit('messages.decrypt-failure', {
+                chatId: stored.chatId,
+                id: stored.id,
+                code: original === undefined ? 'messages/edit-unknown-original' : 'messages/edit-author-mismatch'
+            });
+            return;
+        }
         try {
             const decrypted = (0, message_edit_js_1.decryptMessageEdit)({
                 message: candidate,
-                // An original with no recorded secret cannot decrypt the
-                // add-on: the empty secret makes the module answer with
-                // its structured secret-invalid code instead of guessing.
-                messageSecret: original?.messageSecret ?? new Uint8Array(0),
-                senderJid: original?.from ?? stored.from,
+                messageSecret: original.messageSecret ?? new Uint8Array(0),
+                senderJid: original.from,
                 editorJid: editor
             });
+            if (decrypted.originalMsgId !== originalMsgId) {
+                this.bus.emit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: 'messages/edit-author-mismatch' });
+                return;
+            }
             this.serviceBus().emit('messages.update', {
                 updates: [{ key: { chatId: stored.chatId, id: decrypted.originalMsgId }, message: decrypted.message.content }]
             });
@@ -4893,10 +5116,7 @@ class MessagesService {
         if (this.disposed) {
             return 'failed';
         }
-        const attr = (name) => {
-            const value = node.attrs?.[name];
-            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
-        };
+        const attr = (name) => this.pinnedCleanAttr(node, name);
         const messageIdCandidates = [attr('botEditTargetId'), attr('stanzaId'), attr('metaTargetId'), id].filter((candidate) => candidate !== undefined);
         const targetJidCandidates = [];
         try {
@@ -5399,10 +5619,7 @@ class MessagesService {
      * an addressable chat is not an event.
      */
     emitReceiptUpdate(node) {
-        const attr = (name) => {
-            const value = node.attrs?.[name];
-            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
-        };
+        const attr = (name) => this.pinnedCleanAttr(node, name);
         const chatId = attr('from') ?? attr('to');
         if (chatId === undefined) {
             return;
@@ -5418,14 +5635,11 @@ class MessagesService {
         // missing or non-string attribute are dropped, never
         // dereferenced. Without the child the stanza-level receipt
         // below is the whole update, exactly as before.
-        const participantsNode = nodeChildrenOf(node).find((child) => child.tag === 'participants');
+        const participantsNode = nodeChildrenBounded(node, MAX_RECEIPT_PARTICIPANTS).find((child) => child.tag === 'participants');
         if (participantsNode !== undefined) {
             const receipts = [];
-            for (const entry of nodeChildrenOf(participantsNode).slice(0, MAX_RECEIPT_PARTICIPANTS)) {
-                const entryAttr = (name) => {
-                    const value = entry.attrs?.[name];
-                    return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
-                };
+            for (const entry of nodeChildrenBounded(participantsNode, MAX_RECEIPT_PARTICIPANTS)) {
+                const entryAttr = (name) => cleanAttrString(entry, name);
                 const entryMessageId = entryAttr('message_id');
                 const entryParticipant = entryAttr('key');
                 if (entryMessageId === undefined || entryParticipant === undefined) {
@@ -5470,10 +5684,7 @@ class MessagesService {
      * decision; this only restores the observable signal.
      */
     emitMediaRetryUpdate(node) {
-        const attr = (name) => {
-            const value = node.attrs?.[name];
-            return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
-        };
+        const attr = (name) => this.pinnedCleanAttr(node, name);
         const messageId = attr('id');
         const chatId = attr('from') ?? attr('to');
         if (messageId === undefined || chatId === undefined) {
@@ -5484,23 +5695,36 @@ class MessagesService {
         if (participant !== undefined) {
             update['participant'] = participant;
         }
-        const rmr = nodeChildrenOf(node).find((child) => child.tag === 'rmr');
+        const rmr = nodeChildrenBounded(node, MAX_MEDIA_RETRY_ATTRS).find((child) => child.tag === 'rmr');
         if (rmr !== undefined) {
             const rmrAttrs = rmr.attrs ?? {};
             let copiedAttrs = 0;
-            for (const [key, value] of Object.entries(rmrAttrs)) {
-                if (copiedAttrs >= MAX_MEDIA_RETRY_ATTRS) {
+            let examinedAttrs = 0;
+            // HB-982 addendum 13: iterate keys with an examined
+            // cap — Object.entries materialised (and read) all
+            // 100,000 attributes before the copied cap could break.
+            for (const key of Object.keys(rmrAttrs)) {
+                examinedAttrs++;
+                if (copiedAttrs >= MAX_MEDIA_RETRY_ATTRS || examinedAttrs > MAX_MEDIA_RETRY_ATTRS) {
                     break;
+                }
+                let value;
+                try {
+                    value = rmrAttrs[key];
+                }
+                catch {
+                    continue;
                 }
                 // HB-1018 addendum 10: a whitespace-bearing key or
                 // value (' ' / 'a b') is no attribute at all — the
                 // trim-only value check copied both into the update.
                 if (typeof value === 'string' &&
                     value.trim().length > 0 &&
-                    !/\s/.test(value) &&
+                    !/[\s\u0000-\u001f\u007f]/.test(value) &&
                     key.trim().length > 0 &&
-                    !/\s/.test(key) &&
-                    !(key in update)) {
+                    !/[\s\u0000-\u001f\u007f]/.test(key) &&
+                    !(key in update) &&
+                    key !== 'rmrData') {
                     update[key] = value;
                     copiedAttrs += 1;
                 }
@@ -5522,9 +5746,9 @@ class MessagesService {
      * overflow chain.
      */
     retryChainKeyOf(node) {
-        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].trim().length > 0 && !/\s/.test(node.attrs['from']) ? node.attrs['from'] : undefined;
-        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].trim().length > 0 && !/\s/.test(node.attrs['to']) ? node.attrs['to'] : undefined;
-        const participant = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0 && !/\s/.test(node.attrs['participant']) ? node.attrs['participant'] : undefined;
+        const fromAttr = this.pinnedCleanAttr(node, 'from');
+        const toAttr = this.pinnedCleanAttr(node, 'to');
+        const participant = this.pinnedCleanAttr(node, 'participant');
         const groupJid = [toAttr, fromAttr].find((jid) => jid !== undefined && (0, identity_js_1.classifyAddress)(jid) === 'group');
         if (groupJid !== undefined) {
             // The member keys the chain (HB-885 addendum 3): on the
@@ -5584,8 +5808,8 @@ class MessagesService {
         // without a signal. The receive path's overflow queue
         // (HB-742) caps its overflow the same way; this mirrors it.
         if (entry.pending >= MAX_RETRY_RECEIPTS_PER_PEER) {
-            const chatId = typeof node.attrs?.['from'] === 'string' ? node.attrs['from'] : '';
-            const id = typeof node.attrs?.['id'] === 'string' ? node.attrs['id'] : '';
+            const chatId = this.pinnedAttr(node, 'from') ?? '';
+            const id = this.pinnedAttr(node, 'id') ?? '';
             this.bus.emit('messages.retry-receipt-overflow', { chatId, id, code: 'messages/retry-receipt-queue-full' });
             return;
         }
@@ -5626,16 +5850,17 @@ class MessagesService {
         if (this.disposed) {
             return;
         }
-        if (node.attrs?.['type'] === 'mediaretry') {
+        const receiptType = this.pinnedAttr(node, 'type');
+        if (receiptType === 'mediaretry') {
             this.emitMediaRetryUpdate(node);
             return;
         }
-        if (node.attrs?.['type'] !== 'retry') {
+        if (receiptType !== 'retry') {
             this.emitReceiptUpdate(node);
             return;
         }
-        const toAttr = typeof node.attrs?.['to'] === 'string' && node.attrs['to'].trim().length > 0 && !/\s/.test(node.attrs['to']) ? node.attrs['to'] : undefined;
-        const fromAttr = typeof node.attrs?.['from'] === 'string' && node.attrs['from'].trim().length > 0 && !/\s/.test(node.attrs['from']) ? node.attrs['from'] : undefined;
+        const toAttr = this.pinnedCleanAttr(node, 'to');
+        const fromAttr = this.pinnedCleanAttr(node, 'from');
         // Group form (HB-548): the group may sit in EITHER attribute —
         // the direct form addresses the receipt to the group, the
         // server-routed form addresses it to our own JID with the
@@ -5655,8 +5880,27 @@ class MessagesService {
         // a request arriving under the peer's other address form would
         // otherwise miss the store and be answered not-in-store.
         const peerChat = fromAttr === undefined ? undefined : this.canonicalJid(fromAttr);
-        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].trim().length > 0 && !/\s/.test(node.attrs['id']) ? node.attrs['id'] : undefined;
-        if (peerChat === undefined || messageId === undefined) {
+        const messageId = this.pinnedCleanAttr(node, 'id');
+        if (peerChat === undefined) {
+            // HB-1018: a blank or whitespace/control-bearing
+            // `from` names no chat at all, so the receipt surfaces
+            // nothing — emitting retry-not-found under an empty
+            // chatId would announce a ghost peer, the receive-path
+            // mirror of the whitespace-identity rejection. The
+            // HB-811 observable-drop rule below applies only when
+            // a real chat exists to attribute the drop to.
+            return;
+        }
+        if (messageId === undefined) {
+            // HB-811 addendum 2: a whitespace/control-bearing
+            // id from a real peer used to return silently — no
+            // frame, no event. The drop is observable like every
+            // other unanswerable retry receipt, under that peer.
+            this.bus.emit('messages.retry-not-found', {
+                chatId: peerChat,
+                messageId: '',
+                reason: 'not-in-store'
+            });
             return;
         }
         // A retry receipt from OURSELVES is dropped whole
@@ -6109,7 +6353,7 @@ class MessagesService {
      */
     parseRetryReceiptRegistrationId(node) {
         try {
-            const registrationNode = nodeChildrenOf(node).find((child) => child.tag === 'registration');
+            const registrationNode = nodeChildrenBounded(node, 64).find((child) => child.tag === 'registration');
             if (registrationNode === undefined) {
                 return undefined;
             }
@@ -6285,7 +6529,7 @@ class MessagesService {
      */
     parseRetryReceiptBundle(node) {
         try {
-            const children = nodeChildrenOf(node);
+            const children = nodeChildrenBounded(node, 64);
             const keysNode = children.find((child) => child.tag === 'keys');
             const registrationNode = children.find((child) => child.tag === 'registration');
             if (keysNode === undefined || registrationNode === undefined) {
@@ -6302,11 +6546,11 @@ class MessagesService {
             if (registrationId === undefined || registrationId > 16383) {
                 return undefined;
             }
-            const keysChildren = nodeChildrenOf(keysNode);
+            const keysChildren = nodeChildrenBounded(keysNode, 64);
             const typeNode = keysChildren.find((child) => child.tag === 'type');
             if (typeNode !== undefined &&
                 typeNode.content instanceof Uint8Array &&
-                typeNode.content.byteLength > 0 &&
+                actualByteLength(typeNode.content) > 0 &&
                 typeNode.content[0] !== 5) {
                 return undefined;
             }
@@ -6319,7 +6563,7 @@ class MessagesService {
             if (skeyNode === undefined) {
                 return undefined;
             }
-            const skeyChildren = nodeChildrenOf(skeyNode);
+            const skeyChildren = nodeChildrenBounded(skeyNode, 64);
             const skeyId = uintFromBytesBE(skeyChildren.find((child) => child.tag === 'id')?.content);
             const skeyPublic = prefixedKeyBytes(skeyChildren.find((child) => child.tag === 'value')?.content);
             const skeySignature = skeyChildren.find((child) => child.tag === 'signature')?.content;
@@ -6327,7 +6571,7 @@ class MessagesService {
                 !isKeyId(skeyId) ||
                 skeyPublic === undefined ||
                 !(skeySignature instanceof Uint8Array) ||
-                skeySignature.byteLength !== 64) {
+                actualByteLength(skeySignature) !== 64) {
                 return undefined;
             }
             const bundle = {
@@ -6337,7 +6581,7 @@ class MessagesService {
             };
             const prekeyNode = keysChildren.find((child) => child.tag === 'prekey') ?? keysChildren.find((child) => child.tag === 'key');
             if (prekeyNode !== undefined) {
-                const prekeyChildren = nodeChildrenOf(prekeyNode);
+                const prekeyChildren = nodeChildrenBounded(prekeyNode, 64);
                 const prekeyId = uintFromBytesBE(prekeyChildren.find((child) => child.tag === 'id')?.content);
                 const prekeyPublic = prefixedKeyBytes(prekeyChildren.find((child) => child.tag === 'value')?.content);
                 if (prekeyId === undefined || !isKeyId(prekeyId) || prekeyPublic === undefined) {
@@ -6392,12 +6636,18 @@ class MessagesService {
         // the empty-requester return below — a silent drop with no
         // frame and no event, against the HB-811 observable-drop
         // doctrine. Only a non-empty participant names the member.
-        const requester = typeof node.attrs?.['participant'] === 'string' && node.attrs['participant'].trim().length > 0
-            ? node.attrs['participant']
-            : typeof node.attrs?.['from'] === 'string'
-                ? node.attrs['from']
-                : '';
-        if (requester.trim().length === 0 || /\s/.test(requester)) {
+        // HB-811 addendum 2: a whitespace/control-bearing
+        // participant is no participant either — it used to win
+        // over the `from` fallback and then hit the silent
+        // return below. Fall back like an empty participant;
+        // when neither names a requester the drop is observable.
+        const requester = this.pinnedCleanAttr(node, 'participant') ?? this.pinnedCleanAttr(node, 'from') ?? '';
+        if (requester.length === 0) {
+            this.bus.emit('messages.retry-not-found', {
+                chatId: groupId,
+                messageId: this.pinnedCleanAttr(node, 'id') ?? '',
+                reason: 'distribution-record-missing'
+            });
             return;
         }
         // A group retry receipt naming OURSELVES as the requester
@@ -6443,7 +6693,7 @@ class MessagesService {
         // HB-1018 addendum 10: a whitespace-bearing id is no id,
         // exactly as the 1:1 branch already treats it — the
         // length-only check emitted it as a ghost messageId.
-        const messageId = typeof node.attrs?.['id'] === 'string' && node.attrs['id'].trim().length > 0 && !/\s/.test(node.attrs['id']) ? node.attrs['id'] : undefined;
+        const messageId = this.pinnedCleanAttr(node, 'id');
         // A member is answerable if they hold the current chain
         // (`members`) or held the previous one and are still owed the
         // new chain (`previousMembers`, HB-541 addendum 1): after a
@@ -6545,6 +6795,7 @@ class MessagesService {
                 // silent non-delivery.
                 const previousMembers = new Set([...record.members, ...(record.previousMembers ?? [])]);
                 previousMembers.delete(requesterId);
+                pruneDistributionMembers(previousMembers);
                 this.distributionDelivered.set(groupId, { keyId, members: new Set([requesterId]), previousMembers });
             }
             else if (record.previousMembers?.has(requesterId)) {
@@ -6558,6 +6809,7 @@ class MessagesService {
                 if (current && current.keyId === keyId) {
                     current.previousMembers?.delete(requesterId);
                     current.members.add(requesterId);
+                    pruneDistributionMembers(current.members);
                 }
             }
             if (bundleInjected && bundleCounted) {
@@ -6637,7 +6889,7 @@ class MessagesService {
         // the wire addressed to ' ', and whitespace-bearing ids
         // passed the length-only check the same way. Both take the
         // structured invalid-input refusal, like an empty id.
-        if (typeof chatId !== 'string' || chatId.trim().length === 0 || /\s/.test(chatId)) {
+        if (typeof chatId !== 'string' || chatId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId)) {
             throw new errors_js_1.KernelError('messages/invalid-input', 'readMessages requires a non-empty chat id without whitespace', {
                 chatIdType: typeof chatId
             });
@@ -6646,9 +6898,20 @@ class MessagesService {
         // caller's array and then re-reading its elements let a
         // getter-backed element swap a validated id for a
         // non-string that landed on the wire.
-        const snapshotIds = [...ids];
+        // HB-982 addendum 13: bounded snapshot — a 20,000-id
+        // batch sent 20,000 receipt stanzas. The batch cap
+        // mirrors the receipt-participants bound.
+        const snapshotIds = [];
+        for (const entry of ids) {
+            snapshotIds.push(entry);
+            if (snapshotIds.length > MAX_RECEIPT_PARTICIPANTS) {
+                throw new errors_js_1.KernelError('messages/invalid-input', `readMessages ids must contain at most ${MAX_RECEIPT_PARTICIPANTS} ids`, {
+                    idCount: snapshotIds.length
+                });
+            }
+        }
         for (const entry of snapshotIds) {
-            if (typeof entry !== 'string' || entry.trim().length === 0 || /\s/.test(entry)) {
+            if (typeof entry !== 'string' || entry.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
                 throw new errors_js_1.KernelError('messages/invalid-input', 'readMessages ids must contain only non-empty strings', {
                     idType: typeof entry
                 });
@@ -6676,7 +6939,7 @@ class MessagesService {
             // without the participant left the poster unmarked
             // while its own delivery receipt had carried it.
             const attrs = { id, to: chatId, type, t: `${Math.floor(this.safeNow() / 1000)}` };
-            if ((isGroupChat || isBroadcastChat) && !stored.fromMe && typeof stored.from === 'string' && stored.from.length > 0) {
+            if ((isGroupChat || isBroadcastChat) && !stored.fromMe && typeof stored.from === 'string' && stored.from.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(stored.from)) {
                 attrs['participant'] = stored.from;
             }
             let result;
@@ -6691,8 +6954,7 @@ class MessagesService {
                 if (result !== null &&
                     (typeof result === 'object' || typeof result === 'function') &&
                     typeof result.then === 'function') {
-                    ;
-                    result.then(undefined, (err) => {
+                    settleThenable(result, undefined, (err) => {
                         this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
                     });
                 }
@@ -6746,7 +7008,7 @@ class MessagesService {
                         let record;
                         try {
                             const settled = rest === firstIndex ? await firstPending : await this.storeGet(chatId, restId);
-                            record = settled !== null && typeof settled === 'object' ? settled : undefined;
+                            record = this.validatedStoredRecord(settled, chatId, restId);
                         }
                         catch (err) {
                             this.bus.emit('messages.read-store-failed', { chatId, id: restId, code: errorCodeOf(err) });
@@ -6765,7 +7027,8 @@ class MessagesService {
                     return total;
                 })();
             }
-            if (stored !== null && typeof stored === 'object' && sendOne(id, stored)) {
+            const record = this.validatedStoredRecord(stored, chatId, id);
+            if (record !== undefined && sendOne(id, record)) {
                 sent += 1;
             }
         }

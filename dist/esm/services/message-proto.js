@@ -31,6 +31,28 @@ const MAX_POLL_OPTIONS = 64;
 /** Parse-side caps on inbound repeated collections (HB-982 addendum 2): poll options, rich sub-messages and poll-result votes mirror the encoder's semantic 64 bound and are refused past it; mentions are addresses, so they take the 256 group-member bound and the surplus is dropped (a 1024 cap would be unreachable: the field-count bound refuses past it first). */
 const MAX_MENTIONS = 256;
 const MAX_POLL_RESULT_VOTES = MAX_POLL_OPTIONS;
+// HB-982 addenda 3/4: semantic caps on the remaining repeated
+// collections, shared by encode and parse so the two sides
+// cannot diverge. 256 mirrors the group-member / native-flow
+// button bound, 64 the rich/poll bound; nested collections
+// also carry a total cap so the per-level bound cannot be
+// multiplied away (300 sections x 300 rows).
+const MAX_BUTTONS = 256;
+const MAX_LIST_SECTIONS = 256;
+const MAX_LIST_ROWS_PER_SECTION = 256;
+const MAX_LIST_ROWS_TOTAL = 1024;
+const MAX_CONTACTS = 256;
+const MAX_INTERACTIVE_BUTTONS = 256;
+const MAX_CAROUSEL_CARDS = 256;
+const MAX_STICKER_PACK_STICKERS = 256;
+const MAX_STICKER_EMOJIS = 64;
+const MAX_STICKER_EMOJIS_TOTAL = 1024;
+const MAX_ALBUM_ITEMS = 64;
+const checkCollectionCap = (count, cap, code, what) => {
+    if (count > cap) {
+        fail(code, `${what} carries at most ${cap} entries`, { what, count });
+    }
+};
 const checkDepth = (depth) => {
     if (depth > MAX_CONTENT_DEPTH) {
         fail('depth-exceeded', `content nesting exceeds the ${MAX_CONTENT_DEPTH}-level safety cap`);
@@ -58,14 +80,24 @@ const optString = (value, what) => {
     }
     return value;
 };
+// HB-1004 addendum 71: an own 'length' property shadows the
+// typed-array accessor, so a 1-byte array could claim the exact
+// 32 an encKey/secret requires and encode under a lying length
+// prefix. Measure through the prototype getter and return a
+// copy, so no shadow rides into the encoder.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
 const reqBytes = (value, what, exactLength) => {
-    if (!(value instanceof Uint8Array) || value.length === 0) {
+    if (!(value instanceof Uint8Array) || trueByteLength(value) === 0) {
         fail('invalid-bytes', `${what} must be a non-empty Uint8Array`, { what });
     }
-    if (exactLength !== undefined && value.length !== exactLength) {
-        fail('invalid-bytes', `${what} must be exactly ${exactLength} bytes`, { what, length: value.length });
+    if (exactLength !== undefined && trueByteLength(value) !== exactLength) {
+        fail('invalid-bytes', `${what} must be exactly ${exactLength} bytes`, {
+            what,
+            length: trueByteLength(value)
+        });
     }
-    return value;
+    return new Uint8Array(value);
 };
 const optBytes = (value, what, exactLength) => {
     if (value === undefined) {
@@ -146,10 +178,11 @@ const optMentions = (value) => {
         // ghost in whitespace form (' ', ' @lid') passed the
         // length-only check; a mention is an address, and an
         // address never carries whitespace.
-        if (entry.length === 0 || /\s/.test(entry)) {
+        if (entry.length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
             fail('invalid-mentions', 'every mention must be a non-empty JID string without whitespace');
         }
         snapshot.push(entry);
+        checkCollectionCap(snapshot.length, MAX_MENTIONS, 'invalid-mentions', 'mentions');
     }
     return snapshot;
 };
@@ -599,13 +632,13 @@ const validateQuoted = (value) => {
     // addresses and ids, neither of which carries whitespace.
     if (typeof id !== 'string' ||
         id.length === 0 ||
-        /\s/.test(id) ||
+        /[\s\u0000-\u001f\u007f]/.test(id) ||
         typeof chat !== 'string' ||
         chat.length === 0 ||
-        /\s/.test(chat) ||
+        /[\s\u0000-\u001f\u007f]/.test(chat) ||
         typeof sender !== 'string' ||
         sender.length === 0 ||
-        /\s/.test(sender)) {
+        /[\s\u0000-\u001f\u007f]/.test(sender)) {
         fail('invalid-quote-key', 'a quoted reference needs a complete key: non-empty id, chat and sender strings without whitespace');
     }
     const ref = { id: id, chat: chat, sender: sender };
@@ -732,7 +765,7 @@ const parseContextInfo = (bytes, depth = 0) => {
     // the parse side it is dropped, never committed as a fact.
     const mentions = fAllBytes(fields, 15)
         .map((entry) => new TextDecoder().decode(entry))
-        .filter((mention) => mention.length > 0 && !/\s/.test(mention))
+        .filter((mention) => mention.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(mention))
         .slice(0, MAX_MENTIONS);
     if (mentions.length > 0) {
         patch.mentions = mentions;
@@ -744,11 +777,18 @@ const parseContextInfo = (bytes, depth = 0) => {
             chat: fString(fields, 4) ?? '',
             sender: fString(fields, 2) ?? ''
         };
-        const stubBytes = fBytes(fields, 3);
-        if (stubBytes !== undefined && stubBytes.length > 0) {
-            quoted.stub = parseMessageProto(stubBytes, depth + 1).content;
+        // HB-1018 addendum 21: a quoted key part carrying
+        // whitespace/control characters is a ghost reference
+        // the encoder refuses (validateQuoted); drop it at
+        // parse instead of committing it as a fact.
+        const ghostKey = [quoted.id, quoted.chat, quoted.sender].some((part) => part.length === 0 || /[\s\u0000-\u001f\u007f]/.test(part));
+        if (!ghostKey) {
+            const stubBytes = fBytes(fields, 3);
+            if (stubBytes !== undefined && stubBytes.length > 0) {
+                quoted.stub = parseMessageProto(stubBytes, depth + 1).content;
+            }
+            patch.quoted = quoted;
         }
-        patch.quoted = quoted;
     }
     const score = fNum(fields, 21);
     if (score !== undefined) {
@@ -937,7 +977,7 @@ const buildMessageKey = (value, what) => {
     // HB-1018 add. 5: as in validateQuoted, whitespace in a key
     // part is a ghost address/id, not a key — the length-only
     // guard encoded it verbatim.
-    if (typeof chat !== 'string' || chat.length === 0 || /\s/.test(chat) || typeof id !== 'string' || id.length === 0 || /\s/.test(id)) {
+    if (typeof chat !== 'string' || chat.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chat) || typeof id !== 'string' || id.length === 0 || /[\s\u0000-\u001f\u007f]/.test(id)) {
         fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings without whitespace`, { what });
     }
     const writer = new ProtoWriter().stringField(1, chat);
@@ -947,7 +987,7 @@ const buildMessageKey = (value, what) => {
     writer.stringField(3, id);
     const participant = optString(key['participant'], `${what}.participant`);
     if (participant !== undefined) {
-        if (participant.length === 0 || /\s/.test(participant)) {
+        if (participant.length === 0 || /[\s\u0000-\u001f\u007f]/.test(participant)) {
             fail('invalid-message-key', `${what}.participant must be a non-empty address string without whitespace`, { what });
         }
         writer.stringField(4, participant);
@@ -1351,7 +1391,10 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 fail('invalid-poll-result', 'pollResult.votes must be an array');
             }
             const inner = new ProtoWriter().stringField(1, reqString(record['name'], 'pollResult.name'));
+            let voteCount = 0;
             for (const entry of votesRaw) {
+                voteCount++;
+                checkCollectionCap(voteCount, MAX_POLL_RESULT_VOTES, 'invalid-poll-result', 'pollResult.votes');
                 const vote = reqRecord(entry, 'pollResult.votes[]');
                 const voteWriter = new ProtoWriter()
                     .stringField(1, reqString(vote['optionName'], 'pollResult.votes[].optionName'))
@@ -1406,13 +1449,17 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             const record = reqRecord(input, 'album');
             let imageCount = optCount(record['expectedImageCount'], 'album.expectedImageCount');
             let videoCount = optCount(record['expectedVideoCount'], 'album.expectedVideoCount');
-            if (record['items'] !== undefined) {
-                if (!Array.isArray(record['items']) || record['items'].length === 0) {
+            const albumItems = record['items'];
+            if (albumItems !== undefined) {
+                if (!Array.isArray(albumItems) || albumItems.length === 0) {
                     fail('invalid-album', 'album.items must be a non-empty array when present');
                 }
                 let images = 0;
                 let videos = 0;
-                for (const item of record['items']) {
+                let itemCount = 0;
+                for (const item of albumItems) {
+                    itemCount++;
+                    checkCollectionCap(itemCount, MAX_ALBUM_ITEMS, 'invalid-album', 'album.items');
                     const itemKind = contentKindOf(item);
                     if (itemKind === 'image') {
                         images += 1;
@@ -1450,6 +1497,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             }
             const cards = [];
             for (const entry of listRaw) {
+                checkCollectionCap(cards.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
                 const card = reqRecord(entry, 'contacts.list[]');
                 cards.push({
                     displayName: reqString(card['displayName'], 'contacts.list[].displayName'),
@@ -1660,7 +1708,10 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 if (!Array.isArray(extra)) {
                     fail('invalid-shape', 'aiRichResponse.additionalTexts must be an array of strings when present');
                 }
-                texts.push(...extra);
+                for (const entry of extra) {
+                    texts.push(entry);
+                    checkCollectionCap(texts.length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'aiRichResponse');
+                }
             }
             if (texts.length > MAX_RICH_SUBMESSAGES) {
                 fail('invalid-rich', `aiRichResponse carries at most ${MAX_RICH_SUBMESSAGES} text sub-messages, got ${texts.length}`, {
@@ -1802,7 +1853,11 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 .stringField(1, reqString(record['stickerPackId'], 'stickerPack.stickerPackId'))
                 .stringField(2, reqString(record['name'], 'stickerPack.name'))
                 .stringField(3, reqString(record['publisher'], 'stickerPack.publisher'));
+            let stickerCount = 0;
+            let emojiTotal = 0;
             for (const entry of stickersRaw) {
+                stickerCount++;
+                checkCollectionCap(stickerCount, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
                 const sticker = reqRecord(entry, 'stickerPack.stickers[]');
                 const stickerWriter = new ProtoWriter();
                 const fileName = optString(sticker['fileName'], 'stickerPack.stickers[].fileName');
@@ -1812,11 +1867,17 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 if (optBool(sticker['isAnimated'], 'stickerPack.stickers[].isAnimated') === true) {
                     stickerWriter.boolField(2, true);
                 }
-                if (sticker['emojis'] !== undefined) {
-                    if (!Array.isArray(sticker['emojis'])) {
+                const emojisRaw = sticker['emojis'];
+                if (emojisRaw !== undefined) {
+                    if (!Array.isArray(emojisRaw)) {
                         fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis must be an array of strings');
                     }
-                    for (const emoji of sticker['emojis']) {
+                    let emojiCount = 0;
+                    for (const emoji of emojisRaw) {
+                        emojiCount++;
+                        emojiTotal++;
+                        checkCollectionCap(emojiCount, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis');
+                        checkCollectionCap(emojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total');
                         if (typeof emoji !== 'string') {
                             fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis entries must be strings');
                         }
@@ -1863,7 +1924,10 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 inner.stringField(7, footerText);
             }
             withContext(inner, 8, input, forwardPatch, depth);
+            let buttonCount = 0;
             for (const entry of buttonsRaw) {
+                buttonCount++;
+                checkCollectionCap(buttonCount, MAX_BUTTONS, 'invalid-interactive', 'buttons.buttons');
                 const button = reqRecord(entry, 'buttons.buttons[]');
                 const textWriter = new ProtoWriter().stringField(1, reqString(button['displayText'], 'buttons.buttons[].displayText'));
                 const buttonWriter = new ProtoWriter()
@@ -1891,7 +1955,11 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (description !== undefined) {
                 inner.stringField(2, description);
             }
+            let sectionCount = 0;
+            let rowTotal = 0;
             for (const entry of sectionsRaw) {
+                sectionCount++;
+                checkCollectionCap(sectionCount, MAX_LIST_SECTIONS, 'invalid-interactive', 'list.sections');
                 const section = reqRecord(entry, 'list.sections[]');
                 const rowsRaw = section['rows'];
                 if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
@@ -1902,7 +1970,12 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 if (sectionTitle !== undefined) {
                     sectionWriter.stringField(1, sectionTitle);
                 }
+                let rowCount = 0;
                 for (const rowEntry of rowsRaw) {
+                    rowCount++;
+                    rowTotal++;
+                    checkCollectionCap(rowCount, MAX_LIST_ROWS_PER_SECTION, 'invalid-interactive', 'list.sections[].rows');
+                    checkCollectionCap(rowTotal, MAX_LIST_ROWS_TOTAL, 'invalid-interactive', 'list rows total');
                     const row = reqRecord(rowEntry, 'list.sections[].rows[]');
                     const rowWriter = new ProtoWriter().stringField(1, reqString(row['title'], 'list.sections[].rows[].title'));
                     const rowDescription = optString(row['description'], 'list.sections[].rows[].description');
@@ -2013,7 +2086,10 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     if (hasButtons || record['messageParamsJson'] !== undefined) {
         const flow = new ProtoWriter();
         if (hasButtons) {
+            let buttonCount = 0;
             for (const entry of buttonsRaw) {
+                buttonCount++;
+                checkCollectionCap(buttonCount, MAX_INTERACTIVE_BUTTONS, 'invalid-interactive', 'interactive.buttons');
                 const button = reqRecord(entry, 'interactive.buttons[]');
                 const buttonWriter = new ProtoWriter()
                     .stringField(1, reqString(button['name'], 'interactive.buttons[].name'))
@@ -2033,7 +2109,10 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
             fail('invalid-interactive', 'carousel cards cannot nest a further carousel');
         }
         const carousel = new ProtoWriter();
+        let cardCount = 0;
         for (const card of cardsRaw) {
+            cardCount++;
+            checkCollectionCap(cardCount, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
             carousel.bytesField(1, encodeInteractive(card, undefined, false, depth + 1));
         }
         carousel.varintField(2, 1);
@@ -2117,10 +2196,10 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
     }
     checkDepth(depth);
     let bytes = encodeShape(content, undefined, depth);
-    const secret = options.messageSecret;
-    if (secret !== undefined) {
-        reqBytes(secret, 'messageSecret', 32);
-    }
+    // The validated copy is the one stamped (HB-1004 addendum 71):
+    // validating the caller's array and then encoding it let a
+    // shadowed length write the stamp's length prefix.
+    const secret = options.messageSecret === undefined ? undefined : reqBytes(options.messageSecret, 'messageSecret', 32);
     const richTagCard = content.richTagCard;
     if (secret !== undefined || options.aiLabel === true || richTagCard !== undefined) {
         const contextInfo = new ProtoWriter();
@@ -2190,6 +2269,7 @@ const parseInteractive = (bytes, depth = 0) => {
         const flow = readProtoFields(flowBytes);
         const buttons = [];
         for (const buttonBytes of fAllBytes(flow, 1)) {
+            checkCollectionCap(buttons.length + 1, MAX_INTERACTIVE_BUTTONS, 'invalid-interactive', 'interactive.buttons');
             const button = readProtoFields(buttonBytes);
             buttons.push({ name: fString(button, 1) ?? '', paramsJson: fString(button, 2) ?? '' });
         }
@@ -2204,7 +2284,9 @@ const parseInteractive = (bytes, depth = 0) => {
     const carouselBytes = fBytes(fields, 7);
     if (carouselBytes !== undefined) {
         const carousel = readProtoFields(carouselBytes);
-        const cards = fAllBytes(carousel, 1).map((card) => parseInteractive(card, depth + 1));
+        const cardEntries = fAllBytes(carousel, 1);
+        checkCollectionCap(cardEntries.length, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
+        const cards = cardEntries.map((card) => parseInteractive(card, depth + 1));
         if (cards.length > 0) {
             input.cards = cards;
         }
@@ -2521,8 +2603,10 @@ const parseCore = (fields, depth = 0) => {
     const contactsArray = present(13);
     if (contactsArray !== undefined) {
         const inner = readProtoFields(contactsArray);
+        const contactEntries = fAllBytes(inner, 2);
+        checkCollectionCap(contactEntries.length, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
         const parsed = {
-            list: fAllBytes(inner, 2).map((cardBytes) => {
+            list: contactEntries.map((cardBytes) => {
                 const card = readProtoFields(cardBytes);
                 return { displayName: fString(card, 1) ?? '', vcard: fString(card, 16) ?? '' };
             })
@@ -2695,13 +2779,20 @@ const parseCore = (fields, depth = 0) => {
     const list = present(36);
     if (list !== undefined) {
         const inner = readProtoFields(list);
+        const sectionEntries = fAllBytes(inner, 5);
+        checkCollectionCap(sectionEntries.length, MAX_LIST_SECTIONS, 'invalid-interactive', 'list.sections');
+        let parsedRowTotal = 0;
         const parsed = {
             title: fString(inner, 1) ?? '',
             buttonText: fString(inner, 3) ?? '',
-            sections: fAllBytes(inner, 5).map((sectionBytes) => {
+            sections: sectionEntries.map((sectionBytes) => {
                 const section = readProtoFields(sectionBytes);
+                const rowEntries = fAllBytes(section, 2);
+                checkCollectionCap(rowEntries.length, MAX_LIST_ROWS_PER_SECTION, 'invalid-interactive', 'list.sections[].rows');
+                parsedRowTotal += rowEntries.length;
+                checkCollectionCap(parsedRowTotal, MAX_LIST_ROWS_TOTAL, 'invalid-interactive', 'list rows total');
                 const parsedSection = {
-                    rows: fAllBytes(section, 2).map((rowBytes) => {
+                    rows: rowEntries.map((rowBytes) => {
                         const row = readProtoFields(rowBytes);
                         const parsedRow = {
                             title: fString(row, 1) ?? '',
@@ -2756,9 +2847,11 @@ const parseCore = (fields, depth = 0) => {
     const buttons = present(42);
     if (buttons !== undefined) {
         const inner = readProtoFields(buttons);
+        const buttonEntries = fAllBytes(inner, 9);
+        checkCollectionCap(buttonEntries.length, MAX_BUTTONS, 'invalid-interactive', 'buttons.buttons');
         const parsed = {
             contentText: fString(inner, 6) ?? '',
-            buttons: fAllBytes(inner, 9).map((buttonBytes) => {
+            buttons: buttonEntries.map((buttonBytes) => {
                 const button = readProtoFields(buttonBytes);
                 const textBytes = fBytes(button, 2);
                 return {
@@ -3050,11 +3143,14 @@ const parseCore = (fields, depth = 0) => {
     const stickerPack = present(86);
     if (stickerPack !== undefined) {
         const inner = readProtoFields(stickerPack);
+        const stickerEntries = fAllBytes(inner, 4);
+        checkCollectionCap(stickerEntries.length, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
+        let parsedEmojiTotal = 0;
         const parsed = {
             stickerPackId: fString(inner, 1) ?? '',
             name: fString(inner, 2) ?? '',
             publisher: fString(inner, 3) ?? '',
-            stickers: fAllBytes(inner, 4).map((stickerBytes) => {
+            stickers: stickerEntries.map((stickerBytes) => {
                 const stickerFields = readProtoFields(stickerBytes);
                 const entry = {};
                 const fileName = fString(stickerFields, 1);
@@ -3064,7 +3160,11 @@ const parseCore = (fields, depth = 0) => {
                 if (fBool(stickerFields, 2) === true) {
                     entry.isAnimated = true;
                 }
-                const emojis = fAllBytes(stickerFields, 3).map((emoji) => new TextDecoder().decode(emoji));
+                const emojiEntries = fAllBytes(stickerFields, 3);
+                checkCollectionCap(emojiEntries.length, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis');
+                parsedEmojiTotal += emojiEntries.length;
+                checkCollectionCap(parsedEmojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total');
+                const emojis = emojiEntries.map((emoji) => new TextDecoder().decode(emoji));
                 if (emojis.length > 0) {
                     entry.emojis = emojis;
                 }
@@ -3139,7 +3239,9 @@ const parseCore = (fields, depth = 0) => {
             // OUTER message context info and are merged in by
             // parseMessageProto; here the inner shape is recovered.
             const rich = readProtoFields(richBytes);
-            const subs = fAllBytes(rich, 2).map((subBytes) => {
+            const subEntries = fAllBytes(rich, 2);
+            checkCollectionCap(subEntries.length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'richTagCard.submessages');
+            const subs = subEntries.map((subBytes) => {
                 const sub = readProtoFields(subBytes);
                 const entry = {};
                 const type = fNum(sub, 1);

@@ -9,6 +9,8 @@ import { CodecError } from '../errors.js';
 import { MAX_NODE_DEPTH } from './decode.js';
 import { parseJid, serverForDomainType } from './jid.js';
 import { TAG, lookupToken } from './tokens.js';
+/** Attribute-pair cap from the 16-bit wire list header: 1 + 2 * attrs + content <= 0xffff (HB-982 addendum 15). */
+const MAX_NODE_ATTRS = 0x7fff;
 class ByteWriter {
     bytes = [];
     byte(value) {
@@ -186,6 +188,22 @@ const writeNode = (writer, node, depth = 0) => {
             throw new CodecError('invalid-attrs', `node "${node.tag}" attributes must be a plain string record`, {
                 received: Array.isArray(node.attrs) ? 'array' : typeof node.attrs
             });
+        }
+    }
+    // HB-982 addendum 15: count attribute keys with an early exit
+    // before Object.entries materializes every pair (and reads every
+    // value getter) only for the list-size cap to refuse the node.
+    // The wire list header bounds pairs at (0xffff - 2) / 2.
+    if (node.attrs !== undefined && node.attrs !== null) {
+        let attrCount = 0;
+        for (const key in node.attrs) {
+            if (!Object.prototype.hasOwnProperty.call(node.attrs, key)) {
+                continue;
+            }
+            attrCount += 1;
+            if (attrCount > MAX_NODE_ATTRS) {
+                throw new CodecError('list-too-large', `attribute count exceeds the 16-bit wire list header`, { size: attrCount });
+            }
         }
     }
     // Only string-valued attributes are written; dropping anything else here

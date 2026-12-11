@@ -465,6 +465,15 @@ export declare class MessagesService implements DomainService {
     private readonly dedupEvicted;
     private readonly dedup;
     private readonly deadLetterList;
+    /**
+     * Per-stanza pinned attributes (HB-1004 addendum 63): the
+     * enqueue gate and the handler each read attrs.from, so a
+     * getter flipping between the two reads still split the
+     * decision. Each attribute of one stanza object is read
+     * exactly once for the whole pipeline; the WeakMap entry
+     * dies with the stanza.
+     */
+    private readonly pinnedNodeAttrs;
     private readonly locks;
     /**
      * Per-sender receive queues (HB-540): stanzas from one sender are
@@ -727,6 +736,8 @@ export declare class MessagesService implements DomainService {
      * claim this service may act on; anything else is the same
      * "no credentials known" result an unreadable creds() gives.
      */
+    private pinnedAttr;
+    private pinnedCleanAttr;
     private selfJidOf;
     /**
      * One address form as the host identity map claims it, or
@@ -962,6 +973,16 @@ export declare class MessagesService implements DomainService {
      * that read as "already committed". A settled value that is
      * not a record object is no record.
      */
+    /**
+     * A store record is only the record that was asked for
+     * (HB-1007 addendum 4): a host store answering with another
+     * row's record — different id, or a chat that is no form of
+     * the requested chat — used to resend that record's content
+     * to the retry requester, swallow a stanza as already
+     * committed, and name another author in a read receipt.
+     * A wrong-row answer is no record.
+     */
+    private validatedStoredRecord;
     private storeGet;
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
     private storeGetInbound;

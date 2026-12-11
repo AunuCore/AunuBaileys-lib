@@ -51,7 +51,10 @@ const parseJid = (value) => {
     // classified as a real user and became a ghost peer on the
     // receive path. No legitimate user or server part carries
     // whitespace, so every caller is safe under this rejection.
-    if (!server || userPart.includes('@') || /\s/.test(userPart) || /\s/.test(server)) {
+    // Addendum 19: the same for C0/DEL controls, which are not
+    // whitespace — '628111\u0001@s.whatsapp.net' parsed as a real
+    // user and every identifier guard downstream inherited it.
+    if (!server || userPart.includes('@') || /[\s\u0000-\u001f\u007f]/.test(userPart) || /[\s\u0000-\u001f\u007f]/.test(server)) {
         return undefined;
     }
     let user = userPart;

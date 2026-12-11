@@ -63,7 +63,7 @@ const reqString = (value, what) => {
 /** HB-1018 addendum 11: the scheduled id is an identifier — whitespace-only or whitespace-bearing values are ghost ids. */
 const reqIdString = (value, what) => {
     const text = reqString(value, what);
-    if (/\s/.test(text)) {
+    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
         fail('invalid-input', `${what} must not contain whitespace`, { what });
     }
     return text;
@@ -84,7 +84,7 @@ const requireRevealKey = (value) => {
 };
 /** Classify a scheduling target: a newsletter address gets the newsletter window; a user or group address is a chat. Anything else cannot be scheduled to. */
 export const scheduledTargetKindOf = (chatId) => {
-    const id = reqString(chatId, 'scheduled chatId');
+    const id = reqIdString(chatId, 'scheduled chatId');
     const kind = classifyAddress(id);
     if (kind === 'newsletter') {
         return 'newsletter';
@@ -274,7 +274,7 @@ export const encodeScheduledMessage = (input, revealKey) => {
     // must all name the same message. A getter chatId used to
     // register under one chat and encode another, and a getter
     // album items list passed the 1-media cap then encoded 2.
-    const chatId = reqString(record['chatId'], 'scheduled chatId');
+    const chatId = reqIdString(record['chatId'], 'scheduled chatId');
     const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled sendAtSeconds');
     const nowSeconds = reqSafeInt(record['nowSeconds'], 'scheduled nowSeconds');
     const rawContent = record['content'];
@@ -312,10 +312,27 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
     catch {
         return fail('invalid-envelope', 'scheduled envelope bytes did not parse as protobuf fields');
     }
+    // HB-1031: the decoder must refuse what the encoder refuses —
+    // duplicated envelope fields (first-wins used to let a ghost
+    // field shadow the real one), whitespace/control-bearing
+    // chatId/id, and a send time outside the safe-integer range.
+    for (const field of [1, 2, 3, 4]) {
+        if (fields.filter((entry) => entry.field === field).length > 1) {
+            fail('invalid-envelope', 'a scheduled envelope field must not be duplicated', { field });
+        }
+    }
     const chatId = fString(fields, 1);
     const sendAtSeconds = fNum(fields, 2);
     const payload = fBytes(fields, 3);
-    if (chatId === undefined || chatId.length === 0 || sendAtSeconds === undefined || payload === undefined) {
+    const id = fString(fields, 4);
+    if (chatId === undefined ||
+        chatId.length === 0 ||
+        /[\s\u0000-\u001f\u007f]/.test(chatId) ||
+        sendAtSeconds === undefined ||
+        !Number.isSafeInteger(sendAtSeconds) ||
+        sendAtSeconds < 0 ||
+        payload === undefined ||
+        (id !== undefined && (id.length === 0 || /[\s\u0000-\u001f\u007f]/.test(id)))) {
         fail('invalid-envelope', 'a scheduled envelope needs a chat id, a send time and an encrypted payload');
     }
     const protoBytes = decryptWithRevealKey(payload, revealKey);
@@ -328,11 +345,10 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
             cause: err instanceof KernelError ? err.code : 'unknown'
         });
     }
-    const id = fString(fields, 4);
     return {
         chatId: chatId,
         sendAtSeconds: sendAtSeconds,
-        ...(id !== undefined && id.length > 0 ? { id } : {}),
+        ...(id !== undefined ? { id } : {}),
         content
     };
 };

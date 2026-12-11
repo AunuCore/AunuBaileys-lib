@@ -59,10 +59,19 @@ const reqRecord = (value, kind, what) => {
     }
     return value;
 };
-const reqText = (value, kind, what) => {
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// trim check alone let them ride into identifiers, locators and
+// text fields verbatim. Identifier/locator fields additionally
+// carry no whitespace; display text keeps its spaces.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+const reqText = (value, kind, what, identifier = false) => {
     // HB-1018 addendum 15: whitespace-only is empty, so a blank
     // input earns invalid-input instead of the deferred verdict.
-    if (typeof value !== 'string' || value.trim().length === 0) {
+    if (typeof value !== 'string' ||
+        value.trim().length === 0 ||
+        CONTROL.test(value) ||
+        (identifier && CONTROL_OR_SPACE.test(value))) {
         fail('sticker-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what });
     }
     if (value.length > MAX_STICKER_TEXT_LENGTH) {
@@ -95,13 +104,22 @@ const reqCoordinate = (value, kind, what, min, max) => {
 };
 const reqMessageKey = (value, kind, what) => {
     const record = reqRecord(value, kind, what);
-    if (typeof record['chat'] !== 'string' || record['chat'].trim().length === 0 || typeof record['id'] !== 'string' || record['id'].trim().length === 0) {
+    // HB-1004 addendum 68: pin every field exactly once —
+    // re-reading chat/id/participant for each check let a getter
+    // answer a clean identifier first and a control-bearing one
+    // (HB-1018 addendum 25) at the next read.
+    const chat = record['chat'];
+    const id = record['id'];
+    const fromMe = record['fromMe'];
+    const participant = record['participant'];
+    const isIdentifier = (field) => typeof field === 'string' && field.length > 0 && !CONTROL_OR_SPACE.test(field);
+    if (!isIdentifier(chat) || !isIdentifier(id)) {
         fail('sticker-invalid-input', `${what} needs a complete key: non-empty chat and id strings`, { constructor: kind, what });
     }
-    if (record['fromMe'] !== undefined && typeof record['fromMe'] !== 'boolean') {
+    if (fromMe !== undefined && typeof fromMe !== 'boolean') {
         fail('sticker-invalid-input', `${what}.fromMe must be a boolean when present`, { constructor: kind, what });
     }
-    if (record['participant'] !== undefined && (typeof record['participant'] !== 'string' || record['participant'].trim().length === 0)) {
+    if (participant !== undefined && !isIdentifier(participant)) {
         fail('sticker-invalid-input', `${what}.participant must be a non-empty string when present`, { constructor: kind, what });
     }
 };
@@ -137,13 +155,19 @@ const parseAllowlistHost = (raw) => {
 };
 /** Validate and normalise a caller-supplied allowlist: 1..MAX entries of plain hostnames, deduplicated. */
 const buildMusicAllowlist = (hosts) => {
-    // HB-1004 addendum 45: snapshot the entries before the cap
-    // check and judge the snapshot. Checking hosts.length first
-    // let a Proxy answer a small length at the gate and then
-    // iterate past the cap.
-    const snapshot = Array.isArray(hosts) ? [...hosts] : [];
-    if (!Array.isArray(hosts) || snapshot.length === 0 || snapshot.length > exports.MAX_MUSIC_ALLOWED_HOSTS) {
-        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: Array.isArray(hosts) ? snapshot.length : -1 });
+    // HB-982 addendum 18: the cap is checked on the pinned length
+    // before any element is read, and the snapshot is taken by
+    // index under that cap — spreading first materialised a
+    // caller-sized array whole (HB-1004 addendum 45's Proxy
+    // concern is met by the index bound: at most the pinned,
+    // in-cap count is ever read, however the iterator answers).
+    const count = Array.isArray(hosts) ? hosts.length : -1;
+    if (count < 1 || count > exports.MAX_MUSIC_ALLOWED_HOSTS) {
+        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count });
+    }
+    const snapshot = [];
+    for (let index = 0; index < count; index += 1) {
+        snapshot.push(hosts[index]);
     }
     const seen = new Set();
     for (const entry of snapshot) {
@@ -259,7 +283,7 @@ const buildMusicSticker = (input, options = {}) => {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
     const record = reqRecord(input, kind, 'musicSticker');
-    reqText(record['stickerRef'], kind, 'musicSticker.stickerRef');
+    reqText(record['stickerRef'], kind, 'musicSticker.stickerRef', true);
     validateMusicTrack(record['music'], kind, 'musicSticker.music', options.allowedHosts);
     return deferred(kind);
 };
@@ -267,15 +291,15 @@ exports.buildMusicSticker = buildMusicSticker;
 const buildChannelSticker = (input) => {
     const kind = 'channel-sticker';
     const record = reqRecord(input, kind, 'channelSticker');
-    reqText(record['stickerRef'], kind, 'channelSticker.stickerRef');
-    reqText(record['channelId'], kind, 'channelSticker.channelId');
+    reqText(record['stickerRef'], kind, 'channelSticker.stickerRef', true);
+    reqText(record['channelId'], kind, 'channelSticker.channelId', true);
     return deferred(kind);
 };
 exports.buildChannelSticker = buildChannelSticker;
 const buildLinkSticker = (input) => {
     const kind = 'link-sticker';
     const record = reqRecord(input, kind, 'linkSticker');
-    reqText(record['stickerRef'], kind, 'linkSticker.stickerRef');
+    reqText(record['stickerRef'], kind, 'linkSticker.stickerRef', true);
     reqText(record['url'], kind, 'linkSticker.url');
     (0, exports.parseMusicUrlHost)(record['url']);
     return deferred(kind);
@@ -284,7 +308,7 @@ exports.buildLinkSticker = buildLinkSticker;
 const buildLocationSticker = (input) => {
     const kind = 'location-sticker';
     const record = reqRecord(input, kind, 'locationSticker');
-    reqText(record['stickerRef'], kind, 'locationSticker.stickerRef');
+    reqText(record['stickerRef'], kind, 'locationSticker.stickerRef', true);
     reqCoordinate(record['latitude'], kind, 'locationSticker.latitude', -90, 90);
     reqCoordinate(record['longitude'], kind, 'locationSticker.longitude', -180, 180);
     optText(record['name'], kind, 'locationSticker.name');
@@ -294,7 +318,7 @@ exports.buildLocationSticker = buildLocationSticker;
 const buildMessageSticker = (input) => {
     const kind = 'message-sticker';
     const record = reqRecord(input, kind, 'messageSticker');
-    reqText(record['stickerRef'], kind, 'messageSticker.stickerRef');
+    reqText(record['stickerRef'], kind, 'messageSticker.stickerRef', true);
     reqMessageKey(record['messageKey'], kind, 'messageSticker.messageKey');
     return deferred(kind);
 };

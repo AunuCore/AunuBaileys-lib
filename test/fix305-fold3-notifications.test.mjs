@@ -89,6 +89,10 @@ const makeService = () => {
 	return { port, events, service }
 }
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const acksOf = (port) => port.sent.filter((entry) => entry.tag === 'ack')
 
 const gp2 = (id, children) => node('notification', { from: GROUP, id, t: '1793000000', type: 'w:gp2', participant: ACTOR }, children)
@@ -101,7 +105,7 @@ test('HB-672 add. 2: a newsletter update with an empty settings node emits nothi
 	port.emitNode('notification', newsletter('F3-NL-1', [node('update', {}, [node('settings', {})])]))
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 1, 'the stanza is still acked')
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-672 add. 2 control: a newsletter update with a parsed field still emits', async () => {
@@ -112,7 +116,7 @@ test('HB-672 add. 2 control: a newsletter update with a parsed field still emits
 	)
 	await flush()
 	assert.deepEqual(events, [{ name: 'newsletter-settings.update', payload: { jid: CHANNEL, settings: { name: 'Chan' } } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 // ---- HB-682 add. 1 --------------------------------------------------------------
@@ -124,7 +128,7 @@ test('HB-682 add. 1: participant actions without a participant emit nothing', as
 	port.emitNode('notification', gp2('F3-GP-3', [node('modify', {})]))
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 3, 'the stanzas are still acked')
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-682 add. 1 control: a participant action with a participant still emits', async () => {
@@ -136,5 +140,5 @@ test('HB-682 add. 1 control: a participant action with a participant still emits
 		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } },
 		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'modify', author: ACTOR } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })

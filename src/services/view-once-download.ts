@@ -47,6 +47,23 @@ type ViewOnceMedia = { kind: 'image'; media: ImageInput } | { kind: 'video'; med
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// trim check alone let them ride into stored identifiers.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+/** Recovered messages accepted per placeholder-resend batch (HB-982 addendum 18), matching the recent store's default capacity. */
+const MAX_PLACEHOLDER_RESEND_BATCH = 3000
+
+// HB-1004 addendum 68: an own 'length'/'byteLength' property
+// shadows the typed-array accessors, so a 1-byte key could claim
+// 32 and count as usable credentials. The prototype getter
+// reports the view's real length.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array.prototype) as object,
+	'length'
+)?.get
+const trueByteLength = (value: Uint8Array): number =>
+	typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+
 const mediaOfContent = (content: unknown): ViewOnceMedia | undefined => {
 	if (!isRecord(content)) {
 		return undefined
@@ -159,7 +176,28 @@ export class ViewOnceDownloader {
 	 * Returns how many messages were remembered.
 	 */
 	onPlaceholderResend(recovered: StoredMessage | readonly StoredMessage[]): number {
-		const list = Array.isArray(recovered) ? recovered : [recovered]
+		// HB-982 addendum 18: pin and snapshot the batch under a
+		// bound before remembering anything — iterating the
+		// caller's live array let a getter-backed batch feed the
+		// store without limit (and mutate mid-batch). The bound
+		// matches the recent store's default capacity: a larger
+		// batch could only evict itself.
+		const list: StoredMessage[] = []
+		if (Array.isArray(recovered)) {
+			const count = recovered.length
+			if (count > MAX_PLACEHOLDER_RESEND_BATCH) {
+				fail(
+					'view-once-invalid-input',
+					`onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`
+				)
+			}
+
+			for (let index = 0; index < count; index += 1) {
+				list.push(recovered[index] as StoredMessage)
+			}
+		} else {
+			list.push(recovered as StoredMessage)
+		}
 		let remembered = 0
 		for (const message of list) {
 			let candidate = message
@@ -563,10 +601,11 @@ const hasUsableMediaCredentialsInContent = (content: unknown): boolean => {
 	const fileEncSha256 = media['fileEncSha256']
 	const url = media['url']
 	const directPath = media['directPath']
-	const hashUsable = (value: unknown): boolean => value === undefined || (value instanceof Uint8Array && value.length === 32)
+	const hashUsable = (value: unknown): boolean =>
+		value === undefined || (value instanceof Uint8Array && trueByteLength(value) === 32)
 	return (
 		mediaKey instanceof Uint8Array &&
-		mediaKey.length === 32 &&
+		trueByteLength(mediaKey) === 32 &&
 		hashUsable(fileSha256) &&
 		hashUsable(fileEncSha256) &&
 		(isValidMediaDownloadUrl(url) || isValidMediaDirectPath(directPath))
@@ -615,37 +654,78 @@ export const isSufficientStoredMessage = (message: unknown): boolean => {
 	return true
 }
 
+// HB-982 addendum 11: the deep copy carries a depth cap and a
+// total node/byte budget, checked between element reads — a
+// deeply nested or flat-huge stored message used to recurse
+// into a raw RangeError (or materialise whole) instead of
+// failing with the store's structured verdict. Bounds mirror
+// the content snapshot's (services/content.ts).
+const MAX_COPY_DEPTH = 64
+const MAX_COPY_NODES = 16_384
+const MAX_COPY_BYTES = 16 * 1024 * 1024
+
+interface CopyBudget {
+	nodes: number
+	bytes: number
+}
+
+const chargeCopy = (budget: CopyBudget, nodes: number, bytes: number): void => {
+	budget.nodes += nodes
+	budget.bytes += bytes
+	if (budget.nodes > MAX_COPY_NODES || budget.bytes > MAX_COPY_BYTES) {
+		fail('recent-store-invalid-message', 'the stored message exceeds the recent-store copy bound')
+	}
+}
+
 /** Deep-copy plain message data (records, arrays, byte fields); other values pass through. */
-const copyMessageData = (value: unknown, seen = new WeakMap<object, unknown>()): unknown => {
+const copyMessageData = (
+	value: unknown,
+	seen = new WeakMap<object, unknown>(),
+	depth = 0,
+	budget: CopyBudget = { nodes: 0, bytes: 0 }
+): unknown => {
+	chargeCopy(budget, 1, typeof value === 'string' ? value.length : 0)
 	if (value instanceof Uint8Array) {
+		chargeCopy(budget, 0, trueByteLength(value))
 		return new Uint8Array(value)
 	}
 
-	if (Array.isArray(value)) {
-		const existing = seen.get(value)
-		if (existing !== undefined) {
-			return existing
-		}
+	if (value === null || typeof value !== 'object') {
+		return value
+	}
 
+	if (depth > MAX_COPY_DEPTH) {
+		fail('recent-store-invalid-message', 'the stored message nesting exceeds the recent-store copy bound')
+	}
+
+	const existing = seen.get(value)
+	if (existing !== undefined) {
+		return existing
+	}
+
+	if (Array.isArray(value)) {
+		// Refuse on the pinned length before reading elements:
+		// a flat array past the remaining node budget is not
+		// materialised element by element first.
+		chargeCopy(budget, value.length, 0)
 		const copy: unknown[] = []
 		seen.set(value, copy)
-		for (const entry of [...value]) {
-			copy.push(copyMessageData(entry, seen))
+		for (let index = 0; index < value.length; index += 1) {
+			copy.push(copyMessageData(value[index], seen, depth + 1, budget))
 		}
 
 		return copy
 	}
 
 	if (isRecord(value)) {
-		const existing = seen.get(value)
-		if (existing !== undefined) {
-			return existing
-		}
-
 		const copy: Record<string, unknown> = {}
 		seen.set(value, copy)
-		for (const [field, entry] of Object.entries(value)) {
-			copy[field] = copyMessageData(entry, seen)
+		// Keys first, then one value read per key with the
+		// budget checked between reads: Object.entries would
+		// read every getter before the first charge could refuse.
+		for (const field of Object.keys(value)) {
+			chargeCopy(budget, 0, field.length)
+			copy[field] = copyMessageData(value[field], seen, depth + 1, budget)
 		}
 
 		return copy
@@ -748,9 +828,11 @@ export class RecentMessageStore {
 		const content = isRecord(message) ? message.content : undefined
 		if (
 			typeof id !== 'string' ||
-			id.trim().length === 0 ||
+			id.length === 0 ||
+			CONTROL_OR_SPACE.test(id) ||
 			typeof chatId !== 'string' ||
-			chatId.trim().length === 0 ||
+			chatId.length === 0 ||
+			CONTROL_OR_SPACE.test(chatId) ||
 			!isRecord(content)
 		) {
 			fail('recent-store-invalid-message', 'RecentMessageStore.remember requires a stored message with id, chatId and content')

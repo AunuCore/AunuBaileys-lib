@@ -34,7 +34,7 @@ import test from 'node:test'
 
 import { MemoryCredsStore, normalizeCredentials, snapshotCredentials } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import {
 	BoundedMap,
 	MemoryAuthKeyValueStore,
@@ -696,16 +696,22 @@ test('HB-1004 add. 39: Mongo/Redis methods are snapshotted at construction', asy
 
 test('HB-1004 add. 39: signingPrivateKey and saveIdentity keys are read once', async () => {
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
-	const state = {
-		keyId: 3,
-		iteration: 3,
-		chainKey: bytes(32, 3),
-		signingPublicKey: pub33(7),
-		skippedMessageKeys: []
-	}
-	seqProp(state, 'signingPrivateKey', [bytes(32, 7), bytes(32, 9)])
+	// HB-625 add. 12 (batch 3.0.19): the save boundary now rejects a
+	// sender-key state whose signing pair is inconsistent, so the
+	// fixture is a genuine provider state; the getter still flips to
+	// junk after the first read.
+	const donorStore = new InMemorySignalStore()
+	const donor = new EngineSignalProvider(donorStore)
+	await donor.createGroupSession('group@g.us')
+	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m1'))
+	const genuine = await donorStore.loadSenderKeyState('own:group@g.us')
+	const state = { ...genuine }
+	seqProp(state, 'signingPrivateKey', [genuine.signingPrivateKey, bytes(32, 9)])
 	await auth.signalStore.saveSenderKeyState('peer:g:111.1', state)
-	assert.equal((await auth.signalStore.loadSenderKeyState('peer:g:111.1')).signingPrivateKey[0], 7)
+	assert.deepEqual(
+		[...(await auth.signalStore.loadSenderKeyState('peer:g:111.1')).signingPrivateKey],
+		[...genuine.signingPrivateKey]
+	)
 
 	const identity = { privateKey: bytes(32, 2) }
 	seqProp(identity, 'publicKey', [pub33(1), pub33(9)])

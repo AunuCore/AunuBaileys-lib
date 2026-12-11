@@ -11,6 +11,15 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = void 0;
 const errors_js_1 = require("../errors.js");
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+// HB-1004 addendum 69: an own-property `length`/`byteLength` shadow
+// on a host-supplied Uint8Array lies about the view size — a 1-byte
+// array claiming 32 passed the exact-length guards below, and
+// Buffer.from then copied bytes from outside the view. The intrinsic
+// TypedArray getter reads the real view length; copies are taken
+// through subarray clamped to that length for the same reason.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+const copyBytes = (bytes) => Buffer.from(bytes.subarray(0, intrinsicByteLength(bytes)));
 /** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */
 const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024;
 /**
@@ -22,6 +31,18 @@ const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024;
 const normalizeKeyMaterial = (input, expectedLength, label) => {
     let bytes;
     if (typeof input === 'string') {
+        // HB-982 addendum 15: judge the encoded length before the
+        // whitespace strip / base64 decode materialize copies of an
+        // arbitrarily large string. The cap allows generous
+        // whitespace padding around the canonical encoding.
+        const maxEncodedChars = Math.ceil(expectedLength / 3) * 4 * 4 + 64;
+        if (input.length > maxEncodedChars) {
+            throw new errors_js_1.SessionError('bad-key-material', `${label} exceeds the maximum encoded length for ${expectedLength} bytes of key material`, {
+                label,
+                expected: expectedLength,
+                actual: input.length
+            });
+        }
         const compact = input.replace(/\s+/g, '');
         if (!BASE64_SHAPE.test(compact) || compact.length % 4 !== 0) {
             throw new errors_js_1.SessionError('bad-key-material', `${label} is a string but not valid base64 — key material must be raw bytes or base64`, {
@@ -31,7 +52,18 @@ const normalizeKeyMaterial = (input, expectedLength, label) => {
         bytes = Buffer.from(compact, 'base64');
     }
     else if (input instanceof Uint8Array) {
-        bytes = Buffer.from(input);
+        // HB-982 addendum 15: exact-length verdict before the copy.
+        // HB-1004 addendum 69: judged on the intrinsic length, never
+        // a shadowed own-property claim.
+        const actual = intrinsicByteLength(input);
+        if (actual !== expectedLength) {
+            throw new errors_js_1.SessionError('bad-key-material', `${label} must be ${expectedLength} bytes after decoding, got ${actual}`, {
+                label,
+                expected: expectedLength,
+                actual
+            });
+        }
+        bytes = copyBytes(input);
     }
     else {
         throw new errors_js_1.SessionError('bad-key-material', `${label} has unsupported type ${typeof input} — expected bytes or a base64 string`, {
@@ -98,7 +130,7 @@ const normalizeCredentials = (raw) => {
         const meId = meRaw.id;
         const meName = meRaw.name;
         // HB-1018 addendum 4: whitespace is not an identity.
-        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
+        if (typeof meId !== 'string' || meId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(meId)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         if (meName !== undefined && typeof meName !== 'string') {
@@ -114,16 +146,19 @@ const normalizeCredentials = (raw) => {
         // string the adapter load path refuses as corrupt, so a
         // save here could never be read back. Reject it at this
         // boundary, like pairingCodeRef below.
-        if (!(accountDetailsRaw instanceof Uint8Array) || accountDetailsRaw.length === 0) {
+        if (!(accountDetailsRaw instanceof Uint8Array) || intrinsicByteLength(accountDetailsRaw) === 0) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes');
         }
-        if (accountDetailsRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
-            throw new errors_js_1.SessionError('bad-credentials', `credentials.accountDetails is ${accountDetailsRaw.length} bytes, above the ${MAX_ACCOUNT_DETAILS_BYTES}-byte cap`);
+        // HB-1004 addendum 69: intrinsic length — a shadowed claim
+        // under the cap used to reach Buffer.from with a multi-MiB
+        // view and escape as a raw RangeError.
+        if (intrinsicByteLength(accountDetailsRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
+            throw new errors_js_1.SessionError('bad-credentials', `credentials.accountDetails is ${intrinsicByteLength(accountDetailsRaw)} bytes, above the ${MAX_ACCOUNT_DETAILS_BYTES}-byte cap`);
         }
-        creds.accountDetails = Buffer.from(accountDetailsRaw);
+        creds.accountDetails = copyBytes(accountDetailsRaw);
     }
     if (pairingCodeRaw !== undefined) {
-        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /\s/.test(pairingCodeRaw)) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(pairingCodeRaw)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
         creds.pairingCode = pairingCodeRaw;
@@ -132,10 +167,12 @@ const normalizeCredentials = (raw) => {
         creds.pairingEphemeralKeyPair = normalizePair(pairingEphemeralRaw, 'pairingEphemeralKeyPair');
     }
     if (pairingCodeRefRaw !== undefined) {
-        if (!(pairingCodeRefRaw instanceof Uint8Array) || pairingCodeRefRaw.length === 0 || pairingCodeRefRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
+        if (!(pairingCodeRefRaw instanceof Uint8Array) ||
+            intrinsicByteLength(pairingCodeRefRaw) === 0 ||
+            intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
         }
-        creds.pairingCodeRef = Buffer.from(pairingCodeRefRaw);
+        creds.pairingCodeRef = copyBytes(pairingCodeRefRaw);
     }
     if (pairingCodeGeneratedAtRaw !== undefined) {
         if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {
@@ -155,9 +192,9 @@ const requirePairShape = (pair, label) => {
     // HB-975 add. 4: length is part of the shape — a 1-byte key
     // used to snapshot cleanly and only fail deep in the handshake.
     if (!(publicKey instanceof Uint8Array) ||
-        publicKey.length !== 32 ||
+        intrinsicByteLength(publicKey) !== 32 ||
         !(privateKey instanceof Uint8Array) ||
-        privateKey.length !== 32) {
+        intrinsicByteLength(privateKey) !== 32) {
         throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} must be a key pair of 32-byte arrays`);
     }
     return { publicKey, privateKey };
@@ -192,21 +229,23 @@ const snapshotCredentials = (creds) => {
     if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
         throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(registrationId)}`);
     }
-    if (advSecretKeyRaw !== undefined && (!(advSecretKeyRaw instanceof Uint8Array) || advSecretKeyRaw.length !== 32)) {
+    if (advSecretKeyRaw !== undefined && (!(advSecretKeyRaw instanceof Uint8Array) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.advSecretKey must be 32 bytes');
     }
     if (accountDetailsRaw !== undefined &&
-        (!(accountDetailsRaw instanceof Uint8Array) || accountDetailsRaw.length === 0 || accountDetailsRaw.length > MAX_ACCOUNT_DETAILS_BYTES)) {
+        (!(accountDetailsRaw instanceof Uint8Array) ||
+            intrinsicByteLength(accountDetailsRaw) === 0 ||
+            intrinsicByteLength(accountDetailsRaw) > MAX_ACCOUNT_DETAILS_BYTES)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes within the size cap');
     }
     const copy = {
         identityKey: {
-            publicKey: Buffer.from(identityPair.publicKey),
-            privateKey: Buffer.from(identityPair.privateKey)
+            publicKey: copyBytes(identityPair.publicKey),
+            privateKey: copyBytes(identityPair.privateKey)
         },
         noiseKey: {
-            publicKey: Buffer.from(noisePair.publicKey),
-            privateKey: Buffer.from(noisePair.privateKey)
+            publicKey: copyBytes(noisePair.publicKey),
+            privateKey: copyBytes(noisePair.privateKey)
         },
         registrationId
     };
@@ -217,7 +256,7 @@ const snapshotCredentials = (creds) => {
         const meId = meRaw.id;
         const meName = meRaw.name;
         // HB-1018 addendum 4: whitespace is not an identity.
-        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
+        if (typeof meId !== 'string' || meId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(meId)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         if (meName !== undefined && typeof meName !== 'string') {
@@ -226,13 +265,13 @@ const snapshotCredentials = (creds) => {
         copy.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
     }
     if (advSecretKeyRaw) {
-        copy.advSecretKey = Buffer.from(advSecretKeyRaw);
+        copy.advSecretKey = copyBytes(advSecretKeyRaw);
     }
     if (accountDetailsRaw) {
-        copy.accountDetails = Buffer.from(accountDetailsRaw);
+        copy.accountDetails = copyBytes(accountDetailsRaw);
     }
     if (pairingCodeRaw !== undefined) {
-        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /\s/.test(pairingCodeRaw)) {
+        if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(pairingCodeRaw)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string');
         }
         copy.pairingCode = pairingCodeRaw;
@@ -240,17 +279,17 @@ const snapshotCredentials = (creds) => {
     if (pairingEphemeralRaw !== undefined) {
         const ephemeralPair = requirePairShape(pairingEphemeralRaw, 'pairingEphemeralKeyPair');
         copy.pairingEphemeralKeyPair = {
-            publicKey: Buffer.from(ephemeralPair.publicKey),
-            privateKey: Buffer.from(ephemeralPair.privateKey)
+            publicKey: copyBytes(ephemeralPair.publicKey),
+            privateKey: copyBytes(ephemeralPair.privateKey)
         };
     }
     if (pairingCodeRefRaw !== undefined) {
         if (!(pairingCodeRefRaw instanceof Uint8Array) ||
-            pairingCodeRefRaw.length === 0 ||
-            pairingCodeRefRaw.length > MAX_ACCOUNT_DETAILS_BYTES) {
+            intrinsicByteLength(pairingCodeRefRaw) === 0 ||
+            intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
         }
-        copy.pairingCodeRef = Buffer.from(pairingCodeRefRaw);
+        copy.pairingCodeRef = copyBytes(pairingCodeRefRaw);
     }
     if (pairingCodeGeneratedAtRaw !== undefined) {
         if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {

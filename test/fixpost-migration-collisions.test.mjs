@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/migration/legacy-auth/', import.meta.url))
 const GROUP = '120363012345678901@g.us'
@@ -46,6 +46,20 @@ const credsOnlySource = async (signalIdentities) => {
 }
 
 const entriesFor = (result, component) => result.report.filter((entry) => entry.component === component)
+
+// HB-625 add. 12: the golden fixture's sender-key signing pair is
+// synthetic (public/private are unrelated fills), and the save
+// boundary now refuses an inconsistent state, which would refuse
+// the whole migration. The converter keeps the entry (it must not
+// drop it silently); tests applying a fixture result swap in a
+// genuine signing pair so the migration under test is consistent.
+const makeSenderKeysConsistent = async (result) => {
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	for (const entry of result.senderKeys) {
+		entry.state.signingPublicKey = signing.publicKey
+		entry.state.signingPrivateKey = signing.privateKey
+	}
+}
 const fixtureKey = legacyCreds.signalIdentities[0].identifierKey
 const otherKey = { type: 'Buffer', data: [5, ...Array.from({ length: 32 }, (_, i) => 200 - i)] }
 
@@ -65,6 +79,7 @@ test('HB-578: two session files decoding to one address keep one record and repo
 			'the collision must be visible as a rejection, not a second moved'
 		)
 
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.sessions, 2, 'summary counts only sessions that land in the store')
@@ -85,6 +100,7 @@ test('HB-578: pre-key-01 colliding with pre-key-1 keeps one record and reports t
 			['moved', 'rejected']
 		)
 
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.preKeys, 2)
@@ -107,6 +123,7 @@ test('HB-578: two sender-key spellings decoding to one state key keep one state 
 		const groupEntries = result.report.filter((entry) => entry.component === `sender-key/${GROUP}`)
 		assert.deepEqual(groupEntries.map((entry) => entry.status).sort(), ['moved', 'rejected'])
 
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.senderKeys, 1)
@@ -123,6 +140,7 @@ test('HB-578: two LID mappings sharing one LID keep the first pair and report th
 		assert.deepEqual(result.lidMappings[0], { pnJid: '628111@s.whatsapp.net', lidJid: '99887766554433@lid' })
 		assert.equal(entriesFor(result, 'lid-mapping/628999')[0]?.status, 'rejected')
 
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const map = new IdentityMap()
 		const summary = await applyMigration(result, {
 			credsStore: new MemoryCredsStore(),
@@ -143,6 +161,7 @@ test('HB-578: applyMigration summary counts distinct destination keys even for a
 		const result = await convertLegacyAuthState(dir)
 		const first = result.sessions[0]
 		result.sessions.push({ address: first.address, serialized: '{"version":100}' })
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.sessions, result.sessions.length - 1)

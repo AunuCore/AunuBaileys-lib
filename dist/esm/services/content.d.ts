@@ -1,15 +1,11 @@
 import { type IdentityMap, type OutboundAddressDecision } from '../identity/identity.js';
 import { type ContentInput, type ViewOnceVersion } from './message-proto.js';
 export declare const BIZ_REQUIRED_KINDS: ReadonlySet<string>;
-/**
- * Deep snapshot of plain caller data (HB-1004 addenda 4/11/13/28):
- * every field and element is read exactly once and byte fields are
- * copied, so a getter-backed or later-mutated caller object cannot
- * make the validated value differ from the value that is encoded,
- * committed or dead-lettered. Cycle-safe; nesting past the encoder's
- * own cap is refused structurally instead of recursing without bound.
- */
-export declare const snapshotPlainValue: (value: unknown, seen?: Map<object, unknown>, depth?: number) => unknown;
+interface SnapshotBudget {
+    nodes: number;
+    bytes: number;
+}
+export declare const snapshotPlainValue: (value: unknown, seen?: Map<object, unknown>, depth?: number, budget?: SnapshotBudget) => unknown;
 export interface BuildOutgoingOptions {
     /** Fixed 32-byte secret, stamped verbatim. Callers supply it for tests and for poll creation (secret = poll encKey). Generated when a biz-required kind has none. */
     messageSecret?: Uint8Array;
@@ -166,4 +162,5 @@ export declare class MentionReconciler {
     /** Drops the refresh throttle table; further reconcile() calls are refused. */
     dispose(): void;
 }
+export {};
 //# sourceMappingURL=content.d.ts.map

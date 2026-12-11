@@ -281,7 +281,10 @@ test('HB-936 add. 1: a distribution snapshot from another chain is refused at lo
 	const provider = new EngineSignalProvider(store)
 	const state = await ownState(provider, store)
 	const other = await ownState(provider, store, '120363002@g.us')
-	await store.saveSenderKeyState(`own:${GROUP}`, { ...state, distributionMessage: other.distributionMessage })
+	// HB-625 add. 12: save now refuses this foreign snapshot, so
+	// plant it at the load boundary to keep testing the load guard.
+	const corrupt = { ...state, distributionMessage: other.distributionMessage }
+	store.loadSenderKeyState = async () => corrupt
 	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
 })
 
@@ -289,7 +292,10 @@ test('HB-936 add. 1: a signing private key that is not the pair of the public ke
 	const store = new InMemorySignalStore()
 	const provider = new EngineSignalProvider(store)
 	const state = await ownState(provider, store)
-	await store.saveSenderKeyState(`own:${GROUP}`, { ...state, signingPrivateKey: new Uint8Array(32).fill(0x42) })
+	// HB-625 add. 12: save now refuses this mismatched pair, so
+	// plant it at the load boundary to keep testing the load guard.
+	const corrupt = { ...state, signingPrivateKey: new Uint8Array(32).fill(0x42) }
+	store.loadSenderKeyState = async () => corrupt
 	assert.equal(await codeOf(() => provider.encryptForGroup(GROUP, enc.encode('halo'))), 'signal/corrupt-sender-key-state')
 })
 
@@ -313,10 +319,14 @@ test('HB-936 add. 2: a skipped key at the chain iteration is refused at load (no
 	const provider = new EngineSignalProvider(store)
 	const state = await ownState(provider, store)
 	assert.equal(state.iteration, 0)
-	await store.saveSenderKeyState(`own:${GROUP}`, {
+	// HB-625 add. 12: save now refuses a skipped key at the chain
+	// iteration, so plant it at the load boundary to keep testing
+	// the load guard.
+	const corrupt = {
 		...state,
 		skippedMessageKeys: [{ iteration: 0, messageKey: new Uint8Array(32).fill(9) }]
-	})
+	}
+	store.loadSenderKeyState = async () => corrupt
 	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
 })
 

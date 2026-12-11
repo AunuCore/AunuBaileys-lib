@@ -181,7 +181,7 @@ class RichMenuBuilder {
         return (0, exports.buildRichMenu)(spec);
     }
     async send(jid) {
-        if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
+        if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(jid) || !jid.includes('@')) {
             fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
         }
         if (this.sender === undefined) {
@@ -191,11 +191,22 @@ class RichMenuBuilder {
         // too (mirrors sendVia in message-builder): a null sender,
         // or one without a send() method, would otherwise throw a
         // raw TypeError out of send().
-        if (typeof this.sender !== 'object' || this.sender === null || typeof this.sender.send !== 'function') {
+        if (typeof this.sender !== 'object' || this.sender === null) {
+            return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
+        }
+        // HB-1004 addendum 64: pin sender.send from one read.
+        let send;
+        try {
+            send = this.sender.send;
+        }
+        catch {
+            return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
+        }
+        if (typeof send !== 'function') {
             return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
         }
         const built = this.build();
-        return this.sender.send(jid, built.content);
+        return send.call(this.sender, jid, built.content);
     }
 }
 exports.RichMenuBuilder = RichMenuBuilder;
@@ -208,14 +219,24 @@ const sendRichMenu = async (sender, jid, spec) => {
     if (sender === undefined) {
         fail('rich-menu-no-sender', 'sendRichMenu requires a sender port; build the menu and deliver the content yourself');
     }
-    if (typeof sender !== 'object' || sender === null || typeof sender.send !== 'function') {
+    if (typeof sender !== 'object' || sender === null) {
+        fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
+    }
+    let send;
+    try {
+        send = sender.send;
+    }
+    catch {
+        return fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
+    }
+    if (typeof send !== 'function') {
         fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
     }
     const built = (0, exports.buildRichMenu)(spec);
-    if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
+    if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(jid) || !jid.includes('@')) {
         fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
     }
-    await sender.send(jid, built.content);
+    await send.call(sender, jid, built.content);
     return built;
 };
 exports.sendRichMenu = sendRichMenu;

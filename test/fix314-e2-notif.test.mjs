@@ -253,7 +253,7 @@ test('HB-676 add. 27: rejecting async callbacks never become unhandled rejection
 		assert.equal(unhandled, 0)
 		// Later children still parse after a rejecting callback.
 		assert.ok(events.some((event) => event.name === 'blocklist.update'))
-		assert.equal(port.sent.filter((sent) => sent.tag === 'ack').length, 4)
+		assert.equal(port.sent.filter((sent) => sent.tag === 'ack').length, 0, 'no service ack; the core owns it')
 	} finally {
 		process.off('unhandledRejection', onUnhandled)
 	}
@@ -284,7 +284,9 @@ test('HB-657 add. 1: non-group notifications from the wrong sender fabricate not
 	assert.deepEqual(dirty, [])
 	assert.deepEqual(devices, [])
 	assert.deepEqual(events, [])
-	assert.equal(port.sent.filter((sent) => sent.tag === 'ack').length, 6)
+	// HB-1035 add. 1 (F3): the client core owns the notification
+	// ack; the service sends none, so this count is 0.
+	assert.equal(port.sent.filter((sent) => sent.tag === 'ack').length, 0, 'no service ack; the core owns it')
 	// Controls: the right senders still route.
 	port.emitNode('notification', notif('g', 's.whatsapp.net', 'server_sync', [node('collection', { name: 'regular_low' })]))
 	port.emitNode('notification', notif('h', '222@newsletter', 'newsletter', [node('view', {}, '7')]))

@@ -21,6 +21,7 @@ import {
 	useSingleFileAuthState,
 	useSqliteAuthState
 } from '../dist/esm/store/auth-state.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import {
 	HISTORY_SYNC_RECORDED_FIELDS,
 	HISTORY_SYNC_RECORDED_MESSAGE_TYPES,
@@ -72,14 +73,25 @@ const exerciseRoundtrip = async (auth, label) => {
 	await auth.signalStore.savePeerIdentity('628222', bytes(0x05, 33))
 	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), bytes(0x05, 33), `${label}: peer identity roundtrip`)
 
+	// HB-625 add. 12: the save boundary refuses an inconsistent
+	// sender-key state, so the round-trip fixture is a genuine
+	// provider state (valid distribution envelope, matching signing
+	// pair); byte fields stay Buffers, as the backends return them,
+	// and one skipped key behind the chain iteration keeps that
+	// field covered by the round-trip.
+	const donorStore = new InMemorySignalStore()
+	const donor = new EngineSignalProvider(donorStore)
+	await donor.createGroupSession('120363@g.us')
+	await donor.encryptForGroup('120363@g.us', new TextEncoder().encode('m1'))
+	const genuine = await donorStore.loadSenderKeyState('own:120363@g.us')
 	const senderState = {
-		keyId: 5,
-		iteration: 9,
-		chainKey: bytes(0x29),
-		signingPublicKey: bytes(0x05, 33),
-		signingPrivateKey: bytes(0x2b),
-		skippedMessageKeys: [{ iteration: 4, messageKey: bytes(0x2c) }],
-		distributionMessage: bytes(0x2d, 16)
+		keyId: genuine.keyId,
+		iteration: genuine.iteration,
+		chainKey: Buffer.from(genuine.chainKey),
+		signingPublicKey: Buffer.from(genuine.signingPublicKey),
+		signingPrivateKey: Buffer.from(genuine.signingPrivateKey),
+		skippedMessageKeys: [{ iteration: 0, messageKey: bytes(0x2c) }],
+		distributionMessage: Buffer.from(genuine.distributionMessage)
 	}
 	await auth.signalStore.saveSenderKeyState('own:120363@g.us', senderState)
 	assert.deepEqual(await auth.signalStore.loadSenderKeyState('own:120363@g.us'), senderState, `${label}: sender-key state roundtrip`)

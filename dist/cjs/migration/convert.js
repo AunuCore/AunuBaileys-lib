@@ -1072,17 +1072,34 @@ const applyMigration = async (result, targets) => {
         creds.registrationId < 0) {
         badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
-    const collectionOf = (value, field) => {
+    // HB-982 addendum 19: each collection's raw length is checked
+    // against a coarse cap (4x its distinct cap, so duplicate
+    // records that collapse under the distinct check below still
+    // apply) BEFORE the snapshot or any validation loop reads an
+    // element — spreading and validating a host-sized collection
+    // whole, only to refuse it at the distinct cap afterwards,
+    // materialised and copied every entry first. The snapshot is
+    // taken by index under the coarse cap, never by spread.
+    const collectionOf = (value, field, distinctCap) => {
         if (!Array.isArray(value)) {
             badResult(`applyMigration needs result.${field} to be an array`, field);
         }
-        return [...value];
+        const entries = value;
+        const count = entries.length;
+        if (count > distinctCap * 4) {
+            badResult(`applyMigration needs result.${field} to hold at most ${distinctCap} distinct entries`, field);
+        }
+        const snapshot = [];
+        for (let index = 0; index < count; index += 1) {
+            snapshot.push(entries[index]);
+        }
+        return snapshot;
     };
-    const preKeyEntries = collectionOf(preKeysRaw, 'preKeys');
-    const sessionEntries = collectionOf(sessionsRaw, 'sessions');
-    const peerIdentityEntries = collectionOf(peerIdentitiesRaw, 'peerIdentities');
-    const senderKeyEntries = collectionOf(senderKeysRaw, 'senderKeys');
-    const lidMappingEntries = collectionOf(lidMappingsRaw, 'lidMappings');
+    const preKeyEntries = collectionOf(preKeysRaw, 'preKeys', MAX_PRE_KEY_FILES);
+    const sessionEntries = collectionOf(sessionsRaw, 'sessions', MAX_APPLY_SESSIONS);
+    const peerIdentityEntries = collectionOf(peerIdentitiesRaw, 'peerIdentities', MAX_PEER_IDENTITIES);
+    const senderKeyEntries = collectionOf(senderKeysRaw, 'senderKeys', MAX_SENDER_KEY_FILES);
+    const lidMappingEntries = collectionOf(lidMappingsRaw, 'lidMappings', MAX_LID_MAPPINGS);
     if (appStateSyncKeysRaw !== undefined && !Array.isArray(appStateSyncKeysRaw)) {
         badResult('applyMigration needs result.appStateSyncKeys to be an array when present', 'appStateSyncKeys');
     }

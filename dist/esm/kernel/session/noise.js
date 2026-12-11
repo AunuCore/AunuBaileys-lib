@@ -311,8 +311,11 @@ export class FrameReassembler {
         if (chunk.length >= REASSEMBLER_DIRECT_SEGMENT_BYTES) {
             // A large arrival is kept whole; pending scratch bytes came
             // first, so the scratch is sealed into the list ahead of it.
+            // HB-1004 addendum 65: copy it — holding the caller's chunk
+            // live let a post-push mutation rewrite the buffered frame
+            // (the small-chunk path already copies into scratch).
             this.sealScratch();
-            this.segments.push(chunk);
+            this.segments.push(new Uint8Array(chunk));
             return;
         }
         if (this.scratchLength + chunk.length > this.scratch.length) {

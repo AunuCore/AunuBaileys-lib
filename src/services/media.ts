@@ -140,10 +140,14 @@ export const isAllowedMediaHost = (hostname: string): boolean => {
  * reports 'ready' / 'usable' for a locator the download then
  * refuses before any fetch.
  */
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// /\s/ guard alone let them ride verbatim into fetches and protos.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+
 export const isValidMediaDirectPath = (value: unknown): value is string =>
 	// HB-1021: a whitespace-only remainder ('/   ') is not a locator —
 	// it fetched verbatim and embedded into outgoing protos.
-	typeof value === 'string' && value.startsWith('/') && !/\s/.test(value) && !value.split('/').includes('..')
+	typeof value === 'string' && value.startsWith('/') && !CONTROL_OR_SPACE.test(value) && !value.split('/').includes('..')
 
 /**
  * Whether a download url is shaped the way the downloader accepts
@@ -156,7 +160,7 @@ export const isValidMediaDownloadUrl = (value: unknown): value is string => {
 	// HB-1018 addendum 15: whitespace anywhere is refused —
 	// new URL silently trims padding, so a padded locator used
 	// to pass here and ride verbatim into protos.
-	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+	if (typeof value !== 'string' || value.length === 0 || CONTROL_OR_SPACE.test(value)) {
 		return false
 	}
 
@@ -181,7 +185,7 @@ export const isValidMediaDownloadUrl = (value: unknown): value is string => {
  * allowlist, never the raw input.
  */
 const parseMediaHost = (raw: unknown): string => {
-	if (typeof raw !== 'string' || raw.length === 0) {
+	if (typeof raw !== 'string' || raw.length === 0 || CONTROL_OR_SPACE.test(raw)) {
 		throw new KernelError('service/invalid-request', 'downloadMedia requires a media host that is a plain hostname', {})
 	}
 
@@ -229,12 +233,23 @@ const plainHostnameOrUndefined = (raw: unknown): string | undefined => {
  * decrypt it (SCAN-G1). A malformed supplied key is rejected with the
  * same error downloadMedia uses, never silently replaced.
  */
+// HB-1004 addendum 68: an own 'length' property shadows the
+// typed-array length, so a zero-byte key could claim 32 and pass
+// the gate below, encrypting under an empty key. The prototype
+// getter reports the real length without copying first.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array.prototype) as object,
+	'length'
+)?.get
+const trueByteLength = (value: Uint8Array): number =>
+	typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+
 const resolveUploadMediaKey = (provided: Uint8Array | undefined): Uint8Array => {
 	if (provided === undefined) {
 		return new Uint8Array(randomBytes(32))
 	}
 
-	if (!(provided instanceof Uint8Array) || provided.length !== 32) {
+	if (!(provided instanceof Uint8Array) || trueByteLength(provided) !== 32) {
 		throw new KernelError('service/invalid-request', 'uploadMedia requires a 32-byte media key', {})
 	}
 
@@ -315,6 +330,13 @@ const MAX_TIMER_MS = 2_147_483_647
  * survive, duplicates collapse, order is preserved. Anything else is
  * ignored rather than trusted as a hostname.
  */
+// HB-982 addendum 11: host collections are capped before they are
+// materialised or retained — a wire/caller list of tens of
+// thousands was spread, deduplicated and cached whole, then
+// iterated on every attempt. Real lists are a handful of hosts.
+const MAX_MEDIA_HOSTS = 64
+const MAX_MEDIA_HOST_SCAN = 256
+
 const sanitizeCustomUploadHosts = (value: string[] | undefined): string[] => {
 	if (!Array.isArray(value)) {
 		return []
@@ -322,7 +344,9 @@ const sanitizeCustomUploadHosts = (value: string[] | undefined): string[] => {
 
 	const seen = new Set<string>()
 	const hosts: string[] = []
-	for (const entry of [...value]) {
+	const scan = Math.min(value.length, MAX_MEDIA_HOST_SCAN)
+	for (let index = 0; index < scan && hosts.length < MAX_MEDIA_HOSTS; index += 1) {
+		const entry = value[index]
 		if (typeof entry !== 'string') {
 			continue
 		}
@@ -353,6 +377,10 @@ const dedupHostnames = (conn: MediaConnInfo | undefined): string[] => {
 	const seen = new Set<string>()
 	const hostnames: string[] = []
 	for (const entry of conn?.hosts ?? []) {
+		if (hostnames.length >= MAX_MEDIA_HOSTS) {
+			break
+		}
+
 		const hostname = plainHostnameOrUndefined(entry.hostname)
 		if (hostname !== undefined && !seen.has(hostname)) {
 			seen.add(hostname)
@@ -1072,12 +1100,24 @@ export class MediaService implements DomainService {
 	private uploadHostnames(conn: MediaConnInfo): string[] {
 		const seen = new Set<string>()
 		const hostnames: string[] = []
-		for (const raw of [...this.customUploadHosts, ...conn.hosts.map((entry) => entry.hostname)]) {
+		const consider = (raw: string): void => {
+			if (hostnames.length >= MAX_MEDIA_HOSTS) {
+				return
+			}
+
 			const hostname = plainHostnameOrUndefined(raw)
 			if (hostname !== undefined && !seen.has(hostname)) {
 				seen.add(hostname)
 				hostnames.push(hostname)
 			}
+		}
+
+		for (const raw of this.customUploadHosts) {
+			consider(raw)
+		}
+
+		for (const entry of conn.hosts) {
+			consider(entry.hostname)
 		}
 
 		return hostnames
@@ -1119,18 +1159,32 @@ export class MediaService implements DomainService {
 		const connNode = childOf(result, 'media_conn')
 		const auth = attrOf(connNode, 'auth')
 		// HB-1021: a whitespace-only auth is an absent auth.
-		if (!connNode || !auth || auth.trim().length === 0) {
+		// HB-1018 addendum 25: whitespace/control anywhere in the
+		// auth is refused, not encoded into the upload url.
+		if (!connNode || !auth || CONTROL_OR_SPACE.test(auth)) {
 			throw new KernelError('service/invalid-response', 'media_conn response is missing the media_conn node or its auth', {})
 		}
 
+		// HB-982 addendum 11: cap the advertised hosts before
+		// mapping/retaining them in the cache snapshot.
+		// HB-1004 addendum 61: each attr is read exactly once —
+		// re-reading maxContentLengthBytes let a getter answer
+		// one limit to the presence check and another to the
+		// sanitiser.
 		const hosts = childrenNamed(connNode, 'host')
-			.map((entry) => ({
-				hostname: attrOf(entry, 'hostname') ?? '',
-				...(attrOf(entry, 'maxContentLengthBytes') !== undefined
-					? { maxContentLengthBytes: sanitizeInt(attrOf(entry, 'maxContentLengthBytes'), 0) }
-					: {})
-			}))
+			.slice(0, MAX_MEDIA_HOST_SCAN)
+			.map((entry) => {
+				const hostname = attrOf(entry, 'hostname') ?? ''
+				const maxContentLengthBytes = attrOf(entry, 'maxContentLengthBytes')
+				return {
+					hostname,
+					...(maxContentLengthBytes !== undefined
+						? { maxContentLengthBytes: sanitizeInt(maxContentLengthBytes, 0) }
+						: {})
+				}
+			})
 			.filter((entry) => entry.hostname.length > 0)
+			.slice(0, MAX_MEDIA_HOSTS)
 		if (hosts.length === 0) {
 			throw new KernelError('service/invalid-response', 'media_conn response carried no usable host', {})
 		}
@@ -1396,7 +1450,7 @@ export class MediaService implements DomainService {
 						if (
 							// HB-1018 addendum 15: a padded url is refused,
 							// not embedded verbatim (new URL trims it).
-							/\s/.test(mediaUrl) ||
+							CONTROL_OR_SPACE.test(mediaUrl) ||
 							parsedUrl === undefined ||
 							parsedUrl.protocol !== 'https:' ||
 							// HB-878 addendum 5: an explicit
@@ -1750,8 +1804,13 @@ export class MediaService implements DomainService {
 				// null first answer become a valid range second.
 				const responseOk = response.ok
 				const responseStatus = response.status
-				const rangeHeader = response.headers?.get('content-range')
-				const lengthHeader = response.headers?.get('content-length')
+				// HB-1004 addendum 61: pin the headers object once —
+				// re-reading response.headers per header let a getter
+				// pair a range from one answer with a length from
+				// another.
+				const responseHeaders = response.headers
+				const rangeHeader = responseHeaders?.get('content-range')
+				const lengthHeader = responseHeaders?.get('content-length')
 				if (!responseOk && responseStatus !== 206) {
 					// HB-1010: the error body is never read; the
 					// catch below cancels it (bodyReadStarted is
@@ -2204,6 +2263,14 @@ export class MediaService implements DomainService {
 		}
 
 		if (request.url) {
+			// HB-1018 addendum 25: new URL strips tabs/newlines and
+			// trims padding, so a control-bearing url must be
+			// refused before parsing, not fetched as its cleaned
+			// form while the raw value rides elsewhere.
+			if (typeof request.url !== 'string' || CONTROL_OR_SPACE.test(request.url)) {
+				throw new KernelError('service/invalid-request', 'downloadMedia requires a valid download url', {})
+			}
+
 			let parsed: URL
 			try {
 				parsed = new URL(request.url)
@@ -2357,7 +2424,7 @@ export class MediaService implements DomainService {
 				// forever. The rejection handler keeps it from ever
 				// becoming an orphan rejection.
 				try {
-					void reader.cancel().catch(() => {})
+					void Promise.resolve(reader.cancel()).catch(() => {})
 				} catch {
 					// A synchronously throwing cancel is equally best-effort.
 				}

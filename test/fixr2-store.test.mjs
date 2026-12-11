@@ -113,6 +113,17 @@ const makeRealLegacySource = async () => {
 test('HB-608: applyMigration stores the signed pre-key as 33 bytes with the 0x05 prefix', async () => {
 	const result = await convertLegacyAuthState(FIXTURE_DIR)
 	assert.equal(result.signedPreKey.keyPair.publicKey.length, 32, 'the converter itself still carries the raw 32-byte form')
+	// HB-625 add. 12: the golden fixture's sender-key signing pair is
+	// synthetic (public/private are unrelated fills), and the save
+	// boundary now refuses an inconsistent state, which would refuse
+	// the whole migration. The converter keeps the entry (it must not
+	// drop it silently); this fixture swaps in a genuine signing pair
+	// so the migration under test is a consistent one.
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	for (const entry of result.senderKeys) {
+		entry.state.signingPublicKey = signing.publicKey
+		entry.state.signingPrivateKey = signing.privateKey
+	}
 
 	const store = new InMemorySignalStore()
 	await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
@@ -223,6 +234,25 @@ test('HB-613: adapter caps sender-key states at 1000, evicting the first state k
 // ---- HB-625: malformed save records reject with the structured error --------
 
 const b64Of = (arr) => Buffer.from(arr).toString('base64')
+
+/**
+ * A consistent sender-key state for the HB-625 control roundtrip:
+ * since HB-625 add. 12 the save boundary refuses a state whose
+ * signing private key is not the pair of the public key, whose
+ * distribution snapshot is garbage, or whose skipped keys sit
+ * at/ahead of the chain — all three held for the old fill-byte
+ * fixture. A genuine provider state (advanced two steps so a
+ * behind-the-chain skipped key is consistent) is the valid record.
+ */
+const genuineSenderState = async () => {
+	const donorStore = new InMemorySignalStore()
+	const donor = new EngineSignalProvider(donorStore)
+	await donor.createGroupSession('group@g.us')
+	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m1'))
+	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m2'))
+	const state = await donorStore.loadSenderKeyState('own:group@g.us')
+	return { ...state, skippedMessageKeys: [{ iteration: 1, messageKey: bytes(32, 8) }] }
+}
 const validSenderState = () => ({
 	keyId: 1,
 	iteration: 0,
@@ -275,7 +305,7 @@ for (const [label, makeStore, code] of [
 		assert.ok(sameBytes(loadedPreKey.keyPair.publicKey, preKey.keyPair.publicKey))
 		assert.ok(sameBytes(loadedPreKey.keyPair.privateKey, preKey.keyPair.privateKey))
 
-		const state = validSenderState()
+		const state = await genuineSenderState()
 		await store.saveSenderKeyState('group@g.us', state)
 		const loaded = await store.loadSenderKeyState('group@g.us')
 		assert.ok(sameBytes(loaded.chainKey, state.chainKey))

@@ -30,6 +30,22 @@ const fail = (code, message, context) => {
 export const MAX_NATIVE_FLOW_PARAMS_BYTES = 65536;
 /** Wrapper unwrapping bound, aligned with the tree's media classifier. */
 const MAX_UNWRAP_DEPTH = 16;
+// HB-982 addendum 5: collection caps aligned with the sibling
+// checkNativeFlowButtons bound (256) and the rich-submessage
+// bound (64); snapshots stop at cap+1 reads.
+const MAX_FLOW_BUTTONS = 256;
+const MAX_REVIEW_PAY_ITEMS = 256;
+const MAX_PAYMENT_SETTINGS = 64;
+const boundedSnapshot = (value, cap, code, what) => {
+    const snapshot = [];
+    for (const entry of value) {
+        snapshot.push(entry);
+        if (snapshot.length > cap) {
+            fail(code, `${what} carries at most ${cap} entries`, { what });
+        }
+    }
+    return snapshot;
+};
 const REVIEW_AND_PAY = 'review_and_pay';
 const WRAPPER_KEYS = [
     'ephemeralMessage',
@@ -57,7 +73,7 @@ const reqText = (value, code, what) => {
 /** HB-1018 addendum 11: identifier-shaped values (reference, payment identifier, button name) carry no whitespace at all — 'a b' is not an identifier. */
 const reqIdText = (value, code, what) => {
     const text = reqText(value, code, what);
-    if (/\s/.test(text)) {
+    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
         fail(code, `${what} must not contain whitespace`, { what });
     }
     return text;
@@ -108,7 +124,7 @@ const readPaymentSettings = (value) => {
         return [{ identifier: checkIdentifier(value['identifier'], 'payment_settings.identifier') }];
     }
     if (Array.isArray(value) && value.length > 0) {
-        return value.map((entry, index) => {
+        return boundedSnapshot(value, MAX_PAYMENT_SETTINGS, 'review-pay-invalid-payment-settings', 'payment_settings').map((entry, index) => {
             const record = reqRecord(entry, 'review-pay-invalid-payment-settings', `payment_settings[${index}]`);
             return { identifier: checkIdentifier(record['identifier'], `payment_settings[${index}].identifier`) };
         });
@@ -149,7 +165,7 @@ export const validateReviewAndPayParams = (value) => {
         }
     };
     let itemSum = 0n;
-    const items = itemsRaw.map((entry, index) => {
+    const items = boundedSnapshot(itemsRaw, MAX_REVIEW_PAY_ITEMS, 'review-pay-invalid-order', 'order.items').map((entry, index) => {
         const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `order.items[${index}]`);
         const { amount, big } = readAmount(itemRecord['amount'], `order.items[${index}].amount`);
         checkOffset(amount.offset, `order.items[${index}].amount`);
@@ -296,7 +312,7 @@ const validateFlow = (flow, wrappers) => {
         }
         messageVersion = rawVersion;
     }
-    const buttons = buttonsRaw.map((entry, index) => {
+    const buttons = boundedSnapshot(buttonsRaw, MAX_FLOW_BUTTONS, 'native-flow-invalid-button', 'buttons').map((entry, index) => {
         const button = reqRecord(entry, 'native-flow-invalid-button', `buttons[${index}]`);
         const name = reqIdText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`);
         const rawButtonParams = button['buttonParamsJson'] ?? button['paramsJson'];
@@ -426,7 +442,7 @@ export const buildReviewAndPayMessage = (input) => {
         }
     };
     let itemSum = 0n;
-    const items = itemsRaw.map((entry, index) => {
+    const items = boundedSnapshot(itemsRaw, MAX_REVIEW_PAY_ITEMS, 'review-pay-invalid-order', 'reviewAndPay.items').map((entry, index) => {
         const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `reviewAndPay.items[${index}]`);
         const { amount, big } = builderAmount(itemRecord['amount'], `reviewAndPay.items[${index}].amount`);
         takeOffset(amount.offset, `reviewAndPay.items[${index}].amount`);
@@ -498,16 +514,29 @@ export const buildReviewAndPayMessage = (input) => {
 };
 /** Build and deliver a review_and_pay message through an injected sender port. */
 export const sendReviewAndPay = async (sender, chatJid, input) => {
-    if (!isRecord(sender) || typeof sender.send !== 'function') {
+    if (!isRecord(sender)) {
+        return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
+    }
+    // HB-1004 addendum 58: pin sender.send from one read — a
+    // getter flip sent through an unvalidated transport and a
+    // throwing second read escaped raw.
+    let send;
+    try {
+        send = sender.send;
+    }
+    catch {
+        return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
+    }
+    if (typeof send !== 'function') {
         return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
     }
     // HB-1018 addendum 11: ' @s.whatsapp.net' passed the
     // length+'@' guard and was sent to as a ghost target.
-    if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /\s/.test(chatJid)) {
+    if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /[\s\u0000-\u001f\u007f]/.test(chatJid)) {
         return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a non-empty JID string');
     }
     const built = buildReviewAndPayMessage(input);
-    return sender.send(chatJid, built.content);
+    return send.call(sender, chatJid, built.content);
 };
 // ---- legacy interactive -> native-flow conversion (FIX303-EXT F2) --------------------------
 // Classic buttons/list shapes are no longer rendered by current clients, so the
@@ -536,7 +565,7 @@ const reqLegacyText = (value, what) => {
 /** HB-1018 addendum 11: button/row ids carry no whitespace at all. */
 const reqLegacyIdText = (value, what) => {
     const text = reqLegacyText(value, what);
-    if (/\s/.test(text)) {
+    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
         fail('legacy-interactive-invalid', `${what} must not contain whitespace`, { what });
     }
     return text;
@@ -584,7 +613,7 @@ const convertButtons = (input) => {
     if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
         fail('legacy-interactive-invalid', 'buttons.buttons must be a non-empty array', { what: 'buttons.buttons' });
     }
-    const buttons = buttonsRaw.map((entry, index) => {
+    const buttons = boundedSnapshot(buttonsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'buttons.buttons').map((entry, index) => {
         const button = reqLegacyRecord(entry, `buttons.buttons[${index}]`);
         const displayText = reqLegacyText(button['displayText'], `buttons.buttons[${index}].displayText`);
         const buttonId = reqLegacyIdText(button['buttonId'], `buttons.buttons[${index}].buttonId`);
@@ -606,7 +635,7 @@ const convertList = (input) => {
     if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
         fail('legacy-interactive-invalid', 'list.sections must be a non-empty array', { what: 'list.sections' });
     }
-    const sections = sectionsRaw.map((sectionEntry, sectionIndex) => {
+    const sections = boundedSnapshot(sectionsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'list.sections').map((sectionEntry, sectionIndex) => {
         const section = reqLegacyRecord(sectionEntry, `list.sections[${sectionIndex}]`);
         const rowsRaw = section['rows'];
         if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
@@ -614,7 +643,7 @@ const convertList = (input) => {
                 what: `list.sections[${sectionIndex}].rows`
             });
         }
-        const rows = rowsRaw.map((rowEntry, rowIndex) => {
+        const rows = boundedSnapshot(rowsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', `list.sections[${sectionIndex}].rows`).map((rowEntry, rowIndex) => {
             const row = reqLegacyRecord(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`);
             const rowTitle = reqLegacyText(row['title'], `list.sections[${sectionIndex}].rows[${rowIndex}].title`);
             const rowId = reqLegacyIdText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`);

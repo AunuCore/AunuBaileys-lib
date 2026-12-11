@@ -34,6 +34,11 @@ export const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000;
  */
 export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000;
 const MAX_PAIRING_REF_BYTES = 4096;
+/** Raw phone-input character cap judged before any formatting strip (HB-982 addendum 15). */
+const MAX_PAIRING_PHONE_INPUT_CHARS = 64;
+/** Caps for node-error code/text carried into structured errors (HB-1018 addendum 22). */
+const MAX_NODE_ERROR_CODE_CHARS = 64;
+const MAX_NODE_ERROR_TEXT_CHARS = 256;
 /**
  * The pairing-code alphabet the server decodes (HB-906): Crockford
  * Base32 — digits 1–9 and the uppercase letters except I, O and U.
@@ -93,6 +98,12 @@ export class PairingRateLimitError extends SessionError {
 export const normalizePairingPhone = (input) => {
     if (typeof input !== 'string') {
         throw new SessionError('bad-pairing-phone', `a pairing phone number must be a string, got ${typeof input}`);
+    }
+    // HB-982 addendum 15: cap the raw input before the formatting
+    // strip materializes a copy of it — 15 digits plus formatting
+    // never needs more than this, however much padding a caller adds.
+    if (input.length > MAX_PAIRING_PHONE_INPUT_CHARS) {
+        throw new SessionError('bad-pairing-phone', 'a pairing phone number must normalize to 6–15 digits', { length: input.length });
     }
     const digits = input.replace(/[\s()\-]/g, '').replace(/^\+/, '');
     if (!/^[0-9]{6,15}$/.test(digits)) {
@@ -154,6 +165,17 @@ const refToBuffer = (ref) => {
     if (ref === undefined) {
         return undefined;
     }
+    // HB-982 addendum 15: judge the length before copying/encoding —
+    // a string's UTF-8 byte length is never below its character
+    // count, so an over-cap character count is already over cap.
+    if (typeof ref === 'string') {
+        if (ref.length === 0 || ref.length > MAX_PAIRING_REF_BYTES) {
+            return undefined;
+        }
+    }
+    else if (ref.byteLength === 0 || ref.byteLength > MAX_PAIRING_REF_BYTES) {
+        return undefined;
+    }
     const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(ref);
     return bytes.length > 0 && bytes.length <= MAX_PAIRING_REF_BYTES ? bytes : undefined;
 };
@@ -198,10 +220,10 @@ export const buildPairingCompanionHelloNode = (input) => {
     const phone = input && typeof input === 'object' ? input.phone : undefined;
     const code = input && typeof input === 'object' ? input.code : undefined;
     const ephemeralPublicKey = input && typeof input === 'object' ? input.ephemeralPublicKey : undefined;
-    if (typeof phone !== 'string' || phone.trim().length === 0 || /\s/.test(phone)) {
+    if (typeof phone !== 'string' || phone.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(phone)) {
         throw new SessionError('bad-pairing-phone', 'a pairing phone number must be a non-empty string without whitespace');
     }
-    if (typeof code !== 'string' || code.trim().length === 0 || /\s/.test(code)) {
+    if (typeof code !== 'string' || code.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(code)) {
         throw new SessionError('bad-pairing-code', 'a pairing code must be a non-empty string without whitespace');
     }
     if (!(ephemeralPublicKey instanceof Uint8Array) || ephemeralPublicKey.length !== 32) {
@@ -303,7 +325,7 @@ export const buildCompanionFinishNode = (ref) => {
     // zero-byte content — refuse both structured instead. Byte refs
     // stay byte-exact (a space byte is legitimate binary content);
     // only the empty/oversized shapes refToBuffer rejects are refused.
-    if (typeof ref === 'string' && (ref.trim().length === 0 || /\s/.test(ref))) {
+    if (typeof ref === 'string' && (ref.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(ref))) {
         throw new SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes');
     }
     const bytes = typeof ref === 'string' || ref instanceof Uint8Array ? refToBuffer(ref) : undefined;
@@ -382,8 +404,19 @@ export const classifyNodeError = (input) => {
     // code/text is absent (it used to classify as a node-error
     // carrying stanzaCode ' '), and a padded ' 429 ' must still
     // classify as the rate limit it names.
-    const code = typeof codeRaw === 'string' && codeRaw.trim().length > 0 ? codeRaw.trim() : undefined;
-    const text = typeof textRaw === 'string' && textRaw.trim().length > 0 ? textRaw.trim() : undefined;
+    // HB-1018 addendum 22: code/text land in the error message and
+    // its structured fields — control bytes (a newline above all)
+    // inject log lines, and an unbounded text bloats every surface
+    // that prints the error. Sanitize to plain text and cap both.
+    const sanitize = (value, cap) => {
+        if (typeof value !== 'string') {
+            return undefined;
+        }
+        const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, cap);
+        return cleaned.length > 0 ? cleaned : undefined;
+    };
+    const code = sanitize(codeRaw, MAX_NODE_ERROR_CODE_CHARS);
+    const text = sanitize(textRaw, MAX_NODE_ERROR_TEXT_CHARS);
     if (code === undefined && text === undefined) {
         return undefined;
     }
@@ -1005,7 +1038,18 @@ export class PairingCodeManager {
         // HB-924 repair below.
         let chainTimer;
         const chainBound = new Promise((resolve) => {
-            chainTimer = this.setTimer(resolve, this.saveTimeoutMs);
+            // HB-676 addendum 35: a throwing injected setTimer used to
+            // reject this promise, poisoning saveChain (documented
+            // never-rejecting) with an orphan rejection — every later
+            // save, the rollback included, then never reached the host.
+            // A broken timer degrades the chain bound to immediate;
+            // serialization through `underlying` still orders writes.
+            try {
+                chainTimer = this.setTimer(resolve, this.saveTimeoutMs);
+            }
+            catch {
+                resolve();
+            }
         });
         this.saveChain = Promise.race([
             underlying.catch(() => {
@@ -1041,10 +1085,20 @@ export class PairingCodeManager {
             await Promise.race([
                 underlying,
                 new Promise((_resolve, reject) => {
-                    timer = this.setTimer(() => {
-                        timedOut = true;
-                        reject(new SessionError('creds-save-timeout', `the credential store did not answer "saveCreds" within ${this.saveTimeoutMs}ms`, { operation: 'saveCreds', timeoutMs: this.saveTimeoutMs }));
-                    }, this.saveTimeoutMs);
+                    // HB-676 addendum 35: same broken-timer guard on the
+                    // caller race — a raw host throw must not escape as
+                    // the save's failure shape.
+                    try {
+                        timer = this.setTimer(() => {
+                            timedOut = true;
+                            reject(new SessionError('creds-save-timeout', `the credential store did not answer "saveCreds" within ${this.saveTimeoutMs}ms`, { operation: 'saveCreds', timeoutMs: this.saveTimeoutMs }));
+                        }, this.saveTimeoutMs);
+                    }
+                    catch {
+                        reject(new SessionError('creds-save-failed', 'the injected save timer threw before the credential save could be bounded', {
+                            operation: 'saveCreds'
+                        }));
+                    }
                 })
             ]);
         }

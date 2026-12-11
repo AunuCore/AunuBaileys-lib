@@ -35,6 +35,12 @@ const fail = (code, message, context) => {
 };
 const invalid = (message, context) => fail('invalid-request', message, context);
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// /\s/ guard alone let them ride verbatim into locators and JIDs.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+// HB-982 addendum 11: mentions take the encoder's 256 bound,
+// checked before any copy of the caller's array is made.
+const MAX_MENTIONS = 256;
 /** Local bounds on the raw media the convenience accepts, matching the recorded sound-sticker limits. */
 exports.SOUND_STICKER_MAX_STICKER_BYTES = 5 * 1024 * 1024;
 exports.SOUND_STICKER_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
@@ -105,10 +111,18 @@ const resolveSoundStickerOptions = (input) => {
     }
     const mentions = record['mentions'];
     if (mentions !== undefined) {
+        if (!Array.isArray(mentions) || mentions.length > MAX_MENTIONS) {
+            return invalid('stickerAudio.mentions must be an array of JID strings');
+        }
         // HB-1004 addendum 31: snapshot before validating, as
-        // on the plain sticker surface.
-        const snapshot = Array.isArray(mentions) ? [...mentions] : [];
-        if (!Array.isArray(mentions) || snapshot.some((jid) => typeof jid !== 'string')) {
+        // on the plain sticker surface — but only after the
+        // HB-982 addendum 11 cap above, so an oversized list is
+        // refused without being spread whole first.
+        const snapshot = [];
+        for (let index = 0; index < mentions.length; index += 1) {
+            snapshot.push(mentions[index]);
+        }
+        if (snapshot.some((jid) => typeof jid !== 'string')) {
             return invalid('stickerAudio.mentions must be an array of JID strings');
         }
         resolved.mentions = snapshot;
@@ -144,7 +158,7 @@ const validateUploadedMedia = (raw, what) => {
     const mediaKeyTimestamp = record['mediaKeyTimestamp'];
     // HB-1018 addendum 15: whitespace anywhere in the locator
     // is refused, not carried verbatim into the content.
-    if (typeof url !== 'string' || url.trim().length === 0 || /\s/.test(url)) {
+    if (typeof url !== 'string' || url.length === 0 || CONTROL_OR_SPACE.test(url)) {
         return invalid(`the sound sticker upload port must answer a ${what} descriptor with a non-empty url`);
     }
     if (!(fileSha256 instanceof Uint8Array)) {
@@ -283,10 +297,14 @@ exports.buildSoundSticker = buildSoundSticker;
  * through the sender port's normal content path.
  */
 const sendSoundSticker = async (sender, jidInput, stickerInput, audioInput, upload, optionsInput) => {
-    if (sender === null || sender === undefined || typeof sender !== 'object' || typeof sender.send !== 'function') {
+    // HB-1004 addendum 61: pin sender.send exactly once —
+    // validating it and re-reading it for the call let a getter
+    // flip to an unvalidated function (or throw raw).
+    const send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined;
+    if (typeof send !== 'function') {
         return fail('sound-sticker-no-sender', 'sendSoundSticker requires a sender port with a send() method');
     }
-    if (typeof jidInput !== 'string' || jidInput.trim().length === 0 || /\s/.test(jidInput)) {
+    if (typeof jidInput !== 'string' || jidInput.length === 0 || CONTROL_OR_SPACE.test(jidInput)) {
         return invalid('sendSoundSticker requires the target chat JID as a non-empty string');
     }
     // Channel parity (D-1768-A): a newsletter target uploads both
@@ -294,7 +312,7 @@ const sendSoundSticker = async (sender, jidInput, stickerInput, audioInput, uplo
     // flag, exactly as before.
     const uploadOptions = (0, identity_js_1.classifyAddress)(jidInput) === 'newsletter' ? { newsletter: true } : undefined;
     const built = await (0, exports.buildSoundSticker)(upload, stickerInput, audioInput, optionsInput, uploadOptions);
-    await sender.send(jidInput, built.content);
+    await send.call(sender, jidInput, built.content);
     return built;
 };
 exports.sendSoundSticker = sendSoundSticker;

@@ -20,7 +20,7 @@ import { AppStatePatcher, SYNC_ACTION_FIELD, boolAction, type AppStatePatchSpec 
 import { buildMessageProto, type ChatThemeInput, type ChatThemeWallpaperInput, type ContentInput } from './message-proto.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { unsupportedError } from './iq.js'
+import { isCleanIdentifier, unsupportedError } from './iq.js'
 
 export interface ChatModification {
 	archive?: boolean
@@ -47,7 +47,9 @@ const textEncoder = new TextEncoder()
  * by message id ' ' and reported success.
  */
 const reqNonBlankId = (value: unknown, message: string): string => {
-	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+	// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+	// overlong ids name nothing either (shared predicate).
+	if (!isCleanIdentifier(value)) {
 		throw new KernelError('service/invalid-request', message, {})
 	}
 
@@ -170,7 +172,7 @@ export class ChatsService implements DomainService {
 		// ride into every patch index and resolve as a success.
 		// HB-1018 add. 14: whitespace anywhere in the identifier
 		// names no chat either — it departed verbatim.
-		if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+		if (!isCleanIdentifier(jid)) {
 			throw new KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {})
 		}
 
@@ -448,7 +450,7 @@ export class ChatsService implements DomainService {
 		for (const jid of jidList) {
 			// HB-858 add. 1: same whitespace facet as chatModify.
 			// HB-1018 add. 14: whitespace anywhere neither.
-			if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+			if (!isCleanIdentifier(jid)) {
 				throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {})
 			}
 		}

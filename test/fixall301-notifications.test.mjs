@@ -1,11 +1,12 @@
 // Fix-All 3.0.1 regression tests.
 // HB-565: the group notification type on the wire is 'w:gp2'; stanzas
 // carrying it must produce the same events as the group surface has
-// always declared, and must be acked.
+// always declared. (The ack is the client core's since HB-1035
+// add. 1; the service sends none — see the acksOf note below.)
 // HB-551: group setting-change children (announcement, locked,
 // ephemeral, member_add_mode, membership_approval_mode and their
 // negations) must emit groups.update with the existing update shape
-// instead of being silently dropped while the stanza is acked.
+// instead of being silently dropped.
 // Fully offline, against a fake SessionPort.
 
 import assert from 'node:assert/strict'
@@ -91,6 +92,10 @@ const makeService = () => {
 	return { port, events, service }
 }
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const acksOf = (port) => port.sent.filter((entry) => entry.tag === 'ack')
 
 const gp2 = (id, children) =>
@@ -98,7 +103,7 @@ const gp2 = (id, children) =>
 
 // ---- HB-565 -----------------------------------------------------------------
 
-test('HB-565: w:gp2 add notification emits group-participants.update and is acked', async () => {
+test('HB-565: w:gp2 add notification emits group-participants.update and the service sends no ack', async () => {
 	const { port, events } = makeService()
 	port.emitNode('notification', gp2('F301-add', [node('add', {}, [node('participant', { jid: ADDED })])]))
 	await flush()
@@ -106,9 +111,7 @@ test('HB-565: w:gp2 add notification emits group-participants.update and is acke
 		{ name: 'group-participants.update', payload: { id: GROUP, participants: [ADDED], action: 'add', author: ACTOR } }
 	])
 	const acks = acksOf(port)
-	assert.equal(acks.length, 1)
-	assert.equal(acks[0].attrs.type, 'w:gp2')
-	assert.equal(acks[0].attrs.to, GROUP)
+	assert.equal(acks.length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-565: w:gp2 subject notification emits groups.update', async () => {
@@ -116,7 +119,7 @@ test('HB-565: w:gp2 subject notification emits groups.update', async () => {
 	port.emitNode('notification', gp2('F301-subject', [node('subject', { subject: 'Nama Grup Baru' })]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, subject: 'Nama Grup Baru', author: ACTOR }] } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 // ---- HB-551 -----------------------------------------------------------------
@@ -130,7 +133,7 @@ test('HB-551: announcement / not_announcement emit groups.update with announce',
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: true, author: ACTOR }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, announce: false, author: ACTOR }] } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-551: locked / unlocked emit groups.update with restrict', async () => {
@@ -142,7 +145,7 @@ test('HB-551: locked / unlocked emit groups.update with restrict', async () => {
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: true, author: ACTOR }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, restrict: false, author: ACTOR }] } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-551: ephemeral / not_ephemeral emit groups.update with ephemeralDuration', async () => {
@@ -154,7 +157,7 @@ test('HB-551: ephemeral / not_ephemeral emit groups.update with ephemeralDuratio
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 604800, author: ACTOR }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, ephemeralDuration: 0, author: ACTOR }] } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-551: member_add_mode emits groups.update with memberAddMode', async () => {
@@ -166,7 +169,7 @@ test('HB-551: member_add_mode emits groups.update with memberAddMode', async () 
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'all_member', author: ACTOR }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, memberAddMode: 'admin', author: ACTOR }] } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-551: membership_approval_mode emits groups.update with joinApprovalMode', async () => {
@@ -184,5 +187,5 @@ test('HB-551: membership_approval_mode emits groups.update with joinApprovalMode
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: true, author: ACTOR }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GROUP, joinApprovalMode: false, author: ACTOR }] } }
 	])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })

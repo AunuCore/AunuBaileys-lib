@@ -40,6 +40,13 @@ const INITIAL_PRE_KEY_START_ID = 1
 const INITIAL_PRE_KEY_COUNT = 30
 const MAX_GROUP_ID_LENGTH = 256
 const MAX_SKIPPED_MESSAGE_KEYS = 200
+/** Enumeration caps mirroring the bundled store (HB-982 addendum 6). */
+const MAX_PRE_KEY_ID_ENUMERATION = 10_000
+const MAX_SIGNED_PRE_KEY_ID_ENUMERATION = 1_000
+/** Load-side session-record budgets (HB-1025 addendum 2). */
+const MAX_SESSION_ENTRIES_PER_RECORD = 128
+const MAX_CHAINS_PER_SESSION_ENTRY = 256
+const MAX_MESSAGE_KEYS_PER_CHAIN_LOAD = 2_000
 const MAX_CHAIN_JUMP = 1_000
 /**
  * How many receiving chains one stored 1:1 session entry may hold
@@ -106,12 +113,23 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const isBytes = (value: unknown): value is Uint8Array => value instanceof Uint8Array
 
+/**
+ * True byte length via the prototype getter (HB-1004 addendum 66):
+ * an own-property `byteLength` can shadow the accessor and claim
+ * 33 for a 100_000-byte array, so every exact-length validation in
+ * this file measures through the intrinsic getter — the validated
+ * length is the length a copy would actually carry.
+ */
+const uint8ArrayByteLengthGetter = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'byteLength')?.get
+const byteLengthOf = (value: Uint8Array): number =>
+	uint8ArrayByteLengthGetter ? (uint8ArrayByteLengthGetter.call(value) as number) : value.length
+
 const isIntegerInRange = (value: unknown, min: number, max: number): value is number =>
 	typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
 
 /** Engine public keys are 33 bytes: a 0x05 type prefix plus 32 key bytes. */
 const isPublicKey = (value: unknown): value is Uint8Array =>
-	isBytes(value) && value.byteLength === 33 && value[0] === 0x05
+	isBytes(value) && byteLengthOf(value) === 33 && value[0] === 0x05
 
 const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -144,24 +162,35 @@ function invalidGroupCiphertext(reason: string): never {
  */
 const PEER_ID_PATTERN = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/
 
+/**
+ * Bound an identifier echoed into an error (HB-982 addendum 16):
+ * a peer-supplied million-character id must not become a
+ * million-character error message/context the host then logs.
+ */
+const truncateIdentifier = (value: string): string => (value.length > 128 ? `${value.slice(0, 128)}…` : value)
+
 export const parsePeerId = (peerId: unknown): { name: string; deviceId: number; address: string } => {
 	if (typeof peerId !== 'string') {
 		throw new SignalError('invalid-peer-id', 'peerId must be a string in the form "name" or "name.device"', {
-			peerId: String(peerId)
+			peerId: truncateIdentifier(String(peerId))
 		})
 	}
-	const match = PEER_ID_PATTERN.exec(peerId)
+	// HB-982 addendum 16: length cap BEFORE the regex scan — the
+	// longest valid peerId is 64 + 1 + 3 characters.
+	const match = peerId.length <= 68 ? PEER_ID_PATTERN.exec(peerId) : null
 	if (!match) {
 		throw new SignalError(
 			'invalid-peer-id',
-			`peerId "${peerId}" is not a valid protocol address (expected "name" or "name.device")`,
-			{ peerId }
+			`peerId "${truncateIdentifier(peerId)}" is not a valid protocol address (expected "name" or "name.device")`,
+			{ peerId: truncateIdentifier(peerId) }
 		)
 	}
 	const name = match[1] as string
 	const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10)
 	if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255) {
-		throw new SignalError('invalid-peer-id', `peerId "${peerId}" has an out-of-range device id`, { peerId })
+		throw new SignalError('invalid-peer-id', `peerId "${truncateIdentifier(peerId)}" has an out-of-range device id`, {
+			peerId: truncateIdentifier(peerId)
+		})
 	}
 	return { name, deviceId, address: `${name}.${deviceId}` }
 }
@@ -204,14 +233,17 @@ const canonicalPeerIdentifier = (identifier: string, deviceHint?: number): strin
 const validateGroupId = (groupId: unknown): string => {
 	// HB-1018 addendum 8: a whitespace-only (or whitespace-bearing)
 	// groupId names no group — it used to open a ghost group chain.
+	// HB-1018 addendum 23: C0/DEL control characters are equally
+	// ghost identifiers. HB-982 addendum 16: the length cap runs
+	// before trim/regex scans and the echoed id is truncated.
 	if (
 		typeof groupId !== 'string' ||
+		groupId.length > MAX_GROUP_ID_LENGTH ||
 		groupId.trim().length === 0 ||
-		/\s/.test(groupId) ||
-		groupId.length > MAX_GROUP_ID_LENGTH
+		/[\s\u0000-\u001f\u007f]/.test(groupId)
 	) {
 		throw new SignalError('invalid-group-id', 'groupId must be a non-empty string of at most 256 characters', {
-			groupId: String(groupId)
+			groupId: truncateIdentifier(String(groupId))
 		})
 	}
 	return groupId
@@ -229,7 +261,7 @@ const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
 }
 
 const validateCiphertextBody = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value) || value.byteLength === 0) {
+	if (!isBytes(value) || byteLengthOf(value) === 0) {
 		throw new SignalError('invalid-ciphertext', `${operation}: ciphertext body must be a non-empty Uint8Array`, {
 			operation
 		})
@@ -285,6 +317,21 @@ const pruneSerializedReceivingChains = (serialized: unknown): unknown => {
 	for (const entry of Object.values(serialized['_sessions'])) {
 		if (!isRecord(entry) || !isRecord(entry['_chains'])) continue
 		const chains = entry['_chains']
+		// HB-1025 addendum 1: skipped message keys inside ONE
+		// receiving chain were never pruned — a sparse peer (jump
+		// 2000, send only the last) stacked ~1999 keys per message
+		// forever. Keep the highest counters, the same 200 budget
+		// the group path uses; older skipped keys are the least
+		// likely to still be redelivered.
+		for (const chain of Object.values(chains)) {
+			if (!isRecord(chain) || chain['chainType'] !== 2 || !isRecord(chain['messageKeys'])) continue
+			const counters = Object.keys(chain['messageKeys'])
+			if (counters.length <= MAX_SKIPPED_MESSAGE_KEYS) continue
+			counters.sort((a, b) => Number(b) - Number(a))
+			for (const counter of counters.slice(MAX_SKIPPED_MESSAGE_KEYS)) {
+				delete chain['messageKeys'][counter]
+			}
+		}
 		const receiving = Object.entries(chains).filter(
 			(entryPair) => isRecord(entryPair[1]) && entryPair[1]['chainType'] === 2
 		)
@@ -490,7 +537,7 @@ class EngineStorageAdapter implements EngineStorage {
 			this.pendingPeerIdentities.set(canonical, new Uint8Array(identityKey))
 			return true
 		}
-		if (known.byteLength !== identityKey.byteLength) return false
+		if (byteLengthOf(known) !== byteLengthOf(identityKey)) return false
 		return known.every((byte, index) => byte === identityKey[index])
 	}
 
@@ -733,17 +780,27 @@ const encodeBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString(
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
 
 const decodeBase64Field = (value: unknown, expectedLength: number, field: string): Uint8Array => {
+	// HB-982 addendum 7: the exact decoded length is known, so the
+	// longest legitimate encoding is known too — reject longer
+	// fields before regex-scanning/decoding megabytes per stanza.
+	if (typeof value === 'string' && value.length > Math.ceil(expectedLength / 3) * 4) {
+		throw new SignalError(
+			'invalid-distribution',
+			`group distribution field "${field}" exceeds the maximum encoded length for ${expectedLength} bytes`,
+			{ field }
+		)
+	}
 	if (typeof value !== 'string' || !BASE64_PATTERN.test(value)) {
 		throw new SignalError('invalid-distribution', `group distribution field "${field}" is not valid base64`, {
 			field
 		})
 	}
 	const bytes = Buffer.from(value, 'base64')
-	if (bytes.byteLength !== expectedLength) {
+	if (byteLengthOf(bytes) !== expectedLength) {
 		throw new SignalError(
 			'invalid-distribution',
 			`group distribution field "${field}" must decode to ${expectedLength} bytes`,
-			{ field, actualLength: bytes.byteLength }
+			{ field, actualLength: byteLengthOf(bytes) }
 		)
 	}
 	return new Uint8Array(bytes)
@@ -789,7 +846,7 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 	if (
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
-		privateKey.byteLength !== 32 ||
+		byteLengthOf(privateKey) !== 32 ||
 		!isKeyPairConsistent(publicKey, privateKey)
 	) {
 		throw new SignalError(
@@ -830,7 +887,7 @@ const assertStoredPreKey = (record: PreKeyRecord): PreKeyRecord => {
 		!isIntegerInRange(keyId, 0, MAX_KEY_ID) ||
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
-		privateKey.byteLength !== 32 ||
+		byteLengthOf(privateKey) !== 32 ||
 		!isKeyPairConsistent(publicKey, privateKey)
 	) {
 		throw new SignalError('corrupt-pre-key', 'stored pre-key record is malformed', {
@@ -873,9 +930,9 @@ const assertStoredSignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecor
 		!isIntegerInRange(keyId, 1, MAX_KEY_ID) ||
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
-		privateKey.byteLength !== 32 ||
+		byteLengthOf(privateKey) !== 32 ||
 		!isBytes(signature) ||
-		signature.byteLength !== 64
+		byteLengthOf(signature) !== 64
 	) {
 		throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
 			keyId: typeof keyId === 'number' ? keyId : null
@@ -1017,6 +1074,14 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 	if (Object.keys(sessions).length === 0) {
 		fail('session map is empty')
 	}
+	// HB-1025 addendum 2: count caps at LOAD, not only prune at
+	// save — a read-only path (peerSessionInfo) never prunes, and
+	// a record with thousands of entries/chains was iterated
+	// whole on every operation. Budgets sit well above what the
+	// save-side prune retains (64 receiving chains + sending).
+	if (Object.keys(sessions).length > MAX_SESSION_ENTRIES_PER_RECORD) {
+		fail('session map holds too many entries')
+	}
 	for (const [mapKey, entryRaw] of Object.entries(sessions)) {
 		const entry = rec(entryRaw, 'a session entry is not an object')
 		if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, MAX_REGISTRATION_ID)) {
@@ -1040,12 +1105,12 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 			fail('a session entry remoteIdentityKey is not a 33-byte prefixed public key')
 		}
 		const ratchet = rec(entry['currentRatchet'], 'a session entry currentRatchet is missing')
-		if (!isBytes(ratchet['rootKey']) || (ratchet['rootKey'] as Uint8Array).byteLength !== 32) {
+		if (!isBytes(ratchet['rootKey']) || byteLengthOf(ratchet['rootKey'] as Uint8Array) !== 32) {
 			fail('a session entry rootKey is not 32 bytes')
 		}
 		const ephemeral = rec(ratchet['ephemeralKeyPair'], 'a session entry ephemeralKeyPair is missing')
 		if (!isPublicKey(ephemeral['pubKey'])) fail('a session entry ephemeral pubKey is not a 33-byte prefixed public key')
-		if (!isBytes(ephemeral['privKey']) || (ephemeral['privKey'] as Uint8Array).byteLength !== 32) {
+		if (!isBytes(ephemeral['privKey']) || byteLengthOf(ephemeral['privKey'] as Uint8Array) !== 32) {
 			fail('a session entry ephemeral privKey is not 32 bytes')
 		}
 		if (!isWireCounter(ratchet['previousCounter'])) fail('a session entry previousCounter is out of range')
@@ -1069,6 +1134,9 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 			}
 		}
 		const chains = rec(entry['_chains'], 'a session entry chain map is missing')
+		if (Object.keys(chains).length > MAX_CHAINS_PER_SESSION_ENTRY) {
+			fail('a session entry holds too many chains')
+		}
 		if (closed === -1 && Object.keys(chains).length === 0) {
 			fail('an open session entry holds no chains')
 		}
@@ -1088,20 +1156,23 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 			if (chainKeyBytes.equals(Buffer.from(ownPubKey)) && chainType !== 1) {
 				fail('the chain keyed by our ephemeral key is not marked as a sending chain')
 			}
-			if (isBytes(lastRemote) && lastRemote.byteLength === 33 && chainKeyBytes.equals(Buffer.from(lastRemote)) && chainType !== 2) {
+			if (isBytes(lastRemote) && byteLengthOf(lastRemote) === 33 && chainKeyBytes.equals(Buffer.from(lastRemote)) && chainType !== 2) {
 				fail('the chain keyed by the last remote ephemeral key is not marked as a receiving chain')
 			}
 			const chainKey = rec(chain['chainKey'], 'a chain key record is missing')
 			if (!isWireCounter(chainKey['counter'])) fail('a chain counter is out of range')
 			const keyMaterial = chainKey['key']
 			if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
-				if (!isBytes(keyMaterial) || (keyMaterial as Uint8Array).byteLength !== 32) {
+				if (!isBytes(keyMaterial) || byteLengthOf(keyMaterial as Uint8Array) !== 32) {
 					fail('a chain key is not 32 bytes')
 				}
 			}
 			const messageKeys = rec(chain['messageKeys'], 'a chain message key map is missing')
+			if (Object.keys(messageKeys).length > MAX_MESSAGE_KEYS_PER_CHAIN_LOAD) {
+				fail('a chain holds too many skipped message keys')
+			}
 			for (const messageKey of Object.values(messageKeys)) {
-				if (!isBytes(messageKey) || (messageKey as Uint8Array).byteLength !== 32) {
+				if (!isBytes(messageKey) || byteLengthOf(messageKey as Uint8Array) !== 32) {
 					fail('a stored message key is not 32 bytes')
 				}
 			}
@@ -1139,7 +1210,8 @@ const parseDistributionEnvelope = (bytes: Uint8Array): SenderKeyState => {
 	}
 	const chainKey = decodeBase64Field(parsed['chainKey'], 32, 'chainKey')
 	const signingField = parsed['signingPublicKey']
-	if (typeof signingField !== 'string' || !BASE64_PATTERN.test(signingField)) {
+	// HB-982 addendum 7: 33 bytes encode to at most 44 chars.
+	if (typeof signingField !== 'string' || signingField.length > 44 || !BASE64_PATTERN.test(signingField)) {
 		throw new SignalError('invalid-distribution', 'group distribution signingPublicKey is not valid base64')
 	}
 	const signingPublicKey = new Uint8Array(Buffer.from(signingField, 'base64'))
@@ -1191,9 +1263,9 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	const distributionMessage: unknown = state.distributionMessage
 	if (!isIntegerInRange(keyId, 0, 0xffffffff)) fail('keyId is out of range')
 	if (!isIntegerInRange(iteration, 0, MAX_KEY_ID)) fail('iteration is out of range')
-	if (!isBytes(chainKey) || chainKey.byteLength !== 32) fail('chainKey must be 32 bytes')
+	if (!isBytes(chainKey) || byteLengthOf(chainKey) !== 32) fail('chainKey must be 32 bytes')
 	if (!isPublicKey(signingPublicKey)) fail('signingPublicKey must be a 33-byte prefixed curve public key')
-	if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || signingPrivateKey.byteLength !== 32)) {
+	if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || byteLengthOf(signingPrivateKey) !== 32)) {
 		fail('signingPrivateKey must be 32 bytes')
 	}
 	if (!Array.isArray(skippedRaw) || skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
@@ -1209,10 +1281,16 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	const validDistributionMessage = distributionMessage as Uint8Array | undefined
 	const skippedMessageKeys: Array<{ iteration: number; messageKey: Uint8Array }> = []
 	const skippedIterations = new Set<number>()
+	// HB-982 addendum 6: count while iterating — a hostile array
+	// whose length claims 1 while its iterator yields 100_000
+	// entries must hit the cap at entry 201, not after the walk.
 	for (const entry of skippedRaw as unknown[]) {
+		if (skippedMessageKeys.length >= MAX_SKIPPED_MESSAGE_KEYS) {
+			fail(`skippedMessageKeys must be an array of at most ${MAX_SKIPPED_MESSAGE_KEYS} entries`)
+		}
 		const entryIteration: unknown = isRecord(entry) ? entry.iteration : undefined
 		const entryMessageKey: unknown = isRecord(entry) ? entry.messageKey : undefined
-		if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || entryMessageKey.byteLength !== 32) {
+		if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || byteLengthOf(entryMessageKey) !== 32) {
 			fail('a skipped message key entry is malformed')
 		}
 		// HB-936 addendum 1: two entries for one iteration let the
@@ -1237,7 +1315,7 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 		skippedMessageKeys.push({ iteration: validEntryIteration, messageKey: new Uint8Array(validEntryMessageKey) })
 	}
 	if (validDistributionMessage !== undefined) {
-		if (!isBytes(validDistributionMessage) || validDistributionMessage.byteLength === 0) {
+		if (!isBytes(validDistributionMessage) || byteLengthOf(validDistributionMessage) === 0) {
 			fail('distributionMessage must be non-empty bytes')
 		}
 		// HB-936: a non-empty snapshot is not enough — garbage bytes
@@ -1264,7 +1342,7 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 		// its iteration and chain key legitimately lag behind.
 		if (
 			validSnapshot.keyId !== validKeyId ||
-			validSnapshot.signingPublicKey.byteLength !== validSigningPublicKey.byteLength ||
+			byteLengthOf(validSnapshot.signingPublicKey) !== byteLengthOf(validSigningPublicKey) ||
 			!validSnapshot.signingPublicKey.every((byte, index) => byte === validSigningPublicKey[index])
 		) {
 			fail('distributionMessage does not belong to this sender-key state')
@@ -1290,7 +1368,7 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 			for (let step = 0; step < lag; step++) {
 				stepped = engine.crypto.calculateMAC(Buffer.from(stepped), Buffer.from([0x02]))
 			}
-			if (stepped.byteLength !== validChainKey.byteLength || !stepped.every((byte, index) => byte === validChainKey[index])) {
+			if (byteLengthOf(stepped) !== byteLengthOf(validChainKey) || !stepped.every((byte, index) => byte === validChainKey[index])) {
 				fail('distributionMessage chainKey is not an ancestor of this sender-key state')
 			}
 		}
@@ -1677,6 +1755,11 @@ export class EngineSignalProvider implements SignalProvider {
 		// a value that was never validated.
 		const ids: number[] = []
 		for (const id of raw as unknown[]) {
+			// HB-982 addendum 6: cap the enumeration itself (counted
+			// during iteration), aligned with the bundled store.
+			if (ids.length >= MAX_PRE_KEY_ID_ENUMERATION) {
+				throw new SignalError('corrupt-pre-key', 'the store returned too many pre-key ids')
+			}
 			if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
 				throw new SignalError('corrupt-pre-key', `the store returned an invalid pre-key id: ${String(id)}`, {
 					keyId: String(id)
@@ -1744,6 +1827,9 @@ export class EngineSignalProvider implements SignalProvider {
 		// the validated values, not a second read of a live array.
 		const ids: number[] = []
 		for (const id of raw as unknown[]) {
+			if (ids.length >= MAX_SIGNED_PRE_KEY_ID_ENUMERATION) {
+				throw new SignalError('corrupt-signed-pre-key', 'the store returned too many signed pre-key ids')
+			}
 			if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
 				throw new SignalError('corrupt-signed-pre-key', `the store returned an invalid signed pre-key id: ${String(id)}`, {
 					keyId: String(id)
@@ -3054,10 +3140,15 @@ export class EngineSignalProvider implements SignalProvider {
 		const reuseUnconsumedOneTimeKey = reuseRaw === true
 		const reusePeerId: unknown = options?.reusePeerId
 		// HB-1018 addendum 8: a whitespace reusePeerId is a ghost slot
-		// that re-offers the same one-time key to nobody in particular.
+		// that re-offers the same one-time key to nobody in particular;
+		// addendum 23 adds C0/DEL, HB-982 addendum 16 puts the length
+		// cap before trim/regex.
 		if (
 			reusePeerId !== undefined &&
-			(typeof reusePeerId !== 'string' || reusePeerId.trim().length === 0 || /\s/.test(reusePeerId) || reusePeerId.length > 256)
+			(typeof reusePeerId !== 'string' ||
+				reusePeerId.length > 256 ||
+				reusePeerId.trim().length === 0 ||
+				/[\s\u0000-\u001f\u007f]/.test(reusePeerId))
 		) {
 			throw new SignalError('invalid-argument', 'ownPreKeyBundle: reusePeerId must be a non-empty string', {
 				received: typeof reusePeerId
@@ -3276,7 +3367,7 @@ export class EngineSignalProvider implements SignalProvider {
 		// peer that receives it (see generateSignedPreKey).
 		if (!isIntegerInRange(signedKeyId, 1, MAX_KEY_ID)) fail('signedPreKey.keyId is out of range')
 		if (!isPublicKey(signedPublicKey)) fail('signedPreKey.publicKey must be a 33-byte prefixed curve public key')
-		if (!isBytes(signedSignature) || signedSignature.byteLength !== 64) {
+		if (!isBytes(signedSignature) || byteLengthOf(signedSignature) !== 64) {
 			fail('signedPreKey.signature must be 64 bytes')
 		}
 		const validated: PeerPreKeyBundle = {
@@ -3640,7 +3731,7 @@ export class EngineSignalProvider implements SignalProvider {
 				if (rule.kind === 'key' && !isPublicKey(occurrence.bytes)) {
 					return `field ${rule.field} is not a 33-byte 0x05-prefixed public key`
 				}
-				if (rule.kind === 'bytes' && (occurrence.wire !== 2 || occurrence.bytes === undefined || occurrence.bytes.byteLength === 0)) {
+				if (rule.kind === 'bytes' && (occurrence.wire !== 2 || occurrence.bytes === undefined || byteLengthOf(occurrence.bytes) === 0)) {
 					return `field ${rule.field} is not a non-empty length-delimited field`
 				}
 				if (rule.kind === 'varint' && (occurrence.wire !== 0 || occurrence.varint === undefined)) {
@@ -3663,14 +3754,14 @@ export class EngineSignalProvider implements SignalProvider {
 		// empty inner key or ciphertext field passed straight to
 		// the engine and failed there as a strike.
 		const innerViolation = (messageBytes: Uint8Array): string | undefined => {
-			if (messageBytes.byteLength <= 9) {
+			if (byteLengthOf(messageBytes) <= 9) {
 				return 'inner message is too short to carry a field plus its MAC'
 			}
 			const innerVersion = messageBytes[0]
 			if (innerVersion === undefined || (innerVersion >> 4) < 3 || (innerVersion & 0xf) > 3) {
 				return 'inner message carries an incompatible version byte'
 			}
-			const innerFields = walkFields(messageBytes.subarray(1, messageBytes.byteLength - 8))
+			const innerFields = walkFields(messageBytes.subarray(1, byteLengthOf(messageBytes) - 8))
 			if (innerFields === undefined) {
 				return 'inner message is not a decodable protobuf payload'
 			}
@@ -4615,7 +4706,7 @@ export class EngineSignalProvider implements SignalProvider {
 		// time; the locked body decodes them after queueing, and a
 		// caller mutating its array in between must not change
 		// which chain gets installed.
-		if (!isBytes(distributionMessage) || distributionMessage.byteLength === 0) {
+		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) === 0) {
 			throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array')
 		}
 		const snapshot = new Uint8Array(distributionMessage)
@@ -4630,7 +4721,7 @@ export class EngineSignalProvider implements SignalProvider {
 		distributionMessage: Uint8Array
 	): Promise<void> {
 		const sender = parsePeerId(senderId)
-		if (!isBytes(distributionMessage) || distributionMessage.byteLength === 0) {
+		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) === 0) {
 			throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array')
 		}
 		const state = this.decodeDistribution(distributionMessage)
@@ -4665,7 +4756,7 @@ export class EngineSignalProvider implements SignalProvider {
 				// key under the same id is a forgery attempt, not a
 				// rotation — rotations carry a fresh key id.
 				if (
-					existing.signingPublicKey.byteLength !== state.signingPublicKey.byteLength ||
+					byteLengthOf(existing.signingPublicKey) !== byteLengthOf(state.signingPublicKey) ||
 					!existing.signingPublicKey.every((byte, index) => byte === state.signingPublicKey[index])
 				) {
 					throw new SignalError(
@@ -4728,7 +4819,7 @@ export class EngineSignalProvider implements SignalProvider {
 					chainKey = new Uint8Array(step.nextChainKey)
 				}
 				if (
-					chainKey.byteLength !== state.chainKey.byteLength ||
+					byteLengthOf(chainKey) !== byteLengthOf(state.chainKey) ||
 					!chainKey.every((byte, index) => byte === state.chainKey[index])
 				) {
 					throw new SignalError(
@@ -4850,6 +4941,16 @@ export class EngineSignalProvider implements SignalProvider {
 					// key id and reject it as stale.
 					const validatedIds: number[] = []
 					for (const id of raw as unknown[]) {
+						// HB-982 addendum 6: bounded iteration — the merge
+						// below retains at most 64, so an enumeration far
+						// past that is corrupt, not work to walk whole.
+						if (validatedIds.length >= MAX_RETIRED_SENDER_KEY_IDS) {
+							throw new SignalError(
+									'corrupt-sender-key-state',
+									'the store returned too many retired sender-key ids',
+									{ stateKey }
+							)
+						}
 						if (!isIntegerInRange(id, 0, 0xffffffff)) {
 							throw new SignalError(
 								'corrupt-sender-key-state',
@@ -5067,11 +5168,15 @@ export class EngineSignalProvider implements SignalProvider {
 		const ciphertextField = record['ciphertext']
 		const signatureField = record['signature']
 		if (typeof ciphertextField !== 'string' || !BASE64_PATTERN.test(ciphertextField)) fail('ciphertext is not base64')
-		if (typeof signatureField !== 'string' || !BASE64_PATTERN.test(signatureField)) fail('signature is not base64')
+		// HB-982 addendum 7: 64 bytes encode to at most 88 chars —
+		// cap before the regex scan and decode allocation.
+		if (typeof signatureField !== 'string' || signatureField.length > 88 || !BASE64_PATTERN.test(signatureField)) {
+			fail('signature exceeds the maximum encoded length for 64 bytes')
+		}
 		const ciphertext = new Uint8Array(Buffer.from(ciphertextField as string, 'base64'))
 		const signature = new Uint8Array(Buffer.from(signatureField as string, 'base64'))
-		if (ciphertext.byteLength === 0) fail('ciphertext is empty')
-		if (signature.byteLength !== 64) fail('signature must be 64 bytes')
+		if (byteLengthOf(ciphertext) === 0) fail('ciphertext is empty')
+		if (byteLengthOf(signature) !== 64) fail('signature must be 64 bytes')
 		return {
 			keyId: record['keyId'] as number,
 			iteration: record['iteration'] as number,

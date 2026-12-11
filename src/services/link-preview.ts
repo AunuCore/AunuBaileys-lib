@@ -47,10 +47,21 @@ export interface SocialPreviewResult {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const reqText = (value: unknown, what: string): string => {
+// HB-1018 addenda 20/25: a locator carries no whitespace and no
+// C0/DEL control anywhere — new URL silently strips tabs/newlines
+// and trims padding, so a padded or control-bearing url used to
+// pass parsing and ride verbatim into matchedText. Display text
+// (text/title/description) keeps its spaces.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+
+const reqText = (value: unknown, what: string, locator = false): string => {
 	// HB-1018 addendum 16: whitespace-only text/title/
 	// description is empty, like '' already was.
-	if (typeof value !== 'string' || value.trim().length === 0) {
+	if (
+		typeof value !== 'string' ||
+		value.trim().length === 0 ||
+		(locator && CONTROL_OR_SPACE.test(value))
+	) {
 		fail('social-preview-invalid-input', `${what} must be a non-empty string`, { what })
 	}
 
@@ -71,7 +82,7 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 
 	const record = input as Record<string, unknown>
 	const text = reqText(record['text'], 'socialPreview.text')
-	const url = reqText(record['url'], 'socialPreview.url')
+	const url = reqText(record['url'], 'socialPreview.url', true)
 	let parsed: URL
 	try {
 		parsed = new URL(url)

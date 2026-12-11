@@ -7,12 +7,28 @@ export declare const SERVER_JID = "s.whatsapp.net";
 export declare const isServerJid: (value: unknown) => boolean;
 /** The group server JID used by group-level iq addressing (wire fact). */
 export declare const GROUP_SERVER_JID = "@g.us";
-/** Children of a node, or an empty list when the node carries none. */
-export declare const childrenOf: (node: BinaryNode | undefined) => BinaryNode[];
-/** First child with the given tag, guarded. */
+export declare const MAX_IDENTIFIER_LENGTH = 256;
+export declare const isCleanIdentifier: (value: unknown) => value is string;
+/**
+ * HB-982 addendum 8 / HB-1004 addendum 60: the child helpers used to
+ * filter the WHOLE content array (re-reading node.content and every
+ * entry's tag) before callers sliced to their cap, and childOf
+ * rescanned from zero per tag — a 100k-participant group node cost
+ * ~20 full scans in one parse. Content is snapshotted once, entries
+ * are walked directly, and a cap stops the walk as soon as it is
+ * filled. iterateChildren yields each guarded entry with its tag
+ * read exactly once, for single-pass parsers.
+ */
+export declare function iterateChildren(node: BinaryNode | undefined): Generator<{
+    tag: string;
+    node: BinaryNode;
+}>;
+/** Children of a node (at most cap), or an empty list when the node carries none. */
+export declare const childrenOf: (node: BinaryNode | undefined, cap?: number) => BinaryNode[];
+/** First child with the given tag, guarded; stops at the match. */
 export declare const childOf: (node: BinaryNode | undefined, tag: string) => BinaryNode | undefined;
-/** All children with the given tag, guarded. */
-export declare const childrenNamed: (node: BinaryNode | undefined, tag: string) => BinaryNode[];
+/** All children with the given tag (at most cap), guarded. */
+export declare const childrenNamed: (node: BinaryNode | undefined, tag: string, cap?: number) => BinaryNode[];
 /** Text payload of a node: string content, or UTF-8 decoded bytes. */
 export declare const textOf: (node: BinaryNode | undefined) => string | undefined;
 /**

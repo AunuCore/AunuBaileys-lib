@@ -44,6 +44,11 @@ export const REACTION_TAP_MAX_AGE_MS = 60_000
 const MAX_UPLOAD_CACHE_ENTRIES = 500
 const MAX_COOLDOWN_ENTRIES = 1_000
 const MAX_DELAY_MS = 60_000
+// HB-974 addendum 3 + HB-1018 addendum 25: whitespace or C0/DEL
+// control anywhere in an identifier/locator is refused — padded
+// values used to be sent verbatim and cached for the reuse window.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+const CONTROL = /[\u0000-\u001f\u007f]/
 
 // ---- webp inspection ---------------------------------------------------------
 
@@ -169,9 +174,11 @@ const requireKey = (key: unknown): MessageKeyInput => {
 	if (
 		typeof chat !== 'string' ||
 		chat.trim().length === 0 ||
+		CONTROL.test(chat) ||
 		typeof id !== 'string' ||
 		id.trim().length === 0 ||
-		(typeof participant === 'string' && participant.trim().length === 0)
+		CONTROL.test(id) ||
+		(typeof participant === 'string' && (participant.trim().length === 0 || CONTROL.test(participant)))
 	) {
 		fail('photo-reaction-invalid-key', 'the target message key needs a non-empty chat and id')
 	}
@@ -189,10 +196,44 @@ const requireKey = (key: unknown): MessageKeyInput => {
  * copied, so neither the upload port's later mutation nor a
  * consumer's can poison the cached entry.
  */
+// HB-982 addendum 18: only the recorded StickerInput fields are
+// copied. Object.entries materialised every extra field a host
+// descriptor carried (tens of thousands) into the 6-hour cache.
+const DESCRIPTOR_FIELDS = [
+	'spoiler',
+	'url',
+	'mimetype',
+	'fileSha256',
+	'fileEncSha256',
+	'mediaKey',
+	'fileLength',
+	'directPath',
+	'mediaKeyTimestamp',
+	'jpegThumbnail',
+	'caption',
+	'height',
+	'width',
+	'isAnimated',
+	'isAvatar',
+	'isLottie',
+	'emojis',
+	'mentions',
+	'quoted',
+	'forwardedNewsletter',
+	'groupStatus'
+] as const
+
 const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
+	const record = descriptor as unknown as Record<string, unknown>
 	const copy: Record<string, unknown> = {}
-	for (const [field, value] of Object.entries(descriptor as unknown as Record<string, unknown>)) {
-		copy[field] = value instanceof Uint8Array ? new Uint8Array(value) : value
+	for (const field of DESCRIPTOR_FIELDS) {
+		const value = record[field]
+		if (value === undefined) {
+			continue
+		}
+
+		copy[field] =
+			value instanceof Uint8Array ? new Uint8Array(value) : Array.isArray(value) ? value.slice(0, 256) : value
 	}
 
 	return copy as unknown as StickerInput
@@ -294,7 +335,11 @@ export class PhotoReactions {
 		}
 
 		const target = requireKey(key)
-		const list = Array.isArray(stickers) ? [...stickers] : [stickers]
+		// HB-982 addendum 11: iterate the caller's list in place
+		// (the loop is synchronous, so nothing can mutate it
+		// mid-scan) instead of spreading thousands of buffers
+		// before the distinct cap is even consulted.
+		const list: Uint8Array[] = Array.isArray(stickers) ? stickers : [stickers]
 		if (list.length === 0) {
 			fail('photo-reaction-invalid-input', 'sendStickerReaction needs at least one sticker buffer')
 		}
@@ -316,19 +361,22 @@ export class PhotoReactions {
 			const snapshot = new Uint8Array(item)
 			const hash = createHash('sha256').update(snapshot).digest('hex')
 			if (!seen.has(hash)) {
+				// HB-982 addendum 11: refuse the moment the cap is
+				// crossed, inside the loop — copying and hashing
+				// every distinct sticker first made the cap a
+				// verdict after unbounded work. The recorded cap
+				// is a boundary, not a silent truncation.
+				if (distinct.length >= MAX_PHOTO_REACTIONS) {
+					fail(
+						'photo-reaction-too-many-stickers',
+						`at most ${MAX_PHOTO_REACTIONS} distinct stickers may react to one message`,
+						{ count: distinct.length + 1, max: MAX_PHOTO_REACTIONS }
+					)
+				}
+
 				seen.add(hash)
 				distinct.push(snapshot)
 			}
-		}
-
-		if (distinct.length > MAX_PHOTO_REACTIONS) {
-			// The recorded cap is a boundary, not a silent truncation:
-			// dropping caller-supplied stickers without a signal would
-			// hide exactly which reactions never happened.
-			fail('photo-reaction-too-many-stickers', `at most ${MAX_PHOTO_REACTIONS} distinct stickers may react to one message, got ${distinct.length}`, {
-				count: distinct.length,
-				max: MAX_PHOTO_REACTIONS
-			})
 		}
 
 		const capped = distinct
@@ -492,7 +540,10 @@ export class PhotoReactions {
 		// HB-974 addendum 2: whitespace-only is not a locator —
 		// it used to pass the length check, go out verbatim and
 		// sit in the cache for the full reuse window.
-		if (typeof uploaded.url !== 'string' || uploaded.url.trim().length === 0) {
+		// HB-974 addendum 3: whitespace/control anywhere in the
+		// url is refused, as the sibling descriptor guards do —
+		// a padded url was sent verbatim and cached.
+		if (typeof uploaded.url !== 'string' || CONTROL_OR_SPACE.test(uploaded.url) || uploaded.url.length === 0) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input')
 		}
 
@@ -503,7 +554,11 @@ export class PhotoReactions {
 		// Anything looser still cached a descriptor every send
 		// then failed to encode, for the full 6-hour window.
 		const descriptor = uploaded as StickerInput
-		if (typeof descriptor.mimetype !== 'string' || descriptor.mimetype.trim().length === 0) {
+		if (
+			typeof descriptor.mimetype !== 'string' ||
+			descriptor.mimetype.length === 0 ||
+			CONTROL_OR_SPACE.test(descriptor.mimetype)
+		) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no mimetype')
 		}
 
@@ -627,13 +682,20 @@ export class ReactionTapWatcher {
 	handlerErrorCount = 0
 
 	private readonly lastTapAt = new BoundedMap<string, number>({ maxEntries: MAX_COOLDOWN_ENTRIES })
-	private readonly unsubscribe: () => void
-	private readonly options: ReactionTapOptions
+	private unsubscribe: (() => void) | undefined
+	private readonly allow: ReactionTapOptions['allow']
+	private readonly cooldownMs: number
 	private readonly now: () => number
 	private stopped = false
 
 	constructor(source: ReactionTapSource, handler: (event: ReactionTapEvent) => void | Promise<void>, options: ReactionTapOptions = {}) {
-		if (!source || typeof source.onReaction !== 'function' || typeof handler !== 'function') {
+		// HB-1004 addendum 61: pin onReaction exactly once —
+		// validating source.onReaction and then re-reading it
+		// for the call let a getter flip to a non-function and
+		// escape as a raw TypeError.
+		const onReaction =
+			source && typeof source === 'object' ? (source as ReactionTapSource).onReaction : undefined
+		if (typeof onReaction !== 'function' || typeof handler !== 'function') {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler')
 		}
 
@@ -644,20 +706,80 @@ export class ReactionTapWatcher {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher options must be an object when present')
 		}
 
+		// HB-1004 addendum 61: snapshot the options exactly once.
+		// Retaining the caller's object let a later mutation of
+		// allow/cooldownMs rewrite admission after construction,
+		// and a flipping allow getter escaped handle() raw.
+		const allow = options.allow
+		const cooldownMs = options.cooldownMs
+		const nowOption = options.now
+		if (allow !== undefined && typeof allow !== 'function') {
+			fail('reaction-tap-invalid-options', 'ReactionTapWatcher allow must be a function when present')
+		}
+
 		// HB-831 add. 1: a present-but-non-function `now` passed
 		// the HB-831 object guard and then threw a raw TypeError
 		// out of the first tap event; validate it like the other
 		// options. A now that returns garbage is hardened at the
 		// call site (see safeNow).
-		if (options.now !== undefined && typeof options.now !== 'function') {
+		if (nowOption !== undefined && typeof nowOption !== 'function') {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher now must be a function when present')
 		}
 
-		this.options = options
-		this.now = options.now ?? Date.now
-		this.unsubscribe = source.onReaction((event) => {
-			this.handle(event, handler)
-		})
+		this.allow = allow
+		this.cooldownMs = sanitizeDelay(cooldownMs)
+		this.now = nowOption ?? Date.now
+		const subscribe = onReaction as ReactionTapSource['onReaction']
+		let subscribed: unknown
+		try {
+			subscribed = subscribe.call(source, (event) => {
+				this.handle(event, handler)
+			})
+		} catch (error) {
+			throw new KernelError('runtime/reaction-tap-subscribe-failed', 'the reaction tap source failed to subscribe', {
+				reason: error instanceof Error ? error.message : String(error)
+			})
+		}
+
+		// HB-676 addendum 34: an async source answers with a
+		// promise of the unsubscribe. Adopt it: a rejection is
+		// counted, never orphaned, and a stop() landing before
+		// it resolves still unsubscribes the moment it lands.
+		if (typeof subscribed === 'function') {
+			this.unsubscribe = subscribed as () => void
+		} else if (
+			subscribed !== undefined &&
+			subscribed !== null &&
+			(typeof subscribed === 'object' || typeof subscribed === 'function') &&
+			typeof (subscribed as { then?: unknown }).then === 'function'
+		) {
+			void Promise.resolve(subscribed as Promise<unknown>).then(
+				(resolved) => {
+					if (typeof resolved !== 'function') {
+						if (resolved !== undefined) {
+							this.handlerErrorCount += 1
+						}
+
+						return
+					}
+
+					if (this.stopped) {
+						try {
+							;(resolved as () => void)()
+						} catch {
+							// Unsubscribe failures are isolated.
+						}
+					} else {
+						this.unsubscribe = resolved as () => void
+					}
+				},
+				() => {
+					this.handlerErrorCount += 1
+				}
+			)
+		} else if (subscribed !== undefined) {
+			this.handlerErrorCount += 1
+		}
 	}
 
 	stop(): void {
@@ -667,11 +789,12 @@ export class ReactionTapWatcher {
 
 		this.stopped = true
 		try {
-			this.unsubscribe()
+			this.unsubscribe?.()
 		} catch {
 			// Unsubscribe failures are isolated.
 		}
 
+		this.unsubscribe = undefined
 		this.lastTapAt.clear()
 	}
 
@@ -710,11 +833,11 @@ export class ReactionTapWatcher {
 			return
 		}
 
-		if (this.options.allow === undefined || !this.safeAllow(event)) {
+		if (this.allow === undefined || !this.safeAllow(event)) {
 			return
 		}
 
-		const cooldownMs = sanitizeDelay(this.options.cooldownMs)
+		const cooldownMs = this.cooldownMs
 		if (cooldownMs > 0) {
 			const tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`
 			const last = this.lastTapAt.get(tapKey)
@@ -727,12 +850,12 @@ export class ReactionTapWatcher {
 		}
 
 		try {
-			const result = handler(event)
-			if (result && typeof (result as Promise<void>).catch === 'function') {
-				;(result as Promise<void>).catch(() => {
-					this.handlerErrorCount += 1
-				})
-			}
+			// Adopt any thenable through Promise.resolve: a
+			// thenable without catch, or a catch returning a
+			// rejected promise, must not orphan a rejection.
+			void Promise.resolve(handler(event)).catch(() => {
+				this.handlerErrorCount += 1
+			})
 		} catch {
 			this.handlerErrorCount += 1
 		}
@@ -740,7 +863,7 @@ export class ReactionTapWatcher {
 
 	private safeAllow(event: ReactionTapEvent): boolean {
 		try {
-			return this.options.allow?.(event) === true
+			return this.allow?.(event) === true
 		} catch {
 			return false
 		}

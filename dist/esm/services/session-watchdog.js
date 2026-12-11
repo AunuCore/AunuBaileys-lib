@@ -73,11 +73,21 @@ export class SessionWatchdogService {
             throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {});
         }
         this.emit = emit.bind(bus);
-        this.quietAfterMs = sanitisePositiveMs(options.quietAfterMs, DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS);
-        this.checkIntervalMs = sanitisePositiveMs(options.checkIntervalMs, DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS);
-        this.isConnected = typeof options.isConnected === 'function' ? options.isConnected : () => true;
-        this.isHealthy = typeof options.isHealthy === 'function' ? options.isHealthy : () => true;
-        this.nowFn = typeof options.now === 'function' ? options.now : Date.now;
+        // HB-1004 addendum 59: pin every option exactly once —
+        // typeof-checking a probe and then re-reading it for the
+        // assignment let a getter answer a function first and a
+        // non-function (or a throw) second, so construction
+        // passed and the first check died raw.
+        const quietAfterMs = options.quietAfterMs;
+        const checkIntervalMs = options.checkIntervalMs;
+        const isConnected = options.isConnected;
+        const isHealthy = options.isHealthy;
+        const now = options.now;
+        this.quietAfterMs = sanitisePositiveMs(quietAfterMs, DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS);
+        this.checkIntervalMs = sanitisePositiveMs(checkIntervalMs, DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS);
+        this.isConnected = typeof isConnected === 'function' ? isConnected : () => true;
+        this.isHealthy = typeof isHealthy === 'function' ? isHealthy : () => true;
+        this.nowFn = typeof now === 'function' ? now : Date.now;
         // The episode clock starts at construction: a session that has
         // never carried traffic is quiet from the moment the watchdog
         // begins watching it, not from some earlier epoch.

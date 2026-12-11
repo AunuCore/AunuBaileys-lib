@@ -23,6 +23,10 @@ import { NotificationsService } from '../dist/esm/services/notifications.js'
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10))
 const hasCode = (code) => (error) => error?.code === code
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const notify = async (node, options = {}) => {
 	const bus = new TypedBus()
 	const events = []
@@ -58,7 +62,7 @@ const createNode = (from, groupId, subject) => ({
 test('HB-1007 add. 2: create notification for another group is not upserted', async () => {
 	const mismatch = await notify(createNode('111@g.us', '999', 'Other'))
 	assert.deepEqual(mismatch.events, [])
-	assert.equal(mismatch.acks, 1)
+	assert.equal(mismatch.acks, 0, 'no service ack; the core owns it')
 	const match = await notify(createNode('111@g.us', '111', 'Mine'))
 	assert.equal(match.events.length, 2)
 	assert.ok(match.events[0].includes('111@g.us'))
@@ -75,7 +79,7 @@ test('HB-657 add. 2: bare-domain senders pass no authority branch', async () => 
 		content: [{ tag: 'subject', attrs: { subject: 'Spoof' } }]
 	})
 	assert.deepEqual(group.events, [])
-	assert.equal(group.acks, 1)
+	assert.equal(group.acks, 0, 'no service ack; the core owns it')
 	const newsletter = await notify({
 		tag: 'notification',
 		attrs: { from: '@newsletter', id: '3', type: 'newsletter' },

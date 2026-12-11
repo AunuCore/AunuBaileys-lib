@@ -69,16 +69,24 @@ export class TypedBus {
             }
             try {
                 const result = registration.handler(payload);
-                if (result && typeof result.catch === 'function') {
-                    ;
-                    result.catch((err) => {
-                        // dispose() is terminal for the async path too: a
-                        // failure that settles after teardown is dropped,
-                        // never reported to a hook whose owner is gone.
-                        if (!this.disposed) {
-                            this.reportError(err, event);
-                        }
-                    });
+                if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+                    const then = result.then;
+                    if (typeof then === 'function') {
+                        // HB-676 addendum 37: assimilate the thenable
+                        // through Promise.resolve (the reportError
+                        // shape) — looking only for .catch orphaned
+                        // a thenable without one, and discarding
+                        // .catch's return orphaned a rejection from
+                        // the catch callback itself.
+                        void Promise.resolve(result).catch((err) => {
+                            // dispose() is terminal for the async path too: a
+                            // failure that settles after teardown is dropped,
+                            // never reported to a hook whose owner is gone.
+                            if (!this.disposed) {
+                                this.reportError(err, event);
+                            }
+                        });
+                    }
                 }
             }
             catch (err) {

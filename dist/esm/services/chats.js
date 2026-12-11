@@ -15,7 +15,7 @@ import { KernelError } from '../kernel/errors.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
 import { AppStatePatcher, SYNC_ACTION_FIELD, boolAction } from './appstate.js';
 import { buildMessageProto } from './message-proto.js';
-import { unsupportedError } from './iq.js';
+import { isCleanIdentifier, unsupportedError } from './iq.js';
 const textEncoder = new TextEncoder();
 /**
  * HB-729 add. 1 / HB-754: a present modification key must carry a real
@@ -29,7 +29,9 @@ const textEncoder = new TextEncoder();
  * by message id ' ' and reported success.
  */
 const reqNonBlankId = (value, message) => {
-    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+    // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+    // overlong ids name nothing either (shared predicate).
+    if (!isCleanIdentifier(value)) {
         throw new KernelError('service/invalid-request', message, {});
     }
     return value;
@@ -131,7 +133,7 @@ export class ChatsService {
         // ride into every patch index and resolve as a success.
         // HB-1018 add. 14: whitespace anywhere in the identifier
         // names no chat either — it departed verbatim.
-        if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+        if (!isCleanIdentifier(jid)) {
             throw new KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {});
         }
         if (!mod || typeof mod !== 'object') {
@@ -370,7 +372,7 @@ export class ChatsService {
         for (const jid of jidList) {
             // HB-858 add. 1: same whitespace facet as chatModify.
             // HB-1018 add. 14: whitespace anywhere neither.
-            if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
+            if (!isCleanIdentifier(jid)) {
                 throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {});
             }
         }

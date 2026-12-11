@@ -137,7 +137,17 @@ const flipBase64Byte = (value) => {
 }
 
 test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine snapshot still onboards', async () => {
-	const store = new InMemorySignalStore()
+	// HB-625 add. 12: the save boundary now refuses these tampered
+	// states before they can be stored, so they are planted at the
+	// load boundary instead (a store subclass answering the tampered
+	// record) — this test exercises the provider's load guard, which
+	// must keep refusing a state however it reached the store.
+	class PlantStore extends InMemorySignalStore {
+		async loadSenderKeyState(stateKey) {
+			return this.planted ?? super.loadSenderKeyState(stateKey)
+		}
+	}
+	const store = new PlantStore()
 	const a = new EngineSignalProvider(store)
 	const created = await a.createGroupSession('group-1')
 	await a.encryptForGroup('group-1', enc.encode('m1'))
@@ -150,41 +160,32 @@ test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine 
 	assert.deepEqual(again.distributionMessage, created.distributionMessage)
 
 	// TA1: snapshot iteration 0, one chainKey byte flipped.
-	await store.saveSenderKeyState(
-		'own:group-1',
-		tamperSnapshot(state, (envelope) => {
-			envelope.chainKey = flipBase64Byte(envelope.chainKey)
-		})
-	)
+	store.planted = tamperSnapshot(state, (envelope) => {
+		envelope.chainKey = flipBase64Byte(envelope.chainKey)
+	})
 	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
 
 	// TA2: snapshot iteration == state iteration, chainKey flipped.
-	await store.saveSenderKeyState(
-		'own:group-1',
-		tamperSnapshot(state, (envelope) => {
-			envelope.iteration = state.iteration
-			envelope.chainKey = Buffer.from(state.chainKey).toString('base64')
-			envelope.chainKey = flipBase64Byte(envelope.chainKey)
-		})
-	)
+	store.planted = tamperSnapshot(state, (envelope) => {
+		envelope.iteration = state.iteration
+		envelope.chainKey = Buffer.from(state.chainKey).toString('base64')
+		envelope.chainKey = flipBase64Byte(envelope.chainKey)
+	})
 	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
 
 	// TA3: snapshot iteration ahead of the state.
-	await store.saveSenderKeyState(
-		'own:group-1',
-		tamperSnapshot(state, (envelope) => {
-			envelope.iteration = state.iteration + 10
-		})
-	)
+	store.planted = tamperSnapshot(state, (envelope) => {
+		envelope.iteration = state.iteration + 10
+	})
 	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
 
 	// Residue control: a lag past the chain-jump budget is
 	// accepted unverified (documented in the guard).
-	await store.saveSenderKeyState('own:group-1', {
+	store.planted = {
 		...state,
 		iteration: state.iteration + 1001,
 		chainKey: new Uint8Array(32).fill(9)
-	})
+	}
 	const far = await a.createGroupSession('group-1')
 	assert.deepEqual(far.distributionMessage, created.distributionMessage)
 })
@@ -215,9 +216,21 @@ test('HB-625 add. 11: InMemorySignalStore enforces per-entry key/value caps befo
 		store.saveSenderKeyState('own:g', senderState(new Uint8Array(5000).fill(1))),
 		hasCode('signal/invalid-record')
 	)
-	// Controls at the caps still save.
+	// Controls at the caps still save. HB-625 add. 12: the at-cap
+	// distribution snapshot must also be a consistent envelope, so
+	// it is a genuine provider snapshot padded to exactly 4096 bytes
+	// (the old fill-byte snapshot is refused as garbage, not size).
 	await store.saveSession('a'.repeat(1024), '{"x":2}')
-	await store.saveSenderKeyState('own:g', senderState(new Uint8Array(4096).fill(1)))
+	const donorStore = new InMemorySignalStore()
+	const donor = new EngineSignalProvider(donorStore)
+	await donor.createGroupSession('g')
+	const genuine = await donorStore.loadSenderKeyState('own:g')
+	const envelope = JSON.parse(new TextDecoder().decode(genuine.distributionMessage))
+	envelope.pad = ''
+	envelope.pad = 'x'.repeat(4096 - JSON.stringify(envelope).length)
+	const atCap = enc.encode(JSON.stringify(envelope))
+	assert.equal(atCap.length, 4096)
+	await store.saveSenderKeyState('own:g', { ...genuine, distributionMessage: atCap })
 	assert.ok(await store.loadSenderKeyState('own:g'))
 })
 

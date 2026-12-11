@@ -1,10 +1,10 @@
 // Fix batch R2 regression tests (services):
 // - HB-622: <created_membership_requests> / <revoked_membership_requests>
 //   children of a w:gp2 group notification must emit group.join-request
-//   like their <request> sibling instead of being acked and swallowed.
+//   like their <request> sibling instead of being swallowed.
 // - HB-637: <modify> must emit group-participants.update with action
 //   'modify', and <create> must emit groups.upsert + chats.upsert with
-//   the parsed <group> child, instead of being acked and swallowed.
+//   the parsed <group> child, instead of being swallowed.
 // - HB-631: an app-state patch commit must be dropped when a resync (or
 //   dispose) replaced the collection state while the patch was in
 //   flight; the stale nextState must not clobber the resynced snapshot.
@@ -105,9 +105,13 @@ const makeNotifications = () => {
 
 const gp2 = (id, children) => node('notification', { from: GROUP, id, t: '1793000000', type: 'w:gp2', participant: ACTOR }, children)
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const ackCount = (port) => port.sent.filter((entry) => entry.tag === 'ack').length
 
-test('HB-622: created_membership_requests emits group.join-request with the requester and still acks', async () => {
+test('HB-622: created_membership_requests emits group.join-request with the requester and the service sends no ack', async () => {
 	const { port, events, service } = makeNotifications()
 	port.emitNode(
 		'notification',
@@ -115,16 +119,16 @@ test('HB-622: created_membership_requests emits group.join-request with the requ
 	)
 	await flush()
 	assert.deepEqual(events, [{ name: 'group.join-request', payload: { id: GROUP, participant: REQUESTER, action: 'created_membership_requests', author: ACTOR } }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
-test('HB-622: revoked_membership_requests emits group.join-request with the requester and still acks', async () => {
+test('HB-622: revoked_membership_requests emits group.join-request with the requester and the service sends no ack', async () => {
 	const { port, events, service } = makeNotifications()
 	port.emitNode('notification', gp2('R2-revoked', [node('revoked_membership_requests', {}, [node('participant', { jid: REQUESTER })])]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'group.join-request', payload: { id: GROUP, participant: REQUESTER, action: 'revoked_membership_requests', author: ACTOR } }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
@@ -133,20 +137,20 @@ test('HB-622 control: request still emits group.join-request unchanged', async (
 	port.emitNode('notification', gp2('R2-request', [node('request', {}, [node('participant', { jid: REQUESTER })])]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'group.join-request', payload: { id: GROUP, participant: REQUESTER, action: 'request', author: ACTOR } }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
-test('HB-637: modify emits group-participants.update with action modify and still acks', async () => {
+test('HB-637: modify emits group-participants.update with action modify and the service sends no ack', async () => {
 	const { port, events, service } = makeNotifications()
 	port.emitNode('notification', gp2('R2-modify', [node('modify', {}, [node('participant', { jid: REQUESTER })])]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'group-participants.update', payload: { id: GROUP, participants: [REQUESTER], action: 'modify', author: ACTOR } }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
-test('HB-637: create emits groups.upsert and chats.upsert carrying the group id/subject and still acks', async () => {
+test('HB-637: create emits groups.upsert and chats.upsert carrying the group id/subject and the service sends no ack', async () => {
 	const { port, events, service } = makeNotifications()
 	port.emitNode(
 		'notification',
@@ -172,7 +176,7 @@ test('HB-637: create emits groups.upsert and chats.upsert carrying the group id/
 	const chatUpsert = events.find((entry) => entry.name === 'chats.upsert')
 	assert.ok(chatUpsert, 'chats.upsert must be emitted')
 	assert.deepEqual(chatUpsert.payload.chats, [{ id: GROUP, name: 'Grup Baru', conversationTimestamp: 1793000000 }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 
@@ -181,7 +185,7 @@ test('HB-637 control: add still emits group-participants.update unchanged', asyn
 	port.emitNode('notification', gp2('R2-add', [node('add', {}, [node('participant', { jid: REQUESTER })])]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'group-participants.update', payload: { id: GROUP, participants: [REQUESTER], action: 'add', author: ACTOR } }])
-	assert.equal(ackCount(port), 1)
+	assert.equal(ackCount(port), 0, 'no service ack; the core owns it')
 	service.dispose()
 })
 

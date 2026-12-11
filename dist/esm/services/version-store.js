@@ -86,6 +86,24 @@ const fileStorage = (file) => ({
         await rename(temp, file);
     }
 });
+const sharedChainByStorage = new WeakMap();
+const sharedChainByFile = new Map();
+const sharedChainForStorage = (storage) => {
+    let shared = sharedChainByStorage.get(storage);
+    if (shared === undefined) {
+        shared = { chain: Promise.resolve() };
+        sharedChainByStorage.set(storage, shared);
+    }
+    return shared;
+};
+const sharedChainForFile = (file) => {
+    let shared = sharedChainByFile.get(file);
+    if (shared === undefined) {
+        shared = { chain: Promise.resolve() };
+        sharedChainByFile.set(file, shared);
+    }
+    return shared;
+};
 const resolveStorage = (options) => {
     const storageOption = options.storage;
     if (storageOption !== undefined) {
@@ -108,24 +126,31 @@ const resolveStorage = (options) => {
         }
         const readFn = read;
         const writeFn = write;
-        return { read: () => readFn.call(storage), write: (text) => writeFn.call(storage, text) };
+        return {
+            storage: { read: () => readFn.call(storage), write: (text) => writeFn.call(storage, text) },
+            shared: sharedChainForStorage(storage)
+        };
     }
     const file = options.file;
     if (typeof file === 'string' && file.length > 0) {
-        return fileStorage(file);
+        return { storage: fileStorage(file), shared: sharedChainForFile(file), file };
     }
     return fail('version-invalid-options', 'createVersionStore requires a file path or a storage port');
 };
 class VersionStoreImpl {
     storage;
     fetchLatest;
-    /** Serializes the compare-and-persist commit of resolve() (HB-1000); never rejects. */
-    commitChain = Promise.resolve();
+    /** Serializes the compare-and-persist commit of resolve() (HB-1000), shared across instances over one storage (addendum 1); never rejects. */
+    shared;
+    file;
     constructor(options) {
         if (!options || typeof options !== 'object') {
             fail('version-invalid-options', 'createVersionStore requires an options object');
         }
-        this.storage = resolveStorage(options);
+        const resolved = resolveStorage(options);
+        this.storage = resolved.storage;
+        this.shared = resolved.shared;
+        this.file = resolved.file;
         const fetchLatest = options.fetchLatest;
         if (fetchLatest !== undefined && typeof fetchLatest !== 'function') {
             fail('version-invalid-options', 'fetchLatest must be a function when present');
@@ -196,7 +221,7 @@ class VersionStoreImpl {
         // concurrent resolves used to compare against their stale
         // pre-fetch snapshot, so the older fetch answer landing last
         // overwrote (and returned) a downgrade of the newer one.
-        const commit = this.commitChain.then(async () => {
+        const commit = this.shared.chain.then(async () => {
             const current = await this.remembered();
             const floor = current !== undefined && (stored === undefined || compareVersions(current, stored) > 0) ? current : stored;
             if (floor === undefined || compareVersions(fetched, floor) > 0) {
@@ -212,7 +237,20 @@ class VersionStoreImpl {
             }
             return floor;
         });
-        this.commitChain = commit.then(() => undefined, () => undefined);
+        const tail = commit.then(() => undefined, () => undefined);
+        this.shared.chain = tail;
+        if (this.file !== undefined) {
+            const file = this.file;
+            const shared = this.shared;
+            void tail.then(() => {
+                // Drop the path entry once nothing is queued behind
+                // this tail, so the map cannot grow with every path
+                // a host ever named.
+                if (shared.chain === tail && sharedChainByFile.get(file) === shared) {
+                    sharedChainByFile.delete(file);
+                }
+            });
+        }
         return commit;
     }
 }

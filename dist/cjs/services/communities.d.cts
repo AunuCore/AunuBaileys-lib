@@ -59,7 +59,7 @@ export type CommunitySetting = 'announcement' | 'not_announcement' | 'locked' | 
 export type CommunityMemberAddMode = 'admin_add' | 'all_member_add';
 export type CommunityJoinApprovalState = 'on' | 'off';
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-export declare const parseCommunityNode: (community: BinaryNode | undefined) => CommunityMetadata;
+export declare const parseCommunityNode: (community: BinaryNode | undefined, participantBudget?: number) => CommunityMetadata;
 export declare class CommunitiesService implements DomainService {
     private readonly port;
     private readonly bus?;

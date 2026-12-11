@@ -38,6 +38,7 @@ export const MAX_CAROUSEL_CARDS = 32
 
 const MAX_BUILDER_TEXT_LENGTH = 65536
 const MAX_BUILDER_LABEL_LENGTH = 256
+const MAX_CARD_DEFERRED = 64
 
 const DEFERRED_REASON =
 	'this facet is recorded in the builder description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields'
@@ -145,7 +146,7 @@ const reqJid = (value: unknown): string => {
 	// HB-1018 add. 6: a whitespace-bearing target (' @lid')
 	// passed the includes('@') check and was handed to the
 	// sender port as an address; no address carries whitespace.
-	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value) || !value.includes('@')) {
+	if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value) || !value.includes('@')) {
 		fail('builder-invalid-input', 'send target must be a non-empty JID string', { what: 'jid' })
 	}
 
@@ -162,7 +163,22 @@ const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, bui
 	// fix, rich/sticker): a non-object sender, or one without a
 	// send() method, would otherwise throw a raw TypeError out of
 	// every builder's send().
-	if (typeof sender !== 'object' || sender === null || typeof sender.send !== 'function') {
+	if (typeof sender !== 'object' || sender === null) {
+		return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method')
+	}
+
+	// HB-1004 addendum 64: read sender.send exactly once and pin
+	// it — a getter flipping between validation and call sent
+	// through an unvalidated second transport, and a throwing
+	// second read escaped as a raw Error with no code.
+	let send: BuilderSender['send']
+	try {
+		send = sender.send
+	} catch {
+		return fail('builder-invalid-sender', 'this builder was created with a sender port whose send() could not be read')
+	}
+
+	if (typeof send !== 'function') {
 		return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method')
 	}
 
@@ -175,7 +191,7 @@ const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, bui
 	// the delivered bytes differ from build()'s protoBytes despite
 	// the shared secret. With both options forwarded, the bytes
 	// that leave are the bytes build() returned (invariant D).
-	return (sender as BuilderSender).send(jid, built.content, {
+	return send.call(sender, jid, built.content, {
 		legacyInteractive: true,
 		mentionFormat: 'keep',
 		...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
@@ -560,8 +576,24 @@ export class CarouselBuilder {
 		// caller's array and then spreading it let a getter
 		// element answer a real card at validation and null
 		// at the spread, so build() died with a raw TypeError.
-		const snapshot: unknown[] = Array.isArray(cards) ? [...cards] : []
-		if (!Array.isArray(cards) || snapshot.length === 0) {
+		if (!Array.isArray(cards)) {
+			fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' })
+		}
+
+		// HB-982 addendum 14: bounded snapshot — the cap is
+		// checked while reading, so 20,000 cards are refused
+		// after cap+1 element reads instead of snapshotting,
+		// validating and deep-copying every card first.
+		const room = MAX_CAROUSEL_CARDS - this.state.cards.length
+		const snapshot: unknown[] = []
+		for (const card of cards as unknown[]) {
+			snapshot.push(card)
+			if (snapshot.length > room) {
+				fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' })
+			}
+		}
+
+		if (snapshot.length === 0) {
 			fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' })
 		}
 
@@ -574,13 +606,29 @@ export class CarouselBuilder {
 		// reintroduce either failure at build() time.
 		const validated: BuilderCard[] = []
 		for (const card of snapshot) {
-			if (!isRecord(card) || !isRecord((card as Record<string, unknown>)['content'])) {
+			if (!isRecord(card)) {
 				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' })
 			}
 
 			const record = card as Record<string, unknown>
-			if (!Array.isArray(record['deferred'])) {
+			const rawContent = record['content']
+			if (!isRecord(rawContent)) {
+				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' })
+			}
+			const rawDeferred = record['deferred']
+			if (!Array.isArray(rawDeferred)) {
 				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' })
+			}
+
+			// HB-982 addendum 14: deferred facets per card are a
+			// handful by construction; cap the snapshot at the
+			// rich-submessage bound instead of accepting 100,000.
+			const deferred: BuilderCard['deferred'] = []
+			for (const entry of rawDeferred as BuilderCard['deferred']) {
+				deferred.push(entry)
+				if (deferred.length > MAX_CARD_DEFERRED) {
+					fail('builder-invalid-input', `a carousel card carries at most ${MAX_CARD_DEFERRED} deferred facets`, { what: 'cards.deferred' })
+				}
 			}
 
 			const stored: BuilderCard = {
@@ -588,18 +636,15 @@ export class CarouselBuilder {
 				// caller's live content — mutating the card
 				// after addCard used to rewrite what the next
 				// build() encoded.
-				content: snapshotPlainValue(record['content']) as BuilderCard['content'],
-				deferred: [...(record['deferred'] as BuilderCard['deferred'])]
+				content: snapshotPlainValue(rawContent) as BuilderCard['content'],
+				deferred
 			}
-			if (record['imageUrl'] !== undefined) {
-				stored.imageUrl = reqUrl(record['imageUrl'], 'cards.imageUrl')
+			const imageUrl = record['imageUrl']
+			if (imageUrl !== undefined) {
+				stored.imageUrl = reqUrl(imageUrl, 'cards.imageUrl')
 			}
 
 			validated.push(stored)
-		}
-
-		if (this.state.cards.length + validated.length > MAX_CAROUSEL_CARDS) {
-			fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' })
 		}
 
 		this.state.cards.push(...validated)

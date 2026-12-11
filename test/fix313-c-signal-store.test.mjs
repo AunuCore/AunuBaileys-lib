@@ -434,6 +434,15 @@ test('HB-975: a hand-built signed pre-key without a key pair is rejected before 
 
 test('HB-975: a well-formed converter result still applies cleanly (control)', async () => {
 	const base = await convertLegacyAuthState(FIXTURE_DIR)
+	// HB-625 add. 12: the golden fixture's sender-key signing pair
+	// is synthetic (unrelated fills) and the save boundary now
+	// refuses it, so swap in a genuine pair — the control is a
+	// well-formed, consistent result applying cleanly.
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	for (const entry of base.senderKeys) {
+		entry.state.signingPublicKey = signing.publicKey
+		entry.state.signingPrivateKey = signing.privateKey
+	}
 	const signalStore = new InMemorySignalStore()
 	const summary = await applyMigration(base, { credsStore: new MemoryCredsStore(), signalStore })
 	assert.ok(await signalStore.loadIdentity(), 'the identity landed')

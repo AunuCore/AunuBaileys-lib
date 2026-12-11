@@ -60,6 +60,8 @@ exports.RECONNECT_CONNECT_TIMEOUT_MS = 30_000;
 /** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
 exports.RECONNECT_END_TIMEOUT_MS = 5_000;
 const MAX_TIMER_MS = 2_147_483_647;
+/** Consecutive instant injected-sleep waits tolerated before the sleep contract counts as broken (HB-676 addendum 33). */
+const INSTANT_WAIT_LIMIT = 25;
 /** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
 exports.RECONNECT_ANTI_BAN_THRESHOLD = 3;
 /** Default window dangerous closes are counted over (HB-992). */
@@ -234,6 +236,8 @@ class ReconnectManagerImpl {
     /** Timestamps of recent dangerous closes, pruned to the policy window (HB-992). Bounded by the window. */
     dangerousCloseTimes = [];
     waitingInfo;
+    /** Consecutive injected-sleep waits that resolved without real time passing (HB-676 addendum 33 spin guard). */
+    instantWaits = 0;
     generation = 0;
     cancelWait;
     /** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
@@ -327,7 +331,9 @@ class ReconnectManagerImpl {
         return this.started && !this.disposed && !this.gaveUp;
     }
     get waiting() {
-        return this.waitingInfo;
+        // HB-1004 addendum 59: hand out a copy — the live object let a
+        // host mutation rewrite the manager's own waiting state.
+        return this.waitingInfo ? { ...this.waitingInfo } : undefined;
     }
     safeNow() {
         try {
@@ -606,6 +612,7 @@ class ReconnectManagerImpl {
         // the base delay with a fresh budget instead of pinning at
         // the cap — or giving up — for the rest of the run.
         this.consecutiveFailures = 0;
+        this.instantWaits = 0;
         // The first successful connect settles start().
         this.settleFirst?.();
         if (closeInfo !== undefined) {
@@ -690,7 +697,9 @@ class ReconnectManagerImpl {
         };
         this.waitingInfo = waiting;
         try {
-            const result = this.options.onWaiting?.(waiting);
+            // HB-1004 addendum 59: the hook gets a copy, never the live
+            // waiting object the manager itself reads back.
+            const result = this.options.onWaiting?.({ ...waiting });
             if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
                 const then = result.then;
                 if (typeof then === 'function') {
@@ -771,11 +780,35 @@ class ReconnectManagerImpl {
             if (!isThenable(pending)) {
                 return false;
             }
+            const startedAt = Date.now();
             try {
                 await pending;
             }
             catch {
                 return false;
+            }
+            // HB-676 addendum 33: a sleep that resolves instantly
+            // collapses every backoff/cooldown to 0 ms; with an
+            // instantly-failing factory and no attempt budget the loop
+            // spun in microtasks forever, starving timers and dispose.
+            // A bounded run of waits that consumed no real time is a
+            // broken sleep contract: report it like the other broken
+            // shapes above so the caller gives up observably. A wait
+            // that actually waited (or a successful connect, which
+            // resets the counter) clears the streak.
+            // The give-up applies only WITHOUT an attempt budget
+            // (HB-635): a finite maxAttempts already bounds the
+            // failure loop, so an instant sleep there is a legitimate
+            // fast-forward — 200 budgeted failed cycles must run to
+            // the budget and give up there, not at the spin limit.
+            if (Date.now() - startedAt < 2) {
+                this.instantWaits += 1;
+                if (this.maxAttempts === undefined && this.instantWaits > INSTANT_WAIT_LIMIT) {
+                    return false;
+                }
+            }
+            else {
+                this.instantWaits = 0;
             }
             return true;
         }

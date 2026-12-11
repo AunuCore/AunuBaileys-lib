@@ -59,12 +59,34 @@ const ABSENT_STUB_PATTERN = /message absent from node/i;
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
 // HB-1018 addendum 15: a whitespace-only mimetype names no type
 // and is dropped from the verdict, like the empty string.
-const nonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+// Addendum 25: a C0/DEL-bearing mimetype names no type either —
+// controls are not whitespace, so the trim check alone let them
+// ride into the verdict verbatim.
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const nonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0 && !CONTROL.test(value) ? value : undefined;
+// HB-1004 addendum 68: an own 'length'/'byteLength' property
+// shadows the typed-array accessors, so a 1-byte key could claim
+// 32 and earn a 'ready' verdict its copy cannot fulfil (and a
+// real 32-byte key claiming 1 was refused). The prototype
+// getter reports the view's real length.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
 const finiteNumber = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
+/** Stub parameters scanned for an unavailable reason (HB-982 addendum 18): the recorded stubs name their reason in the first entries, so the scan stops at this bound instead of spreading a peer-sized array whole. */
+const MAX_STUB_PARAMETERS_SCANNED = 64;
 /** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
 const stubReason = (node) => {
     const raw = node['messageStubParameters'];
-    const params = Array.isArray(raw) ? [...raw] : typeof raw === 'string' ? [raw] : [];
+    const params = [];
+    if (Array.isArray(raw)) {
+        const count = Math.min(raw.length, MAX_STUB_PARAMETERS_SCANNED);
+        for (let index = 0; index < count; index += 1) {
+            params.push(raw[index]);
+        }
+    }
+    else if (typeof raw === 'string') {
+        params.push(raw);
+    }
     for (const param of params) {
         if (typeof param !== 'string') {
             continue;
@@ -244,7 +266,7 @@ const extractMedia = (record) => {
     // downloader rejects any other length and the upload path is
     // equally strict, so a shorter or longer byte key classifies as
     // missing instead of earning a 'ready' verdict it cannot fulfil.
-    const hasKey = key instanceof Uint8Array && key.byteLength === 32;
+    const hasKey = key instanceof Uint8Array && trueByteLength(key) === 32;
     if (hasKey) {
         media.mediaKey = new Uint8Array(key);
     }
@@ -275,10 +297,10 @@ const extractMedia = (record) => {
     // shorter or longer digest would earn a 'ready' verdict the
     // returned media cannot fulfil — a wrong-length hash is not
     // returned, like the string key in HB-633 proper.
-    if (fileSha256Input instanceof Uint8Array && fileSha256Input.byteLength === 32) {
+    if (fileSha256Input instanceof Uint8Array && trueByteLength(fileSha256Input) === 32) {
         media.fileSha256 = new Uint8Array(fileSha256Input);
     }
-    if (fileEncSha256Input instanceof Uint8Array && fileEncSha256Input.byteLength === 32) {
+    if (fileEncSha256Input instanceof Uint8Array && trueByteLength(fileEncSha256Input) === 32) {
         media.fileEncSha256 = new Uint8Array(fileEncSha256Input);
     }
     const fileLength = finiteNumber(fileLengthInput);

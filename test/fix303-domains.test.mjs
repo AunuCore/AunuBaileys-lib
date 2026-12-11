@@ -7,7 +7,7 @@
 // - HB-656 / SCAN-G2: iq result collections are capped
 //   (fetchAllParticipating / fetchBlocklist / newsletter fetchMessages).
 // - HB-657 / SCAN-G3: w:gp2 notifications from a sender that is neither
-//   the group nor the server produce no events (still acked).
+//   the group nor the server produce no events.
 // - HB-661: a w:gp2 <invite> child emits groups.update with the code.
 // - HB-666: a picture notification emits contacts.update.
 // - HB-667: a server_sync notification routes to onAppStateDirty.
@@ -145,6 +145,10 @@ const makeNotifications = (options) => {
 	return { port, events, service }
 }
 
+// HB-1035 add. 1 (F3): the client core owns the notification ack
+// and acks after the handlers ran; NotificationsService sends no
+// ack of its own, so ack counts below assert 0 where they once
+// counted the service's own ack per stanza.
 const acksOf = (port) => port.sent.filter((entry) => entry.tag === 'ack')
 
 const notif = (id, from, type, content, extraAttrs = {}) =>
@@ -248,7 +252,7 @@ test('HB-656: newsletter fetchMessages caps the ref collection', async () => {
 
 // ---- HB-657 / SCAN-G3: group notification sender verification -----------------
 
-test('HB-657: a w:gp2 notification from a random user jid emits nothing but is acked', async () => {
+test('HB-657: a w:gp2 notification from a random user jid emits nothing and the service sends no ack', async () => {
 	const { port, events } = makeNotifications()
 	port.emitNode(
 		'notification',
@@ -256,7 +260,7 @@ test('HB-657: a w:gp2 notification from a random user jid emits nothing but is a
 	)
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-657: a w:gp2 notification from the group with a forged participant emits nothing', async () => {
@@ -267,7 +271,7 @@ test('HB-657: a w:gp2 notification from the group with a forged participant emit
 	)
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-657 control: a w:gp2 notification from the server is processed', async () => {
@@ -278,7 +282,7 @@ test('HB-657 control: a w:gp2 notification from the server is processed', async 
 	// runs (no sender rejection) — the subject branch keys off `from`,
 	// so accept either the event or, at minimum, no phantom rejection:
 	// assert the stanza was acked and the handler did not throw.
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 	assert.ok(events.length <= 1)
 })
 
@@ -289,7 +293,7 @@ test('HB-661: an <invite> child emits groups.update carrying the new code', asyn
 	port.emitNode('notification', notif('N-INV-1', GROUP, 'w:gp2', [node('invite', { code: 'AbCdEfGhIjKlMnOp' })], { participant: ACTOR }))
 	await flush()
 	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GROUP, inviteCode: 'AbCdEfGhIjKlMnOp', author: ACTOR }] } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-661: an <invite> child without a code reports the link as revoked', async () => {
@@ -306,7 +310,7 @@ test('HB-666: a picture set from a contact emits contacts.update changed', async
 	port.emitNode('notification', notif('N-PIC-1', ACTOR, 'picture', [node('set', { id: 'pic1', author: ACTOR })]))
 	await flush()
 	assert.deepEqual(events, [{ name: 'contacts.update', payload: { contacts: [{ id: ACTOR, imgUrl: 'changed' }] } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-666: a picture delete emits contacts.update removed', async () => {
@@ -335,7 +339,7 @@ test('HB-667: a server_sync notification routes its collection to onAppStateDirt
 	await flush()
 	assert.deepEqual(dirty, ['regular_low'])
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 // ---- HB-672: newsletter notifications -------------------------------------------
@@ -350,7 +354,7 @@ test('HB-672: a newsletter reaction child emits newsletter.reaction', async () =
 	)
 	await flush()
 	assert.deepEqual(events, [{ name: 'newsletter.reaction', payload: { jid: CHANNEL, messageId: 'm1', reaction: '👍' } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-672: newsletter view / participant / update children emit their events', async () => {
@@ -383,7 +387,7 @@ test('HB-682: a membership request without a resolvable participant emits nothin
 	port.emitNode('notification', notif('N-JR-3', GROUP, 'w:gp2', [node('member_tag', {}, [node('participant', {})])], {}))
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 3)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-682 control: a membership request with a participant still emits', async () => {
@@ -409,7 +413,7 @@ test('HB-713: a mex capping notification emits message-capping.update with the q
 	)
 	await flush()
 	assert.deepEqual(events, [{ name: 'message-capping.update', payload: { cap: 25 } }])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-713: a mex notification with another op or malformed JSON emits nothing', async () => {
@@ -426,7 +430,7 @@ test('HB-713: a mex notification with another op or malformed JSON emits nothing
 	)
 	await flush()
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 2)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-713: a devices notification routes the delta to onDevicesUpdate', async () => {
@@ -441,7 +445,7 @@ test('HB-713: a devices notification routes the delta to onDevicesUpdate', async
 	await flush()
 	assert.deepEqual(updates, [{ user: ACTOR, action: 'update', devices: ['6281111111111@s.whatsapp.net:1'] }])
 	assert.deepEqual(events, [])
-	assert.equal(acksOf(port).length, 1)
+	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-713: an encrypt notification with a low count triggers onPreKeyCountLow; a healthy count does not', async () => {

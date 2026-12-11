@@ -128,7 +128,9 @@ test('HB-584: membership_approval_mode without a group_join state emits no fabri
 	port.emitNode('notification', gp2('FP-jam-nostate', [node('membership_approval_mode', {}, [node('group_join', {})])]))
 	await flush()
 	assert.deepEqual(events, [], 'an absent state must produce no setting value at all, not a fabricated true')
-	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 2, 'the stanzas are still acked')
+	// HB-1035 add. 1 (F3): the client core owns the notification
+	// ack; the service sends none, so this count is 0.
+	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-584 control: membership_approval_mode with an explicit state still emits it', async () => {
@@ -169,7 +171,7 @@ test('HB-568: a leave notification emits group-participants.update with action l
 	assert.deepEqual(events, [
 		{ name: 'group-participants.update', payload: { id: GROUP, participants: [leaver, leaver2], action: 'leave', author: ACTOR } }
 	])
-	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 1)
+	assert.equal(port.sent.filter((entry) => entry.tag === 'ack').length, 0, 'no service ack; the core owns it')
 })
 
 test('HB-607: participant actions resolve lid-only and phone_number-only participants', async () => {

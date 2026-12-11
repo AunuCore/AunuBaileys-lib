@@ -22,7 +22,26 @@ const usync_protocols_js_1 = require("./usync-protocols.js");
  * text (a contact name) refuses only a trim-empty value, so internal
  * spaces stay legal.
  */
-const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+// HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
+// overlong ids name nobody either (shared predicate).
+const isNonBlankId = iq_js_1.isCleanIdentifier;
+/**
+ * HB-1007 addendum 3: a USync answer naming a different user than
+ * the one asked about is not that user's fact — status/business/
+ * sidelist/feature data for 999 was returned as 6281's. A present
+ * returned jid must equal the requested jid; an absent one keeps
+ * the recorded fallback (the answer node is still the only user
+ * the query named).
+ */
+const assertReturnedUser = (user, jid, operation) => {
+    const returnedJid = (0, iq_js_1.attrOf)(user, 'jid');
+    if (returnedJid !== undefined && returnedJid !== jid) {
+        throw new errors_js_1.KernelError('service/invalid-response', `usync ${operation} response named a different user than requested`, {
+            requested: jid,
+            received: returnedJid
+        });
+    }
+};
 const reqNonBlankId = (value, message) => {
     if (!isNonBlankId(value)) {
         throw new errors_js_1.KernelError('service/invalid-request', message, {});
@@ -103,19 +122,17 @@ class ContactsService {
         // about. Refuse it at the boundary (the HB-911 shape).
         reqNonBlankId(jid, 'fetchStatus requires a non-empty string jid');
         const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }]);
-        const user = (0, iq_js_1.childrenNamed)(list, 'user')[0];
+        const user = (0, iq_js_1.childrenNamed)(list, 'user', 1)[0];
         const statusNode = (0, iq_js_1.childOf)(user, 'status');
         if (!user || !statusNode) {
             throw new errors_js_1.KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid });
         }
         // HB-1018 addendum 13: a returned jid that is present but
-        // blank names nobody — surface it as a malformed response
-        // instead of resolving a status for the ghost ' '. An absent
-        // jid still falls back to the requested one.
+        // blank names nobody. HB-1007 addendum 3: a present jid
+        // naming someone else is their status, not the requested
+        // user's. An absent jid still falls back to the requested one.
+        assertReturnedUser(user, jid, 'status');
         const returnedJid = (0, iq_js_1.attrOf)(user, 'jid');
-        if (returnedJid !== undefined && !isNonBlankId(returnedJid)) {
-            throw new errors_js_1.KernelError('service/invalid-response', 'usync status response carried a blank user jid', { jid });
-        }
         const rawStatus = (0, iq_js_1.textOf)(statusNode);
         const setAt = statusSetAt((0, iq_js_1.attrOf)(statusNode, 't'));
         return {
@@ -172,7 +189,12 @@ class ContactsService {
                 return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] };
             });
             const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users);
-            for (const user of (0, iq_js_1.childrenNamed)(list, 'user')) {
+            // HB-1007 addendum 3: only numbers this batch asked about
+            // may earn a verdict — an unrequested <user> entry minted
+            // an exists:true for a stranger and left the requested
+            // number to a contradictory unverified fallback.
+            const requestedJids = new Set(batch.map((number) => `${(number.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '')}@s.whatsapp.net`));
+            for (const user of (0, iq_js_1.childrenNamed)(list, 'user', MAX_USYNC_USERS * 4)) {
                 const contactNode = (0, iq_js_1.childOf)(user, 'contact');
                 const jid = (0, iq_js_1.attrOf)(user, 'jid');
                 // HB-591 add. 1: a <user> entry without a <contact> child
@@ -186,6 +208,11 @@ class ContactsService {
                 if (!isNonBlankId(jid) || !contactNode) {
                     continue;
                 }
+                const contactTextEarly = (0, iq_js_1.textOf)(contactNode);
+                const contactDigits = contactTextEarly ? contactTextEarly.replace(/\D/g, '') : '';
+                if (!requestedJids.has(jid) && !(contactDigits.length > 0 && requestedJids.has(`${contactDigits}@s.whatsapp.net`))) {
+                    continue;
+                }
                 // HB-591 addendum 6: a server answer that repeats the
                 // same <user> JID (a duplicated stanza entry, a merged
                 // multi-device answer) must not mint a second result
@@ -197,12 +224,8 @@ class ContactsService {
                     continue;
                 }
                 answered.add(jid);
-                const contactText = (0, iq_js_1.textOf)(contactNode);
-                if (contactText) {
-                    const digits = contactText.replace(/\D/g, '');
-                    if (digits.length > 0) {
-                        answered.add(`${digits}@s.whatsapp.net`);
-                    }
+                if (contactDigits.length > 0) {
+                    answered.add(`${contactDigits}@s.whatsapp.net`);
                 }
                 results.push({ jid, exists: (0, iq_js_1.attrOf)(contactNode, 'type') === 'in' });
             }
@@ -241,14 +264,18 @@ class ContactsService {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid');
         const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid })]);
-        return (0, usync_protocols_js_1.parseBusinessUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
+        const user = (0, iq_js_1.childrenNamed)(list, 'user', 1)[0];
+        assertReturnedUser(user, jid, 'business');
+        return (0, usync_protocols_js_1.parseBusinessUser)(user);
     }
     /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
     async fetchSidelistInfo(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid');
         const list = await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
-        return (0, usync_protocols_js_1.parseSidelistUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
+        const user = (0, iq_js_1.childrenNamed)(list, 'user', 1)[0];
+        assertReturnedUser(user, jid, 'sidelist');
+        return (0, usync_protocols_js_1.parseSidelistUser)(user);
     }
     /**
      * D-1741-C: delete one contact's sidelist entry. Composes the
@@ -267,7 +294,9 @@ class ContactsService {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid');
         const list = await this.usync('feature', (0, usync_protocols_js_1.buildFeatureQueryElement)(), [{ tag: 'user', attrs: { jid } }]);
-        return (0, usync_protocols_js_1.parseFeatureUser)((0, iq_js_1.childrenNamed)(list, 'user')[0]);
+        const user = (0, iq_js_1.childrenNamed)(list, 'user', 1)[0];
+        assertReturnedUser(user, jid, 'feature');
+        return (0, usync_protocols_js_1.parseFeatureUser)(user);
     }
     async profilePictureUrl(jid, type = 'preview') {
         // HB-911: a non-string or empty jid used to ride into the
@@ -297,8 +326,7 @@ class ContactsService {
         if (!listNode) {
             throw new errors_js_1.KernelError('service/invalid-response', 'blocklist response carried no list node', {});
         }
-        const blocklist = (0, iq_js_1.childrenNamed)(listNode, 'item')
-            .slice(0, MAX_BLOCKLIST_ENTRIES)
+        const blocklist = (0, iq_js_1.childrenNamed)(listNode, 'item', MAX_BLOCKLIST_ENTRIES)
             .map((entry) => (0, iq_js_1.attrOf)(entry, 'jid'))
             // HB-1018 addendum 13: a blank item jid names nobody and
             // must not ride into the returned/emitted blocklist.

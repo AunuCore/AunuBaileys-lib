@@ -61,6 +61,25 @@ const hmacSha256 = (key: Uint8Array, data: Uint8Array): Uint8Array =>
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
 
+/**
+ * Observe a host thenable without orphaning either rejection
+ * channel (HB-676 addendum 41): the thenable's own rejection and
+ * a rejected promise RETURNED from its then() — the second used
+ * to escape unhandled because the then() result was discarded,
+ * and Promise.resolve(result) alone still ignores that return
+ * value. The MessagesService.settleThenable pattern.
+ */
+const settleThenable = (result: PromiseLike<unknown>): void => {
+	const returned: unknown = result.then(undefined, () => {})
+	if (
+		returned !== null &&
+		(typeof returned === 'object' || typeof returned === 'function') &&
+		typeof (returned as { then?: unknown }).then === 'function'
+	) {
+		void Promise.resolve(returned as PromiseLike<unknown>).then(undefined, () => {})
+	}
+}
+
 export class PollManager {
 	/** Encrypted votes that arrived for a known poll but failed to decrypt; observable, never silent. */
 	failedVoteCount = 0
@@ -87,7 +106,7 @@ export class PollManager {
 				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
 					const then = (result as { then?: unknown }).then
 					if (typeof then === 'function') {
-						;(result as PromiseLike<unknown>).then(undefined, () => {})
+						settleThenable(result as PromiseLike<unknown>)
 					}
 				}
 			} catch {

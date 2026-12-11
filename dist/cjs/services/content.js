@@ -32,8 +32,39 @@ exports.BIZ_REQUIRED_KINDS = new Set(BIZ_REQUIRED_KINDS_INTERNAL);
  * committed or dead-lettered. Cycle-safe; nesting past the encoder's
  * own cap is refused structurally instead of recursing without bound.
  */
-const snapshotPlainValue = (value, seen = new Map(), depth = 0) => {
+// HB-982 addendum 14: depth alone did not bound the snapshot —
+// a flat extra array of 100,000 entries was copied (and every
+// getter read) in full before any shape validation ran. The
+// snapshot now carries a total node budget and a total
+// string/byte budget, checked between element reads so the
+// refusal happens at the bound, not after the materialisation.
+const MAX_SNAPSHOT_NODES = 16_384;
+const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+// HB-1004 addendum 71: an own 'length' property shadows the
+// typed-array accessor, so a 20 MiB array could claim length 1
+// and ride under the snapshot byte budget while the copy carried
+// the real size (and a 1-byte secret could claim the exact 32 the
+// guards below require). The prototype getter reports the view's
+// real length; copies taken from it carry no shadow.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+const chargeSnapshot = (budget, nodes, bytes) => {
+    budget.nodes += nodes;
+    budget.bytes += bytes;
+    if (budget.nodes > MAX_SNAPSHOT_NODES || budget.bytes > MAX_SNAPSHOT_BYTES) {
+        // The context names WHICH bound tripped: the send path maps
+        // a byte-bound refusal back to the builder's own oversize
+        // code (HB-960 addendum 1), while a node-bound refusal is
+        // this snapshot contract's own verdict everywhere.
+        throw new errors_js_1.KernelError('content/invalid-shape', 'content exceeds the snapshot size bound', {
+            snapshotBound: budget.bytes > MAX_SNAPSHOT_BYTES ? 'bytes' : 'nodes'
+        });
+    }
+};
+const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
+    chargeSnapshot(budget, 1, typeof value === 'string' ? value.length : 0);
     if (value instanceof Uint8Array) {
+        chargeSnapshot(budget, 0, trueByteLength(value));
         return new Uint8Array(value);
     }
     if (value === null || typeof value !== 'object') {
@@ -50,14 +81,18 @@ const snapshotPlainValue = (value, seen = new Map(), depth = 0) => {
         const copy = [];
         seen.set(value, copy);
         for (const entry of value) {
-            copy.push((0, exports.snapshotPlainValue)(entry, seen, depth + 1));
+            copy.push((0, exports.snapshotPlainValue)(entry, seen, depth + 1, budget));
         }
         return copy;
     }
     const copy = {};
     seen.set(value, copy);
-    for (const [key, entry] of Object.entries(value)) {
-        copy[key] = (0, exports.snapshotPlainValue)(entry, seen, depth + 1);
+    // Keys first, then one value read per key with the budget
+    // checked between reads: Object.entries would read every
+    // getter before the first charge could refuse.
+    for (const key of Object.keys(value)) {
+        chargeSnapshot(budget, 0, key.length);
+        copy[key] = (0, exports.snapshotPlainValue)(value[key], seen, depth + 1, budget);
     }
     return copy;
 };
@@ -74,12 +109,14 @@ exports.snapshotPlainValue = snapshotPlainValue;
 const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard';
 exports.kindStampsMessageSecret = kindStampsMessageSecret;
 const validateSecret = (secret) => {
-    if (!(secret instanceof Uint8Array) || secret.length !== 32) {
+    if (!(secret instanceof Uint8Array) || trueByteLength(secret) !== 32) {
         throw new errors_js_1.KernelError('content/invalid-message-secret', 'a message secret must be a 32-byte Uint8Array', {
-            length: secret instanceof Uint8Array ? secret.length : -1
+            length: secret instanceof Uint8Array ? trueByteLength(secret) : -1
         });
     }
-    return secret;
+    // A copy, so a shadowed length cannot ride into the proto
+    // stamp's length prefix while the bytes carry the real size.
+    return new Uint8Array(secret);
 };
 /**
  * The one shared builder. Biz-required kinds (and any kind under the
@@ -342,6 +379,8 @@ const GROUP_REFRESH_MIN_MS = 600_000;
 const MAX_MENTION_REFRESH_GROUPS = 1024;
 /** Bound on forward-wrapper recursion while reconciling. */
 const MAX_MENTION_RECONCILE_DEPTH = 4;
+/** Mention cap the encoder enforces (HB-982 addendum 21): reconciliation snapshots at most cap+1 entries and refuses past it, instead of scanning a caller-sized list whole before the encoder's cap can bite. */
+const MAX_RECONCILE_MENTIONS = 256;
 /** Digits written as @digits with no other information: long digit strings are LIDs, short ones phone numbers. */
 const guessJidFromDigits = (digits) => `${digits}@${digits.length >= 14 ? 'lid' : 's.whatsapp.net'}`;
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -413,11 +452,29 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
         return { content, incomplete: false };
     }
     const mentionsRaw = inner['mentions'];
+    // HB-982 addendum 21: snapshot at most cap+1 entries, one read
+    // each, before any whole-list scan — every/filter over a
+    // 100,000-entry getter-backed list read every element (three
+    // times over, with the persons loop) before the encoder's
+    // 256 cap refused it. Past the cap the refusal is the
+    // encoder's own structured error; buildOutgoing stays
+    // fail-open and the encoder then refuses the same list.
+    let mentionsSnapshot;
+    if (Array.isArray(mentionsRaw)) {
+        mentionsSnapshot = [];
+        const count = Math.min(mentionsRaw.length, MAX_RECONCILE_MENTIONS + 1);
+        for (let index = 0; index < count; index += 1) {
+            mentionsSnapshot.push(mentionsRaw[index]);
+        }
+        if (mentionsSnapshot.length > MAX_RECONCILE_MENTIONS) {
+            throw new errors_js_1.KernelError('content/invalid-mentions', `mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`, { what: 'mentions', count: mentionsSnapshot.length });
+        }
+    }
     const mentionsClean = mentionsRaw === undefined ||
-        (Array.isArray(mentionsRaw) && mentionsRaw.every((entry) => typeof entry === 'string'));
-    const explicit = Array.isArray(mentionsRaw)
-        ? mentionsRaw.filter((entry) => typeof entry === 'string')
-        : [];
+        (mentionsSnapshot !== undefined && mentionsSnapshot.every((entry) => typeof entry === 'string'));
+    const explicit = mentionsSnapshot === undefined
+        ? []
+        : mentionsSnapshot.filter((entry) => typeof entry === 'string');
     const textFields = MENTION_TEXT_FIELDS[kind] ?? [];
     const foundDigits = [];
     for (const field of textFields) {
@@ -581,7 +638,7 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
                 deduped.push(value);
             }
         }
-        const originalList = mentionsRaw ?? [];
+        const originalList = mentionsSnapshot ?? [];
         if (deduped.length !== originalList.length || deduped.some((value, index) => value !== originalList[index])) {
             newInner['mentions'] = deduped;
             changed = true;
@@ -604,6 +661,22 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
  */
 const reconcileMentions = (content, identity, format = 'pn') => reconcileOnce(content, reqIdentity(identity), reqMentionFormat(format)).content;
 exports.reconcileMentions = reconcileMentions;
+/**
+ * Observe a host thenable without orphaning either rejection
+ * channel (HB-676 addendum 41): the thenable's own rejection and
+ * a rejected promise RETURNED from its then() — the second used
+ * to escape unhandled because the then() result was discarded,
+ * and Promise.resolve(result) alone still ignores that return
+ * value. The MessagesService.settleThenable pattern.
+ */
+const settleThenable = (result) => {
+    const returned = result.then(undefined, () => { });
+    if (returned !== null &&
+        (typeof returned === 'object' || typeof returned === 'function') &&
+        typeof returned.then === 'function') {
+        void Promise.resolve(returned).then(undefined, () => { });
+    }
+};
 /**
  * Stateful mention reconciler: the single-pass rewrite plus the
  * group-participant refresh, throttled to one refresh per group per
@@ -676,8 +749,7 @@ class MentionReconciler {
             if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
                 const then = result.then;
                 if (typeof then === 'function') {
-                    ;
-                    result.then(undefined, () => { });
+                    settleThenable(result);
                 }
             }
         }
