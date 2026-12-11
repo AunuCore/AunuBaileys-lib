@@ -114,7 +114,14 @@ const requireKey = (key) => {
     const id = record['id'];
     const fromMe = record['fromMe'];
     const participant = record['participant'];
-    if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
+    // HB-1018 addendum 17: whitespace-only is empty — a blank
+    // chat used to receive the reaction as a false success,
+    // and a blank participant names no sender either.
+    if (typeof chat !== 'string' ||
+        chat.trim().length === 0 ||
+        typeof id !== 'string' ||
+        id.trim().length === 0 ||
+        (typeof participant === 'string' && participant.trim().length === 0)) {
         fail('photo-reaction-invalid-key', 'the target message key needs a non-empty chat and id');
     }
     return {

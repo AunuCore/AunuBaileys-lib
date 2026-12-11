@@ -55,7 +55,9 @@ const reqRecord = (value, kind, what) => {
     return value;
 };
 const reqText = (value, kind, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 15: whitespace-only is empty, so a blank
+    // input earns invalid-input instead of the deferred verdict.
+    if (typeof value !== 'string' || value.trim().length === 0) {
         fail('sticker-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what });
     }
     if (value.length > MAX_STICKER_TEXT_LENGTH) {
@@ -88,14 +90,14 @@ const reqCoordinate = (value, kind, what, min, max) => {
 };
 const reqMessageKey = (value, kind, what) => {
     const record = reqRecord(value, kind, what);
-    if (typeof record['chat'] !== 'string' || record['chat'].length === 0 || typeof record['id'] !== 'string' || record['id'].length === 0) {
+    if (typeof record['chat'] !== 'string' || record['chat'].trim().length === 0 || typeof record['id'] !== 'string' || record['id'].trim().length === 0) {
         fail('sticker-invalid-input', `${what} needs a complete key: non-empty chat and id strings`, { constructor: kind, what });
     }
     if (record['fromMe'] !== undefined && typeof record['fromMe'] !== 'boolean') {
         fail('sticker-invalid-input', `${what}.fromMe must be a boolean when present`, { constructor: kind, what });
     }
-    if (record['participant'] !== undefined && typeof record['participant'] !== 'string') {
-        fail('sticker-invalid-input', `${what}.participant must be a string when present`, { constructor: kind, what });
+    if (record['participant'] !== undefined && (typeof record['participant'] !== 'string' || record['participant'].trim().length === 0)) {
+        fail('sticker-invalid-input', `${what}.participant must be a non-empty string when present`, { constructor: kind, what });
     }
 };
 // ---- music host allowlist ----------------------------------------------------------

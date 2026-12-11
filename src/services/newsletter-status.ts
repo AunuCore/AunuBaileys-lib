@@ -58,7 +58,10 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 }
 
 const reqString = (value: unknown, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-1018 addendum 16: every caller here names an identifier
+	// or a code (jid, serverId, reaction, id, type), so
+	// whitespace anywhere — blank included — names nothing.
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
 		fail('invalid-input', `${what} must be a non-empty string`, { what })
 	}
 
@@ -225,12 +228,12 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 		return fail('invalid-status-node', 'a channel status stanza must be addressed from a newsletter channel', {})
 	}
 
-	const id =
-		typeof attrs['server_id'] === 'string' && (attrs['server_id'] as string).length > 0
-			? (attrs['server_id'] as string)
-			: typeof attrs['id'] === 'string' && (attrs['id'] as string).length > 0
-				? (attrs['id'] as string)
-				: undefined
+	// HB-1018 addendum 16: a whitespace-bearing id/server_id is
+	// absent, the ack-parser rule — a blank server_id must not
+	// shadow a valid id, and blank alone is still refused.
+	const nonBlankId = (value: unknown): string | undefined =>
+		typeof value === 'string' && value.length > 0 && !/\s/.test(value) ? value : undefined
+	const id = nonBlankId(attrs['server_id']) ?? nonBlankId(attrs['id'])
 	if (id === undefined) {
 		return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id')
 	}
@@ -248,7 +251,7 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 	return {
 		id,
 		channelJid,
-		...(typeof attrs['type'] === 'string' ? { type: attrs['type'] as string } : {}),
+		...(nonBlankId(attrs['type']) !== undefined ? { type: nonBlankId(attrs['type']) as string } : {}),
 		...(Number.isFinite(tAttr) && tAttr > 0 ? { messageTimestamp: Math.trunc(tAttr) * 1000 } : {}),
 		content: parsed
 	}
@@ -480,7 +483,9 @@ export class ChannelStatusService implements DomainService {
 
 	/** Post a plain-text status to a channel the caller owns or administers. */
 	async postTextStatus(jid: string, text: string): Promise<ChannelStatusPostResult> {
-		if (typeof text !== 'string' || text.length === 0) {
+		// HB-1018 addendum 16: whitespace-only text posted as a
+		// false success; it is empty, like '' already was.
+		if (typeof text !== 'string' || text.trim().length === 0) {
 			fail('invalid-input', 'a text channel status needs a non-empty text', { what: 'text' })
 		}
 

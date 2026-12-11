@@ -638,9 +638,40 @@ test('HB-650: a response from a different sender does not settle a pending query
 		await sleep(60)
 		assert.equal(settled, false, 'a stanza from another sender must not settle the query')
 
-		holder.transport.inject({ tag: 'iq', attrs: { id, type: 'result', from: 's.whatsapp.net' } })
+		holder.transport.inject({ tag: 'iq', attrs: { id, type: 'result', from: '@s.whatsapp.net' } })
 		const reply = await queryPromise
-		assert.equal(reply.attrs.from, 's.whatsapp.net')
+		assert.equal(reply.attrs.from, '@s.whatsapp.net')
+	} finally {
+		await client.end()
+	}
+})
+
+test('HB-1029: a result from the bare server JID (@s.whatsapp.net) settles a query addressed to s.whatsapp.net', async () => {
+	const rig = makeRig()
+	let seenQuery
+	rig.script = (node) => {
+		if (node.tag === 'iq' && node.attrs?.xmlns === 'passive') {
+			seenQuery = node
+			return undefined
+		}
+
+		return node
+	}
+	const { client, holder } = makeClient(rig, { initialCreds: registeredRaw() })
+	try {
+		await client.connect()
+		const queryPromise = client.session.query(
+			{ tag: 'iq', attrs: { type: 'set', to: 's.whatsapp.net', xmlns: 'passive' }, content: [{ tag: 'active', attrs: {} }] },
+			5000
+		)
+		await waitFor(() => seenQuery !== undefined)
+		holder.transport.inject({
+			tag: 'iq',
+			attrs: { id: seenQuery.attrs.id, type: 'result', from: '@s.whatsapp.net' },
+			content: [{ tag: 'active', attrs: {} }]
+		})
+		const reply = await queryPromise
+		assert.equal(reply.attrs.from, '@s.whatsapp.net')
 	} finally {
 		await client.end()
 	}

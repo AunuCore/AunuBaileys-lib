@@ -43,7 +43,7 @@ const withClient = async (run) => {
 	const rig = await startFakeServer({
 		script: (node) =>
 			node.tag === 'iq' && node.attrs?.id
-				? { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net', xmlns: 'w:p' }, content: [] }
+				? { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: '@s.whatsapp.net', xmlns: 'w:p' }, content: [] }
 				: undefined
 	})
 	const client = createClient({

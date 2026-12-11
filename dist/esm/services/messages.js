@@ -45,6 +45,9 @@ import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js';
 import { parseMsmsgBotMessage } from './meta-ai.js';
 import { buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
 const MAX_CHATS_IN_STORE = 1_000;
+/** Caps on one receipt stanza's participant entries and one media-retry stanza's copied attributes (HB-982 addendum 1), mirroring the 1024 participant bound on the other stanza surfaces: past it the surplus is dropped, never announced. */
+const MAX_RECEIPT_PARTICIPANTS = 1024;
+const MAX_MEDIA_RETRY_ATTRS = 1024;
 const MAX_MESSAGES_PER_CHAT = 1_000;
 /**
  * Cap on distinct per-sender receive queues (HB-540). Senders beyond
@@ -5410,7 +5413,7 @@ export class MessagesService {
         const participantsNode = nodeChildrenOf(node).find((child) => child.tag === 'participants');
         if (participantsNode !== undefined) {
             const receipts = [];
-            for (const entry of nodeChildrenOf(participantsNode)) {
+            for (const entry of nodeChildrenOf(participantsNode).slice(0, MAX_RECEIPT_PARTICIPANTS)) {
                 const entryAttr = (name) => {
                     const value = entry.attrs?.[name];
                     return typeof value === 'string' && value.trim().length > 0 && !/\s/.test(value) ? value : undefined;
@@ -5476,7 +5479,11 @@ export class MessagesService {
         const rmr = nodeChildrenOf(node).find((child) => child.tag === 'rmr');
         if (rmr !== undefined) {
             const rmrAttrs = rmr.attrs ?? {};
+            let copiedAttrs = 0;
             for (const [key, value] of Object.entries(rmrAttrs)) {
+                if (copiedAttrs >= MAX_MEDIA_RETRY_ATTRS) {
+                    break;
+                }
                 // HB-1018 addendum 10: a whitespace-bearing key or
                 // value (' ' / 'a b') is no attribute at all — the
                 // trim-only value check copied both into the update.
@@ -5487,6 +5494,7 @@ export class MessagesService {
                     !/\s/.test(key) &&
                     !(key in update)) {
                     update[key] = value;
+                    copiedAttrs += 1;
                 }
             }
             if (rmr.content instanceof Uint8Array && rmr.content.byteLength > 0) {

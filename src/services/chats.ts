@@ -168,7 +168,9 @@ export class ChatsService implements DomainService {
 		// markRead/delete/clear/star) shares this one guard.
 		// HB-858 add. 1: whitespace-only is empty too — ' ' used to
 		// ride into every patch index and resolve as a success.
-		if (typeof jid !== 'string' || jid.trim().length === 0) {
+		// HB-1018 add. 14: whitespace anywhere in the identifier
+		// names no chat either — it departed verbatim.
+		if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
 			throw new KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {})
 		}
 
@@ -445,7 +447,8 @@ export class ChatsService implements DomainService {
 		// sent, resolved, and emitted as a chats.update.
 		for (const jid of jidList) {
 			// HB-858 add. 1: same whitespace facet as chatModify.
-			if (typeof jid !== 'string' || jid.trim().length === 0) {
+			// HB-1018 add. 14: whitespace anywhere neither.
+			if (typeof jid !== 'string' || jid.length === 0 || /\s/.test(jid)) {
 				throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {})
 			}
 		}

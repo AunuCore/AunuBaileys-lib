@@ -126,6 +126,16 @@ const strictNonNegativeInt = (value) => {
     return Number.isSafeInteger(parsed) ? parsed : undefined;
 };
 /**
+ * HB-1018 add. 14: a blank identifier from the wire names nobody,
+ * yet the truthy guards below stored/emitted ' ' as a fact (and a
+ * blank linkedParent even became a query target that killed a
+ * legitimate call). A blank inbound field counts as absent:
+ * identifiers refuse whitespace anywhere, display text refuses a
+ * trim-empty value (the notifications add. 13 shape).
+ */
+const nonBlankId = (value) => value !== undefined && !/\s/.test(value) ? value : undefined;
+const nonBlankText = (value) => value !== undefined && value.trim().length > 0 ? value : undefined;
+/**
  * Parse one recorded encryption-key child (D-1722-A): `key_id` /
  * `key_update_time` numeric attributes plus raw key bytes as the node
  * content. A child without byte content is not a key — it yields
@@ -176,15 +186,15 @@ export const parseGroupNode = (group) => {
             continue;
         }
         const participant = { id: participantId };
-        const admin = attrOf(entry, 'type');
+        const admin = nonBlankId(attrOf(entry, 'type'));
         if (admin !== undefined) {
             participant.admin = admin;
         }
-        const phoneNumber = attrOf(entry, 'phone_number');
+        const phoneNumber = nonBlankId(attrOf(entry, 'phone_number'));
         if (phoneNumber !== undefined) {
             participant.phoneNumber = phoneNumber;
         }
-        const lid = attrOf(entry, 'lid');
+        const lid = nonBlankId(attrOf(entry, 'lid'));
         if (lid !== undefined) {
             participant.lid = lid;
         }
@@ -209,7 +219,7 @@ export const parseGroupNode = (group) => {
     const size = strictNonNegativeInt(attrOf(group, 'size')) ?? participants.length;
     const metadata = {
         id,
-        subject: attrOf(group, 'subject') ?? '',
+        subject: nonBlankText(attrOf(group, 'subject')) ?? '',
         size,
         participants,
         announce: childOf(group, 'announcement') !== undefined,
@@ -230,7 +240,7 @@ export const parseGroupNode = (group) => {
     else if (memberAddText === 'all_member_add') {
         metadata.memberAddMode = 'all_member';
     }
-    const owner = attrOf(group, 'creator');
+    const owner = nonBlankId(attrOf(group, 'creator'));
     if (owner !== undefined) {
         metadata.owner = owner;
     }
@@ -248,21 +258,24 @@ export const parseGroupNode = (group) => {
         // HB-897: same collapse as creation — a garbage expiration
         // used to surface as a fabricated "ephemeral off" (0).
         const parsed = strictNonNegativeInt(ephemeral);
-        if (parsed !== undefined) {
+        // HB-912 add. 3: a duration above the 90-day server maximum
+        // is not a stated setting — the cache merge already refuses
+        // it, so caching it here made event and cache disagree.
+        if (parsed !== undefined && parsed <= MAX_EPHEMERAL_DURATION_SECONDS) {
             metadata.ephemeralDuration = parsed;
         }
     }
     if (descNode) {
-        const description = textOf(childOf(descNode, 'body'));
+        const description = nonBlankText(textOf(childOf(descNode, 'body')));
         if (description !== undefined) {
             metadata.description = description;
         }
-        const descriptionId = attrOf(descNode, 'id');
+        const descriptionId = nonBlankId(attrOf(descNode, 'id'));
         if (descriptionId !== undefined) {
             metadata.descriptionId = descriptionId;
         }
     }
-    const linkedParent = attrOf(childOf(group, 'linked_parent'), 'jid');
+    const linkedParent = nonBlankId(attrOf(childOf(group, 'linked_parent'), 'jid'));
     if (linkedParent !== undefined) {
         metadata.linkedParent = linkedParent;
     }
@@ -716,7 +729,9 @@ export class GroupsService {
         // was created without that member while the call resolved.
         for (const participant of participantList) {
             // HB-851 addendum 2: whitespace-only is not a jid.
-            if (typeof participant !== 'string' || participant.trim().length === 0) {
+            // HB-1018 add. 14: whitespace anywhere in an identifier
+            // names nobody either — it departed verbatim.
+            if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
                 throw new KernelError('service/invalid-request', 'createGroup participants must be non-empty string jids', {});
             }
         }
@@ -887,7 +902,9 @@ export class GroupsService {
         // whole list before any stanza is sent.
         for (const participant of participantList) {
             // HB-851 addendum 3: whitespace-only is not a jid.
-            if (typeof participant !== 'string' || participant.trim().length === 0) {
+            // HB-1018 add. 14: whitespace anywhere in an identifier
+            // names nobody either — it departed verbatim.
+            if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
                 throw new KernelError('service/invalid-request', 'participantsUpdate participants must be non-empty string jids', {});
             }
         }
@@ -1007,7 +1024,7 @@ export class GroupsService {
     }
     async inviteCode(jid) {
         const result = await this.groupQuery(jid, 'get', [{ tag: 'invite', attrs: {} }]);
-        const code = attrOf(childOf(result, 'invite'), 'code');
+        const code = nonBlankId(attrOf(childOf(result, 'invite'), 'code'));
         if (!code) {
             throw new KernelError('groups/invalid-response', 'invite response carried no code', {});
         }
@@ -1015,7 +1032,7 @@ export class GroupsService {
     }
     async revokeInviteCode(jid) {
         const result = await this.groupQuery(jid, 'set', [{ tag: 'invite', attrs: {} }]);
-        const code = attrOf(childOf(result, 'invite'), 'code');
+        const code = nonBlankId(attrOf(childOf(result, 'invite'), 'code'));
         if (!code) {
             throw new KernelError('groups/invalid-response', 'revoke invite response carried no code', {});
         }
@@ -1032,14 +1049,15 @@ export class GroupsService {
      */
     assertInviteCode(code) {
         // HB-851 addendum 3: a whitespace-only code names no invite.
-        if (typeof code !== 'string' || code.trim().length === 0) {
+        // HB-1018 add. 14: whitespace anywhere in the code neither.
+        if (typeof code !== 'string' || code.length === 0 || /\s/.test(code)) {
             throw new KernelError('service/invalid-request', 'an invite code must be a non-empty string', {});
         }
     }
     async acceptInvite(code) {
         this.assertInviteCode(code);
         const result = await this.groupServerQuery('set', [{ tag: 'invite', attrs: { code } }]);
-        const joined = attrOf(childOf(result, 'group'), 'jid');
+        const joined = nonBlankId(attrOf(childOf(result, 'group'), 'jid'));
         if (!joined) {
             // HB-883: the invite was already consumed by the query
             // above, so on the server this account has joined — a
@@ -1058,20 +1076,29 @@ export class GroupsService {
         const groupNode = childOf(result, 'group');
         if (groupNode) {
             const joined = { status: 'joined' };
-            const jid = attrOf(groupNode, 'jid');
-            if (jid !== undefined) {
-                joined.jid = jid;
+            const rawJid = attrOf(groupNode, 'jid');
+            const jid = nonBlankId(rawJid);
+            // HB-1018 add. 14: a present-but-blank jid is a malformed
+            // success, not an absent one — fall through to the
+            // recovery error below instead of returning ' ' as fact.
+            if (rawJid === undefined || jid !== undefined) {
+                if (jid !== undefined) {
+                    joined.jid = jid;
+                }
+                return joined;
             }
-            return joined;
         }
         const approvalNode = childOf(result, 'membership_approval_request');
         if (approvalNode) {
             const pending = { status: 'pending' };
-            const jid = attrOf(approvalNode, 'jid');
-            if (jid !== undefined) {
-                pending.jid = jid;
+            const rawJid = attrOf(approvalNode, 'jid');
+            const jid = nonBlankId(rawJid);
+            if (rawJid === undefined || jid !== undefined) {
+                if (jid !== undefined) {
+                    pending.jid = jid;
+                }
+                return pending;
             }
-            return pending;
         }
         // HB-921: the invite was already consumed by the query above
         // (the HB-883 mechanism), so a malformed response leaves the

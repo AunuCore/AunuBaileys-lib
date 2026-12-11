@@ -21,6 +21,8 @@ const MAX_CHILDREN = 1024;
 const MAX_PARTICIPANTS = 1024;
 /** Remaining pre-key count below which the server asks for a top-up (recorded threshold). */
 const MIN_PREKEY_COUNT = 5;
+/** Longest disappearing-message duration the server offers (90 days). */
+const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000;
 /**
  * HB-657: a group notification is only meaningful from the group it
  * describes (its state changes are addressed from the group JID, with
@@ -48,7 +50,7 @@ const hasUserpart = (jid) => jid.indexOf('@') > 0;
 const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
 const isNonBlankText = (value) => typeof value === 'string' && value.trim().length > 0;
 const isGroupNotificationSender = (node, from) => {
-    if (from === iq_js_1.SERVER_JID) {
+    if ((0, iq_js_1.isServerJid)(from)) {
         return true;
     }
     if (!hasUserpart(from) || !from.endsWith('@g.us')) {
@@ -105,7 +107,7 @@ const isParticipantAction = (tag) => PARTICIPANT_ACTIONS.includes(tag);
  * spurious top-up request, HB-874).
  */
 const lowPreKeyCountFromNotification = (node, from) => {
-    if (from !== iq_js_1.SERVER_JID) {
+    if (!(0, iq_js_1.isServerJid)(from)) {
         return undefined;
     }
     const value = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(node, 'count'), 'value');
@@ -248,7 +250,7 @@ class NotificationsService {
     parse(node, from) {
         // HB-657 addendum 2: no authority branch may fire for a
         // bare-domain sender with an empty userpart.
-        if (from !== iq_js_1.SERVER_JID && !hasUserpart(from)) {
+        if (!(0, iq_js_1.isServerJid)(from) && !hasUserpart(from)) {
             return;
         }
         const type = (0, iq_js_1.attrOf)(node, 'type');
@@ -278,17 +280,17 @@ class NotificationsService {
             // picture stanza describes its sender, never the server
             // itself. Any other sender is acked but never turned
             // into events or host callbacks.
-            if (from === iq_js_1.SERVER_JID) {
+            if ((0, iq_js_1.isServerJid)(from)) {
                 this.parseAccountSync(node);
             }
         }
         else if (type === 'server_sync') {
-            if (from === iq_js_1.SERVER_JID) {
+            if ((0, iq_js_1.isServerJid)(from)) {
                 this.parseServerSync(node);
             }
         }
         else if (type === 'picture') {
-            if (from !== iq_js_1.SERVER_JID) {
+            if (!(0, iq_js_1.isServerJid)(from)) {
                 this.parsePicture(node, from);
             }
         }
@@ -298,7 +300,7 @@ class NotificationsService {
             }
         }
         else if (type === 'mex') {
-            if (from === iq_js_1.SERVER_JID) {
+            if ((0, iq_js_1.isServerJid)(from)) {
                 this.parseMexNotification(node);
             }
         }
@@ -322,13 +324,15 @@ class NotificationsService {
         // carries it as `author` (plus the PN / username forms when
         // the stanza carries them), mirroring the newsletter
         // participants event's existing `author` field.
+        // HB-1018 add. 14: a blank actor field names nobody — it
+        // used to ride every group event as author ' '.
         const author = (0, iq_js_1.attrOf)(node, 'participant');
         const authorPn = (0, iq_js_1.attrOf)(node, 'participant_pn');
         const authorUsername = (0, iq_js_1.attrOf)(node, 'participant_username');
         const actorFields = {
-            ...(author ? { author } : {}),
-            ...(authorPn ? { authorPn } : {}),
-            ...(authorUsername ? { authorUsername } : {})
+            ...(isNonBlankId(author) ? { author } : {}),
+            ...(isNonBlankId(authorPn) ? { authorPn } : {}),
+            ...(isNonBlankId(authorUsername) ? { authorUsername } : {})
         };
         for (const child of (0, iq_js_1.childrenOf)(node).slice(0, MAX_CHILDREN)) {
             if (isParticipantAction(child.tag)) {
@@ -376,7 +380,7 @@ class NotificationsService {
                         // from group A could plant group B's metadata
                         // and chat row. Only the server may announce
                         // a group other than the sender itself.
-                        if (from !== iq_js_1.SERVER_JID && metadata.id !== from) {
+                        if (!(0, iq_js_1.isServerJid)(from) && metadata.id !== from) {
                             continue;
                         }
                         this.bus?.emit('groups.upsert', { groups: [metadata] });
@@ -403,7 +407,10 @@ class NotificationsService {
                 }
             }
             else if (child.tag === 'description') {
-                const description = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(child, 'body')) ?? (0, iq_js_1.textOf)(child) ?? (0, iq_js_1.attrOf)(child, 'desc');
+                const rawDescription = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(child, 'body')) ?? (0, iq_js_1.textOf)(child) ?? (0, iq_js_1.attrOf)(child, 'desc');
+                // HB-1018 add. 14: a whitespace-only description states
+                // nothing — blank counts as absent, like a bare child.
+                const description = isNonBlankText(rawDescription) ? rawDescription : undefined;
                 // HB-672 addendum 3: a bare <description/> carries
                 // no description at all — emitting a groups.update
                 // naming only the id reports a change that did not
@@ -459,7 +466,10 @@ class NotificationsService {
                 const expiration = (0, iq_js_1.attrOf)(child, 'expiration');
                 if (expiration !== undefined) {
                     const duration = strictNonNegativeInt(expiration);
-                    if (duration !== undefined) {
+                    // HB-912 add. 3: above the 90-day server maximum is
+                    // not a stated duration — the cache merge refuses
+                    // it, so emitting it made event and cache disagree.
+                    if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS) {
                         this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] });
                     }
                 }
@@ -528,7 +538,10 @@ class NotificationsService {
                 const duration = strictNonNegativeInt((0, iq_js_1.attrOf)(child, 'duration'));
                 const tAttr = (0, iq_js_1.attrOf)(child, 't');
                 const t = tAttr === undefined ? 0 : strictNonNegativeInt(tAttr);
-                if (duration !== undefined && t !== undefined) {
+                // HB-912 add. 3: same cap as the group ephemeral
+                // branch — a duration past the server maximum is
+                // not a stated default, so nothing is announced.
+                if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined) {
                     this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] });
                     this.invokeCallback(this.options.onDisappearingMode, duration, t);
                 }
@@ -571,7 +584,8 @@ class NotificationsService {
             // it and still bumps the metadata cache sequence. The
             // contacts.update above already carries the removal.
             const pictureId = setNode ? (0, iq_js_1.attrOf)(setNode, 'id') : undefined;
-            if (pictureId) {
+            // HB-1018 add. 14: a blank picture id names no picture.
+            if (isNonBlankId(pictureId)) {
                 this.bus?.emit('groups.update', { groups: [{ id: from, pictureId }] });
             }
         }
@@ -616,10 +630,16 @@ class NotificationsService {
                 // their new role, and the stanza's author — emitting
                 // only { jid, action } lost the participant's identity
                 // permanently once the stanza was acked.
-                const action = (0, iq_js_1.attrOf)(child, 'action');
-                const user = (0, iq_js_1.attrOf)(child, 'jid');
-                const role = (0, iq_js_1.attrOf)(child, 'role');
-                const author = (0, iq_js_1.attrOf)(node, 'participant');
+                // HB-1018 add. 14: blank fields count as absent —
+                // ' ' used to emit as the participant/author/role.
+                const rawAction = (0, iq_js_1.attrOf)(child, 'action');
+                const action = isNonBlankId(rawAction) ? rawAction : undefined;
+                const rawUser = (0, iq_js_1.attrOf)(child, 'jid');
+                const user = isNonBlankId(rawUser) ? rawUser : undefined;
+                const rawRole = (0, iq_js_1.attrOf)(child, 'role');
+                const role = isNonBlankId(rawRole) ? rawRole : undefined;
+                const rawAuthor = (0, iq_js_1.attrOf)(node, 'participant');
+                const author = isNonBlankId(rawAuthor) ? rawAuthor : undefined;
                 // HB-672 add. 4: a bare <participant/> names no action,
                 // no user, no role, and no author — emitting { jid }
                 // alone reports a participant change that did not
@@ -639,12 +659,15 @@ class NotificationsService {
                 const settingsNode = (0, iq_js_1.childOf)(child, 'settings');
                 if (settingsNode) {
                     const settings = {};
+                    // HB-1018 add. 14: blank settings text states
+                    // nothing — it used to be stored as the name /
+                    // description fact ' '.
                     const name = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(settingsNode, 'name'));
-                    if (name !== undefined) {
+                    if (isNonBlankText(name)) {
                         settings['name'] = name;
                     }
                     const description = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(settingsNode, 'description'));
-                    if (description !== undefined) {
+                    if (isNonBlankText(description)) {
                         settings['description'] = description;
                     }
                     // HB-672 add. 2: an <update> whose <settings/> parsed

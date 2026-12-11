@@ -54,7 +54,9 @@ const LOCATION_KEYS = ['locationMessage', 'liveLocationMessage', 'location'];
 const VIEW_ONCE_STUB_PATTERN = /view[_ -]?once[_ -]?unavailable/i;
 const ABSENT_STUB_PATTERN = /message absent from node/i;
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
-const nonEmptyString = (value) => (typeof value === 'string' && value.length > 0 ? value : undefined);
+// HB-1018 addendum 15: a whitespace-only mimetype names no type
+// and is dropped from the verdict, like the empty string.
+const nonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0 ? value : undefined;
 const finiteNumber = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
 /** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
 const stubReason = (node) => {

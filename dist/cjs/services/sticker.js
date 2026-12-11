@@ -115,7 +115,9 @@ const validateUploadedMedia = (raw) => {
     const mediaKey = record['mediaKey'];
     const directPath = record['directPath'];
     const mediaKeyTimestamp = record['mediaKeyTimestamp'];
-    if (typeof url !== 'string' || url.trim().length === 0) {
+    // HB-1018 addendum 15: whitespace anywhere in the locator
+    // is refused, not carried verbatim into the content.
+    if (typeof url !== 'string' || url.trim().length === 0 || /\s/.test(url)) {
         return invalid('the sticker upload port must answer a descriptor with a non-empty url');
     }
     if (!(fileSha256 instanceof Uint8Array)) {

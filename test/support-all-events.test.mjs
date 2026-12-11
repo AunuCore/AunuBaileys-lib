@@ -336,7 +336,7 @@ test("emitter proof: a mex message-capping notification emits 'message-capping.u
 	const body = JSON.stringify({ data: { xwa2_notify_new_chat_messages_capping_info_update: { total_quota: 25, used_quota: 3 } } })
 	port.emitNode(
 		'notification',
-		node('notification', { from: 's.whatsapp.net', id: 'EV-MEX', t: '1700000000', type: 'mex' }, [
+		node('notification', { from: '@s.whatsapp.net', id: 'EV-MEX', t: '1700000000', type: 'mex' }, [
 			node('update', { op_name: 'MessageCappingInfoNotification' }, new TextEncoder().encode(body))
 		])
 	)

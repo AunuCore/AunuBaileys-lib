@@ -369,7 +369,7 @@ test('HB-775 control: valid options construct and the dirty callback still fires
 	service.start()
 	port.emitNode(
 		'notification',
-		node('notification', { from: 's.whatsapp.net', id: 'N-775', type: 'account_sync' }, [
+		node('notification', { from: '@s.whatsapp.net', id: 'N-775', type: 'account_sync' }, [
 			node('collection', { type: 'dirty', name: 'regular_low' })
 		])
 	)

@@ -153,7 +153,10 @@ export const isValidMediaDirectPath = (value: unknown): value is string =>
  * folds it to the default host (D-1698-A).
  */
 export const isValidMediaDownloadUrl = (value: unknown): value is string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-1018 addendum 15: whitespace anywhere is refused —
+	// new URL silently trims padding, so a padded locator used
+	// to pass here and ride verbatim into protos.
+	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
 		return false
 	}
 
@@ -1348,8 +1351,11 @@ export class MediaService implements DomainService {
 					// letting the shape validation below condemn a
 					// response whose other locator is perfectly valid
 					// as terminally malformed.
+					// HB-878 addendum 8: a whitespace-only direct_path
+					// is absent too, exactly like '' above and a blank
+					// url — it must not condemn a valid companion url.
 					const directPath =
-						typeof record.direct_path === 'string' && record.direct_path.length > 0 ? record.direct_path : undefined
+						typeof record.direct_path === 'string' && record.direct_path.trim().length > 0 ? record.direct_path : undefined
 					const mediaUrl = typeof record.url === 'string' && record.url.trim().length > 0 ? record.url : undefined
 					if (!directPath && !mediaUrl) {
 						throw new KernelError('service/invalid-response', 'media upload response carried neither direct_path nor url', {})
@@ -1388,6 +1394,9 @@ export class MediaService implements DomainService {
 						}
 
 						if (
+							// HB-1018 addendum 15: a padded url is refused,
+							// not embedded verbatim (new URL trims it).
+							/\s/.test(mediaUrl) ||
 							parsedUrl === undefined ||
 							parsedUrl.protocol !== 'https:' ||
 							// HB-878 addendum 5: an explicit

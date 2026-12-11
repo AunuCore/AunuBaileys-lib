@@ -18,7 +18,7 @@ import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import { parseGroupNode } from './groups.js'
 import type { DomainService } from './host.js'
-import { SERVER_JID, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, textOf } from './iq.js'
+import { SERVER_JID, isServerJid, attrOf, childOf, childrenNamed, childrenOf, participantIdOf, textOf } from './iq.js'
 
 export interface NotificationsOptions {
 	/** Called with the collection name when an app-state sync mark reports it dirty. */
@@ -45,6 +45,9 @@ const MAX_PARTICIPANTS = 1024
 
 /** Remaining pre-key count below which the server asks for a top-up (recorded threshold). */
 const MIN_PREKEY_COUNT = 5
+
+/** Longest disappearing-message duration the server offers (90 days). */
+const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
 
 /**
  * HB-657: a group notification is only meaningful from the group it
@@ -78,7 +81,7 @@ const isNonBlankText = (value: unknown): value is string =>
 	typeof value === 'string' && value.trim().length > 0
 
 const isGroupNotificationSender = (node: BinaryNode, from: string): boolean => {
-	if (from === SERVER_JID) {
+	if (isServerJid(from)) {
 		return true
 	}
 
@@ -148,7 +151,7 @@ const isParticipantAction = (tag: string): tag is ParticipantAction =>
  * spurious top-up request, HB-874).
  */
 export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): number | undefined => {
-	if (from !== SERVER_JID) {
+	if (!isServerJid(from)) {
 		return undefined
 	}
 
@@ -302,7 +305,7 @@ export class NotificationsService implements DomainService {
 	private parse(node: BinaryNode, from: string): void {
 		// HB-657 addendum 2: no authority branch may fire for a
 		// bare-domain sender with an empty userpart.
-		if (from !== SERVER_JID && !hasUserpart(from)) {
+		if (!isServerJid(from) && !hasUserpart(from)) {
 			return
 		}
 
@@ -331,15 +334,15 @@ export class NotificationsService implements DomainService {
 			// picture stanza describes its sender, never the server
 			// itself. Any other sender is acked but never turned
 			// into events or host callbacks.
-			if (from === SERVER_JID) {
+			if (isServerJid(from)) {
 				this.parseAccountSync(node)
 			}
 		} else if (type === 'server_sync') {
-			if (from === SERVER_JID) {
+			if (isServerJid(from)) {
 				this.parseServerSync(node)
 			}
 		} else if (type === 'picture') {
-			if (from !== SERVER_JID) {
+			if (!isServerJid(from)) {
 				this.parsePicture(node, from)
 			}
 		} else if (type === 'newsletter') {
@@ -347,7 +350,7 @@ export class NotificationsService implements DomainService {
 				this.parseNewsletterNotification(node, from)
 			}
 		} else if (type === 'mex') {
-			if (from === SERVER_JID) {
+			if (isServerJid(from)) {
 				this.parseMexNotification(node)
 			}
 		} else if (type === 'devices') {
@@ -370,13 +373,15 @@ export class NotificationsService implements DomainService {
 		// carries it as `author` (plus the PN / username forms when
 		// the stanza carries them), mirroring the newsletter
 		// participants event's existing `author` field.
+		// HB-1018 add. 14: a blank actor field names nobody — it
+		// used to ride every group event as author ' '.
 		const author = attrOf(node, 'participant')
 		const authorPn = attrOf(node, 'participant_pn')
 		const authorUsername = attrOf(node, 'participant_username')
 		const actorFields = {
-			...(author ? { author } : {}),
-			...(authorPn ? { authorPn } : {}),
-			...(authorUsername ? { authorUsername } : {})
+			...(isNonBlankId(author) ? { author } : {}),
+			...(isNonBlankId(authorPn) ? { authorPn } : {}),
+			...(isNonBlankId(authorUsername) ? { authorUsername } : {})
 		}
 		for (const child of childrenOf(node).slice(0, MAX_CHILDREN)) {
 			if (isParticipantAction(child.tag)) {
@@ -424,7 +429,7 @@ export class NotificationsService implements DomainService {
 						// from group A could plant group B's metadata
 						// and chat row. Only the server may announce
 						// a group other than the sender itself.
-						if (from !== SERVER_JID && metadata.id !== from) {
+						if (!isServerJid(from) && metadata.id !== from) {
 							continue
 						}
 
@@ -449,7 +454,10 @@ export class NotificationsService implements DomainService {
 					this.bus?.emit('groups.update', { groups: [{ id: from, subject, ...actorFields }] })
 				}
 			} else if (child.tag === 'description') {
-				const description = textOf(childOf(child, 'body')) ?? textOf(child) ?? attrOf(child, 'desc')
+				const rawDescription = textOf(childOf(child, 'body')) ?? textOf(child) ?? attrOf(child, 'desc')
+				// HB-1018 add. 14: a whitespace-only description states
+				// nothing — blank counts as absent, like a bare child.
+				const description = isNonBlankText(rawDescription) ? rawDescription : undefined
 				// HB-672 addendum 3: a bare <description/> carries
 				// no description at all — emitting a groups.update
 				// naming only the id reports a change that did not
@@ -502,7 +510,10 @@ export class NotificationsService implements DomainService {
 				const expiration = attrOf(child, 'expiration')
 				if (expiration !== undefined) {
 					const duration = strictNonNegativeInt(expiration)
-					if (duration !== undefined) {
+					// HB-912 add. 3: above the 90-day server maximum is
+					// not a stated duration — the cache merge refuses
+					// it, so emitting it made event and cache disagree.
+					if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS) {
 						this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] })
 					}
 				}
@@ -568,7 +579,10 @@ export class NotificationsService implements DomainService {
 				const duration = strictNonNegativeInt(attrOf(child, 'duration'))
 				const tAttr = attrOf(child, 't')
 				const t = tAttr === undefined ? 0 : strictNonNegativeInt(tAttr)
-				if (duration !== undefined && t !== undefined) {
+				// HB-912 add. 3: same cap as the group ephemeral
+				// branch — a duration past the server maximum is
+				// not a stated default, so nothing is announced.
+				if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined) {
 					this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] })
 					this.invokeCallback(this.options.onDisappearingMode, duration, t)
 				}
@@ -614,7 +628,8 @@ export class NotificationsService implements DomainService {
 			// it and still bumps the metadata cache sequence. The
 			// contacts.update above already carries the removal.
 			const pictureId = setNode ? attrOf(setNode, 'id') : undefined
-			if (pictureId) {
+			// HB-1018 add. 14: a blank picture id names no picture.
+			if (isNonBlankId(pictureId)) {
 				this.bus?.emit('groups.update', { groups: [{ id: from, pictureId }] })
 			}
 		}
@@ -658,10 +673,16 @@ export class NotificationsService implements DomainService {
 				// their new role, and the stanza's author — emitting
 				// only { jid, action } lost the participant's identity
 				// permanently once the stanza was acked.
-				const action = attrOf(child, 'action')
-				const user = attrOf(child, 'jid')
-				const role = attrOf(child, 'role')
-				const author = attrOf(node, 'participant')
+				// HB-1018 add. 14: blank fields count as absent —
+				// ' ' used to emit as the participant/author/role.
+				const rawAction = attrOf(child, 'action')
+				const action = isNonBlankId(rawAction) ? rawAction : undefined
+				const rawUser = attrOf(child, 'jid')
+				const user = isNonBlankId(rawUser) ? rawUser : undefined
+				const rawRole = attrOf(child, 'role')
+				const role = isNonBlankId(rawRole) ? rawRole : undefined
+				const rawAuthor = attrOf(node, 'participant')
+				const author = isNonBlankId(rawAuthor) ? rawAuthor : undefined
 				// HB-672 add. 4: a bare <participant/> names no action,
 				// no user, no role, and no author — emitting { jid }
 				// alone reports a participant change that did not
@@ -680,13 +701,16 @@ export class NotificationsService implements DomainService {
 				const settingsNode = childOf(child, 'settings')
 				if (settingsNode) {
 					const settings: Record<string, unknown> = {}
+					// HB-1018 add. 14: blank settings text states
+					// nothing — it used to be stored as the name /
+					// description fact ' '.
 					const name = textOf(childOf(settingsNode, 'name'))
-					if (name !== undefined) {
+					if (isNonBlankText(name)) {
 						settings['name'] = name
 					}
 
 					const description = textOf(childOf(settingsNode, 'description'))
-					if (description !== undefined) {
+					if (isNonBlankText(description)) {
 						settings['description'] = description
 					}
 

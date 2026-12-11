@@ -26,7 +26,11 @@ const optText = (record, key) => {
     if (value === undefined) {
         return undefined;
     }
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 16: whitespace-only is empty, and a url
+    // field carrying whitespace anywhere is no locator.
+    if (typeof value !== 'string' ||
+        value.trim().length === 0 ||
+        ((key === 'thumbnailUrl' || key === 'sourceUrl') && /\s/.test(value))) {
         fail('invalid-external-ad-reply', `externalAdReply.${key} must be a non-empty string when present`, { field: key });
     }
     return value;

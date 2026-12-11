@@ -1,0 +1,296 @@
+// fix318-a-signal.test.mjs — 3.0.18 regression tests, signal/store
+// cluster:
+// - HB-936 add. 3: shape-valid but inconsistent 1:1 key pairs
+//   (identity / one-time / signed pre-key) passed the load guards.
+// - HB-975 add. 9: non-boolean ownPreKeyBundle flags were silently
+//   read as false.
+// - HB-936 add. 4: a distribution snapshot whose chainKey/iteration
+//   is not an ancestor of the sender-key state passed the guard.
+// - HB-625 add. 11: InMemorySignalStore had no per-entry key/value
+//   caps, diverging from the auth-state adapter.
+// - HB-1015 add. 3: backend return values escaped the key/value
+//   caps; one foreign over-cap/NUL key wedged clearAll before the
+//   credentials were deleted.
+// Fully offline; in-memory stores and fake backends only.
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { makeAuthStateFromStore, RedisKeyValueStore, SqlKeyValueStore } from '../dist/esm/store/auth-state.js'
+
+const hasCode = (code) => (err) => err && err.code === code
+const enc = new TextEncoder()
+
+test('HB-936 add. 3: inconsistent identity pair is refused at seed; a consistent pair seeds', async () => {
+	const a = new EngineSignalProvider(new InMemorySignalStore())
+	const b = new EngineSignalProvider(new InMemorySignalStore())
+	await a.ownPreKeyBundle({ oneTimeCount: 0 })
+	await b.ownPreKeyBundle({ oneTimeCount: 0 })
+	const identityA = await a.identityKeyPair()
+	const identityB = await b.identityKeyPair()
+
+	const fresh = new EngineSignalProvider(new InMemorySignalStore())
+	await assert.rejects(
+		fresh.seedIdentity({
+			identity: { publicKey: identityA.publicKey, privateKey: identityB.privateKey },
+			registrationId: 7
+		}),
+		hasCode('signal/corrupt-identity')
+	)
+	// Control: the matching pair seeds cleanly.
+	await fresh.seedIdentity({ identity: identityA, registrationId: 7 })
+	const bundle = await fresh.ownPreKeyBundle({ oneTimeCount: 0 })
+	assert.ok(bundle.signedPreKey.keyId >= 1)
+})
+
+test('HB-936 add. 3: signed pre-key with a foreign private half is refused, not published', async () => {
+	const storeA = new InMemorySignalStore()
+	const a = new EngineSignalProvider(storeA)
+	const b = new EngineSignalProvider(new InMemorySignalStore())
+	const bundleA = await a.ownPreKeyBundle({ oneTimeCount: 0 })
+	const bundleB = await b.ownPreKeyBundle({ oneTimeCount: 0 })
+	// Shape-valid, signature still verifies over the public half —
+	// only the private half belongs to another pair.
+	await storeA.saveSignedPreKey({
+		keyId: bundleA.signedPreKey.keyId,
+		keyPair: {
+			publicKey: bundleA.signedPreKey.keyPair.publicKey,
+			privateKey: bundleB.signedPreKey.keyPair.privateKey
+		},
+		signature: bundleA.signedPreKey.signature
+	})
+	const reloaded = new EngineSignalProvider(storeA)
+	await assert.rejects(reloaded.ownPreKeyBundle({ oneTimeCount: 0 }), hasCode('signal/corrupt-signed-pre-key'))
+})
+
+test('HB-936 add. 3: one-time pre-key with a foreign private half is not re-offered or decrypted against', async () => {
+	const storeA = new InMemorySignalStore()
+	const a = new EngineSignalProvider(storeA)
+	const storeB = new InMemorySignalStore()
+	const b = new EngineSignalProvider(storeB)
+	const bundleB = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	const first = await a.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: 'bob' })
+	const offered = first.preKeys[0]
+	await storeA.savePreKey({
+		keyId: offered.keyId,
+		keyPair: { publicKey: offered.keyPair.publicKey, privateKey: bundleB.preKeys[0].keyPair.privateKey }
+	})
+	// The re-offer guard refuses the corrupt record and the bundle
+	// mints a fresh key instead of publishing the broken pair
+	// again (pre-fix the same corrupt id came back).
+	const second = await a.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: 'bob' })
+	assert.notEqual(second.preKeys[0].keyId, offered.keyId)
+
+	// Decrypt side: a peer message built on the published public
+	// half meets the corrupt private half at load, named as such
+	// instead of a generic invalid-ciphertext.
+	const offeredB = bundleB.preKeys[0]
+	await storeB.savePreKey({
+		keyId: offeredB.keyId,
+		keyPair: { publicKey: offeredB.keyPair.publicKey, privateKey: offered.keyPair.privateKey }
+	})
+	const identityB = await b.identityKeyPair()
+	await a.processPeerBundle('bob', {
+		registrationId: await b.registrationId(),
+		identityKey: identityB.publicKey,
+		signedPreKey: {
+			keyId: bundleB.signedPreKey.keyId,
+			publicKey: bundleB.signedPreKey.keyPair.publicKey,
+			signature: bundleB.signedPreKey.signature
+		},
+		oneTimePreKey: { keyId: offeredB.keyId, publicKey: offeredB.keyPair.publicKey }
+	})
+	const message = await a.encryptForPeer('bob', enc.encode('hello'))
+	await assert.rejects(b.decryptFromPeer('alice', message.kind, message.body), hasCode('signal/corrupt-pre-key'))
+})
+
+test('HB-975 add. 9: non-boolean ownPreKeyBundle flags are refused; booleans still work', async () => {
+	const a = new EngineSignalProvider(new InMemorySignalStore())
+	const first = await a.ownPreKeyBundle({ oneTimeCount: 0 })
+	await assert.rejects(
+		a.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: 'true' }),
+		hasCode('signal/invalid-argument')
+	)
+	await assert.rejects(a.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: 1 }), hasCode('signal/invalid-argument'))
+	await assert.rejects(
+		a.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: 'true', reusePeerId: 'bob' }),
+		hasCode('signal/invalid-argument')
+	)
+	// Controls: false keeps the id, true rotates it.
+	const kept = await a.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: false })
+	assert.equal(kept.signedPreKey.keyId, first.signedPreKey.keyId)
+	const rotated = await a.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true })
+	assert.notEqual(rotated.signedPreKey.keyId, first.signedPreKey.keyId)
+})
+
+const tamperSnapshot = (state, mutate) => {
+	const envelope = JSON.parse(new TextDecoder().decode(state.distributionMessage))
+	mutate(envelope)
+	return { ...state, distributionMessage: enc.encode(JSON.stringify(envelope)) }
+}
+
+const flipBase64Byte = (value) => {
+	const bytes = Buffer.from(value, 'base64')
+	bytes[0] ^= 0xff
+	return bytes.toString('base64')
+}
+
+test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine snapshot still onboards', async () => {
+	const store = new InMemorySignalStore()
+	const a = new EngineSignalProvider(store)
+	const created = await a.createGroupSession('group-1')
+	await a.encryptForGroup('group-1', enc.encode('m1'))
+	await a.encryptForGroup('group-1', enc.encode('m2'))
+	const state = await store.loadSenderKeyState('own:group-1')
+	assert.ok(state.iteration >= 2)
+
+	// Control: the untouched lagging snapshot is a true ancestor.
+	const again = await a.createGroupSession('group-1')
+	assert.deepEqual(again.distributionMessage, created.distributionMessage)
+
+	// TA1: snapshot iteration 0, one chainKey byte flipped.
+	await store.saveSenderKeyState(
+		'own:group-1',
+		tamperSnapshot(state, (envelope) => {
+			envelope.chainKey = flipBase64Byte(envelope.chainKey)
+		})
+	)
+	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+
+	// TA2: snapshot iteration == state iteration, chainKey flipped.
+	await store.saveSenderKeyState(
+		'own:group-1',
+		tamperSnapshot(state, (envelope) => {
+			envelope.iteration = state.iteration
+			envelope.chainKey = Buffer.from(state.chainKey).toString('base64')
+			envelope.chainKey = flipBase64Byte(envelope.chainKey)
+		})
+	)
+	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+
+	// TA3: snapshot iteration ahead of the state.
+	await store.saveSenderKeyState(
+		'own:group-1',
+		tamperSnapshot(state, (envelope) => {
+			envelope.iteration = state.iteration + 10
+		})
+	)
+	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+
+	// Residue control: a lag past the chain-jump budget is
+	// accepted unverified (documented in the guard).
+	await store.saveSenderKeyState('own:group-1', {
+		...state,
+		iteration: state.iteration + 1001,
+		chainKey: new Uint8Array(32).fill(9)
+	})
+	const far = await a.createGroupSession('group-1')
+	assert.deepEqual(far.distributionMessage, created.distributionMessage)
+})
+
+const senderState = (distributionMessage) => ({
+	keyId: 1,
+	iteration: 0,
+	chainKey: new Uint8Array(32).fill(7),
+	signingPublicKey: new Uint8Array(33).fill(5),
+	skippedMessageKeys: [],
+	...(distributionMessage ? { distributionMessage } : {})
+})
+
+test('HB-625 add. 11: InMemorySignalStore enforces per-entry key/value caps before overwriting', async () => {
+	const store = new InMemorySignalStore()
+	await store.saveSession('6281.1', '{"x":1}')
+	// 9 MiB record must not overwrite the healthy slot.
+	await assert.rejects(store.saveSession('6281.1', 'x'.repeat(9 * 1024 * 1024)), hasCode('signal/invalid-record'))
+	assert.equal(await store.loadSession('6281.1'), '{"x":1}')
+	// Over-cap keys on every string-keyed save.
+	const longKey = 'k'.repeat(5000)
+	await assert.rejects(store.saveSession(longKey, '{"x":1}'), hasCode('signal/invalid-record'))
+	await assert.rejects(store.savePeerIdentity(longKey, new Uint8Array(33).fill(5)), hasCode('signal/invalid-record'))
+	await assert.rejects(store.saveSenderKeyState(longKey, senderState()), hasCode('signal/invalid-record'))
+	await assert.rejects(store.saveRetiredSenderKeyIds(longKey, [1]), hasCode('signal/invalid-record'))
+	// Oversized distribution snapshot.
+	await assert.rejects(
+		store.saveSenderKeyState('own:g', senderState(new Uint8Array(5000).fill(1))),
+		hasCode('signal/invalid-record')
+	)
+	// Controls at the caps still save.
+	await store.saveSession('a'.repeat(1024), '{"x":2}')
+	await store.saveSenderKeyState('own:g', senderState(new Uint8Array(4096).fill(1)))
+	assert.ok(await store.loadSenderKeyState('own:g'))
+})
+
+test('HB-1015 add. 3: clearAll isolates foreign over-cap/NUL keys and still deletes the credentials', async () => {
+	const foreign = 'default:' + 'x'.repeat(2000)
+	const nulKey = 'default:session:bad\0addr'
+	const entries = new Map([
+		[foreign, 'F'],
+		[nulKey, 'N'],
+		['default:creds', 'C'],
+		['default:session:6281.1', 'S']
+	])
+	const deleted = []
+	const auth = makeAuthStateFromStore({
+		get: async (key) => entries.get(key),
+		set: async (key, value) => entries.set(key, value),
+		delete: async (key) => {
+			deleted.push(key)
+			entries.delete(key)
+		},
+		list: async () => [...entries.keys()]
+	})
+	await assert.rejects(auth.clearAll(), hasCode('auth-state/corrupt-record'))
+	assert.deepEqual(deleted.sort(), ['default:creds', 'default:session:6281.1'], 'own records deleted despite residue')
+	assert.deepEqual([...entries.keys()].sort(), [foreign, nulKey].sort(), 'only the undeletable foreign keys remain')
+
+	// Control: a clean namespace clears and resolves.
+	const clean = new Map([['default:creds', 'C']])
+	const auth2 = makeAuthStateFromStore({
+		get: async (key) => clean.get(key),
+		set: async () => undefined,
+		delete: async (key) => clean.delete(key),
+		list: async () => [...clean.keys()]
+	})
+	await auth2.clearAll()
+	assert.deepEqual([...clean.keys()], [])
+})
+
+test('HB-1015 add. 3: over-cap backend values and NUL session keys are refused at the return boundary', async () => {
+	const huge = 'x'.repeat(8 * 1024 * 1024 + 1)
+	const auth = makeAuthStateFromStore({
+		get: async () => huge,
+		set: async () => undefined,
+		delete: async () => undefined,
+		list: async () => ['default:session:bad\0addr']
+	})
+	await assert.rejects(auth.signalStore.loadSession('6281.1'), hasCode('auth-state/corrupt-record'))
+	await assert.rejects(auth.signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
+
+	// SQL and redis funnels enforce the same value cap.
+	const sql = new SqlKeyValueStore(
+		{ execute: async () => undefined, query: async () => [{ k: 'default:creds', v: huge }] },
+		'sqlite'
+	)
+	await assert.rejects(sql.get('default:creds'), hasCode('auth-state/corrupt-record'))
+	const redis = new RedisKeyValueStore({
+		get: async () => huge,
+		set: async () => undefined,
+		del: async () => undefined,
+		keys: async () => []
+	})
+	await assert.rejects(redis.get('default:creds'), hasCode('auth-state/corrupt-record'))
+
+	// A foreign over-cap row in another namespace does not refuse
+	// a list; an own over-cap key does.
+	const sqlList = (rows) =>
+		new SqlKeyValueStore({ execute: async () => undefined, query: async () => rows }, 'sqlite')
+	assert.deepEqual(
+		await sqlList([{ k: 'other:' + 'x'.repeat(2000) }, { k: 'default:creds' }]).list('default:'),
+		['default:creds']
+	)
+	await assert.rejects(
+		sqlList([{ k: 'default:' + 'x'.repeat(2000) }]).list('default:'),
+		hasCode('auth-state/corrupt-record')
+	)
+})

@@ -84,7 +84,9 @@ const reqRecord = (value: unknown, kind: StickerConstructorKind, what: string): 
 }
 
 const reqText = (value: unknown, kind: StickerConstructorKind, what: string): string => {
-	if (typeof value !== 'string' || (value as string).length === 0) {
+	// HB-1018 addendum 15: whitespace-only is empty, so a blank
+	// input earns invalid-input instead of the deferred verdict.
+	if (typeof value !== 'string' || (value as string).trim().length === 0) {
 		fail('sticker-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what })
 	}
 
@@ -125,7 +127,7 @@ const reqCoordinate = (value: unknown, kind: StickerConstructorKind, what: strin
 
 const reqMessageKey = (value: unknown, kind: StickerConstructorKind, what: string): void => {
 	const record = reqRecord(value, kind, what)
-	if (typeof record['chat'] !== 'string' || (record['chat'] as string).length === 0 || typeof record['id'] !== 'string' || (record['id'] as string).length === 0) {
+	if (typeof record['chat'] !== 'string' || (record['chat'] as string).trim().length === 0 || typeof record['id'] !== 'string' || (record['id'] as string).trim().length === 0) {
 		fail('sticker-invalid-input', `${what} needs a complete key: non-empty chat and id strings`, { constructor: kind, what })
 	}
 
@@ -133,8 +135,8 @@ const reqMessageKey = (value: unknown, kind: StickerConstructorKind, what: strin
 		fail('sticker-invalid-input', `${what}.fromMe must be a boolean when present`, { constructor: kind, what })
 	}
 
-	if (record['participant'] !== undefined && typeof record['participant'] !== 'string') {
-		fail('sticker-invalid-input', `${what}.participant must be a string when present`, { constructor: kind, what })
+	if (record['participant'] !== undefined && (typeof record['participant'] !== 'string' || (record['participant'] as string).trim().length === 0)) {
+		fail('sticker-invalid-input', `${what}.participant must be a non-empty string when present`, { constructor: kind, what })
 	}
 }
 

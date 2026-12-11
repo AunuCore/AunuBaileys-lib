@@ -145,7 +145,7 @@ const runCountCase = async (countValue) => {
 				if (node.tag === 'iq' && node.attrs?.type === 'get') {
 					reply = {
 						tag: 'iq',
-						attrs: { id, from: 's.whatsapp.net', type: 'result', xmlns: 'encrypt' },
+						attrs: { id, from: '@s.whatsapp.net', type: 'result', xmlns: 'encrypt' },
 						content: [{ tag: 'count', attrs: { value: countValue } }]
 					}
 				} else if (node.tag === 'iq' && node.attrs?.type === 'set') {
@@ -154,7 +154,7 @@ const runCountCase = async (countValue) => {
 					if (node.attrs?.xmlns === 'encrypt') {
 						uploads += 1
 					}
-					reply = { tag: 'iq', attrs: { id, from: 's.whatsapp.net', type: 'result', xmlns: node.attrs?.xmlns ?? 'encrypt' }, content: [] }
+					reply = { tag: 'iq', attrs: { id, from: '@s.whatsapp.net', type: 'result', xmlns: node.attrs?.xmlns ?? 'encrypt' }, content: [] }
 				}
 
 				if (reply) {

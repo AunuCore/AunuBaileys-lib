@@ -20,6 +20,15 @@ const MAX_SENDER_KEY_STATES = 1_000
 // not be storable here in the first place.
 const MAX_SKIPPED_MESSAGE_KEYS = 200
 const MAX_RETIRED_SENDER_KEY_IDS = 64
+// HB-625 addendum 11: per-entry size caps mirroring the auth-state
+// adapter (key <= 1024 chars, value <= 8 MiB). The collections were
+// count-capped, but one oversized entry could overwrite a healthy
+// slot and be re-parsed whole on every load — a record this store
+// accepted that the adapter would never have written. A genuine
+// distribution envelope is ~200 bytes; 4096 leaves generous room.
+const MAX_ENTRY_KEY_LENGTH = 1024
+const MAX_SESSION_VALUE_LENGTH = 8 * 1024 * 1024
+const MAX_DISTRIBUTION_MESSAGE_LENGTH = 4096
 
 const copy = (bytes: Uint8Array): Uint8Array => new Uint8Array(bytes)
 
@@ -42,7 +51,7 @@ const copy = (bytes: Uint8Array): Uint8Array => new Uint8Array(bytes)
  * pre-key loads back as a key that can never work. No key-material
  * field this guard covers is ever legitimately empty.
  */
-const reqBytes = (value: unknown, what: string, exactLength?: number): Uint8Array => {
+const reqBytes = (value: unknown, what: string, exactLength?: number, maxLength?: number): Uint8Array => {
 	if (!(value instanceof Uint8Array)) {
 		throw new SignalError('invalid-record', `${what} must be a byte array`, { what })
 	}
@@ -58,6 +67,31 @@ const reqBytes = (value: unknown, what: string, exactLength?: number): Uint8Arra
 	// provider load, wedging the slot it replaced.
 	if (exactLength !== undefined && value.byteLength !== exactLength) {
 		throw new SignalError('invalid-record', `${what} must be exactly ${exactLength} bytes`, { what })
+	}
+
+	// HB-625 addendum 11: the one variable-length byte field (the
+	// distribution snapshot) carries a ceiling, not just a floor.
+	if (maxLength !== undefined && value.byteLength > maxLength) {
+		throw new SignalError('invalid-record', `${what} must be at most ${maxLength} bytes`, { what })
+	}
+
+	return value
+}
+
+/**
+ * HB-625 addendum 11: a save-boundary map key — session address,
+ * peer identifier, sender-key state key — is capped like an
+ * adapter store key, on top of the non-empty / whitespace-only
+ * refusals (addenda 2/9; whitespace-only is trim().length === 0).
+ * An over-cap key overwrote a healthy slot under an address no
+ * adapter-backed load could ever name.
+ */
+const reqEntryKey = (value: unknown, what: string): string => {
+	if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_ENTRY_KEY_LENGTH) {
+		throw new SignalError(
+			'invalid-record',
+			`${what} must be a non-empty string of at most ${MAX_ENTRY_KEY_LENGTH} characters`
+		)
 	}
 
 	return value
@@ -202,7 +236,9 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 		out.signingPrivateKey = copy(reqBytes(signingPrivateKey, 'sender-key signing private key', 32))
 	}
 	if (distributionMessage !== undefined) {
-		out.distributionMessage = copy(reqBytes(distributionMessage, 'sender-key distribution message'))
+		out.distributionMessage = copy(
+			reqBytes(distributionMessage, 'sender-key distribution message', undefined, MAX_DISTRIBUTION_MESSAGE_LENGTH)
+		)
 	}
 	return out
 }
@@ -489,10 +525,9 @@ export class InMemorySignalStore implements SignalStore {
 	async saveSession(address: string, serialized: string): Promise<void> {
 		// HB-625 addendum 2: an empty address would key the session
 		// under '' and never match a real peer address at load.
-		// Addendum 9: whitespace-only addresses too.
-		if (typeof address !== 'string' || address.trim().length === 0) {
-			throw new SignalError('invalid-record', 'a session address must be a non-empty string')
-		}
+		// Addendum 9: whitespace-only addresses too. Addendum 11:
+		// over-cap addresses too (reqEntryKey).
+		const validAddress = reqEntryKey(address, 'a session address')
 
 		// HB-625 addendum 1: a non-string record stored verbatim would
 		// only fail later, inside the engine adapter's JSON.parse, as
@@ -506,7 +541,17 @@ export class InMemorySignalStore implements SignalStore {
 			throw new SignalError('invalid-record', 'a session record must be a non-empty serialized string')
 		}
 
-		this.noteEvictions('session', address, setBounded(this.sessions, MAX_SESSIONS, address, serialized))
+		// HB-625 addendum 11: the adapter's value ceiling, mirrored
+		// — a multi-megabyte record must not overwrite a healthy
+		// session slot here either.
+		if (serialized.length > MAX_SESSION_VALUE_LENGTH) {
+			throw new SignalError(
+				'invalid-record',
+				`a session record must be at most ${MAX_SESSION_VALUE_LENGTH} characters`
+			)
+		}
+
+		this.noteEvictions('session', validAddress, setBounded(this.sessions, MAX_SESSIONS, validAddress, serialized))
 	}
 
 	async loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined> {
@@ -517,18 +562,22 @@ export class InMemorySignalStore implements SignalStore {
 	async savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void> {
 		// HB-625 addendum 2: an empty identifier would pin the key
 		// under '' and never match a real peer at trust-check time.
-		// Addendum 9: whitespace-only identifiers too.
-		if (typeof identifier !== 'string' || identifier.trim().length === 0) {
-			throw new SignalError('invalid-record', 'a peer identifier must be a non-empty string')
-		}
+		// Addendum 9: whitespace-only identifiers too. Addendum 11:
+		// over-cap identifiers too (reqEntryKey).
+		const validIdentifier = reqEntryKey(identifier, 'a peer identifier')
 
 		// HB-625 addendum 1: same zero-length trap as saveIdentity —
 		// a string key would be stored as a 0-byte pin and every trust
 		// check for that peer would then fail without naming the cause.
 		this.noteEvictions(
 			'peerIdentity',
-			identifier,
-			setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, identifier, copy(reqPublicKey(identityKey, 'peer identity key')))
+			validIdentifier,
+			setBounded(
+				this.peerIdentities,
+				MAX_PEER_IDENTITIES,
+				validIdentifier,
+				copy(reqPublicKey(identityKey, 'peer identity key'))
+			)
 		)
 	}
 
@@ -539,20 +588,19 @@ export class InMemorySignalStore implements SignalStore {
 
 	async saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void> {
 		// HB-625 addendum 9: whitespace-only state keys too.
+		// Addendum 11: over-cap state keys too (reqEntryKey).
 		// HB-625 addendum 4: the state key itself is a save-boundary
 		// value too — a non-string or empty key would be stored
 		// silently under a key no engine path can ever look up (the
 		// auth-state adapter rejects the same shapes with
 		// `auth-state/invalid-id`), so reject it here like every
 		// other malformed save parameter.
-		if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
-			throw new SignalError('invalid-record', 'a sender-key state key must be a non-empty string')
-		}
+		const validStateKey = reqEntryKey(stateKey, 'a sender-key state key')
 
 		this.noteEvictions(
 			'senderKey',
-			stateKey,
-			setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, stateKey, copySenderKeyState(state))
+			validStateKey,
+			setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copySenderKeyState(state))
 		)
 	}
 
@@ -563,9 +611,8 @@ export class InMemorySignalStore implements SignalStore {
 
 	async saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void> {
 		// HB-625 addendum 9: whitespace-only state keys too.
-		if (typeof stateKey !== 'string' || stateKey.trim().length === 0) {
-			throw new SignalError('invalid-record', 'a retired sender-key state key must be a non-empty string')
-		}
+		// Addendum 11: over-cap state keys too (reqEntryKey).
+		const validStateKey = reqEntryKey(stateKey, 'a retired sender-key state key')
 
 		if (!Array.isArray(keyIds)) {
 			throw new SignalError('invalid-record', 'retired sender-key ids must be an array')
@@ -585,6 +632,10 @@ export class InMemorySignalStore implements SignalStore {
 		// saveSenderKeyState above — a retired-id eviction used to
 		// be silent here (no count, no hook) while the auth-state
 		// adapter counts the same collection's evictions.
-		this.noteEvictions('senderKey', stateKey, setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, stateKey, copied))
+		this.noteEvictions(
+			'senderKey',
+			validStateKey,
+			setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied)
+		)
 	}
 }

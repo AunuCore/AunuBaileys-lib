@@ -750,6 +750,26 @@ const decodeBase64Field = (value: unknown, expectedLength: number, field: string
 }
 
 /**
+ * Pair consistency probe (HB-936 addendum 3): shape alone cannot
+ * tell that a stored private key is not the pair of the stored
+ * public key — the record publishes cleanly and only the peer's
+ * first decrypt fails, far from the corrupt slot. Prove the pair
+ * by signing a fixed probe and verifying it under the public key,
+ * the same probe the sender-key signing pair already uses
+ * (HB-936 addendum 1). Callers run the shape guard first, so both
+ * arguments are known to be well-formed bytes.
+ */
+const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
+	try {
+		const probe = new TextEncoder().encode('stored key pair consistency probe')
+		const signature = engine.curve.calculateSignature(Buffer.from(privateKey), Buffer.from(probe))
+		return engine.curve.verifySignature(Buffer.from(publicKey), Buffer.from(probe), Buffer.from(signature))
+	} catch {
+		return false
+	}
+}
+
+/**
  * Stored identity material comes back from a host store that may have
  * persisted damaged bytes. It is validated at the single load point so
  * a malformed key pair or an out-of-range registration id fails loudly
@@ -766,10 +786,15 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 	// never the original object.
 	const publicKey: unknown = isRecord(identity) ? identity.publicKey : undefined
 	const privateKey: unknown = isRecord(identity) ? identity.privateKey : undefined
-	if (!isPublicKey(publicKey) || !isBytes(privateKey) || privateKey.byteLength !== 32) {
+	if (
+		!isPublicKey(publicKey) ||
+		!isBytes(privateKey) ||
+		privateKey.byteLength !== 32 ||
+		!isKeyPairConsistent(publicKey, privateKey)
+	) {
 		throw new SignalError(
 			'corrupt-identity',
-			'stored identity key pair is malformed (expected a 33-byte prefixed public key and a 32-byte private key)'
+			'stored identity key pair is malformed (expected a 33-byte prefixed public key and its matching 32-byte private key)'
 		)
 	}
 	return { publicKey: new Uint8Array(publicKey), privateKey: new Uint8Array(privateKey) }
@@ -805,7 +830,8 @@ const assertStoredPreKey = (record: PreKeyRecord): PreKeyRecord => {
 		!isIntegerInRange(keyId, 0, MAX_KEY_ID) ||
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
-		privateKey.byteLength !== 32
+		privateKey.byteLength !== 32 ||
+		!isKeyPairConsistent(publicKey, privateKey)
 	) {
 		throw new SignalError('corrupt-pre-key', 'stored pre-key record is malformed', {
 			keyId: typeof keyId === 'number' ? keyId : null
@@ -853,6 +879,15 @@ const assertStoredSignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecor
 	) {
 		throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
 			keyId: typeof keyId === 'number' ? keyId : null
+		})
+	}
+	// HB-936 addendum 3: the identity signature over the public
+	// key proves nothing about the private half — a mismatched
+	// private key published a bundle peers accepted and then
+	// could never decrypt against.
+	if (!isKeyPairConsistent(publicKey as Uint8Array, privateKey as Uint8Array)) {
+		throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key private key is not the pair of its public key', {
+			keyId: keyId as number
 		})
 	}
 	// HB-1004 addendum 24: return the validated snapshot (bytes
@@ -1233,6 +1268,31 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 			!validSnapshot.signingPublicKey.every((byte, index) => byte === validSigningPublicKey[index])
 		) {
 			fail('distributionMessage does not belong to this sender-key state')
+		}
+		// HB-936 addendum 4: keyId/signing agreement is still not
+		// ancestry. A snapshot whose chainKey/iteration came from
+		// another chain (partial restore, corrupt slot) onboarded
+		// peers onto a chain this state never encrypts under, and
+		// re-processing the same snapshot could not heal it. The
+		// snapshot may lag, never lead; within one chain-jump
+		// budget its chainKey must step forward onto this state's
+		// chainKey. A larger lag is accepted unverified: stepping
+		// an unbounded gap on every load would let a stored
+		// iteration turn the guard itself into the resource sink,
+		// and a genuine snapshot that old is indistinguishable
+		// from a foreign one without the walk (recorded residue).
+		if (validSnapshot.iteration > validIteration) {
+			fail('distributionMessage iteration is ahead of this sender-key state')
+		}
+		const lag = validIteration - validSnapshot.iteration
+		if (lag <= MAX_CHAIN_JUMP) {
+			let stepped: Uint8Array = validSnapshot.chainKey
+			for (let step = 0; step < lag; step++) {
+				stepped = engine.crypto.calculateMAC(Buffer.from(stepped), Buffer.from([0x02]))
+			}
+			if (stepped.byteLength !== validChainKey.byteLength || !stepped.every((byte, index) => byte === validChainKey[index])) {
+				fail('distributionMessage chainKey is not an ancestor of this sender-key state')
+			}
 		}
 	}
 	if (validSigningPrivateKey !== undefined) {
@@ -2973,8 +3033,25 @@ export class EngineSignalProvider implements SignalProvider {
 		reusePeerId?: string | undefined
 	}): Promise<OwnPreKeyBundle> {
 		const oneTimeCount = options?.oneTimeCount
-		const rotateSignedPreKey = options?.rotateSignedPreKey === true
-		const reuseUnconsumedOneTimeKey = options?.reuseUnconsumedOneTimeKey === true
+		// HB-975 addendum 9: a non-boolean flag (the string 'true'
+		// from env/JSON config) used to read as false silently —
+		// rotation never happened, or one-time material churned
+		// instead of being re-offered. Refuse it like the other
+		// options in this function.
+		const rotateRaw: unknown = options?.rotateSignedPreKey
+		const reuseRaw: unknown = options?.reuseUnconsumedOneTimeKey
+		if (rotateRaw !== undefined && typeof rotateRaw !== 'boolean') {
+			throw new SignalError('invalid-argument', 'ownPreKeyBundle: rotateSignedPreKey must be a boolean', {
+				received: typeof rotateRaw
+			})
+		}
+		if (reuseRaw !== undefined && typeof reuseRaw !== 'boolean') {
+			throw new SignalError('invalid-argument', 'ownPreKeyBundle: reuseUnconsumedOneTimeKey must be a boolean', {
+				received: typeof reuseRaw
+			})
+		}
+		const rotateSignedPreKey = rotateRaw === true
+		const reuseUnconsumedOneTimeKey = reuseRaw === true
 		const reusePeerId: unknown = options?.reusePeerId
 		// HB-1018 addendum 8: a whitespace reusePeerId is a ghost slot
 		// that re-offers the same one-time key to nobody in particular.

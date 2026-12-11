@@ -196,7 +196,9 @@ export const buildExifChunkData = (document) => {
     return exif;
 };
 const reqNonEmptyString = (value, field) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 15: whitespace-only is empty — a blank
+    // pack field written into EXIF names no pack.
+    if (typeof value !== 'string' || value.trim().length === 0) {
         return invalid(`sticker EXIF ${field} must be a non-empty string`);
     }
     return value;
@@ -233,7 +235,7 @@ export const buildStickerExifPayload = (input) => {
     }
     if (emojisInput !== undefined) {
         const emojis = Array.isArray(emojisInput) ? [...emojisInput] : [];
-        if (!Array.isArray(emojisInput) || emojis.some((emoji) => typeof emoji !== 'string')) {
+        if (!Array.isArray(emojisInput) || emojis.some((emoji) => typeof emoji !== 'string' || emoji.trim().length === 0)) {
             return invalid('sticker EXIF emojis must be an array of strings');
         }
         document['emojis'] = emojis;
@@ -392,20 +394,25 @@ export const readStickerExifFromWebP = (webp) => {
     }
     const data = {};
     const packId = document['sticker-pack-id'];
-    if (typeof packId === 'string' && packId.length > 0) {
+    if (typeof packId === 'string' && packId.trim().length > 0) {
         data.packId = packId;
     }
     const packName = document['sticker-pack-name'];
-    if (typeof packName === 'string' && packName.length > 0) {
+    if (typeof packName === 'string' && packName.trim().length > 0) {
         data.packName = packName;
     }
     const packPublisher = document['sticker-pack-publisher'];
-    if (typeof packPublisher === 'string' && packPublisher.length > 0) {
+    if (typeof packPublisher === 'string' && packPublisher.trim().length > 0) {
         data.packPublisher = packPublisher;
     }
     const emojis = document['emojis'];
-    if (Array.isArray(emojis) && emojis.every((emoji) => typeof emoji === 'string')) {
-        data.emojis = [...emojis];
+    if (Array.isArray(emojis)) {
+        // HB-1018 addendum 15: blank entries name no emoji and
+        // are dropped on the receive side, like a blank field.
+        const kept = emojis.filter((emoji) => typeof emoji === 'string' && emoji.trim().length > 0);
+        if (kept.length > 0) {
+            data.emojis = kept;
+        }
     }
     const soundSha256 = document['sound-sha256'];
     if (typeof soundSha256 === 'string' && /^[0-9a-f]{64}$/i.test(soundSha256)) {

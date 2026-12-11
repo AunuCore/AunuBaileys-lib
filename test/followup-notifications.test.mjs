@@ -193,7 +193,7 @@ test('chat notification emits chats.update; account_sync dirty mark reaches the 
 	port.emitNode('notification', node('notification', { from: '222@s.whatsapp.net', id: 'N-chat', type: 'w:chat' }))
 	port.emitNode(
 		'notification',
-		node('notification', { from: 's.whatsapp.net', id: 'N-sync', type: 'account_sync' }, [
+		node('notification', { from: '@s.whatsapp.net', id: 'N-sync', type: 'account_sync' }, [
 			node('collection', { name: 'regular', type: 'dirty' }),
 			node('collection', { name: 'regular_low', type: 'snapshot' })
 		])

@@ -1279,13 +1279,13 @@ test('HB-861 add. 1 control: a no-op reseed keeps the signed pre-keys, and a new
 // ---- HB-904 -----------------------------------------------------------------
 
 test('HB-904: lowPreKeyCountFromNotification reads a low server count and nothing else', () => {
-	const countNode = (value) => node('notification', { from: 's.whatsapp.net', type: 'encrypt' }, [node('count', { value })])
-	assert.equal(lowPreKeyCountFromNotification(countNode('3'), 's.whatsapp.net'), 3)
-	assert.equal(lowPreKeyCountFromNotification(countNode('0'), 's.whatsapp.net'), 0)
-	assert.equal(lowPreKeyCountFromNotification(countNode('100'), 's.whatsapp.net'), undefined)
-	assert.equal(lowPreKeyCountFromNotification(countNode('5'), 's.whatsapp.net'), undefined)
-	assert.equal(lowPreKeyCountFromNotification(countNode('abc'), 's.whatsapp.net'), undefined)
-	assert.equal(lowPreKeyCountFromNotification(node('notification', { from: 's.whatsapp.net', type: 'encrypt' }, []), 's.whatsapp.net'), undefined)
+	const countNode = (value) => node('notification', { from: '@s.whatsapp.net', type: 'encrypt' }, [node('count', { value })])
+	assert.equal(lowPreKeyCountFromNotification(countNode('3'), '@s.whatsapp.net'), 3)
+	assert.equal(lowPreKeyCountFromNotification(countNode('0'), '@s.whatsapp.net'), 0)
+	assert.equal(lowPreKeyCountFromNotification(countNode('100'), '@s.whatsapp.net'), undefined)
+	assert.equal(lowPreKeyCountFromNotification(countNode('5'), '@s.whatsapp.net'), undefined)
+	assert.equal(lowPreKeyCountFromNotification(countNode('abc'), '@s.whatsapp.net'), undefined)
+	assert.equal(lowPreKeyCountFromNotification(node('notification', { from: '@s.whatsapp.net', type: 'encrypt' }, []), '@s.whatsapp.net'), undefined)
 	assert.equal(lowPreKeyCountFromNotification(countNode('3'), '628111@s.whatsapp.net'), undefined)
 })
 
@@ -1488,7 +1488,7 @@ const injectNotification = (holder, notificationNode) => {
 	transport.deliver(frameMessage(transport.cipher.encrypt(encodeNode(notificationNode))))
 }
 
-const encryptNotification = (value, from = 's.whatsapp.net') =>
+const encryptNotification = (value, from = '@s.whatsapp.net') =>
 	node('notification', { from, id: 'hb904', t: '1793000000', type: 'encrypt' }, [node('count', { value })])
 
 test('HB-904: a low encrypt notification mid-connection triggers a pre-key top-up pass', async () => {

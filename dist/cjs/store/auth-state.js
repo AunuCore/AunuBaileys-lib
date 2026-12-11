@@ -93,9 +93,27 @@ const checkBackendValue = (value, what) => {
     if (typeof value !== 'string') {
         fail('corrupt-record', `${what} must be a string or undefined`, { what });
     }
+    // HB-1015 addendum 3: the write-side value ceiling binds the
+    // return side too — a foreign or corrupt entry past 8 MiB is a
+    // record this store could never have written, and loading it
+    // whole re-parses megabytes on every read.
+    if (value.length > MAX_VALUE_LENGTH) {
+        fail('corrupt-record', `${what} exceeds the stored-value length cap`, {
+            what,
+            length: value.length
+        });
+    }
     return value;
 };
-const checkBackendKeys = (value, what) => {
+/**
+ * Shape-only snapshot of a backend key list (array of strings,
+ * deduped). Split from the cap check below (HB-1015 addendum 3)
+ * so callers can first narrow to the keys that are actually
+ * theirs — a foreign over-cap key in another namespace must not
+ * refuse a list, and clearAll must be able to isolate one
+ * undeletable key instead of wedging on it.
+ */
+const snapshotBackendKeys = (value, what) => {
     if (!Array.isArray(value)) {
         fail('corrupt-record', `${what} must be an array of key strings`, { what });
     }
@@ -115,6 +133,26 @@ const checkBackendKeys = (value, what) => {
     }
     return keys;
 };
+/**
+ * HB-1015 addendum 3: the write-side key ceiling (non-empty, no
+ * NUL, <= MAX_KEY_LENGTH) binds keys a backend RETURNS too. A
+ * returned key past the cap could never be deleted through the
+ * backend's own checkKey, and a NUL-bearing session key surfaced
+ * verbatim as a peer address. `maxLength` exists for the redis
+ * backend, whose returned keys still carry its own prefix.
+ */
+const assertBackendKeyCaps = (keys, what, maxLength = MAX_KEY_LENGTH) => {
+    for (const entry of keys) {
+        if (entry.length === 0 || entry.length > maxLength || entry.includes('\0')) {
+            fail('corrupt-record', `${what} holds a key outside the store key cap`, {
+                what,
+                length: entry.length
+            });
+        }
+    }
+    return keys;
+};
+const checkBackendKeys = (value, what, maxLength = MAX_KEY_LENGTH) => assertBackendKeyCaps(snapshotBackendKeys(value, what), what, maxLength);
 /** In-tree in-memory AuthKeyValueStore: the reference backend and the one tests diff the others against. */
 class MemoryAuthKeyValueStore {
     entries = new Map();
@@ -587,8 +625,13 @@ const buildAuthState = (store, options, ownsStore) => {
     };
     const listInner = async (innerPrefix) => {
         assertOpen();
-        const full = checkBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
-        return full.filter((entry) => entry.startsWith(key(innerPrefix)));
+        // HB-1015 addendum 3: narrow to this namespace's keys
+        // before the cap check, so a foreign over-cap key the
+        // backend volunteered cannot refuse the list — but a key
+        // that IS ours and past the cap (or NUL-bearing) is a
+        // corrupt record, never a verbatim peer address.
+        const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
+        return assertBackendKeyCaps(full.filter((entry) => entry.startsWith(key(innerPrefix))), 'a backend key list');
     };
     // Collection caps for the signal collections (HB-613), identical
     // to the in-memory store's budgets in src/signal/memory-store.ts:
@@ -1289,13 +1332,51 @@ const buildAuthState = (store, options, ownsStore) => {
             // only at the head, so the delete loop ran to
             // completion on a closed auth state.
             assertOpen();
-            const keys = checkBackendKeys(await storeMethods.list(prefix), 'a backend key list');
+            const listed = await storeMethods.list(prefix);
             assertOpen();
-            for (const fullKey of keys) {
+            if (!Array.isArray(listed)) {
+                fail('corrupt-record', 'a backend key list must be an array of key strings');
+            }
+            // HB-1015 addendum 3: per-key isolation. One foreign
+            // entry in this namespace (over the key cap, NUL-bearing,
+            // non-string) used to throw out of the first delete and
+            // leave the credentials undeleted — a logout that
+            // silently kept the session. Every deletable key is
+            // attempted; failures are collected and reported only
+            // after the sweep, so the residue is named, never hidden,
+            // and never blocks the rest.
+            const seen = new Set();
+            let firstFailure;
+            let failureCount = 0;
+            const noteFailure = (err) => {
+                failureCount += 1;
+                if (firstFailure === undefined)
+                    firstFailure = err;
+            };
+            for (const entry of listed) {
                 assertOpen();
-                if (fullKey.startsWith(prefix)) {
-                    await storeMethods.delete(fullKey);
+                if (typeof entry !== 'string') {
+                    noteFailure(new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list holds a non-string key'));
+                    continue;
                 }
+                if (!entry.startsWith(prefix) || seen.has(entry))
+                    continue;
+                seen.add(entry);
+                if (entry.length > MAX_KEY_LENGTH || entry.includes('\0')) {
+                    noteFailure(new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list holds a key outside the store key cap', {
+                        length: entry.length
+                    }));
+                    continue;
+                }
+                try {
+                    await storeMethods.delete(entry);
+                }
+                catch (err) {
+                    noteFailure(err);
+                }
+            }
+            if (failureCount > 0) {
+                throw firstFailure;
             }
         },
         dispose() {
@@ -2003,7 +2084,10 @@ class SqlKeyValueStore {
             }
             keys.push(rowKey);
         }
-        return keys.filter((entry) => entry.startsWith(prefix));
+        // HB-1015 addendum 3: cap-check the keys that are ours
+        // (see listInner) — a foreign over-cap row must not refuse
+        // the list, an own one is a corrupt record.
+        return checkBackendKeys(keys.filter((entry) => entry.startsWith(prefix)), 'a SQL auth-state key list');
     }
 }
 exports.SqlKeyValueStore = SqlKeyValueStore;
@@ -2088,7 +2172,9 @@ class MongoKeyValueStore {
             }
             keys.push(docId);
         }
-        return keys.filter((entry) => entry.startsWith(prefix));
+        // HB-1015 addendum 3: cap-check the keys that are ours
+        // (see the SQL backend).
+        return checkBackendKeys(keys.filter((entry) => entry.startsWith(prefix)), 'a document auth-state key list');
     }
 }
 exports.MongoKeyValueStore = MongoKeyValueStore;
@@ -2150,11 +2236,13 @@ class RedisKeyValueStore {
         const escaped = prefix.replace(/[*?[\]\\]/g, '\\$&');
         // HB-1015: a non-string key in the answer used to throw a
         // raw TypeError out of the startsWith filter below.
-        const keys = checkBackendKeys(await this.keysCommand(`${this.keyPrefix}${escaped}*`), 'a redis key list');
-        return keys
-            .filter((entry) => entry.startsWith(this.keyPrefix))
-            .map((entry) => entry.slice(this.keyPrefix.length))
-            .filter((entry) => entry.startsWith(prefix));
+        // HB-1015 addendum 3: narrow to this namespace first, then
+        // cap-check with the redis prefix counted in the allowance
+        // — a foreign over-cap key must not refuse the list, an
+        // own one is a corrupt record.
+        const keys = snapshotBackendKeys(await this.keysCommand(`${this.keyPrefix}${escaped}*`), 'a redis key list');
+        const own = keys.filter((entry) => entry.startsWith(this.keyPrefix) && entry.slice(this.keyPrefix.length).startsWith(prefix));
+        return assertBackendKeyCaps(own, 'a redis key list', MAX_KEY_LENGTH + this.keyPrefix.length).map((entry) => entry.slice(this.keyPrefix.length));
     }
 }
 exports.RedisKeyValueStore = RedisKeyValueStore;

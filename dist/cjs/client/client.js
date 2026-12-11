@@ -112,7 +112,7 @@ const DEFAULT_SEND_TIMEOUT_MS = 30_000;
 const EARLY_FRAME_LIMIT = 64;
 /** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
 const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024;
-/** Server JID the pre-key iq namespace is addressed to (wire fact, same value the codec token table carries). */
+/** Server JID the pre-key iq namespace is addressed to (wire fact; inbound results carry from '@s.whatsapp.net' — the response binding normalizes the spelling, HB-1029). */
 const SERVER_JID = 's.whatsapp.net';
 const DEFAULT_KEEP_ALIVE_MS = 25_000;
 const MAX_KEEP_ALIVE_MS = 3_600_000;
@@ -1820,8 +1820,23 @@ class ClientFacade {
                     : DEFAULT_COMPANION_PLATFORM_ID)
             ].join(',');
         const lifetimeMs = this.qrTimeoutMs ?? (first ? DEFAULT_QR_FIRST_TIMEOUT_MS : DEFAULT_QR_TIMEOUT_MS);
-        this.transition('challenge-reissued');
-        this.events.emit('qr', { value, expiresAt: Date.now() + lifetimeMs });
+        // HB-1028: the pairing machine caps QR reissues per attempt
+        // (6) well below this queue's bound (QR_REF_LIMIT 32), so a
+        // long ref chain — or a budget spent before the chain
+        // starts — makes transition() throw here. Unguarded, that
+        // throw escaped the rotation timer as an uncaughtException
+        // (or was swallowed on the iq route, wedging the chain
+        // with qrChainActive stuck true). End the chain the same
+        // observable way ref exhaustion does: structured 408.
+        try {
+            this.transition('challenge-reissued');
+            this.events.emit('qr', { value, expiresAt: Date.now() + lifetimeMs });
+        }
+        catch {
+            this.stopQrChain();
+            this.closeForServer(408, 'qr-refs-exhausted');
+            return;
+        }
         this.qrTimer = setTimeout(() => {
             this.qrTimer = undefined;
             this.emitNextQr(false);
@@ -3242,7 +3257,20 @@ class ClientFacade {
                 // handlers like any unowned stanza, and the query stays
                 // pending for its real response (or its timeout).
                 const from = node.attrs?.from;
-                const fromBound = !entry || entry.to === undefined || typeof from !== 'string' || from.length === 0 || from === entry.to;
+                // HB-1029: the bare server JID decodes inbound as
+                // '@s.whatsapp.net' while callers may address the
+                // query to 's.whatsapp.net' — the same addressee in
+                // two spellings. Compare with the leading '@'
+                // stripped on both sides so a real response is not
+                // disqualified by spelling (field capture
+                // 2026-12-11: every housekeeping result arrived and
+                // every query still timed out).
+                const bare = (value) => (value.startsWith('@') ? value.slice(1) : value);
+                const fromBound = !entry ||
+                    entry.to === undefined ||
+                    typeof from !== 'string' ||
+                    from.length === 0 ||
+                    bare(from) === bare(entry.to);
                 const respXmlns = node.attrs?.xmlns;
                 const xmlnsBound = !entry ||
                     entry.xmlns === undefined ||

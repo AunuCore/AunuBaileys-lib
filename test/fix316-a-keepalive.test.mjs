@@ -55,7 +55,7 @@ test('HB-1023: registered session sends passive active and iq pings on the keepa
 	const rig = await startFakeServer({
 		script: (node) => {
 			if (node.tag === 'iq' && node.attrs?.id) {
-				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [] }
+				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: '@s.whatsapp.net' }, content: [] }
 			}
 
 			return undefined
@@ -87,7 +87,7 @@ test('HB-1023: keepalive stops after end() — no pings from a closed client', a
 	const rig = await startFakeServer({
 		script: (node) => {
 			if (node.tag === 'iq' && node.attrs?.id) {
-				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [] }
+				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: '@s.whatsapp.net' }, content: [] }
 			}
 
 			return undefined

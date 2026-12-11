@@ -47,7 +47,10 @@ const reqRecord = (value, what) => {
     return value;
 };
 const reqString = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 16: every caller here names an identifier
+    // or a code (jid, serverId, reaction, id, type), so
+    // whitespace anywhere — blank included — names nothing.
+    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
         fail('invalid-input', `${what} must be a non-empty string`, { what });
     }
     return value;
@@ -151,11 +154,11 @@ const parseChannelStatusNode = (node) => {
     if (channelJid === undefined || (0, identity_js_1.classifyAddress)(channelJid) !== 'newsletter') {
         return fail('invalid-status-node', 'a channel status stanza must be addressed from a newsletter channel', {});
     }
-    const id = typeof attrs['server_id'] === 'string' && attrs['server_id'].length > 0
-        ? attrs['server_id']
-        : typeof attrs['id'] === 'string' && attrs['id'].length > 0
-            ? attrs['id']
-            : undefined;
+    // HB-1018 addendum 16: a whitespace-bearing id/server_id is
+    // absent, the ack-parser rule — a blank server_id must not
+    // shadow a valid id, and blank alone is still refused.
+    const nonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value) ? value : undefined;
+    const id = nonBlankId(attrs['server_id']) ?? nonBlankId(attrs['id']);
     if (id === undefined) {
         return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id');
     }
@@ -169,7 +172,7 @@ const parseChannelStatusNode = (node) => {
     return {
         id,
         channelJid,
-        ...(typeof attrs['type'] === 'string' ? { type: attrs['type'] } : {}),
+        ...(nonBlankId(attrs['type']) !== undefined ? { type: nonBlankId(attrs['type']) } : {}),
         ...(Number.isFinite(tAttr) && tAttr > 0 ? { messageTimestamp: Math.trunc(tAttr) * 1000 } : {}),
         content: parsed
     };
@@ -343,7 +346,9 @@ class ChannelStatusService {
     }
     /** Post a plain-text status to a channel the caller owns or administers. */
     async postTextStatus(jid, text) {
-        if (typeof text !== 'string' || text.length === 0) {
+        // HB-1018 addendum 16: whitespace-only text posted as a
+        // false success; it is empty, like '' already was.
+        if (typeof text !== 'string' || text.trim().length === 0) {
             fail('invalid-input', 'a text channel status needs a non-empty text', { what: 'text' });
         }
         return this.postStatus({ jid, content: { text } });

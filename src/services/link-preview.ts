@@ -48,7 +48,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const reqText = (value: unknown, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
+	// HB-1018 addendum 16: whitespace-only text/title/
+	// description is empty, like '' already was.
+	if (typeof value !== 'string' || value.trim().length === 0) {
 		fail('social-preview-invalid-input', `${what} must be a non-empty string`, { what })
 	}
 

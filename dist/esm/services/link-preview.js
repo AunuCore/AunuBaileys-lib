@@ -20,7 +20,9 @@ const fail = (code, message, context) => {
 const VIDEO_END_CARD_DEFERRED_REASON = 'the videoEndCard facet is recorded by name only; no wire field or sub-shape for it is recorded in spec/content-catalog.md, so encoding it would require inventing wire fields';
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const reqText = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    // HB-1018 addendum 16: whitespace-only text/title/
+    // description is empty, like '' already was.
+    if (typeof value !== 'string' || value.trim().length === 0) {
         fail('social-preview-invalid-input', `${what} must be a non-empty string`, { what });
     }
     return value;

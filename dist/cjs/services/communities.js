@@ -65,6 +65,18 @@ const assertNonEmptyString = (value, what) => {
     return value;
 };
 /**
+ * HB-1018 add. 14: an identifier (jid, invite code) carrying
+ * whitespace anywhere names nobody — the trim-only guard above
+ * let '6281 @s.whatsapp.net' depart verbatim. Display text
+ * (subjects) keeps the trim-empty guard; identifiers use this.
+ */
+const assertNonBlankId = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+        throw new errors_js_1.KernelError('service/invalid-request', `${what} must be a non-empty string`, {});
+    }
+    return value;
+};
+/**
  * Validate a participant list before any stanza is sent: an element
  * that is not a non-empty string would otherwise go out as a
  * <participant> whose jid the encoder drops, so the call would
@@ -83,7 +95,8 @@ const assertParticipants = (participants, what) => {
     const participantList = [...participants];
     for (const participant of participantList) {
         // HB-851 addendum 2: whitespace-only is not a jid.
-        if (typeof participant !== 'string' || participant.trim().length === 0) {
+        // HB-1018 add. 14: whitespace anywhere in an identifier neither.
+        if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
             throw new errors_js_1.KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {});
         }
     }
@@ -92,6 +105,16 @@ const assertParticipants = (participants, what) => {
     }
     return participantList;
 };
+/**
+ * HB-1018 add. 14: a blank identifier from the wire names nobody,
+ * yet the truthy guards below stored/emitted ' ' as a fact (and a
+ * blank linkedParent even became a query target that killed a
+ * legitimate call). A blank inbound field counts as absent:
+ * identifiers refuse whitespace anywhere, display text refuses a
+ * trim-empty value (the notifications add. 13 shape).
+ */
+const nonBlankId = (value) => value !== undefined && !/\s/.test(value) ? value : undefined;
+const nonBlankText = (value) => value !== undefined && value.trim().length > 0 ? value : undefined;
 /**
  * Strict non-negative integer parse for server-supplied values that
  * are surfaced to the host as facts (mirrors the group parser): a
@@ -132,15 +155,15 @@ const parseCommunityNode = (community) => {
             continue;
         }
         const participant = { id: participantId };
-        const admin = (0, iq_js_1.attrOf)(entry, 'type');
+        const admin = nonBlankId((0, iq_js_1.attrOf)(entry, 'type'));
         if (admin !== undefined) {
             participant.admin = admin;
         }
-        const phoneNumber = (0, iq_js_1.attrOf)(entry, 'phone_number');
+        const phoneNumber = nonBlankId((0, iq_js_1.attrOf)(entry, 'phone_number'));
         if (phoneNumber !== undefined) {
             participant.phoneNumber = phoneNumber;
         }
-        const lid = (0, iq_js_1.attrOf)(entry, 'lid');
+        const lid = nonBlankId((0, iq_js_1.attrOf)(entry, 'lid'));
         if (lid !== undefined) {
             participant.lid = lid;
         }
@@ -156,7 +179,7 @@ const parseCommunityNode = (community) => {
     const size = strictNonNegativeInt((0, iq_js_1.attrOf)(community, 'size')) ?? participants.length;
     const metadata = {
         id,
-        subject: (0, iq_js_1.attrOf)(community, 'subject') ?? '',
+        subject: nonBlankText((0, iq_js_1.attrOf)(community, 'subject')) ?? '',
         size,
         participants,
         announce: (0, iq_js_1.childOf)(community, 'announcement') !== undefined,
@@ -180,7 +203,7 @@ const parseCommunityNode = (community) => {
     else if (memberAddText === 'all_member_add') {
         metadata.memberAddMode = 'all_member';
     }
-    const owner = (0, iq_js_1.attrOf)(community, 'creator');
+    const owner = nonBlankId((0, iq_js_1.attrOf)(community, 'creator'));
     if (owner !== undefined) {
         metadata.owner = owner;
     }
@@ -194,26 +217,28 @@ const parseCommunityNode = (community) => {
     const ephemeral = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(community, 'ephemeral'), 'expiration');
     if (ephemeral !== undefined) {
         const parsed = strictNonNegativeInt(ephemeral);
-        if (parsed !== undefined) {
+        // HB-912 add. 3: above the 90-day server maximum is not a
+        // stated setting (mirrors the group parser cap).
+        if (parsed !== undefined && parsed <= MAX_EPHEMERAL_DURATION_SECONDS) {
             metadata.ephemeralDuration = parsed;
         }
     }
     const descNode = (0, iq_js_1.childOf)(community, 'description');
     if (descNode) {
-        const description = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(descNode, 'body'));
+        const description = nonBlankText((0, iq_js_1.textOf)((0, iq_js_1.childOf)(descNode, 'body')));
         if (description !== undefined) {
             metadata.description = description;
         }
-        const descriptionId = (0, iq_js_1.attrOf)(descNode, 'id');
+        const descriptionId = nonBlankId((0, iq_js_1.attrOf)(descNode, 'id'));
         if (descriptionId !== undefined) {
             metadata.descriptionId = descriptionId;
         }
     }
-    const linkedParent = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(community, 'linked_parent'), 'jid');
+    const linkedParent = nonBlankId((0, iq_js_1.attrOf)((0, iq_js_1.childOf)(community, 'linked_parent'), 'jid'));
     if (linkedParent !== undefined) {
         metadata.linkedParent = linkedParent;
     }
-    const addressingMode = (0, iq_js_1.textOf)((0, iq_js_1.childOf)(community, 'addressing_mode'));
+    const addressingMode = nonBlankId((0, iq_js_1.textOf)((0, iq_js_1.childOf)(community, 'addressing_mode')));
     if (addressingMode !== undefined) {
         metadata.addressingMode = addressingMode;
     }
@@ -316,8 +341,33 @@ class CommunitiesService {
     emitCommunityUpdate(update) {
         this.bus?.emit('groups.update', { groups: [update] });
     }
+    /**
+     * HB-865 add. 4: a community is the same @g.us id the group
+     * service caches metadata for (no TTL), but a community
+     * mutator whose response was lost after the server applied
+     * the write threw with no event at all, so the pre-write
+     * cache was served forever — the group mutators already
+     * invalidate on failure (HB-865 add. 1). The invalidation
+     * rides group-participants.update, the event whose listener
+     * drops the cached entry; a bare groups.update would merge
+     * nothing and leave the entry standing. `id` must already be
+     * normalized so the catch path itself cannot throw and mask
+     * the original failure.
+     */
+    emitCacheInvalidation(id) {
+        this.bus?.emit('group-participants.update', { id });
+    }
+    async mutate(id, run) {
+        try {
+            return await run();
+        }
+        catch (error) {
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
+    }
     async communityMetadata(jid) {
-        assertNonEmptyString(jid, 'communityMetadata jid');
+        assertNonBlankId(jid, 'communityMetadata jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
         const metadata = (0, exports.parseCommunityNode)((0, iq_js_1.childOf)(result, 'community'));
         // HB-1007 add. 1: the response identity was never checked
@@ -382,7 +432,7 @@ class CommunitiesService {
     async communityCreateGroup(subject, participants, parentCommunityJid) {
         assertNonEmptyString(subject, 'communityCreateGroup subject');
         const participantList = assertParticipants(participants, 'communityCreateGroup');
-        assertNonEmptyString(parentCommunityJid, 'communityCreateGroup parentCommunityJid');
+        assertNonBlankId(parentCommunityJid, 'communityCreateGroup parentCommunityJid');
         const result = await this.communityServerQuery('set', [
             {
                 tag: 'create',
@@ -415,18 +465,45 @@ class CommunitiesService {
         return metadata;
     }
     async communityLinkGroup(groupJid, communityJid) {
-        assertNonEmptyString(groupJid, 'communityLinkGroup groupJid');
-        assertNonEmptyString(communityJid, 'communityLinkGroup communityJid');
-        await this.communityQuery(communityJid, 'set', [
-            { tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: normalizeId(groupJid) } }] }
-        ]);
+        assertNonBlankId(groupJid, 'communityLinkGroup groupJid');
+        assertNonBlankId(communityJid, 'communityLinkGroup communityJid');
+        const groupId = normalizeId(groupJid);
+        const communityId = normalizeId(communityJid);
+        try {
+            await this.communityQuery(communityId, 'set', [
+                { tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: groupId } }] }
+            ]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the link may already be applied.
+            this.emitCacheInvalidation(groupId);
+            this.emitCacheInvalidation(communityId);
+            throw error;
+        }
+        // HB-865 add. 4: linking rewrites the cached linkedParent /
+        // isCommunity of both ids — success used to stay silent.
+        this.emitCacheInvalidation(groupId);
+        this.emitCacheInvalidation(communityId);
     }
     async communityUnlinkGroup(groupJid, communityJid) {
-        assertNonEmptyString(groupJid, 'communityUnlinkGroup groupJid');
-        assertNonEmptyString(communityJid, 'communityUnlinkGroup communityJid');
-        await this.communityQuery(communityJid, 'set', [
-            { tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: normalizeId(groupJid) } }
-        ]);
+        assertNonBlankId(groupJid, 'communityUnlinkGroup groupJid');
+        assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid');
+        const groupId = normalizeId(groupJid);
+        const communityId = normalizeId(communityJid);
+        try {
+            await this.communityQuery(communityId, 'set', [
+                { tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: groupId } }
+            ]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the unlink may already be applied.
+            this.emitCacheInvalidation(groupId);
+            this.emitCacheInvalidation(communityId);
+            throw error;
+        }
+        // HB-865 add. 4: same silent-success facet as link.
+        this.emitCacheInvalidation(groupId);
+        this.emitCacheInvalidation(communityId);
     }
     /**
      * The group-metadata read the linked-groups flow needs first:
@@ -450,7 +527,7 @@ class CommunitiesService {
         return metadata;
     }
     async communityFetchLinkedGroups(jid) {
-        assertNonEmptyString(jid, 'communityFetchLinkedGroups jid');
+        assertNonBlankId(jid, 'communityFetchLinkedGroups jid');
         const groupMetadata = await this.fetchGroupMetadata(jid);
         const linkedParent = groupMetadata.linkedParent;
         const communityJid = linkedParent ?? normalizeId(jid);
@@ -476,7 +553,7 @@ class CommunitiesService {
             catch {
                 continue;
             }
-            const entry = { id: linkedId, subject: (0, iq_js_1.attrOf)(groupNode, 'subject') ?? '' };
+            const entry = { id: linkedId, subject: nonBlankText((0, iq_js_1.attrOf)(groupNode, 'subject')) ?? '' };
             // HB-964: parse strictly like the metadata parsers —
             // Number() with only a NaN guard surfaced Infinity,
             // negatives, fractions, hex and rounded unsafe values
@@ -486,7 +563,7 @@ class CommunitiesService {
             if (creation !== undefined) {
                 entry.creation = creation;
             }
-            const owner = (0, iq_js_1.attrOf)(groupNode, 'creator');
+            const owner = nonBlankId((0, iq_js_1.attrOf)(groupNode, 'creator'));
             if (owner !== undefined) {
                 entry.owner = owner;
             }
@@ -503,26 +580,27 @@ class CommunitiesService {
         return { communityJid, isCommunity: groupMetadata.isCommunity, linkedGroups };
     }
     async communityLeave(id) {
-        assertNonEmptyString(id, 'communityLeave id');
+        assertNonBlankId(id, 'communityLeave id');
         // HB-968: the <community id> child carries the caller's id
         // too — a bare id used to ride here verbatim while the
         // query target was normalized (mirrors the group leave).
         const communityId = normalizeId(id);
-        await this.communityServerQuery('set', [
+        await this.mutate(communityId, () => this.communityServerQuery('set', [
             { tag: 'leave', attrs: {}, content: [{ tag: 'community', attrs: { id: communityId } }] }
-        ]);
+        ]));
         // HB-865 add. 3: the left community's cached metadata must
         // not keep being served as if still a member.
         this.bus?.emit('group-participants.update', { id: communityId, action: 'remove' });
     }
     async communityUpdateSubject(jid, subject) {
-        assertNonEmptyString(jid, 'communityUpdateSubject jid');
+        assertNonBlankId(jid, 'communityUpdateSubject jid');
         assertNonEmptyString(subject, 'communityUpdateSubject subject');
-        await this.communityQuery(jid, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }]);
-        this.emitCommunityUpdate({ id: normalizeId(jid), subject });
+        const id = normalizeId(jid);
+        await this.mutate(id, () => this.communityQuery(id, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }]));
+        this.emitCommunityUpdate({ id, subject });
     }
     async communityRequestParticipantsList(jid) {
-        assertNonEmptyString(jid, 'communityRequestParticipantsList jid');
+        assertNonBlankId(jid, 'communityRequestParticipantsList jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'membership_approval_requests', attrs: {} }]);
         const node = (0, iq_js_1.childOf)(result, 'membership_approval_requests');
         if (!node) {
@@ -544,32 +622,43 @@ class CommunitiesService {
         });
     }
     async communityRequestParticipantsUpdate(jid, participants, action) {
-        assertNonEmptyString(jid, 'communityRequestParticipantsUpdate jid');
+        assertNonBlankId(jid, 'communityRequestParticipantsUpdate jid');
         const participantList = assertParticipants(participants, 'communityRequestParticipantsUpdate');
         if (action !== 'approve' && action !== 'reject') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityRequestParticipantsUpdate action must be 'approve' or 'reject'", {});
         }
-        const result = await this.communityQuery(jid, 'set', [
-            {
-                tag: 'membership_requests_action',
-                attrs: {},
-                content: [
-                    {
-                        tag: action,
-                        attrs: {},
-                        content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
-                    }
-                ]
-            }
-        ]);
-        const actionNode = (0, iq_js_1.childOf)((0, iq_js_1.childOf)(result, 'membership_requests_action'), action);
-        const outcomes = parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList);
+        const id = normalizeId(jid);
+        let outcomes;
+        try {
+            const result = await this.communityQuery(jid, 'set', [
+                {
+                    tag: 'membership_requests_action',
+                    attrs: {},
+                    content: [
+                        {
+                            tag: action,
+                            attrs: {},
+                            content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
+                        }
+                    ]
+                }
+            ]);
+            const actionNode = (0, iq_js_1.childOf)((0, iq_js_1.childOf)(result, 'membership_requests_action'), action);
+            outcomes = parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
         // HB-865 add. 3: an approved request changes the roster the
         // group cache serves; announce the applied subset.
         const applied = outcomes.filter((entry) => entry.status === '200');
         if (applied.length > 0) {
             this.bus?.emit('group-participants.update', {
-                id: normalizeId(jid),
+                id,
                 participants: applied.map((entry) => entry.jid),
                 action
             });
@@ -577,26 +666,37 @@ class CommunitiesService {
         return outcomes;
     }
     async communityParticipantsUpdate(jid, participants, action) {
-        assertNonEmptyString(jid, 'communityParticipantsUpdate jid');
+        assertNonBlankId(jid, 'communityParticipantsUpdate jid');
         const participantList = assertParticipants(participants, 'communityParticipantsUpdate');
         if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityParticipantsUpdate action must be 'add', 'remove', 'promote' or 'demote'", {});
         }
-        const result = await this.communityQuery(jid, 'set', [
-            {
-                tag: action,
-                attrs: {},
-                content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
-            }
-        ]);
-        const outcomes = parseParticipantOutcomes((0, iq_js_1.childOf)(result, action), 'communityParticipantsUpdate', participantList);
+        const id = normalizeId(jid);
+        let outcomes;
+        try {
+            const result = await this.communityQuery(jid, 'set', [
+                {
+                    tag: action,
+                    attrs: {},
+                    content: participantList.map((participant) => ({ tag: 'participant', attrs: { jid: participant } }))
+                }
+            ]);
+            outcomes = parseParticipantOutcomes((0, iq_js_1.childOf)(result, action), 'communityParticipantsUpdate', participantList);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
         // HB-865 add. 3: announce the applied subset on the same
         // event the group mutator uses, so the cached roster is
         // dropped instead of serving the pre-write participants.
         const applied = outcomes.filter((entry) => entry.status === '200');
         if (applied.length > 0) {
             this.bus?.emit('group-participants.update', {
-                id: normalizeId(jid),
+                id,
                 participants: applied.map((entry) => entry.jid),
                 action
             });
@@ -604,7 +704,7 @@ class CommunitiesService {
         return outcomes;
     }
     async communityUpdateDescription(jid, description) {
-        assertNonEmptyString(jid, 'communityUpdateDescription jid');
+        assertNonBlankId(jid, 'communityUpdateDescription jid');
         if (description !== undefined && typeof description !== 'string') {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityUpdateDescription description must be a string when present', {});
         }
@@ -622,48 +722,58 @@ class CommunitiesService {
         catch {
             prev = undefined;
         }
+        const communityId = normalizeId(jid);
         const id = newDescriptionId();
-        if (description) {
-            await this.communityQuery(jid, 'set', [
-                {
-                    tag: 'description',
-                    attrs: { id, ...(prev ? { prev } : {}) },
-                    content: [{ tag: 'body', attrs: {}, content: new TextEncoder().encode(description) }]
-                }
-            ]);
+        try {
+            if (description) {
+                await this.communityQuery(jid, 'set', [
+                    {
+                        tag: 'description',
+                        attrs: { id, ...(prev ? { prev } : {}) },
+                        content: [{ tag: 'body', attrs: {}, content: new TextEncoder().encode(description) }]
+                    }
+                ]);
+            }
+            else {
+                // The delete form carries no body child at all — an
+                // empty body would read as setting an empty description.
+                await this.communityQuery(jid, 'set', [
+                    { tag: 'description', attrs: { id, delete: 'true', ...(prev ? { prev } : {}) } }
+                ]);
+            }
         }
-        else {
-            // The delete form carries no body child at all — an
-            // empty body would read as setting an empty description.
-            await this.communityQuery(jid, 'set', [
-                { tag: 'description', attrs: { id, delete: 'true', ...(prev ? { prev } : {}) } }
-            ]);
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(communityId);
+            throw error;
         }
-        this.emitCommunityUpdate({ id: normalizeId(jid), description: description ?? '', descriptionId: id });
+        this.emitCommunityUpdate({ id: communityId, description: description ?? '', descriptionId: id });
         return id;
     }
     async communityInviteCode(jid) {
-        assertNonEmptyString(jid, 'communityInviteCode jid');
+        assertNonBlankId(jid, 'communityInviteCode jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'invite', attrs: {} }]);
-        const code = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'invite'), 'code');
+        const code = nonBlankId((0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'invite'), 'code'));
         if (!code) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'invite response carried no code', {});
         }
         return code;
     }
     async communityRevokeInvite(jid) {
-        assertNonEmptyString(jid, 'communityRevokeInvite jid');
+        assertNonBlankId(jid, 'communityRevokeInvite jid');
         const result = await this.communityQuery(jid, 'set', [{ tag: 'invite', attrs: {} }]);
-        const code = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'invite'), 'code');
+        const code = nonBlankId((0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'invite'), 'code'));
         if (!code) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'revoke invite response carried no code', {});
         }
         return code;
     }
     async communityAcceptInvite(code) {
-        assertNonEmptyString(code, 'communityAcceptInvite code');
+        assertNonBlankId(code, 'communityAcceptInvite code');
         const result = await this.communityServerQuery('set', [{ tag: 'invite', attrs: { code } }]);
-        const joined = (0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'community'), 'jid');
+        const joined = nonBlankId((0, iq_js_1.attrOf)((0, iq_js_1.childOf)(result, 'community'), 'jid'));
         if (!joined) {
             // HB-979: the invite was already consumed by the query
             // above, so on the server this account has joined — a
@@ -676,8 +786,8 @@ class CommunitiesService {
         return joined;
     }
     async communityRevokeInviteV4(communityJid, invitedJid) {
-        assertNonEmptyString(communityJid, 'communityRevokeInviteV4 communityJid');
-        assertNonEmptyString(invitedJid, 'communityRevokeInviteV4 invitedJid');
+        assertNonBlankId(communityJid, 'communityRevokeInviteV4 communityJid');
+        assertNonBlankId(invitedJid, 'communityRevokeInviteV4 invitedJid');
         await this.communityQuery(communityJid, 'set', [
             { tag: 'revoke', attrs: {}, content: [{ tag: 'participant', attrs: { jid: invitedJid } }] }
         ]);
@@ -699,9 +809,9 @@ class CommunitiesService {
         const groupJid = inviteMessage.groupJid;
         const inviteCode = inviteMessage.inviteCode;
         const inviteExpiration = inviteMessage.inviteExpiration;
-        assertNonEmptyString(admin, 'communityAcceptInviteV4 key.chat');
-        assertNonEmptyString(groupJid, 'communityAcceptInviteV4 inviteMessage.groupJid');
-        assertNonEmptyString(inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode');
+        assertNonBlankId(admin, 'communityAcceptInviteV4 key.chat');
+        assertNonBlankId(groupJid, 'communityAcceptInviteV4 inviteMessage.groupJid');
+        assertNonBlankId(inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode');
         // HB-1005: the expiration was guarded only by Number.isFinite
         // and stringified verbatim, so a negative, fractional or
         // exponent-form value (-5, 1.5, 1e21) departed as the wire
@@ -720,19 +830,19 @@ class CommunitiesService {
                 }
             }
         ]);
-        const from = (0, iq_js_1.attrOf)(result, 'from');
+        const from = nonBlankId((0, iq_js_1.attrOf)(result, 'from'));
         if (!from) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'accept invite response carried no sender jid', {});
         }
         return from;
     }
     async communityGetInviteInfo(code) {
-        assertNonEmptyString(code, 'communityGetInviteInfo code');
+        assertNonBlankId(code, 'communityGetInviteInfo code');
         const result = await this.communityServerQuery('get', [{ tag: 'invite', attrs: { code } }]);
         return (0, exports.parseCommunityNode)((0, iq_js_1.childOf)(result, 'community'));
     }
     async communityToggleEphemeral(jid, expiration) {
-        assertNonEmptyString(jid, 'communityToggleEphemeral jid');
+        assertNonBlankId(jid, 'communityToggleEphemeral jid');
         // An invalid duration must not collapse to 0, which would
         // silently DISABLE disappearing messages; refuse it at the
         // boundary instead (mirrors the group guard).
@@ -740,45 +850,85 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('service/invalid-request', `communityToggleEphemeral expiration must be a safe integer between 0 and ${MAX_EPHEMERAL_DURATION_SECONDS}`, {});
         }
         const child = expiration > 0 ? { tag: 'ephemeral', attrs: { expiration: String(expiration) } } : { tag: 'not_ephemeral', attrs: {} };
-        await this.communityQuery(jid, 'set', [child]);
-        this.emitCommunityUpdate({ id: normalizeId(jid), ephemeralDuration: expiration });
+        const id = normalizeId(jid);
+        try {
+            await this.communityQuery(jid, 'set', [child]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
+        this.emitCommunityUpdate({ id, ephemeralDuration: expiration });
     }
     async communitySettingUpdate(jid, setting) {
-        assertNonEmptyString(jid, 'communitySettingUpdate jid');
+        assertNonBlankId(jid, 'communitySettingUpdate jid');
         if (setting !== 'announcement' && setting !== 'not_announcement' && setting !== 'locked' && setting !== 'unlocked') {
             throw new errors_js_1.KernelError('service/invalid-request', "communitySettingUpdate setting must be 'announcement', 'not_announcement', 'locked' or 'unlocked'", {});
         }
-        await this.communityQuery(jid, 'set', [{ tag: setting, attrs: {} }]);
+        const id = normalizeId(jid);
+        try {
+            await this.communityQuery(jid, 'set', [{ tag: setting, attrs: {} }]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
         this.emitCommunityUpdate({
-            id: normalizeId(jid),
+            id,
             ...(setting === 'announcement' || setting === 'not_announcement'
                 ? { announce: setting === 'announcement' }
                 : { restrict: setting === 'locked' })
         });
     }
     async communityMemberAddMode(jid, mode) {
-        assertNonEmptyString(jid, 'communityMemberAddMode jid');
+        assertNonBlankId(jid, 'communityMemberAddMode jid');
         if (mode !== 'admin_add' && mode !== 'all_member_add') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityMemberAddMode mode must be 'admin_add' or 'all_member_add'", {});
         }
-        await this.communityQuery(jid, 'set', [{ tag: 'member_add_mode', attrs: {}, content: mode }]);
-        this.emitCommunityUpdate({ id: normalizeId(jid), memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' });
+        const id = normalizeId(jid);
+        try {
+            await this.communityQuery(jid, 'set', [{ tag: 'member_add_mode', attrs: {}, content: mode }]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
+        this.emitCommunityUpdate({ id, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' });
     }
     async communityJoinApprovalMode(jid, mode) {
-        assertNonEmptyString(jid, 'communityJoinApprovalMode jid');
+        assertNonBlankId(jid, 'communityJoinApprovalMode jid');
         if (mode !== 'on' && mode !== 'off') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityJoinApprovalMode mode must be 'on' or 'off'", {});
         }
-        await this.communityQuery(jid, 'set', [
-            {
-                tag: 'membership_approval_mode',
-                attrs: {},
-                // The community form names its child community_join;
-                // the group form's group_join tag is not accepted here.
-                content: [{ tag: 'community_join', attrs: { state: mode } }]
-            }
-        ]);
-        this.emitCommunityUpdate({ id: normalizeId(jid), joinApprovalMode: mode === 'on' });
+        const id = normalizeId(jid);
+        try {
+            await this.communityQuery(jid, 'set', [
+                {
+                    tag: 'membership_approval_mode',
+                    attrs: {},
+                    // The community form names its child community_join;
+                    // the group form's group_join tag is not accepted here.
+                    content: [{ tag: 'community_join', attrs: { state: mode } }]
+                }
+            ]);
+        }
+        catch (error) {
+            // HB-865 add. 4: the write may already be applied on
+            // the server (response lost after apply) — invalidate
+            // the cached metadata before the error propagates.
+            this.emitCacheInvalidation(id);
+            throw error;
+        }
+        this.emitCommunityUpdate({ id, joinApprovalMode: mode === 'on' });
     }
     async communityFetchAllParticipating() {
         const result = await this.communityServerQuery('get', [

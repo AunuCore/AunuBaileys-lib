@@ -28,6 +28,9 @@ const MAX_CONTENT_DEPTH = 32;
 const MAX_RICH_SUBMESSAGES = 64;
 /** Cap on poll options in the shared encoder (HB-583): the option list is caller-built, so it gets the same explicit bound as the other caller-built collections in this tree (MAX_RICH_* = 64). Without it a 5,000-option poll encoded into a ~389 KB proto with no gate at all (invariant A). */
 const MAX_POLL_OPTIONS = 64;
+/** Parse-side caps on inbound repeated collections (HB-982 addendum 2): poll options, rich sub-messages and poll-result votes mirror the encoder's semantic 64 bound and are refused past it; mentions are addresses, so they take the 256 group-member bound and the surplus is dropped (a 1024 cap would be unreachable: the field-count bound refuses past it first). */
+const MAX_MENTIONS = 256;
+const MAX_POLL_RESULT_VOTES = MAX_POLL_OPTIONS;
 const checkDepth = (depth) => {
     if (depth > MAX_CONTENT_DEPTH) {
         fail('depth-exceeded', `content nesting exceeds the ${MAX_CONTENT_DEPTH}-level safety cap`);
@@ -724,7 +727,13 @@ const parseContextInfo = (bytes, depth = 0) => {
     }
     const fields = readProtoFields(bytes);
     const patch = { present: true };
-    const mentions = fAllBytes(fields, 15).map((entry) => new TextDecoder().decode(entry));
+    // HB-1018 addendum 18: a blank or whitespace-bearing mention
+    // is a ghost address the encoder refuses (optMentions); on
+    // the parse side it is dropped, never committed as a fact.
+    const mentions = fAllBytes(fields, 15)
+        .map((entry) => new TextDecoder().decode(entry))
+        .filter((mention) => mention.length > 0 && !/\s/.test(mention))
+        .slice(0, MAX_MENTIONS);
     if (mentions.length > 0) {
         patch.mentions = mentions;
     }
@@ -2839,10 +2848,24 @@ const parseCore = (fields, depth = 0) => {
     const pollCreationBytes = present(64) ?? present(49) ?? present(60) ?? present(111) ?? present(119);
     if (pollCreationBytes !== undefined) {
         const inner = readProtoFields(pollCreationBytes);
-        const parsed = {
-            name: fString(inner, 2) ?? '',
-            options: fAllBytes(inner, 3).map((optionBytes) => fString(readProtoFields(optionBytes), 1) ?? '')
-        };
+        const optionEntries = fAllBytes(inner, 3);
+        if (optionEntries.length > MAX_POLL_OPTIONS) {
+            fail('invalid-poll-options', `a parsed pollCreation carries at most ${MAX_POLL_OPTIONS} options, got ${optionEntries.length}`, {
+                count: optionEntries.length
+            });
+        }
+        // HB-1018 addendum 18: a blank poll name or option is a
+        // ghost the send path can never build; refuse it at the
+        // parse boundary like the encKey length rule below.
+        const pollName = fString(inner, 2) ?? '';
+        if (pollName.trim().length === 0) {
+            fail('invalid-string', 'a parsed pollCreation.name must be a non-blank string');
+        }
+        const pollOptions = optionEntries.map((optionBytes) => fString(readProtoFields(optionBytes), 1) ?? '');
+        if (pollOptions.some((option) => option.trim().length === 0)) {
+            fail('invalid-poll-options', 'every parsed poll option must be a non-blank string');
+        }
+        const parsed = { name: pollName, options: pollOptions };
         const encKey = fBytes(inner, 1);
         if (encKey !== undefined) {
             // Same parse-boundary length rule as the message secret
@@ -3071,9 +3094,15 @@ const parseCore = (fields, depth = 0) => {
     const pollResult = present(88);
     if (pollResult !== undefined) {
         const inner = readProtoFields(pollResult);
+        const voteEntries = fAllBytes(inner, 2);
+        if (voteEntries.length > MAX_POLL_RESULT_VOTES) {
+            fail('invalid-poll-result', `a parsed pollResult carries at most ${MAX_POLL_RESULT_VOTES} votes, got ${voteEntries.length}`, {
+                count: voteEntries.length
+            });
+        }
         const parsed = {
             name: fString(inner, 1) ?? '',
-            votes: fAllBytes(inner, 2).map((voteBytes) => {
+            votes: voteEntries.map((voteBytes) => {
                 const vote = readProtoFields(voteBytes);
                 return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 };
             })
@@ -3086,6 +3115,11 @@ const parseCore = (fields, depth = 0) => {
     if (rich !== undefined) {
         const inner = readProtoFields(rich);
         const subs = fAllBytes(inner, 2);
+        if (subs.length > MAX_RICH_SUBMESSAGES) {
+            fail('invalid-rich', `a parsed aiRichResponse carries at most ${MAX_RICH_SUBMESSAGES} text sub-messages, got ${subs.length}`, {
+                count: subs.length
+            });
+        }
         const texts = subs.map((sub) => fString(readProtoFields(sub), 3) ?? '');
         const parsed = { text: texts[0] ?? '' };
         if (texts.length > 1) {

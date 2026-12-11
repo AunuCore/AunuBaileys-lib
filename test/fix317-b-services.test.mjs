@@ -273,7 +273,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	// blank collection name + blank blocklist jid: no callback, no emit
 	await fire({
 		tag: 'notification',
-		attrs: { from: 's.whatsapp.net', id: 'n2', type: 'account_sync' },
+		attrs: { from: '@s.whatsapp.net', id: 'n2', type: 'account_sync' },
 		content: [
 			{ tag: 'collection', attrs: { type: 'dirty', name: ' ' } },
 			{ tag: 'blocklist', attrs: {}, content: [{ tag: 'item', attrs: { jid: ' ', action: 'block' } }] }
@@ -281,7 +281,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	})
 	await fire({
 		tag: 'notification',
-		attrs: { from: 's.whatsapp.net', id: 'n2b', type: 'server_sync' },
+		attrs: { from: '@s.whatsapp.net', id: 'n2b', type: 'server_sync' },
 		content: [{ tag: 'collection', attrs: { name: ' ' } }]
 	})
 	assert.deepEqual(dirty, [])
@@ -317,7 +317,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	})
 	await fire({
 		tag: 'notification',
-		attrs: { from: 's.whatsapp.net', id: 'n6', type: 'account_sync' },
+		attrs: { from: '@s.whatsapp.net', id: 'n6', type: 'account_sync' },
 		content: [{ tag: 'collection', attrs: { type: 'dirty', name: 'critical_block' } }]
 	})
 	await fire({

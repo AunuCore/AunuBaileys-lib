@@ -624,9 +624,9 @@ export class RecentMessageStore {
         const chatId = isRecord(message) ? message.chatId : undefined;
         const content = isRecord(message) ? message.content : undefined;
         if (typeof id !== 'string' ||
-            id.length === 0 ||
+            id.trim().length === 0 ||
             typeof chatId !== 'string' ||
-            chatId.length === 0 ||
+            chatId.trim().length === 0 ||
             !isRecord(content)) {
             fail('recent-store-invalid-message', 'RecentMessageStore.remember requires a stored message with id, chatId and content');
         }

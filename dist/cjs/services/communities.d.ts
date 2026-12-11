@@ -88,6 +88,21 @@ export declare class CommunitiesService implements DomainService {
      * refetches the roster.
      */
     private emitCommunityUpdate;
+    /**
+     * HB-865 add. 4: a community is the same @g.us id the group
+     * service caches metadata for (no TTL), but a community
+     * mutator whose response was lost after the server applied
+     * the write threw with no event at all, so the pre-write
+     * cache was served forever — the group mutators already
+     * invalidate on failure (HB-865 add. 1). The invalidation
+     * rides group-participants.update, the event whose listener
+     * drops the cached entry; a bare groups.update would merge
+     * nothing and leave the entry standing. `id` must already be
+     * normalized so the catch path itself cannot throw and mask
+     * the original failure.
+     */
+    private emitCacheInvalidation;
+    private mutate;
     communityMetadata(jid: string): Promise<CommunityMetadata>;
     communityCreate(subject: string, body?: string): Promise<GroupMetadata>;
     communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata>;

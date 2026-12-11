@@ -12,10 +12,13 @@
 // - an empty or wrongly-shaped response is a structured error, never
 //   an empty result dressed up as success.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.GROUP_SERVER_JID = exports.SERVER_JID = void 0;
+exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.GROUP_SERVER_JID = exports.isServerJid = exports.SERVER_JID = void 0;
 const errors_js_1 = require("../kernel/errors.js");
-/** The server JID most iq namespaces are addressed to (wire fact). */
+/** The server JID most iq namespaces are addressed to (wire fact; inbound from decodes as '@s.whatsapp.net' — see isServerJid, HB-1029). */
 exports.SERVER_JID = 's.whatsapp.net';
+/** True for the bare server JID in either spelling ('@s.whatsapp.net' as decoded inbound, 's.whatsapp.net' as some callers/fixtures write it) — HB-1029. */
+const isServerJid = (value) => value === exports.SERVER_JID || value === '@s.whatsapp.net';
+exports.isServerJid = isServerJid;
 /** The group server JID used by group-level iq addressing (wire fact). */
 exports.GROUP_SERVER_JID = '@g.us';
 // ---- guarded node access ---------------------------------------------------

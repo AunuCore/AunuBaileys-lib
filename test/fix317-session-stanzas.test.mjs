@@ -45,7 +45,7 @@ const waitFor = async (predicate, label, timeoutMs = 5000) => {
 
 const replyIq = (node, content = []) => ({
 	tag: 'iq',
-	attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' },
+	attrs: { id: node.attrs.id, type: 'result', from: '@s.whatsapp.net' },
 	content
 })
 

@@ -53,6 +53,19 @@ const PEER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_ENTITY_FILE_BYTES = 1024 * 1024;
 const MAX_APP_STATE_KEY_DATA_BYTES = 4096;
 const MAX_REPORT_ENTRIES = 2_000;
+// HB-975 addendum 10: the adapter-backed signal store caps its
+// collections (sessions 2,000; the other budgets above already match
+// it), every full store key at 1,024 characters, and every stored
+// value at 8 MiB. applyMigration mirrors those caps in its
+// pre-validation so an over-cap hand-built result is refused before
+// the first write instead of after partial writes landed (or, for
+// collection caps, with a summary counting records eviction dropped).
+const MAX_APPLY_SESSIONS = 2_000;
+const MAX_STORE_KEY_LENGTH = 1024;
+const MAX_STORE_VALUE_LENGTH = 8 * 1024 * 1024;
+// Longest adapter namespace (64) plus its ':' separator: a key part
+// that fits beside that fits under every namespace the adapter allows.
+const MAX_STORE_NAMESPACE_PREFIX = 65;
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isByteArray = (value) => Array.isArray(value) &&
     value.every((entry) => typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 255);
@@ -815,7 +828,11 @@ const convertAppStateVersionFile = async (dir, name, collection, result, report)
 };
 /** True when a rendered PN/LID pair has the address shapes the identity map requires (numeric users, PN server first, LID server second). */
 const isValidLidMappingPair = (pnJid, lidJid) => {
-    const numericUser = (jid) => /^[0-9]+$/.test(jid.split('@')[0]?.split(':')[0] ?? '');
+    // HB-975 addendum 10: the identity map bounds user parts to
+    // 1-32 digits; an unbounded digit check let a 33-digit user
+    // through conversion and apply pre-validation, to be refused
+    // by link() only after every other write had landed.
+    const numericUser = (jid) => /^[0-9]{1,32}$/.test(jid.split('@')[0]?.split(':')[0] ?? '');
     return (0, identity_js_1.classifyAddress)(pnJid) === 'user-pn' && (0, identity_js_1.classifyAddress)(lidJid) === 'user-lid' && numericUser(pnJid) && numericUser(lidJid);
 };
 const convertLidMappingFile = async (dir, name, pn, result, report, seen) => {
@@ -1127,13 +1144,24 @@ const applyMigration = async (result, targets) => {
             signature: signature
         };
     }
+    // HB-975 addendum 10: a destination key part must fit the
+    // adapter's full-key cap (namespace + collection prefix + part,
+    // no NUL) under every allowed namespace, or the adapter refuses
+    // it with auth-state/invalid-key after earlier writes landed.
+    const fitsStoreKey = (collectionPrefix, part) => part.length + collectionPrefix.length + MAX_STORE_NAMESPACE_PREFIX <= MAX_STORE_KEY_LENGTH && !part.includes('\0');
     const sessions = [];
     for (const entry of sessionEntries) {
         const address = isRecord(entry) ? entry['address'] : undefined;
         const serialized = isRecord(entry) ? entry['serialized'] : undefined;
         // HB-975 addendum 5: pre-validation matches the store —
         // whitespace-only entries are refused before any write.
-        if (typeof address !== 'string' || address.trim().length === 0 || typeof serialized !== 'string' || serialized.trim().length === 0) {
+        // Addendum 10: the same for the adapter key/value length caps.
+        if (typeof address !== 'string' ||
+            address.trim().length === 0 ||
+            !fitsStoreKey('session:', address) ||
+            typeof serialized !== 'string' ||
+            serialized.trim().length === 0 ||
+            serialized.length > MAX_STORE_VALUE_LENGTH) {
             badResult('applyMigration needs every result.sessions entry to carry a non-empty address and serialized string', 'sessions');
         }
         sessions.push({ address: address, serialized: serialized });
@@ -1144,6 +1172,7 @@ const applyMigration = async (result, targets) => {
         const identityKey = isRecord(entry) ? copyBytes(entry['identityKey']) : undefined;
         if (typeof identifier !== 'string' ||
             identifier.trim().length === 0 ||
+            !fitsStoreKey('peer-identity:', identifier) ||
             !identityKey ||
             identityKey.length !== 33 ||
             identityKey[0] !== 0x05) {
@@ -1155,7 +1184,7 @@ const applyMigration = async (result, targets) => {
     for (const entry of senderKeyEntries) {
         const stateKey = isRecord(entry) ? entry['stateKey'] : undefined;
         const stateRaw = isRecord(entry) ? entry['state'] : undefined;
-        if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !isRecord(stateRaw)) {
+        if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !fitsStoreKey('sender-key:', stateKey) || !isRecord(stateRaw)) {
             badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys');
         }
         const state = stateRaw;
@@ -1204,7 +1233,13 @@ const applyMigration = async (result, targets) => {
         }
         const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw);
         const distributionMessage = distributionMessageRaw === undefined ? undefined : copyBytes(distributionMessageRaw);
-        if ((signingPrivateKeyRaw !== undefined && (!signingPrivateKey || signingPrivateKey.length !== 32)) || (distributionMessageRaw !== undefined && !distributionMessage)) {
+        // HB-975 addendum 10: the state is stored as one encoded
+        // value, so an unbounded distribution message crossed the
+        // adapter value cap (base64 expands it by a third) only
+        // after earlier writes; bound it so the encoding fits.
+        if ((signingPrivateKeyRaw !== undefined && (!signingPrivateKey || signingPrivateKey.length !== 32)) ||
+            (distributionMessageRaw !== undefined &&
+                (!distributionMessage || distributionMessage.length > (MAX_STORE_VALUE_LENGTH / 4) * 3 - 1024))) {
             badResult('applyMigration needs sender-key signingPrivateKey/distributionMessage to be byte arrays when present', 'senderKeys');
         }
         senderKeys.push({
@@ -1224,10 +1259,37 @@ const applyMigration = async (result, targets) => {
     for (const entry of lidMappingEntries) {
         const pnJid = isRecord(entry) ? entry['pnJid'] : undefined;
         const lidJid = isRecord(entry) ? entry['lidJid'] : undefined;
-        if (typeof pnJid !== 'string' || pnJid.trim().length === 0 || typeof lidJid !== 'string' || lidJid.trim().length === 0) {
-            badResult('applyMigration needs every result.lidMappings entry to carry non-empty pnJid and lidJid strings', 'lidMappings');
+        // HB-975 addendum 10: mirror the identity map's link()
+        // shape (PN form first, LID form second, 1-32 digit users)
+        // here — link runs last, so its refusal used to land after
+        // every other write. Validated whether or not a map is
+        // supplied, like the non-empty check it replaces.
+        if (typeof pnJid !== 'string' || typeof lidJid !== 'string' || !isValidLidMappingPair(pnJid, lidJid)) {
+            badResult('applyMigration needs every result.lidMappings entry to carry a valid phone-number/LID address pair', 'lidMappings');
         }
         lidMappings.push({ pnJid: pnJid, lidJid: lidJid });
+    }
+    // HB-975 addendum 10: distinct destination keys past a
+    // collection cap would be evicted by the adapter as later
+    // records land, so the summary would count records the store
+    // no longer holds. Refuse the over-cap result up front;
+    // duplicates collapse first, exactly as the apply loops do.
+    const distinctCount = (values) => new Set(values).size;
+    if (distinctCount(preKeys.map((record) => record.keyId)) > MAX_PRE_KEY_FILES) {
+        badResult('applyMigration needs result.preKeys to hold at most 10000 distinct key ids', 'preKeys');
+    }
+    if (distinctCount(sessions.map((session) => session.address)) > MAX_APPLY_SESSIONS) {
+        badResult('applyMigration needs result.sessions to hold at most 2000 distinct addresses', 'sessions');
+    }
+    if (distinctCount(peerIdentities.map((identity) => identity.identifier)) > MAX_PEER_IDENTITIES) {
+        badResult('applyMigration needs result.peerIdentities to hold at most 10000 distinct identifiers', 'peerIdentities');
+    }
+    if (distinctCount(senderKeys.map((senderKey) => senderKey.stateKey)) > MAX_SENDER_KEY_FILES) {
+        badResult('applyMigration needs result.senderKeys to hold at most 1000 distinct state keys', 'senderKeys');
+    }
+    if (distinctCount(lidMappings.map((mapping) => mapping.pnJid)) > MAX_LID_MAPPINGS ||
+        distinctCount(lidMappings.map((mapping) => mapping.lidJid)) > MAX_LID_MAPPINGS) {
+        badResult('applyMigration needs result.lidMappings to hold at most 10000 distinct addresses per side', 'lidMappings');
     }
     if (nextPreKeyIdRaw !== undefined &&
         (typeof nextPreKeyIdRaw !== 'number' || !Number.isInteger(nextPreKeyIdRaw) || nextPreKeyIdRaw < 1 || nextPreKeyIdRaw > MAX_PRE_KEY_ID)) {

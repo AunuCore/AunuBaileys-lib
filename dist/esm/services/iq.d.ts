@@ -1,8 +1,10 @@
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/node.js';
 import { KernelError } from '../kernel/errors.js';
-/** The server JID most iq namespaces are addressed to (wire fact). */
+/** The server JID most iq namespaces are addressed to (wire fact; inbound from decodes as '@s.whatsapp.net' — see isServerJid, HB-1029). */
 export declare const SERVER_JID = "s.whatsapp.net";
+/** True for the bare server JID in either spelling ('@s.whatsapp.net' as decoded inbound, 's.whatsapp.net' as some callers/fixtures write it) — HB-1029. */
+export declare const isServerJid: (value: unknown) => boolean;
 /** The group server JID used by group-level iq addressing (wire fact). */
 export declare const GROUP_SERVER_JID = "@g.us";
 /** Children of a node, or an empty list when the node carries none. */

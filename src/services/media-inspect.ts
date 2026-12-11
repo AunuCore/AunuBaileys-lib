@@ -111,7 +111,10 @@ type RecordLike = Record<string, unknown>
 const isRecord = (value: unknown): value is RecordLike =>
 	typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array)
 
-const nonEmptyString = (value: unknown): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined)
+// HB-1018 addendum 15: a whitespace-only mimetype names no type
+// and is dropped from the verdict, like the empty string.
+const nonEmptyString = (value: unknown): string | undefined =>
+	typeof value === 'string' && value.trim().length > 0 ? value : undefined
 
 const finiteNumber = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
 
