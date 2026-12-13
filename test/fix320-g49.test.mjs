@@ -281,7 +281,11 @@ test('HB-609 addendum 63: community response containers try candidates until one
 	const c3 = new CommunitiesService(new FakeQueryPort(() => iq([mra([]), mra([pEntry])])), new TypedBus())
 	assert.equal((await c3.communityRequestParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'approve')).length, 1)
 	const c3c = new CommunitiesService(new FakeQueryPort(() => iq([mra([])])), new TypedBus())
-	assert.deepEqual(await c3c.communityRequestParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'approve'), [])
+	// HB-852 add. 3: the unanswered participant earns an explicit
+	// 'missing' outcome instead of an empty result.
+	assert.deepEqual(await c3c.communityRequestParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'approve'), [
+		{ jid: '628111@s.whatsapp.net', status: 'missing' }
+	])
 	const c3n = new CommunitiesService(new FakeQueryPort(() => iq([])), new TypedBus())
 	await assert.rejects(
 		() => c3n.communityRequestParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'approve'),
@@ -295,7 +299,9 @@ test('HB-609 addendum 63: community response containers try candidates until one
 	)
 	assert.equal((await c4.communityParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'add')).length, 1)
 	const c4c = new CommunitiesService(new FakeQueryPort(() => iq([node('add', {}, [])])), new TypedBus())
-	assert.deepEqual(await c4c.communityParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'add'), [])
+	assert.deepEqual(await c4c.communityParticipantsUpdate('888@g.us', ['628111@s.whatsapp.net'], 'add'), [
+		{ jid: '628111@s.whatsapp.net', status: 'missing' }
+	])
 
 	// Accept invite: a jid-less <community> first.
 	const c5 = new CommunitiesService(

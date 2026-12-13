@@ -24,7 +24,7 @@ export interface SoundStickerOptions {
     seconds?: number;
     /** Forward as `ptt` on the nested audio; also selects the 'ptt' upload media type. */
     ptt?: boolean;
-    /** Cap on the audio duration in seconds; an explicit `seconds` above it is rejected before any upload. */
+    /** Cap on the audio duration in seconds; an explicit `seconds` above it, or a probed audio duration above it, is rejected before any upload. */
     maxSeconds?: number;
     /** JIDs to mention via the sticker's contextInfo. */
     mentions?: string[];

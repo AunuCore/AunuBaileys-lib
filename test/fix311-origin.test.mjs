@@ -68,7 +68,18 @@ const attempt = async (url, extraOptions, observed) => {
 	observed.upgrades = []
 	observed.opened = 0
 	observed.firstFramePrefix = null
-	const client = createClient({ url, initialCreds: fixtureCreds(), ...extraOptions })
+	// The handshake resolves the wire version before the first
+	// flight (auto-catch); the default resolver fetches it over
+	// the real network, which made this test's fixed capture
+	// window depend on fetch latency under load. The version
+	// fetch has its own tests — inject an instant answer so
+	// this test judges only the upgrade headers and the flight.
+	const client = createClient({
+		url,
+		initialCreds: fixtureCreds(),
+		fetchLatestVersion: async () => [2, 3000, 1056665813],
+		...extraOptions
+	})
 	try {
 		await Promise.race([client.connect().catch(() => {}), sleep(4000)])
 	} finally {

@@ -145,6 +145,26 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private seedPreKeysMinted;
     /**
+     * HB-976 addendum 1: a signed pre-key minted to REPLACE an
+     * existing one (bootstrap heal, reseed, superseded re-mint,
+     * public mint) has not been published by any bundle yet. The
+     * bundle's explicit-rotation flag never saw those mints, so a
+     * healed store reported `signedPreKeyChanged: false` and the
+     * client's sufficient-count path skipped the upload that
+     * would replace the server's unverifiable bundle. Set by the
+     * replacement mints, cleared when a publication bundle hands
+     * the current signed pre-key out.
+     */
+    private unpublishedSignedPreKeyMint;
+    /**
+     * HB-976 addendum 1: the signed pre-key the last publication
+     * bundle on this instance handed out. A bundle whose current
+     * record differs from it reports the change even when the
+     * mint that produced it happened outside the rotation path
+     * (or a rotated bundle failed after minting).
+     */
+    private lastBundleSignedPreKey;
+    /**
      * The one-time pre-key id the last FLAGGED one-key bundle
      * handed out PER RECOVERING PEER (HB-980, addendum 1): while
      * that key is still stored it has not been consumed, so the
@@ -589,6 +609,15 @@ export declare class EngineSignalProvider implements SignalProvider {
      * departures against the same baseline.
      */
     saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
+    /**
+     * HB-1046 addendum 2: refresh the durable holder slot's
+     * recency on a provider cache hit. A store without the slot
+     * is skipped; a slot that answers undefined (its own eviction
+     * already dropped the snapshot) is re-saved from the cache so
+     * the baseline survives a restart. Failures are swallowed —
+     * the cache remains this instance's answer either way.
+     */
+    private touchDurableGroupHolders;
     /** Mark a group's holder snapshot hydrated, keeping the memo bounded (the HB-695 addendum 6 discipline). */
     private markGroupHoldersHydrated;
     /** Cache a holder snapshot, evicting the oldest groups past the sender-key state budget from cache and memo together. */

@@ -270,7 +270,9 @@ test('HB-1004 add. 137: preview/ad/voice/photo/music field getters are structure
 	const img = { mediaKey: new Uint8Array(32).fill(1), directPath: '/mms/image/x' }
 	getter(img, 'url')
 	const verdict = inspectMediaDownload({ imageMessage: img })
-	assert.equal(verdict.status, 'unavailable')
+	// HB-1004 add. 182 (3.0.21): per-field guards keep the ready
+	// verdict a valid directPath earns when the url read throws.
+	assert.equal(verdict.status, 'ready')
 })
 
 // ---- 138: auth-state backend ctor method getters ----

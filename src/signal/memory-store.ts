@@ -37,6 +37,11 @@ const MAX_RETIRED_SENDER_KEY_IDS = 64
 // the messaging layer's distribution-record member bound — a
 // snapshot past it is a record the provider would refuse.
 const MAX_GROUP_HOLDERS = 1_024
+// HB-1044 addendum 3: one holder-id domain in both stores. The
+// provider refuses a holder past 256 characters and the adapter
+// mirrored it, while this store's generic entry-key cap (1024)
+// accepted holders the provider then refused on every load.
+const MAX_GROUP_HOLDER_ID_LENGTH = 256
 // HB-625 addendum 11: per-entry size caps mirroring the auth-state
 // adapter (key <= 1024 chars, value <= 8 MiB). The collections were
 // count-capped, but one oversized entry could overwrite a healthy
@@ -458,6 +463,15 @@ export class InMemorySignalStore implements SignalStore {
 	private readonly senderKeyStates = new Map<string, SenderKeyState>()
 	private readonly retiredSenderKeyIds = new Map<string, number[]>()
 	private readonly groupSenderKeyHolders = new Map<string, GroupSenderKeyHolders>()
+	// HB-625 addendum 21: fingerprint of the identity each signed
+	// pre-key verified against at save, mirroring the adapter's
+	// stamp. A load under a different identity returns the
+	// superseded record for the provider's re-mint sweep; a load
+	// under the stamped identity — or with no stamp, like a
+	// record saved before any identity existed — must verify or
+	// be refused. Bounded by the signed-pre-key collection: a
+	// stamp is pruned with its record.
+	private readonly signedPreKeyIdentityStamps = new Map<number, string>()
 
 	constructor(options: InMemorySignalStoreOptions = {}) {
 		// HB-774: the default parameter only covers `undefined`; a
@@ -669,11 +683,34 @@ export class InMemorySignalStore implements SignalStore {
 		return [...this.preKeys.keys()]
 	}
 
+	// HB-625 addendum 21: the load-side signature mirror, the
+	// adapter's assertStoredSignedPreKey in this store's
+	// vocabulary. Without it a garbage-signature record saved
+	// before any identity existed loaded verbatim after the
+	// identity landed, and only the provider's per-use guard
+	// refused it — the two stores answered the same load
+	// differently.
+	private assertStoredSignedPreKeySignature(record: SignedPreKeyRecord): SignedPreKeyRecord {
+		if (this.identity === undefined) {
+			return record
+		}
+
+		const stamped = this.signedPreKeyIdentityStamps.get(record.keyId)
+		if (stamped !== undefined && stamped !== valueFingerprint(this.identity.publicKey)) {
+			return record
+		}
+
+		assertSignedPreKeySignatureConsistent(record.keyPair.publicKey, record.signature, this.identity.publicKey, (reason) => {
+			throw new SignalError('corrupt-signed-pre-key', `a stored signed pre-key record is inconsistent: ${reason}`)
+		})
+		return record
+	}
+
 	async loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined> {
 		if (keyId !== undefined) {
 			// HB-1015 addendum 14: mirror the save domain.
 			const record = this.signedPreKeys.get(reqId(keyId, 'signed pre-key id', 1, 0x7fffffff))
-			return record ? copySignedPreKey(record) : undefined
+			return record ? this.assertStoredSignedPreKeySignature(copySignedPreKey(record)) : undefined
 		}
 		// "Current" is the record with the highest keyId, per the
 		// SignalStore contract (HB-620/HB-624): ids are minted
@@ -684,7 +721,7 @@ export class InMemorySignalStore implements SignalStore {
 		for (const record of this.signedPreKeys.values()) {
 			if (newest === undefined || record.keyId > newest.keyId) newest = record
 		}
-		return newest ? copySignedPreKey(newest) : undefined
+		return newest ? this.assertStoredSignedPreKeySignature(copySignedPreKey(newest)) : undefined
 	}
 
 	async saveSignedPreKey(record: SignedPreKeyRecord): Promise<void> {
@@ -694,12 +731,22 @@ export class InMemorySignalStore implements SignalStore {
 		assertSignedPreKeySignatureConsistent(copied.keyPair.publicKey, copied.signature, this.identity?.publicKey, (reason) => {
 			throw new SignalError('invalid-record', `a signed pre-key record is inconsistent: ${reason}`)
 		})
-		this.noteEvictions(
-			'signedPreKey',
-			copied.keyId,
-			copied,
-			setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied)
-		)
+		// HB-625 addendum 21: stamp the identity this record
+		// verified against (or clear the stamp when none is
+		// stored), so the load mirror can tell a superseded
+		// record from a corrupt one.
+		if (this.identity === undefined) {
+			this.signedPreKeyIdentityStamps.delete(copied.keyId)
+		} else {
+			this.signedPreKeyIdentityStamps.set(copied.keyId, valueFingerprint(this.identity.publicKey))
+		}
+
+		const evicted = setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied)
+		for (const { key } of evicted) {
+			this.signedPreKeyIdentityStamps.delete(key)
+		}
+
+		this.noteEvictions('signedPreKey', copied.keyId, copied, evicted)
 	}
 
 	/** HB-864: enumerate the stored signed pre-key ids instead of probing. */
@@ -860,6 +907,11 @@ export class InMemorySignalStore implements SignalStore {
 		)
 	}
 
+	/** HB-975 addendum 60: enumerate the stored sender-key state keys for a migration emptiness proof. */
+	async senderKeyStateKeys(): Promise<string[]> {
+		return [...this.senderKeyStates.keys()]
+	}
+
 	async loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined> {
 		// HB-1015 addendum 14: mirror the save-boundary key guard.
 		const state = this.senderKeyStates.get(reqEntryKey(stateKey, 'a sender-key state key'))
@@ -954,10 +1006,18 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined> {
-		const holders = this.groupSenderKeyHolders.get(reqEntryKey(groupId, 'a group sender-key holders key'))
+		const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key')
+		const holders = this.groupSenderKeyHolders.get(validGroupId)
 		if (!holders) {
 			return undefined
 		}
+		// HB-1046 addendum 2: holders are saved once and only read
+		// afterwards (one read per group send), so write-order
+		// eviction dropped the most active groups first and their
+		// departure-detection baseline with them. Refresh recency
+		// on every hit, exactly like loadPeerIdentity.
+		this.groupSenderKeyHolders.delete(validGroupId)
+		this.groupSenderKeyHolders.set(validGroupId, holders)
 		return {
 			keyId: holders.keyId,
 			holders: [...holders.holders],
@@ -992,7 +1052,23 @@ export class InMemorySignalStore implements SignalStore {
 					if (examined > MAX_GROUP_HOLDERS * 64) {
 						throw new SignalError('invalid-record', `${what} hold at most ${MAX_GROUP_HOLDERS} entries`)
 					}
-					const holder = reqEntryKey(entry, 'a group sender-key holder')
+					// HB-1044 addendum 3: the holder domain is the
+					// provider's 256-character cap, not the generic
+					// entry-key cap — the same verdict the adapter
+					// gives for the same holder.
+					if (
+						typeof entry !== 'string' ||
+						entry.length > MAX_GROUP_HOLDER_ID_LENGTH ||
+						entry.trim().length === 0 ||
+						ENTRY_KEY_FORBIDDEN.test(entry)
+					) {
+						throw new SignalError(
+							'invalid-record',
+							`a group sender-key holder must be a non-empty string of at most ${MAX_GROUP_HOLDER_ID_LENGTH} characters`
+						)
+					}
+
+					const holder = entry
 					if (seen.has(holder)) {
 						continue
 					}

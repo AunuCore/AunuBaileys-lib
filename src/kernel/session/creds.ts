@@ -167,6 +167,16 @@ const MAX_EPOCH_MS = 4_102_444_800_000
 const isEpochMs = (value: unknown): value is number =>
 	typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS
 
+// HB-974 addendum 30: the account-sync mark is an epoch-SECONDS
+// field echoed back to the server in the dirty clean — it takes
+// the same year-2100 ceiling in seconds. Without it a mark of
+// 2^53-1 normalized, snapshotted and round-tripped, then rode
+// the clean verbatim.
+export const MAX_EPOCH_SECONDS = 4_102_444_800
+
+const isEpochSeconds = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_SECONDS
+
 /**
  * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing
  * attempt count, shared by the machine's budget cap and
@@ -188,6 +198,17 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 	// verdict. Render it defensively once.
 	const safeLabel = typeof label === 'string' ? label : safeStringify(label)
 	label = safeLabel
+	// HB-1004 addendum 183: expectedLength rides into Math.ceil
+	// and the same templates — a Symbol length from a JS host
+	// threw a raw TypeError instead of the structured verdict.
+	// A key-material length is a positive safe integer; anything
+	// else is refused before either use.
+	if (!Number.isSafeInteger(expectedLength) || expectedLength <= 0) {
+		throw new SessionError('bad-key-material', `${label} has an invalid expected length — key material lengths are positive integers`, {
+			label,
+			expected: safeStringify(expectedLength)
+		})
+	}
 	let bytes: Buffer
 	if (typeof input === 'string') {
 		// HB-982 addendum 15: judge the encoded length before the
@@ -435,8 +456,8 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	}
 
 	if (lastAccountSyncTimestampRaw !== undefined) {
-		if (!Number.isSafeInteger(lastAccountSyncTimestampRaw) || lastAccountSyncTimestampRaw < 0) {
-			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be a non-negative safe integer')
+		if (!isEpochSeconds(lastAccountSyncTimestampRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be an epoch-second safe integer within the year-2100 ceiling')
 		}
 
 		creds.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
@@ -628,8 +649,8 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	}
 
 	if (lastAccountSyncTimestampRaw !== undefined) {
-		if (!Number.isSafeInteger(lastAccountSyncTimestampRaw) || lastAccountSyncTimestampRaw < 0) {
-			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be a non-negative safe integer')
+		if (!isEpochSeconds(lastAccountSyncTimestampRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be an epoch-second safe integer within the year-2100 ceiling')
 		}
 
 		copy.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
@@ -693,6 +714,27 @@ export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean
 			return false
 		}
 
+		// HB-924 addendum 3: pin every compared field exactly
+		// once — a.me was read three times (undefined check,
+		// id, name), so a getter flipping between reads forged
+		// equality for credentials whose me never matched in
+		// one reading, and the HB-924 repair gate was skipped.
+		// The ephemeral pair had the same multi-read shape.
+		const aMe = a.me
+		const bMe = b.me
+		const aEphemeral = a.pairingEphemeralKeyPair
+		const bEphemeral = b.pairingEphemeralKeyPair
+		const aIdentityKey = a.identityKey
+		const bIdentityKey = b.identityKey
+		const aNoiseKey = a.noiseKey
+		const bNoiseKey = b.noiseKey
+		const aAdvSecretKey = a.advSecretKey
+		const bAdvSecretKey = b.advSecretKey
+		const aAccountDetails = a.accountDetails
+		const bAccountDetails = b.accountDetails
+		const aPairingCodeRef = a.pairingCodeRef
+		const bPairingCodeRef = b.pairingCodeRef
+
 		if (
 			a.registrationId !== b.registrationId ||
 			a.pairingCode !== b.pairingCode ||
@@ -703,23 +745,21 @@ export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean
 			return false
 		}
 
-		if ((a.me === undefined) !== (b.me === undefined) || a.me?.id !== b.me?.id || a.me?.name !== b.me?.name) {
+		if ((aMe === undefined) !== (bMe === undefined) || aMe?.id !== bMe?.id || aMe?.name !== bMe?.name) {
 			return false
 		}
 
-		if (!sameKeyPair(a.identityKey, b.identityKey) || !sameKeyPair(a.noiseKey, b.noiseKey)) {
+		if (!sameKeyPair(aIdentityKey, bIdentityKey) || !sameKeyPair(aNoiseKey, bNoiseKey)) {
 			return false
 		}
 
 		const ephemeralEqual =
-			a.pairingEphemeralKeyPair === undefined || b.pairingEphemeralKeyPair === undefined
-				? a.pairingEphemeralKeyPair === b.pairingEphemeralKeyPair
-				: sameKeyPair(a.pairingEphemeralKeyPair, b.pairingEphemeralKeyPair)
+			aEphemeral === undefined || bEphemeral === undefined ? aEphemeral === bEphemeral : sameKeyPair(aEphemeral, bEphemeral)
 		return (
 			ephemeralEqual &&
-			sameByteField(a.advSecretKey, b.advSecretKey) &&
-			sameByteField(a.accountDetails, b.accountDetails) &&
-			sameByteField(a.pairingCodeRef, b.pairingCodeRef)
+			sameByteField(aAdvSecretKey, bAdvSecretKey) &&
+			sameByteField(aAccountDetails, bAccountDetails) &&
+			sameByteField(aPairingCodeRef, bPairingCodeRef)
 		)
 	} catch {
 		return false

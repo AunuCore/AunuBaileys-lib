@@ -65,6 +65,12 @@ penyedia sinyal yang memakai `signalStore` yang sama. Karena info
 `me` ikut berpindah, klien yang terhubung akan langsung mencapai
 keadaan `registered` — **tanpa pairing ulang**.
 
+**Prasyarat store tujuan kosong:** `applyMigration` menolak
+(`migration/bad-targets`) bila `credsStore` atau `signalStore`
+tujuan sudah memuat record apa pun — migrasi tidak pernah
+menggabung diam-diam ke store akun lama. Siapkan store v3 baru
+yang kosong untuk setiap migrasi.
+
 Yang dilakukan `applyMigration`:
 
 | Isi hasil konversi | Tujuan |

@@ -16,6 +16,7 @@
 // 'runtime/newsletter-vote-no-transport'. The wire surface stays
 // DEFERRED until its facts are recorded.
 import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { adoptThenable } from '../kernel/thenable.js';
 const fail = (code, message, context) => {
@@ -59,6 +60,33 @@ const reqNonBlankId = (value, message) => {
     return value;
 };
 /**
+ * HB-849 addendum 14: the vote target checked only its domain, so
+ * '00123@newsletter' and 'abc@newsletter' reached the port and the
+ * receipt as ghost channels. The target canonicalises like every
+ * other channel boundary: a bare digit id keys as its channel
+ * address, leading zeros and a device suffix drop, and a value
+ * naming no canonical channel (non-digit userpart, more than 32
+ * digits, another domain) is refused.
+ */
+const canonicalNewsletterJid = (value) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 256 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+        return fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: safeStringify(value) });
+    }
+    if (/^\d+$/.test(value)) {
+        const user = value.replace(/^0+(?=\d)/, '');
+        if (!/^(?:0|[1-9][0-9]{0,31})$/.test(user)) {
+            return fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: safeStringify(value) });
+        }
+        return `${user}@newsletter`;
+    }
+    const parsed = classifyAddress(value) === 'newsletter' ? parseJid(value) : undefined;
+    const user = parsed !== undefined && /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : '';
+    if (!/^(?:0|[1-9][0-9]{0,31})$/.test(user)) {
+        return fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: safeStringify(value) });
+    }
+    return `${user}@newsletter`;
+};
+/**
  * Newsletter poll voter with an injectable send port. One instance,
  * no module-level state. Without a port, votes refuse structurally —
  * the wire shape is not recorded in this tree.
@@ -85,9 +113,7 @@ export class NewsletterVotePoll {
     }
     /** Validate and cast one vote on a newsletter poll message. */
     async vote(jid, input) {
-        if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
-            fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: safeStringify(jid) });
-        }
+        const channelJid = canonicalNewsletterJid(jid);
         if (!input || typeof input !== 'object' || Array.isArray(input)) {
             fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object');
         }
@@ -188,7 +214,7 @@ export class NewsletterVotePoll {
             fail('newsletter-vote-clock-failed', 'the newsletter vote clock answered outside the epoch-millisecond domain');
         }
         const vote = {
-            jid,
+            jid: channelJid,
             options: [...uniqueOptions]
         };
         if (typeof serverId === 'string') {
@@ -215,13 +241,13 @@ export class NewsletterVotePoll {
         // not a cast one; `true` and a void answer keep the old receipt.
         const acknowledged = raw !== undefined ? hostRead(() => raw.acknowledged, 'newsletter-vote-invalid-response') : undefined;
         if (acknowledged === false) {
-            return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid });
+            return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid: channelJid });
         }
         // HB-1004 addendum 37: the receipt is built from the
         // validated snapshot, never from the vote object handed to
         // the port — a port mutating its argument used to falsify
         // the receipt's options and identity after the await.
-        const receipt = { jid, options: [...uniqueOptions], sentAt };
+        const receipt = { jid: channelJid, options: [...uniqueOptions], sentAt };
         if (typeof serverId === 'string') {
             receipt.serverId = serverId;
         }

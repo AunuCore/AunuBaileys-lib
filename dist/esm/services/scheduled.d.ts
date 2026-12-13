@@ -131,7 +131,7 @@ export declare const buildUnscheduleProtocolMessage: (input: {
  * as 'scheduled/invalid-nack' instead of being dressed up as a NACK.
  */
 export declare const scheduledErrorFromNack: (node: unknown) => KernelError;
-/** True when an error is the structured form of the recorded 419 NACK. */
+/** True when an error is the structured form of the recorded 419 NACK. An unreadable code answers false (HB-1004 addendum 186). */
 export declare const isScheduledNack419: (err: unknown) => boolean;
 export interface ScheduledEntry {
     id: string;

@@ -12,7 +12,8 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { IqClient, SERVER_JID, childOf, childText, childrenNamed, sanitizeInt, sanitizeLimit } from './iq.js'
+import { IqClient, SERVER_JID, childOf, childText, childrenNamed, iterateChildren, sanitizeInt, sanitizeLimit } from './iq.js'
+import { MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
 
 export interface CatalogProduct {
 	id: string
@@ -56,6 +57,36 @@ const MAX_PRODUCTS_PER_DELETE = 256
 const MAX_CATALOG_PAGES = 32
 const DEFAULT_CATALOG_PAGES = 8
 
+/** HB-982 addendum 104: most image urls one product carries, either direction (invariant A). */
+export const MAX_PRODUCT_IMAGE_URLS = 32
+
+/** HB-982 addendum 104: media children one product parse examines (the sibling examined-budget shape). */
+const MAX_PRODUCT_MEDIA_EXAMINED = 8192
+
+const IMAGE_URL_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+/**
+ * HB-982 addendum 104: a product image url is a locator the host
+ * fetches, so it takes the locator discipline at the media cap: a
+ * parseable http(s) url with a host, no whitespace or control
+ * bytes, at most MAX_MEDIA_LOCATOR_LENGTH chars. An empty or
+ * garbage entry names no image. (The media host allowlist does
+ * not apply — catalog images live on catalog hosts, not media
+ * hosts.)
+ */
+const isUsableProductImageUrl = (value: unknown): value is string => {
+	if (typeof value !== 'string' || value.length === 0 || value.length > MAX_MEDIA_LOCATOR_LENGTH || IMAGE_URL_FORBIDDEN.test(value)) {
+		return false
+	}
+
+	try {
+		const parsed = new URL(value)
+		return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.length > 0
+	} catch {
+		return false
+	}
+}
+
 const textEncoder = new TextEncoder()
 const textNode = (tag: string, value: string): BinaryNode => {
 	return { tag, attrs: {}, content: textEncoder.encode(value) }
@@ -70,10 +101,33 @@ const parseProductNode = (node: BinaryNode): CatalogProduct => {
 	const mediaNode = childOf(node, 'media')
 	const imageUrls: string[] = []
 	if (mediaNode) {
-		for (const image of childrenNamed(mediaNode, 'image')) {
+		// HB-982 addendum 104: the parse surfaced every url
+		// whole — 3.000 urls, empty entries and 100k
+		// locators included. The scan runs under an
+		// examined budget, the cap counts usable
+		// deduplicated urls, and an unusable entry is
+		// skipped like an absent one.
+		const seenImageUrls = new Set<string>()
+		let mediaExamined = 0
+		for (const { tag: imageTag, node: image } of iterateChildren(mediaNode)) {
+			mediaExamined += 1
+			if (mediaExamined > MAX_PRODUCT_MEDIA_EXAMINED) {
+				break
+			}
+
+			if (imageTag !== 'image') {
+				continue
+			}
+
 			const url = childText(image, 'url')
-			if (url) {
-				imageUrls.push(url)
+			if (!isUsableProductImageUrl(url) || seenImageUrls.has(url)) {
+				continue
+			}
+
+			seenImageUrls.add(url)
+			imageUrls.push(url)
+			if (imageUrls.length >= MAX_PRODUCT_IMAGE_URLS) {
+				break
 			}
 		}
 	}
@@ -148,6 +202,36 @@ const toProductNode = (productId: string | undefined, input: ProductInput): Bina
 	const price = input.price
 	const isHidden = input.isHidden
 	const imageUrlsRaw = input.imageUrls
+	// HB-982 addendum 104: the imageUrls snapshot walks under an
+	// examined budget with its reads guarded — a lying length
+	// claim or a throwing element getter used to ride the spread
+	// whole or escape raw. Validation and dedupe run during the
+	// walk below; the snapshot only pins the elements.
+	let imageUrlsSnapshot: unknown[] | undefined
+	if (imageUrlsRaw !== undefined && Array.isArray(imageUrlsRaw)) {
+		imageUrlsSnapshot = []
+		let examinedImageUrls = 0
+		try {
+			for (const entry of imageUrlsRaw as unknown[]) {
+				examinedImageUrls += 1
+				if (examinedImageUrls > MAX_PRODUCT_IMAGE_URLS * 64) {
+					throw new KernelError('service/invalid-request', `product imageUrls accepts at most ${MAX_PRODUCT_IMAGE_URLS} urls`, {
+						count: examinedImageUrls,
+						max: MAX_PRODUCT_IMAGE_URLS
+					})
+				}
+
+				imageUrlsSnapshot.push(entry)
+			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('service/invalid-request', 'product imageUrls could not be read (an accessor threw)', {})
+		}
+	}
+
 	const product: ProductInput = {
 		...(name !== undefined ? { name } : {}),
 		...(description !== undefined ? { description } : {}),
@@ -156,9 +240,7 @@ const toProductNode = (productId: string | undefined, input: ProductInput): Bina
 		...(currency !== undefined ? { currency } : {}),
 		...(price !== undefined ? { price } : {}),
 		...(isHidden !== undefined ? { isHidden } : {}),
-		...(imageUrlsRaw !== undefined
-			? { imageUrls: Array.isArray(imageUrlsRaw) ? [...imageUrlsRaw] : imageUrlsRaw }
-			: {})
+		...(imageUrlsRaw !== undefined ? { imageUrls: (imageUrlsSnapshot ?? imageUrlsRaw) as string[] } : {})
 	}
 	// HB-908: textNode and String() stringify almost anything (42 ->
 	// "42", {} -> "[object Object]"), so a wrong-typed product field
@@ -222,19 +304,44 @@ const toProductNode = (productId: string | undefined, input: ProductInput): Bina
 
 	// HB-908: a non-string element (42, {}) used to be stringified
 	// into a <url> node verbatim; each element must be a string.
+	// HB-982 addendum 104: a string alone is not a locator — an
+	// empty entry, 'not a url' and a 100k url departed verbatim,
+	// and 5.000 urls departed with no count cap. Each entry must
+	// be a usable locator (isUsableProductImageUrl); the cap
+	// counts unique urls, first copy wins.
+	const uniqueImageUrls: string[] = []
 	if (product.imageUrls !== undefined) {
+		const seenImageUrls = new Set<string>()
 		for (const url of product.imageUrls) {
 			if (typeof url !== 'string') {
 				throw new KernelError('service/invalid-request', 'product imageUrls must contain only strings', {})
 			}
+
+			if (!isUsableProductImageUrl(url)) {
+				throw new KernelError('service/invalid-request', 'product imageUrls must contain only usable http(s) image urls within the locator length cap', {})
+			}
+
+			if (seenImageUrls.has(url)) {
+				continue
+			}
+
+			if (uniqueImageUrls.length >= MAX_PRODUCT_IMAGE_URLS) {
+				throw new KernelError('service/invalid-request', `product imageUrls accepts at most ${MAX_PRODUCT_IMAGE_URLS} urls`, {
+					count: uniqueImageUrls.length + 1,
+					max: MAX_PRODUCT_IMAGE_URLS
+				})
+			}
+
+			seenImageUrls.add(url)
+			uniqueImageUrls.push(url)
 		}
 	}
 
-	if (product.imageUrls && product.imageUrls.length > 0) {
+	if (uniqueImageUrls.length > 0) {
 		content.push({
 			tag: 'media',
 			attrs: {},
-			content: product.imageUrls.map((url) => ({ tag: 'image', attrs: {}, content: [textNode('url', url)] }))
+			content: uniqueImageUrls.map((url) => ({ tag: 'image', attrs: {}, content: [textNode('url', url)] }))
 		})
 	}
 

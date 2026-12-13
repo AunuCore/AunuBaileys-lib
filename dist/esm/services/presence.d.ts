@@ -9,6 +9,14 @@ export declare class PresenceService implements DomainService {
     readonly name = "presence";
     private presenceUnsubscribe;
     private chatstateUnsubscribe;
+    /**
+     * HB-1004 addendum 187: the bus emit slot, snapshotted and
+     * bound at construction. emitPresence read `this.bus?.emit`
+     * live on every call — a bus whose emit getter turned
+     * hostile after construction threw raw AFTER the stanza
+     * had already departed.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;

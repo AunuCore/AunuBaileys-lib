@@ -32,6 +32,7 @@ import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
@@ -114,11 +115,28 @@ const reqNewsletterJid = (value: unknown): string => {
 	// takes the canonical digit shape the channel fields
 	// elsewhere enforce, within the identifier length cap.
 	const user = jid.slice(0, jid.lastIndexOf('@'))
-	if (classifyAddress(jid) !== 'newsletter' || jid.length > 256 || !/^(?:0|[1-9]\d*)$/.test(user)) {
+	// HB-849 addendum 14: the canonical shape also caps the
+	// userpart at 32 digits, like every other channel binding.
+	if (classifyAddress(jid) !== 'newsletter' || jid.length > 256 || !/^(?:0|[1-9][0-9]{0,31})$/.test(user)) {
 		fail('invalid-jid', `a newsletter status target must be a newsletter address with a canonical digit user part, got "${jid}"`, { jid })
 	}
 
 	return jid
+}
+
+/**
+ * The canonical channel address a wire sender names, or undefined:
+ * a newsletter address whose userpart is canonical decimal (no
+ * leading zeros, at most 32 digits), device-stripped — the
+ * notification sender binding (HB-849 addendum 14).
+ */
+const canonicalChannelAddressOf = (value: string): string | undefined => {
+	if (classifyAddress(value) !== 'newsletter') {
+		return undefined
+	}
+
+	const parsed = parseJid(value)
+	return parsed !== undefined && /^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user) ? `${parsed.user}@newsletter` : undefined
 }
 
 // ---- node builders -------------------------------------------------------------
@@ -276,8 +294,13 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 	const attrsRaw = hostRead(() => statusNode.attrs, 'invalid-status-node')
 	const attrs = isRecord(attrsRaw) ? attrsRaw : {}
 	const fromRaw = hostRead(() => attrs['from'], 'invalid-status-node')
-	const channelJid = typeof fromRaw === 'string' ? (fromRaw as string) : undefined
-	if (channelJid === undefined || classifyAddress(channelJid) !== 'newsletter') {
+	// HB-849 addendum 14: the sender binds to its canonical
+	// channel address, like the notification side — a ghost
+	// spelling ('abc@newsletter', a leading-zero id) decoded
+	// as a status from a channel that does not exist. A
+	// device suffix drops into the canonical form.
+	const channelJid = typeof fromRaw === 'string' ? canonicalChannelAddressOf(fromRaw) : undefined
+	if (channelJid === undefined) {
 		return fail('invalid-status-node', 'a channel status stanza must be addressed from a newsletter channel', {})
 	}
 
@@ -333,6 +356,9 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 // <status> stanza that is NOT a channel status is answered with a
 // stanza ack (the tree's recorded ack shape, with the stanza's own
 // class) so it is neither swallowed nor redelivered forever.
+// HB-1051: a decoded channel status is acked too, after its emit —
+// an unacked status is redelivered by the server, and a bounded
+// dedupe on (channelJid, id) keeps each redelivery to one event.
 
 /** Events of the channel-status receiver, declared on its own bus map. */
 export type ChannelStatusEventMap = {
@@ -388,19 +414,26 @@ export const buildChannelStatusAckNode = (node: unknown): BinaryNode | undefined
 	return { tag: 'ack', attrs }
 }
 
+/** HB-1051: channel statuses remembered for redelivery dedupe (invariant A: every collection is bounded). */
+const MAX_CHANNEL_STATUS_DEDUPE = 1024
+
 /**
  * Receive-side wiring for channel statuses (D-1704-C): subscribes to
  * top-level <status> stanzas on the session port, decodes channel
  * statuses through parseChannelStatusNode and emits them as
- * 'newsletter.channel-status', and acks every <status> stanza that is
- * not a decodable channel status. Owns exactly one port subscription;
- * dispose() releases it. Peer data never breaks the receive loop: a
- * malformed stanza degrades to the ack path, and a failed ack send is
- * a missed redelivery guard, never a crash.
+ * 'newsletter.channel-status', and acks every <status> stanza — a
+ * decoded channel status after its emit, anything else on the ack
+ * path (HB-1051). A bounded dedupe on (channelJid, id) keeps a
+ * redelivered status to one event; the redelivery is still acked.
+ * Owns exactly one port subscription; dispose() releases it and
+ * clears the dedupe window. Peer data never breaks the receive
+ * loop: a malformed stanza degrades to the ack path, and a failed
+ * ack send is a missed redelivery guard, never a crash.
  */
 export class ChannelStatusReceiver implements DomainService {
 	readonly name = 'newsletter-status'
 	private unsubscribe: (() => void) | undefined
+	private readonly seenStatuses = new Map<string, true>()
 	// HB-899 addendum 7: registration is its own flag — the
 	// port's return value used to double as the idempotence
 	// guard, so a port answering undefined (or a truthy
@@ -456,6 +489,7 @@ export class ChannelStatusReceiver implements DomainService {
 		const unsubscribe = this.unsubscribe
 		this.unsubscribe = undefined
 		this.subscribed = false
+		this.seenStatuses.clear()
 		if (unsubscribe !== undefined) {
 			try {
 				unsubscribe()
@@ -474,8 +508,25 @@ export class ChannelStatusReceiver implements DomainService {
 		}
 
 		if (received !== undefined) {
-			this.bus?.emit('newsletter.channel-status', { status: received })
-			return
+			// HB-1051: a decoded status used to emit and
+			// return unacked, so the server redelivered it
+			// and every redelivery emitted again. The status
+			// is acked after its emit; a redelivery of an
+			// already-emitted (channelJid, id) is acked
+			// without a second emit. The dedupe mark lands
+			// only after the emit succeeds — an emit that
+			// throws leaves the stanza unacked and unmarked,
+			// so its redelivery retries the emit instead of
+			// being swallowed.
+			const dedupeKey = JSON.stringify([received.channelJid, received.id])
+			if (!this.seenStatuses.has(dedupeKey)) {
+				this.bus?.emit('newsletter.channel-status', { status: received })
+				this.seenStatuses.set(dedupeKey, true)
+				while (this.seenStatuses.size > MAX_CHANNEL_STATUS_DEDUPE) {
+					const oldest = this.seenStatuses.keys().next().value as string
+					this.seenStatuses.delete(oldest)
+				}
+			}
 		}
 
 		const ack = buildChannelStatusAckNode(node)

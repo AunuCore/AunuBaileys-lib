@@ -321,7 +321,7 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 	assert.equal(receipt.attrs.id, 'FAIL-6')
 	assert.ok(Array.isArray(receipt.content), 'the re-armed receipt carries session material, not a bare receipt')
 	const retryChild = receipt.content.find((c) => c.tag === 'retry')
-	assert.equal(retryChild.attrs.count, '6', 'the retry count is the failure count that triggered this attempt')
+	assert.equal(retryChild.attrs.count, '1', 'the retry count is the per-message stamp (HB-609 addendum 69), not the failure count')
 
 	// The peer consumes the bundle and resends as pkmsg; it commits.
 	const bundle = bundleFromReceiptContent(receipt.content)

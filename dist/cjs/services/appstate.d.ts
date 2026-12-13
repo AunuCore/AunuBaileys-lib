@@ -64,6 +64,8 @@ export declare class AppStatePatcher implements DomainService {
     private readonly states;
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     private readonly applyQueue;
+    /** HB-982 addendum 99: unsettled patches per collection (running plus queued); entries drop as their patches settle, and dispose() clears the map with the queue. */
+    private readonly applyQueueDepth;
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     private generation;
     constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined);

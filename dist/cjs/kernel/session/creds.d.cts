@@ -46,6 +46,7 @@ export interface Credentials {
     /** HB-1035 addendum 6: see RawCredentials. */
     lastPropHash?: string;
 }
+export declare const MAX_EPOCH_SECONDS = 4102444800;
 /**
  * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing
  * attempt count, shared by the machine's budget cap and

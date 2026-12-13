@@ -861,6 +861,27 @@ const parseParticipantOutcomes = (
 }
 
 /**
+ * HB-852 addendum 3: a requested participant the response never
+ * named — or named only with a malformed status, which earns no
+ * outcome in the parser above — used to vanish from the result
+ * while the call resolved as a partial success (mirrors groups).
+ * Every requested participant earns an explicit outcome; an
+ * unanswered one is 'missing', never a fabricated '200'. The fill
+ * runs after candidate selection, so an empty first container
+ * still yields to a fuller one behind it.
+ */
+const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantList: string[]): ParticipantOutcome[] => {
+	const answeredJids = new Set(outcomes.map((entry) => entry.jid))
+	for (const participant of participantList) {
+		if (!answeredJids.has(participant)) {
+			outcomes.push({ jid: participant, status: 'missing' })
+		}
+	}
+
+	return outcomes
+}
+
+/**
  * Read the approval-request records under one named
  * response node. The request entries are plain attribute
  * records on the wire; copy only string attributes into a
@@ -1511,6 +1532,8 @@ export class CommunitiesService implements DomainService {
 			if (!sawActionNode) {
 				outcomes = parseParticipantOutcomes(undefined, 'communityRequestParticipantsUpdate', participantList)
 			}
+
+			outcomes = fillMissingOutcomes(outcomes, participantList)
 		} catch (error) {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
@@ -1584,6 +1607,8 @@ export class CommunitiesService implements DomainService {
 			if (!sawActionNode) {
 				outcomes = parseParticipantOutcomes(undefined, 'communityParticipantsUpdate', participantList)
 			}
+
+			outcomes = fillMissingOutcomes(outcomes, participantList)
 		} catch (error) {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate

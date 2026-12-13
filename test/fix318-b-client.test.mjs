@@ -211,9 +211,16 @@ const recordingTargets = () => {
 		calls.push([name, ...args])
 	}
 
+	// HB-975 addendum 60: applyMigration refuses a target it
+	// cannot prove empty, so the fixture carries load methods
+	// answering "nothing stored" for every probed slot. Loads
+	// are not recorded: `calls` tracks writes only.
+	const empty = async () => undefined
+	const emptyList = async () => []
+
 	return {
 		calls,
-		credsStore: { save: record('creds') },
+		credsStore: { save: record('creds'), load: empty },
 		signalStore: {
 			saveIdentity: record('identity'),
 			saveRegistrationId: record('registrationId'),
@@ -222,7 +229,15 @@ const recordingTargets = () => {
 			saveSession: record('session'),
 			savePeerIdentity: record('peerIdentity'),
 			saveSenderKeyState: record('senderKey'),
-			savePreKeyHighWater: record('highWater')
+			savePreKeyHighWater: record('highWater'),
+			loadIdentity: empty,
+			loadRegistrationId: empty,
+			preKeyIds: emptyList,
+			signedPreKeyIds: emptyList,
+			sessionAddresses: emptyList,
+			peerIdentityIds: emptyList,
+			senderKeyStateKeys: emptyList,
+			loadPreKeyHighWater: empty
 		},
 		identityMap: new IdentityMap()
 	}

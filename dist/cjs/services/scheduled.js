@@ -425,7 +425,10 @@ const decodeScheduledMessage = (envelopeBytes, revealKey) => {
     }
     catch (err) {
         return fail('invalid-envelope', 'the decrypted scheduled payload did not decode as a message', {
-            cause: err instanceof errors_js_1.KernelError ? err.code : 'unknown'
+            // HB-1004 addendum 186: guarded code read — an
+            // unreadable code degrades to 'unknown' instead
+            // of escaping this capture raw.
+            cause: err instanceof errors_js_1.KernelError ? ((0, safe_render_js_1.safeErrorCode)(err) ?? 'unknown') : 'unknown'
         });
     }
     return {
@@ -520,8 +523,8 @@ const scheduledErrorFromNack = (node) => {
     });
 };
 exports.scheduledErrorFromNack = scheduledErrorFromNack;
-/** True when an error is the structured form of the recorded 419 NACK. */
-const isScheduledNack419 = (err) => err instanceof errors_js_1.KernelError && err.code === 'scheduled/nack-419';
+/** True when an error is the structured form of the recorded 419 NACK. An unreadable code answers false (HB-1004 addendum 186). */
+const isScheduledNack419 = (err) => err instanceof errors_js_1.KernelError && (0, safe_render_js_1.safeErrorCode)(err) === 'scheduled/nack-419';
 exports.isScheduledNack419 = isScheduledNack419;
 /**
  * Per-instance registry of scheduled entries. It enforces the

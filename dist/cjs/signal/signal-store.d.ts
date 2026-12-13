@@ -165,6 +165,16 @@ export interface SignalStore {
      */
     loadGroupSenderKeyHolders?(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
     saveGroupSenderKeyHolders?(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
+    /**
+     * Optional enumeration surface (HB-975 addendum 60): state keys
+     * of every stored group sender-key state. Migration refuses a
+     * non-empty target store before its first write; without an
+     * enumeration a leftover sender-key state from a previous
+     * account cannot be told apart from an empty store, so a store
+     * that omits this keeps the identity/creds emptiness proof
+     * only.
+     */
+    senderKeyStateKeys?(): Promise<string[]>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
 }

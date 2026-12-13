@@ -64,6 +64,97 @@ const startsWithAscii = (bytes, offset, text) => {
     }
     return true;
 };
+/** One Opus frame-length field (RFC 6716 section 3.2): one byte below 252, else the two-byte form. */
+const decodeOpusFrameLength = (packet, offset) => {
+    if (offset >= packet.length) {
+        return undefined;
+    }
+    const first = packet[offset];
+    if (first < 252) {
+        return { length: first, next: offset + 1 };
+    }
+    if (offset + 1 >= packet.length) {
+        return undefined;
+    }
+    return { length: first + 4 * packet[offset + 1], next: offset + 2 };
+};
+/**
+ * The 48 kHz sample count of one audio packet, judged by its
+ * frame structure (HB-1041 addendum 3) — undefined when the
+ * packet's own bytes do not carry the frames its TOC claims:
+ * code 1 needs an even payload of at least two bytes (two
+ * equal frames), code 2 needs its length field present with
+ * both frames non-empty, code 3 needs its frame-count byte,
+ * padding length and (for VBR) frame lengths present and
+ * fitting, no zero-length frame, and a packet duration
+ * within the 120 ms Opus packet bound. A code-0 packet is
+ * one frame whose data is the rest of the packet (a bare
+ * TOC is the recorded silence shape).
+ */
+const opusPacketSamples = (packet) => {
+    if (packet.length < 1) {
+        return undefined;
+    }
+    const toc = packet[0];
+    const code = toc & 0x03;
+    const frameSamples = opusFrameSamples48k(toc >> 3);
+    if (code === 0) {
+        return frameSamples;
+    }
+    if (code === 1) {
+        const payload = packet.length - 1;
+        return payload >= 2 && payload % 2 === 0 ? 2 * frameSamples : undefined;
+    }
+    if (code === 2) {
+        const decoded = decodeOpusFrameLength(packet, 1);
+        if (decoded === undefined) {
+            return undefined;
+        }
+        const remaining = packet.length - decoded.next;
+        return decoded.length >= 1 && decoded.length < remaining ? 2 * frameSamples : undefined;
+    }
+    if (packet.length < 2) {
+        return undefined;
+    }
+    const countByte = packet[1];
+    const frames = countByte & 0x3f;
+    if (frames < 1 || frames > 48 || frames * frameSamples > 5760) {
+        return undefined;
+    }
+    let offset = 2;
+    let paddingBytes = 0;
+    if ((countByte & 0x40) !== 0) {
+        for (;;) {
+            if (offset >= packet.length) {
+                return undefined;
+            }
+            const byte = packet[offset];
+            offset += 1;
+            paddingBytes += byte === 255 ? 254 : byte;
+            if (byte < 255) {
+                break;
+            }
+        }
+    }
+    const dataEnd = packet.length - paddingBytes;
+    if (dataEnd < offset) {
+        return undefined;
+    }
+    if ((countByte & 0x80) !== 0) {
+        let lengthsSum = 0;
+        for (let i = 0; i < frames - 1; i++) {
+            const decoded = decodeOpusFrameLength(packet, offset);
+            if (decoded === undefined || decoded.length < 1 || decoded.next > dataEnd) {
+                return undefined;
+            }
+            lengthsSum += decoded.length;
+            offset = decoded.next;
+        }
+        return lengthsSum < dataEnd - offset ? frames * frameSamples : undefined;
+    }
+    const frameData = dataEnd - offset;
+    return frameData >= frames && frameData % frames === 0 ? frames * frameSamples : undefined;
+};
 const concatBytes = (parts) => {
     let total = 0;
     for (const part of parts) {
@@ -86,15 +177,7 @@ const oggPageCrcMatches = (bytes, offset, pageLength) => {
     }
     return crc === readUint32LE(bytes, offset + 22);
 };
-/**
- * Split an OGG stream into its packets: walk the pages ('OggS'
- * capture pattern, segment table at byte 26 of each page header),
- * closing a packet at every segment shorter than 255. Reads are
- * bounded by the input length — a truncated tail segment yields a
- * truncated final packet instead of an overrun, and a non-Ogg offset
- * simply ends the walk.
- */
-export const parseOggOpusPackets = (input) => {
+const parseOggOpusInternal = (input) => {
     // HB-837: a non-bytes input is refused structurally at the
     // boundary — null/undefined used to throw a raw TypeError
     // reading .length (mirrors the instanceof guard in
@@ -139,6 +222,16 @@ export const parseOggOpusPackets = (input) => {
     // the input size; past it the stream is not complete
     // and the walk stops instead of allocating on.
     const maxPackets = 4096 + Math.floor(bytes.length / 8);
+    // HB-1041 addendum 3: duration accounting for the granule
+    // agreement — the cumulative TOC samples of the audio
+    // packets completed so far, whether every audio packet's
+    // frame structure carried its claimed frames, and one
+    // record per audio-completing page (its granule, the
+    // cumulative samples at that page, and the last packet's
+    // samples for the end-trim bound).
+    let audioSamplesTotal = 0;
+    let audioStructureOk = true;
+    const audioGranuleChecks = [];
     while (offset + 27 <= bytes.length) {
         if (!startsWithAscii(bytes, offset, 'OggS')) {
             complete = false;
@@ -241,6 +334,7 @@ export const parseOggOpusPackets = (input) => {
         }
         let dataOffset = segmentTableStart + segmentCount;
         let pageWhole = true;
+        const packetsBeforePage = packets.length;
         for (let s = 0; s < segmentCount; s++) {
             const segmentLength = bytes[segmentTableStart + s];
             if (dataOffset + segmentLength > bytes.length) {
@@ -264,6 +358,30 @@ export const parseOggOpusPackets = (input) => {
         if (!pageWhole) {
             complete = false;
             break;
+        }
+        // HB-1041 addendum 3: account the audio packets this
+        // page completed — each one's frame structure is
+        // judged as it lands, and the page's granule is
+        // recorded against the cumulative TOC samples for
+        // the agreement check after the walk.
+        let audioCompletedThisPage = false;
+        let lastPacketSamples = 0;
+        for (let p = packetsBeforePage; p < packets.length; p++) {
+            if (p < 2) {
+                continue;
+            }
+            const samples = opusPacketSamples(packets[p]);
+            if (samples === undefined) {
+                audioStructureOk = false;
+            }
+            else {
+                audioSamplesTotal += samples;
+                lastPacketSamples = samples;
+            }
+            audioCompletedThisPage = true;
+        }
+        if (audioCompletedThisPage) {
+            audioGranuleChecks.push({ granule, cumulative: audioSamplesTotal, lastPacketSamples });
         }
         offset = dataOffset;
     }
@@ -297,6 +415,52 @@ export const parseOggOpusPackets = (input) => {
             if (head[8] !== 1 || head[9] === 0) {
                 complete = false;
             }
+            else {
+                // HB-801 addendum 6: the mapping family
+                // (head[18]) binds the channel count and
+                // the header length (RFC 7845 section
+                // 5.1) — family 0 names at most 2
+                // channels, family 1 carries a stream
+                // count, a coupled count and one mapping
+                // byte per channel past the 19-byte base,
+                // and any other family is a header no
+                // decoder can open. A truncated family-1
+                // table read as complete and was regrouped
+                // into a stream carrying the illegal
+                // header.
+                const channels = head[9];
+                const family = head[18];
+                if (family === 0) {
+                    if (channels > 2) {
+                        complete = false;
+                    }
+                }
+                else if (family === 1) {
+                    if (head.length < 19 + 2 + channels) {
+                        complete = false;
+                    }
+                    else {
+                        const streams = head[19];
+                        const coupled = head[20];
+                        if (streams < 1 || coupled > streams) {
+                            complete = false;
+                        }
+                        else {
+                            const decodedChannels = streams + coupled;
+                            for (let c = 0; c < channels; c++) {
+                                const mapped = head[21 + c];
+                                if (mapped !== 255 && mapped >= decodedChannels) {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                else {
+                    complete = false;
+                }
+            }
         }
     }
     // HB-801 addendum 5: the comment header's own lengths
@@ -309,6 +473,31 @@ export const parseOggOpusPackets = (input) => {
             complete = false;
         }
     }
+    // HB-1041 addendum 3: the duration is provable only when
+    // the final granule agrees with preSkip + the TOC
+    // samples — it may fall short only inside the final
+    // packet (end trimming), and may never pass the TOC
+    // total. The playable duration is then the final
+    // granule's own sample count, not the TOC claim alone: a
+    // granule advancing 1 sample for a 960-sample packet
+    // used to probe as the full 960, and a granule past the
+    // TOC total claimed samples no packet carries.
+    // Intermediate granules keep the page walk's own
+    // monotonic judgement above; they cannot raise the
+    // duration past the final granule this check binds.
+    let durationSamples;
+    if (complete && audioStructureOk && packets.length >= 3 && audioGranuleChecks.length > 0) {
+        const last = audioGranuleChecks[audioGranuleChecks.length - 1];
+        const expected = BigInt(preSkip + last.cumulative);
+        if (last.granule <= expected && last.granule > expected - BigInt(last.lastPacketSamples)) {
+            const playable = Number(last.granule - BigInt(preSkip));
+            durationSamples = playable > 0 ? playable : undefined;
+        }
+    }
+    return { packets, serial, preSkip, complete, durationSamples };
+};
+export const parseOggOpusPackets = (input) => {
+    const { packets, serial, preSkip, complete } = parseOggOpusInternal(input);
     return { packets, serial, preSkip, complete };
 };
 /** Whether an OpusTags packet's vendor/comment lengths fit inside the packet (HB-801 addendum 5). */
@@ -339,16 +528,19 @@ const opusTagsShapeFits = (tags) => {
     return true;
 };
 /**
- * The stream's audio duration in 48 kHz samples, summed
- * from the audio packets' TOC frame counts (HB-1041
- * addendum 2) — undefined when the bytes are not a
- * complete Ogg/Opus stream carrying audio. The sound
+ * The stream's audio duration in 48 kHz samples (HB-1041
+ * addenda 2 + 3): each audio packet's frame structure must
+ * carry the frames its TOC claims, and the page granules
+ * must agree with preSkip + the TOC samples, so the count
+ * is the final granule's playable samples — undefined when
+ * the bytes are not a complete Ogg/Opus stream carrying
+ * audio. The sound
  * sticker surface probes its audio with this instead of
  * stamping a caller-claimed duration onto unexamined
  * bytes.
  */
 export const oggOpusDurationSamples = (input) => {
-    const { packets, complete } = parseOggOpusPackets(input);
+    const { packets, complete, durationSamples } = parseOggOpusInternal(input);
     const head = packets[0];
     const tags = packets[1];
     if (!complete ||
@@ -359,32 +551,12 @@ export const oggOpusDurationSamples = (input) => {
         !startsWithAscii(tags, 0, 'OpusTags')) {
         return undefined;
     }
-    let samples = 0;
-    for (const packet of packets.slice(2)) {
-        if (packet.length < 1) {
-            return undefined;
-        }
-        const toc = packet[0];
-        const code = toc & 0x03;
-        let frames;
-        if (code === 0) {
-            frames = 1;
-        }
-        else if (code === 3) {
-            if (packet.length < 2) {
-                return undefined;
-            }
-            frames = packet[1] & 0x3f;
-            if (frames < 1 || frames > 48) {
-                return undefined;
-            }
-        }
-        else {
-            frames = 2;
-        }
-        samples += frames * opusFrameSamples48k(toc >> 3);
-    }
-    return samples > 0 ? samples : undefined;
+    // HB-1041 addendum 3: the sample count comes from the
+    // parse's structure-and-granule accounting, not from
+    // TOC frame counts trusted at face value — a forged
+    // code-3 stub claiming 48 frames probed as 0,96 s of
+    // audio that no decoder could play.
+    return durationSamples;
 };
 // ---- code-3 packet construction -----------------------------------------------------
 /** Opus frame-length encoding: one byte below 252, else the two-byte form. */

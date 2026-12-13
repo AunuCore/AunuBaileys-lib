@@ -30,7 +30,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, safeErrorCode } from '../kernel/safe-render.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 import { snapshotPlainValue } from './content.js'
 import { stanzaErrorOf } from './iq.js'
@@ -526,7 +526,10 @@ export const decodeScheduledMessage = (envelopeBytes: unknown, revealKey: unknow
 		content = parseMessageProto(protoBytes).content
 	} catch (err) {
 		return fail('invalid-envelope', 'the decrypted scheduled payload did not decode as a message', {
-			cause: err instanceof KernelError ? err.code : 'unknown'
+			// HB-1004 addendum 186: guarded code read — an
+			// unreadable code degrades to 'unknown' instead
+			// of escaping this capture raw.
+			cause: err instanceof KernelError ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
 		})
 	}
 
@@ -648,8 +651,8 @@ export const scheduledErrorFromNack = (node: unknown): KernelError => {
 	})
 }
 
-/** True when an error is the structured form of the recorded 419 NACK. */
-export const isScheduledNack419 = (err: unknown): boolean => err instanceof KernelError && err.code === 'scheduled/nack-419'
+/** True when an error is the structured form of the recorded 419 NACK. An unreadable code answers false (HB-1004 addendum 186). */
+export const isScheduledNack419 = (err: unknown): boolean => err instanceof KernelError && safeErrorCode(err) === 'scheduled/nack-419'
 
 // ---- per-chat registry (cap enforcement) ---------------------------------------------------------
 

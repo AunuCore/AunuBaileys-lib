@@ -20,15 +20,25 @@ const thenable_js_1 = require("../kernel/thenable.js");
 const BRIDGED_EVENTS = ['connection', 'close', 'creds'];
 class ClientEventBridge {
     clientBus;
-    serviceBus;
     name = 'event-bridge';
     /** Live unsubscribe handles by client event, committed atomically by start(). */
     subs = new Map();
     /** True only while start() has committed; handlers of a retained (leaked) subscription stay inert while false. */
     active = false;
+    /**
+     * The service-bus emit snapshot bound once at construction
+     * (HB-676 addendum 98): handlers used to read a fresh `emit`
+     * off the host bus per event, so a flipping or throwing emit
+     * getter — or an emit that itself threw — escaped the bridge
+     * handler raw, and an async host emit orphaned its
+     * rejection. Every forward now goes through this snapshot
+     * with the same isolation the messages service applies at
+     * its busEmit sites: a synchronous throw loses the event
+     * only, and whatever the emit returns is settled.
+     */
+    serviceEmit;
     constructor(clientBus, serviceBus) {
         this.clientBus = clientBus;
-        this.serviceBus = serviceBus;
         // HB-832: refuse missing buses at construction with a
         // structured error instead of letting start() throw a raw
         // TypeError on the first subscription.
@@ -60,6 +70,18 @@ class ClientEventBridge {
         }
         if (typeof emitSlot !== 'function') {
             throw new errors_js_1.KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
+        }
+        this.serviceEmit = emitSlot.bind(serviceBus);
+    }
+    /** Forward one service event through the bound snapshot, isolated (HB-676 addendum 98). */
+    forward(event, payload) {
+        try {
+            (0, thenable_js_1.settleThenable)(this.serviceEmit(event, payload));
+        }
+        catch {
+            // A throwing host bus loses this event only; the
+            // client handler behind the forward must never see
+            // the host's throw.
         }
     }
     /** Subscribe one client event through a pinned, guarded read of the bus slot. */
@@ -130,11 +152,21 @@ class ClientEventBridge {
                     if (!this.active) {
                         return;
                     }
-                    this.serviceBus.emit('connection.update', {
-                        connection: payload.state,
-                        ...(payload.state === 'open' ? { isOnline: true } : {}),
-                        ...(payload.reason !== undefined ? { reason: payload.reason } : {})
-                    });
+                    // HB-676 addendum 98: the payload reads sit
+                    // inside the isolation too — a hostile
+                    // payload getter must not escape the
+                    // handler any more than a throwing emit.
+                    try {
+                        this.forward('connection.update', {
+                            connection: payload.state,
+                            ...(payload.state === 'open' ? { isOnline: true } : {}),
+                            ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                        });
+                    }
+                    catch {
+                        // The forward is isolated; nothing behind
+                        // it in this handler can be lost.
+                    }
                 }));
             }
             if (!this.subs.has('close')) {
@@ -142,11 +174,16 @@ class ClientEventBridge {
                     if (!this.active) {
                         return;
                     }
-                    this.serviceBus.emit('connection.update', {
-                        connection: 'closed',
-                        isOnline: false,
-                        ...(payload.reason !== undefined ? { reason: payload.reason } : {})
-                    });
+                    try {
+                        this.forward('connection.update', {
+                            connection: 'closed',
+                            isOnline: false,
+                            ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                        });
+                    }
+                    catch {
+                        // Isolated like the connection forward.
+                    }
                 }));
             }
             if (!this.subs.has('creds')) {
@@ -157,7 +194,7 @@ class ClientEventBridge {
                     // The client event fires only after the creds write has
                     // succeeded; the service payload names no changed fields
                     // because the client event does not diff them either.
-                    this.serviceBus.emit('creds.update', {});
+                    this.forward('creds.update', {});
                 }));
             }
         }

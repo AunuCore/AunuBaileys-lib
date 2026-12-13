@@ -23,20 +23,15 @@ export interface OggOpusParse {
      */
     complete: boolean;
 }
-/**
- * Split an OGG stream into its packets: walk the pages ('OggS'
- * capture pattern, segment table at byte 26 of each page header),
- * closing a packet at every segment shorter than 255. Reads are
- * bounded by the input length — a truncated tail segment yields a
- * truncated final packet instead of an overrun, and a non-Ogg offset
- * simply ends the walk.
- */
 export declare const parseOggOpusPackets: (input: Uint8Array) => OggOpusParse;
 /**
- * The stream's audio duration in 48 kHz samples, summed
- * from the audio packets' TOC frame counts (HB-1041
- * addendum 2) — undefined when the bytes are not a
- * complete Ogg/Opus stream carrying audio. The sound
+ * The stream's audio duration in 48 kHz samples (HB-1041
+ * addenda 2 + 3): each audio packet's frame structure must
+ * carry the frames its TOC claims, and the page granules
+ * must agree with preSkip + the TOC samples, so the count
+ * is the final granule's playable samples — undefined when
+ * the bytes are not a complete Ogg/Opus stream carrying
+ * audio. The sound
  * sticker surface probes its audio with this instead of
  * stamping a caller-claimed duration onto unexamined
  * bytes.

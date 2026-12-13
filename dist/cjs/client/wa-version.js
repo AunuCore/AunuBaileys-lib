@@ -633,8 +633,18 @@ const createConnectVersionResolver = (options = {}) => {
         throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options must be an object when supplied');
     }
     const opts = options ?? {};
-    const storageOption = opts.storage;
-    const fetchLatestOption = opts.fetchLatest;
+    // HB-1004 addendum 187: the option reads were unguarded — a
+    // throwing storage/fetchLatest getter escaped raw instead
+    // of this boundary's structured bad-version-options verdict.
+    let storageOption;
+    let fetchLatestOption;
+    try {
+        storageOption = opts.storage;
+        fetchLatestOption = opts.fetchLatest;
+    }
+    catch {
+        throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options could not be read (an accessor threw)');
+    }
     let memory = JSON.stringify({ version: [...exports.BUNDLED_WA_VERSION] });
     const storage = storageOption ?? {
         read: async () => memory,

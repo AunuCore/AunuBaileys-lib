@@ -1456,19 +1456,58 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	 * works on the cap-valid subset: corrupt keys are excluded
 	 * from the victim candidates (the backend's own delete
 	 * guard would refuse them anyway) and the valid keys are
-	 * trimmed to the cap. The strict listInner verdict still
-	 * governs every read path that surfaces keys to callers.
+	 * trimmed to the cap. Enumerations take the same subset
+	 * (HB-1015 addendum 21, listInnerForEnumeration below).
 	 */
 	const listInnerForTrim = async (innerPrefix: string): Promise<string[]> => {
-		try {
-			return await listInner(innerPrefix)
-		} catch {
-			const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list')
-			return full.filter(
-				(entry) =>
-					entry.startsWith(key(innerPrefix)) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry)
-			)
-		}
+		// One snapshot, judged once: the earlier try/catch shape
+		// re-listed on ANY listInner refusal, so a list that
+		// tripped the enumeration walk cap (HB-982 addendum 26)
+		// was walked twice — 100.002 element reads against a
+		// 50.000 cap — and a closed adapter's refusal was
+		// swallowed into a backend call. The subset verdict is
+		// identical without the second walk: snapshot failures
+		// (walk cap, malformed entries) propagate, cap-invalid
+		// own keys are excluded from the candidates.
+		assertOpen()
+		const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list')
+		return full.filter(
+			(entry) =>
+				entry.startsWith(key(innerPrefix)) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry)
+		)
+	}
+
+	/**
+	 * HB-1015 addendum 21: the enumeration listing. The strict
+	 * listInner asserted the key cap over the whole namespace
+	 * before any suffix filter ran, so ONE over-cap own key
+	 * wedged every enumeration (sessionAddresses, preKeyIds,
+	 * the current-signed-pre-key lookup, the reseed sweeps)
+	 * while per-id loads kept working. Enumerations judge each
+	 * suffix on its own — canonical ids, entry-id guards — so
+	 * an over-cap own key is skipped, never a veto over the
+	 * valid keys beside it. A control-bearing own key keeps
+	 * the addendum 3 verdict instead: it is a corrupt record,
+	 * refused loudly rather than skipped silently, because no
+	 * suffix guard downstream can name it safely. A malformed
+	 * backend list itself (non-string entries, or one past the
+	 * enumeration walk cap) fails snapshotBackendKeys.
+	 */
+	const listInnerForEnumeration = async (innerPrefix: string): Promise<string[]> => {
+		// One snapshot, judged once (see listInnerForTrim): the
+		// try/catch shape re-listed on ANY listInner refusal, so
+		// the enumeration walk cap (HB-982 addendum 26) was paid
+		// twice per enumeration and its verdict discarded in
+		// favour of a second backend answer. Snapshot failures
+		// propagate; the per-key verdicts below are unchanged.
+		assertOpen()
+		const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list')
+		const own = full.filter((entry) => entry.startsWith(key(innerPrefix)))
+		assertBackendKeyCaps(
+			own.filter((entry) => KEY_FORBIDDEN_CHARS.test(entry)),
+			'a backend key list'
+		)
+		return own.filter((entry) => entry.length <= MAX_KEY_LENGTH)
 	}
 
 	// Collection caps for the signal collections (HB-613), identical
@@ -2136,7 +2175,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async preKeyIds(): Promise<number[]> {
-			const keys = await listInner('pre-key:')
+			const keys = await listInnerForEnumeration('pre-key:')
 			const ids: number[] = []
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('pre-key:').length)
@@ -2160,7 +2199,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// Signed pre-key ids are minted monotonically, so the highest
 			// stored id is the most recently saved one — the key/value
 			// contract carries no insertion order to consult instead.
-			const keys = await listInner('signed-pre-key:')
+			const keys = await listInnerForEnumeration('signed-pre-key:')
 			let newest: number | undefined
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('signed-pre-key:').length)
@@ -2239,7 +2278,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// the ids that actually exist instead of probing the whole
 		// id space up to the current one.
 		async signedPreKeyIds(): Promise<number[]> {
-			const keys = await listInner('signed-pre-key:')
+			const keys = await listInnerForEnumeration('signed-pre-key:')
 			const ids: number[] = []
 			for (const fullKey of keys) {
 				const suffix = fullKey.slice(key('signed-pre-key:').length)
@@ -2416,14 +2455,23 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				fail('invalid-id', `a peer identifier must fit the effective ${entryCapFor('peer-identity:')}-character entry cap for this namespace`, { cap: entryCapFor('peer-identity:') })
 			}
 
-			if (typeof identifier !== 'string' || identifier.length > entryCapFor('peer-identity:') || identifier.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(identifier) || !(identityKey instanceof Uint8Array) || intrinsicByteLength(identityKey) !== 33 || identityKey[0] !== 0x05 || isZeroPoint(identityKey)) {
+			if (typeof identifier !== 'string' || identifier.length > entryCapFor('peer-identity:') || identifier.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(identifier)) {
 				fail('invalid-record', 'a peer identity save needs a non-empty identifier and a 33-byte prefixed public key')
 			}
+
+			// HB-1004 addendum 184: measure the key through
+			// reqKeyBytes, whose intrinsic-length failure is
+			// wrapped into this surface's invalid-record. The
+			// inline intrinsicByteLength call leaked the signal
+			// layer's signal/invalid-record for a Proxy-wrapped
+			// view, while saveIdentity answered auth-state codes
+			// for the same input.
+			const validKey = reqKeyBytes(identityKey, 'peer identity key', 33, true)
 
 			// HB-1004 add. 2: encode at the head; the caller's byte
 			// array could be mutated while this save queued behind
 			// a slow one, storing a pin that was never validated.
-			const encoded = encodeB64(identityKey)
+			const encoded = encodeB64(validKey)
 			await serializeCollection('peer-identity:', async (rescueOrigin) => {
 				await set(`peer-identity:${identifier}`, encoded)
 				await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`), encoded, rescueOrigin)
@@ -2443,7 +2491,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// drop the state the old identity bound (the removals above
 		// do the deleting; these only list).
 		async sessionAddresses(): Promise<string[]> {
-			const keys = await listInner('session:')
+			const keys = await listInnerForEnumeration('session:')
 			// HB-1015 addendum 17: only a suffix the entry-id
 			// guard accepts is an address — a foreign bare
 			// 'session:' key surfaced "" verbatim, and the
@@ -2462,7 +2510,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return addresses
 		},
 		async peerIdentityIds(): Promise<string[]> {
-			const keys = await listInner('peer-identity:')
+			const keys = await listInnerForEnumeration('peer-identity:')
 			// HB-1015 addendum 17: same suffix discipline as
 			// sessionAddresses — a foreign bare
 			// 'peer-identity:' key surfaced "" as an id.
@@ -2521,6 +2569,25 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					await set('pre-key-high-water', String(value))
 				}
 			})
+		},
+		// HB-975 addendum 60: enumerate the stored sender-key
+		// state keys so a migration can prove its target empty
+		// before the first write. Same suffix discipline as
+		// sessionAddresses: only a suffix the entry-id guard
+		// accepts names a state this store holds.
+		async senderKeyStateKeys(): Promise<string[]> {
+			const keys = await listInnerForEnumeration('sender-key:')
+			const stateKeys: string[] = []
+			for (const fullKey of keys) {
+				try {
+					stateKeys.push(reqAdapterEntryId(fullKey.slice(key('sender-key:').length), 'a sender-key state key', 'sender-key:'))
+				} catch {
+					// A foreign suffix outside the entry-id
+					// domain names no state this store holds.
+				}
+			}
+
+			return stateKeys
 		},
 		async loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined> {
 			const validStateKey = reqAdapterEntryId(stateKey, 'a sender-key state key', 'sender-key:')
@@ -2702,13 +2769,24 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			}
 			const holders = loadList(parsed['holders'], 'a stored group sender-key holders list')
 			const previousRaw: unknown = parsed['previousHolders']
-			return {
+			const snapshot: GroupSenderKeyHolders = {
 				keyId,
 				holders,
 				...(previousRaw !== undefined
 					? { previousHolders: loadList(previousRaw, 'a stored group sender-key previous holders list') }
 					: {})
 			}
+			// HB-1046 addendum 3: refresh the snapshot's
+			// write-order recency on every load hit, mirroring
+			// loadPeerIdentity. Holders are written once and
+			// read on every send, so write-order-only eviction
+			// dropped the most active groups first and their
+			// departure-detection baseline with them.
+			const fullKey = key(`group-sender-key-holders:${validGroupId}`)
+			writeSequence += 1
+			writeOrderFor('group-sender-key-holders:').set(fullKey, writeSequence)
+			baselineByCollection.get('group-sender-key-holders:')?.delete(fullKey)
+			return snapshot
 		},
 		async saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void> {
 			if (typeof groupId !== 'string' || groupId.length > entryCapFor('group-sender-key-holders:') || groupId.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(groupId)) {

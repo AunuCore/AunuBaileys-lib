@@ -155,7 +155,7 @@ export type ServiceEventMap = {
 	'groups.update': { groups: unknown[] }
 	'group-participants.update': { id: string; participants?: string[]; action?: string; author?: string; authorPn?: string; authorUsername?: string }
 	'group.join-request': { id: string; participant?: string; action?: string; author?: string; authorPn?: string; authorUsername?: string }
-	'group.member-tag.update': { id: string; participant?: string }
+	'group.member-tag.update': { id: string; participant?: string; label?: string; labelTimestamp?: number; showAdminBadge?: boolean }
 	'blocklist.set': { blocklist: string[] }
 	'blocklist.update': { blocklist: string[]; action?: string }
 	call: { from: string; callId: string; video?: boolean; status?: string }

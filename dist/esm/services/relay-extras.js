@@ -15,7 +15,7 @@
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
-import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { hasLoneSurrogate, safeErrorCode } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { buildOutgoing, snapshotPlainValue } from './content.js';
 import { buildMessageProto } from './message-proto.js';
@@ -151,10 +151,27 @@ const reqFiniteInRange = (value, what, min, max, code) => {
 /** Local v3 bound on one broadcast relay fan-out (see the fragment entry). */
 export const MAX_BROADCAST_JIDS = 256;
 /**
+ * HB-858 addendum 12: the canonical spelling of one broadcast
+ * list address — device-stripped, with the digit user part
+ * free of leading zeros. One list spelled three ways is one
+ * list; keyed verbatim it was delivered three times.
+ */
+const canonicalBroadcastJid = (entry) => {
+    const parsed = parseJid(entry);
+    if (parsed === undefined) {
+        return entry;
+    }
+    return `${parsed.user.replace(/^0+(?=\d)/, '')}@${parsed.server}`;
+};
+/**
  * Validates a caller-supplied broadcast JID list: an array of
- * 1..MAX_BROADCAST_JIDS entries, every entry an address classified
- * `broadcast`; duplicates collapse keeping first-seen order (the local
- * v3 decision recorded in the fragment). Anything else is rejected
+ * 1..MAX_BROADCAST_JIDS entries, every entry a broadcast list
+ * address — classified `broadcast` with a digit user part, so
+ * ghost addresses and the named status surface are refused
+ * (HB-858 addendum 12). Duplicates collapse on the canonical
+ * spelling keeping first-seen order (the local v3 decision
+ * recorded in the fragment), and the canonical spellings are
+ * what the relay sends to. Anything else is rejected
  * structurally before any send happens.
  */
 export const validateBroadcastJidList = (input) => {
@@ -194,14 +211,24 @@ export const validateBroadcastJidList = (input) => {
         if (classifyAddress(entry) !== 'broadcast') {
             return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast address', { jid: entry });
         }
-        if (!seen.has(entry)) {
+        // HB-858 addendum 12: the classification alone let
+        // ghost addresses through — 'abc@broadcast' names no
+        // list, and 'status@broadcast' is the status surface,
+        // not a list a generic sender may deliver to. A
+        // broadcast list carries a digit user part.
+        const parsed = parseJid(entry);
+        if (parsed === undefined || !/^\d+$/.test(parsed.user)) {
+            return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast list address with a digit user part', { jid: entry });
+        }
+        const canonical = canonicalBroadcastJid(entry);
+        if (!seen.has(canonical)) {
             if (jids.length >= MAX_BROADCAST_JIDS) {
                 return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${MAX_BROADCAST_JIDS} JIDs`, {
                     count: jids.length + 1
                 });
             }
-            seen.add(entry);
-            jids.push(entry);
+            seen.add(canonical);
+            jids.push(canonical);
         }
     }
     return jids;
@@ -223,8 +250,10 @@ export class BroadcastRelay {
         // HB-1004 addendum 126: a throwing options getter is the
         // structured invalid-request verdict, never a raw escape.
         let legacyOption;
+        let sendTimeoutOption;
         try {
             legacyOption = optionsInput?.['legacyInteractive'];
+            sendTimeoutOption = optionsInput?.['sendTimeoutMs'];
         }
         catch {
             return serviceFail('invalid-request', 'broadcast relay options could not be read');
@@ -232,6 +261,13 @@ export class BroadcastRelay {
         if (legacyOption !== undefined && typeof legacyOption !== 'boolean') {
             return serviceFail('invalid-request', 'broadcast relay legacyInteractive must be a boolean when supplied');
         }
+        // HB-676 addendum 99: the per-recipient send bound
+        // takes the count domain — a fractional or zero bound
+        // is a host mistake, not a silent "no timeout".
+        if (sendTimeoutOption !== undefined && (typeof sendTimeoutOption !== 'number' || !Number.isSafeInteger(sendTimeoutOption) || sendTimeoutOption < 1)) {
+            return serviceFail('invalid-request', 'broadcast relay sendTimeoutMs must be a positive safe integer when supplied');
+        }
+        const sendTimeoutMs = sendTimeoutOption === undefined ? undefined : Math.min(2_147_483_647, sendTimeoutOption);
         // HB-975 addendum 28: an array carrying a send()
         // property is no sender port — the absent-sender
         // verdict precedes list validation, as the
@@ -297,17 +333,47 @@ export class BroadcastRelay {
                 // into the result, so the first sender's mutation
                 // rewrote what later recipients stamped and what
                 // the result reported.
-                await adoptThenable(send.call(sender, jid, snapshotPlainValue(content), {
+                const sendPromise = adoptThenable(send.call(sender, jid, snapshotPlainValue(content), {
                     legacyInteractive,
                     mentionFormat: 'keep',
                     ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
                 }));
+                if (sendTimeoutMs === undefined) {
+                    await sendPromise;
+                }
+                else {
+                    // HB-676 addendum 99: the send races a
+                    // relay-owned timer, cleared the moment
+                    // the send settles; a recipient settling
+                    // after its timeout settles into handlers
+                    // already attached, never an orphan.
+                    await new Promise((resolve, reject) => {
+                        const timer = setTimeout(() => {
+                            reject(new KernelError('service/broadcast-send-timeout', `the broadcast send to ${jid} did not settle within ${sendTimeoutMs} ms`, {
+                                jid,
+                                sendTimeoutMs
+                            }));
+                        }, sendTimeoutMs);
+                        sendPromise.then(() => {
+                            clearTimeout(timer);
+                            resolve();
+                        }, (error) => {
+                            clearTimeout(timer);
+                            reject(error);
+                        });
+                    });
+                }
                 delivered.push(jid);
             }
             catch (error) {
                 failures.push({
                     jid,
-                    code: error instanceof KernelError ? error.code : 'service/broadcast-send-failed',
+                    // HB-1004 addendum 186: the code read is
+                    // guarded — a throwing code getter used
+                    // to escape this capture raw and abort
+                    // the fan-out before later recipients
+                    // were attempted.
+                    code: error instanceof KernelError ? (safeErrorCode(error) ?? 'service/broadcast-send-failed') : 'service/broadcast-send-failed',
                     message: safeErrorMessage(error)
                 });
             }
@@ -668,7 +734,12 @@ export const sendLocationButtonCard = async (sender, jidInput, spec) => {
         return contentFail('location-card-partial', 'the location message was sent but its button card failed; retry the card only — repeating the whole call would duplicate the location', {
             locationSent: true,
             ...(locationId !== undefined ? { locationMessageId: locationId } : {}),
-            cause: err instanceof KernelError ? err.code : 'unknown'
+            // HB-1004 addendum 186: guarded code read — a
+            // throwing code getter replaced this
+            // structured partial error with a raw throw,
+            // and repeating the whole call duplicated
+            // the location.
+            cause: err instanceof KernelError ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
         });
     }
     const sent = {

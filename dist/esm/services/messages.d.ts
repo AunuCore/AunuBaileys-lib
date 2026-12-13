@@ -538,6 +538,22 @@ export declare class MessagesService implements DomainService {
     private readonly pendingAckRejections;
     /** Rejections already surfaced as event + dead letter (HB-1043), so a repeated ack for the same message never records twice. */
     private readonly surfacedAckRejections;
+    /**
+     * Outbound flush counts per chat+id (HB-1043 addendum 4):
+     * each flushed frame raises its key's count, and an ack
+     * rejection is stamped with the count current when it
+     * arrived — the frame index that keeps a parked rejection
+     * from being charged to a later same-id frame.
+     */
+    private readonly ackFlushCounts;
+    /**
+     * Per-group holder-persist chains (HB-1044 addendum 6):
+     * saves for one group run in snapshot order, so a slow
+     * older save can never land after a newer one and
+     * resurrect a holder the newer snapshot removed. Each
+     * entry deletes itself when its chain drains.
+     */
+    private readonly holdersPersistChains;
     /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. */
     private readonly distributionAckTracking;
     /** Content keys of commits whose bare-form mirror failed (HB-737 addendum 7), keyed by structured bare chat+id, so the duplicate-id guard stays able to judge a bare-form re-send the store cannot answer for. */
@@ -616,6 +632,17 @@ export declare class MessagesService implements DomainService {
     private noteGroupDistributionEnd;
     /** Whether a sender-key distribution for any of these address forms is in flight. */
     private groupDistributionInFlightFor;
+    /**
+     * Per-message retry-receipt stamp counts (HB-609 addendum
+     * 69), keyed peer slot + message id: the `<retry count>`
+     * stamp rises by one per receipt issued for the same
+     * message, capped at MAX_MESSAGE_RETRY_RESENDS. The stamp
+     * used to be the peer's failure count (3, 6, 9...; the
+     * load-phase family pinned at 1), so it never carried the
+     * value 2 the answering peer's base-key guard snapshots on.
+     * Bookkeeping only, bounded like its siblings.
+     */
+    private readonly retryReceiptStamps;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
     private readonly retryCountsEvicted;
     private readonly retryCounts;
@@ -922,6 +949,7 @@ export declare class MessagesService implements DomainService {
      * fire-and-forget by design and never feed a delivery record.
      */
     private sendStanza;
+    private sendStanzaPort;
     /**
      * Fire-and-forget receipt handoff (HB-676 addendum 29): a
      * synchronous throw and an async rejection both surface on
@@ -1093,6 +1121,24 @@ export declare class MessagesService implements DomainService {
      * session nor is broken by the other device's successes.
      */
     private failureKeyOf;
+    /**
+     * Every failure-counter key of one channel under the address
+     * forms linked RIGHT NOW (HB-630 addendum 2): the canonical
+     * session peer id, each linked form's slot at the same device,
+     * and the legacy bare names. The counter used to live under
+     * the single form canonical at stanza arrival, so a run split
+     * across a LID<->PN link learned mid-run — two failures under
+     * the LID form, the third under the PN form — never reached
+     * the threshold on time, and a success under one form did not
+     * break the other form's run. Reads take the maximum across
+     * these keys; writes canonicalise onto the current key and
+     * delete the rest, mirroring uncommittedMessageKeysFor.
+     */
+    private failureKeysFor;
+    /** The channel's consecutive-failure count across every linked form (HB-630 addendum 2). */
+    private decryptFailureRunOf;
+    /** Write the run onto the canonical key and canonicalise away the other forms' entries (HB-630 addendum 2). */
+    private setDecryptFailureRun;
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
      * addenda 1 + 4 + 5): the JID itself, the identity map's
@@ -1494,8 +1540,8 @@ export declare class MessagesService implements DomainService {
      * Build the session material a recovery retry receipt carries
      * (HB-609): our registration id, one fresh one-time pre-key, our
      * signed pre-key and our identity key, in the recorded retry
-     * receipt shape — a `<retry>` child (count = the failure count
-     * that triggered recovery), a `<registration>` child holding the
+     * receipt shape — a `<retry>` child (count = the per-message
+     * retry stamp, HB-609 addendum 69), a `<registration>` child holding the
      * registration id as 4 big-endian bytes, and a `<keys>` child
      * with `type` / `identity` / `prekey` / `skey` elements (key ids
      * as 3 big-endian bytes, public keys in their raw 32-byte form).
@@ -1732,6 +1778,24 @@ export declare class MessagesService implements DomainService {
      */
     private peerSessionInfoGuarded;
     /**
+     * Every session slot a retry receipt's evidence speaks for
+     * (HB-1045): the canonical per-device slot, its legacy bare
+     * name, and the peer's alternate address forms at the
+     * receipt sender's device (per-device slot + legacy name
+     * each). HB-1045 addendum 1 widened the stale-registration
+     * reset to this set — a session established under the linked
+     * LID form sat outside the canonical+legacy pair and kept
+     * serving re-sends after the reset. HB-1045 addendum 2 puts
+     * the base-key snapshot/reset on the same set: a session
+     * living only in the alternate-form slot was never
+     * snapshotted, so the stuck-ratchet guard never reset it.
+     * The requester is named the way the group branch names it
+     * (participant, else from); other devices of the account
+     * keep their own evidence and are not condemned by this
+     * device's receipt.
+     */
+    private sessionCandidatesFor;
+    /**
      * Reset a peer's stored session when a bundle-less retry
      * receipt proves it stale (HB-614 addendum 12): the receipt
      * carries a bare `<registration>` — the peer reinstalled and
@@ -1841,13 +1905,20 @@ export declare class MessagesService implements DomainService {
      */
     private surfaceAckRejection;
     /**
-     * Consume a parked ack rejection at the outbound commit
-     * (HB-1043): the ack may have arrived while the commit was
+     * Consume parked ack rejections at the outbound commit
+     * (HB-1043): an ack may have arrived while the commit was
      * still in flight, before any record existed for the ack
-     * handler's lookup to find. Only a rejection parked at or
-     * after this frame's flush can name this send — an earlier
-     * one belongs to a previous message under the same id and
-     * is dropped, never charged to this commit.
+     * handler's lookup to find. HB-1043 addendum 4: the
+     * commit takes every parked rejection stamped at or
+     * before this frame's index, oldest frame first — a
+     * rejection stamped with an earlier index names that
+     * earlier frame and surfaces as ITS rejection (the
+     * frame-scoped surfaced mark keeps it from swallowing
+     * this frame's own ack), and only the rejection stamped
+     * with this frame's index names this send. The old
+     * wall-clock comparison charged an earlier frame's
+     * rejection to this commit whenever both landed inside
+     * one millisecond.
      */
     private takePendingAckRejection;
     /**

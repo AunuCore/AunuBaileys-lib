@@ -617,12 +617,14 @@ test('HB-1007 addendum 9: updateBlockStatus refuses a group jid before any query
 // ---------- HB-954 addendum 1: profile picture type guard ----------
 
 test('HB-954 addendum 1: profilePictureUrl refuses an unrecorded type', async () => {
-	const port = makePort(() => iqResult([{ tag: 'picture', attrs: { url: 'https://x/y' } }]))
+	// HB-878 addendum 23: the fixture url rides a media host so
+	// it passes the locator predicate.
+	const port = makePort(() => iqResult([{ tag: 'picture', attrs: { url: 'https://mmg.whatsapp.net/y' } }]))
 	const svc = new ContactsService(port, makeBus())
 	await expectCode(() => svc.profilePictureUrl('628111@s.whatsapp.net', 'bogus'), 'service/invalid-request')
 	assert.equal(port.queries.length, 0)
 	const url = await svc.profilePictureUrl('628111@s.whatsapp.net', 'preview')
-	assert.equal(url, 'https://x/y')
+	assert.equal(url, 'https://mmg.whatsapp.net/y')
 	assert.equal(port.queries[0].content[0].attrs.type, 'preview')
 })
 

@@ -131,7 +131,10 @@ const recordingTargets = (hooks = {}) => {
 	}
 	return {
 		calls,
-		credsStore: { save: record('creds') },
+		// HB-975 addendum 60: applyMigration proves the target
+		// empty before writing, so the recording targets carry
+		// the load surface of an empty store.
+		credsStore: { save: record('creds'), load: async () => undefined },
 		signalStore: {
 			saveIdentity: record('identity'),
 			saveRegistrationId: record('registrationId'),
@@ -140,15 +143,33 @@ const recordingTargets = (hooks = {}) => {
 			saveSession: record('session'),
 			savePeerIdentity: record('peerIdentity'),
 			saveSenderKeyState: record('senderKey'),
-			savePreKeyHighWater: record('highWater')
+			savePreKeyHighWater: record('highWater'),
+			loadIdentity: async () => undefined,
+			loadRegistrationId: async () => undefined,
+			preKeyIds: async () => [],
+			loadSignedPreKey: async () => undefined
 		}
 	}
 }
 
+// HB-975 addendum 59: pre-validation proves the signed
+// pre-key's signature against the creds identity, so the base
+// result's signed pre-key is minted under that identity.
+const baseSeeded = new InMemorySignalStore()
+const baseIdentity = pair(1)
+const baseIdentityPublic = new Uint8Array(33)
+baseIdentityPublic[0] = 0x05
+baseIdentityPublic.set(baseIdentity.publicKey, 1)
+await baseSeeded.saveIdentity({ publicKey: baseIdentityPublic, privateKey: baseIdentity.privateKey })
+const baseSigned = await new EngineSignalProvider(baseSeeded).generateSignedPreKey(7)
 const baseResult = () => ({
 	creds: creds(),
 	preKeys: [{ keyId: 2, keyPair: pair(10) }],
-	signedPreKey: { keyId: 7, keyPair: pair(20), signature: bytes(64, 8) },
+	signedPreKey: {
+		keyId: 7,
+		keyPair: { publicKey: new Uint8Array(baseSigned.keyPair.publicKey.slice(1)), privateKey: new Uint8Array(baseSigned.keyPair.privateKey) },
+		signature: new Uint8Array(baseSigned.signature)
+	},
 	sessions: [{ address: '111.1', serialized: SESSION_TEXT }],
 	peerIdentities: [{ identifier: '222.1', identityKey: pub33(9) }],
 	senderKeys: [

@@ -483,6 +483,7 @@ const CONTENT_KEYS = new Set([
     'delete',
     'disappearingSetting',
     'limitSharing',
+    'memberLabel',
     'chatTheme',
     'stickerAudio',
     'stickerPack',
@@ -851,6 +852,62 @@ const validateQuoted = (value) => {
     }
     return ref;
 };
+/** Cap on a group member label (HB-1052): a short tag beside a member's name, never a paragraph. */
+const MAX_MEMBER_LABEL_LENGTH = 256;
+const hasLabelControlChars = (value) => /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/.test(value) || (0, safe_render_js_1.hasLoneSurrogate)(value);
+/** Validate a caller-supplied member label for encoding (HB-1052); the empty label clears. */
+const validateMemberLabelInput = (value, what) => {
+    const record = reqRecord(value, what);
+    const label = record['label'];
+    if (typeof label !== 'string' || label.length > MAX_MEMBER_LABEL_LENGTH || hasLabelControlChars(label)) {
+        fail('invalid-member-label', `${what}.label must be a string of at most ${MAX_MEMBER_LABEL_LENGTH} characters without control characters`, {
+            what
+        });
+    }
+    const result = { label: label };
+    const labelTimestamp = optCount(record['labelTimestamp'], `${what}.labelTimestamp`);
+    if (labelTimestamp !== undefined) {
+        result.labelTimestamp = labelTimestamp;
+    }
+    if (optBool(record['showAdminBadge'], `${what}.showAdminBadge`) === true) {
+        result.showAdminBadge = true;
+    }
+    return result;
+};
+/** Encode one member label submessage: label (1), labelTimestamp (2), showAdminBadge (3). */
+const buildMemberLabelBytes = (input) => {
+    const writer = new proto_js_1.ProtoWriter().stringField(1, input.label);
+    if (input.labelTimestamp !== undefined) {
+        writer.varintField(2, BigInt(input.labelTimestamp));
+    }
+    if (input.showAdminBadge === true) {
+        writer.boolField(3, true);
+    }
+    return writer.finish();
+};
+/**
+ * Parse one member label submessage (HB-1052). The label is
+ * capped and control-bearing labels read as malformed
+ * (undefined): a label is host-displayed text, so a hostile
+ * peer must not smuggle terminal/bidi controls through it.
+ * The timestamp is sanitised by fNum's safe-integer domain.
+ */
+const parseMemberLabel = (bytes) => {
+    const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const label = fString(fields, 1);
+    if (label === undefined || label.length > MAX_MEMBER_LABEL_LENGTH || hasLabelControlChars(label)) {
+        return undefined;
+    }
+    const parsed = { label };
+    const labelTimestamp = fNum(fields, 2);
+    if (labelTimestamp !== undefined) {
+        parsed.labelTimestamp = labelTimestamp;
+    }
+    if (fBool(fields, 3) === true) {
+        parsed.showAdminBadge = true;
+    }
+    return parsed;
+};
 const validateForwardedNewsletter = (value) => {
     const info = reqRecord(value, 'forwardedNewsletter');
     const jid = info['newsletterJid'];
@@ -918,6 +975,10 @@ const buildContextInfo = (patch, depth = 0) => {
         writer.boolField(22, true);
         any = true;
     }
+    if (patch.memberLabel !== undefined) {
+        writer.bytesField(62, buildMemberLabelBytes(patch.memberLabel));
+        any = true;
+    }
     return any ? writer.finish() : undefined;
 };
 const contextPatchOf = (input, extra) => {
@@ -928,6 +989,9 @@ const contextPatchOf = (input, extra) => {
     }
     if (input['quoted'] !== undefined) {
         patch.quoted = validateQuoted(input['quoted']);
+    }
+    if (input['memberLabel'] !== undefined) {
+        patch.memberLabel = validateMemberLabelInput(input['memberLabel'], 'memberLabel');
     }
     if (input['forwardedNewsletter'] !== undefined) {
         patch.forwardedNewsletter = validateForwardedNewsletter(input['forwardedNewsletter']);
@@ -1001,6 +1065,17 @@ const parseContextInfo = (bytes, depth = 0) => {
     if (fBool(fields, 22) === true) {
         patch.isForwarded = true;
     }
+    // HB-1052: ContextInfo field 62 carries the sender's
+    // member label. A malformed label drops like a ghost
+    // mention — the message itself is sound, only the tag
+    // is not.
+    const memberLabelBytes = fBytes(fields, 62);
+    if (memberLabelBytes !== undefined) {
+        const memberLabel = parseMemberLabel(memberLabelBytes);
+        if (memberLabel !== undefined) {
+            patch.memberLabel = memberLabel;
+        }
+    }
     return patch;
 };
 const applyContext = (target, patch) => {
@@ -1009,6 +1084,9 @@ const applyContext = (target, patch) => {
     }
     if (patch.quoted !== undefined) {
         target.quoted = patch.quoted;
+    }
+    if (patch.memberLabel !== undefined) {
+        target.memberLabel = patch.memberLabel;
     }
     return target;
 };
@@ -1255,6 +1333,8 @@ const isCallerAllowedMediaUrl = (url, allowedMediaHosts) => {
     // HB-878 addendum 18: and the same port/userinfo/control
     // discipline — only the host membership differs between
     // the two branches, never the locator shape.
+    // HB-1021 addendum 2: the pathname discipline too — a
+    // root pathname on a caller-allowed host names no blob.
     if (url.length === 0 || url.length > media_js_1.MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(url)) {
         return false;
     }
@@ -1264,7 +1344,8 @@ const isCallerAllowedMediaUrl = (url, allowedMediaHosts) => {
             parsed.port.length === 0 &&
             parsed.username.length === 0 &&
             parsed.password.length === 0 &&
-            allowedMediaHosts.has(parsed.hostname.toLowerCase()));
+            allowedMediaHosts.has(parsed.hostname.toLowerCase()) &&
+            (0, media_js_1.isValidMediaDirectPath)(parsed.pathname));
     }
     catch {
         return false;
@@ -1466,7 +1547,12 @@ const readMediaCore = (fields, map) => {
     }
     if (map.jpegThumbnail !== undefined) {
         const value = fBytes(fields, map.jpegThumbnail);
-        if (value !== undefined) {
+        // HB-982 addendum 100: an over-cap wire thumbnail reads
+        // as absent, the same out-of-domain discipline
+        // fDimension/fUint32 apply. Parsing it whole left the
+        // media unrelayable — the encode cap refused the
+        // preview and the legitimate media failed with it.
+        if (value !== undefined && trueByteLength(value) <= MAX_JPEG_THUMBNAIL_BYTES) {
             parsed.jpegThumbnail = value;
         }
     }
@@ -2287,6 +2373,13 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             writer.bytesField(12, inner.finish());
             return writer.finish();
         }
+        case 'memberLabel': {
+            const input = content.memberLabel;
+            const validated = validateMemberLabelInput(input, 'memberLabel');
+            const inner = new proto_js_1.ProtoWriter().varintField(2, 30).bytesField(27, buildMemberLabelBytes(validated));
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
         case 'stickerAudio': {
             const input = content.stickerAudio;
             const record = reqRecord(input, 'stickerAudio');
@@ -3037,7 +3130,10 @@ const parseCore = (fields, depth = 0) => {
             parsed.title = title;
         }
         const jpegThumbnail = fBytes(inner, 16);
-        if (jpegThumbnail !== undefined) {
+        // HB-982 addendum 100: same decode bound as the media
+        // core — an over-cap preview reads as absent so the
+        // extended text relays.
+        if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
             parsed.jpegThumbnail = jpegThumbnail;
         }
         const context = parseContextInfo(fBytes(inner, 17), depth);
@@ -3235,6 +3331,19 @@ const parseCore = (fields, depth = 0) => {
                 fail('unknown-shape', 'protocol message type 34 (chat theme) carried no theme setting payload');
             }
             result.content = { chatTheme: parseChatThemeSetting(themeBytes) };
+            return result;
+        }
+        if (type === 30) {
+            // Group member label change (HB-1052): field 27
+            // carries the label submessage. A type 30 without
+            // a well-formed label is an unknown shape, like
+            // the type 34 arm above — never a silent drop.
+            const labelBytes = fBytes(inner, 27);
+            const memberLabel = labelBytes === undefined ? undefined : parseMemberLabel(labelBytes);
+            if (memberLabel === undefined) {
+                fail('unknown-shape', 'protocol message type 30 (member label) carried no well-formed memberLabel payload');
+            }
+            result.content = { memberLabel: memberLabel };
             return result;
         }
         fail('unknown-shape', `protocol message type ${type} has no content shape in this layer`);

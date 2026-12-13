@@ -31,6 +31,12 @@ const intrinsicByteLength = (bytes) => {
         return -1;
     }
 };
+// HB-1004 addenda 187/191: copy through the intrinsic subarray,
+// never the view's own member — a throwing own-property shadow
+// on a genuine view passed the intrinsic length gates and then
+// escaped raw from refToBuffer and the companion-hello builder.
+const typedArraySubarray = Uint8Array.prototype.subarray;
+const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
 // HB-1004 addenda 134/141: read one host-supplied value, converting
 // a throwing getter into the structured refusal for that boundary.
 const hostRead = (read, code, message) => {
@@ -221,7 +227,7 @@ const refToBuffer = (ref) => {
         // rejected a legitimate ref as over-cap.
         return undefined;
     }
-    const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(ref.subarray(0, intrinsicByteLength(ref)));
+    const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(intrinsicSubarray(ref, 0, intrinsicByteLength(ref)));
     return bytes.length > 0 && bytes.length <= MAX_PAIRING_REF_BYTES ? bytes : undefined;
 };
 /** Byte-exact ref comparison; different lengths or shapes never compare equal. */
@@ -301,7 +307,7 @@ const buildPairingCompanionHelloNode = (input) => {
                     { tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
                     { tag: 'phone', attrs: {}, content: phone },
                     { tag: 'pairing_code', attrs: {}, content: code },
-                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey.subarray(0, intrinsicByteLength(ephemeralPublicKey))) }
+                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(intrinsicSubarray(ephemeralPublicKey, 0, intrinsicByteLength(ephemeralPublicKey))) }
                 ]
             }
         ]
@@ -1060,29 +1066,45 @@ class PairingCodeManager {
         // returns, over whatever a successor stored meanwhile.
         // Await the underlying saves themselves to quiescence.
         // `closed` is already set, so a late settlement cannot
-        // spawn a fresh repair save while this loop runs. The
-        // wait is bounded by the same store budget the saves
-        // themselves race (saveTimeoutMs): a store that never
-        // answers must not park dispose() forever.
+        // spawn a fresh repair save while this loop runs.
+        // HB-948 addendum 5: the bound is per save, not one
+        // budget for the whole set — the saves are serialized
+        // (HB-958), so N healthy saves each inside the store
+        // budget need N sequential budgets to land, and a
+        // single total bound expired before the last one
+        // landed (the client fixed this exact facet in
+        // HB-944 addendum 2). Each distinct underlying save
+        // is awaited with its own budget in turn (saves
+        // issued while the loop runs join the queue), so a
+        // store that never answers is still bounded per link.
         if (this.savesInFlight.size > 0) {
-            let boundTimer;
-            const bound = new Promise((resolve) => {
-                boundTimer = setTimeout(resolve, this.saveTimeoutMs);
-                boundTimer.unref?.();
-            });
-            const quiescence = (async () => {
-                while (this.savesInFlight.size > 0) {
-                    await Promise.allSettled([...this.savesInFlight]);
+            const waited = new Set();
+            for (;;) {
+                const pending = [...this.savesInFlight].filter((save) => !waited.has(save));
+                if (pending.length === 0) {
+                    break;
                 }
-            })();
-            try {
-                // Whichever side loses keeps the race's handlers:
-                // the quiescence loop can only settle, never reject.
-                await Promise.race([quiescence, bound]);
-            }
-            finally {
-                if (boundTimer !== undefined) {
-                    clearTimeout(boundTimer);
+                for (const save of pending) {
+                    waited.add(save);
+                    let boundTimer;
+                    const bound = new Promise((resolve) => {
+                        boundTimer = setTimeout(resolve, this.saveTimeoutMs);
+                        boundTimer.unref?.();
+                    });
+                    try {
+                        // The save keeps the race's handlers, so a
+                        // settlement after its bound can never
+                        // surface as an orphan rejection.
+                        await Promise.race([
+                            save.then(() => undefined, () => undefined),
+                            bound
+                        ]);
+                    }
+                    finally {
+                        if (boundTimer !== undefined) {
+                            clearTimeout(boundTimer);
+                        }
+                    }
                 }
             }
         }

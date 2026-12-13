@@ -1661,10 +1661,12 @@ test('HB-911: profilePictureUrl refuses a non-string or empty jid instead of sen
 })
 
 test('HB-911 control: a valid jid still queries with the target attribute and returns the url', async () => {
-	const port = new FakePort(() => iqResult([node('picture', { url: 'https://example.invalid/p.jpg' })]))
+	// HB-878 addendum 23: the returned url must pass the media
+	// locator predicate, so the fixture rides a media host.
+	const port = new FakePort(() => iqResult([node('picture', { url: 'https://mmg.whatsapp.net/p.jpg' })]))
 	const contacts = new ContactsService(port)
 	const url = await contacts.profilePictureUrl('628111@s.whatsapp.net')
-	assert.equal(url, 'https://example.invalid/p.jpg')
+	assert.equal(url, 'https://mmg.whatsapp.net/p.jpg')
 	assert.equal(port.queries.length, 1)
 	assert.equal(port.queries[0].attrs?.target, '628111@s.whatsapp.net')
 })

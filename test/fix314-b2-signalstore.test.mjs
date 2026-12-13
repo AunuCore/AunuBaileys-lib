@@ -572,12 +572,15 @@ test('SCAN-X1: the converter drops skipped keys at/ahead of the chain instead of
 		const fixtureCreds = new URL('./fixtures/migration/legacy-auth/creds.json', import.meta.url)
 		await fs.writeFile(path.join(dir, 'creds.json'), await fs.readFile(fixtureCreds, 'utf8'))
 		const b64 = (value) => Buffer.from(value).toString('base64')
+		// HB-975 addendum 61: the converter proves the signing
+		// pair per file, so the state carries a genuine pair.
+		const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 		const record = {
 			_senderKeyStates: [
 				{
 					senderKeyId: 7,
 					senderChainKey: { iteration: 3, seed: b64(bytes(32, 0xaa)) },
-					senderSigningKey: { public: b64(pub33(0x05)), private: b64(bytes(32, 0xbb)) },
+					senderSigningKey: { public: b64(signing.publicKey), private: b64(signing.privateKey) },
 					senderMessageKeys: [1, 3, 500].map((iteration) => ({ iteration, seed: b64(bytes(32, 0xcc)) }))
 				}
 			]

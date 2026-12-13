@@ -103,7 +103,10 @@ test('HB-1046: an active peer keeps identity-change protection after churn', asy
 	} catch (err) {
 		swapCode = codeOf(err)
 	}
-	assert.equal(swapCode, 'signal/session-init-failed', 'a different identity is refused while the pin lives')
+	// HB-570 addendum 2: the trust refusal now carries its own
+	// identity-changed verdict instead of the generic
+	// session-init-failed.
+	assert.equal(swapCode, 'signal/identity-changed', 'a different identity is refused while the pin lives')
 })
 
 test('HB-1046 control: after a legitimate eviction, first contact runs again', async () => {

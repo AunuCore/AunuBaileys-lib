@@ -732,7 +732,18 @@ export class NotificationsService {
                 // until one parses and names the sender (the
                 // addendum 58 shape); only the winning candidate
                 // spends the participant budget.
+                // HB-982 addendum 98: the candidate scan counts
+                // every child examined — each group candidate
+                // pays a full parse, so junk children ahead of
+                // the valid group used to multiply that work
+                // without the examined budget sibling branches
+                // carry.
+                let groupCandidatesExamined = 0;
                 for (const { tag: groupTag, node: groupNode } of iterateChildren(child)) {
+                    groupCandidatesExamined += 1;
+                    if (groupCandidatesExamined > MAX_ENTRY_EXAMINE) {
+                        break;
+                    }
                     if (groupTag !== 'group') {
                         continue;
                     }
@@ -1163,8 +1174,13 @@ export class NotificationsService {
         // change never surfaced. The first set carrying
         // a clean id states the picture; any set at all
         // states the change itself.
-        let sawSet = false;
-        let sawDelete = false;
+        // HB-672 addendum 7: set/delete used to collapse into
+        // booleans, so [set id=pic1, delete] still reported
+        // 'changed' with pic1 — a picture the stanza itself
+        // declared deleted. The last statement wins: a delete
+        // cancels any picture id stated before it, and the
+        // first clean id stated after it names the new picture.
+        let lastAction;
         let pictureId;
         let childrenExamined = 0;
         for (const { tag: childTag, node: child } of iterateChildren(node)) {
@@ -1173,7 +1189,7 @@ export class NotificationsService {
                 break;
             }
             if (childTag === 'set') {
-                sawSet = true;
+                lastAction = 'set';
                 if (pictureId === undefined) {
                     // HB-1018 add. 14: a blank picture id names no picture.
                     const candidate = attrOf(child, 'id');
@@ -1183,13 +1199,14 @@ export class NotificationsService {
                 }
             }
             else if (childTag === 'delete') {
-                sawDelete = true;
+                lastAction = 'delete';
+                pictureId = undefined;
             }
         }
-        if (!sawSet && !sawDelete) {
+        if (lastAction === undefined) {
             return;
         }
-        this.bus?.emit('contacts.update', { contacts: [{ id: from, imgUrl: sawSet ? 'changed' : 'removed' }] });
+        this.bus?.emit('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] });
         if (from.endsWith('@g.us')) {
             // HB-672 add. 5: a picture delete (or a set carrying no
             // id) has no group field to report — emitting a bare
@@ -1365,7 +1382,14 @@ export class NotificationsService {
         // update shadowed the capping update behind it.
         // The first update that passes the operation
         // binding and the payload parse wins.
+        // HB-982 addendum 98: the scan counts every child
+        // examined, like the sibling stanza branches.
+        let updatesExamined = 0;
         for (const { tag, node: update } of iterateChildren(node)) {
+            updatesExamined += 1;
+            if (updatesExamined > MAX_ENTRY_EXAMINE) {
+                break;
+            }
             if (tag !== 'update' || attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
                 continue;
             }

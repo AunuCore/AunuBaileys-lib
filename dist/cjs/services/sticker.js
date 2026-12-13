@@ -506,9 +506,16 @@ const buildSticker = async (upload, bytesInput, optionsInput, uploadOptions) => 
     // HB-1004 addendum 50: content carries its own sticker copy —
     // mutating the returned sticker must not rewrite the content
     // the proto bytes were built from.
+    // HB-1004 addendum 190: the byte fields are copied too — the
+    // spread alone shared the hash/key arrays, so flipping a
+    // byte of the returned sticker rewrote the content's hash
+    // away from the uploaded bytes.
     const content = {
         sticker: {
             ...sticker,
+            fileSha256: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.fileSha256),
+            ...(sticker.fileEncSha256 !== undefined ? { fileEncSha256: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.fileEncSha256) } : {}),
+            ...(sticker.mediaKey !== undefined ? { mediaKey: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.mediaKey) } : {}),
             ...(sticker.mentions !== undefined ? { mentions: [...sticker.mentions] } : {})
         }
     };

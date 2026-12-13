@@ -91,17 +91,21 @@ export declare const buildChannelStatusAckNode: (node: unknown) => BinaryNode | 
  * Receive-side wiring for channel statuses (D-1704-C): subscribes to
  * top-level <status> stanzas on the session port, decodes channel
  * statuses through parseChannelStatusNode and emits them as
- * 'newsletter.channel-status', and acks every <status> stanza that is
- * not a decodable channel status. Owns exactly one port subscription;
- * dispose() releases it. Peer data never breaks the receive loop: a
- * malformed stanza degrades to the ack path, and a failed ack send is
- * a missed redelivery guard, never a crash.
+ * 'newsletter.channel-status', and acks every <status> stanza — a
+ * decoded channel status after its emit, anything else on the ack
+ * path (HB-1051). A bounded dedupe on (channelJid, id) keeps a
+ * redelivered status to one event; the redelivery is still acked.
+ * Owns exactly one port subscription; dispose() releases it and
+ * clears the dedupe window. Peer data never breaks the receive
+ * loop: a malformed stanza degrades to the ack path, and a failed
+ * ack send is a missed redelivery guard, never a crash.
  */
 export declare class ChannelStatusReceiver implements DomainService {
     private readonly port;
     private readonly bus?;
     readonly name = "newsletter-status";
     private unsubscribe;
+    private readonly seenStatuses;
     private subscribed;
     constructor(port: SessionPort, bus?: TypedBus<ChannelStatusEventMap> | undefined);
     start(): void;

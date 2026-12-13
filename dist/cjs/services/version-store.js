@@ -23,6 +23,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createVersionStore = exports.newerVersion = exports.compareVersions = exports.VERSION_PORT_TIMEOUT_MS = void 0;
 const node_crypto_1 = require("node:crypto");
+const node_fs_1 = require("node:fs");
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
 const errors_js_1 = require("../kernel/errors.js");
@@ -220,18 +221,49 @@ const sharedChainByFile = new Map();
 const sharedChainForStorage = (storage) => {
     let shared = sharedChainByStorage.get(storage);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0 };
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey: undefined };
         sharedChainByStorage.set(storage, shared);
     }
     return shared;
 };
+/**
+ * HB-1000 addendum 5: the chain key for a file is its canonical
+ * path, never the caller's spelling. `/x/v.json`, `/x/./v.json`,
+ * a relative spelling and a symlink to the same file are one
+ * memory; keying by the raw string split the commit chain and
+ * the single-flight per spelling, and concurrent commits raced
+ * unserialized until the older version landed last. The file
+ * itself may not exist yet, so realpath falls back to the
+ * resolved parent directory plus the basename.
+ */
+const canonicalFileKey = (file) => {
+    const absolute = (0, node_path_1.resolve)(file);
+    try {
+        return (0, node_fs_1.realpathSync)(absolute);
+    }
+    catch {
+        try {
+            return (0, node_path_1.join)((0, node_fs_1.realpathSync)((0, node_path_1.dirname)(absolute)), (0, node_path_1.basename)(absolute));
+        }
+        catch {
+            return absolute;
+        }
+    }
+};
 const sharedChainForFile = (file) => {
-    let shared = sharedChainByFile.get(file);
+    const fileKey = canonicalFileKey(file);
+    let shared = sharedChainByFile.get(fileKey);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0 };
-        sharedChainByFile.set(file, shared);
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey };
+        sharedChainByFile.set(fileKey, shared);
     }
     return shared;
+};
+/** Drop a file chain's map entry once nothing is in flight on it (HB-1000 addendum 2). */
+const releaseFileChain = (shared) => {
+    if (shared.fileKey !== undefined && shared.inFlight === 0 && sharedChainByFile.get(shared.fileKey) === shared) {
+        sharedChainByFile.delete(shared.fileKey);
+    }
 };
 const resolveStorage = (options) => {
     const storageOption = hostRead(() => options.storage);
@@ -262,7 +294,11 @@ const resolveStorage = (options) => {
     }
     const file = hostRead(() => options.file);
     if (typeof file === 'string' && file.length > 0) {
-        return { storage: fileStorage(file), shared: sharedChainForFile(file), file };
+        // HB-1000 addendum 5: storage and chain both take the
+        // canonical spelling, so every alias of one file reads,
+        // writes and serializes as the same memory.
+        const canonical = canonicalFileKey(file);
+        return { storage: fileStorage(canonical), shared: sharedChainForFile(canonical), file: canonical };
     }
     return fail('version-invalid-options', 'createVersionStore requires a file path or a storage port');
 };
@@ -319,7 +355,83 @@ class VersionStoreImpl {
             }
         }
     }
+    /** HB-1000 addendum 4: record a durably persisted version on the shared chain. */
+    noteCommitted(shared, version) {
+        if (shared.highestCommitted === undefined || (0, exports.compareVersions)(version, shared.highestCommitted) > 0) {
+            shared.highestCommitted = [...version];
+        }
+    }
+    /**
+     * HB-1000 addendum 4: an abandoned write has finally
+     * settled. If it landed, it may have overwritten a newer
+     * commit; enqueue a repair on the shared chain that re-reads
+     * storage and rewrites the highest committed version when
+     * storage sits below it. The repair counts as in-flight so
+     * the file chain entry survives until it settles, and a
+     * repair write that itself times out registers its own
+     * late-write repair. The abandoned promise keeps handlers
+     * throughout, so a late rejection is never an orphan.
+     */
+    repairAfterLateWrite(shared, pendingWrite, written) {
+        shared.inFlight += 1;
+        const repair = async (landed) => {
+            try {
+                if (landed) {
+                    this.noteCommitted(shared, written);
+                }
+                const highest = shared.highestCommitted;
+                if (highest === undefined) {
+                    return;
+                }
+                const stored = await this.readStored();
+                if (stored !== undefined && (0, exports.compareVersions)(stored, highest) >= 0) {
+                    return;
+                }
+                try {
+                    const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
+                    const settled = await this.settlePort(pendingRepair);
+                    if (!settled.ok) {
+                        this.repairAfterLateWrite(shared, pendingRepair, highest);
+                    }
+                }
+                catch {
+                    // Best-effort, like every write here: the
+                    // remembered() floor still answers the
+                    // highest committed version.
+                }
+            }
+            finally {
+                shared.inFlight -= 1;
+                releaseFileChain(shared);
+            }
+        };
+        void (0, thenable_js_1.adoptThenable)(pendingWrite).then(() => {
+            shared.chain = shared.chain.then(() => repair(true));
+        }, () => {
+            shared.chain = shared.chain.then(() => repair(false));
+        });
+    }
     async remembered() {
+        const stored = await this.readStored();
+        // HB-1000 addendum 4: never answer below the highest
+        // version a commit durably persisted on this chain. A
+        // timed-out write can land late UNDER that version; the
+        // repair rewrites storage, and until it lands this floor
+        // keeps the answer monotonic.
+        const highest = this.peekShared().highestCommitted;
+        if (highest !== undefined && (stored === undefined || (0, exports.compareVersions)(highest, stored) > 0)) {
+            return [...highest];
+        }
+        return stored;
+    }
+    /** The chain this instance currently shares, without creating a file entry for a bare read. */
+    peekShared() {
+        if (this.file === undefined) {
+            return this.shared;
+        }
+        return sharedChainByFile.get(this.file) ?? this.shared;
+    }
+    async readStored() {
         // HB-872: a storage READ failure reads as "nothing stored",
         // exactly like a corrupt file — it must not reject resolve()
         // before the fetch is even tried, or a transient storage
@@ -417,16 +529,15 @@ class VersionStoreImpl {
         }
         finally {
             shared.inFlight -= 1;
-            if (this.file !== undefined && shared.inFlight === 0 && sharedChainByFile.get(this.file) === shared) {
-                // Nothing is in flight on this chain, so
-                // dropping the path entry cannot split a
-                // later commit from a concurrent one — the
-                // next resolve builds or joins a chain
-                // through currentShared(). The drop keeps
-                // the map from growing with every path a
-                // host ever named.
-                sharedChainByFile.delete(this.file);
-            }
+            // Nothing is in flight on this chain, so dropping
+            // the path entry cannot split a later commit from a
+            // concurrent one — the next resolve builds or joins
+            // a chain through currentShared(). The drop keeps
+            // the map from growing with every path a host ever
+            // named. A pending late-write repair counts as
+            // in-flight (HB-1000 addendum 4), so the entry
+            // survives until the repair settles.
+            releaseFileChain(shared);
         }
     }
     async resolveOnceInner(shared) {
@@ -483,8 +594,22 @@ class VersionStoreImpl {
                 // a failed write at the bound — the commit link
                 // settles, so the next resolve is never parked
                 // behind it.
+                // HB-1000 addendum 4: the bound limits the WAIT,
+                // not the landing. A write abandoned at the bound
+                // can still land after a newer commit persisted,
+                // overwriting it with the older version. Track
+                // the highest durably persisted version, and when
+                // an abandoned write finally settles, repair
+                // storage back up to it.
                 try {
-                    await this.settlePort(this.storage.write(JSON.stringify({ version: fetched })));
+                    const pendingWrite = this.storage.write(JSON.stringify({ version: fetched }));
+                    const settled = await this.settlePort(pendingWrite);
+                    if (settled.ok) {
+                        this.noteCommitted(shared, fetched);
+                    }
+                    else {
+                        this.repairAfterLateWrite(shared, pendingWrite, fetched);
+                    }
                 }
                 catch {
                     // The fetched version is returned regardless.

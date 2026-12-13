@@ -43,6 +43,8 @@ export interface OrderDetails {
         quantity?: number;
     }[];
 }
+/** HB-982 addendum 104: most image urls one product carries, either direction (invariant A). */
+export declare const MAX_PRODUCT_IMAGE_URLS = 32;
 export declare class BusinessService implements DomainService {
     private readonly bus?;
     readonly name = "business";

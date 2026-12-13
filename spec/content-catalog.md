@@ -3166,6 +3166,42 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
 }
 ```
 
+### HB-1052 — Label member grup (`memberLabel`)
+
+- Bentuk: pesan protokol (field pesan 12) tipe
+  `GROUP_MEMBER_LABEL_CHANGE` (30), payload label di field
+  protokol 27: field 1 `label` (string, maks 256 karakter,
+  tanpa karakter kontrol — label kosong menghapus label),
+  field 2 `labelTimestamp` (int64), field 3 `showAdminBadge`
+  (bool). Bentuk yang sama dibawa ContextInfo field 62 pada
+  pesan grup biasa (label pengirim saat ini); parse
+  meneruskannya ke konten ter-commit dan relay mengkodekannya
+  kembali (paritas invarian D, satu builder
+  `buildMessageProto` / `parseMessageProto`).
+- Penerimaan: stanza tipe 30 ter-commit + ter-receipt lewat
+  pipa terkunci biasa, lalu menerbitkan
+  `group.member-tag.update` dengan participant = pengirim
+  terotentikasi stanza. Tipe 30 tanpa payload label yang sah
+  tetap `content/unknown-shape`.
+
+```json
+{
+  "name": "member-label-basic",
+  "shape": "memberLabel",
+  "bytes": "6217101eda01120a085441474c4142454c10c086cfc9061801",
+  "notes": "Label 'TAGLABEL', labelTimestamp 1765000000, showAdminBadge aktif."
+}
+```
+
+```json
+{
+  "name": "member-label-clear-basic",
+  "shape": "memberLabel",
+  "bytes": "6207101eda01020a00",
+  "notes": "Hapus label: label kosong pada payload tipe 30."
+}
+```
+
 ### D-1710-B / D-1767-D (+ addendum 1) — Kosakata tombol native-flow
 
 - Bukan bentuk konten baru: nama tombol pada bentuk interaktif yang

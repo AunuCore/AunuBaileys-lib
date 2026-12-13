@@ -93,15 +93,35 @@ const buildPdoResendKeys = (input) => {
     // validating one read and using a later one let a getter-backed
     // input smuggle an empty id, a string ownJids (raw TypeError)
     // or a string fromMe past the checks below.
-    const targetId = input.targetId;
-    const targetRemoteJid = input.targetRemoteJid;
-    const altRemoteJid = input.altRemoteJid;
-    const targetParticipant = input.targetParticipant;
-    const altParticipant = input.altParticipant;
-    const fallbackParticipant = input.fallbackParticipant;
-    const targetFromMe = input.targetFromMe;
-    const ownJidsInput = input.ownJids;
-    const resolveAltJid = input.resolveAltJid;
+    // HB-1004 addendum 185: the snapshot reads themselves are
+    // guarded — a throwing field getter used to escape raw,
+    // with no code, from the very snapshot meant to pin it.
+    let targetId;
+    let targetRemoteJid;
+    let altRemoteJid;
+    let targetParticipant;
+    let altParticipant;
+    let fallbackParticipant;
+    let targetFromMe;
+    let ownJidsInput;
+    let resolveAltJid;
+    try {
+        targetId = input.targetId;
+        targetRemoteJid = input.targetRemoteJid;
+        altRemoteJid = input.altRemoteJid;
+        targetParticipant = input.targetParticipant;
+        altParticipant = input.altParticipant;
+        fallbackParticipant = input.fallbackParticipant;
+        targetFromMe = input.targetFromMe;
+        ownJidsInput = input.ownJids;
+        resolveAltJid = input.resolveAltJid;
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration input could not be read (an accessor threw)', {});
+    }
     // HB-1018 addendum 10: a whitespace-bearing target id is no
     // id — the length-only check enumerated keys under a ghost.
     // HB-1018 addendum 31: C0/DEL control bytes join the refusal
@@ -158,7 +178,19 @@ const buildPdoResendKeys = (input) => {
     // materialise (and parseJid-scan) without bound. An account
     // carries a handful of own identities (phone-number, LID,
     // hosted forms); 64 is generous headroom.
-    const ownCount = Array.isArray(ownJidsInput) ? ownJidsInput.length : 0;
+    // HB-1004 addendum 185: the length pin and the element walk
+    // are guarded like the field snapshot — a throwing length
+    // or element getter answered raw here too.
+    let ownCount = 0;
+    try {
+        ownCount = Array.isArray(ownJidsInput) ? ownJidsInput.length : 0;
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
+    }
     if (ownCount > MAX_OWN_JIDS) {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', `ownJids must hold at most ${MAX_OWN_JIDS} identities`, {});
     }
@@ -170,7 +202,16 @@ const buildPdoResendKeys = (input) => {
             // be one of ours, so it takes no part in the
             // direction computation instead of matching a
             // ghost participant into a fabricated fromMe.
-            const entry = ownJidsInput[index];
+            let entry;
+            try {
+                entry = ownJidsInput[index];
+            }
+            catch (error) {
+                if (error instanceof errors_js_1.KernelError) {
+                    throw error;
+                }
+                throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
+            }
             ownJidsSnapshot.push(typeof entry === 'string' && isDigitUserAddress(entry) ? entry : undefined);
         }
     }
@@ -179,6 +220,15 @@ const buildPdoResendKeys = (input) => {
     const participant = (targetParticipant ?? undefined);
     const fallback = (fallbackParticipant ?? undefined);
     const resolveAlt = (jid, supplied, fits) => {
+        // HB-806 addendum 2: an alternate form is the alternate
+        // form OF its base — supplied without the base JID it
+        // named a participant (or chat) the caller never named,
+        // and the enumeration minted keys for that stranger.
+        // Without a base the supplied alternate degrades to
+        // "no alternate known", exactly like a failing resolver.
+        if (jid === undefined || jid.length === 0) {
+            return undefined;
+        }
         // HB-1018 addendum 10: a whitespace-bearing alternate form
         // is no alternate form, supplied or resolved (' @lid' from
         // a resolver used to enter the keys); degrade to "no
@@ -186,7 +236,7 @@ const buildPdoResendKeys = (input) => {
         if (typeof supplied === 'string' && supplied.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(supplied)) {
             return supplied;
         }
-        if (jid === undefined || jid.length === 0 || typeof resolveAltJid !== 'function') {
+        if (typeof resolveAltJid !== 'function') {
             return undefined;
         }
         try {

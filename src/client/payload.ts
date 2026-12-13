@@ -286,27 +286,44 @@ const typedArrayByteLength = Object.getOwnPropertyDescriptor(
 	'byteLength'
 )?.get as ((this: Uint8Array) => number) | undefined
 
-const intrinsicByteLength = (bytes: Uint8Array): number =>
-	typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+// HB-1004 addendum 187: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view — measure defensively so an
+// unmeasurable view takes the structured refusal below, and copy
+// through the intrinsic subarray, never the view's own member
+// (a throwing shadow escaped raw from the composer).
+const intrinsicByteLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		return -1
+	}
+}
+
+const typedArraySubarray = Uint8Array.prototype.subarray as (this: Uint8Array, begin?: number, end?: number) => Uint8Array
+
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array => typedArraySubarray.call(bytes, begin, end)
 
 const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly number[]): Uint8Array => {
-	if (!(value instanceof Uint8Array) || !lengths.includes(intrinsicByteLength(value))) {
-		throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${intrinsicByteLength(value)} bytes` : typeof value}`)
-	}
-
-	// HB-945 addendum 1: a 33-byte public key is the prefixed
-	// form only when byte 0 is the 0x05 type byte — any other
-	// leading byte composed into the payload as a key no peer
-	// can parse.
-	if (intrinsicByteLength(value) === 33 && value[0] !== 0x05) {
-		throw new SessionError('bad-credentials', `${label} must be a 32-byte key or a 33-byte key carrying the 0x05 type prefix`)
+	const byteLength = value instanceof Uint8Array ? intrinsicByteLength(value) : -1
+	if (!(value instanceof Uint8Array) || !lengths.includes(byteLength)) {
+		throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${byteLength} bytes` : typeof value}`)
 	}
 
 	// HB-1004 add. 53: copy the key material into the payload — the
 	// caller's array handed over live let a post-compose mutation
 	// rewrite eIdent/eSkeyVal/eSkeySig before the handshake read
 	// them.
-	return Buffer.from(value.subarray(0, intrinsicByteLength(value)))
+	const copy = Buffer.from(intrinsicSubarray(value, 0, byteLength))
+
+	// HB-945 addendum 1: a 33-byte public key is the prefixed
+	// form only when byte 0 is the 0x05 type byte — any other
+	// leading byte composed into the payload as a key no peer
+	// can parse. Judged on the copy, never a live host read.
+	if (byteLength === 33 && copy[0] !== 0x05) {
+		throw new SessionError('bad-credentials', `${label} must be a 32-byte key or a 33-byte key carrying the 0x05 type prefix`)
+	}
+
+	return copy
 }
 
 /**
@@ -486,7 +503,11 @@ export const composeClientPayload = (
 			meId.trim().length === 0 ||
 			/\s/.test(meId) ||
 			parsedMeId === undefined ||
-			!/^\d+$/.test(parsedMeId.user) ||
+			// HB-1027 addendum 7: the canonical identity
+			// spelling the creds boundary enforces — a
+			// leading-zero user part composed username 123
+			// for an identity normalizeCredentials refuses.
+			!/^(?:0|[1-9]\d*)$/.test(parsedMeId.user) ||
 			// HB-974 addendum 24: the numeric domain binds at
 			// this boundary like the creds boundary — a
 			// device above the uint16 wire range or a user

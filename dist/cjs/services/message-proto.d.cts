@@ -49,6 +49,8 @@ export interface ForwardedNewsletterInfo {
 interface Contextual {
     mentions?: string[];
     quoted?: QuotedRef;
+    /** The sender's group member label (HB-1052), carried on the wire as ContextInfo field 62. */
+    memberLabel?: MemberLabelInput;
     forwardedNewsletter?: ForwardedNewsletterInfo;
     /**
      * Group status mark (D-2387-A, recorded fact): on the wire this
@@ -331,6 +333,19 @@ export interface LimitSharingInput {
     initiatedByMe?: boolean;
 }
 /**
+ * Group member label (HB-1052): a protocol message of type
+ * GROUP_MEMBER_LABEL_CHANGE (30) whose field 27 carries the
+ * label — label (1), labelTimestamp (2), showAdminBadge (3).
+ * The same shape rides ContextInfo field 62 on ordinary group
+ * messages, naming the sender's current label. An empty label
+ * clears the member's label.
+ */
+export interface MemberLabelInput {
+    label: string;
+    labelTimestamp?: number;
+    showAdminBadge?: boolean;
+}
+/**
  * One wallpaper arm of a direct-chat theme setting (D-1698-B /
  * D-1704-J). Field numbers follow the recorded theme proto layout:
  * default = field 10, solidColor = 11, stockImage = 12,
@@ -495,6 +510,8 @@ export type ContentInput = {
     disappearingSetting: DisappearingSettingInput;
 } | {
     limitSharing: LimitSharingInput;
+} | {
+    memberLabel: MemberLabelInput;
 } | {
     chatTheme: ChatThemeInput;
 } | {

@@ -55,6 +55,8 @@ export interface NormalizedForwardedNewsletterInfo {
 export interface ForwardChannelSender {
     send(jid: string, content: ContentInput): Promise<unknown>;
 }
+/** HB-982 addendum 103: largest channel picture accepted, the sticker-class 5 MiB cap. */
+export declare const MAX_NEWSLETTER_PICTURE_BYTES: number;
 /**
  * The invite code of a channel link or bare code (D-1504-A): the
  * segment after the last '/', shape-guarded. Anything else is a

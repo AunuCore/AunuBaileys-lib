@@ -393,7 +393,10 @@ test('sound sticker validation rejects bad options and media before any upload',
 	await assert.rejects(() => sendSoundSticker(null, '628111@s.whatsapp.net', sticker, audio, upload), (err) =>
 		err instanceof KernelError && err.code === 'service/sound-sticker-no-sender'
 	)
-	// A cap that the explicit seconds satisfies passes validation.
-	const built = await buildSoundSticker(upload, sticker, audio, { seconds: 5, maxSeconds: 5 })
+	// A cap that the explicit seconds and the probed duration
+	// (6s) both satisfy passes validation (HB-1041 addendum 4:
+	// maxSeconds binds the probed duration too, so the cap
+	// here is 6, not 5).
+	const built = await buildSoundSticker(upload, sticker, audio, { seconds: 5, maxSeconds: 6 })
 	assert.equal(built.audio.seconds, 5)
 })

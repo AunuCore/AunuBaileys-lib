@@ -197,6 +197,8 @@ const CASES = [
 		}
 	],
 	['chat-theme-clear-basic', { chatTheme: { clearTheme: true } }],
+	['member-label-basic', { memberLabel: { label: 'TAGLABEL', labelTimestamp: 1765000000, showAdminBadge: true } }],
+	['member-label-clear-basic', { memberLabel: { label: '' } }],
 	['chat-theme-stock-basic', { chatTheme: { wallpaper: { kind: 'stockImage', stockImageId: 'stock-7', dimLevel: 0.5 } } }],
 	[
 		'interactive-cta-call-basic',

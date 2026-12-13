@@ -5,8 +5,8 @@
       "private": "kJsJr6h39dxCccIHQcb8kqtonnMPzPum/xctaymbv1Y="
     },
     "noiseKey": {
-      "public": "viYtyiwIoPJ6Tte4vEbrPD7/q8Jpp8bkBt8qBqjnwnw=",
-      "private": "MBJ8e5av7nR2T3RF2XBsNn5P9vS/BlOK1tN2OCdWtUs="
+      "public": "6+8e8lQRIsU5Q5U4g81Wt8bMAW9hJwqW4Eh+UNfBC3E=",
+      "private": "6HRqH7+H+4t4kBGzyv7kKDx9vZlTc8dUX/ccDhQTJWo="
     },
     "registrationId": 1234,
     "me": {
@@ -19,29 +19,29 @@
   "preKeys": [
     {
       "keyId": 1,
-      "public": "JCsyOUBHTlVcY2pxeH+GjZSboqmwt77FzNPa4ejv9v0=",
-      "private": "Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6/L5AAcOFRw="
+      "public": "je2lfHxYpzzjBT5p+xdcsJrLI8z1juZdMLrcL3ZhYwc=",
+      "private": "yMYAxtKF7I+UWkiBYnMLnZBXzOI+DYZ0hKXjpi9ofHQ="
     },
     {
       "keyId": 2,
-      "public": "Ymlwd36FjJOaoaivtr3Ey9LZ4Ofu9fwDChEYHyYtNDs=",
-      "private": "gYiPlp2kq7K5wMfO1dzj6vH4/wYNFBsiKTA3PkVMU1o="
+      "public": "yrfI5Z1Ir78xC4Xt1MhEgYK0/VCcHNfWkFI0BsPct2M=",
+      "private": "8KASjk8PwSHR8a3YoanXTQPxZHNal8ja25IM8NUE528="
     }
   ],
   "signedPreKey": {
     "keyId": 1,
-    "public": "x87V3OPq8fj/Bg0UGyIpMDc+RUxTWmFob3Z9hIuSmaA=",
-    "private": "5u30+wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL8=",
-    "signature": "BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ+mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vg=="
+    "public": "xWZ9dDdEBoewujVdXBWCdlPbKRMpPzyzMaqlM+sKZSw=",
+    "private": "aOAy5Fkt3L5OrrWTneAV5iE+EX9gqMMNo6WWXv/d0Vg=",
+    "signature": "UwB89hrf6D3dMWdR6avHfOLilO8X2pMK4gr24Ev2D6Df0aJGOTRP9qw9bSqfHrW5jrmf32GO0AprTgjZl0SDhA=="
   },
   "sessions": [
     {
       "address": "628222.5",
-      "serialized": "{\"version\":2,\"record\":{\"rootKey\":\"t77FzNPa4ejv9v0ECxIZICcuNTxDSlFYX2ZtdHuCiZA=\",\"index\":4,\"peer\":\"628222\"}}"
+      "serialized": "{\"_sessions\":{\"BQ2oXwkHPpVgZI7jIVKVnEB1jGq89N8HDVftLMc8cfJG\":{\"registrationId\":196,\"currentRatchet\":{\"ephemeralKeyPair\":{\"pubKey\":\"BbzyyxBZaiOUkbz1v3oETHRMr/zUXx5k8DncyAdUJqVj\",\"privKey\":\"MFbLQIdl3A2BEyY6Vw7LrsiXc7uSd86wKZVmMRVc4Uo=\"},\"lastRemoteEphemeralKey\":\"Baao/NI7vbTSJBKYQzd54abHPvFm6y4HzZQTmZ8FmdUI\",\"previousCounter\":0,\"rootKey\":\"yetYf+ZVjcLQ7BK4562mx5HqrAyVgVqnRM4kFcOrKgE=\"},\"indexInfo\":{\"baseKey\":\"BQ2oXwkHPpVgZI7jIVKVnEB1jGq89N8HDVftLMc8cfJG\",\"baseKeyType\":1,\"closed\":-1,\"used\":1797146146144,\"created\":1797146146144,\"remoteIdentityKey\":\"Bd8g2wUR7iSVP2M4Wl39PrBe9G9YIGrul0Q0fBKn5Wxq\"},\"_chains\":{\"BbzyyxBZaiOUkbz1v3oETHRMr/zUXx5k8DncyAdUJqVj\":{\"chainKey\":{\"counter\":0,\"key\":\"ohj23zGVQAHj4+uY3FIQmW9ktWGMV1kMiObvcINauEU=\"},\"chainType\":1,\"messageKeys\":{}}},\"pendingPreKey\":{\"signedKeyId\":1,\"baseKey\":\"BQ2oXwkHPpVgZI7jIVKVnEB1jGq89N8HDVftLMc8cfJG\",\"preKeyId\":31}}},\"version\":\"v1\"}"
     },
     {
       "address": "628333.1",
-      "serialized": "{\"version\":2,\"record\":{\"rootKey\":\"1t3k6/L5AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK8=\",\"index\":1,\"peer\":\"628333\"}}"
+      "serialized": "{\"_sessions\":{\"BZcGeARPPc1uimJnQBn+KwmVP0bNmI34rlK1PcDcpyQo\":{\"registrationId\":15,\"currentRatchet\":{\"ephemeralKeyPair\":{\"pubKey\":\"BUOYH68pxHY2ebbL74Ud3eCs0VmGYyUONl0WsT1J9305\",\"privKey\":\"KD55EQ76Qb5Lj+ZSn+/waIRotOGBrgIQth6ymvzEVF4=\"},\"lastRemoteEphemeralKey\":\"BTL5Lwy/RdX4Ipr6xogAdhqUiAeLTURWbBSuAXV7Ph14\",\"previousCounter\":0,\"rootKey\":\"/1wvmf8CM1SKRI5sJu8KVghWxBTCfvGLuRO85vDwTbE=\"},\"indexInfo\":{\"baseKey\":\"BZcGeARPPc1uimJnQBn+KwmVP0bNmI34rlK1PcDcpyQo\",\"baseKeyType\":1,\"closed\":-1,\"used\":1797146164130,\"created\":1797146164130,\"remoteIdentityKey\":\"Bfab8nOQFUs9Ai4MFE6pnXFXDAYDJPDy5/Wp9mpCThEu\"},\"_chains\":{\"BUOYH68pxHY2ebbL74Ud3eCs0VmGYyUONl0WsT1J9305\":{\"chainKey\":{\"counter\":0,\"key\":\"J1N9GqN6QLBtuiMuwi/J6L2//8pH7URX3vKBibp2/VI=\"},\"chainType\":1,\"messageKeys\":{}}},\"pendingPreKey\":{\"signedKeyId\":1,\"baseKey\":\"BZcGeARPPc1uimJnQBn+KwmVP0bNmI34rlK1PcDcpyQo\",\"preKeyId\":31}}},\"version\":\"v1\"}"
     }
   ],
   "peerIdentities": [
@@ -55,13 +55,13 @@
       "stateKey": "peer:120363012345678901@g.us:628222.1",
       "keyId": 777,
       "iteration": 3,
-      "chainKey": "v8bN1Nvi6fD3/gUMExohKC82PURLUllgZ251fIOKkZg=",
-      "signingPublicKey": "Bd7l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3",
-      "signingPrivateKey": "/QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9Y=",
+      "chainKey": "v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v78=",
+      "signingPublicKey": "BS9SDlme696JYtJjgd9y6RZUU5+H5uRsbJQNBgL0shpH",
+      "signingPrivateKey": "eGRSkbIOYAAjGJSYkmekvU5165mHFN464YQRl/o/O28=",
       "skippedMessageKeys": [
         {
           "iteration": 1,
-          "messageKey": "HCMqMTg/Rk1UW2JpcHd+hYyTmqGor7a9xMvS2eDn7vU="
+          "messageKey": "HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw="
         }
       ]
     }

@@ -325,14 +325,25 @@ test('migration (c): a corrupt per-entity file is a report rejection while the r
 	const dir = await makeTempSource(async (d) => {
 		await fs.writeFile(path.join(d, 'creds.json'), minimalCreds())
 		await fs.writeFile(path.join(d, 'pre-key-9.json'), 'not json at all')
+		// HB-975 addendum 58: a shallow session envelope with no
+		// _sessions map is deep-defective — applyMigration refuses
+		// it, so the converter rejects it per file instead of
+		// reporting it moved.
 		await fs.writeFile(path.join(d, 'session-628999@s_whatsapp_net.json'), '{"version":2}')
+		// The converting entity: a genuine session record from the
+		// golden fixture.
+		await fs.copyFile(
+			path.join(FIXTURE_DIR, 'session-628333@s_whatsapp_net.json'),
+			path.join(d, 'session-628333@s_whatsapp_net.json')
+		)
 	})
 	try {
 		const result = await convertLegacyAuthState(dir)
 		assert.equal(result.preKeys.length, 0)
 		assert.equal(reportEntry(result, 'pre-key/9').status, 'rejected')
+		assert.equal(reportEntry(result, 'session/628999.1').status, 'rejected')
 		assert.equal(result.sessions.length, 1)
-		assert.equal(reportEntry(result, 'session/628999.1').status, 'moved')
+		assert.equal(reportEntry(result, 'session/628333.1').status, 'moved')
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true })
 	}

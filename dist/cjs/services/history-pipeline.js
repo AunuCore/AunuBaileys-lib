@@ -474,10 +474,14 @@ class HistorySyncService {
     async fetchChunkBytes(notification) {
         const inline = hostRead(() => notification.initialHistBootstrapInlinePayload, 'invalid-history-sync');
         if (inline !== undefined) {
-            if (!(inline instanceof Uint8Array) || inline.length === 0) {
+            // HB-1004 addendum 178: the emptiness verdict reads
+            // the intrinsic length — a Proxy-wrapped payload
+            // passed instanceof and threw a raw TypeError from
+            // the plain length read.
+            if (!(inline instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(inline) <= 0) {
                 fail('invalid-history-sync', 'the inline history payload must be a non-empty Uint8Array');
             }
-            return inflateHistoryBytes(inline);
+            return inflateHistoryBytes((0, safe_render_js_1.copyIntrinsicBytes)(inline));
         }
         const downloader = this.downloader;
         if (downloader === undefined) {
@@ -487,18 +491,38 @@ class HistorySyncService {
         const mediaKey = hostRead(() => notification.mediaKey, 'invalid-history-sync');
         const fileSha256 = hostRead(() => notification.fileSha256, 'invalid-history-sync');
         const fileEncSha256 = hostRead(() => notification.fileEncSha256, 'invalid-history-sync');
+        // HB-1004 addendum 178: the credential fields are held
+        // to their 32-byte domain at this boundary — a string
+        // key, a 5-byte hash and a numeric hash used to ride
+        // into the DownloadRequest typed as bytes, leaving
+        // the verdict to whatever downloader the host wired.
+        // A present-but-malformed field refuses the
+        // notification; a well-formed one is forwarded as an
+        // intrinsic copy, never the notification's live array.
+        const credential = (value, field) => {
+            if (value === undefined) {
+                return undefined;
+            }
+            if (!(value instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(value) !== 32) {
+                return fail('invalid-history-sync', `the history notification ${field} must be 32 bytes when present`, { field });
+            }
+            return (0, safe_render_js_1.copyIntrinsicBytes)(value);
+        };
+        const mediaKeyBytes = credential(mediaKey, 'mediaKey');
+        const fileSha256Bytes = credential(fileSha256, 'fileSha256');
+        const fileEncSha256Bytes = credential(fileEncSha256, 'fileEncSha256');
         const request = {
             mediaType: 'md-msg-hist',
             ...(typeof directPath === 'string' && directPath.length > 0 ? { directPath } : {}),
-            ...(mediaKey !== undefined ? { mediaKey } : {}),
-            ...(fileSha256 !== undefined ? { fileSha256 } : {}),
-            ...(fileEncSha256 !== undefined ? { fileEncSha256 } : {})
+            ...(mediaKeyBytes !== undefined ? { mediaKey: mediaKeyBytes } : {}),
+            ...(fileSha256Bytes !== undefined ? { fileSha256: fileSha256Bytes } : {}),
+            ...(fileEncSha256Bytes !== undefined ? { fileEncSha256: fileEncSha256Bytes } : {})
         };
         const plaintext = await (0, thenable_js_1.adoptThenable)(downloader.downloadMedia(request));
-        if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
+        if (!(plaintext instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(plaintext) <= 0) {
             fail('invalid-history-sync', 'the history download returned no bytes');
         }
-        return inflateHistoryBytes(plaintext);
+        return inflateHistoryBytes((0, safe_render_js_1.copyIntrinsicBytes)(plaintext));
     }
     /** The status tracker: exact recorded semantics, one verdict per sync episode. */
     trackStatus(syncType, progress) {

@@ -34,6 +34,7 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly senderKeyStates;
     private readonly retiredSenderKeyIds;
     private readonly groupSenderKeyHolders;
+    private readonly signedPreKeyIdentityStamps;
     constructor(options?: InMemorySignalStoreOptions);
     /**
      * Capacity evictions so far, per collection kind. A read-only
@@ -53,6 +54,7 @@ export declare class InMemorySignalStore implements SignalStore {
     savePreKey(record: PreKeyRecord): Promise<void>;
     removePreKey(keyId: number): Promise<void>;
     preKeyIds(): Promise<number[]>;
+    private assertStoredSignedPreKeySignature;
     loadSignedPreKey(keyId?: number): Promise<SignedPreKeyRecord | undefined>;
     saveSignedPreKey(record: SignedPreKeyRecord): Promise<void>;
     /** HB-864: enumerate the stored signed pre-key ids instead of probing. */
@@ -69,6 +71,8 @@ export declare class InMemorySignalStore implements SignalStore {
     saveSession(address: string, serialized: string): Promise<void>;
     loadPeerIdentity(identifier: string): Promise<Uint8Array | undefined>;
     savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>;
+    /** HB-975 addendum 60: enumerate the stored sender-key state keys for a migration emptiness proof. */
+    senderKeyStateKeys(): Promise<string[]>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
     loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined>;

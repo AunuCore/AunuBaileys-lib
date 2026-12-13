@@ -143,6 +143,8 @@ const canonicalOutboundParticipant = (value, what) => {
 const MAX_PARTICIPANTS = 1024;
 /** HB-982 addendum 41: roster entries examined per group parse — the participant cap counts valid unique participants, so invalid/duplicate entries ahead of a valid one no longer spend it; this separate budget keeps the scan itself bounded. */
 const MAX_PARTICIPANT_EXAMINE = 8192;
+/** HB-982 addendum 98: children examined per group response scan (metadata, invite code, accept-invite candidates) — the candidate filters count usable answers, so this separate budget bounds the raw scan itself; every child examined spends it, whatever its tag. */
+const MAX_RESPONSE_CHILD_EXAMINE = 8192;
 /** Total participantsUpdate bound per call (HB-982 addendum 66): sixteen stanzas at most, so one call's wire work stays bounded however the per-stanza batching slices it. */
 const MAX_PARTICIPANTS_UPDATE_TOTAL = MAX_PARTICIPANTS * 16;
 /** HB-982 addendum 49: group entries examined per bulk participating pass — the group cap counts successfully parsed groups, so malformed entries ahead of a valid one no longer spend it. */
@@ -665,7 +667,15 @@ exports.parseGroupNode = parseGroupNode;
 const parseMetadataResponse = (result, requested) => {
     let firstParsed;
     let firstError;
+    // HB-982 addendum 98: the scan counts every child examined —
+    // junk children ahead of the group answer used to be walked
+    // (and each group candidate fully parsed) without bound.
+    let childrenExamined = 0;
     for (const { tag, node } of (0, iq_js_1.iterateChildren)(result)) {
+        childrenExamined += 1;
+        if (childrenExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+            break;
+        }
         if (tag !== 'group') {
             continue;
         }
@@ -699,7 +709,14 @@ const parseMetadataResponse = (result, requested) => {
  * behind it. The first invite carrying a code wins.
  */
 const inviteCodeOf = (result) => {
+    // HB-982 addendum 98: same examined budget as the metadata
+    // scan — every child examined spends it.
+    let childrenExamined = 0;
     for (const { tag, node } of (0, iq_js_1.iterateChildren)(result)) {
+        childrenExamined += 1;
+        if (childrenExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+            break;
+        }
         if (tag !== 'invite') {
             continue;
         }
@@ -1153,29 +1170,47 @@ class GroupsService {
         if (cached === undefined) {
             return;
         }
+        let mergedChanged = false;
         if (subjectMerge !== undefined) {
+            mergedChanged = mergedChanged || cached.subject !== subjectMerge;
             cached.subject = subjectMerge;
         }
         if (descriptionMerge !== undefined) {
+            mergedChanged = mergedChanged || cached.description !== descriptionMerge;
             cached.description = descriptionMerge;
         }
         if (descriptionIdMerge !== undefined) {
+            mergedChanged = mergedChanged || cached.descriptionId !== descriptionIdMerge;
             cached.descriptionId = descriptionIdMerge;
         }
         if (typeof announce === 'boolean') {
+            mergedChanged = mergedChanged || cached.announce !== announce;
             cached.announce = announce;
         }
         if (typeof restrict === 'boolean') {
+            mergedChanged = mergedChanged || cached.restrict !== restrict;
             cached.restrict = restrict;
         }
         if (typeof joinApprovalMode === 'boolean') {
+            mergedChanged = mergedChanged || cached.joinApprovalMode !== joinApprovalMode;
             cached.joinApprovalMode = joinApprovalMode;
         }
         if (ephemeralValid) {
+            mergedChanged = mergedChanged || cached.ephemeralDuration !== ephemeralDuration;
             cached.ephemeralDuration = ephemeralDuration;
         }
         if (memberAddMode === 'admin' || memberAddMode === 'all_member') {
+            mergedChanged = mergedChanged || cached.memberAddMode !== memberAddMode;
             cached.memberAddMode = memberAddMode;
+        }
+        // HB-912 addendum 8: a merge that changed the entry is the
+        // newest activity on it, so it refreshes LRU recency like a
+        // cache hit does — mutating in place left the just-merged
+        // group the oldest entry, and the next insert evicted it
+        // (merge included) ahead of untouched groups.
+        if (mergedChanged) {
+            this.metadataCache.delete(key);
+            this.metadataCache.set(key, cached);
         }
         // The ticket retirement and sequence move for this merge
         // already landed above the cached check (HB-795 add. 4 B2 /
@@ -1262,9 +1297,15 @@ class GroupsService {
             }
             return metadata;
         })();
-        if (!fresh) {
-            this.metadataInFlight.set(key, fetch);
-        }
+        // HB-795 addendum 41: a fresh fetch registers as the
+        // in-flight fetch too, replacing the superseded entry — a
+        // normal caller arriving after the fresh fetch started used
+        // to attach to the older fetch (whose ticket the fresh one
+        // retired) and receive its stale snapshot while the cache
+        // went on to hold the fresh one. The settle handlers below
+        // only delete the entry while it still names their own
+        // fetch, so replacing it here cannot strand the fresh one.
+        this.metadataInFlight.set(key, fetch);
         void fetch.then(() => {
             if (this.metadataInFlight.get(key) === fetch)
                 this.metadataInFlight.delete(key);
@@ -1723,6 +1764,22 @@ class GroupsService {
                 if (!sawActionNode) {
                     throw new errors_js_1.KernelError('groups/invalid-response', `participants update response carried no <${action}> node`, { action });
                 }
+                // HB-852 addendum 3: a requested participant the
+                // response never named — or named only with a
+                // malformed status, which earns no outcome above —
+                // used to vanish from the result while the call
+                // resolved as a partial success. Every requested
+                // participant earns an explicit outcome; an
+                // unanswered one is 'missing', a failure the host
+                // can act on, never a fabricated '200'. The fill
+                // runs after candidate selection so an empty first
+                // container still yields to a fuller one behind it.
+                const answeredJids = new Set(batchOutcomes.map((entry) => entry.jid));
+                for (const participant of batch) {
+                    if (!answeredJids.has(participant)) {
+                        batchOutcomes.push({ jid: participant, status: 'missing' });
+                    }
+                }
                 outcomes.push(...batchOutcomes);
                 // HB-852 add. 1, layered with the element guard above
                 // (mirroring HB-682 add. 1 on the inbound side): a batch
@@ -1822,7 +1879,14 @@ class GroupsService {
         // as the joined group. Bind it through normalizeGroupId;
         // a refusal takes the same recovery error as a missing jid.
         let joined;
+        // HB-982 addendum 98: the candidate scan counts every
+        // child examined, like the metadata scan.
+        let candidatesExamined = 0;
         for (const { tag: candidateTag, node: candidate } of (0, iq_js_1.iterateChildren)(result)) {
+            candidatesExamined += 1;
+            if (candidatesExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+                break;
+            }
             if (candidateTag !== 'group') {
                 continue;
             }
@@ -1867,7 +1931,14 @@ class GroupsService {
         // success, not an absent one — it states no verdict and
         // never returns ' ' as fact.
         let joinedWithoutJid = false;
+        // HB-982 addendum 98: both candidate scans count every
+        // child examined, like the metadata scan.
+        let joinedExamined = 0;
         for (const { tag: candidateTag, node: candidate } of (0, iq_js_1.iterateChildren)(result)) {
+            joinedExamined += 1;
+            if (joinedExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+                break;
+            }
             if (candidateTag !== 'group') {
                 continue;
             }
@@ -1893,7 +1964,12 @@ class GroupsService {
             return { status: 'joined' };
         }
         let pendingWithoutJid = false;
+        let pendingExamined = 0;
         for (const { tag: candidateTag, node: candidate } of (0, iq_js_1.iterateChildren)(result)) {
+            pendingExamined += 1;
+            if (pendingExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+                break;
+            }
             if (candidateTag !== 'membership_approval_request') {
                 continue;
             }

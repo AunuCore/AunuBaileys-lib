@@ -332,18 +332,19 @@ test('HB-609 add. 31 control: trust refusal against an OPEN session is the corru
 
 // ---- HB-609 addendum 36: by-design pin ------------------------------------------------
 
-test('HB-609 add. 36 (by-design): fresh pkmsg from a reinstalled peer against the old pin stays signal/decrypt-failed', async () => {
+test('HB-609 add. 36: fresh pkmsg from a reinstalled peer against the old pin answers signal/identity-changed', async () => {
 	const { b } = await pairedPeers()
 	const aNew = new EngineSignalProvider(new InMemorySignalStore())
 	await aNew.processPeerBundle(B_PEER, await bundleFor(b, 700))
 	const pkNew = await aNew.encryptForPeer(B_PEER, enc.encode('fresh start'))
 	assert.equal(pkNew.kind, 'pkmsg')
 	// The pin still holds the OLD identity: initIncoming refuses
-	// before any session is touched. By the Batch A1 decision this
-	// stays a decrypt failure — the service's 3-strike reset is
-	// the recovery that admits the new identity (a non-strike
-	// classification without a reset would wedge the peer).
-	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', pkNew.body)), 'signal/decrypt-failed')
+	// before any session is touched. HB-570 addendum 2 supersedes
+	// the Batch A1 by-design decrypt-failed pin: the engine's
+	// trust refusal is its own verdict, so the recovery
+	// (resetPeer, admitting the new identity) is named directly
+	// instead of arriving via the 3-strike reset.
+	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', pkNew.body)), 'signal/identity-changed')
 })
 
 // ---- HB-609 addendum 32: our own sending chain ------------------------------------------

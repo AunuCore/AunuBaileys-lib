@@ -211,6 +211,20 @@ const checkedKeyBytes = (value, expectedLength, label) => {
         return undefined;
     }
 };
+/** Prefix a raw 32-byte public key into the 33-byte stored form the consistency proofs speak. */
+const prefixedPublicKey = (rawPublicKey) => Buffer.concat([Buffer.from([0x05]), rawPublicKey]);
+/** Whether a signed pre-key signature verifies against an identity public key (both raw 32-byte forms). */
+const signedPreKeySignatureVerifies = (pairPublicKey, signature, identityPublicKey) => {
+    try {
+        (0, signal_store_js_1.assertSignedPreKeySignatureConsistent)(prefixedPublicKey(pairPublicKey), signature, prefixedPublicKey(identityPublicKey), (reason) => {
+            throw new Error(reason);
+        });
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /** Find a key pair under the spellings the predecessor format uses (`public`/`private`, `pubKey`/`privKey`). */
 const pairBytes = (candidate, label) => {
     const publicBytes = checkedKeyBytes(candidate['public'] ?? candidate['pubKey'], 32, `${label}.public`);
@@ -483,6 +497,18 @@ const convertCreds = async (dir, report) => {
         else if (!pair || !signature) {
             report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey does not carry a usable key pair and 64-byte signature');
         }
+        else if (!(0, signal_store_js_1.isKeyPairConsistent)(prefixedPublicKey(pair.publicKey), pair.privateKey)) {
+            // HB-975 addendum 59 (converter facet): shape is not
+            // consistency. A mismatched pair — or a signature
+            // that does not verify against the creds identity
+            // below — was reported moved and then refused by
+            // applyMigration, vetoing the whole account over
+            // one component the provider can simply re-mint.
+            report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey key pair is inconsistent; the v3 provider will generate a fresh one');
+        }
+        else if (!signedPreKeySignatureVerifies(pair.publicKey, signature, creds.identityKey.publicKey)) {
+            report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey signature does not verify against the legacy identity key; the v3 provider will generate a fresh one');
+        }
         else {
             signedPreKey = { keyId, keyPair: { publicKey: pair.publicKey, privateKey: pair.privateKey }, signature };
             report.add('creds/signed-pre-key', 'moved', `signed pre-key ${keyId} carried over`);
@@ -523,7 +549,9 @@ const convertCreds = async (dir, report) => {
                 // destination refuses it, so reject the entry here
                 // instead of reporting it moved and letting
                 // applyMigration refuse the whole result.
-                if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05) {
+                // HB-975 addendum 59: the all-zero point is refused
+                // by the destination the same way.
+                if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05 || keyBytes.subarray(1).every((byte) => byte === 0)) {
                     rejected += 1;
                     continue;
                 }
@@ -663,6 +691,14 @@ const convertPreKeyFile = async (dir, name, idText, result, report, seen) => {
         report.add(`pre-key/${keyId}`, 'rejected', 'pre-key file does not carry a usable 32-byte key pair', name);
         return;
     }
+    // HB-975 addendum 58: lengths are not consistency. A pair
+    // whose halves do not prove each other was reported moved
+    // and then refused by applyMigration, vetoing the whole
+    // account over one file.
+    if (!(0, signal_store_js_1.isKeyPairConsistent)(prefixedPublicKey(pair.publicKey), pair.privateKey)) {
+        report.add(`pre-key/${keyId}`, 'rejected', 'pre-key file key pair is inconsistent', name);
+        return;
+    }
     seen.preKeyIds.add(keyId);
     result.preKeys.push({ keyId, keyPair: { publicKey: pair.publicKey, privateKey: pair.privateKey } });
     report.add(`pre-key/${keyId}`, 'moved', 'one-time pre-key carried over', name);
@@ -710,6 +746,21 @@ const convertSessionFile = async (dir, name, identifier, result, report, seen) =
     const serializedSession = serializeRecord(read.value);
     if (serializedSession === undefined) {
         report.add(`session/${address}`, 'rejected', 'session record nests deeper than the conversion depth cap', name);
+        return;
+    }
+    // HB-975 addendum 58: the envelope above is not the record.
+    // A session whose entries fail the store's deep-shape guard
+    // (no indexInfo, a mismatched base key, an inconsistent
+    // ephemeral pair) was reported moved and then refused by
+    // applyMigration, vetoing the whole account. Run the same
+    // guard applyMigration runs, per file, here.
+    try {
+        (0, signal_store_js_1.assertSerializedSessionConsistent)(read.value, (reason) => {
+            throw new Error(reason);
+        });
+    }
+    catch {
+        report.add(`session/${address}`, 'rejected', 'session record does not carry a consistent serialized session', name);
         return;
     }
     seen.sessionAddresses.add(address);
@@ -822,6 +873,12 @@ const senderKeyStateFromRecord = (value) => {
     if (!signingPublicKey) {
         return undefined;
     }
+    // HB-975 addendum 59: the all-zero point is not a signing
+    // public key — every destination load refuses it, so the
+    // entry does not map.
+    if (signingPublicKey.subarray(1).every((byte) => byte === 0)) {
+        return undefined;
+    }
     const state = {
         keyId: keyIdRaw,
         iteration: iterationRaw,
@@ -878,6 +935,19 @@ const senderKeyStateFromRecord = (value) => {
             state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration);
             state.skippedMessageKeys = state.skippedMessageKeys.slice(-MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
         }
+    }
+    // HB-975 addendum 61: shape is not consistency. A signing
+    // private key that is not the pair of the signing public
+    // key was reported moved and then refused by
+    // applyMigration, vetoing the whole account. Run the same
+    // consistency guard applyMigration runs, per file, here.
+    try {
+        (0, signal_store_js_1.assertSenderKeyStateConsistent)(state, (reason) => {
+            throw new Error(reason);
+        });
+    }
+    catch {
+        return undefined;
     }
     return state;
 };
@@ -1205,6 +1275,13 @@ exports.convertLegacyAuthState = convertLegacyAuthState;
  * mappings to the IdentityMap when one is supplied. App-state sync
  * keys and versions have no v3 store slot yet and stay in the result
  * for the host (see the note on MigrationResult).
+ *
+ * The target stores must be EMPTY (HB-975 addendum 60): applying
+ * into a store that already holds an account would overwrite its
+ * creds and identity while its pre-keys, sessions, pins and
+ * sender-key states survived under the new identity. A non-empty
+ * target is refused with `migration/bad-targets` before the first
+ * write; clear the target store first.
  */
 const applyMigration = async (result, targets) => {
     // HB-975 add. 2 + HB-1004 add. 27: snapshot the targets and
@@ -1248,6 +1325,20 @@ const applyMigration = async (result, targets) => {
     const savePeerIdentity = readTarget(() => signalStore.savePeerIdentity);
     const saveSenderKeyState = readTarget(() => signalStore.saveSenderKeyState);
     const savePreKeyHighWater = readTarget(() => signalStore.savePreKeyHighWater);
+    // HB-975 addendum 60: the load surface the emptiness proof
+    // below reads, snapshotted and guarded like the save
+    // surface — a throwing getter is bad-targets, never a raw
+    // escape after partial writes.
+    const loadCreds = readTarget(() => credsStore.load);
+    const loadIdentity = readTarget(() => signalStore.loadIdentity);
+    const loadRegistrationId = readTarget(() => signalStore.loadRegistrationId);
+    const loadPreKeyIds = readTarget(() => signalStore.preKeyIds);
+    const loadCurrentSignedPreKey = readTarget(() => signalStore.loadSignedPreKey);
+    const loadSignedPreKeyIds = readTarget(() => signalStore.signedPreKeyIds);
+    const loadSessionAddresses = readTarget(() => signalStore.sessionAddresses);
+    const loadPeerIdentityIds = readTarget(() => signalStore.peerIdentityIds);
+    const loadSenderKeyStateKeys = readTarget(() => signalStore.senderKeyStateKeys);
+    const loadPreKeyHighWater = readTarget(() => signalStore.loadPreKeyHighWater);
     const linkIdentity = readTarget(() => identityMapRaw && typeof identityMapRaw === 'object' && !Array.isArray(identityMapRaw) ? identityMapRaw.link : undefined);
     if (typeof saveCreds !== 'function' ||
         typeof saveIdentity !== 'function' ||
@@ -1258,6 +1349,16 @@ const applyMigration = async (result, targets) => {
         typeof savePeerIdentity !== 'function' ||
         typeof saveSenderKeyState !== 'function' ||
         (savePreKeyHighWater !== undefined && typeof savePreKeyHighWater !== 'function') ||
+        // The required load slots are judged in the emptiness
+        // proof below, not here: a poisoned result must keep its
+        // bad-result verdict even against a save-only target,
+        // while a target whose emptiness cannot be proven still
+        // refuses before the first write.
+        (loadSignedPreKeyIds !== undefined && typeof loadSignedPreKeyIds !== 'function') ||
+        (loadSessionAddresses !== undefined && typeof loadSessionAddresses !== 'function') ||
+        (loadPeerIdentityIds !== undefined && typeof loadPeerIdentityIds !== 'function') ||
+        (loadSenderKeyStateKeys !== undefined && typeof loadSenderKeyStateKeys !== 'function') ||
+        (loadPreKeyHighWater !== undefined && typeof loadPreKeyHighWater !== 'function') ||
         (identityMapRaw !== undefined && typeof linkIdentity !== 'function')) {
         badTargets();
     }
@@ -1463,6 +1564,15 @@ const applyMigration = async (result, targets) => {
         if (!(0, signal_store_js_1.isKeyPairConsistent)(pair.publicKey, pair.privateKey)) {
             badResult('applyMigration needs result.signedPreKey to carry a consistent key pair', 'signedPreKey');
         }
+        // HB-975 addendum 59: pair consistency is not signature
+        // consistency. The store verifies the signature against
+        // the identity saved moments earlier in this same apply,
+        // so a garbage signature (or one made by another
+        // identity) used to refuse mid-apply, after creds and
+        // identity had landed. Verify against the creds
+        // identity — in its prefixed stored form — here.
+        const pairPublicPrefixed = pair.publicKey.length === 32 ? prefixedPublicKey(pair.publicKey) : pair.publicKey;
+        (0, signal_store_js_1.assertSignedPreKeySignatureConsistent)(pairPublicPrefixed, signature, prefixedPublicKey(creds.identityKey.publicKey), (reason) => badResult(`applyMigration needs result.signedPreKey signature to verify against the creds identity: ${reason}`, 'signedPreKey'));
         signedPreKey = {
             keyId: keyId,
             keyPair: keyPair,
@@ -1510,7 +1620,11 @@ const applyMigration = async (result, targets) => {
             !fitsStoreKey('peer-identity:', identifier) ||
             !identityKey ||
             identityKey.length !== 33 ||
-            identityKey[0] !== 0x05) {
+            identityKey[0] !== 0x05 ||
+            // HB-975 addendum 59: the all-zero point is refused
+            // by the store at save; refuse it here, before any
+            // write, instead of mid-apply.
+            identityKey.subarray(1).every((byte) => byte === 0)) {
             badResult('applyMigration needs every result.peerIdentities entry to carry a non-empty identifier and identity key bytes', 'peerIdentities');
         }
         peerIdentities.push({ identifier: identifier, identityKey: identityKey });
@@ -1543,6 +1657,9 @@ const applyMigration = async (result, targets) => {
             !signingPublicKey ||
             signingPublicKey.length !== 33 ||
             signingPublicKey[0] !== 0x05 ||
+            // HB-975 addendum 59: the all-zero signing point is
+            // refused by the store at save; refuse it here.
+            signingPublicKey.subarray(1).every((byte) => byte === 0) ||
             !Array.isArray(skippedRaw)) {
             badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys');
         }
@@ -1652,6 +1769,72 @@ const applyMigration = async (result, targets) => {
         badResult('applyMigration needs result.nextPreKeyId to be an integer inside the pre-key id space when present', 'nextPreKeyId');
     }
     const nextPreKeyId = nextPreKeyIdRaw;
+    // HB-975 addendum 60: the target must be proven empty
+    // before the first write. Applying into a store that
+    // already holds an account merged silently: creds and
+    // identity were overwritten while the previous account's
+    // pre-keys, sessions, pins and sender-key states survived
+    // under the new identity. Every slot the targets can
+    // enumerate is probed; a slot that cannot be read cannot
+    // be proven empty and refuses the same way. Clear the
+    // target store (or apply into a fresh one) to migrate.
+    const nonEmptyTarget = (slot) => {
+        throw migrationError('bad-targets', `applyMigration target store is not empty (${slot} already holds a record); clear the target store before migrating into it`, { slot });
+    };
+    const probeTarget = async (slot, read) => {
+        try {
+            return await read();
+        }
+        catch (error) {
+            if (error instanceof errors_js_1.KernelError && error.code === 'migration/bad-targets') {
+                throw error;
+            }
+            return nonEmptyTarget(`${slot} could not be read to prove it empty`);
+        }
+    };
+    const probeRequired = async (slot, method, read) => {
+        if (typeof method !== 'function') {
+            return nonEmptyTarget(`${slot} cannot be proven empty (the target store has no load method for it)`);
+        }
+        return probeTarget(slot, read);
+    };
+    if ((await probeRequired('creds', loadCreds, () => loadCreds.call(credsStore))) !== undefined) {
+        nonEmptyTarget('creds');
+    }
+    if ((await probeRequired('signal identity', loadIdentity, () => loadIdentity.call(signalStore))) !== undefined) {
+        nonEmptyTarget('signal identity');
+    }
+    if ((await probeRequired('registration id', loadRegistrationId, () => loadRegistrationId.call(signalStore))) !== undefined) {
+        nonEmptyTarget('registration id');
+    }
+    const probeEnumeration = async (slot, read) => {
+        const entries = await probeTarget(slot, read);
+        if (!Array.isArray(entries)) {
+            nonEmptyTarget(`${slot} enumeration did not answer a list`);
+        }
+        if (entries.length > 0) {
+            nonEmptyTarget(slot);
+        }
+    };
+    await probeEnumeration('pre-keys', () => probeRequired('pre-keys', loadPreKeyIds, () => loadPreKeyIds.call(signalStore)));
+    if (loadSignedPreKeyIds !== undefined) {
+        await probeEnumeration('signed pre-keys', () => loadSignedPreKeyIds.call(signalStore));
+    }
+    else if ((await probeRequired('signed pre-key', loadCurrentSignedPreKey, () => loadCurrentSignedPreKey.call(signalStore))) !== undefined) {
+        nonEmptyTarget('signed pre-key');
+    }
+    if (loadSessionAddresses !== undefined) {
+        await probeEnumeration('sessions', () => loadSessionAddresses.call(signalStore));
+    }
+    if (loadPeerIdentityIds !== undefined) {
+        await probeEnumeration('peer identities', () => loadPeerIdentityIds.call(signalStore));
+    }
+    if (loadSenderKeyStateKeys !== undefined) {
+        await probeEnumeration('sender-key states', () => loadSenderKeyStateKeys.call(signalStore));
+    }
+    if (loadPreKeyHighWater !== undefined && (await probeTarget('pre-key high-water mark', () => loadPreKeyHighWater.call(signalStore))) !== undefined) {
+        nonEmptyTarget('pre-key high-water mark');
+    }
     await saveCreds.call(credsStore, creds);
     // Representation translation at this boundary: credentials hold the
     // identity public key as 32 raw bytes (the creds normalization

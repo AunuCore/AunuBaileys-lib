@@ -334,12 +334,16 @@ test('HB-751 add. 2 control: a chain below the ceiling encrypts and decrypts nor
 
 const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', import.meta.url)
 
+// HB-975 addendum 61: the converter proves the signing pair
+// per file, so the records carry a genuine pair in whichever
+// public-key spelling the test exercises.
+const genuineSigning = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const legacySenderKeyRecord = (publicBytes) => ({
 	_senderKeyStates: [
 		{
 			senderKeyId: 7,
 			senderChainKey: { iteration: 3, seed: b64(new Uint8Array(32).fill(0xaa)) },
-			senderSigningKey: { public: b64(publicBytes), private: b64(new Uint8Array(32).fill(0xbb)) },
+			senderSigningKey: { public: b64(publicBytes), private: b64(genuineSigning.privateKey) },
 			senderMessageKeys: []
 		}
 	]
@@ -359,7 +363,7 @@ const convertSenderKeyOnly = async (fileContent) => {
 }
 
 test('HB-680 add. 1: a 32-byte raw signing public key is prefixed to 33 bytes and moved', async () => {
-	const raw = new Uint8Array(32).fill(0x07)
+	const raw = genuineSigning.publicKey.slice(1)
 	const { result, entry } = await convertSenderKeyOnly(JSON.stringify(legacySenderKeyRecord(raw)))
 	assert.equal(entry?.status, 'moved')
 	assert.equal(result.senderKeys.length, 1)
@@ -370,7 +374,7 @@ test('HB-680 add. 1: a 32-byte raw signing public key is prefixed to 33 bytes an
 })
 
 test('HB-680 add. 1: the 32-byte form also moves inside the BufferJSON envelope', async () => {
-	const raw = new Uint8Array(32).fill(0x07)
+	const raw = genuineSigning.publicKey.slice(1)
 	const record = legacySenderKeyRecord(raw)
 	const envelope = { type: 'Buffer', data: b64(new TextEncoder().encode(JSON.stringify(record))) }
 	const { result, entry } = await convertSenderKeyOnly(JSON.stringify(envelope))
@@ -387,8 +391,7 @@ test('HB-680 add. 1: a signing public key of another length (31 bytes) is still 
 })
 
 test('HB-680 add. 1 control: a 33-byte prefixed signing public key moves unchanged', async () => {
-	const prefixed = new Uint8Array(33).fill(0x07)
-	prefixed[0] = 0x05
+	const prefixed = genuineSigning.publicKey
 	const { result, entry } = await convertSenderKeyOnly(JSON.stringify(legacySenderKeyRecord(prefixed)))
 	assert.equal(entry?.status, 'moved')
 	assert.deepEqual([...result.senderKeys[0].state.signingPublicKey], [...prefixed])

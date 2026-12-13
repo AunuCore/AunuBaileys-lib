@@ -377,11 +377,14 @@ test('HB-739: a pre-key file in BufferJSON base64 shape migrates byte-exact', as
 
 test('HB-739: a sender-key file with nested BufferJSON base64 material migrates', async (t) => {
 	// Built the way the legacy store wrote it: the outer envelope AND
-	// every nested byte field in BufferJSON base64 shape.
+	// every nested byte field in BufferJSON base64 shape. The
+	// signing pair is genuine (HB-975 addendum 61: the converter
+	// proves the pair per file).
+	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	const state = {
 		senderKeyId: 51,
 		senderChainKey: { iteration: 3, seed: bufJson(bytes(32, 0x51)) },
-		senderSigningKey: { public: bufJson(bytes(33, 0x05)), private: bufJson(bytes(32, 0xbb)) },
+		senderSigningKey: { public: bufJson(signing.publicKey), private: bufJson(signing.privateKey) },
 		senderMessageKeys: []
 	}
 	const envelope = { type: 'Buffer', data: b64(Buffer.from(JSON.stringify([state]), 'utf8')) }

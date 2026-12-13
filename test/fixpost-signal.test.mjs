@@ -214,9 +214,11 @@ test('HB-550 facet control: after a SUCCESSFUL init the pin still fails closed a
 	const alice = new EngineSignalProvider(new InMemorySignalStore())
 	await alice.processPeerBundle(B_ID, await bundleFor(bob))
 	const malloryBundle = await bundleFor(mallory)
+	// HB-570 addendum 2: the trust refusal carries the
+	// identity-changed verdict, not the generic init failure.
 	await assert.rejects(
 		() => alice.processPeerBundle(B_ID, malloryBundle),
-		isSignalErrorWithCode('signal/session-init-failed')
+		isSignalErrorWithCode('signal/identity-changed')
 	)
 })
 
@@ -280,7 +282,7 @@ test('HB-570: resetPeer is the explicit recovery path for a reinstalled peer; ev
 	// the fail-closed pin still rejects the new bundle (HB-410 holds).
 	const bobV2 = new EngineSignalProvider(new InMemorySignalStore())
 	const bundleV2 = await bundleFor(bobV2, 700)
-	await assert.rejects(() => alice.processPeerBundle(B_ID, bundleV2), isSignalErrorWithCode('signal/session-init-failed'))
+	await assert.rejects(() => alice.processPeerBundle(B_ID, bundleV2), isSignalErrorWithCode('signal/identity-changed'))
 
 	assert.equal(typeof alice.resetPeer, 'function', 'provider exposes no peer recovery surface')
 	await alice.resetPeer(B_ID)

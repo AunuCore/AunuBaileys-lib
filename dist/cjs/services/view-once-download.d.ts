@@ -7,6 +7,17 @@ export interface ViewOnceDownloadResult {
     data: Uint8Array;
     caption?: string;
 }
+/**
+ * HB-1004 addendum 179: a message identity pinned at one read.
+ * Lookup, remember, re-fetch, and recovery all key on the pin —
+ * re-reading chatId/id at each boundary let a flipping getter
+ * pass the eviction lookup under one identity and store under
+ * another, evicting the good copy the guard exists to protect.
+ */
+type IdentityPin = {
+    chatId: string;
+    id: string;
+};
 export interface ViewOnceDownloaderOptions {
     /** Recent-message store used as the credential-recovery source (D-1709-A). A default store is owned when none is injected. */
     recentMessages?: RecentMessageStore;
@@ -116,7 +127,7 @@ export declare class RecentMessageStore {
      */
     private clockNow;
     /** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
-    remember(message: StoredMessage): void;
+    remember(message: StoredMessage, pinnedIdentity?: IdentityPin): void;
     /** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */
     get(chatId: string, id: string): StoredMessage | undefined;
     get size(): number;
@@ -145,4 +156,5 @@ export interface RawMessageBase {
 export declare const extractViewOnceFromRawMessage: (rawBytes: unknown, base: RawMessageBase) => StoredMessage | undefined;
 /** Recorded one-call surface: download a view-once message's media through a download port. */
 export declare const downloadViewOnce: (download: ViewOnceDownloadPort, message: StoredMessage, quoted?: StoredMessage) => Promise<ViewOnceDownloadResult>;
+export {};
 //# sourceMappingURL=view-once-download.d.ts.map

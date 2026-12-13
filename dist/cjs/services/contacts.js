@@ -17,6 +17,7 @@ const thenable_js_1 = require("../kernel/thenable.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const appstate_js_1 = require("./appstate.js");
 const iq_js_1 = require("./iq.js");
+const media_js_1 = require("./media.js");
 const usync_protocols_js_1 = require("./usync-protocols.js");
 /**
  * HB-1018 addendum 13: a whitespace-only identifier names nobody,
@@ -184,6 +185,8 @@ const MAX_PHONE_DIGITS = 32;
 const MAX_ONWHATSAPP_TOTAL = MAX_USYNC_USERS * 16;
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096;
+/** HB-878 addendum 23: children the profile-picture scan examines before giving up (the sibling examined-budget shape). */
+const MAX_PICTURE_EXAMINED = 8192;
 class ContactsService {
     port;
     bus;
@@ -611,12 +614,27 @@ class ContactsService {
         // HB-609 addendum 58: the first <picture> child
         // used to decide — a url-less first picture
         // shadowed the url-bearing one behind it.
+        // HB-878 addendum 23: the url itself returned
+        // verbatim — http, a foreign host, userinfo, a
+        // non-default port, control bytes and a 100k
+        // locator all reached the host to fetch. A
+        // candidate now passes the media locator predicate
+        // (https, allowlisted media host, locator length
+        // cap, no userinfo/port/control); a candidate that
+        // fails is skipped like a url-less picture, so a
+        // usable one behind it still wins. The scan runs
+        // under an examined budget like its siblings.
+        let picturesExamined = 0;
         for (const { tag: pictureTag, node: picture } of (0, iq_js_1.iterateChildren)(result)) {
+            picturesExamined += 1;
+            if (picturesExamined > MAX_PICTURE_EXAMINED) {
+                break;
+            }
             if (pictureTag !== 'picture') {
                 continue;
             }
             const url = (0, iq_js_1.attrOf)(picture, 'url');
-            if (url !== undefined) {
+            if (url !== undefined && (0, media_js_1.isValidMediaDownloadUrl)(url)) {
                 return url;
             }
         }

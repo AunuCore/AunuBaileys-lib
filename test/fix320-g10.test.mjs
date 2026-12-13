@@ -492,7 +492,11 @@ test('HB-676 add. 54: then()-returning-rejected stays isolated at version await 
 		})
 		assert.deepEqual(await store.resolve(), [2, 3000, 1056665999])
 		assert.equal(JSON.parse(written).version[2], 1056665999)
-		assert.deepEqual(await store.remembered(), [2, 3000, 1056665813])
+		// HB-1000 addendum 4: remembered() floors at the highest
+		// version this process committed, so a storage read that
+		// still answers the pre-write value cannot regress the
+		// remembered version below the landed write.
+		assert.deepEqual(await store.remembered(), [2, 3000, 1056665999])
 	})
 })
 

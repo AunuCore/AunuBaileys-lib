@@ -7,6 +7,8 @@
 // store, listed per author, and a fetch pulls a batch of stored
 // messages through the extractor into the store. No wire shape is
 // involved; this is the local bookkeeping the donor names.
+import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
 export const STATUS_BROADCAST_JID = 'status@broadcast';
@@ -176,6 +178,35 @@ const sanitizeStatusTimestamp = (timestamp) => typeof timestamp === 'number' &&
     ? timestamp
     : 0;
 /**
+ * HB-849 addendum 15: one author, several spellings — the store
+ * kept the author verbatim, so a device-spelled author
+ * ('628111:5@...') missed the canonical lookup and the same post
+ * saved under two spellings duplicated. A user address with a
+ * digit userpart canonicalises (leading zeros and a device suffix
+ * drop, a bare digit author keys as its phone-number address);
+ * anything else keeps its spelling, so an author outside the user
+ * domains still stores and matches verbatim.
+ */
+const canonicalStatusAuthor = (value) => {
+    if (/^\d+$/.test(value)) {
+        const user = value.replace(/^0+(?=\d)/, '');
+        return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@s.whatsapp.net` : value;
+    }
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return value;
+    }
+    const kind = classifyAddress(value);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return value;
+    }
+    if (!/^\d+$/.test(parsed.user)) {
+        return value;
+    }
+    const user = parsed.user.replace(/^0+(?=\d)/, '');
+    return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@${parsed.server}` : value;
+};
+/**
  * Extract a status entry from a stored message (D-1709-B): only a
  * message committed in the broadcast status chat is a status post;
  * anything else extracts to undefined.
@@ -253,7 +284,7 @@ export const extractStatusEntry = (message) => {
     }
     return {
         id,
-        author: from,
+        author: canonicalStatusAuthor(from),
         // HB-974 addenda 7 + 23: the timestamp takes the
         // epoch domain — a negative, fractional or
         // astronomical value used to be stored verbatim
@@ -274,6 +305,56 @@ export const MAX_STATUS_FETCH_BATCH = 10_000;
 const MAX_FETCH_BATCH = MAX_STATUS_FETCH_BATCH;
 /** HB-982 addendum 58: raw entries fetchStatuses examines per call — the batch cap counts extracted, deduplicated entries, so non-status/duplicate entries ahead of a valid one no longer spend it; this separate budget keeps the pull bounded. */
 const MAX_FETCH_EXAMINED = 100_000;
+/** HB-982 addendum 102: byte budget for the copies one fetchStatuses call retains in its result — the entry caps alone let a 10.000-entry batch of 1 MiB contents retain gigabytes of result copies for a far smaller store. */
+export const MAX_STATUS_FETCH_RESULT_BYTES = 16 * 1024 * 1024;
+/**
+ * Retained-size estimate of one copied content value, for the
+ * fetch result budget: string and key lengths plus intrinsic byte
+ * lengths, with a per-node allowance. Cycle-safe and depth-capped
+ * like the copy it measures; a value the copy accepted measures
+ * within its own budgets.
+ */
+const measureContentBytes = (value) => {
+    let total = 0;
+    let nodes = 0;
+    const seen = new Set();
+    const walk = (current, depth) => {
+        if (depth > MAX_CONTENT_DEPTH || nodes > MAX_CONTENT_NODES) {
+            return;
+        }
+        nodes += 1;
+        total += 16;
+        if (typeof current === 'string') {
+            total += current.length;
+            return;
+        }
+        if (current instanceof Uint8Array) {
+            try {
+                total += typedArrayByteLengthGetter === undefined ? current.byteLength : typedArrayByteLengthGetter.call(current);
+            }
+            catch {
+                // An unmeasurable field already failed the copy; count nothing for it.
+            }
+            return;
+        }
+        if (current === null || typeof current !== 'object' || seen.has(current)) {
+            return;
+        }
+        seen.add(current);
+        if (Array.isArray(current)) {
+            for (const entry of current) {
+                walk(entry, depth + 1);
+            }
+            return;
+        }
+        for (const key of Object.keys(current)) {
+            total += key.length;
+            walk(current[key], depth + 1);
+        }
+    };
+    walk(value, 0);
+    return total;
+};
 /** Create a bounded status store (D-1709-B): the oldest entries are evicted past the bound. */
 export const makeStatusStore = (options) => {
     // HB-1004 add. 12: read maxEntries exactly once. The ternary
@@ -370,7 +451,7 @@ export const makeStatusStore = (options) => {
             }
             entry = {
                 id: id,
-                author: author,
+                author: canonicalStatusAuthor(author),
                 timestamp: sanitizeStatusTimestamp(timestamp),
                 content: copyContentValue(content)
             };
@@ -401,7 +482,10 @@ export const makeStatusStore = (options) => {
     return {
         saveStatus,
         getStatuses: (author) => [...entries.values()]
-            .filter((entry) => author === undefined || entry.author === author)
+            // HB-849 addendum 15: the lookup canonicalises
+            // like the save paths, so any spelling of the
+            // author finds the post.
+            .filter((entry) => author === undefined || entry.author === (typeof author === 'string' ? canonicalStatusAuthor(author) : author))
             .sort((a, b) => b.timestamp - a.timestamp)
             // HB-1004 addendum 46: copies, not the stored entries
             // themselves — a caller mutating a listed entry must
@@ -459,8 +543,16 @@ export const makeStatusStore = (options) => {
             // duplicate) entries spend the whole batch ahead of
             // a valid tail entry, which then never reached the
             // store. A separate examined budget bounds the pull.
-            const saved = [];
+            // HB-982 addendum 102: the result retains copies,
+            // so it is bounded twice over — an entry the store
+            // has since evicted drops out of the result, and
+            // the retained copies stay within a byte budget
+            // (oldest retained copies drop first; the store
+            // itself is untouched by the budget). A re-saved
+            // entry appears once, with its newest content.
+            const retained = new Map();
             const savedKeys = new Set();
+            let retainedBytes = 0;
             let examined = 0;
             try {
                 for (const message of iterable) {
@@ -482,9 +574,30 @@ export const makeStatusStore = (options) => {
                     }
                     if (entry !== undefined) {
                         const key = keyOf(entry);
-                        if (!savedKeys.has(key)) {
-                            savedKeys.add(key);
-                            saved.push(entry);
+                        savedKeys.add(key);
+                        const prior = retained.get(key);
+                        if (prior !== undefined) {
+                            retainedBytes -= prior.bytes;
+                            retained.delete(key);
+                        }
+                        const bytes = measureContentBytes(entry.content) + key.length + 64;
+                        retained.set(key, { entry, bytes });
+                        retainedBytes += bytes;
+                        // Entries the store evicted are a prefix
+                        // of the retained order (both sides
+                        // refresh recency on save), so prune
+                        // from the front.
+                        for (const [retainedKey, retainedValue] of retained) {
+                            if (entries.has(retainedKey)) {
+                                break;
+                            }
+                            retained.delete(retainedKey);
+                            retainedBytes -= retainedValue.bytes;
+                        }
+                        while (retainedBytes > MAX_STATUS_FETCH_RESULT_BYTES && retained.size > 1) {
+                            const oldest = retained.entries().next().value;
+                            retained.delete(oldest[0]);
+                            retainedBytes -= oldest[1].bytes;
                         }
                     }
                 }
@@ -492,7 +605,7 @@ export const makeStatusStore = (options) => {
             catch {
                 // A hostile next() ends the batch; what was saved stays.
             }
-            return saved;
+            return [...retained.values()].map((value) => value.entry);
         },
         get size() {
             return entries.size;

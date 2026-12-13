@@ -92,8 +92,16 @@ const isGroupAddress = (jid: string): boolean => jid.indexOf('@') > 0 && jid.end
 const canonicalPresenceTarget = (jid: string, allowGroup: boolean): string => {
 	const parsed = parseJid(jid)
 	if (parsed === undefined) {
+		// HB-849 addendum 13: the bare branch stripped leading
+		// zeros and departed without the 32-digit canonical
+		// cap the parsed branch applies — a 100-digit bare
+		// target left for a ghost address its parsed spelling
+		// refuses. Judge the stripped form by the same cap.
 		if (/^\d+$/.test(jid)) {
-			return `${jid.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`
+			const canonical = jid.replace(/^0+(?=\d)/, '')
+			if (/^(?:0|[1-9][0-9]{0,31})$/.test(canonical)) {
+				return `${canonical}@s.whatsapp.net`
+			}
 		}
 
 		throw new KernelError('service/invalid-request', 'presence target must be a user or group jid', {})
@@ -106,7 +114,11 @@ const canonicalPresenceTarget = (jid: string, allowGroup: boolean): string => {
 	if (
 		(!isUser && !(allowGroup && isGroup)) ||
 		canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment)) ||
-		(isUser && canonicalSegments.length !== 1)
+		(isUser && canonicalSegments.length !== 1) ||
+		// HB-849 addendum 13: a group id carries at most two
+		// hyphen segments (the normalizeGroupId domain) — a
+		// three-segment id departed as a ghost group target.
+		(isGroup && canonicalSegments.length > 2)
 	) {
 		throw new KernelError(
 			'service/invalid-request',
@@ -143,6 +155,14 @@ export class PresenceService implements DomainService {
 	readonly name = 'presence'
 	private presenceUnsubscribe: (() => void) | undefined
 	private chatstateUnsubscribe: (() => void) | undefined
+	/**
+	 * HB-1004 addendum 187: the bus emit slot, snapshotted and
+	 * bound at construction. emitPresence read `this.bus?.emit`
+	 * live on every call — a bus whose emit getter turned
+	 * hostile after construction threw raw AFTER the stanza
+	 * had already departed.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -189,6 +209,8 @@ export class PresenceService implements DomainService {
 			if (typeof emitSlot !== 'function') {
 				throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {})
 			}
+
+			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 	}
 
@@ -338,7 +360,7 @@ export class PresenceService implements DomainService {
 	}
 
 	private emitPresence(id: string, lastKnownPresence: PresenceType): void {
-		this.bus?.emit('presence.update', {
+		this.busEmit?.('presence.update', {
 			id,
 			presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
 		})
@@ -406,7 +428,11 @@ export class PresenceService implements DomainService {
 
 		this.port.sendNode({
 			tag: 'chatstate',
-			attrs: { from: meId, to: target },
+			// HB-795 addendum 42: the target and the self-echo
+			// depart canonical, but `from` rode verbatim — a
+			// device-form own id addressed the chatstate from
+			// a ghost spelling of the sender.
+			attrs: { from: canonicalSpelling(meId), to: target },
 			content: [
 				{
 					tag: type === 'recording' ? 'composing' : type,

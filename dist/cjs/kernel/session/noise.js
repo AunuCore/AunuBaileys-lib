@@ -694,7 +694,10 @@ const snapshotKeyPair = (value) => {
         intrinsicByteLength(privateKey) !== 32) {
         return undefined;
     }
-    return { publicKey: Buffer.from(publicKey.subarray(0, 32)), privateKey: Buffer.from(privateKey.subarray(0, 32)) };
+    // HB-1004 addendum 187: copy through the intrinsic
+    // subarray — the view's own member is host-reachable and
+    // a throwing shadow escaped raw from construction.
+    return { publicKey: Buffer.from(intrinsicSubarray(publicKey, 0, 32)), privateKey: Buffer.from(intrinsicSubarray(privateKey, 0, 32)) };
 };
 /** HB-1004 add. 42: copy a validated cert chain out of caller reach, reading each field once. */
 const snapshotCertChain = (value) => {
@@ -731,9 +734,10 @@ const snapshotCertChain = (value) => {
         intrinsicByteLength(intermediateSignature) < 0) {
         return undefined;
     }
+    // HB-1004 addendum 187: intrinsic copies, as snapshotKeyPair.
     return {
-        leaf: { details: Buffer.from(leafDetails.subarray(0, intrinsicByteLength(leafDetails))), signature: Buffer.from(leafSignature.subarray(0, intrinsicByteLength(leafSignature))) },
-        intermediate: { details: Buffer.from(intermediateDetails.subarray(0, intrinsicByteLength(intermediateDetails))), signature: Buffer.from(intermediateSignature.subarray(0, intrinsicByteLength(intermediateSignature))) }
+        leaf: { details: Buffer.from(intrinsicSubarray(leafDetails, 0, intrinsicByteLength(leafDetails))), signature: Buffer.from(intrinsicSubarray(leafSignature, 0, intrinsicByteLength(leafSignature))) },
+        intermediate: { details: Buffer.from(intrinsicSubarray(intermediateDetails, 0, intrinsicByteLength(intermediateDetails))), signature: Buffer.from(intrinsicSubarray(intermediateSignature, 0, intrinsicByteLength(intermediateSignature))) }
     };
 };
 /** Client side of the XX handshake. One instance per connection attempt. */

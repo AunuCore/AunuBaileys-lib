@@ -196,6 +196,16 @@ export interface SignalStore {
 	 */
 	loadGroupSenderKeyHolders?(groupId: string): Promise<GroupSenderKeyHolders | undefined>
 	saveGroupSenderKeyHolders?(groupId: string, holders: GroupSenderKeyHolders): Promise<void>
+	/**
+	 * Optional enumeration surface (HB-975 addendum 60): state keys
+	 * of every stored group sender-key state. Migration refuses a
+	 * non-empty target store before its first write; without an
+	 * enumeration a leftover sender-key state from a previous
+	 * account cannot be told apart from an empty store, so a store
+	 * that omits this keeps the identity/creds emptiness proof
+	 * only.
+	 */
+	senderKeyStateKeys?(): Promise<string[]>
 	loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>
 	saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>
 }
@@ -357,7 +367,30 @@ const PAIR_VERDICT_CACHE_MAX = 8192
 const pairVerdictCache = new Map<string, boolean>()
 
 export const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
-	const cacheKey = createHash('sha256').update(publicKey).update(privateKey).digest('hex')
+	// HB-625 addendum 20: the cache key frames both lengths. The
+	// bare concatenation let a re-split pair (pub[0..32],
+	// pub[32]||priv) inherit the genuine 33/32 pair's cached
+	// verdict although a fresh proof of that split fails — the
+	// byte stream is identical, the pair is not. Measuring is
+	// guarded like the proof below: an unmeasurable view is an
+	// inconsistent pair, never a raw throw.
+	let cacheKey: string
+	try {
+		const frame = (bytes: Uint8Array): Buffer => {
+			const length = Buffer.alloc(4)
+			length.writeUInt32BE(intrinsicByteLength(bytes), 0)
+			return length
+		}
+
+		cacheKey = createHash('sha256')
+			.update(frame(publicKey))
+			.update(publicKey)
+			.update(frame(privateKey))
+			.update(privateKey)
+			.digest('hex')
+	} catch {
+		return false
+	}
 	const cached = pairVerdictCache.get(cacheKey)
 	if (cached !== undefined) {
 		return cached

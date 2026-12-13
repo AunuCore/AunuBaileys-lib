@@ -382,7 +382,10 @@ test('HB-852 add. 1: a server answer naming no participant earns no update event
 		return defaultResponder(queried)
 	})
 	const outcomes = await groups.participantsUpdate(GID, [MEMBER], 'add')
-	assert.deepEqual(outcomes, [])
+	// HB-852 add. 3: the unanswered participant earns an explicit
+	// 'missing' outcome instead of vanishing from an empty result;
+	// the add. 1 emit guard below is unchanged.
+	assert.deepEqual(outcomes, [{ jid: MEMBER, status: 'missing' }])
 	assert.deepEqual(events, [], 'a batch that changed nobody must not emit group-participants.update')
 	groups.dispose()
 })

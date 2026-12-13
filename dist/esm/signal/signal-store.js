@@ -163,7 +163,30 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
 const PAIR_VERDICT_CACHE_MAX = 8192;
 const pairVerdictCache = new Map();
 export const isKeyPairConsistent = (publicKey, privateKey) => {
-    const cacheKey = createHash('sha256').update(publicKey).update(privateKey).digest('hex');
+    // HB-625 addendum 20: the cache key frames both lengths. The
+    // bare concatenation let a re-split pair (pub[0..32],
+    // pub[32]||priv) inherit the genuine 33/32 pair's cached
+    // verdict although a fresh proof of that split fails — the
+    // byte stream is identical, the pair is not. Measuring is
+    // guarded like the proof below: an unmeasurable view is an
+    // inconsistent pair, never a raw throw.
+    let cacheKey;
+    try {
+        const frame = (bytes) => {
+            const length = Buffer.alloc(4);
+            length.writeUInt32BE(intrinsicByteLength(bytes), 0);
+            return length;
+        };
+        cacheKey = createHash('sha256')
+            .update(frame(publicKey))
+            .update(publicKey)
+            .update(frame(privateKey))
+            .update(privateKey)
+            .digest('hex');
+    }
+    catch {
+        return false;
+    }
     const cached = pairVerdictCache.get(cacheKey);
     if (cached !== undefined) {
         return cached;

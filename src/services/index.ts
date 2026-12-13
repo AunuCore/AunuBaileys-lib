@@ -54,6 +54,7 @@ export { ContactsService, type ContactStatus, type OnWhatsAppResult } from './co
 export { PresenceService, type PresenceType } from './presence.js'
 export {
 	MAX_NEWSLETTER_BATCH,
+	MAX_NEWSLETTER_PICTURE_BYTES,
 	NEWSLETTER_BATCH_DEFAULT_DELAY_MS,
 	NewsletterService,
 	buildForwardChannelContent,
@@ -86,6 +87,7 @@ export { PrivacyService, type PrivacyCategory } from './privacy.js'
 export { NotificationsService, type NotificationsOptions } from './notifications.js'
 export {
 	BusinessService,
+	MAX_PRODUCT_IMAGE_URLS,
 	type CatalogCollection,
 	type CatalogProduct,
 	type OrderDetails,
@@ -403,7 +405,7 @@ export { ANTI_DELETE_DEFAULT_MAX_MESSAGES, ANTI_DELETE_DEFAULT_TTL_MS, AntiDelet
 export { MAX_PHOTO_REACTIONS, PHOTO_REACTION_CACHE_TTL_MS, PhotoReactions, REACTION_TAP_MAX_AGE_MS, ReactionTapWatcher, isAnimatedWebp, isWebp, type PhotoReactionsOptions, type ReactionSendPort, type ReactionTapEvent, type ReactionTapOptions, type ReactionTapSource, type StickerConvertPort, type StickerReactionOptions, type StickerUploadPort } from './photo-reactions.js'
 export { POLL_POLTYPE_CREATION, QUIZ_POLTYPE, QuizPollTracker, buildQuizPoll, buildQuizPollSendPlan, type QuizGrade, type QuizPollDescriptor, type QuizPollInput, type QuizPollResults, type QuizPollSendPlan } from './quiz-poll.js'
 export { NewsletterVotePoll, type NewsletterPollVote, type NewsletterPollVoteInput, type NewsletterVotePort, type NewsletterVotePortResult, type NewsletterVoteReceipt } from './newsletter-vote-poll.js'
-export { MAX_STATUS_ENTRIES, STATUS_BROADCAST_JID, extractStatusEntry, makeStatusStore, type StatusEntry, type StatusStore } from './status-store.js'
+export { MAX_STATUS_ENTRIES, MAX_STATUS_FETCH_RESULT_BYTES, STATUS_BROADCAST_JID, extractStatusEntry, makeStatusStore, type StatusEntry, type StatusStore } from './status-store.js'
 export { buildStatusReactionPlan, buildStatusViewReceiptNode, makeUserStatusInteractor, type StatusReactionInput, type StatusReactionPlan, type StatusViewInput, type UserStatusInteractor } from './status-interactions.js'
 export { buildExternalAdReplyContext, type ExternalAdReplyContext, type ExternalAdReplyOptions } from './external-ad-reply.js'
 export { USYNC_FEATURES, buildBusinessQueryElement, buildBusinessUserElement, buildFeatureQueryElement, buildSidelistDeleteUserElement, buildSidelistQueryElement, parseBusinessUser, parseFeatureUser, parseSidelistUser, type BusinessInfo, type FeatureInfo, type SidelistInfo } from './usync-protocols.js'

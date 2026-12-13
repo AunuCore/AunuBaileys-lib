@@ -569,10 +569,26 @@ export class WsTransport implements Transport {
 			throw new TransportError('bad-data', 'send requires a Uint8Array')
 		}
 
+		const socket = this.socket
 		try {
-			this.socket.send(data, (err: Error | undefined) => {
+			socket.send(data, (err: Error | undefined) => {
 				if (err) {
 					this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`))
+					// HB-891 addendum 4: an async write failure
+					// left the socket open and the session
+					// desynchronized — the frame is lost but
+					// later frames keep "succeeding" into a
+					// stream the peer can no longer read. A
+					// failed write is a broken socket: terminate
+					// it so the close path runs as a failure
+					// close (closeExpected is false while open).
+					if (this.socket === socket && this._state === 'open') {
+						try {
+							socket.terminate()
+						} catch {
+							// The close path owns whatever follows.
+						}
+					}
 				}
 			})
 		} catch (err) {
@@ -596,6 +612,16 @@ export class WsTransport implements Transport {
 					if (err) {
 						const error = wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`)
 						this.emitError(error)
+						// HB-891 addendum 4: as send() — a failed
+						// write terminates the socket into the
+						// failure-close path.
+						if (this.socket === socket && this._state === 'open') {
+							try {
+								socket.terminate()
+							} catch {
+								// The close path owns whatever follows.
+							}
+						}
 						reject(copyTransportError(error))
 						return
 					}

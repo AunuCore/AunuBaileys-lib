@@ -755,9 +755,16 @@ test('HB-974 add. 17: a present-but-malformed participant error never fabricates
 		['222@s.whatsapp.net', '333@s.whatsapp.net', '444@s.whatsapp.net', '555@s.whatsapp.net', '666@s.whatsapp.net', '777@s.whatsapp.net'],
 		'add'
 	)
+	// HB-852 add. 3: the malformed-status participants earn an
+	// explicit 'missing' outcome instead of vanishing — still
+	// never a fabricated '200'.
 	assert.deepEqual(outcomes, [
 		{ jid: '666@s.whatsapp.net', status: '200' },
-		{ jid: '777@s.whatsapp.net', status: '403' }
+		{ jid: '777@s.whatsapp.net', status: '403' },
+		{ jid: '222@s.whatsapp.net', status: 'missing' },
+		{ jid: '333@s.whatsapp.net', status: 'missing' },
+		{ jid: '444@s.whatsapp.net', status: 'missing' },
+		{ jid: '555@s.whatsapp.net', status: 'missing' }
 	])
 	assert.equal(applied.length, 1)
 	assert.deepEqual(applied[0].participants, ['666@s.whatsapp.net'], 'only the truly applied participant is emitted')

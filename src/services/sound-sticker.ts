@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto'
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
+import { copyIntrinsicBytes } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
@@ -137,7 +138,7 @@ export interface SoundStickerOptions {
 	seconds?: number
 	/** Forward as `ptt` on the nested audio; also selects the 'ptt' upload media type. */
 	ptt?: boolean
-	/** Cap on the audio duration in seconds; an explicit `seconds` above it is rejected before any upload. */
+	/** Cap on the audio duration in seconds; an explicit `seconds` above it, or a probed audio duration above it, is rejected before any upload. */
 	maxSeconds?: number
 	/** JIDs to mention via the sticker's contextInfo. */
 	mentions?: string[]
@@ -698,7 +699,23 @@ export const buildSoundSticker = async (
 		return invalid('stickerAudio.seconds exceeds the duration of the supplied audio')
 	}
 
-	const resolvedSeconds = options.seconds !== undefined ? options.seconds : Math.max(1, probedSeconds)
+	// HB-1041 addendum 4: maxSeconds caps the audio duration
+	// itself, so it binds the probed duration — comparing it
+	// only against an explicit claim let a 2-second audio
+	// build under maxSeconds:1 with seconds:2 stamped.
+	if (options.maxSeconds !== undefined && probedSeconds > options.maxSeconds) {
+		return invalid(
+			`stickerAudio audio duration (${probedSeconds}s) exceeds stickerAudio.maxSeconds (${options.maxSeconds})`
+		)
+	}
+
+	// HB-1041 addendum 4: an explicit seconds:0 claims no
+	// duration for audio that plainly has one — it takes
+	// the probed duration like an absent claim, instead of
+	// stamping the false 0 the no-claim floor exists to
+	// avoid.
+	const resolvedSeconds =
+		options.seconds !== undefined && options.seconds > 0 ? options.seconds : Math.max(1, probedSeconds)
 
 	const soundSha256 = computeSoundSha256(audioBytes)
 	const stampedSticker = stampSoundSha256IntoWebP(stickerBytes, soundSha256)
@@ -779,9 +796,22 @@ export const buildSoundSticker = async (
 	// HB-1004 addendum 50: content carries its own sticker/audio
 	// copies — mutating the returned objects must not rewrite the
 	// content the proto bytes were built from.
+	// HB-1004 addendum 190: the byte fields are copied too, as on
+	// the plain sticker surface — the spreads alone shared the
+	// hash/key arrays between the returned objects and content.
 	const stickerAudio: StickerAudioInput = {
-		sticker: { ...sticker },
-		audio: { ...audio },
+		sticker: {
+			...sticker,
+			fileSha256: copyIntrinsicBytes(sticker.fileSha256),
+			...(sticker.fileEncSha256 !== undefined ? { fileEncSha256: copyIntrinsicBytes(sticker.fileEncSha256) } : {}),
+			...(sticker.mediaKey !== undefined ? { mediaKey: copyIntrinsicBytes(sticker.mediaKey) } : {})
+		},
+		audio: {
+			...audio,
+			fileSha256: copyIntrinsicBytes(audio.fileSha256),
+			...(audio.fileEncSha256 !== undefined ? { fileEncSha256: copyIntrinsicBytes(audio.fileEncSha256) } : {}),
+			...(audio.mediaKey !== undefined ? { mediaKey: copyIntrinsicBytes(audio.mediaKey) } : {})
+		},
 		soundSha256,
 		...(options.mentions !== undefined && options.mentions.length > 0 ? { mentions: [...options.mentions] } : {})
 	}

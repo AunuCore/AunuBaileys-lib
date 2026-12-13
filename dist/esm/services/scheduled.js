@@ -27,7 +27,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
+import { copyIntrinsicBytes, intrinsicByteLength, safeErrorCode } from '../kernel/safe-render.js';
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
 import { snapshotPlainValue } from './content.js';
 import { stanzaErrorOf } from './iq.js';
@@ -415,7 +415,10 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
     }
     catch (err) {
         return fail('invalid-envelope', 'the decrypted scheduled payload did not decode as a message', {
-            cause: err instanceof KernelError ? err.code : 'unknown'
+            // HB-1004 addendum 186: guarded code read — an
+            // unreadable code degrades to 'unknown' instead
+            // of escaping this capture raw.
+            cause: err instanceof KernelError ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
         });
     }
     return {
@@ -505,8 +508,8 @@ export const scheduledErrorFromNack = (node) => {
         ...(info.text !== undefined ? { stanzaText: info.text } : {})
     });
 };
-/** True when an error is the structured form of the recorded 419 NACK. */
-export const isScheduledNack419 = (err) => err instanceof KernelError && err.code === 'scheduled/nack-419';
+/** True when an error is the structured form of the recorded 419 NACK. An unreadable code answers false (HB-1004 addendum 186). */
+export const isScheduledNack419 = (err) => err instanceof KernelError && safeErrorCode(err) === 'scheduled/nack-419';
 /**
  * Per-instance registry of scheduled entries. It enforces the
  * recorded per-chat cap of 30: the 31st entry for one chat is a

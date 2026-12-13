@@ -284,7 +284,22 @@ test('HB-975 add. 14: 33-byte keys without the 0x05 prefix are rejected per entr
 
 test('HB-975 add. 16: malformed legacy identifiers and signing material reject per entry', async () => {
 	const signing = await genuineSigning()
-	const sessionRecord = { version: 2, record: { rootKey: b64(new Uint8Array(32).fill(1)), index: 1 } }
+	// HB-975 addendum 58: the converter deep-validates session
+	// records per file, so the valid-identifier file carries a
+	// genuine session record (the identifier verdicts under
+	// test are unchanged).
+	const sessionStoreA = new InMemorySignalStore()
+	const sessionA = new EngineSignalProvider(sessionStoreA)
+	const sessionB = new EngineSignalProvider(new InMemorySignalStore())
+	const sessionBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+	await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: sessionBundle.signedPreKey.keyId, publicKey: sessionBundle.signedPreKey.keyPair.publicKey, signature: sessionBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: sessionBundle.preKeys[0].keyId, publicKey: sessionBundle.preKeys[0].keyPair.publicKey }
+	})
+	await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	const sessionRecord = JSON.parse(await sessionStoreA.loadSession('628222.1'))
 	const dir = await makeLegacyDir({
 		'session-123.evil.json': sessionRecord,
 		'session-!!!_1.json': sessionRecord,

@@ -185,10 +185,13 @@ test('HB-670: device-0 and bare peer pins migrate to the canonical name.device k
 
 // ---- HB-674 + HB-680: sender-key generation choice and real file shape ------
 
+// HB-975 addendum 61: the converter proves the signing pair
+// per file, so the legacy states carry a genuine pair.
+const genuineSigning = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const senderState = (keyId, fill) => ({
 	senderKeyId: keyId,
 	senderChainKey: { iteration: 3, seed: b64(bytes(32, fill)) },
-	senderSigningKey: { public: b64(prefixedPub(0x05)), private: b64(bytes(32, 0xbb)) },
+	senderSigningKey: { public: b64(genuineSigning.publicKey), private: b64(genuineSigning.privateKey) },
 	senderMessageKeys: []
 })
 

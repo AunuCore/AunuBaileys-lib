@@ -62,7 +62,15 @@ const buildForBuilder = (holder, content, deferred) => {
         // stamped different bytes under the parity promise.
         holder.pinnedSecret = new Uint8Array(outgoing.messageSecret);
     }
-    const built = { content, protoBytes: outgoing.protoBytes, deferred };
+    // HB-1004 addendum 192: the result carries its own
+    // deferred entries — CarouselBuilder.build() pushes the
+    // entries stored on its cards, so handing those objects
+    // out let a caller mutate a built result's deferred
+    // reason and rewrite the next build of the same
+    // carousel. Entries are plain records; a per-build copy
+    // closes the alias for every builder through this one
+    // construction point.
+    const built = { content, protoBytes: outgoing.protoBytes, deferred: deferred.map((entry) => ({ ...entry })) };
     if (outgoing.messageSecret !== undefined) {
         built.messageSecret = new Uint8Array(outgoing.messageSecret);
     }

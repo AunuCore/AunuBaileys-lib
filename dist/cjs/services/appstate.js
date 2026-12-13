@@ -57,6 +57,8 @@ const MAX_KEY_ID_BYTES = 1024;
 const MAX_ACTION_INNER_BYTES = 65_536;
 /** Largest field number the protobuf wire format allows (2^29 - 1), mirrored for the actionField boundary check. */
 const MAX_ACTION_FIELD = 536_870_911;
+/** HB-982 addendum 99: most patches one collection may hold unsettled (running plus queued) — the apply chain used to accept every patch behind a stuck query, each link retaining its spec snapshot with no refusal or backpressure (invariant A). Sized like the send queue's default bound. */
+const MAX_APPLY_QUEUE_DEPTH = 500;
 const hmacSha256 = (key, data) => {
     return new Uint8Array((0, node_crypto_1.createHmac)('sha256', key).update(data).digest());
 };
@@ -211,6 +213,8 @@ class AppStatePatcher {
     states = new Map();
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     applyQueue = new Map();
+    /** HB-982 addendum 99: unsettled patches per collection (running plus queued); entries drop as their patches settle, and dispose() clears the map with the queue. */
+    applyQueueDepth = new Map();
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     generation = 0;
     constructor(port, keysProvider) {
@@ -258,6 +262,7 @@ class AppStatePatcher {
     dispose() {
         this.states.clear();
         this.applyQueue.clear();
+        this.applyQueueDepth.clear();
         // HB-631 add. 2: clearing the queue map does not cancel the
         // promise chains already scheduled on it. A patch queued
         // behind an in-flight one used to compute and SEND after
@@ -702,6 +707,18 @@ class AppStatePatcher {
         if (!spec || !(0, iq_js_1.isCleanIdentifier)(spec.collection)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
         }
+        // HB-982 addendum 99: the chain depth per collection is
+        // capped — past it a patch refuses with a structured
+        // queue-full error instead of parking its spec snapshot
+        // behind a stuck query with no backpressure signal. The
+        // distinct-collection count is capped at the same bound
+        // the state map carries, so invented collection names
+        // cannot grow the depth map past it either.
+        const queuedDepth = this.applyQueueDepth.get(spec.collection) ?? 0;
+        if (queuedDepth >= MAX_APPLY_QUEUE_DEPTH || (queuedDepth === 0 && this.applyQueueDepth.size >= MAX_COLLECTIONS)) {
+            throw new errors_js_1.KernelError('service/queue-full', `the app-state apply queue for collection ${spec.collection} is full (${queuedDepth} patches waiting); the patch was not queued`, { collection: spec.collection, queued: queuedDepth, maxQueueDepth: MAX_APPLY_QUEUE_DEPTH });
+        }
+        this.applyQueueDepth.set(spec.collection, queuedDepth + 1);
         const generation = this.generation;
         const prior = this.applyQueue.get(spec.collection) ?? Promise.resolve();
         const run = prior.catch(() => { }).then(() => {
@@ -713,13 +730,26 @@ class AppStatePatcher {
             return this.applyPatchOnce(spec);
         });
         this.applyQueue.set(spec.collection, run);
-        void run.then(() => {
+        const settleDepth = () => {
             if (this.applyQueue.get(spec.collection) === run)
                 this.applyQueue.delete(spec.collection);
-        }, () => {
-            if (this.applyQueue.get(spec.collection) === run)
-                this.applyQueue.delete(spec.collection);
-        });
+            // A run from before a dispose() settles into a cleared
+            // map; only the live generation drains the depth it
+            // added, so a post-dispose patch keeps its own count.
+            if (generation !== this.generation) {
+                return;
+            }
+            const depth = this.applyQueueDepth.get(spec.collection);
+            if (depth !== undefined) {
+                if (depth <= 1) {
+                    this.applyQueueDepth.delete(spec.collection);
+                }
+                else {
+                    this.applyQueueDepth.set(spec.collection, depth - 1);
+                }
+            }
+        };
+        void run.then(settleDepth, settleDepth);
         return run;
     }
     async applyPatchOnce(spec) {

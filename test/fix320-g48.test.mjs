@@ -265,9 +265,19 @@ test('HB-966 addendum 3 (fix320-spk-mint-probe-cap): the bootstrap heal mints ab
 	const donorB = new EngineSignalProvider()
 	const idA = await donorA.identityKeyPair()
 	const regA = await donorA.registrationId()
+	const idB = await donorB.identityKeyPair()
+	const regB = await donorB.registrationId()
 	const spk1B = await donorB.generateSignedPreKey(1)
 	const spk2A = await donorA.generateSignedPreKey(2)
 	const store = new StaleCurrentStore()
+	// Genuine stale-current residue: identity B's signed pre-key
+	// 1 was saved while B was the stored identity (so the store
+	// stamps it as B's and loads it verbatim as superseded),
+	// then identity A replaced B and minted its live signed
+	// pre-key 2. The stale current read still names id 1, whose
+	// signature does not verify under A — the heal must mint
+	// above the live id 2, not over it.
+	await store.saveIdentity({ publicKey: idB.publicKey, privateKey: idB.privateKey, registrationId: regB })
 	await store.saveSignedPreKey({ keyId: 1, keyPair: spk1B.keyPair, signature: spk1B.signature })
 	await store.saveIdentity({ publicKey: idA.publicKey, privateKey: idA.privateKey, registrationId: regA })
 	await store.saveSignedPreKey({ keyId: 2, keyPair: spk2A.keyPair, signature: spk2A.signature })

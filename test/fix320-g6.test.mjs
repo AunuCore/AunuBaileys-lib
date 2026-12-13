@@ -109,6 +109,24 @@ const makePort = (responder = () => iq([])) => {
 	return port
 }
 
+// HB-975 addendum 58: the converter deep-validates session
+// records per file, so the control session files below carry
+// a genuine record instead of an empty session map.
+const genuineSessionText = async () => {
+	const storeA = new InMemorySignalStore()
+	const a = new EngineSignalProvider(storeA)
+	const b = new EngineSignalProvider(new InMemorySignalStore())
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', enc.encode('seed'))
+	return storeA.loadSession('628222.1')
+}
+const GENUINE_SESSION = await genuineSessionText()
 const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', import.meta.url)
 const writeFixtureCreds = async (dir) => {
 	await fs.writeFile(path.join(dir, 'creds.json'), await fs.readFile(FIXTURE_CREDS, 'utf8'))
@@ -128,7 +146,7 @@ test('HB-982 add. 37: a FIFO session file is rejected, never hangs the conversio
 	await withTempDir(async (dir) => {
 		await writeFixtureCreds(dir)
 		execFileSync('mkfifo', [path.join(dir, 'session-628222.json')])
-		await fs.writeFile(path.join(dir, 'session-628333.json'), JSON.stringify({ _sessions: {} }))
+		await fs.writeFile(path.join(dir, 'session-628333.json'), GENUINE_SESSION)
 		const result = await Promise.race([
 			convertLegacyAuthState(dir),
 			new Promise((_, reject) => setTimeout(() => reject(new Error('conversion hung on the FIFO')), 5000))
@@ -379,7 +397,7 @@ test('HB-982 add. 45: a source directory past the entry cap is refused before co
 	})
 	await withTempDir(async (dir) => {
 		await writeFixtureCreds(dir)
-		await fs.writeFile(path.join(dir, 'session-628222.json'), JSON.stringify({ _sessions: {} }))
+		await fs.writeFile(path.join(dir, 'session-628222.json'), GENUINE_SESSION)
 		const result = await convertLegacyAuthState(dir)
 		assert.equal(result.sessions.length, 1, 'a small directory still converts')
 	})
@@ -661,7 +679,7 @@ test('HB-982 add. 52: deeply nested migration records are rejected per file', as
 		await writeFixtureCreds(dir)
 		const deep = `${'{"a":'.repeat(5000)}1${'}'.repeat(5000)}`
 		await fs.writeFile(path.join(dir, 'session-628222.json'), `{"_sessions":{},"x":${deep}}`)
-		await fs.writeFile(path.join(dir, 'session-628333.json'), JSON.stringify({ _sessions: {} }))
+		await fs.writeFile(path.join(dir, 'session-628333.json'), GENUINE_SESSION)
 		await fs.writeFile(path.join(dir, 'app-state-sync-version-critical.json'), `{"version":3,"x":${deep}}`)
 		const result = await convertLegacyAuthState(dir)
 		const deepSession = result.report.find((item) => item.sourceFile === 'session-628222.json')

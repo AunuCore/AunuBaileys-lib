@@ -17,6 +17,34 @@ export interface SendQueueOptions {
      * matter how much faster the producer is than the port.
      */
     maxQueueSize?: number;
+    /**
+     * Map a chat id to the canonical identity its per-chat gap
+     * keys on (HB-858 addendum 11): the host binds its identity
+     * map here (for example LID form to phone-number form), so
+     * alternating the two spellings of one peer shares one
+     * per-chat gap instead of doubling the per-peer rate. The
+     * mapped value is spelling-normalised (device-stripped,
+     * leading-zero-normalised) before keying. A canonicalizer
+     * that throws or answers a non-string/empty value degrades
+     * to spelling-only keying for that send. Without this
+     * option the per-chat gap keys on spelling alone, so the
+     * LID and phone-number forms of one peer pace separately —
+     * bind the option wherever both forms can reach the queue.
+     */
+    canonicalizeChatId?: (chatId: string) => string;
+    /**
+     * Bound on one send-port call, in milliseconds (HB-676
+     * addendum 99): a port call that has not settled within
+     * the bound rejects its entry with
+     * 'runtime/send-queue-port-timeout' and the queue moves
+     * on, instead of one hung port freezing every entry (and
+     * idle()) behind it forever. Sanitised to an integer
+     * >= 1. Without this option the port contract is
+     * must-settle: an in-flight send settles on its own even
+     * after dispose(), though dispose() still settles idle
+     * waiters at once.
+     */
+    portTimeoutMs?: number;
     /** Injectable clock; tests pass a scripted one. */
     now?: () => number;
     /** Injectable wait; tests pass a scripted one that advances their clock. */
@@ -29,6 +57,8 @@ export declare class SendQueue {
     private readonly perChatDelayMs;
     private readonly maxPerMinute;
     private readonly maxQueueSize;
+    private readonly canonicalizeChatId;
+    private readonly portTimeoutMs;
     private readonly now;
     private readonly sleep;
     private readonly entries;
@@ -44,6 +74,9 @@ export declare class SendQueue {
     /** The default pacing timer and its resolver, while a wait runs (HB-996). */
     private pacingTimer;
     private pacingResolve;
+    /** The in-flight port call's timeout timer and its rejecter, while a bounded send runs (HB-676 addendum 99). */
+    private portTimer;
+    private portReject;
     constructor(port: SendQueuePort, options?: SendQueueOptions);
     /** Entries waiting to be sent (the in-flight entry is not counted). */
     get pending(): number;
@@ -53,13 +86,46 @@ export declare class SendQueue {
      * port's own result or failure for this entry.
      */
     send(chatId: string, content: ContentInput): Promise<unknown>;
-    /** Resolve when nothing is waiting and no send is in flight. */
+    /**
+     * Resolve when nothing is waiting and no send is in flight.
+     * A disposed queue is terminal — nothing more will start —
+     * so idle resolves at once after dispose() even while an
+     * unbounded in-flight port call is still settling on its
+     * own (HB-676 addendum 99: idle used to hang behind a hung
+     * port forever, dispose() included).
+     */
     idle(): Promise<void>;
     /**
-     * Reject every waiting entry and stop the queue. An in-flight send
-     * settles on its own; an entry still in its pacing wait is cut
-     * short and rejected at once (HB-996) instead of hanging — with
-     * `idle()` — until the pacing timer happens to expire.
+     * The per-chat pacing key for one send (HB-858 addenda 7
+     * and 11): the host canonicalizer, when bound, maps the
+     * chat id to its canonical identity first (LID and
+     * phone-number forms of one peer land on one key); the
+     * spelling normalisation then applies to whichever form
+     * keying uses. A canonicalizer that throws or answers a
+     * non-string/empty value degrades to spelling-only keying
+     * — a broken identity shim must not break the queue.
+     */
+    private pacingKey;
+    /**
+     * One send-port call (HB-676 addendum 99). With a port
+     * timeout bound, the call races a queue-owned timer: the
+     * timer is cleared the moment the port settles, fires a
+     * structural timeout rejection when the bound passes, and
+     * dispose() cuts it short (no timer outlives the queue).
+     * The port result is adopted either way, so a then()
+     * returning a rejected promise cannot orphan it — and a
+     * port settling after its timeout settles into handlers
+     * that are already attached, never an orphan.
+     */
+    private callPort;
+    /**
+     * Reject every waiting entry and stop the queue. An unbounded
+     * in-flight send settles on its own; a bounded one is cut
+     * short with the disposed verdict so its timer never
+     * outlives the queue (HB-676 addendum 99). An entry still
+     * in its pacing wait is cut short and rejected at once
+     * (HB-996), and idle waiters settle immediately — none of
+     * them hangs until a timer happens to expire.
      */
     dispose(): void;
     private pump;

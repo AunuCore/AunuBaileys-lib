@@ -125,6 +125,34 @@ export interface SendQueueOptions {
 	 * matter how much faster the producer is than the port.
 	 */
 	maxQueueSize?: number
+	/**
+	 * Map a chat id to the canonical identity its per-chat gap
+	 * keys on (HB-858 addendum 11): the host binds its identity
+	 * map here (for example LID form to phone-number form), so
+	 * alternating the two spellings of one peer shares one
+	 * per-chat gap instead of doubling the per-peer rate. The
+	 * mapped value is spelling-normalised (device-stripped,
+	 * leading-zero-normalised) before keying. A canonicalizer
+	 * that throws or answers a non-string/empty value degrades
+	 * to spelling-only keying for that send. Without this
+	 * option the per-chat gap keys on spelling alone, so the
+	 * LID and phone-number forms of one peer pace separately —
+	 * bind the option wherever both forms can reach the queue.
+	 */
+	canonicalizeChatId?: (chatId: string) => string
+	/**
+	 * Bound on one send-port call, in milliseconds (HB-676
+	 * addendum 99): a port call that has not settled within
+	 * the bound rejects its entry with
+	 * 'runtime/send-queue-port-timeout' and the queue moves
+	 * on, instead of one hung port freezing every entry (and
+	 * idle()) behind it forever. Sanitised to an integer
+	 * >= 1. Without this option the port contract is
+	 * must-settle: an in-flight send settles on its own even
+	 * after dispose(), though dispose() still settles idle
+	 * waiters at once.
+	 */
+	portTimeoutMs?: number
 	/** Injectable clock; tests pass a scripted one. */
 	now?: () => number
 	/** Injectable wait; tests pass a scripted one that advances their clock. */
@@ -168,6 +196,22 @@ const sanitizePerMinute = (value: unknown): number | undefined => {
 
 const MAX_PER_MINUTE_LIMIT = 100_000
 
+// HB-676 addendum 99: the port bound takes the same count
+// domain as the gaps, but a zero bound would time every send
+// out before the port could answer — it is refused, not
+// silently read as "no timeout".
+const sanitizePortTimeout = (value: unknown): number | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+		fail('send-queue-invalid-options', 'portTimeoutMs must be a positive safe integer', { portTimeoutMs: safeStringify(value) })
+	}
+
+	return Math.min(MAX_TIMER_MS, value as number)
+}
+
 const DEFAULT_MAX_QUEUE_SIZE = 500
 const MAX_QUEUE_SIZE_LIMIT = 100_000
 
@@ -196,6 +240,8 @@ export class SendQueue {
 	private readonly perChatDelayMs: number
 	private readonly maxPerMinute: number | undefined
 	private readonly maxQueueSize: number
+	private readonly canonicalizeChatId: SendQueueOptions['canonicalizeChatId']
+	private readonly portTimeoutMs: number | undefined
 	private readonly now: () => number
 	private readonly sleep: ((ms: number) => Promise<void>) | undefined
 	private readonly entries: QueueEntry[] = []
@@ -211,6 +257,9 @@ export class SendQueue {
 	/** The default pacing timer and its resolver, while a wait runs (HB-996). */
 	private pacingTimer: ReturnType<typeof setTimeout> | undefined
 	private pacingResolve: (() => void) | undefined
+	/** The in-flight port call's timeout timer and its rejecter, while a bounded send runs (HB-676 addendum 99). */
+	private portTimer: ReturnType<typeof setTimeout> | undefined
+	private portReject: ((error: unknown) => void) | undefined
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
 		if (typeof port !== 'function') {
@@ -234,6 +283,8 @@ export class SendQueue {
 		let perChatDelayMs: number | undefined
 		let maxPerMinute: number | undefined
 		let maxQueueSize: number | undefined
+		let canonicalizeChatIdOption: SendQueueOptions['canonicalizeChatId']
+		let portTimeoutMsOption: number | undefined
 		let nowOption: SendQueueOptions['now']
 		let sleepOption: SendQueueOptions['sleep']
 		try {
@@ -241,6 +292,8 @@ export class SendQueue {
 			perChatDelayMs = options.perChatDelayMs
 			maxPerMinute = options.maxPerMinute
 			maxQueueSize = options.maxQueueSize
+			canonicalizeChatIdOption = options.canonicalizeChatId
+			portTimeoutMsOption = options.portTimeoutMs
 			nowOption = options.now
 			sleepOption = options.sleep
 		} catch {
@@ -251,6 +304,12 @@ export class SendQueue {
 		this.perChatDelayMs = sanitizeGap(perChatDelayMs, 'perChatDelayMs')
 		this.maxPerMinute = sanitizePerMinute(maxPerMinute)
 		this.maxQueueSize = sanitizeQueueSize(maxQueueSize)
+		if (canonicalizeChatIdOption !== undefined && typeof canonicalizeChatIdOption !== 'function') {
+			fail('send-queue-invalid-options', 'canonicalizeChatId must be a function when supplied', { canonicalizeChatId: typeof canonicalizeChatIdOption })
+		}
+
+		this.canonicalizeChatId = canonicalizeChatIdOption
+		this.portTimeoutMs = sanitizePortTimeout(portTimeoutMsOption)
 		// The injected clock/wait are validated like the port (HB-676):
 		// a non-function now/sleep used to pass construction and then
 		// throw inside pump(), where the failure dropped a shifted
@@ -334,9 +393,16 @@ export class SendQueue {
 		})
 	}
 
-	/** Resolve when nothing is waiting and no send is in flight. */
+	/**
+	 * Resolve when nothing is waiting and no send is in flight.
+	 * A disposed queue is terminal — nothing more will start —
+	 * so idle resolves at once after dispose() even while an
+	 * unbounded in-flight port call is still settling on its
+	 * own (HB-676 addendum 99: idle used to hang behind a hung
+	 * port forever, dispose() included).
+	 */
 	idle(): Promise<void> {
-		if (!this.running && this.entries.length === 0) {
+		if (this.disposed || (!this.running && this.entries.length === 0)) {
 			return Promise.resolve()
 		}
 
@@ -346,10 +412,91 @@ export class SendQueue {
 	}
 
 	/**
-	 * Reject every waiting entry and stop the queue. An in-flight send
-	 * settles on its own; an entry still in its pacing wait is cut
-	 * short and rejected at once (HB-996) instead of hanging — with
-	 * `idle()` — until the pacing timer happens to expire.
+	 * The per-chat pacing key for one send (HB-858 addenda 7
+	 * and 11): the host canonicalizer, when bound, maps the
+	 * chat id to its canonical identity first (LID and
+	 * phone-number forms of one peer land on one key); the
+	 * spelling normalisation then applies to whichever form
+	 * keying uses. A canonicalizer that throws or answers a
+	 * non-string/empty value degrades to spelling-only keying
+	 * — a broken identity shim must not break the queue.
+	 */
+	private pacingKey(chatId: string): string {
+		if (this.canonicalizeChatId !== undefined) {
+			try {
+				const canonical: unknown = this.canonicalizeChatId(chatId)
+				if (typeof canonical === 'string' && canonical.length > 0) {
+					return pacingKeyOf(canonical)
+				}
+			} catch {
+				// Fall through to spelling-only keying.
+			}
+		}
+
+		return pacingKeyOf(chatId)
+	}
+
+	/**
+	 * One send-port call (HB-676 addendum 99). With a port
+	 * timeout bound, the call races a queue-owned timer: the
+	 * timer is cleared the moment the port settles, fires a
+	 * structural timeout rejection when the bound passes, and
+	 * dispose() cuts it short (no timer outlives the queue).
+	 * The port result is adopted either way, so a then()
+	 * returning a rejected promise cannot orphan it — and a
+	 * port settling after its timeout settles into handlers
+	 * that are already attached, never an orphan.
+	 */
+	private callPort(entry: QueueEntry): Promise<unknown> {
+		// HB-676 addendum 53: adopt the port result so a
+		// then() returning a rejected promise cannot
+		// orphan that rejection.
+		const portPromise = adoptThenable(this.port(entry.chatId, entry.content))
+		if (this.portTimeoutMs === undefined) {
+			return portPromise
+		}
+
+		const timeoutMs = this.portTimeoutMs
+		return new Promise<unknown>((resolve, reject) => {
+			const clearPortTimer = (): void => {
+				if (this.portTimer !== undefined) {
+					clearTimeout(this.portTimer)
+					this.portTimer = undefined
+				}
+
+				this.portReject = undefined
+			}
+
+			this.portReject = reject
+			this.portTimer = setTimeout(() => {
+				clearPortTimer()
+				reject(
+					new KernelError('runtime/send-queue-port-timeout', `the send port did not settle within ${timeoutMs} ms; the entry was timed out`, {
+						portTimeoutMs: timeoutMs
+					})
+				)
+			}, timeoutMs)
+			portPromise.then(
+				(value) => {
+					clearPortTimer()
+					resolve(value)
+				},
+				(error: unknown) => {
+					clearPortTimer()
+					reject(error)
+				}
+			)
+		})
+	}
+
+	/**
+	 * Reject every waiting entry and stop the queue. An unbounded
+	 * in-flight send settles on its own; a bounded one is cut
+	 * short with the disposed verdict so its timer never
+	 * outlives the queue (HB-676 addendum 99). An entry still
+	 * in its pacing wait is cut short and rejected at once
+	 * (HB-996), and idle waiters settle immediately — none of
+	 * them hangs until a timer happens to expire.
 	 */
 	dispose(): void {
 		if (this.disposed) {
@@ -366,6 +513,20 @@ export class SendQueue {
 		const pacingResolve = this.pacingResolve
 		this.pacingResolve = undefined
 		pacingResolve?.()
+		// HB-676 addendum 99: an armed port timeout is cut
+		// short here — its timer must not outlive the queue,
+		// and the in-flight entry it guards settles with the
+		// disposed verdict instead of hanging until the bound.
+		// An unbounded in-flight send keeps the documented
+		// must-settle contract and settles on its own.
+		if (this.portTimer !== undefined) {
+			clearTimeout(this.portTimer)
+			this.portTimer = undefined
+			const portReject = this.portReject
+			this.portReject = undefined
+			portReject?.(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
+		}
+
 		const waiting = this.entries.splice(0, this.entries.length)
 		for (const entry of waiting) {
 			entry.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
@@ -373,7 +534,15 @@ export class SendQueue {
 
 		this.lastChatStartAt.clear()
 		this.recentStarts.length = 0
-		this.notifyIdle()
+		// HB-676 addendum 99: idle waiters settle at dispose
+		// unconditionally — the queue is terminal, so waiting
+		// for the pump to drain behind a hung port would hang
+		// them forever.
+		const idleWaiters = this.idleWaiters
+		this.idleWaiters = []
+		for (const resolve of idleWaiters) {
+			resolve()
+		}
 	}
 
 	private async pump(): Promise<void> {
@@ -412,8 +581,10 @@ export class SendQueue {
 					this.lastGlobalStartAt = startedAt
 					// HB-858 addendum 7: the per-chat stamp keys
 					// on the canonical spelling, matching
-					// waitForSlot's lookup.
-					this.lastChatStartAt.set(pacingKeyOf(entry.chatId), startedAt)
+					// waitForSlot's lookup. Addendum 11: the
+					// host identity canonicalizer, when bound,
+					// keys both spellings of one peer together.
+					this.lastChatStartAt.set(this.pacingKey(entry.chatId), startedAt)
 					// Start times are recorded ONLY when a per-minute cap
 					// is configured (HB-610): the rolling window is the
 					// array's only reader, and uncapped it was pushed on
@@ -424,10 +595,7 @@ export class SendQueue {
 					}
 
 					try {
-						// HB-676 addendum 53: adopt the port result so a
-					// then() returning a rejected promise cannot
-					// orphan that rejection.
-					entry.resolve(await adoptThenable(this.port(entry.chatId, entry.content)))
+						entry.resolve(await this.callPort(entry))
 					} catch (error) {
 						entry.reject(error)
 					}
@@ -493,7 +661,7 @@ export class SendQueue {
 				waitMs = Math.max(waitMs, this.lastGlobalStartAt + this.minDelayMs - now)
 			}
 
-			const lastChat = this.lastChatStartAt.get(pacingKeyOf(chatId))
+			const lastChat = this.lastChatStartAt.get(this.pacingKey(chatId))
 			if (lastChat !== undefined) {
 				waitMs = Math.max(waitMs, lastChat + this.perChatDelayMs - now)
 			}

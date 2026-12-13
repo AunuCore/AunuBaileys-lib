@@ -340,6 +340,21 @@ const describe = (err) => {
     }
 };
 /**
+ * HB-570 addendum 2: the engine's trust refusal — its
+ * UntrustedIdentityKeyError, raised when a bundle or envelope
+ * identity key is not the pinned one. Matched by the error's
+ * name (its message is empty by construction), read defensively
+ * like every other foreign-error inspection here.
+ */
+const isUntrustedIdentityRefusal = (err) => {
+    try {
+        return err instanceof Error && err.name === 'UntrustedIdentityKeyError';
+    }
+    catch {
+        return false;
+    }
+};
+/**
  * Yield to the macrotask queue (HB-864 addendum 1). A long scan
  * over a store whose reads resolve synchronously never yields on
  * its own — every await continues on a microtask — so timers
@@ -2122,6 +2137,26 @@ class EngineSignalProvider {
      */
     seedPreKeysMinted = false;
     /**
+     * HB-976 addendum 1: a signed pre-key minted to REPLACE an
+     * existing one (bootstrap heal, reseed, superseded re-mint,
+     * public mint) has not been published by any bundle yet. The
+     * bundle's explicit-rotation flag never saw those mints, so a
+     * healed store reported `signedPreKeyChanged: false` and the
+     * client's sufficient-count path skipped the upload that
+     * would replace the server's unverifiable bundle. Set by the
+     * replacement mints, cleared when a publication bundle hands
+     * the current signed pre-key out.
+     */
+    unpublishedSignedPreKeyMint = false;
+    /**
+     * HB-976 addendum 1: the signed pre-key the last publication
+     * bundle on this instance handed out. A bundle whose current
+     * record differs from it reports the change even when the
+     * mint that produced it happened outside the rotation path
+     * (or a rotated bundle failed after minting).
+     */
+    lastBundleSignedPreKey;
+    /**
      * The one-time pre-key id the last FLAGGED one-key bundle
      * handed out PER RECOVERING PEER (HB-980, addendum 1): while
      * that key is still stored it has not been consumed, so the
@@ -2679,7 +2714,7 @@ class EngineSignalProvider {
      * from inside its own memoised bootstrap promise and awaiting that
      * promise from within would deadlock.
      */
-    async createSignedPreKeyRaw(identity, keyId) {
+    async createSignedPreKeyRaw(identity, keyId, replacesExisting = false) {
         // HB-873: validate the id HERE, at the raw mint every path
         // funnels through. The public generator checks its own
         // argument, but the reseed path computes its next id as
@@ -2707,6 +2742,11 @@ class EngineSignalProvider {
                 signature: new Uint8Array(generated.signature)
             };
             await this.store.saveSignedPreKey(record);
+            // HB-976 addendum 1: a replacement mint is unpublished
+            // until a publication bundle hands it out.
+            if (replacesExisting) {
+                this.unpublishedSignedPreKeyMint = true;
+            }
             return {
                 keyId: record.keyId,
                 keyPair: {
@@ -2924,7 +2964,20 @@ class EngineSignalProvider {
                         // same two sweeps the reseed path runs (HB-861,
                         // HB-890). A registration-id-only divergence keeps
                         // its sessions: the MAC does not cover that value.
-                        const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                        // A load refused as corrupt-signed-pre-key
+                        // names a record foreign to the seed
+                        // identity: the pair is not whole, and the
+                        // witness sweep below re-mints it by
+                        // enumerated id — skipping this block
+                        // loses nothing the sweep does not cover.
+                        let loadedSignedPreKey;
+                        try {
+                            loadedSignedPreKey = await this.store.loadSignedPreKey();
+                        }
+                        catch (err) {
+                            if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key')
+                                throw err;
+                        }
                         if (loadedSignedPreKey !== undefined) {
                             const currentSignedPreKey = snapshotSignedPreKeyRecord(loadedSignedPreKey);
                             let pairWhole = true;
@@ -2935,7 +2988,7 @@ class EngineSignalProvider {
                                 pairWhole = false;
                             }
                             if (!pairWhole) {
-                                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey.keyId));
+                                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey.keyId), true);
                             }
                             await this.invalidateSupersededSignedPreKeys(existingIdentity, identity, currentSignedPreKey.keyId);
                         }
@@ -3115,10 +3168,21 @@ class EngineSignalProvider {
                 // The stored signed pre-key is signed by the previous
                 // identity: mint a fresh one under the new identity at
                 // the next id, so the "current" record (the highest id)
-                // verifies against the identity now advertised.
-                const loadedSignedPreKey = await this.store.loadSignedPreKey();
+                // verifies against the identity now advertised. A load
+                // refused as corrupt-signed-pre-key is that same
+                // foreign record seen through a store that mirrors
+                // the check: the enumeration inside the mint probe
+                // still raises the candidate above every stored id.
+                let loadedSignedPreKey;
+                try {
+                    loadedSignedPreKey = await this.store.loadSignedPreKey();
+                }
+                catch (err) {
+                    if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key')
+                        throw err;
+                }
                 const currentSignedPreKey = loadedSignedPreKey ? snapshotSignedPreKeyRecord(loadedSignedPreKey) : undefined;
-                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1));
+                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1), currentSignedPreKey !== undefined || (existingIdentity !== undefined && !sameIdentity));
                 // HB-861: the mint above only covers the NEXT id — every
                 // older signed pre-key is still signed by the previous
                 // identity, and generateSignedPreKey(id) verifies the
@@ -3254,7 +3318,21 @@ class EngineSignalProvider {
      */
     async sweepStateBoundToForeignIdentity(identity, freshlyGenerated) {
         let foreign = freshlyGenerated;
-        const loaded = await this.store.loadSignedPreKey();
+        // A store whose load mirrors the signature check refuses
+        // a foreign-signed record with corrupt-signed-pre-key
+        // instead of returning it for classification: that
+        // refusal IS the foreign verdict, so the sweep proceeds
+        // (the candidate loop re-mints by enumerated id). Any
+        // other load failure still propagates.
+        let loaded;
+        try {
+            loaded = await this.store.loadSignedPreKey();
+        }
+        catch (err) {
+            if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key')
+                throw err;
+            foreign = true;
+        }
         const current = loaded === undefined ? undefined : snapshotSignedPreKeyRecord(loaded);
         if (current !== undefined) {
             let whole = true;
@@ -3289,7 +3367,16 @@ class EngineSignalProvider {
                 const loadedRecord = await this.store.loadSignedPreKey(keyId);
                 record = loadedRecord === undefined ? undefined : snapshotSignedPreKeyRecord(loadedRecord);
             }
-            catch {
+            catch (err) {
+                // A load refused as corrupt-signed-pre-key is a
+                // record that does not verify under this
+                // identity — re-mint the id exactly like a
+                // loaded record failing the assert below,
+                // instead of leaving it wedged. Other read
+                // failures stay best-effort skips.
+                if (isSignalError(err) && err.code === 'signal/corrupt-signed-pre-key') {
+                    await this.createSignedPreKeyRaw(identity, keyId, true);
+                }
                 continue;
             }
             if (record === undefined) {
@@ -3303,7 +3390,7 @@ class EngineSignalProvider {
                 verifies = false;
             }
             if (!verifies) {
-                await this.createSignedPreKeyRaw(identity, keyId);
+                await this.createSignedPreKeyRaw(identity, keyId, true);
             }
         }
     }
@@ -3505,7 +3592,22 @@ class EngineSignalProvider {
         const heal = this.chainOp('prekeys', async () => {
             try {
                 const { identity } = await this.ensureIdentity();
-                const loaded = await this.store.loadSignedPreKey();
+                // A load refused as corrupt-signed-pre-key is a
+                // current record signed by a replaced identity
+                // seen through a store that mirrors the check:
+                // heal it like a signature mismatch. The mint
+                // probe's enumeration still raises the candidate
+                // above every stored id.
+                let loaded;
+                try {
+                    loaded = await this.store.loadSignedPreKey();
+                }
+                catch (err) {
+                    if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key')
+                        throw err;
+                    await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(INITIAL_SIGNED_PRE_KEY_ID - 1), true);
+                    return;
+                }
                 if (loaded === undefined) {
                     return;
                 }
@@ -3522,7 +3624,7 @@ class EngineSignalProvider {
                     // The current record is signed by a replaced
                     // identity: mint the next id under the current one.
                 }
-                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(current.keyId));
+                await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(current.keyId), true);
             }
             catch {
                 // Best-effort heal; see the note above.
@@ -3612,7 +3714,7 @@ class EngineSignalProvider {
                 continue;
             }
             try {
-                await this.createSignedPreKeyRaw(newIdentity, keyId);
+                await this.createSignedPreKeyRaw(newIdentity, keyId, true);
             }
             catch {
                 // Best-effort: this id stays wedged, as before.
@@ -3768,7 +3870,7 @@ class EngineSignalProvider {
                         pairWhole = false;
                     }
                     if (!pairWhole) {
-                        await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(signedPreKey.keyId));
+                        await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(signedPreKey.keyId), true);
                     }
                 }
                 const preKeyIds = await this.loadValidatedPreKeyIds();
@@ -4030,7 +4132,7 @@ class EngineSignalProvider {
             assertStoredSignedPreKeySignature(existing, identity);
             return copySignedPreKeyRecord(existing);
         }
-        return this.createSignedPreKeyRaw(identity, keyId);
+        return this.createSignedPreKeyRaw(identity, keyId, true);
     }
     /**
      * Assemble our publishable bundle: the current signed pre-key
@@ -4308,9 +4410,29 @@ class EngineSignalProvider {
                 }
             }
         }
+        // HB-976 addendum 1: the rotation flag alone missed every
+        // mint that replaced the current record outside this call
+        // (bootstrap heal, reseed, public mint). The bundle also
+        // reports a change when an unpublished replacement mint is
+        // outstanding, or when the current record differs from the
+        // one the last publication bundle handed out.
+        const lastBundle = this.lastBundleSignedPreKey;
+        const differsFromLastBundle = lastBundle !== undefined &&
+            (lastBundle.keyId !== current.keyId ||
+                lastBundle.publicKey.length !== current.keyPair.publicKey.length ||
+                !lastBundle.publicKey.every((byte, index) => byte === current.keyPair.publicKey[index]));
+        const reportedChanged = signedPreKeyChanged || this.unpublishedSignedPreKeyMint || differsFromLastBundle;
+        // Only a publication bundle settles the publication state:
+        // a recovery-receipt bundle hands the signed pre-key to
+        // one peer, not to the server, so it must not clear the
+        // unpublished-mint signal the upload path still needs.
+        if (!reuseUnconsumedOneTimeKey) {
+            this.lastBundleSignedPreKey = { keyId: current.keyId, publicKey: new Uint8Array(current.keyPair.publicKey) };
+            this.unpublishedSignedPreKeyMint = false;
+        }
         // The signed pre-key is copied on the way out (HB-559 facet):
         // `current` may be a live reference into a host store.
-        return { signedPreKey: copySignedPreKeyRecord(current), preKeys, signedPreKeyChanged };
+        return { signedPreKey: copySignedPreKeyRecord(current), preKeys, signedPreKeyChanged: reportedChanged };
     }
     /** Full structural validation of a peer bundle before the engine sees it. */
     validateBundle(bundle) {
@@ -4465,6 +4587,15 @@ class EngineSignalProvider {
             await this.rollbackSession(address, rollbackSnapshot);
             if (isSignalError(err))
                 throw err;
+            // HB-570 addendum 2: a trust refusal is not a generic
+            // init failure. The bundle is well-formed; its
+            // identity key simply is not the pinned one (the peer
+            // reinstalled), and resetPeer is the one recovery —
+            // the verdict must name it, or a host calling the
+            // provider directly cannot tell this from corruption.
+            if (isUntrustedIdentityRefusal(err)) {
+                throw new errors_js_1.SignalError('identity-changed', 'the peer bundle identity key does not match the pinned identity key; resetPeer is the recovery', { peerId });
+            }
             throw new errors_js_1.SignalError('session-init-failed', `failed to build a session from the peer bundle: ${describe(err)}`, {
                 peerId
             });
@@ -4781,6 +4912,14 @@ class EngineSignalProvider {
         let msgEphemeralKey;
         let msgCounter;
         let msgPreviousCounter;
+        // The pre-key envelope's INNER ratchet message ephemeral
+        // key + counter (HB-627 addendum 7): a redelivered first
+        // message whose skipped slot is still buffered (both
+        // sides initiated, later messages already decrypted)
+        // reaches the engine as a pkmsg, so the slot-presence
+        // pre-check needs the inner addressing too.
+        let pkInnerEphemeralKey;
+        let pkInnerCounter;
         // Pre-decrypt body validation (HB-609 addendum 11): the
         // engine checks the version byte and protobuf-decodes the
         // body BEFORE any session state is touched, but its raw
@@ -4983,6 +5122,11 @@ class EngineSignalProvider {
                 if (violation !== undefined) {
                     throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId });
                 }
+                const innerFields = walkFields(messageField.bytes.subarray(1, byteLengthOf(messageField.bytes) - 8));
+                if (innerFields !== undefined) {
+                    pkInnerEphemeralKey = innerFields.find((field) => field.field === 1)?.bytes;
+                    pkInnerCounter = innerFields.find((field) => field.field === 2)?.varint;
+                }
             }
             pkBaseKey = fields.find((field) => field.field === 2)?.bytes;
         }
@@ -5061,6 +5205,14 @@ class EngineSignalProvider {
         // out-of-order message whose key is still stored decrypts
         // normally and never reaches the classification.
         let msgChainConsumed = false;
+        // Set by the pre-check when the counter the chain has
+        // passed still holds its skipped message key in the
+        // stored record (HB-627 addendum 7). Such a message was
+        // never committed — its key is still here — so an engine
+        // MAC failure for it is a corrupt-slot (or corrupted
+        // ciphertext) outcome that must draw a receipt, never
+        // the replay verdict a consumed key earns.
+        let msgSkippedSlotPresent = false;
         // Set by the pre-check when a ratchet message opens a chain
         // that is provably FRESH (HB-609 addendum 40): its ephemeral
         // key matches no stored receiving or sending chain, it is
@@ -5197,6 +5349,19 @@ class EngineSignalProvider {
                                 }
                                 if (msgCounter <= BigInt(counter)) {
                                     msgChainConsumed = true;
+                                    // HB-627 addendum 7: the counter alone
+                                    // cannot tell a consumed key from a
+                                    // buffered one — the slot map can. A
+                                    // present slot means this message was
+                                    // never decrypted; only its MAC can
+                                    // fail now.
+                                    const slots = chain['messageKeys'];
+                                    if (isRecord(slots)) {
+                                        const slot = slots[String(msgCounter)];
+                                        if (typeof slot === 'string' && slot.length > 0) {
+                                            msgSkippedSlotPresent = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5248,6 +5413,41 @@ class EngineSignalProvider {
                     const chainCounter = matchedCounter ?? -1;
                     if (msgCounter - BigInt(chainCounter) > 2000n) {
                         throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter is more than 2000 messages ahead of the stored chain', { peerId });
+                    }
+                }
+                if (kind === 'pkmsg' && pkInnerEphemeralKey !== undefined && pkInnerCounter !== undefined) {
+                    // HB-627 addendum 7, pre-key arm: when a
+                    // session already exists for this peer (both
+                    // sides initiated), a redelivered first
+                    // message decrypts its inner ratchet message
+                    // against the stored chains — including a
+                    // buffered skipped slot for its counter.
+                    // Record that slot's presence so the catch
+                    // classifies its MAC failure as the
+                    // receipt-drawing corrupt-slot outcome, not
+                    // the pre-key content failure below.
+                    const innerEphemeralId = Buffer.from(pkInnerEphemeralKey).toString('base64');
+                    for (const session of Object.values(sessions)) {
+                        if (!isRecord(session) || !isRecord(session['_chains']))
+                            continue;
+                        const sessionClosed = isRecord(session['indexInfo']) &&
+                            typeof session['indexInfo']['closed'] === 'number' &&
+                            session['indexInfo']['closed'] > 0;
+                        if (sessionClosed)
+                            continue;
+                        const chain = session['_chains'][innerEphemeralId];
+                        if (!isRecord(chain) || chain['chainType'] !== 2 || !isRecord(chain['chainKey']))
+                            continue;
+                        const counter = chain['chainKey']['counter'];
+                        if (typeof counter !== 'number' || !Number.isInteger(counter) || pkInnerCounter > BigInt(counter))
+                            continue;
+                        const slots = chain['messageKeys'];
+                        if (isRecord(slots)) {
+                            const slot = slots[String(pkInnerCounter)];
+                            if (typeof slot === 'string' && slot.length > 0) {
+                                msgSkippedSlotPresent = true;
+                            }
+                        }
                     }
                 }
             }
@@ -5367,7 +5567,11 @@ class EngineSignalProvider {
                     if (record.isClosed(result.session)) {
                         throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: message decrypted under a closed session whose identity key is no longer pinned', { peerId });
                     }
-                    throw new Error(`Untrusted identity key: ${name}`);
+                    // HB-570 addendum 2: the open-session trust
+                    // refusal carries the same identity-changed
+                    // verdict as the bundle path, not a raw Error
+                    // the catch below folds into decrypt-failed.
+                    throw new errors_js_1.SignalError('identity-changed', 'decryptFromPeer: message decrypted under an open session whose identity key is no longer pinned; resetPeer is the recovery', { peerId });
                 }
                 if (record.isClosed(result.session)) {
                     console.warn('Decrypted message with closed session.');
@@ -5435,6 +5639,19 @@ class EngineSignalProvider {
                 // receipt and never counts it as a decrypt failure.
                 throw new errors_js_1.SignalError('missing-pre-key', 'decryptFromPeer: pre-key envelope names a one-time pre-key that is not stored', { peerId });
             }
+            if (msgSkippedSlotPresent &&
+                (engineMessage.includes('No matching sessions found for message') || engineMessage.includes('Bad MAC'))) {
+                // A MAC failure against a skipped key that is
+                // still stored (HB-627 addendum 7): the pre-check
+                // proved the slot for this counter exists, so the
+                // message was never committed and this is not a
+                // replay. Either the stored key or the ciphertext
+                // is corrupt; both heal when the peer re-sends
+                // under a fresh counter, which only a receipt
+                // provokes — the replay class (ack, no receipt)
+                // swallowed the message without any signal.
+                throw new errors_js_1.SignalError('corrupt-skipped-key', 'decryptFromPeer: ratchet message fails its MAC against a stored skipped message key', { peerId });
+            }
             if (msgChainConsumed && engineMessage.includes('No matching sessions found for message')) {
                 // A redelivery whose key is already consumed
                 // (HB-627 addendum 3, ratchet arm): the engine's
@@ -5478,6 +5695,15 @@ class EngineSignalProvider {
                 // at all — the same content failure as addendum 35,
                 // never evidence the stored session is broken.
                 throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: pre-key message fails its inner MAC before any session is stored', { peerId });
+            }
+            if (isUntrustedIdentityRefusal(err)) {
+                // HB-570 addendum 2: the engine's pre-key path
+                // refuses an envelope whose identity key is not
+                // the pinned one with the same trust error the
+                // bundle path maps — surface it as
+                // identity-changed, not a generic decrypt
+                // failure against the stored session.
+                throw new errors_js_1.SignalError('identity-changed', 'decryptFromPeer: pre-key envelope identity key does not match the pinned identity key; resetPeer is the recovery', { peerId });
             }
             throw new errors_js_1.SignalError('decrypt-failed', `failed to decrypt message from peer: ${engineMessage}`, { peerId });
         }
@@ -5945,6 +6171,19 @@ class EngineSignalProvider {
     async loadGroupSenderKeyHoldersLocked(group) {
         const cached = this.groupSenderKeyHolders.get(group);
         if (cached !== undefined) {
+            // HB-1046 addendum 2: a cache hit refreshes recency.
+            // Holders are saved once and read on every send, so
+            // insertion-order eviction dropped the most active
+            // groups first. The durable slot is touched the same
+            // way — its own load-hit refresh keeps the baseline
+            // alive across a restart — and a durable slot that
+            // already evicted the snapshot gets it re-saved from
+            // the cache. The touch is best-effort: the cache
+            // answer stays authoritative for this instance.
+            this.groupSenderKeyHolders.delete(group);
+            this.groupSenderKeyHolders.set(group, cached);
+            this.markGroupHoldersHydrated(group);
+            await this.touchDurableGroupHolders(group, cached);
             return copyGroupHolders(cached);
         }
         if (this.groupHoldersHydrated.has(group)) {
@@ -5977,10 +6216,17 @@ class EngineSignalProvider {
                 groupId: group
             });
         }
-        this.markGroupHoldersHydrated(group);
         if (raw === undefined) {
+            this.markGroupHoldersHydrated(group);
             return undefined;
         }
+        // HB-1044 addendum 2: validate BEFORE marking the
+        // group hydrated. Marking first poisoned the memo
+        // when validation refused a corrupt record: the
+        // next load answered undefined from the memo, the
+        // messaging layer saw no departure baseline, and a
+        // member who left during downtime kept decrypting
+        // under the unrotated chain.
         const snapshot = this.validateGroupHolders(raw, group, 'corrupt-sender-key-state');
         this.cacheGroupHolders(group, snapshot);
         return copyGroupHolders(snapshot);
@@ -6019,6 +6265,37 @@ class EngineSignalProvider {
             }
             this.cacheGroupHolders(group, snapshot);
         });
+    }
+    /**
+     * HB-1046 addendum 2: refresh the durable holder slot's
+     * recency on a provider cache hit. A store without the slot
+     * is skipped; a slot that answers undefined (its own eviction
+     * already dropped the snapshot) is re-saved from the cache so
+     * the baseline survives a restart. Failures are swallowed —
+     * the cache remains this instance's answer either way.
+     */
+    async touchDurableGroupHolders(group, snapshot) {
+        let loadSlot;
+        let saveSlot;
+        try {
+            loadSlot = this.store.loadGroupSenderKeyHolders;
+            saveSlot = this.store.saveGroupSenderKeyHolders;
+        }
+        catch {
+            return;
+        }
+        if (typeof loadSlot !== 'function') {
+            return;
+        }
+        try {
+            const durable = await loadSlot.call(this.store, group);
+            if (durable === undefined && typeof saveSlot === 'function') {
+                await saveSlot.call(this.store, group, copyGroupHolders(snapshot));
+            }
+        }
+        catch {
+            // Best-effort recency touch; see the doc above.
+        }
     }
     /** Mark a group's holder snapshot hydrated, keeping the memo bounded (the HB-695 addendum 6 discipline). */
     markGroupHoldersHydrated(group) {

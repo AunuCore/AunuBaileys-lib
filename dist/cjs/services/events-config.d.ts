@@ -152,6 +152,9 @@ export type ServiceEventMap = {
     'group.member-tag.update': {
         id: string;
         participant?: string;
+        label?: string;
+        labelTimestamp?: number;
+        showAdminBadge?: boolean;
     };
     'blocklist.set': {
         blocklist: string[];

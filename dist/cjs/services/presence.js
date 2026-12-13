@@ -79,8 +79,16 @@ const isGroupAddress = (jid) => jid.indexOf('@') > 0 && jid.endsWith('@g.us');
 const canonicalPresenceTarget = (jid, allowGroup) => {
     const parsed = (0, jid_js_1.parseJid)(jid);
     if (parsed === undefined) {
+        // HB-849 addendum 13: the bare branch stripped leading
+        // zeros and departed without the 32-digit canonical
+        // cap the parsed branch applies — a 100-digit bare
+        // target left for a ghost address its parsed spelling
+        // refuses. Judge the stripped form by the same cap.
         if (/^\d+$/.test(jid)) {
-            return `${jid.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`;
+            const canonical = jid.replace(/^0+(?=\d)/, '');
+            if (/^(?:0|[1-9][0-9]{0,31})$/.test(canonical)) {
+                return `${canonical}@s.whatsapp.net`;
+            }
         }
         throw new errors_js_1.KernelError('service/invalid-request', 'presence target must be a user or group jid', {});
     }
@@ -90,7 +98,11 @@ const canonicalPresenceTarget = (jid, allowGroup) => {
     const isGroup = parsed.server === 'g.us';
     if ((!isUser && !(allowGroup && isGroup)) ||
         canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment)) ||
-        (isUser && canonicalSegments.length !== 1)) {
+        (isUser && canonicalSegments.length !== 1) ||
+        // HB-849 addendum 13: a group id carries at most two
+        // hyphen segments (the normalizeGroupId domain) — a
+        // three-segment id departed as a ghost group target.
+        (isGroup && canonicalSegments.length > 2)) {
         throw new errors_js_1.KernelError('service/invalid-request', allowGroup ? 'presence target must be a user or group jid' : 'presenceSubscribe requires a user jid', {});
     }
     return `${canonicalSegments.join('-')}@${parsed.server}`;
@@ -118,6 +130,14 @@ class PresenceService {
     name = 'presence';
     presenceUnsubscribe;
     chatstateUnsubscribe;
+    /**
+     * HB-1004 addendum 187: the bus emit slot, snapshotted and
+     * bound at construction. emitPresence read `this.bus?.emit`
+     * live on every call — a bus whose emit getter turned
+     * hostile after construction threw raw AFTER the stanza
+     * had already departed.
+     */
+    busEmit;
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
@@ -159,6 +179,7 @@ class PresenceService {
             if (typeof emitSlot !== 'function') {
                 throw new errors_js_1.KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {});
             }
+            this.busEmit = emitSlot.bind(bus);
         }
     }
     start() {
@@ -301,7 +322,7 @@ class PresenceService {
         }
     }
     emitPresence(id, lastKnownPresence) {
-        this.bus?.emit('presence.update', {
+        this.busEmit?.('presence.update', {
             id,
             presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
         });
@@ -363,7 +384,11 @@ class PresenceService {
         }
         this.port.sendNode({
             tag: 'chatstate',
-            attrs: { from: meId, to: target },
+            // HB-795 addendum 42: the target and the self-echo
+            // depart canonical, but `from` rode verbatim — a
+            // device-form own id addressed the chatstate from
+            // a ghost spelling of the sender.
+            attrs: { from: canonicalSpelling(meId), to: target },
             content: [
                 {
                     tag: type === 'recording' ? 'composing' : type,

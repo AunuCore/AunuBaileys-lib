@@ -16,6 +16,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.buildSocialPreview = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const message_proto_js_1 = require("./message-proto.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
@@ -115,15 +116,25 @@ const buildSocialPreview = (input) => {
     // downstream with a different code than the plain control.
     const jpegThumbnail = hostRead(() => record['jpegThumbnail'], 'socialPreview.jpegThumbnail');
     if (jpegThumbnail !== undefined) {
-        if (!(jpegThumbnail instanceof Uint8Array) || jpegThumbnail.length === 0) {
+        if (!(jpegThumbnail instanceof Uint8Array)) {
             return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
                 what: 'socialPreview.jpegThumbnail'
             });
         }
-        // HB-982 addendum 42: cap the thumbnail bytes (checked on
-        // the copy, whose length is the true length) — an
-        // unbounded thumbnail rode into the proto whole.
-        const thumbnailCopy = new Uint8Array(jpegThumbnail);
+        // HB-1004 addendum 177: snapshot through the
+        // intrinsic copy, like the chats surface (addendum
+        // 151) — a Proxy-wrapped thumbnail passed instanceof
+        // and then threw a raw TypeError from the plain
+        // length read. An unmeasurable view copies as empty
+        // and meets the verdict below; the cap is checked
+        // on the copy, whose length is the true length
+        // (HB-982 addendum 42).
+        const thumbnailCopy = (0, safe_render_js_1.copyIntrinsicBytes)(jpegThumbnail);
+        if (thumbnailCopy.length === 0) {
+            return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
+                what: 'socialPreview.jpegThumbnail'
+            });
+        }
         if (thumbnailCopy.length > MAX_PREVIEW_THUMBNAIL_BYTES) {
             return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail exceeds the thumbnail byte cap', {
                 what: 'socialPreview.jpegThumbnail'

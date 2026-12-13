@@ -756,20 +756,26 @@ const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 
 const writeLegacyDir = async (dir, spkKeyId) => {
 	await mkdir(dir, { recursive: true })
-	const identity = generateX25519KeyPair()
-	const spkPair = generateX25519KeyPair()
+	// HB-975 addendum 59: the converter deep-validates the SPK
+	// signature against the creds identity, so the fixture
+	// carries a genuine provider-minted pair + signature (the
+	// id under test rides on top — the signature covers the
+	// public key, not the id).
+	const provider = new EngineSignalProvider(new InMemorySignalStore())
+	const identity = await provider.identityKeyPair()
+	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 1 })
+	const noise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	const creds = {
-		signedIdentityKey: { public: b64(randomBytes(32)), private: b64(randomBytes(32)) },
-		noiseKey: { public: b64(randomBytes(32)), private: b64(randomBytes(32)) },
+		signedIdentityKey: { public: b64(identity.publicKey.slice(1)), private: b64(identity.privateKey) },
+		noiseKey: { public: b64(noise.publicKey.slice(1)), private: b64(noise.privateKey) },
 		registrationId: 4242,
 		me: { id: '628111@s.whatsapp.net' },
 		signedPreKey: {
 			keyId: spkKeyId,
-			keyPair: { public: b64(spkPair.publicKey), private: b64(spkPair.privateKey) },
-			signature: b64(randomBytes(64))
+			keyPair: { public: b64(bundle.signedPreKey.keyPair.publicKey.slice(1)), private: b64(bundle.signedPreKey.keyPair.privateKey) },
+			signature: b64(bundle.signedPreKey.signature)
 		}
 	}
-	void identity
 	await writeFile(join(dir, 'creds.json'), JSON.stringify(creds), 'utf8')
 }
 
@@ -1591,7 +1597,10 @@ const makeOggOpus = () => {
 	new DataView(head.buffer).setUint32(12, 48000, true)
 	const tags = new Uint8Array(16)
 	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
-	const pages = [oggPage(0x02, 0, 0, head), oggPage(0x00, 0, 1, tags), oggPage(0x04, 2232, 2, new Uint8Array([8, 1, 2, 3]))]
+	// HB-1041 addendum 3: the granule agrees with preSkip
+	// (312) + the one 960-sample packet = 1272; the former
+	// 2232 named a second packet this stream does not carry.
+	const pages = [oggPage(0x02, 0, 0, head), oggPage(0x00, 0, 1, tags), oggPage(0x04, 1272, 2, new Uint8Array([8, 1, 2, 3]))]
 	const out = new Uint8Array(pages.reduce((n, p) => n + p.length, 0))
 	let at = 0
 	for (const p of pages) {

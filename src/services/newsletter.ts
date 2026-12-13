@@ -10,12 +10,14 @@
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, sanitizeInt, sanitizeLimit } from './iq.js'
+import { isValidMediaDirectPath } from './media.js'
 import { contentKindOf, type ContentInput, type ForwardedNewsletterInfo } from './message-proto.js'
 
 export type { ForwardedNewsletterInfo } from './message-proto.js'
@@ -146,6 +148,9 @@ export interface ForwardChannelSender {
 /** Cap on message refs taken from one fetch result (invariant A: every collection is bounded). */
 const MAX_FETCHED_MESSAGE_REFS = 1024
 
+/** HB-982 addendum 103: largest channel picture accepted, the sticker-class 5 MiB cap. */
+export const MAX_NEWSLETTER_PICTURE_BYTES = 5 * 1024 * 1024
+
 const INVITE_CODE_PATTERN = /^[A-Za-z0-9_-]+$/
 
 /**
@@ -224,6 +229,48 @@ const reqNonBlankId = (value: unknown, message: string, context: Record<string, 
 	return value
 }
 
+/** Canonical decimal userpart: no leading zeros, at most 32 digits (the HB-849 sender-binding shape). */
+const CANONICAL_NEWSLETTER_USER = /^(?:0|[1-9][0-9]{0,31})$/
+
+/**
+ * HB-849 addendum 14: one channel, several caller spellings — the
+ * channel boundaries below checked only that an id was non-blank
+ * (or classified as a newsletter), so '00123@newsletter' and
+ * 'abc@newsletter' departed verbatim as ghost newsletter_id values
+ * and resolved as success. A caller-supplied channel id now
+ * canonicalises at the boundary: a bare digit id keys as its
+ * channel address, leading zeros and a device suffix drop, and a
+ * value naming no canonical channel (a non-digit userpart, more
+ * than 32 digits, another domain) is refused. The wire, the emit
+ * and the return all carry the canonical spelling.
+ */
+const canonicalNewsletterJid = (value: unknown, message: string): string => {
+	if (!isCleanIdentifier(value)) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	if (/^\d+$/.test(value)) {
+		const user = value.replace(/^0+(?=\d)/, '')
+		if (!CANONICAL_NEWSLETTER_USER.test(user)) {
+			throw new KernelError('service/invalid-request', message, {})
+		}
+
+		return `${user}@newsletter`
+	}
+
+	if (classifyAddress(value) !== 'newsletter') {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	const parsed = parseJid(value)
+	const user = parsed !== undefined && /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : ''
+	if (!CANONICAL_NEWSLETTER_USER.test(user)) {
+		throw new KernelError('service/invalid-request', message, {})
+	}
+
+	return `${user}@newsletter`
+}
+
 /**
  * Validate and default a channel-forward attribution (D-1501-A):
  * the JID must classify as a channel address, the name must be a
@@ -261,14 +308,15 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 	} catch {
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info could not be read', {})
 	}
-	if (!isCleanIdentifier(newsletterJid) || classifyAddress(newsletterJid) !== 'newsletter') {
-		throw new KernelError('service/invalid-request', 'forwarded newsletter info needs a channel JID', {})
-	}
+	// HB-849 addendum 14: the attribution jid canonicalises like
+	// every other channel boundary — a leading-zero spelling used
+	// to ride into the normalised result as a ghost channel.
+	const canonicalJid = canonicalNewsletterJid(newsletterJid, 'forwarded newsletter info needs a channel JID')
 
 	reqNonBlank(newsletterName, 'forwarded newsletter info needs a non-empty channel name')
 
 	const normalized: NormalizedForwardedNewsletterInfo = {
-		newsletterJid,
+		newsletterJid: canonicalJid,
 		newsletterName,
 		serverMessageId: strictForwardedCount(serverMessageId, 'serverMessageId') ?? 1,
 		forwardingScore: strictForwardedCount(forwardingScore, 'forwardingScore') ?? 1
@@ -371,6 +419,12 @@ const stringField = (record: Record<string, unknown>, key: string): string | und
  * name the same channel; anything else — another domain, a
  * blank, a non-digit user part — names no channel at all.
  * Returns the canonical JID form.
+ * HB-849 addendum 14: the digit check alone let a leading-zero
+ * or overlong id surface verbatim as a ghost channel no
+ * canonical lookup could match. The payload side binds
+ * strictly, like the notification side: the userpart must
+ * already be canonical decimal (a device suffix drops into the
+ * canonical form, as the sender binding does).
  */
 const channelJidField = (value: unknown): string | undefined => {
 	if (typeof value !== 'string') {
@@ -378,15 +432,15 @@ const channelJidField = (value: unknown): string | undefined => {
 	}
 
 	if (/^\d+$/.test(value)) {
-		return `${value}@newsletter`
+		return CANONICAL_NEWSLETTER_USER.test(value) ? `${value}@newsletter` : undefined
 	}
 
 	if (classifyAddress(value) !== 'newsletter') {
 		return undefined
 	}
 
-	const user = value.slice(0, value.lastIndexOf('@'))
-	return /^\d+$/.test(user) ? value : undefined
+	const parsed = parseJid(value)
+	return parsed !== undefined && CANONICAL_NEWSLETTER_USER.test(parsed.user) ? `${parsed.user}@newsletter` : undefined
 }
 
 /** A user address from a Mex payload field: user domains with a digit user part only. */
@@ -544,17 +598,27 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	}
 
 	if (picture) {
-		const directPathRaw = picture.direct_path
-		const directPathCamelRaw = picture.directPath
-		const directPath = stringValue(directPathRaw) ?? stringValue(directPathCamelRaw)
+		// HB-878 addendum 24: the picture locator surfaced
+		// verbatim — a traversal path ('/v/../../etc/passwd')
+		// and 100k locators reached the host with no
+		// downloader gate. The direct path surfaces only
+		// when the media predicate the downloader enforces
+		// accepts it, and the picture id only as a clean
+		// identifier; anything else is omitted like every
+		// other unbound field in this parser. The reads are
+		// guarded like the snapshot above.
+		const directPathRaw = hostRead(() => picture.direct_path)
+		const directPathCamelRaw = hostRead(() => picture.directPath)
+		const directPath = [stringValue(directPathRaw), stringValue(directPathCamelRaw)].find(
+			(candidate): candidate is string => candidate !== undefined && isValidMediaDirectPath(candidate)
+		)
 		if (directPath !== undefined) {
 			metadata.pictureDirectPath = directPath
 		}
 
-		const pictureIdRaw = picture.id
-		const pictureId = stringValue(pictureIdRaw)
-		if (pictureId !== undefined) {
-			metadata.pictureId = pictureId
+		const pictureIdRaw = hostRead(() => picture.id)
+		if (isCleanIdentifier(pictureIdRaw)) {
+			metadata.pictureId = pictureIdRaw
 		}
 	}
 
@@ -878,13 +942,15 @@ export class NewsletterService implements DomainService {
 		// without a target and resolved with another channel's
 		// answer. Refuse it at the boundary (the fetchInsights
 		// shape below).
-		reqNonBlankId(jid, 'getNewsletterMetadata requires a channel JID')
+		// HB-849 addendum 14: the target canonicalises — a
+		// leading-zero spelling queried a ghost channel.
+		const channelJid = canonicalNewsletterJid(jid, 'getNewsletterMetadata requires a channel JID')
 
 		const variables = {
 			fetch_creation_time: true,
 			fetch_full_image: true,
 			fetch_viewer_metadata: true,
-			input: { key: jid, type: 'JID' }
+			input: { key: channelJid, type: 'JID' }
 		}
 		// Rotation fallback (O-1690-A): a query id the server no
 		// longer honours fails the whole fetch under a single-id
@@ -905,14 +971,14 @@ export class NewsletterService implements DomainService {
 				// metadata was returned and the query-id rotation
 				// stopped at that first parse. A mismatch is a
 				// failed parse for this id — rotation continues.
-				// A bare id and its @newsletter form name the same
-				// channel.
-				const channelId = (id: string): string => (id.includes('@') ? id : `${id}@newsletter`)
-				if (channelId(metadata.id) !== channelId(jid)) {
+				// Both sides are canonical channel addresses
+				// now (HB-849 addendum 14), so they compare
+				// directly.
+				if (metadata.id !== channelJid) {
 					throw new KernelError(
 						'service/invalid-response',
 						'newsletter metadata response named a different channel than requested',
-						{ requested: jid, received: metadata.id }
+						{ requested: channelJid, received: metadata.id }
 					)
 				}
 
@@ -936,7 +1002,7 @@ export class NewsletterService implements DomainService {
 	 * deviation as the invite resolve, D-1504-A).
 	 */
 	async fetchInsights(jid: string, metrics: readonly (number | string)[]): Promise<NewsletterInsight[]> {
-		reqNonBlankId(jid, 'fetchInsights requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'fetchInsights requires a channel JID')
 
 		if (!Array.isArray(metrics)) {
 			throw new KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {})
@@ -1015,7 +1081,7 @@ export class NewsletterService implements DomainService {
 		// as 1, 1 and '1' — departed as three metric_ids.
 		// Dedupe after stringification, first copy wins.
 		const uniqueMetricIds = [...new Set(metricIds)]
-		const raw = await this.iq.queryMex<unknown>({ newsletter_id: jid, metric_ids: uniqueMetricIds }, QUERY_IDS.metadata, DATA_PATHS.insights)
+		const raw = await this.iq.queryMex<unknown>({ newsletter_id: channelJid, metric_ids: uniqueMetricIds }, QUERY_IDS.metadata, DATA_PATHS.insights)
 		return parseNewsletterInsights(raw)
 	}
 
@@ -1061,10 +1127,10 @@ export class NewsletterService implements DomainService {
 
 	async deleteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter below.
-		reqNonBlankId(jid, 'deleteNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'deleteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.delete, DATA_PATHS.delete)
-		this.bus?.emit('newsletter.status', { jid, status: 'deleted' })
+		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.delete, DATA_PATHS.delete)
+		this.bus?.emit('newsletter.status', { jid: channelJid, status: 'deleted' })
 	}
 
 	/** D-1698-C: fetch every channel the account is subscribed to, via the recorded subscribed-list Mex query. */
@@ -1128,11 +1194,13 @@ export class NewsletterService implements DomainService {
 				})
 			}
 
-			if (!isCleanIdentifier(jid) || classifyAddress(jid) !== 'newsletter') {
-				throw new KernelError('service/invalid-request', 'newsletterBatchAction entries must be channel JIDs', {})
-			}
+			// HB-849 addendum 14: entries canonicalise — a
+			// leading-zero entry acted on a ghost channel, and
+			// two spellings of one channel acted twice. The
+			// dedupe and the cap count canonical channels.
+			const channelJid = canonicalNewsletterJid(jid, 'newsletterBatchAction entries must be channel JIDs')
 
-			if (seenBatchJids.has(jid)) {
+			if (seenBatchJids.has(channelJid)) {
 				continue
 			}
 
@@ -1143,8 +1211,8 @@ export class NewsletterService implements DomainService {
 				})
 			}
 
-			seenBatchJids.add(jid)
-			jidList.push(jid)
+			seenBatchJids.add(channelJid)
+			jidList.push(channelJid)
 		}
 
 		if (jidList.length === 0) {
@@ -1255,7 +1323,7 @@ export class NewsletterService implements DomainService {
 		// resolved and emitted as a change. Every public wrapper
 		// funnels through here, so the guard lives at this choke
 		// point.
-		reqNonBlankId(jid, 'updateNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'updateNewsletter requires a channel JID')
 
 		for (const [field, value] of Object.entries(updates)) {
 			if (value === undefined) {
@@ -1287,7 +1355,7 @@ export class NewsletterService implements DomainService {
 		}
 
 		await this.iq.queryMex(
-			{ newsletter_id: jid, updates: { ...updates, settings: null } },
+			{ newsletter_id: channelJid, updates: { ...updates, settings: null } },
 			QUERY_IDS.updateMetadata,
 			DATA_PATHS.update
 		)
@@ -1298,7 +1366,7 @@ export class NewsletterService implements DomainService {
 			settings['picture'] = typeof settings['picture'] === 'string' && settings['picture'].length === 0 ? 'removed' : 'updated'
 		}
 
-		this.bus?.emit('newsletter-settings.update', { jid, settings })
+		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings })
 	}
 
 	async updateNewsletterName(jid: string, name: string): Promise<void> {
@@ -1311,11 +1379,29 @@ export class NewsletterService implements DomainService {
 
 	/** Picture updates carry the image bytes base64-encoded (wire fact). */
 	async updateNewsletterPicture(jid: string, imageBytes: Uint8Array): Promise<void> {
-		if (!(imageBytes instanceof Uint8Array) || imageBytes.length === 0) {
-			throw new KernelError('service/invalid-request', 'updateNewsletterPicture requires non-empty image bytes', {})
+		// HB-1004 addendum 188: the gate read the plain .length,
+		// so a 0-byte view with a shadowed length uploaded
+		// fabricated bytes and a Proxy-wrapped view threw raw
+		// out of the encode. The view is measured and copied
+		// intrinsically, like the sticker surfaces.
+		// HB-982 addendum 103: no cap stood before the base64
+		// encode — 20 MiB departed as a 27.9 MB body. The
+		// image takes the sticker-class 5 MiB cap.
+		const byteLength = imageBytes instanceof Uint8Array ? intrinsicByteLength(imageBytes) : -1
+		if (byteLength <= 0) {
+			throw new KernelError('service/invalid-request', 'updateNewsletterPicture requires non-empty image bytes', {
+				length: byteLength
+			})
 		}
 
-		return this.updateNewsletter(jid, { picture: Buffer.from(imageBytes).toString('base64') })
+		if (byteLength > MAX_NEWSLETTER_PICTURE_BYTES) {
+			throw new KernelError('service/invalid-request', `updateNewsletterPicture image is capped at ${MAX_NEWSLETTER_PICTURE_BYTES} bytes`, {
+				length: byteLength,
+				max: MAX_NEWSLETTER_PICTURE_BYTES
+			})
+		}
+
+		return this.updateNewsletter(jid, { picture: Buffer.from(copyIntrinsicBytes(imageBytes)).toString('base64') })
 	}
 
 	async removeNewsletterPicture(jid: string): Promise<void> {
@@ -1327,37 +1413,37 @@ export class NewsletterService implements DomainService {
 		// JSON.stringify inside queryMex, so the query departed
 		// without a target, resolved, and emitted a success event
 		// for a channel that was never named.
-		reqNonBlankId(jid, 'followNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'followNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.follow, DATA_PATHS.follow)
-		this.bus?.emit('newsletter-participants.update', { jid, action: 'follow' })
+		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.follow, DATA_PATHS.follow)
+		this.bus?.emit('newsletter-participants.update', { jid: channelJid, action: 'follow' })
 	}
 
 	async unfollowNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		reqNonBlankId(jid, 'unfollowNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'unfollowNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
-		this.bus?.emit('newsletter-participants.update', { jid, action: 'unfollow' })
+		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
+		this.bus?.emit('newsletter-participants.update', { jid: channelJid, action: 'unfollow' })
 	}
 
 	async muteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		reqNonBlankId(jid, 'muteNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'muteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.mute, DATA_PATHS.mute)
+		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.mute, DATA_PATHS.mute)
 		// HB-669: every other channel state mutation in this class
 		// emits after the Mex call succeeds; mute must too, so stores
 		// tracking muteState do not keep the stale value.
-		this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'ON' } })
+		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'ON' } })
 	}
 
 	async unmuteNewsletter(jid: string): Promise<void> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		reqNonBlankId(jid, 'unmuteNewsletter requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'unmuteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: jid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
-		this.bus?.emit('newsletter-settings.update', { jid, settings: { muteState: 'OFF' } })
+		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
+		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } })
 	}
 
 	async reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void> {
@@ -1379,9 +1465,10 @@ export class NewsletterService implements DomainService {
 		// group, a foreign domain) still drew a reaction stanza
 		// and a success event — the same domain binding
 		// fetchMessages already applies.
-		if (classifyAddress(jid) !== 'newsletter') {
-			throw new KernelError('service/invalid-request', 'reactToMessage requires a channel JID', {})
-		}
+		// HB-849 addendum 14: the target canonicalises — a
+		// ghost spelling reacted on a channel that does not
+		// exist.
+		const channelJid = canonicalNewsletterJid(jid, 'reactToMessage requires a channel JID')
 		reqNonBlankId(messageId, 'reactToMessage requires a non-empty string messageId', {
 			received: messageId === null ? 'null' : typeof messageId
 		})
@@ -1414,7 +1501,7 @@ export class NewsletterService implements DomainService {
 		const result = await adoptThenable(this.port.query({
 			tag: 'message',
 			attrs: {
-				to: jid,
+				to: channelJid,
 				type: 'reaction',
 				server_id: messageId,
 				...(reaction ? {} : { edit: '7' })
@@ -1427,7 +1514,7 @@ export class NewsletterService implements DomainService {
 		// error validation without demanding an iq tag.
 		assertIqOk(result, 'newsletter:reaction')
 		this.bus?.emit('newsletter.reaction', {
-			jid,
+			jid: channelJid,
 			messageId,
 			...(reaction ? { reaction } : {})
 		})
@@ -1440,12 +1527,10 @@ export class NewsletterService implements DomainService {
 		// as an iq with no target (or an empty one) instead of
 		// failing at this boundary like the sibling channel
 		// operations.
-		if (!isCleanIdentifier(jid) || classifyAddress(jid) !== 'newsletter') {
-			throw new KernelError('service/invalid-request', 'fetchMessages requires a channel JID', {})
-		}
+		const channelJid = canonicalNewsletterJid(jid, 'fetchMessages requires a channel JID')
 
 		const result = await this.iq.queryIq({
-			to: jid,
+			to: channelJid,
 			xmlns: 'newsletter',
 			type: 'get',
 			child: { tag: 'message_updates', attrs: { count: String(sanitizeLimit(count, 50, 500)) } }
@@ -1519,7 +1604,7 @@ export class NewsletterService implements DomainService {
 				break
 			}
 		}
-		this.bus?.emit('newsletter.view', { jid, count: refs.length })
+		this.bus?.emit('newsletter.view', { jid: channelJid, count: refs.length })
 		return refs
 	}
 
@@ -1553,9 +1638,7 @@ export class NewsletterService implements DomainService {
 		info: ForwardedNewsletterInfo,
 		sender?: ForwardChannelSender
 	): Promise<unknown> {
-		if (!isCleanIdentifier(jid) || classifyAddress(jid) !== 'newsletter') {
-			throw new KernelError('service/invalid-request', 'sendForwardChannel requires a channel JID', {})
-		}
+		const channelJid = canonicalNewsletterJid(jid, 'sendForwardChannel requires a channel JID')
 
 		// HB-902: the guard only refused an undefined sender, so a
 		// null sender reached `sender.send` and surfaced as a raw
@@ -1580,7 +1663,7 @@ export class NewsletterService implements DomainService {
 		const merged = buildForwardChannelContent(content, info)
 
 		try {
-			return await adoptThenable((send as ForwardChannelSender['send']).call(sender, jid, merged))
+			return await adoptThenable((send as ForwardChannelSender['send']).call(sender, channelJid, merged))
 		} catch (err) {
 			throw new KernelError('service/send-forward-failed', 'the channel forward send port failed', {
 				code: kernelCodeOf(err)
@@ -1590,9 +1673,9 @@ export class NewsletterService implements DomainService {
 
 	async getSubscribers(jid: string): Promise<{ subscribers: number }> {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
-		reqNonBlankId(jid, 'getSubscribers requires a channel JID')
+		const channelJid = canonicalNewsletterJid(jid, 'getSubscribers requires a channel JID')
 
-		const raw = await this.iq.queryMex<unknown>({ newsletter_id: jid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers)
+		const raw = await this.iq.queryMex<unknown>({ newsletter_id: channelJid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers)
 		if (!isRecord(raw) || raw.subscribers === undefined) {
 			throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried no count', {})
 		}

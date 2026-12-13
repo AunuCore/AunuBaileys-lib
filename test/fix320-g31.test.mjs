@@ -179,10 +179,20 @@ test('fix320-biz-converted-legacy (HB-743 add. 1): converted buttons/list carry 
 const gatedGroupService = (opts = {}) => {
 	let gateResolve
 	let gateArmed = false
+	let gateOutcome
 	const port = basePort(opts)
 	port.sendNodeTracked = (node) => {
 		port.sent.push(node)
 		if (gateArmed) {
+			// HB-1044 addendum 7 (3.0.21): a foreign port
+			// rejection is transient now, so the distribution
+			// budget retries the gated send — every armed
+			// call after the release must settle with the
+			// same outcome instead of parking forever.
+			if (gateOutcome !== undefined) {
+				return opts.failGate ? Promise.reject(gateOutcome) : Promise.resolve()
+			}
+
 			return new Promise((resolve, reject) => {
 				gateResolve = opts.failGate ? reject : resolve
 			})
@@ -194,7 +204,10 @@ const gatedGroupService = (opts = {}) => {
 	return {
 		...s,
 		armGate: () => { gateArmed = true },
-		releaseGate: (value) => gateResolve(value)
+		releaseGate: (value) => {
+			gateOutcome = value
+			gateResolve(value)
+		}
 	}
 }
 const injectGroupRetry = (s) =>

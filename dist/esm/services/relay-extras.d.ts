@@ -44,6 +44,17 @@ export interface BroadcastRelaySender {
  */
 export interface BroadcastRelayOptions {
     legacyInteractive?: boolean;
+    /**
+     * Bound on one per-recipient send, in milliseconds
+     * (HB-676 addendum 99): a recipient whose send has not
+     * settled within the bound records a
+     * 'service/broadcast-send-timeout' failure and the
+     * fan-out moves on, instead of one hung recipient
+     * blocking every recipient behind it forever. Must be
+     * a positive safe integer when supplied. Without this
+     * option the sender port contract is must-settle.
+     */
+    sendTimeoutMs?: number;
 }
 export interface BroadcastRelayFailure {
     jid: string;
@@ -62,9 +73,13 @@ export interface BroadcastRelayResult {
 }
 /**
  * Validates a caller-supplied broadcast JID list: an array of
- * 1..MAX_BROADCAST_JIDS entries, every entry an address classified
- * `broadcast`; duplicates collapse keeping first-seen order (the local
- * v3 decision recorded in the fragment). Anything else is rejected
+ * 1..MAX_BROADCAST_JIDS entries, every entry a broadcast list
+ * address — classified `broadcast` with a digit user part, so
+ * ghost addresses and the named status surface are refused
+ * (HB-858 addendum 12). Duplicates collapse on the canonical
+ * spelling keeping first-seen order (the local v3 decision
+ * recorded in the fragment), and the canonical spellings are
+ * what the relay sends to. Anything else is rejected
  * structurally before any send happens.
  */
 export declare const validateBroadcastJidList: (input: unknown) => string[];

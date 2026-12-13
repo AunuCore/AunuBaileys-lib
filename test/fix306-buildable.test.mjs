@@ -443,7 +443,7 @@ class StatusFakePort {
 
 const CHANNEL = '120363000000000001@newsletter'
 
-test('D-1704-C: a channel status stanza is decoded and emitted, not acked', () => {
+test('D-1704-C: a channel status stanza is decoded, emitted, and acked (HB-1051)', () => {
 	const port = new StatusFakePort()
 	const bus = new TypedBus()
 	const events = []
@@ -458,7 +458,9 @@ test('D-1704-C: a channel status stanza is decoded and emitted, not acked', () =
 	assert.equal(events[0].status.channelJid, CHANNEL)
 	assert.equal(events[0].status.messageTimestamp, 1700000002000)
 	assert.deepEqual(events[0].status.content, { text: 'Status kanal' })
-	assert.equal(port.sent.length, 0, 'a decoded channel status is not acked as a foreign stanza')
+	// HB-1051: a decoded channel status is acked after its emit,
+	// so the server does not redeliver it.
+	assert.deepEqual(port.sent, [{ tag: 'ack', attrs: { class: 'status', id: 'ST-1', to: CHANNEL, type: 'text' } }])
 
 	receiver.dispose()
 	port.emitStatus(node('status', { from: CHANNEL, id: 'ST-2', type: 'text' }, [node('plaintext', {}, protoBytes)]))

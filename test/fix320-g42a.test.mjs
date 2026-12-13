@@ -231,13 +231,16 @@ test('HB-609 addendum 61: a broken first container does not shadow the valid ans
 	assert.equal(outcomes.length, 1)
 	assert.equal(outcomes[0].status, '200')
 	assert.equal(events1.length, 1)
-	// Control: a single empty <add> still resolves with no
-	// outcomes and no event (the batch changed nobody).
+	// Control: a single empty <add> still emits no event (the
+	// batch changed nobody); HB-852 add. 3 gives the unanswered
+	// participant an explicit 'missing' outcome.
 	const bus1c = new TypedBus()
 	const events1c = []
 	bus1c.on('group-participants.update', (event) => events1c.push(event))
 	const g1c = new GroupsService(mkPort(iq([node('add', {}, [])])), bus1c)
-	assert.deepEqual(await g1c.participantsUpdate('111@g.us', ['628111@s.whatsapp.net'], 'add'), [])
+	assert.deepEqual(await g1c.participantsUpdate('111@g.us', ['628111@s.whatsapp.net'], 'add'), [
+		{ jid: '628111@s.whatsapp.net', status: 'missing' }
+	])
 	assert.equal(events1c.length, 0)
 
 	// Bulk participating: an empty <groups> first.

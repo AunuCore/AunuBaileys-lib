@@ -53,12 +53,17 @@ const enc = new TextEncoder()
 const dec = new TextDecoder()
 const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 
+// HB-975 addendum 61: the converter now proves the signing pair
+// per file, so the legacy record carries a genuine pair (the
+// synthetic fills it used before are exactly what the converter
+// rejects now).
+const genuineSigning = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const legacySenderKeyRecord = ({ keyId = 7, iteration = 3, skipped = [] } = {}) => ({
 	_senderKeyStates: [
 		{
 			senderKeyId: keyId,
 			senderChainKey: { iteration, seed: b64(new Uint8Array(32).fill(0xaa)) },
-			senderSigningKey: { public: b64(new Uint8Array(33).fill(0x05)), private: b64(new Uint8Array(32).fill(0xbb)) },
+			senderSigningKey: { public: b64(genuineSigning.publicKey), private: b64(genuineSigning.privateKey) },
 			senderMessageKeys: skipped.map((entryIteration) => ({ iteration: entryIteration, seed: b64(new Uint8Array(32).fill(0xcc)) }))
 		}
 	]

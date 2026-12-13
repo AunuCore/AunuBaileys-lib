@@ -183,6 +183,8 @@ const DEFAULT_COMPANION_PLATFORM_ID = 1;
 const MAX_TIMER_MS = 2_147_483_647;
 /** HB-1035 addendum 2: one offline_batch request per drain window; previews repeating inside it coalesce. */
 const OFFLINE_BATCH_COALESCE_MS = 30_000;
+/** HB-1035 addendum 11: one dirty-groups participating fetch per window; marks repeating inside it coalesce. */
+const DIRTY_GROUPS_COALESCE_MS = 30_000;
 /**
  * HB-1035 addendum 2: bound on waiting for async stanza handlers to
  * settle before the core ack goes out anyway — the ack means the
@@ -190,6 +192,8 @@ const OFFLINE_BATCH_COALESCE_MS = 30_000;
  * strand the ack (and the server's redelivery state) forever.
  */
 const ACK_SETTLE_BOUND_MS = 5_000;
+/** HB-1035 addendum 12: ceiling on simultaneously armed ack settle-bound timers. */
+const MAX_ACK_BOUND_TIMERS = 1_000;
 /**
  * HB-895 addendum 9: bound on waiting for a host transport's
  * close() to settle on the failure-close path before the close
@@ -399,6 +403,39 @@ const sanitizePositiveMs = (value) => {
         ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS)
         : undefined;
 };
+const STORE_SAVE_STATE_KEY = Symbol.for('aunucore.creds-save-state.v1');
+const STORE_WINDOW_STATE_KEY = Symbol.for('aunucore.pairing-window-state.v1');
+const storeSaveStateFallback = new WeakMap();
+const storeWindowStateFallback = new WeakMap();
+const attachStoreState = (store, key, fallback, create, isValid) => {
+    try {
+        const existing = store[key];
+        if (isValid(existing)) {
+            return existing;
+        }
+        const state = create();
+        Object.defineProperty(store, key, { value: state, writable: true, configurable: true });
+        return state;
+    }
+    catch {
+        const existing = fallback.get(store);
+        if (existing !== undefined) {
+            return existing;
+        }
+        const state = create();
+        fallback.set(store, state);
+        return state;
+    }
+};
+const storeSaveStateOf = (store) => attachStoreState(store, STORE_SAVE_STATE_KEY, storeSaveStateFallback, () => ({ chain: Promise.resolve(), latestSeq: 0, landedSeq: 0, latestSnapshot: undefined }), (value) => typeof value === 'object' &&
+    value !== null &&
+    typeof value.latestSeq === 'number' &&
+    typeof value.landedSeq === 'number' &&
+    typeof value.chain === 'object');
+const storeWindowStateOf = (store) => attachStoreState(store, STORE_WINDOW_STATE_KEY, storeWindowStateFallback, () => ({ latestSeq: 0, landedSeq: 0, latest: undefined }), (value) => typeof value === 'object' &&
+    value !== null &&
+    typeof value.latestSeq === 'number' &&
+    typeof value.landedSeq === 'number');
 /**
  * The shape a factory result must have before the client may store,
  * subscribe to, or tear it down (HB-797): an object carrying every
@@ -634,6 +671,13 @@ class ClientFacade {
     identity = new identity_js_1.IdentityMap();
     url;
     credsStore;
+    /**
+     * HB-948 addendum 4: the host's own store object, before
+     * the bound-method snapshot above wrapped it — the
+     * per-store write-order state keys on THIS identity, so
+     * every client over one store shares it.
+     */
+    credsStoreIdentity;
     initialCreds;
     transportFactory;
     routingInfo;
@@ -744,6 +788,32 @@ class ClientFacade {
      * window lapsing re-arms it.
      */
     offlineBatchRequestedAt = 0;
+    /**
+     * HB-1035 addendum 12: the ack settle-bound timers currently
+     * armed, owned by this client — end() and a transport close
+     * clear every one instead of leaving a timer (and its
+     * stanza closure) pending per hanging handler. Capped:
+     * past the cap a stanza's ack waits on handler settlement
+     * alone, so a flood cannot grow the registry without
+     * bound.
+     */
+    ackBoundTimers = new Set();
+    /**
+     * HB-1035 addendum 11: dirty marks are answered one at a
+     * time per type — two account_sync marks racing read the
+     * same previous mark and persisted out of order. The map
+     * holds at most the two recorded types; a settled link
+     * removes itself.
+     */
+    dirtyMarkChains = new Map();
+    /**
+     * HB-1035 addendum 11: wall-clock of the last dirty-groups
+     * participating fetch; marks repeating inside the coalesce
+     * window share that fetch and its clean instead of each
+     * amplifying into a full fetch plus a clean. A failed
+     * fetch re-arms it so the server's next mark retries.
+     */
+    dirtyGroupsFetchedAt = 0;
     /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
     pendingServerClose;
     /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
@@ -778,16 +848,10 @@ class ClientFacade {
      * manager's dispose() applies to its own saves.
      */
     credsSavesInFlight = new Set();
-    /**
-     * HB-732 addendum 2: serializes credential-store saves so they
-     * land in issue order, mirroring the pairing-code manager's
-     * saveChain — two session-cred updates whose first save is slow
-     * used to land out of order and regress the store to the older
-     * snapshot while memory had already moved on. The chain never
-     * rejects; each link is bounded by the store budget so one
-     * never-settling save cannot park every later save behind it.
-     */
-    credsSaveChain = Promise.resolve();
+    // HB-732 addendum 2 + HB-948 addendum 4: credential-store
+    // saves serialize on the per-store chain in StoreSaveState
+    // (shared across clients of one store), not a per-client
+    // chain — see issueStoreSave.
     /** Serializes tracked sends so a frame is encrypted only after the previous frame's handoff settles (HB-891); the chain never rejects. */
     trackedSendChain = Promise.resolve();
     /**
@@ -879,6 +943,7 @@ class ClientFacade {
                 (clearPairingWindow !== undefined && typeof clearPairingWindow !== 'function')) {
                 throw new errors_js_1.ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions');
             }
+            this.credsStoreIdentity = store;
             this.credsStore = {
                 load: () => load.call(store),
                 save: (creds) => save.call(store, creds),
@@ -896,6 +961,7 @@ class ClientFacade {
         }
         else {
             this.credsStore = new creds_js_1.MemoryCredsStore();
+            this.credsStoreIdentity = this.credsStore;
         }
         // Snapshot seed creds at construction (HB-1004 add. 5): the
         // stored copy is ours, so later mutation of the caller's raw
@@ -1018,9 +1084,12 @@ class ClientFacade {
                 setCreds: (creds) => {
                     this.currentCreds = creds ? (0, creds_js_1.snapshotCredentials)(creds) : undefined;
                 },
-                saveCreds: async (creds) => {
-                    await this.credsStore.save((0, creds_js_1.snapshotCredentials)(creds));
-                },
+                // HB-948 addendum 4: the manager's saves ride
+                // the same per-store chain as this client's —
+                // a manager write landing late must not
+                // regress the store past a newer client save
+                // (or the reverse).
+                saveCreds: (creds) => this.issueStoreSave((0, creds_js_1.snapshotCredentials)(creds)),
                 // Registered means the machine reached `registered`, or
                 // loaded credentials already carry an acknowledged `me`.
                 // A `me` carrying provisional pairing-code markers is a
@@ -1576,7 +1645,11 @@ class ClientFacade {
             }
         }
         const attrsSnapshot = { ...(rawAttrs ?? {}) };
-        const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(MAX_QUERY_TIMEOUT_MS, Math.round(timeoutMs)) : DEFAULT_QUERY_TIMEOUT_MS;
+        // HB-547 addendum 6: floor at 1 ms like every sibling
+        // sanitizer — a fractional 0.4 ms rounded to a 0 ms
+        // timer and the query failed before any answer could
+        // arrive.
+        const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(MAX_QUERY_TIMEOUT_MS, Math.max(1, Math.round(timeoutMs))) : DEFAULT_QUERY_TIMEOUT_MS;
         // An empty-string id can never be matched on the way back in
         // (routeNode only routes non-empty ids), so it counts as no id
         // at all and a generated one takes its place — registering the
@@ -1778,8 +1851,16 @@ class ClientFacade {
             }
         }
     }
+    /** HB-1035 addendum 12: clear every armed ack settle-bound timer (end() and transport close own this). */
+    clearAckBoundTimers() {
+        for (const timer of this.ackBoundTimers) {
+            clearTimeout(timer);
+        }
+        this.ackBoundTimers.clear();
+    }
     async performEnd() {
         this.ended = true;
+        this.clearAckBoundTimers();
         // HB-734: parked pre-handshake frames are released at end(),
         // not retained on a client the host may hold indefinitely.
         this.earlyFrames = [];
@@ -2062,7 +2143,17 @@ class ClientFacade {
         // carry them (creds.ts type promise), or the next reconnect
         // treats the session as provisional and a restart drops
         // `me` entirely.
-        const stripped = { ...rawCreds };
+        // HB-1004 addendum 187: the spread reads every own
+        // enumerable getter on host-supplied rawCreds — a
+        // throwing accessor escaped raw before normalization
+        // could refuse it structured.
+        let stripped;
+        try {
+            stripped = { ...rawCreds };
+        }
+        catch {
+            throw new errors_js_1.SessionError('bad-credentials', 'the pairing credentials could not be read (an accessor threw)');
+        }
         delete stripped.pairingCode;
         delete stripped.pairingCodeRef;
         delete stripped.pairingCodeGeneratedAt;
@@ -2593,6 +2684,17 @@ class ClientFacade {
             }
         }
         this.maybeStartQrChain();
+        // HB-609 addendum 66: a pair-device whose refs all
+        // failed decode (or were already emitted) acked above
+        // and then wedged awaiting-scan forever — no chain,
+        // no deadline, the host waiting on a QR that can
+        // never issue. With no usable ref queued and no
+        // chain running, the attempt is exhausted exactly
+        // as a drained ref queue is: end it observably.
+        if (this.machine.state === 'awaiting-scan' && !this.qrChainActive && this.qrRefs.length === 0) {
+            this.stopQrChain();
+            this.closeForServer(408, 'qr-refs-exhausted');
+        }
     }
     /**
      * Start cycling QR refs when the machine is awaiting a scan.
@@ -2622,7 +2724,7 @@ class ClientFacade {
             this.stopQrChain();
             return;
         }
-        const ref = this.qrRefs.shift();
+        const ref = this.qrRefs[0];
         if (ref === undefined) {
             this.stopQrChain();
             this.closeForServer(408, 'qr-refs-exhausted');
@@ -2638,9 +2740,31 @@ class ClientFacade {
         // one from creation, host-supplied creds may not — mint it
         // here so the emitted QR can actually scan, and keep it on
         // the live creds for the pairing completion.
+        // HB-1050: the mint used to live in memory only — a
+        // restart over the same store minted a DIFFERENT secret
+        // under the same noiseKey, so a scan of the earlier QR
+        // could never validate. Persist the mint (bounded save
+        // + creds event, the session-bookkeeping path) BEFORE
+        // the challenge issues; the ref stays queued until the
+        // save lands, and a failed save ends the attempt
+        // observably instead of issuing an unpersisted secret.
         if (!creds.advSecretKey) {
-            creds.advSecretKey = (0, node_crypto_1.randomBytes)(32);
+            const minted = (0, node_crypto_1.randomBytes)(32);
+            void this.updateSessionCreds({ advSecretKey: minted }).then(() => {
+                if (generation !== this.qrChainGeneration) {
+                    return;
+                }
+                this.emitNextQr(first, generation);
+            }, () => {
+                if (generation !== this.qrChainGeneration) {
+                    return;
+                }
+                this.stopQrChain();
+                this.closeForServer(500, 'qr-adv-unpersisted');
+            });
+            return;
         }
+        this.qrRefs.shift();
         const platformId = this.payloadOptions.devicePropsPlatformType;
         const value = PAIRING_QR_PREFIX +
             [
@@ -2815,9 +2939,28 @@ class ClientFacade {
         // HB-1035 addendum 9: one ib may carry several dirty marks
         // (account_sync + groups) — answer every mark, not just the
         // first child. The cap keeps a hostile stanza bounded.
+        // HB-1035 addendum 11: marks of one type answer in
+        // arrival order on a per-type chain — concurrent
+        // account_sync marks both read the same previous mark
+        // and persisted out of order.
         for (const dirty of (0, iq_js_1.childrenNamed)(node, 'dirty', 8)) {
-            void this.handleDirtyMark(dirty).catch(() => {
+            const type = (0, iq_js_1.attrOf)(dirty, 'type');
+            if (type !== 'account_sync' && type !== 'groups') {
+                void this.handleDirtyMark(dirty).catch(() => {
+                    // Best-effort sync duty; never crash the receive loop.
+                });
+                continue;
+            }
+            const prior = this.dirtyMarkChains.get(type) ?? Promise.resolve();
+            const next = prior.then(() => this.handleDirtyMark(dirty));
+            const tracked = next.catch(() => {
                 // Best-effort sync duty; never crash the receive loop.
+            });
+            this.dirtyMarkChains.set(type, tracked);
+            void tracked.then(() => {
+                if (this.dirtyMarkChains.get(type) === tracked) {
+                    this.dirtyMarkChains.delete(type);
+                }
             });
         }
         if (!hasChild('offline_preview')) {
@@ -2861,37 +3004,63 @@ class ClientFacade {
                 return;
             }
             const timestamp = Number(rawTimestamp);
-            if (!Number.isSafeInteger(timestamp)) {
+            // HB-974 addendum 30: the mark is an epoch-seconds
+            // value inside the creds domain — a mark past the
+            // ceiling can never persist, so it draws no clean
+            // vouching for a sync the store refused.
+            if (!Number.isSafeInteger(timestamp) || timestamp > creds_js_1.MAX_EPOCH_SECONDS) {
                 return;
             }
             const previous = this.currentCreds?.lastAccountSyncTimestamp;
             if (previous !== undefined) {
                 await this.sendDirtyClean('account_sync', previous);
             }
-            if (previous !== timestamp) {
+            // HB-1035 addendum 11: the persisted mark is
+            // monotonic — a stale or replayed mark at or below
+            // the persisted one still draws its clean (the
+            // recorded mark-equal behavior) but never regresses
+            // the store into a clean+save ping-pong.
+            if (previous === undefined || timestamp > previous) {
                 await this.updateSessionCreds({ lastAccountSyncTimestamp: timestamp });
             }
             return;
         }
         if (type === 'groups') {
-            // HB-520 addendum 3: only a result reply means the fetch
-            // happened — an iq error must not draw the clean.
-            const participating = await this.query({
-                tag: 'iq',
-                attrs: { to: iq_js_1.GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
-                content: [
-                    {
-                        tag: 'participating',
-                        attrs: {},
-                        content: [
-                            { tag: 'participants', attrs: {} },
-                            { tag: 'description', attrs: {} }
-                        ]
-                    }
-                ]
-            });
-            (0, iq_js_1.requireIqResult)(participating, 'participating');
-            await this.sendDirtyClean('groups');
+            // HB-1035 addendum 11: coalesce inside the window —
+            // the fetch and clean already issued cover every
+            // mark repeating while they run or just after.
+            const now = Date.now();
+            if (now - this.dirtyGroupsFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+                return;
+            }
+            this.dirtyGroupsFetchedAt = now;
+            try {
+                // HB-520 addendum 3: only a result reply means the fetch
+                // happened — an iq error must not draw the clean.
+                const participating = await this.query({
+                    tag: 'iq',
+                    attrs: { to: iq_js_1.GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
+                    content: [
+                        {
+                            tag: 'participating',
+                            attrs: {},
+                            content: [
+                                { tag: 'participants', attrs: {} },
+                                { tag: 'description', attrs: {} }
+                            ]
+                        }
+                    ]
+                });
+                (0, iq_js_1.requireIqResult)(participating, 'participating');
+                await this.sendDirtyClean('groups');
+            }
+            catch (err) {
+                // A failed fetch re-arms the window: the
+                // server's next mark retries instead of being
+                // coalesced into a fetch that never happened.
+                this.dirtyGroupsFetchedAt = 0;
+                throw err;
+            }
         }
     }
     /**
@@ -3387,9 +3556,23 @@ class ClientFacade {
             this.transportOffs = [];
             this.transportOffs.push(this.subscribeTransport(() => transport.onData((data) => this.onTransportData(transport, data))));
             this.transportOffs.push(this.subscribeTransport(() => transport.onClose((info) => this.onTransportClosed(transport, info))));
-            this.transportOffs.push(this.subscribeTransport(() => transport.onError(() => {
+            this.transportOffs.push(this.subscribeTransport(() => transport.onError((error) => {
                 // Transport errors surface through the close path and the
                 // connect() rejection; no separate public channel exists.
+                // HB-891 addendum 4: one error class is actionable
+                // here — an asynchronous write failure on the open
+                // session. The frame was encrypted (its nonce is
+                // spent) but never delivered, so the stream is
+                // desynchronized exactly as a synchronous handoff
+                // throw leaves it: poison and failure-close
+                // instead of letting later sends report success
+                // into a stream the peer can no longer read.
+                if (this.transport === transport &&
+                    this.isOpen &&
+                    error instanceof errors_js_1.KernelError &&
+                    error.code === 'transport/send-failed') {
+                    this.poisonAfterFailedSend(transport);
+                }
             })));
             // A host transport whose connect() never settles must not
             // park connect() forever (HB-771): the default transport
@@ -3665,6 +3848,78 @@ class ClientFacade {
         }
     }
     /**
+     * HB-948 addendum 4: issue one underlying store save on the
+     * per-store chain. Every save takes the next sequence on
+     * the store's shared state; the chain advances when the
+     * write settles or its link hits the store budget (the
+     * HB-732 shape, so one never-settling write cannot park
+     * every later save). A landing whose sequence is older
+     * than the newest landing regressed the store — the
+     * newest issued snapshot is re-persisted, whoever issued
+     * it, so an ended client's orphan landing cannot leave
+     * the store behind its successor.
+     */
+    issueStoreSave(snapshot) {
+        const state = storeSaveStateOf(this.credsStoreIdentity);
+        state.latestSeq += 1;
+        const seq = state.latestSeq;
+        state.latestSnapshot = snapshot;
+        const underlying = state.chain.then(() => this.hostCall(() => this.credsStore.save(snapshot), 'creds-save-failed', 'the credential store failed to save'));
+        this.advanceStoreSaveChain(state, underlying);
+        underlying.then(() => {
+            this.noteStoreSaveLanded(state, seq, snapshot);
+        }, () => {
+            // A rejected save lands nothing; its caller
+            // surfaces the failure through its own race.
+        });
+        return underlying;
+    }
+    advanceStoreSaveChain(state, underlying) {
+        let chainTimer;
+        const chainBound = new Promise((resolve) => {
+            chainTimer = setTimeout(resolve, this.credsLoadTimeoutMs);
+            chainTimer.unref?.();
+        });
+        state.chain = Promise.race([
+            underlying.catch(() => {
+                // The chain only serializes; a failed save
+                // surfaces to its own caller, never here.
+            }),
+            chainBound
+        ]).then(() => {
+            if (chainTimer !== undefined) {
+                clearTimeout(chainTimer);
+            }
+        });
+    }
+    noteStoreSaveLanded(state, seq, snapshot) {
+        if (seq >= state.landedSeq) {
+            state.landedSeq = seq;
+            return;
+        }
+        // The store just regressed to this older snapshot. If
+        // the newest issued snapshot carries the same content,
+        // nothing diverged; otherwise re-persist it. The
+        // repair takes the newest sequence, so its own
+        // landing settles the regression instead of chaining.
+        const latest = state.latestSnapshot;
+        if (latest === undefined || (0, creds_js_1.sameCredentialsSnapshot)(latest, snapshot)) {
+            return;
+        }
+        const repairSeq = state.latestSeq;
+        const repair = state.chain.then(() => this.hostCall(() => this.credsStore.save(latest), 'creds-save-failed', 'the credential store failed to save'));
+        this.advanceStoreSaveChain(state, repair);
+        this.credsSavesInFlight.add(repair);
+        repair.then(() => {
+            this.credsSavesInFlight.delete(repair);
+            this.noteStoreSaveLanded(state, repairSeq, latest);
+        }, () => {
+            this.credsSavesInFlight.delete(repair);
+            // Best-effort repair: a failed repair leaves
+            // the divergence to the next save.
+        });
+    }
+    /**
      * Race one credential-store save against the configured store
      * timeout (HB-685 add.1): the same budget the pairing-code path
      * races through its saveCredsBounded (the manager is wired with
@@ -3692,33 +3947,18 @@ class ClientFacade {
         // repair pattern). The repair never runs after end() —
         // a successor client owns the shared store by then.
         const snapshot = (0, creds_js_1.snapshotCredentials)(creds);
-        // HB-732 addendum 2: the underlying save starts only after
-        // the previous save's write has settled (or its chain link
-        // has hit the store budget), so store writes land in the
-        // order they were issued — a slow first save can no longer
-        // land after a newer snapshot and regress the store. The
-        // timeout race below is unchanged: it bounds the CALLER's
-        // wait from the moment the save is issued, not the write's
+        // HB-732 addendum 2 + HB-948 addendum 4: the underlying
+        // save starts only after the previous save's write has
+        // settled (or its chain link has hit the store budget),
+        // on a chain shared by every client writing to this
+        // store object — a slow first save can no longer land
+        // after a newer snapshot (its own client's or a
+        // successor's) and regress the store. The timeout race
+        // below is unchanged: it bounds the CALLER's wait from
+        // the moment the save is issued, not the write's
         // landing, and a late landing is handled by the HB-924
-        // repair below.
-        const underlying = this.credsSaveChain.then(() => this.hostCall(() => this.credsStore.save(snapshot), 'creds-save-failed', 'the credential store failed to save'));
-        let chainTimer;
-        const chainBound = new Promise((resolve) => {
-            chainTimer = setTimeout(resolve, this.credsLoadTimeoutMs);
-            chainTimer.unref?.();
-        });
-        this.credsSaveChain = Promise.race([
-            underlying.catch(() => {
-                // The chain only serializes; a failed save surfaces
-                // to its own caller through the race below, never
-                // here.
-            }),
-            chainBound
-        ]).then(() => {
-            if (chainTimer !== undefined) {
-                clearTimeout(chainTimer);
-            }
-        });
+        // repair below plus the store-chain regression repair.
+        const underlying = this.issueStoreSave(snapshot);
         this.credsSavesInFlight.add(underlying);
         let timedOut = false;
         underlying.then(() => {
@@ -3911,6 +4151,14 @@ class ClientFacade {
             return;
         }
         const snapshot = this.machine.snapshotAttemptWindow();
+        // HB-949 addendum 2: every issued write takes the next
+        // sequence on the store's shared window state, so a
+        // write abandoned by its bound can be told apart from
+        // the newest landing when it settles late.
+        const windowState = storeWindowStateOf(this.credsStoreIdentity);
+        windowState.latestSeq += 1;
+        const seq = windowState.latestSeq;
+        windowState.latest = snapshot;
         // Serialize the writes on one per-client chain (HB-732): two
         // transitions in quick succession issue window writes in
         // machine order, but an async store without its own
@@ -3924,7 +4172,7 @@ class ClientFacade {
         // like an async rejection (HB-701), because the call now
         // happens inside the chain's callback, never inside
         // transition() itself.
-        const write = this.pairingWindowWriteChain.then(() => this.runPairingWindowWrite(savePairingWindow, store, snapshot));
+        const write = this.pairingWindowWriteChain.then(() => this.runPairingWindowWrite(savePairingWindow, store, snapshot, seq));
         this.pairingWindowWriteChain = write.catch(() => {
             // See the note above: window persistence must never break
             // a pairing transition, and no promise is left orphaned.
@@ -3938,17 +4186,29 @@ class ClientFacade {
      * wedged every later window write behind it — the attempt budget
      * silently froze at its pre-wedge value and was refunded after a
      * restart. Racing the write against credsLoadTimeoutMs breaks
-     * the chain at the bound: the wedged write is abandoned (its
-     * late settlement, if any, is just a stale window write) and
+     * the chain at the bound: the wedged write is abandoned and
      * the next write proceeds. The timer is owned here and always
      * cleared; the losing store promise keeps the race's handlers,
      * so a late settlement can never surface as an orphan rejection.
+     * HB-949 addendum 2: an abandoned write is NOT "just a stale
+     * window write" when it lands — a stale {0,0} reset refunds
+     * the spent budget, and a stale spent count cancels a reset.
+     * Its landing is sequenced against the store's window
+     * state: a landing older than the newest landing re-persists
+     * the newest issued window, whoever issued it.
      */
-    async runPairingWindowWrite(savePairingWindow, store, snapshot) {
+    async runPairingWindowWrite(savePairingWindow, store, snapshot, seq) {
         let timer;
+        const storeWrite = Promise.resolve().then(() => savePairingWindow.call(store, snapshot));
+        storeWrite.then(() => {
+            this.noteWindowWriteLanded(savePairingWindow, store, snapshot, seq);
+        }, () => {
+            // A rejected write lands nothing; the race
+            // below surfaces it to the chain's catch.
+        });
         try {
             await Promise.race([
-                Promise.resolve().then(() => savePairingWindow.call(store, snapshot)),
+                storeWrite,
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
                         reject(new errors_js_1.SessionError('creds-save-timeout', `the credential store did not answer "savePairingWindow" within ${this.credsLoadTimeoutMs}ms`, { operation: 'savePairingWindow', timeoutMs: this.credsLoadTimeoutMs }));
@@ -3962,6 +4222,31 @@ class ClientFacade {
                 clearTimeout(timer);
             }
         }
+    }
+    /**
+     * HB-949 addendum 2: sequence one window landing against
+     * the store's shared window state. A landing older than
+     * the newest landing regressed the stored budget — the
+     * newest issued window is re-persisted on the write
+     * chain, taking the newest sequence so its own landing
+     * settles the regression.
+     */
+    noteWindowWriteLanded(savePairingWindow, store, snapshot, seq) {
+        const windowState = storeWindowStateOf(this.credsStoreIdentity);
+        if (seq >= windowState.landedSeq) {
+            windowState.landedSeq = seq;
+            return;
+        }
+        const latest = windowState.latest;
+        if (latest === undefined || (latest.attempts === snapshot.attempts && latest.windowStartedAt === snapshot.windowStartedAt)) {
+            return;
+        }
+        const repairSeq = windowState.latestSeq;
+        const write = this.pairingWindowWriteChain.then(() => this.runPairingWindowWrite(savePairingWindow, store, latest, repairSeq));
+        this.pairingWindowWriteChain = write.catch(() => {
+            // Best-effort repair: a failed repair leaves the
+            // divergence to the next window write.
+        });
     }
     /**
      * Count one pre-attempt connect cycle (a loadCredsOnce failure —
@@ -4523,10 +4808,27 @@ class ClientFacade {
                         this.sendStanzaAck(node);
                     }
                 };
-                const bound = setTimeout(ackOnce, ACK_SETTLE_BOUND_MS);
-                bound.unref?.();
+                // HB-1035 addendum 12: the bound timer is
+                // registered with its owner and removed on
+                // settle, so end()/transport close clear every
+                // armed timer instead of leaving it (and the
+                // stanza closure) pending past the client.
+                let bound;
+                if (this.ackBoundTimers.size < MAX_ACK_BOUND_TIMERS) {
+                    bound = setTimeout(() => {
+                        if (bound !== undefined) {
+                            this.ackBoundTimers.delete(bound);
+                        }
+                        ackOnce();
+                    }, ACK_SETTLE_BOUND_MS);
+                    bound.unref?.();
+                    this.ackBoundTimers.add(bound);
+                }
                 void Promise.allSettled(handlerSettlements).then((results) => {
-                    clearTimeout(bound);
+                    if (bound !== undefined) {
+                        clearTimeout(bound);
+                        this.ackBoundTimers.delete(bound);
+                    }
                     const declined = results.some((r) => r.status === 'fulfilled' && r.value === exports.ACK_DECLINED);
                     if (!declined) {
                         ackOnce();
@@ -4606,6 +4908,14 @@ class ClientFacade {
             info = { unexpected: true, code: serverClose.code, reason: serverClose.reason };
         }
         this.sendPoisoned = false;
+        // HB-1035 addendum 12: ack bound timers belong to the
+        // connection that just died — a reconnect must not
+        // inherit timers acking stanzas of the dead session.
+        this.clearAckBoundTimers();
+        // HB-1035 addendum 11: the dirty-groups coalesce window
+        // belongs to the connection that just died — the next
+        // session's first groups mark fetches afresh.
+        this.dirtyGroupsFetchedAt = 0;
         const unexpected = info.unexpected || failureClose;
         this.isOpen = false;
         // HB-1023: the keepalive belongs to the connection that

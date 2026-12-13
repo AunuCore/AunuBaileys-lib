@@ -522,7 +522,7 @@ test('HB-609: the threshold recovery receipt carries a parseable bundle; the pee
 	assert.ok(Array.isArray(receipt.content), 'the recovery receipt is NOT bare: it carries session material')
 	const retryChild = receipt.content.find((c) => c.tag === 'retry')
 	assert.ok(retryChild, 'receipt carries a <retry> child')
-	assert.equal(retryChild.attrs.count, '3', 'the retry count is the failure count that triggered recovery')
+	assert.equal(retryChild.attrs.count, '1', 'the retry count is the per-message stamp (HB-609 addendum 69), not the failure count')
 	assert.equal(retryChild.attrs.id, 'FAIL-3')
 
 	// The peer consumes the bundle exactly as a conforming peer

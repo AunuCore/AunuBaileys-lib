@@ -342,7 +342,18 @@ export const stanzaErrorOf = (node: BinaryNode | undefined): StanzaErrorInfo | u
 	}
 
 	const errorNode = childOf(node, 'error')
-	if (!errorNode && node.attrs?.type !== 'error') {
+	// HB-1004 addendum 187: the attrs read was unguarded — a
+	// throwing attrs getter escaped raw from a predicate whose
+	// contract is "no error shape -> undefined". An unreadable
+	// type proves no error stanza.
+	let type: unknown
+	try {
+		type = node.attrs?.type
+	} catch {
+		type = undefined
+	}
+
+	if (!errorNode && type !== 'error') {
 		return undefined
 	}
 
@@ -375,7 +386,16 @@ export const assertIqOk = (node: BinaryNode, operation: string): void => {
 
 /** A response that is missing or not an iq stanza is a structured failure. */
 export const requireIqResult = (node: BinaryNode | undefined, operation: string): BinaryNode => {
-	if (!node || typeof node !== 'object' || node.tag !== 'iq') {
+	// HB-1004 addendum 187: a throwing tag getter escaped raw
+	// instead of this function's structured verdict.
+	let tag: unknown
+	try {
+		tag = node && typeof node === 'object' ? node.tag : undefined
+	} catch {
+		tag = undefined
+	}
+
+	if (!node || typeof node !== 'object' || tag !== 'iq') {
 		throw new KernelError('iq/invalid-response', `${operation} received no usable iq response`, { operation })
 	}
 

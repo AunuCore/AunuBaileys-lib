@@ -21,6 +21,7 @@ import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, MAX_IDENTIFIER_LENGTH, SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, textOf } from './iq.js'
+import { isValidMediaDownloadUrl } from './media.js'
 import {
 	buildBusinessQueryElement,
 	buildBusinessUserElement,
@@ -250,6 +251,9 @@ const MAX_ONWHATSAPP_TOTAL = MAX_USYNC_USERS * 16
 
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096
+
+/** HB-878 addendum 23: children the profile-picture scan examines before giving up (the sibling examined-budget shape). */
+const MAX_PICTURE_EXAMINED = 8192
 
 export class ContactsService implements DomainService {
 	readonly name = 'contacts'
@@ -719,13 +723,29 @@ export class ContactsService implements DomainService {
 		// HB-609 addendum 58: the first <picture> child
 		// used to decide — a url-less first picture
 		// shadowed the url-bearing one behind it.
+		// HB-878 addendum 23: the url itself returned
+		// verbatim — http, a foreign host, userinfo, a
+		// non-default port, control bytes and a 100k
+		// locator all reached the host to fetch. A
+		// candidate now passes the media locator predicate
+		// (https, allowlisted media host, locator length
+		// cap, no userinfo/port/control); a candidate that
+		// fails is skipped like a url-less picture, so a
+		// usable one behind it still wins. The scan runs
+		// under an examined budget like its siblings.
+		let picturesExamined = 0
 		for (const { tag: pictureTag, node: picture } of iterateChildren(result)) {
+			picturesExamined += 1
+			if (picturesExamined > MAX_PICTURE_EXAMINED) {
+				break
+			}
+
 			if (pictureTag !== 'picture') {
 				continue
 			}
 
 			const url = attrOf(picture, 'url')
-			if (url !== undefined) {
+			if (url !== undefined && isValidMediaDownloadUrl(url)) {
 				return url
 			}
 		}

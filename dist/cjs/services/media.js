@@ -185,11 +185,17 @@ const isValidMediaDownloadUrl = (value) => {
         // allowlisted host (the URL parser normalises the
         // default https port away, so any surviving port is
         // non-default).
+        // HB-1021 addendum 2: the pathname must name a blob
+        // under the same locator rule the directPath branch
+        // enforces — a root (or empty-segment) pathname
+        // passed here, earned a ready verdict from the
+        // inspector, and was fetched whole as media.
         return (parsed.protocol === 'https:' &&
             parsed.port.length === 0 &&
             parsed.username.length === 0 &&
             parsed.password.length === 0 &&
-            (0, exports.isAllowedMediaHost)(parsed.hostname));
+            (0, exports.isAllowedMediaHost)(parsed.hostname) &&
+            (0, exports.isValidMediaDirectPath)(parsed.pathname));
     }
     catch {
         return false;
@@ -1064,6 +1070,15 @@ class MediaService {
                 host: target.hostname
             });
         }
+        // HB-1021 addendum 2: a redirect target whose
+        // pathname names no blob is refused like the other
+        // target facets — following it would fetch a root
+        // body as the media.
+        if (!(0, exports.isValidMediaDirectPath)(target.pathname)) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect points at a URL with no media locator path', {
+                host: target.hostname
+            });
+        }
         if (status === 307 || status === 308) {
             return { url: target.toString(), init };
         }
@@ -1098,6 +1113,13 @@ class MediaService {
         }
         if (typeof finalUrl !== 'string' || finalUrl.length === 0) {
             return undefined;
+        }
+        // HB-878 addendum 22: a landing url is a locator like
+        // the redirect targets redirectTarget caps — a 100k
+        // landing on the same host was accepted whole and
+        // charged against the download cap unchecked.
+        if (finalUrl.length > exports.MAX_MEDIA_LOCATOR_LENGTH) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL past the locator cap', {});
         }
         let parsed;
         let requested;
@@ -1139,6 +1161,15 @@ class MediaService {
         // judged before the same-host return, like the port.
         if (parsed.username.length > 0 || parsed.password.length > 0) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL carrying userinfo', {
+                host: parsed.hostname
+            });
+        }
+        // HB-1021 addendum 2: a landing pathname that names
+        // no blob is refused like the other landing facets —
+        // the body of a root landing is not the media the
+        // locator named.
+        if (!(0, exports.isValidMediaDirectPath)(parsed.pathname)) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL with no media locator path', {
                 host: parsed.hostname
             });
         }
@@ -1272,12 +1303,17 @@ class MediaService {
         let sawAuth = false;
         let candidatesExamined = 0;
         for (const { tag: connTag, node: candidate } of (0, iq_js_1.iterateChildren)(result)) {
-            if (connTag !== 'media_conn') {
-                continue;
-            }
+            // HB-982 addendum 101: the examined budget counts
+            // every child walked, matching or not — counting
+            // only media_conn children let a result padded
+            // with non-matching children be scanned whole
+            // before the valid candidate was reached.
             candidatesExamined += 1;
             if (candidatesExamined > MAX_MEDIA_HOST_EXAMINE) {
                 break;
+            }
+            if (connTag !== 'media_conn') {
+                continue;
             }
             const candidateAuth = (0, iq_js_1.attrOf)(candidate, 'auth');
             // HB-1021: a whitespace-only auth is an absent auth.
@@ -1305,12 +1341,15 @@ class MediaService {
             const seenHosts = new Set();
             let hostsExamined = 0;
             for (const { tag: hostTag, node: entry } of (0, iq_js_1.iterateChildren)(candidate)) {
-                if (hostTag !== 'host') {
-                    continue;
-                }
+                // HB-982 addendum 101: every child walked
+                // spends the host examined budget, as on the
+                // candidate scan above.
                 hostsExamined += 1;
                 if (hostsExamined > MAX_MEDIA_HOST_EXAMINE || candidateHosts.length >= MAX_MEDIA_HOSTS) {
                     break;
+                }
+                if (hostTag !== 'host') {
+                    continue;
                 }
                 const hostname = plainHostnameOrUndefined((0, iq_js_1.attrOf)(entry, 'hostname') ?? '');
                 if (hostname === undefined || seenHosts.has(hostname)) {
@@ -1636,6 +1675,12 @@ class MediaService {
                         // HB-1018 addendum 15: a padded url is refused,
                         // not embedded verbatim (new URL trims it).
                         CONTROL_OR_SPACE.test(mediaUrl) ||
+                            // HB-878 addendum 22: the locator cap
+                            // binds the response url too — a 900k
+                            // url passed every shape check here
+                            // and was returned whole, to fail
+                            // only at proto encode.
+                            mediaUrl.length > exports.MAX_MEDIA_LOCATOR_LENGTH ||
                             parsedUrl === undefined ||
                             parsedUrl.protocol !== 'https:' ||
                             // HB-878 addendum 5: an explicit
@@ -1678,6 +1723,13 @@ class MediaService {
                         }
                     }
                     const resolvedUrl = mediaUrl ?? `https://${host}${resolvedDirectPath}`;
+                    // HB-878 addendum 22: the built url takes the
+                    // same cap — a direct_path at its own cap
+                    // builds a url past the locator cap once the
+                    // host is prefixed.
+                    if (resolvedUrl.length > exports.MAX_MEDIA_LOCATOR_LENGTH) {
+                        throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url past the locator cap', {});
+                    }
                     // HB-698 addendum 34: a dispose during the
                     // fetch or body read refuses the result —
                     // the blob may sit on the host, but a dead
@@ -1832,16 +1884,16 @@ class MediaService {
         if (!request.directPath) {
             // A caller-supplied url names one exact location: it stays a
             // single attempt (documented boundary, run-1461 O1).
-            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation);
         }
         else if (request.mediaHost !== undefined) {
             // An explicitly named host is likewise a single attempt;
             // resolveDownloadUrl applies the allowlist (folding an
             // unlisted host back to the default).
-            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation);
         }
         else {
-            downloaded = await this.downloadWithFailover(request);
+            downloaded = await this.downloadWithFailover(request, generation);
         }
         // HB-698 addendum 34: bytes fetched across a dispose
         // are not a live service's success to report.
@@ -1864,9 +1916,9 @@ class MediaService {
      * the caller's cap is terminal: no refresh may exceed it. A
      * failed refresh keeps the original verdict.
      */
-    async fetchDownloadSingleAttempt(request, url) {
+    async fetchDownloadSingleAttempt(request, url, generation) {
         try {
-            return await this.fetchDownload(request, url);
+            return await this.fetchDownload(request, url, generation);
         }
         catch (error) {
             const verdictLimit = mediaTooLargeLimit(error);
@@ -1884,16 +1936,22 @@ class MediaService {
             }
             // HB-698 addendum 34: the rescue re-fetch does not
             // run from a disposed service.
-            this.assertNotDisposed();
-            return this.fetchDownload(request, url);
+            // HB-698 addendum 35: nor from a stale generation
+            // revived by a restart during the first fetch.
+            this.assertNotDisposed(generation);
+            return this.fetchDownload(request, url, generation);
         }
     }
     /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
-    async fetchDownload(request, url) {
-        const { bytes: blob, untrustedTotal } = await this.fetchDownloadBytes(url);
+    async fetchDownload(request, url, generation) {
+        const { bytes: blob, untrustedTotal } = await this.fetchDownloadBytes(url, generation);
         // HB-698 addendum 34: no decrypt-and-report from a
         // service disposed while the blob was in flight.
-        this.assertNotDisposed();
+        // HB-698 addendum 35: the generation binds the check
+        // — a dispose+restart during the fetch used to pass
+        // the bare latch, run the decryption, and only then
+        // earn the disposed verdict from the final gate.
+        this.assertNotDisposed(generation);
         try {
             if (isPlaintextDownload(request)) {
                 // HB-724: the blob is the plaintext itself — return
@@ -1985,7 +2043,7 @@ class MediaService {
      * codes — the cap is enforced across the whole resumed body,
      * not per segment.
      */
-    async fetchDownloadBytes(url) {
+    async fetchDownloadBytes(url, generation) {
         // HB-876: the cap follows the host this URL actually
         // fetches from, not the first advertised host.
         let fetchHostname;
@@ -2010,7 +2068,10 @@ class MediaService {
         for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
             // HB-698 addendum 34: no resume attempt leaves from
             // a disposed service.
-            this.assertNotDisposed();
+            // HB-698 addendum 35: the generation binds the
+            // check, so a restart during the previous attempt
+            // stops the stale resume instead of reviving it.
+            this.assertNotDisposed(generation);
             const offset = accumulated.length;
             let timed;
             try {
@@ -2408,7 +2469,7 @@ class MediaService {
      * decrypt is a property of the blob, not of the host, so those
      * errors propagate immediately.
      */
-    async downloadWithFailover(request) {
+    async downloadWithFailover(request, generation) {
         const directPath = request.directPath;
         if (!directPath) {
             throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
@@ -2426,7 +2487,9 @@ class MediaService {
         }
         // HB-698 addendum 34: the cache fallback must not
         // revive a download across a dispose.
-        this.assertNotDisposed();
+        // HB-698 addendum 35: the generation binds the check
+        // across a dispose+restart during the refresh.
+        this.assertNotDisposed(generation);
         let hostnames = dedupHostnames(conn);
         if (hostnames.length === 0) {
             hostnames = [DEFAULT_MEDIA_HOST];
@@ -2445,7 +2508,10 @@ class MediaService {
             }
             // HB-698 addendum 34: no further host attempt
             // leaves from a disposed service.
-            this.assertNotDisposed();
+            // HB-698 addendum 35: the generation binds the
+            // check, so a restart during the previous attempt
+            // stops the stale failover instead of reviving it.
+            this.assertNotDisposed(generation);
             const host = hostnames.find((hostname) => !tried.has(hostname));
             if (host === undefined) {
                 break;
@@ -2454,7 +2520,7 @@ class MediaService {
             attempts += 1;
             lastHost = host;
             try {
-                return await this.fetchDownload(request, `https://${host}${directPath}`);
+                return await this.fetchDownload(request, `https://${host}${directPath}`, generation);
             }
             catch (error) {
                 // HB-876: an oversize verdict under a limit the
@@ -2600,6 +2666,15 @@ class MediaService {
             // out to `https://user:pass@host:8443/...` verbatim.
             if (parsed.port.length > 0 || parsed.username.length > 0 || parsed.password.length > 0) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a non-default port or userinfo', {
+                    host: parsed.hostname
+                });
+            }
+            // HB-1021 addendum 2: the url branch demands a
+            // locator pathname like the directPath branch —
+            // a root pathname named no blob yet was fetched
+            // whole and returned as the media.
+            if (!(0, exports.isValidMediaDirectPath)(parsed.pathname)) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url with no media locator path', {
                     host: parsed.hostname
                 });
             }
