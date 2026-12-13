@@ -109,22 +109,30 @@ const inspectImage = (extra = {}) =>
 		}
 	})
 
+// HB-982 add. 107 supersedes the ready half of these verdicts:
+// a wrong-length plaintext digest now surfaces incomplete
+// (missing-media-hash) instead of earning a plain ready with
+// the hash silently dropped — it still must not be handed
+// back as usable. A wrong-length encrypted digest still just
+// reads as absent beside a valid plaintext digest.
 test('HB-633 add.3: a 16-byte fileSha256 is not returned by inspectMediaDownload', () => {
 	const result = inspectImage({ fileSha256: new Uint8Array(16).fill(1) })
-	assert.equal(result.status, 'ready')
-	assert.equal(result.media.fileSha256, undefined, 'a non-32-byte hash must not be handed back as usable')
+	assert.equal(result.status, 'unavailable')
+	assert.equal(result.reason, 'missing-media-hash')
+	assert.equal(result.media, undefined, 'a non-32-byte hash must not be handed back as usable')
 })
 
 test('HB-633 add.3: a 16-byte fileEncSha256 is not returned by inspectMediaDownload', () => {
-	const result = inspectImage({ fileEncSha256: new Uint8Array(16).fill(1) })
+	const result = inspectImage({ fileSha256: new Uint8Array(32).fill(5), fileEncSha256: new Uint8Array(16).fill(1) })
 	assert.equal(result.status, 'ready')
 	assert.equal(result.media.fileEncSha256, undefined)
 })
 
 test('HB-633 add.3: a 33-byte fileSha256 is not returned by inspectMediaDownload', () => {
 	const result = inspectImage({ fileSha256: new Uint8Array(33).fill(1) })
-	assert.equal(result.status, 'ready')
-	assert.equal(result.media.fileSha256, undefined)
+	assert.equal(result.status, 'unavailable')
+	assert.equal(result.reason, 'missing-media-hash')
+	assert.equal(result.media, undefined)
 })
 
 test('HB-633 add.3: 32-byte hashes are still returned verbatim (control)', () => {

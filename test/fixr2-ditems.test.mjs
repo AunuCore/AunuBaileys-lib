@@ -334,12 +334,14 @@ test('D-1506-A: the byte builder refuses a spoiler-marked media by name; a non-b
 })
 
 test('D-1506-A: inspection reports the recorded context spoiler flag from raw records', () => {
+	// The ready verdict requires the media hash beside the
+	// key and locator (fix321 media-inspect envelope rules).
 	const spoiled = inspectMediaDownload({
-		imageMessage: { mediaKey: KEY, directPath: '/x', contextInfo: { isSpoiler: true } }
+		imageMessage: { mediaKey: KEY, directPath: '/x', fileSha256: SHA, contextInfo: { isSpoiler: true } }
 	})
 	assert.equal(spoiled.status, 'ready')
 	assert.equal(spoiled.spoiler, true)
-	const plain = inspectMediaDownload({ imageMessage: { mediaKey: KEY, directPath: '/x' } })
+	const plain = inspectMediaDownload({ imageMessage: { mediaKey: KEY, directPath: '/x', fileSha256: SHA } })
 	assert.equal(plain.spoiler, false)
 })
 
@@ -358,12 +360,12 @@ test('D-1506-B: getMediaType recognises the instant media keys', () => {
 })
 
 test('D-1506-B: download inspection classifies instant media like their plain kinds', () => {
-	const image = inspectMediaDownload({ instantImageMessage: { mediaKey: KEY, directPath: '/i' } })
+	const image = inspectMediaDownload({ instantImageMessage: { mediaKey: KEY, directPath: '/i', fileSha256: SHA } })
 	assert.equal(image.status, 'ready')
 	assert.equal(image.mediaType, 'image')
-	const gif = inspectMediaDownload({ instantVideoMessage: { mediaKey: KEY, directPath: '/v', gifPlayback: true } })
+	const gif = inspectMediaDownload({ instantVideoMessage: { mediaKey: KEY, directPath: '/v', fileSha256: SHA, gifPlayback: true } })
 	assert.equal(gif.status, 'ready')
 	assert.equal(gif.mediaType, 'gif')
-	const video = inspectMediaDownload({ instantVideoMessage: { mediaKey: KEY, directPath: '/v' } })
+	const video = inspectMediaDownload({ instantVideoMessage: { mediaKey: KEY, directPath: '/v', fileSha256: SHA } })
 	assert.equal(video.mediaType, 'video')
 })

@@ -327,7 +327,9 @@ test('HB-631 add. 2: a patch queued at dispose refuses instead of sending from r
 	assert.equal(port.queries.length, 1)
 	patcher.dispose()
 	releaseFirst()
-	await first
+	// The in-flight patch also refuses: disposed during its
+	// send, it must not commit from the reset state either.
+	await assert.rejects(first, hasCode('service/disposed'))
 	await assert.rejects(second, hasCode('service/disposed'))
 	assert.equal(port.queries.length, 1)
 	assert.equal(patcher.collectionState('regular_low'), undefined)

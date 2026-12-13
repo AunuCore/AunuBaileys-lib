@@ -400,6 +400,14 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     if (parsedUrl.protocol !== 'https:' || parsedUrl.port.length > 0 || parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
         return invalid('the sticker upload port answered a descriptor with a url that is not a plain https media url');
     }
+    // HB-974 addendum 37: the pathname is judged on its
+    // own, not only against a directPath beside it — a
+    // root or empty-segment pathname passed here when no
+    // directPath rode along, and the encoder refused it
+    // only after the upload had landed.
+    if (!(0, media_js_1.isValidMediaDirectPath)(parsedUrl.pathname)) {
+        return invalid('the sticker upload port answered a descriptor with a url carrying no usable direct path');
+    }
     if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
         return invalid('the sticker upload port answered a descriptor whose url path disagrees with its directPath');
     }
@@ -513,7 +521,7 @@ const buildSticker = async (upload, bytesInput, optionsInput, uploadOptions) => 
     const content = {
         sticker: {
             ...sticker,
-            fileSha256: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.fileSha256),
+            fileSha256: (0, safe_render_js_1.copyIntrinsicBytes)(uploaded.fileSha256),
             ...(sticker.fileEncSha256 !== undefined ? { fileEncSha256: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.fileEncSha256) } : {}),
             ...(sticker.mediaKey !== undefined ? { mediaKey: (0, safe_render_js_1.copyIntrinsicBytes)(sticker.mediaKey) } : {}),
             ...(sticker.mentions !== undefined ? { mentions: [...sticker.mentions] } : {})

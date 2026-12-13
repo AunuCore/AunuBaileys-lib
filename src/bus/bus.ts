@@ -42,13 +42,24 @@ export class TypedBus<Events extends Record<string, unknown>> {
 		}
 	}
 
-	/** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
-	private assertRegistration(event: unknown, handler: unknown): void {
+	/**
+	 * HB-975 addendum 62: the event-shape half of the
+	 * registration verdict, shared by emit/listenerCount — an
+	 * invalid event name at emit time (a typo'd or null event
+	 * from a JS host) used to vanish silently, and
+	 * listenerCount(null) answered 0 as if the name were real.
+	 */
+	private assertEvent(event: unknown): void {
 		if (typeof event !== 'string' || event.length === 0) {
 			throw new KernelError('bus/invalid-argument', 'TypedBus event must be a non-empty string', {
 				received: event === null ? 'null' : typeof event
 			})
 		}
+	}
+
+	/** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+	private assertRegistration(event: unknown, handler: unknown): void {
+		this.assertEvent(event)
 
 		if (typeof handler !== 'function') {
 			throw new KernelError('bus/invalid-argument', 'TypedBus handler must be a function', {
@@ -157,6 +168,11 @@ export class TypedBus<Events extends Record<string, unknown>> {
 			return
 		}
 
+		// HB-975 addendum 62: emit is where a mistyped event
+		// name is most likely — refuse it with the registration
+		// verdict instead of dropping the event in silence.
+		this.assertEvent(event)
+
 		const set = this.handlers.get(event)
 		if (!set || set.size === 0) {
 			return
@@ -202,6 +218,10 @@ export class TypedBus<Events extends Record<string, unknown>> {
 
 	listenerCount<K extends keyof Events>(event?: K): number {
 		if (event !== undefined) {
+			// HB-975 addendum 62: a supplied event name takes
+			// the same shape verdict as registration — only an
+			// absent argument means "count everything".
+			this.assertEvent(event)
 			return this.handlers.get(event)?.size ?? 0
 		}
 

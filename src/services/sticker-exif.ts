@@ -61,9 +61,13 @@ export const isWebPBuffer = (bytes: Uint8Array): boolean => {
 	// a written never-throws contract over peer bytes, so an
 	// unreadable view is simply not a WebP buffer.
 	try {
+		// HB-1004 addendum 195: judge the intrinsic length — a
+		// view whose own length property shadows the true one
+		// (5, or 999999) was refused as non-WebP or misjudged
+		// against the RIFF size although its bytes are whole.
 		return (
 			bytes instanceof Uint8Array &&
-			bytes.length >= 12 &&
+			intrinsicByteLength(bytes) >= 12 &&
 			bytes[0] === 0x52 &&
 			bytes[1] === 0x49 &&
 			bytes[2] === 0x46 &&
@@ -118,7 +122,10 @@ const riffEndOf = (webp: Uint8Array): number | undefined => {
 	// malformed, never a raw throw out of a reader.
 	try {
 		const riffSize = readU32LE(webp, 4)
-		if (riffSize < 4 || 8 + riffSize !== webp.length) {
+		// HB-1004 addendum 195: the declared end is judged
+		// against the intrinsic length, never the view's own
+		// (possibly shadowed) length claim.
+		if (riffSize < 4 || 8 + riffSize !== intrinsicByteLength(webp)) {
 			return undefined
 		}
 
@@ -397,6 +404,8 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 		let imageCount = 0
 		let animCount = 0
 		let exifCount = 0
+		let iccCount = 0
+		let xmpCount = 0
 		const frames: WebpFrameInfo[] = []
 		let offset = 12
 		let examined = 0
@@ -440,6 +449,10 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 				frames.push(frame)
 			} else if (fourCC === 'EXIF') {
 				exifCount += 1
+			} else if (fourCC === 'ICCP') {
+				iccCount += 1
+			} else if (fourCC === 'XMP ') {
+				xmpCount += 1
 			} else if (fourCC === 'VP8L' || fourCC === 'VP8 ') {
 				imageCount += 1
 				if (imageCount > 1) {
@@ -460,7 +473,21 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 		}
 
 		if (vp8x === undefined) {
-			if (animCount > 0 || frames.length > 0 || imageCount !== 1 || imageSize === undefined) {
+			// HB-1037 addendum 5: metadata chunks belong to the
+			// extended format — a simple-format file carrying
+			// EXIF/ICC/XMP chunks named metadata its own
+			// container cannot declare, and a doubled EXIF
+			// there was invisible to the pack reader while
+			// this analysis still certified the canvas.
+			if (
+				animCount > 0 ||
+				frames.length > 0 ||
+				imageCount !== 1 ||
+				imageSize === undefined ||
+				exifCount > 0 ||
+				iccCount > 0 ||
+				xmpCount > 0
+			) {
 				return undefined
 			}
 
@@ -469,7 +496,23 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 
 		const animationFlag = (vp8x.flags & 0x02) !== 0
 		const exifFlag = (vp8x.flags & 0x08) !== 0
-		if (exifFlag !== (exifCount > 0)) {
+		const xmpFlag = (vp8x.flags & 0x04) !== 0
+		const iccFlag = (vp8x.flags & 0x20) !== 0
+		// HB-1037 addendum 4: every VP8X metadata flag is judged
+		// against its chunk — a doubled EXIF passed here while
+		// the writer refused the same bytes and the reader saw
+		// no pack at all, and ICC/XMP flags without their
+		// chunks (or chunks without their flags) were never
+		// judged. A doubled metadata chunk names no single
+		// document either.
+		if (
+			exifFlag !== (exifCount > 0) ||
+			exifCount > 1 ||
+			iccFlag !== (iccCount > 0) ||
+			iccCount > 1 ||
+			xmpFlag !== (xmpCount > 0) ||
+			xmpCount > 1
+		) {
 			return undefined
 		}
 

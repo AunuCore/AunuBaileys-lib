@@ -18,7 +18,7 @@ const URL = 'https://mmg.whatsapp.net/x'
 test('item 27: incomplete media at a node no longer closes the descent to complete media', () => {
 	const result = inspectMediaDownload({
 		imageMessage: { mediaKey: KEY },
-		ephemeralMessage: { message: { videoMessage: { mediaKey: KEY, url: URL } } }
+		ephemeralMessage: { message: { videoMessage: { mediaKey: KEY, url: URL, fileSha256: new Uint8Array(32).fill(5) } } }
 	})
 	assert.equal(result.status, 'ready')
 	assert.equal(result.mediaType, 'video')
@@ -41,7 +41,7 @@ test('item 27 controls: with nothing complete reachable the incomplete verdict s
 	assert.equal(noLocation.mediaType, 'image')
 	const noKey = inspectMediaDownload({ imageMessage: {} })
 	assert.equal(noKey.reason, 'missing-media-key')
-	const complete = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: URL } })
+	const complete = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: URL, fileSha256: new Uint8Array(32).fill(5) } })
 	assert.equal(complete.status, 'ready')
 	assert.equal(complete.mediaType, 'image')
 })

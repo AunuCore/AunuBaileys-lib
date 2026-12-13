@@ -45,6 +45,15 @@ export declare class WsTransport implements Transport {
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     private lastActivityAt;
     private readonly options;
+    /**
+     * HB-1018 addendum 91: the URL as error messages may render
+     * it — protocol, host, and path only. The configured URL
+     * can carry credentials (userinfo, a signed-URL query
+     * token), and error text reaches onError handlers and
+     * third-party logs; the connection itself keeps using the
+     * full URL.
+     */
+    private readonly diagnosticUrl;
     constructor(options: WsTransportOptions);
     get state(): TransportState;
     connect(): Promise<void>;

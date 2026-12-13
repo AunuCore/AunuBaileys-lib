@@ -22,11 +22,14 @@ import { CodecError, ConfigError, KernelError, safeStringify, SessionError, Tran
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import {
+	MAX_APP_STATE_SYNC_KEYS,
 	MAX_EPOCH_SECONDS,
 	MemoryCredsStore,
 	normalizeCredentials,
 	sameCredentialsSnapshot,
 	snapshotCredentials,
+	type AppStateCollectionRecord,
+	type AppStateSyncKeyRecord,
 	type Credentials,
 	type CredsStore,
 	type PairingAttemptWindow,
@@ -52,6 +55,13 @@ import {
 } from '../kernel/transport/transport.js'
 import { WsTransport, snapshotWsHeaders } from '../kernel/transport/ws-transport.js'
 import { EngineSignalProvider, type SignalProvider, type StoredIdentityKeyPair } from '../signal/index.js'
+import {
+	APP_STATE_COLLECTIONS,
+	AppStatePatcher,
+	deriveAppStateKeyMaterial,
+	type AppStateFetchResult,
+	type AppStateKeysProvider
+} from '../services/appstate.js'
 import { parseInteropJid } from '../services/interop.js'
 import { GROUP_SERVER_JID, SERVER_JID, attrOf, childOf, childrenNamed, isServerJid, requireIqResult } from '../services/iq.js'
 import { lowPreKeyCountFromNotification } from '../services/notifications.js'
@@ -122,6 +132,36 @@ export type ClientEventMap = {
 	 * (attempt budget, reconnect scheduling) is unchanged.
 	 */
 	prewarm: { status: 'scheduled' | 'started' | 'ready' | 'failed' | 'cancelled'; reason?: string; code?: string }
+	/**
+	 * HB-1035 addendum 14: outcome of a core app-state resync —
+	 * the collections fetched, the version each now stands at,
+	 * and the verified actions the fetch applied (surfaced for
+	 * host derivation; the core applies state itself and never
+	 * depends on a host patch derivation). A failed resync
+	 * names the collections that did not sync and the
+	 * structured code; the account_sync dirty-clean is withheld
+	 * until a resync succeeds.
+	 */
+	'appstate-sync': {
+		status: 'synced' | 'failed'
+		collections: Array<{ name: string; version: number; actions: AppStateFetchResult['collections'][number]['actions'] }>
+		failed: string[]
+		code?: string
+	}
+}
+
+/**
+ * HB-1035 addendum 14: one app-state sync key as the receive
+ * path hands it to the core — the parsed appStateSyncKeyShare
+ * entry. Key material crosses this port in-process only; it
+ * is persisted through the credentials boundary and never
+ * emitted on an event.
+ */
+export interface AppStateSyncKeyShareKey {
+	keyId: Uint8Array
+	keyData: Uint8Array
+	fingerprint?: Uint8Array
+	timestamp?: number
 }
 
 /**
@@ -135,6 +175,8 @@ export interface PublicCredentialsView {
 	noiseKeyPublic: Buffer
 	advSecretPresent: boolean
 	accountDetailsPresent: boolean
+	/** HB-1035 addendum 14: how many app-state sync keys are stored — key material itself never leaves through this view. */
+	appStateSyncKeyCount: number
 }
 
 /**
@@ -190,6 +232,12 @@ const normalizeLoadedCreds = (stored: Credentials): Credentials => {
 	// mark as a first-ever mark.
 	const lastAccountSyncTimestamp = credsRead(() => stored.lastAccountSyncTimestamp)
 	const lastPropHash = credsRead(() => stored.lastPropHash)
+	// HB-1035 addendum 14: the app-state records ride the same
+	// boundary — dropping them here would lose every shared key
+	// and collection version on restart.
+	const appStateSyncKeys = credsRead(() => stored.appStateSyncKeys)
+	const appStateCollections = credsRead(() => stored.appStateCollections)
+	const companionEncStatic = credsRead(() => stored.companionEncStatic)
 	const provisionalPairing = credsRead(() => hasProvisionalPairingMarkers(stored))
 	return normalizeCredentials({
 		identityKey: { public: identityPublic, private: identityPrivate },
@@ -199,7 +247,10 @@ const normalizeLoadedCreds = (stored: Credentials): Credentials => {
 		...(advSecretKey !== undefined ? { advSecretKey } : {}),
 		...(accountDetails !== undefined ? { accountDetails } : {}),
 		...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-		...(lastPropHash !== undefined ? { lastPropHash } : {})
+		...(lastPropHash !== undefined ? { lastPropHash } : {}),
+		...(appStateSyncKeys !== undefined ? { appStateSyncKeys } : {}),
+		...(appStateCollections !== undefined ? { appStateCollections } : {}),
+		...(companionEncStatic !== undefined ? { companionEncStatic } : {})
 	})
 }
 
@@ -210,7 +261,8 @@ const publicCredsView = (creds: Credentials): PublicCredentialsView => {
 		identityKeyPublic: Buffer.from(creds.identityKey.publicKey),
 		noiseKeyPublic: Buffer.from(creds.noiseKey.publicKey),
 		advSecretPresent: creds.advSecretKey !== undefined,
-		accountDetailsPresent: creds.accountDetails !== undefined
+		accountDetailsPresent: creds.accountDetails !== undefined,
+		appStateSyncKeyCount: creds.appStateSyncKeys?.length ?? 0
 	}
 }
 
@@ -266,6 +318,23 @@ export interface SessionPort {
 	readonly identity: IdentityMap
 	/** The current validated credentials, if any have been loaded or issued. */
 	creds(): Credentials | undefined
+	/**
+	 * HB-1035 addendum 14: hand the core the app-state sync keys
+	 * a received appStateSyncKeyShare carried. The core persists
+	 * them through the credentials boundary and fires the
+	 * app-state resync; the promise resolves only once the keys
+	 * are durable, so the receive path commits the share message
+	 * after — never before — the keys survive a restart.
+	 * Optional on the port: a host port without it leaves the
+	 * share to the ordinary message commit.
+	 */
+	noteAppStateSyncKeyShare?(keys: readonly AppStateSyncKeyShareKey[]): Promise<void>
+	/**
+	 * HB-1035 addendum 14: a history-sync message committed —
+	 * one of the recorded app-state resync triggers. Optional
+	 * on the port, fire-and-forget.
+	 */
+	noteHistorySyncCommitted?(): void
 }
 
 export interface ClientReconnectOptions {
@@ -427,6 +496,8 @@ const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000
 /** Default bound on one tracked send's confirmed write (HB-891 addendum 1); see the ClientOptions field. */
 const DEFAULT_SEND_TIMEOUT_MS = 30_000
 const EARLY_FRAME_LIMIT = 64
+/** HB-1035 addendum 14: cap on ib stanzas queued before the session opens (see preOpenIbQueue). */
+const PRE_OPEN_IB_LIMIT = 16
 /** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
 const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024
 const DEFAULT_KEEP_ALIVE_MS = 25_000
@@ -461,6 +532,20 @@ const MAX_TIMER_MS = 2_147_483_647
 const OFFLINE_BATCH_COALESCE_MS = 30_000
 /** HB-1035 addendum 11: one dirty-groups participating fetch per window; marks repeating inside it coalesce. */
 const DIRTY_GROUPS_COALESCE_MS = 30_000
+/** HB-1035 addendum 14 (3.0.22): one account_sync clean per mark per window; identical marks repeating inside it coalesce instead of serializing one clean each. */
+const DIRTY_ACCOUNT_SYNC_COALESCE_MS = 30_000
+/** HB-982 addendum 105: cap on a host-supplied pairing challenge value — a QR payload is a short token string, never a flood vector for QR consumers. */
+const MAX_CHALLENGE_VALUE_CHARS = 4096
+/** HB-982 addendum 105: epoch-millisecond ceiling (year 2100) for a challenge expiry, the same domain the creds boundary enforces. */
+const MAX_CHALLENGE_EXPIRES_AT_MS = 4_102_444_800_000
+/**
+ * HB-1053: server close codes that revoke the session itself
+ * (unauthorized, forbidden, session replaced, logged out) —
+ * reconnecting cannot change the verdict, so the client goes
+ * straight to `failed` instead of burning its attempt budget
+ * on reconnect cycles the server will refuse identically.
+ */
+const TERMINAL_SERVER_CLOSE_CODES: ReadonlySet<number> = new Set([401, 403, 411, 440])
 /**
  * HB-1035 addendum 2: bound on waiting for async stanza handlers to
  * settle before the core ack goes out anyway — the ack means the
@@ -468,7 +553,13 @@ const DIRTY_GROUPS_COALESCE_MS = 30_000
  * strand the ack (and the server's redelivery state) forever.
  */
 const ACK_SETTLE_BOUND_MS = 5_000
-/** HB-1035 addendum 12: ceiling on simultaneously armed ack settle-bound timers. */
+/**
+ * HB-1035 addendum 12: ceiling on simultaneously armed ack
+ * settle-bound timers. Addendum 13: past the ceiling a stanza
+ * keeps its deadline through the single shared overflow timer
+ * (see ackOverflowEntries) — the cap bounds timer count, it
+ * never drops a stanza's ack bound.
+ */
 const MAX_ACK_BOUND_TIMERS = 1_000
 /**
  * HB-895 addendum 9: bound on waiting for a host transport's
@@ -517,7 +608,11 @@ const isNonBlankAttr = (value: unknown): value is string =>
  * notification carries. Participant/recipient name users.
  */
 const isAckChatAddress = (value: string): boolean => {
-	if (parseServerAddress(value) !== undefined) {
+	// HB-1035 addendum 14: the server address binds in both
+	// decoded spellings — the JID-pair form ('@s.whatsapp.net')
+	// and the dictionary-token form ('s.whatsapp.net') a
+	// token-encoded stanza decodes to.
+	if (isServerJid(value) || parseServerAddress(value) !== undefined) {
 		return true
 	}
 
@@ -1063,6 +1158,69 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 	const pairingCodeGeneratedAt = hostRead(() => raw.pairingCodeGeneratedAt)
 	const lastAccountSyncTimestamp = hostRead(() => raw.lastAccountSyncTimestamp)
 	const lastPropHash = hostRead(() => raw.lastPropHash)
+	const appStateSyncKeys = hostRead(() => raw.appStateSyncKeys)
+	const appStateCollections = hostRead(() => raw.appStateCollections)
+	const companionEncStatic = hostRead(() => raw.companionEncStatic)
+	// HB-1035 addendum 14: the app-state records are copied
+	// record-by-record like `me` below — a host mutating its
+	// record objects after construction must not rewrite the
+	// credentials this client already accepted. Shapes stay
+	// unvalidated here; normalization judges them on load.
+	const copyAppStateSyncKeys = (value: unknown): unknown => {
+		if (!Array.isArray(value)) {
+			return value
+		}
+
+		return value.map((entry) => {
+			if (!entry || typeof entry !== 'object') {
+				return entry
+			}
+
+			const record = entry as { keyId?: unknown; keyData?: unknown; fingerprint?: unknown; timestamp?: unknown }
+			const keyId = hostRead(() => record.keyId)
+			const keyData = hostRead(() => record.keyData)
+			const fingerprint = hostRead(() => record.fingerprint)
+			const timestamp = hostRead(() => record.timestamp)
+			return {
+				keyId,
+				keyData,
+				...(fingerprint !== undefined ? { fingerprint } : {}),
+				...(timestamp !== undefined ? { timestamp } : {})
+			}
+		})
+	}
+	const copyAppStateCollections = (value: unknown): unknown => {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) {
+			return value
+		}
+
+		const entries: Array<[string, unknown]> = []
+		for (const name of hostRead(() => Object.keys(value))) {
+			const entry = hostRead(() => (value as Record<string, unknown>)[name])
+			if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+				entries.push([name, entry])
+				continue
+			}
+
+			const record = entry as { version?: unknown; hash?: unknown; indexValueMap?: unknown }
+			const version = hostRead(() => record.version)
+			const hash = hostRead(() => record.hash)
+			const indexValueMap = hostRead(() => record.indexValueMap)
+			let mapSnapshot: unknown = indexValueMap
+			if (indexValueMap && typeof indexValueMap === 'object' && !Array.isArray(indexValueMap)) {
+				const mapEntries: Array<[string, unknown]> = []
+				for (const key of hostRead(() => Object.keys(indexValueMap))) {
+					mapEntries.push([key, hostRead(() => (indexValueMap as Record<string, unknown>)[key])])
+				}
+
+				mapSnapshot = Object.fromEntries(mapEntries)
+			}
+
+			entries.push([name, { version, hash, indexValueMap: mapSnapshot }])
+		}
+
+		return Object.fromEntries(entries)
+	}
 	let meSnapshot: RawCredentials['me'] = me
 	if (me && typeof me === 'object') {
 		const meId = hostRead(() => me.id)
@@ -1083,7 +1241,10 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 		...(pairingCodeRef !== undefined ? { pairingCodeRef: copyMaterial(pairingCodeRef) as Uint8Array } : {}),
 		...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
 		...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-		...(lastPropHash !== undefined ? { lastPropHash } : {})
+		...(lastPropHash !== undefined ? { lastPropHash } : {}),
+		...(appStateSyncKeys !== undefined ? { appStateSyncKeys: copyAppStateSyncKeys(appStateSyncKeys) as NonNullable<RawCredentials['appStateSyncKeys']> } : {}),
+		...(appStateCollections !== undefined ? { appStateCollections: copyAppStateCollections(appStateCollections) as NonNullable<RawCredentials['appStateCollections']> } : {}),
+		...(companionEncStatic !== undefined ? { companionEncStatic } : {})
 	}
 }
 
@@ -1219,12 +1380,26 @@ class ClientFacade implements Client, SessionPort {
 	 * HB-1035 addendum 12: the ack settle-bound timers currently
 	 * armed, owned by this client — end() and a transport close
 	 * clear every one instead of leaving a timer (and its
-	 * stanza closure) pending per hanging handler. Capped:
-	 * past the cap a stanza's ack waits on handler settlement
-	 * alone, so a flood cannot grow the registry without
-	 * bound.
+	 * stanza closure) pending per hanging handler. Capped at
+	 * MAX_ACK_BOUND_TIMERS so a flood cannot grow the registry
+	 * without bound.
 	 */
 	private readonly ackBoundTimers = new Set<ReturnType<typeof setTimeout>>()
+	/**
+	 * HB-1035 addendum 13: ack deadlines for stanzas that
+	 * arrived while the bound-timer registry was at its cap.
+	 * One shared timer serves the whole queue — it is armed
+	 * for the earliest outstanding deadline and re-armed as
+	 * entries settle or fire — so every over-cap stanza keeps
+	 * the same ACK_SETTLE_BOUND_MS deadline its own timer
+	 * would have given it, while the timer count stays
+	 * bounded at cap + 1 however deep the backlog runs.
+	 * Entries leave on handler settlement (the ack then
+	 * follows the settlement verdict, ACK_DECLINED included)
+	 * or when their deadline fires the transport-receipt ack.
+	 */
+	private readonly ackOverflowEntries = new Set<{ deadline: number; ackOnce: () => void }>()
+	private ackOverflowTimer: ReturnType<typeof setTimeout> | undefined
 	/**
 	 * HB-1035 addendum 11: dirty marks are answered one at a
 	 * time per type — two account_sync marks racing read the
@@ -1241,6 +1416,53 @@ class ClientFacade implements Client, SessionPort {
 	 * fetch re-arms it so the server's next mark retries.
 	 */
 	private dirtyGroupsFetchedAt = 0
+	/**
+	 * HB-1035 addendum 14 (3.0.22): dirty-mark types with a
+	 * chain link already queued but not yet started. A mark
+	 * arriving while its type sits here coalesces into that
+	 * link instead of appending another — the per-type chain
+	 * holds at most one running and one queued link however
+	 * fast marks arrive (invariant A), where N identical
+	 * account_sync marks used to serialize N cleans.
+	 */
+	private readonly dirtyMarkQueued = new Set<string>()
+	/** HB-1035 addendum 14 (3.0.22): the newest account_sync mark seen on this connection; a queued link answers this mark, not the one that queued it. */
+	private dirtyAccountSyncLatestMark: number | undefined
+	/** HB-1035 addendum 14 (3.0.22): the newest account_sync mark a completed clean already vouched for, and when — an identical replay inside the coalesce window draws no second clean. */
+	private dirtyAccountSyncCleanedMark: number | undefined
+	private dirtyAccountSyncCleanedAt = 0
+	/**
+	 * HB-1035 addendum 14 (facet 5): ib stanzas that arrived
+	 * after the handshake cipher existed but before the session
+	 * opened (the early-frame window). They are queued — never
+	 * processed pre-open, never dropped — and replayed once the
+	 * session opens, in arrival order. Bounded: past the cap
+	 * the newest stanza is dropped, so the first establishment
+	 * signals (offline_preview, the first dirty marks) are the
+	 * ones replayed. Cleared with the connection that carried
+	 * them (close, failed attempt, end).
+	 */
+	private preOpenIbQueue: BinaryNode[] = []
+	/**
+	 * HB-1035 addendum 14 (facet 4): the presence name last
+	 * announced on this connection ('' for an unnamed
+	 * announcement); undefined until the first announcement.
+	 * A creds change that moves the name re-announces.
+	 */
+	private announcedPresenceName: string | undefined
+	/**
+	 * HB-1035 addendum 14 (facet 3): the core app-state
+	 * patcher, built lazily on the first resync and disposed
+	 * at end(). Its key/state provider reads the live creds,
+	 * so a key share landing mid-session is picked up without
+	 * rebuilding it.
+	 */
+	private appStatePatcher: AppStatePatcher | undefined
+	/** HB-1035 addendum 14: the single-flight resync run; triggers arriving mid-run queue one more pass. */
+	private appStateResyncInFlight: Promise<boolean> | undefined
+	private appStateResyncQueued = false
+	/** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
+	private appStateResyncGeneration = 0
 	/** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
 	private pendingServerClose: { code: number; reason: string } | undefined
 	/** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
@@ -2132,19 +2354,44 @@ class ClientFacade implements Client, SessionPort {
 		// outgoing spread and the response binding let a changing
 		// getter send one stanza and bind its response to another
 		// destination entirely.
-		const rawAttrs: unknown = node.attrs
+		// HB-1004 addendum 193 (query facet): every read of the
+		// caller's node here — attrs, tag, the prototype probe,
+		// the attribute spread — can throw raw through a hostile
+		// accessor or Proxy trap. query() owes its caller a
+		// rejected promise, never a synchronous raw throw, so an
+		// unreadable node refuses as session/bad-query-node.
+		let rawAttrs: unknown
+		let nodeTag: unknown
+		try {
+			rawAttrs = node.attrs
+			nodeTag = node.tag
+		} catch {
+			return Promise.reject(new SessionError('bad-query-node', 'the query node could not be read (an accessor threw)'))
+		}
+
 		if (rawAttrs !== undefined && rawAttrs !== null) {
-			const proto: unknown = typeof rawAttrs === 'object' ? Object.getPrototypeOf(rawAttrs) : undefined
+			let proto: unknown
+			try {
+				proto = typeof rawAttrs === 'object' ? Object.getPrototypeOf(rawAttrs) : undefined
+			} catch {
+				return Promise.reject(new SessionError('bad-query-node', 'the query node attributes could not be read (an accessor threw)'))
+			}
+
 			if (proto !== Object.prototype && proto !== null) {
 				return Promise.reject(
-					new CodecError('invalid-attrs', `node "${node.tag}" attributes must be a plain string record`, {
+					new CodecError('invalid-attrs', `node "${safeStringify(nodeTag)}" attributes must be a plain string record`, {
 						received: Array.isArray(rawAttrs) ? 'array' : typeof rawAttrs
 					})
 				)
 			}
 		}
 
-		const attrsSnapshot: Record<string, string> = { ...((rawAttrs ?? {}) as Record<string, string>) }
+		let attrsSnapshot: Record<string, string>
+		try {
+			attrsSnapshot = { ...((rawAttrs ?? {}) as Record<string, string>) }
+		} catch {
+			return Promise.reject(new SessionError('bad-query-node', 'the query node attributes could not be read (an accessor threw)'))
+		}
 
 		// HB-547 addendum 6: floor at 1 ms like every sibling
 		// sanitizer — a fractional 0.4 ms rounded to a 0 ms
@@ -2180,7 +2427,23 @@ class ClientFacade implements Client, SessionPort {
 			return Promise.reject(new SessionError('duplicate-query-id', `a query with id "${id}" is already pending`, { id }))
 		}
 
-		const outgoing: BinaryNode = { ...node, attrs: { ...attrsSnapshot, id } }
+		// HB-1035 addendum 14: the id rides first in the
+		// attribute order (id, to, type, xmlns) — the order the
+		// recorded healthy flow emits. The encoder writes
+		// attributes in object order, so the spread alone put
+		// the id last on every query this client sent.
+		const restAttrs = { ...attrsSnapshot }
+		delete restAttrs['id']
+		// HB-1004 addendum 193 (query facet): the node spread
+		// reads every own enumerable getter on the caller's
+		// node — a throwing one refuses as bad-query-node
+		// instead of escaping query() synchronously.
+		let outgoing: BinaryNode
+		try {
+			outgoing = { ...node, attrs: { id, ...restAttrs } }
+		} catch {
+			return Promise.reject(new SessionError('bad-query-node', 'the query node could not be read (an accessor threw)'))
+		}
 		return new Promise<BinaryNode>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.dropPending(id)
@@ -2388,11 +2651,85 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.ackBoundTimers.clear()
+		// Addendum 13: the overflow queue and its shared
+		// timer belong to the same connection — a dead
+		// session's deadlines must not ack into the next one.
+		if (this.ackOverflowTimer !== undefined) {
+			clearTimeout(this.ackOverflowTimer)
+			this.ackOverflowTimer = undefined
+		}
+
+		this.ackOverflowEntries.clear()
+	}
+
+	/**
+	 * HB-1035 addendum 13: (re)arm the single overflow timer
+	 * for the earliest outstanding overflow deadline. The
+	 * queue is insertion-ordered and deadlines are minted in
+	 * arrival order, so the first entry carries the earliest
+	 * deadline; the timer fires every entry due by then and
+	 * re-arms for the next. An entry whose handlers settle
+	 * first removes itself, which can leave the timer aimed
+	 * at a deadline no entry still holds — the firing then
+	 * finds nothing due and simply re-arms.
+	 */
+	private armAckOverflowTimer(): void {
+		if (this.ackOverflowTimer !== undefined) {
+			clearTimeout(this.ackOverflowTimer)
+			this.ackOverflowTimer = undefined
+		}
+
+		const earliest = this.ackOverflowEntries.values().next().value as { deadline: number; ackOnce: () => void } | undefined
+		if (earliest === undefined) {
+			return
+		}
+
+		const timer = setTimeout(
+			() => {
+				if (this.ackOverflowTimer === timer) {
+					this.ackOverflowTimer = undefined
+				}
+
+				const now = Date.now()
+				for (const entry of [...this.ackOverflowEntries]) {
+					if (entry.deadline <= now) {
+						this.ackOverflowEntries.delete(entry)
+						entry.ackOnce()
+					}
+				}
+
+				this.armAckOverflowTimer()
+			},
+			Math.max(0, earliest.deadline - Date.now())
+		)
+		timer.unref?.()
+		this.ackOverflowTimer = timer
 	}
 
 	private async performEnd(): Promise<void> {
 		this.ended = true
+		// HB-690 addendum 3: the session stops accepting sends
+		// the moment teardown begins, not when it finishes.
+		// isOpen used to stay true through the whole teardown
+		// window (which widens with a slow creds store), so
+		// sendNode/query issued after end() was called still
+		// put frames on the wire — query frames whose answers
+		// could never be processed, the reassembler already
+		// disposed. Closing the gate here makes every send
+		// surface refuse from the first teardown step; queued
+		// tracked dispatches re-check isOpen at their turn.
+		this.isOpen = false
 		this.clearAckBoundTimers()
+		// HB-1035 addendum 14: release the pre-open ib queue and
+		// the app-state patcher with the client — dispose leaves
+		// zero timers, listeners and queued stanzas behind, and
+		// the generation bump keeps a settling resync from
+		// persisting past end().
+		this.preOpenIbQueue = []
+		this.announcedPresenceName = undefined
+		this.appStateResyncGeneration += 1
+		this.appStatePatcher?.dispose()
+		this.appStatePatcher = undefined
 		// HB-734: parked pre-handshake frames are released at end(),
 		// not retained on a client the host may hold indefinitely.
 		this.earlyFrames = []
@@ -2576,11 +2913,29 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('bad-challenge', 'a pairing challenge needs a kind (qr|code) and a non-empty value')
 		}
 
+		// HB-982 addendum 105: an unbounded value rode verbatim
+		// into the qr/pairingCode event — a host bridge feeding
+		// challenges from an untrusted source could flood every
+		// QR consumer with a 100k-char payload. A real challenge
+		// is a short token string; cap it at this boundary.
+		if (value.length > MAX_CHALLENGE_VALUE_CHARS) {
+			throw new SessionError('bad-challenge', `a pairing challenge value must be at most ${MAX_CHALLENGE_VALUE_CHARS} characters`, {
+				length: value.length
+			})
+		}
+
 		// HB-1018 addendum 53: a non-finite expiry was emitted
 		// verbatim (expiresAt=NaN) — the host's countdown math
 		// inherits whatever rides here.
-		if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt))) {
-			throw new SessionError('bad-challenge', 'a pairing challenge expiresAt must be a finite number when present')
+		// HB-982 addendum 105: finite is not enough — an expiry
+		// in the past (or outside the epoch-ms domain entirely)
+		// was emitted as a live challenge. The expiry must be a
+		// safe-integer epoch-ms reading still in the future.
+		if (
+			expiresAt !== undefined &&
+			(typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > MAX_CHALLENGE_EXPIRES_AT_MS)
+		) {
+			throw new SessionError('bad-challenge', 'a pairing challenge expiresAt must be a future epoch-millisecond time when present')
 		}
 
 		const expectedState = kind === 'qr' ? 'awaiting-scan' : 'awaiting-code'
@@ -2705,6 +3060,20 @@ class ClientFacade implements Client, SessionPort {
 		delete stripped.pairingCodeGeneratedAt
 		delete stripped.pairingEphemeralKeyPair
 		const normalized = normalizeCredentials(stripped)
+		// HB-611 addendum 3: registered means complete creds —
+		// normalizeCredentials deliberately allows `me` to be
+		// absent (an unregistered set), but a pairing completion
+		// without the server-issued identity used to promote
+		// straight to registered. The next reconnect then ran
+		// the registration handshake against a `registered`
+		// machine, burned its attempt budget to `failed`, and a
+		// restart forced a full re-pairing of a device the
+		// server still considers registered. Refuse before any
+		// transition: no identity, no completion.
+		if (!normalized.me) {
+			throw new SessionError('bad-credentials', 'pairing completion requires the server-issued identity (me) in the credentials')
+		}
+
 		if (state === 'awaiting-scan') {
 			this.transition('scan-completed')
 		} else if (state === 'awaiting-code') {
@@ -2948,26 +3317,34 @@ class ClientFacade implements Client, SessionPort {
 		this.stopQrChain()
 		this.startSignedPreKeyRotation()
 		// HB-1026: the post-login housekeeping the healthy wire flow
-		// performs — unified-session telemetry, passive 'active',
-		// presence 'available', then the key-bundle digest — all
+		// performs — unified-session telemetry, the init queries,
+		// the pre-key count, passive 'active', presence
+		// 'available', then the key-bundle digest — all
 		// fire-and-forget with the no-orphan catch: a failed
 		// announcement must not fail registration, and the keepalive
 		// holds the socket either way.
 		void this.runRegisteredHousekeeping().catch(() => {
 			// Best-effort housekeeping; nothing further to surface.
 		})
-		void this.ensurePreKeyUpload().catch(() => {
-			// ensurePreKeyUpload reports failures on the
-			// 'prekeys.upload' event and never throws by design; this
-			// catch is the no-orphan guarantee should that contract
-			// ever break.
-		})
+		// HB-1035 addendum 14: a registered session holding
+		// app-state keys resyncs on open — the reconnect case of
+		// the recorded resync triggers. Keys-gated inside.
+		this.triggerAppStateResync()
 	}
 
 	private async runRegisteredHousekeeping(): Promise<void> {
-		// Launched in recorded order but not awaited step-by-step: a
-		// server that never answers the passive iq must not park the
-		// presence/digest steps behind its query timeout.
+		// HB-1035 addendum 14: launched in the recorded healthy
+		// order — unified session, props, blocklist, privacy,
+		// pre-key count, passive 'active', presence, digest
+		// (flight iq ids -1..-7). The count leg used to launch
+		// beside housekeeping (behind key minting) and land
+		// after passive/digest. Launch order is the recorded
+		// order; nothing waits on another leg's ANSWER — a
+		// server (or rig) that leaves one query unanswered
+		// must not park the announcements or the pre-key
+		// outcome behind that query's timeout. The
+		// replenishment pass consumes the prefetched count
+		// when it settles instead of re-asking.
 		this.sendUnifiedSession()
 		// HB-1035 addendum 6: the recorded healthy flow fires the
 		// init queries (props, blocklist, privacy) on connection
@@ -2978,6 +3355,9 @@ class ClientFacade implements Client, SessionPort {
 		// the housekeeping: a failed init query must not fail
 		// registration.
 		const initQueries = this.fireInitQueries ? this.runInitQueries() : Promise.resolve()
+		// The count iq itself is the -4 step; it fires directly
+		// (no key minting in front of it).
+		const countPromise = this.queryServerPreKeyCount()
 		const passive = this.query({
 			tag: 'iq',
 			attrs: { to: SERVER_JID, type: 'set', xmlns: 'passive' },
@@ -2986,15 +3366,26 @@ class ClientFacade implements Client, SessionPort {
 			// Best-effort announcement; the steps below still run.
 		})
 		this.sendPresenceAvailable()
-		const digest =
-			this.ended || !this.isOpen
-				? Promise.resolve()
-				: this.digestKeyBundle().catch(() => {
-						// A failed digest already triggered its upload
-						// fallback inside digestKeyBundle; registration
-						// stands either way.
-					})
-		await Promise.all([passive, digest, initQueries])
+		const digest = this.digestKeyBundle().catch(() => {
+			// A failed digest already triggered its upload
+			// fallback inside digestKeyBundle; registration
+			// stands either way.
+		})
+		const preKeyPass = countPromise
+			.then(async (serverCount) => {
+				if (this.ended || !this.isOpen) {
+					return
+				}
+
+				await this.ensurePreKeyUpload({ count: serverCount })
+			})
+			.catch(() => {
+				// ensurePreKeyUpload reports failures on the
+				// 'prekeys.upload' event and never throws by design; this
+				// catch is the no-orphan guarantee should that contract
+				// ever break.
+			})
+		await Promise.all([initQueries, passive, digest, preKeyPass])
 	}
 
 	/**
@@ -3071,6 +3462,11 @@ class ClientFacade implements Client, SessionPort {
 		if (!this.ended) {
 			this.events.emit('creds', { creds: publicCredsView(next) })
 		}
+
+		// HB-1035 addendum 14 (facet 4): a creds change is the
+		// one choke point a post-open name arrival/change can
+		// pass through — re-announce presence when it moved.
+		this.maybeResendPresence()
 	}
 
 	/**
@@ -3097,20 +3493,49 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
-	/** HB-1026: announce presence 'available' with the account push name, when one is known. */
+	/**
+	 * HB-1035 addendum 14 (facet 4): announce presence
+	 * 'available' unconditionally at registration — the name
+	 * attribute rides only when a name is known. The name gate
+	 * this replaces left an unnamed companion permanently
+	 * unannounced: the recorded flow announces availability at
+	 * open and lets the name follow when it lands.
+	 */
 	private sendPresenceAvailable(): void {
-		const name = this.currentCreds?.me?.name
-		if (!this.isOpen || this.ended || typeof name !== 'string' || name.length === 0) {
+		if (!this.isOpen || this.ended) {
 			return
 		}
 
+		const name = this.currentCreds?.me?.name
+		const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : ''
 		try {
 			this.sendNode({
 				tag: 'presence',
-				attrs: { name: name.replace(/@/g, ''), type: 'available' }
+				attrs: { ...(announced.length > 0 ? { name: announced } : {}), type: 'available' }
 			})
+			this.announcedPresenceName = announced
 		} catch {
 			// Best-effort announcement, same contract as above.
+		}
+	}
+
+	/**
+	 * HB-1035 addendum 14 (facet 4): re-announce presence when
+	 * the account name arrives or changes after the session
+	 * opened. Runs off the creds-mutation choke point
+	 * (updateSessionCreds) and only once an announcement
+	 * stands on this connection, so a name learned mid-session
+	 * reaches the server without a reconnect.
+	 */
+	private maybeResendPresence(): void {
+		if (!this.isOpen || this.ended || this.announcedPresenceName === undefined || this.machine.state !== 'registered') {
+			return
+		}
+
+		const name = this.currentCreds?.me?.name
+		const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : ''
+		if (announced !== this.announcedPresenceName) {
+			this.sendPresenceAvailable()
 		}
 	}
 
@@ -3508,6 +3933,48 @@ class ClientFacade implements Client, SessionPort {
 				// A malformed lid attr must not break the session.
 			}
 		}
+
+		// HB-1035 addendum 14 (facet 7): the recorded success
+		// stanza also carries abprops and companion_enc_static.
+		// abprops is the props hash the props query echoes, so
+		// it seeds lastPropHash when none is stored yet (the
+		// props reply stays the fresher source and overwrites
+		// through runInitQueries). companion_enc_static is
+		// stored verbatim: no recorded fact ties it to
+		// app-state key derivation — those keys derive from the
+		// key-share keyData — so it is kept opaque for the
+		// surfaces that do consume it, never fed into the key
+		// store. mc_ep_version/creation have no recorded
+		// consumer in this tree and are not stored. Best-effort
+		// like the lid link: a malformed attr never breaks the
+		// session, and the creds snapshot boundary has the
+		// final say on what persists.
+		const patch: Partial<Credentials> = {}
+		const abprops = node.attrs?.abprops
+		if (
+			typeof abprops === 'string' &&
+			abprops.length > 0 &&
+			abprops.length <= 256 &&
+			this.currentCreds?.lastPropHash === undefined
+		) {
+			patch.lastPropHash = abprops
+		}
+
+		const companionEncStatic = node.attrs?.companion_enc_static
+		if (
+			typeof companionEncStatic === 'string' &&
+			companionEncStatic.length > 0 &&
+			companionEncStatic.length <= 4096 &&
+			companionEncStatic !== this.currentCreds?.companionEncStatic
+		) {
+			patch.companionEncStatic = companionEncStatic
+		}
+
+		if (Object.keys(patch).length > 0 && this.currentCreds !== undefined) {
+			void this.updateSessionCreds(patch).catch(() => {
+				// Best-effort bookkeeping; the next success retries.
+			})
+		}
 	}
 
 	/** Server refused the session: close with its code visible to the host, never swallowed. */
@@ -3560,18 +4027,36 @@ class ClientFacade implements Client, SessionPort {
 	 * persisted sync mark and the new mark is then persisted
 	 * (a first-ever mark is only persisted — there is no
 	 * previous sync to vouch for); for groups the participating
-	 * fetch runs first and the clean follows its success. The
-	 * app-state content sync itself stays the host services'
-	 * surface (the dirty mark still passes to host handlers via
-	 * the notifications route); the clean vouches for the sync
-	 * mark bookkeeping the core now owns, exactly the recorded
-	 * flow's division.
+	 * fetch runs first and the clean follows its success.
+	 *
+	 * HB-1035 addendum 14: the account_sync clean now vouches
+	 * for a sync the core actually performed — with app-state
+	 * keys stored, the core resync (facet 3) runs before the
+	 * clean and a failed resync withholds it. The dirty mark
+	 * still passes to host handlers via the notifications
+	 * route, and the resync's applied actions surface on the
+	 * 'appstate-sync' event for host derivation.
 	 */
 	private handleIb(node: BinaryNode): void {
 		// HB-1035 addendum 2: ib is a server session stanza like the
 		// HB-1032 set — only the server itself may start an offline
 		// drain; a peer-spoofed preview must not draw a batch request.
-		if (this.ended || !this.isOpen || !isServerStanza(node)) {
+		if (this.ended || !isServerStanza(node)) {
+			return
+		}
+
+		// HB-1035 addendum 14 (facet 5): an ib stanza arriving in
+		// the early-frame window (cipher up, session not yet
+		// open) used to be dropped on the isOpen guard — the
+		// server's first offline_preview/dirty could vanish
+		// before the session even opened. Queue it instead:
+		// nothing is processed pre-open, and the queue replays
+		// in arrival order once the session opens.
+		if (!this.isOpen) {
+			if (this.preOpenIbQueue.length < PRE_OPEN_IB_LIMIT) {
+				this.preOpenIbQueue.push(node)
+			}
+
 			return
 		}
 
@@ -3581,6 +4066,12 @@ class ClientFacade implements Client, SessionPort {
 		if (hasChild('offline')) {
 			// Drain complete: the next preview is a new drain window.
 			this.offlineBatchRequestedAt = 0
+			// HB-1035 addendum 14 (facet 3): drain completion is
+			// the recorded app-state resync trigger (the healthy
+			// flow starts its sync when the offline drain
+			// completes) — keys-gated inside, and a key share
+			// landing later fires it then instead.
+			this.triggerAppStateResync()
 		}
 
 		// HB-1035 addendum 9: one ib may carry several dirty marks
@@ -3599,8 +4090,36 @@ class ClientFacade implements Client, SessionPort {
 				continue
 			}
 
+			// HB-1035 addendum 14 (3.0.22): coalesce at enqueue.
+			// The 8-per-stanza cap never bounded the stanza rate,
+			// so a mark flood appended one chain link (and one
+			// clean round-trip) per mark, faster than cleans
+			// drain. A mark whose type already has a queued link
+			// folds into it: account_sync keeps only the newest
+			// timestamp (the queued link answers that mark), and
+			// the chain never holds more than one queued link
+			// per type.
+			if (type === 'account_sync') {
+				const mark = this.accountSyncMarkOf(dirty)
+				if (mark === undefined) {
+					continue
+				}
+
+				if (this.dirtyAccountSyncLatestMark === undefined || mark > this.dirtyAccountSyncLatestMark) {
+					this.dirtyAccountSyncLatestMark = mark
+				}
+			}
+
+			if (this.dirtyMarkQueued.has(type)) {
+				continue
+			}
+
+			this.dirtyMarkQueued.add(type)
 			const prior = this.dirtyMarkChains.get(type) ?? Promise.resolve()
-			const next = prior.then(() => this.handleDirtyMark(dirty))
+			const next = prior.then(() => {
+				this.dirtyMarkQueued.delete(type)
+				return this.handleDirtyMark(dirty)
+			})
 			const tracked = next.catch(() => {
 				// Best-effort sync duty; never crash the receive loop.
 			})
@@ -3648,37 +4167,38 @@ class ClientFacade implements Client, SessionPort {
 	 * best-effort; a failed clean is retried by the server's
 	 * next dirty mark, never a receive-loop crash.
 	 */
+	/** The validated epoch-seconds mark an account_sync dirty carries, or undefined when the mark is malformed and draws no reply. */
+	private accountSyncMarkOf(dirty: BinaryNode): number | undefined {
+		const rawTimestamp = attrOf(dirty, 'timestamp')
+		if (rawTimestamp === undefined || !/^\d+$/.test(rawTimestamp)) {
+			return undefined
+		}
+
+		const timestamp = Number(rawTimestamp)
+		// HB-974 addendum 30: the mark is an epoch-seconds
+		// value inside the creds domain — a mark past the
+		// ceiling can never persist, so it draws no clean
+		// vouching for a sync the store refused.
+		if (!Number.isSafeInteger(timestamp) || timestamp > MAX_EPOCH_SECONDS) {
+			return undefined
+		}
+
+		return timestamp
+	}
+
 	private async handleDirtyMark(dirty: BinaryNode): Promise<void> {
 		const type = attrOf(dirty, 'type')
 		if (type === 'account_sync') {
-			const rawTimestamp = attrOf(dirty, 'timestamp')
-			if (rawTimestamp === undefined || !/^\d+$/.test(rawTimestamp)) {
+			const mark = this.accountSyncMarkOf(dirty)
+			if (mark === undefined) {
 				return
 			}
 
-			const timestamp = Number(rawTimestamp)
-			// HB-974 addendum 30: the mark is an epoch-seconds
-			// value inside the creds domain — a mark past the
-			// ceiling can never persist, so it draws no clean
-			// vouching for a sync the store refused.
-			if (!Number.isSafeInteger(timestamp) || timestamp > MAX_EPOCH_SECONDS) {
-				return
+			if (this.dirtyAccountSyncLatestMark === undefined || mark > this.dirtyAccountSyncLatestMark) {
+				this.dirtyAccountSyncLatestMark = mark
 			}
 
-			const previous = this.currentCreds?.lastAccountSyncTimestamp
-			if (previous !== undefined) {
-				await this.sendDirtyClean('account_sync', previous)
-			}
-
-			// HB-1035 addendum 11: the persisted mark is
-			// monotonic — a stale or replayed mark at or below
-			// the persisted one still draws its clean (the
-			// recorded mark-equal behavior) but never regresses
-			// the store into a clean+save ping-pong.
-			if (previous === undefined || timestamp > previous) {
-				await this.updateSessionCreds({ lastAccountSyncTimestamp: timestamp })
-			}
-
+			await this.handleAccountSyncMark()
 			return
 		}
 
@@ -3722,6 +4242,73 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	/**
+	 * HB-1035 addendum 14 (3.0.22): answer the newest
+	 * account_sync mark. Marks coalesce onto dirtyAccountSyncLatestMark
+	 * at enqueue, so this runs at most once per queued link
+	 * however many marks folded into it; a mark at or below
+	 * the one a completed clean already vouched for, replayed
+	 * inside the coalesce window, draws no second clean (the
+	 * groups window pattern). The addendum 11 monotonic
+	 * semantics stand: the persisted mark never regresses,
+	 * and a mark-equal replay OUTSIDE the window still draws
+	 * its recorded clean.
+	 */
+	private async handleAccountSyncMark(): Promise<void> {
+		const timestamp = this.dirtyAccountSyncLatestMark
+		if (timestamp === undefined) {
+			return
+		}
+
+		if (
+			this.dirtyAccountSyncCleanedMark !== undefined &&
+			timestamp <= this.dirtyAccountSyncCleanedMark &&
+			Date.now() - this.dirtyAccountSyncCleanedAt < DIRTY_ACCOUNT_SYNC_COALESCE_MS
+		) {
+			return
+		}
+
+		try {
+			// HB-1035 addendum 14 (facet 3): the account_sync
+			// clean vouches that the sync the mark names has
+			// happened — with app-state keys stored, the resync
+			// runs first and a failed resync draws no clean and
+			// persists no mark (the server re-marks, and the
+			// retry syncs then). Without keys there is nothing
+			// to sync with, so the bookkeeping clean of addendum
+			// 6 stands as recorded.
+			if (this.appStateKeysAvailable()) {
+				const synced = await this.runAppStateResync()
+				if (!synced) {
+					return
+				}
+			}
+
+			const previous = this.currentCreds?.lastAccountSyncTimestamp
+			if (previous !== undefined) {
+				await this.sendDirtyClean('account_sync', previous)
+			}
+
+			// HB-1035 addendum 11: the persisted mark is
+			// monotonic — a stale or replayed mark at or below
+			// the persisted one still draws its clean (the
+			// recorded mark-equal behavior) but never regresses
+			// the store into a clean+save ping-pong.
+			if (previous === undefined || timestamp > previous) {
+				await this.updateSessionCreds({ lastAccountSyncTimestamp: timestamp })
+			}
+
+			this.dirtyAccountSyncCleanedMark = Math.max(timestamp, previous ?? timestamp)
+			this.dirtyAccountSyncCleanedAt = Date.now()
+		} catch (err) {
+			// A failed clean re-arms the window: the server's
+			// next mark retries instead of being coalesced into
+			// a clean that never landed.
+			this.dirtyAccountSyncCleanedAt = 0
+			throw err
+		}
+	}
+
+	/**
 	 * HB-1035 addendum 6: the recorded dirty-clean iq (set,
 	 * urn:xmpp:whatsapp:dirty). HB-520 addendum 3: a refused clean
 	 * (iq error) throws, so the account_sync mark is not persisted
@@ -3739,6 +4326,305 @@ class ClientFacade implements Client, SessionPort {
 			]
 		})
 		requireIqResult(reply, 'dirty-clean')
+	}
+
+	/**
+	 * HB-1035 addendum 14 (facet 5): replay the ib stanzas
+	 * queued before the session opened, in arrival order.
+	 * Called once the session is open and registered
+	 * housekeeping has launched, so a replayed dirty mark
+	 * answers after the init queries the flight shows first.
+	 * Each replay re-enters handleIb, which re-judges the
+	 * stanza against the now-open session.
+	 */
+	private replayPreOpenIb(): void {
+		if (this.ended || !this.isOpen || this.preOpenIbQueue.length === 0) {
+			return
+		}
+
+		const queued = this.preOpenIbQueue
+		this.preOpenIbQueue = []
+		for (const node of queued) {
+			this.handleIb(node)
+		}
+	}
+
+	/** HB-1035 addendum 14: whether any app-state sync key is stored. */
+	private appStateKeysAvailable(): boolean {
+		return (this.currentCreds?.appStateSyncKeys?.length ?? 0) > 0
+	}
+
+	/**
+	 * HB-1035 addendum 14 (facet 2): persist the keys a
+	 * received appStateSyncKeyShare carried. Records merge by
+	 * keyId (a re-share replaces its record), newest last,
+	 * capped at MAX_APP_STATE_SYNC_KEYS with the oldest
+	 * evicted first (written eviction policy: key rotation
+	 * keeps the newest keys; an evicted key's patches can no
+	 * longer verify, which the resync reports as a failed
+	 * collection rather than adopting unverified state).
+	 * Resolves only once the merged records are durable; then
+	 * the resync fires — the key-share landing is one of its
+	 * recorded triggers, including when ib/offline already
+	 * passed with no keys stored.
+	 */
+	async noteAppStateSyncKeyShare(keys: readonly AppStateSyncKeyShareKey[]): Promise<void> {
+		if (this.ended) {
+			throw new SessionError('client-closed', 'the client was closed before the app-state key share could be stored')
+		}
+
+		if (!this.currentCreds) {
+			throw new SessionError('no-credentials', 'app-state key share arrived before any credentials were loaded')
+		}
+
+		const incoming: AppStateSyncKeyRecord[] = []
+		for (const key of keys) {
+			if (!(key?.keyId instanceof Uint8Array) || !(key?.keyData instanceof Uint8Array)) {
+				throw new SessionError('bad-credentials', 'an app-state key share entry must carry byte keyId and keyData')
+			}
+
+			incoming.push({
+				keyId: Buffer.from(key.keyId).toString('base64'),
+				keyData: Buffer.from(key.keyData).toString('base64'),
+				...(key.fingerprint instanceof Uint8Array ? { fingerprint: Buffer.from(key.fingerprint).toString('base64') } : {}),
+				...(typeof key.timestamp === 'number' ? { timestamp: key.timestamp } : {})
+			})
+		}
+
+		const merged = [...(this.currentCreds.appStateSyncKeys ?? [])]
+		for (const record of incoming) {
+			const existing = merged.findIndex((entry) => entry.keyId === record.keyId)
+			if (existing >= 0) {
+				merged.splice(existing, 1)
+			}
+
+			merged.push(record)
+		}
+
+		while (merged.length > MAX_APP_STATE_SYNC_KEYS) {
+			merged.shift()
+		}
+
+		// The creds snapshot boundary re-validates every record
+		// (canonical base64, exact keyData length, caps): a
+		// share carrying unusable key material fails here,
+		// structured, and the receive path leaves the message
+		// uncommitted for redelivery.
+		await this.updateSessionCreds({ appStateSyncKeys: merged })
+		this.triggerAppStateResync()
+	}
+
+	/** HB-1035 addendum 14 (facet 3): a committed history-sync message is a resync trigger. */
+	noteHistorySyncCommitted(): void {
+		this.triggerAppStateResync()
+	}
+
+	/**
+	 * HB-1035 addendum 14 (facet 3): fire the app-state resync
+	 * when keys are stored. Recorded triggers: key share
+	 * landing, first history chunk committing, ib/offline
+	 * drain completion, the account_sync dirty mark, and
+	 * registration with keys already stored. Fire-and-forget:
+	 * the run is single-flight and never rejects.
+	 */
+	private triggerAppStateResync(): void {
+		if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+			return
+		}
+
+		void this.runAppStateResync()
+	}
+
+	/**
+	 * HB-1035 addendum 14: the single-flight resync run.
+	 * Triggers arriving mid-run queue exactly one more pass;
+	 * the dirty-clean gate awaits this and reads its verdict.
+	 * Never rejects — failure is the false verdict plus the
+	 * 'appstate-sync' event.
+	 */
+	private runAppStateResync(): Promise<boolean> {
+		if (this.appStateResyncInFlight) {
+			this.appStateResyncQueued = true
+			return this.appStateResyncInFlight
+		}
+
+		const run = (async (): Promise<boolean> => {
+			let synced = false
+			do {
+				this.appStateResyncQueued = false
+				synced = await this.executeAppStateResync()
+			} while (this.appStateResyncQueued && !this.ended && this.isOpen)
+
+			return synced
+		})()
+		this.appStateResyncInFlight = run
+		const clear = () => {
+			if (this.appStateResyncInFlight === run) {
+				this.appStateResyncInFlight = undefined
+			}
+		}
+		run.then(clear, clear)
+		return run
+	}
+
+	/**
+	 * HB-1035 addendum 14: one resync pass — fetch every
+	 * recorded collection through the patcher (snapshot/patch
+	 * application and MAC verification live there), persist
+	 * the adopted states through the creds boundary, and
+	 * surface the outcome. A pass whose connection died
+	 * mid-flight (generation moved, session closed) persists
+	 * and emits nothing; the next trigger on the new
+	 * connection re-fetches from the persisted versions.
+	 */
+	private async executeAppStateResync(): Promise<boolean> {
+		if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+			return false
+		}
+
+		const generation = this.appStateResyncGeneration
+		let result: AppStateFetchResult
+		try {
+			result = await this.ensureAppStatePatcher().fetchCollections(APP_STATE_COLLECTIONS)
+		} catch (err) {
+			if (generation === this.appStateResyncGeneration && !this.ended) {
+				this.events.emit('appstate-sync', {
+					status: 'failed',
+					collections: [],
+					failed: [...APP_STATE_COLLECTIONS],
+					code: err instanceof KernelError ? err.code : 'unknown'
+				})
+			}
+
+			return false
+		}
+
+		if (generation !== this.appStateResyncGeneration || this.ended || !this.isOpen) {
+			return false
+		}
+
+		// Persist the adopted states beside whatever collections
+		// earlier passes stored; the creds boundary re-validates
+		// the serialized records (hash/map shapes, caps).
+		const patcher = this.ensureAppStatePatcher()
+		const collections: Record<string, AppStateCollectionRecord> = { ...(this.currentCreds?.appStateCollections ?? {}) }
+		let adopted = false
+		for (const fetched of result.collections) {
+			const state = patcher.collectionState(fetched.collection)
+			if (state === undefined) {
+				continue
+			}
+
+			// A collection that adopted nothing (still the
+			// pristine version-0 state) and has no earlier
+			// persisted record stays absent from the creds:
+			// a failed verification must not write state the
+			// sync never earned.
+			if (state.version === 0 && state.indexValueMap.size === 0 && collections[fetched.collection] === undefined) {
+				continue
+			}
+
+			const indexValueMap: Record<string, string> = {}
+			for (const [indexMac, valueMac] of state.indexValueMap) {
+				indexValueMap[indexMac] = Buffer.from(valueMac).toString('base64')
+			}
+
+			collections[fetched.collection] = {
+				version: state.version,
+				hash: Buffer.from(state.hash).toString('base64'),
+				indexValueMap
+			}
+			adopted = true
+		}
+
+		try {
+			if (adopted) {
+				await this.updateSessionCreds({ appStateCollections: collections })
+			}
+		} catch (err) {
+			if (generation === this.appStateResyncGeneration && !this.ended) {
+				this.events.emit('appstate-sync', {
+					status: 'failed',
+					collections: [],
+					failed: [...APP_STATE_COLLECTIONS],
+					code: err instanceof KernelError ? err.code : 'unknown'
+				})
+			}
+
+			return false
+		}
+
+		if (generation !== this.appStateResyncGeneration || this.ended) {
+			return false
+		}
+
+		this.events.emit('appstate-sync', {
+			status: result.failed.length === 0 ? 'synced' : 'failed',
+			collections: result.collections.map((fetched) => ({
+				name: fetched.collection,
+				version: fetched.version,
+				actions: fetched.actions
+			})),
+			failed: result.failed,
+			...(result.failed.length > 0 ? { code: 'service/app-state-sync-failed' } : {})
+		})
+		return result.failed.length === 0
+	}
+
+	/**
+	 * HB-1035 addendum 14: the core patcher over the creds key
+	 * store. The provider reads the live creds on every call:
+	 * keys() derives from the newest stored key (greatest
+	 * share timestamp, latest record on a tie), keysFor()
+	 * derives from the record a patch/snapshot names, and
+	 * state() seeds a collection from its persisted record.
+	 * Derivation is the recorded HKDF construction in
+	 * services/appstate.ts; key material never leaves the
+	 * creds boundary except as derived working keys inside
+	 * the patcher.
+	 */
+	private ensureAppStatePatcher(): AppStatePatcher {
+		if (this.appStatePatcher !== undefined) {
+			return this.appStatePatcher
+		}
+
+		const provider: AppStateKeysProvider = {
+			keys: () => {
+				const records = this.currentCreds?.appStateSyncKeys ?? []
+				let newest: AppStateSyncKeyRecord | undefined
+				for (const record of records) {
+					if (newest === undefined || (record.timestamp ?? 0) >= (newest.timestamp ?? 0)) {
+						newest = record
+					}
+				}
+
+				return newest === undefined
+					? undefined
+					: deriveAppStateKeyMaterial(Buffer.from(newest.keyId, 'base64'), Buffer.from(newest.keyData, 'base64'))
+			},
+			keysFor: (keyId: Uint8Array) => {
+				const wanted = Buffer.from(keyId).toString('base64')
+				const record = (this.currentCreds?.appStateSyncKeys ?? []).find((entry) => entry.keyId === wanted)
+				return record === undefined
+					? undefined
+					: deriveAppStateKeyMaterial(Buffer.from(record.keyId, 'base64'), Buffer.from(record.keyData, 'base64'))
+			},
+			state: (collection: string) => {
+				const record = this.currentCreds?.appStateCollections?.[collection]
+				if (record === undefined) {
+					return undefined
+				}
+
+				const indexValueMap = new Map<string, Uint8Array>()
+				for (const [indexMac, valueMac] of Object.entries(record.indexValueMap)) {
+					indexValueMap.set(indexMac, Buffer.from(valueMac, 'base64'))
+				}
+
+				return { version: record.version, hash: Buffer.from(record.hash, 'base64'), indexValueMap }
+			}
+		}
+		this.appStatePatcher = new AppStatePatcher(this, provider)
+		return this.appStatePatcher
 	}
 
 	/**
@@ -3892,12 +4778,12 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
-	private ensurePreKeyUpload(): Promise<void> {
+	private ensurePreKeyUpload(prefetch?: { count: number | undefined }): Promise<void> {
 		if (this.preKeyUploadInFlight) {
 			return this.preKeyUploadInFlight
 		}
 
-		const run = this.runPreKeyUpload()
+		const run = this.runPreKeyUpload(prefetch)
 		this.preKeyUploadInFlight = run
 		const clear = () => {
 			if (this.preKeyUploadInFlight === run) {
@@ -3908,11 +4794,11 @@ class ClientFacade implements Client, SessionPort {
 		return run
 	}
 
-	private async runPreKeyUpload(): Promise<void> {
-		await this.runPreKeyPass(() => this.executePreKeyUpload())
+	private async runPreKeyUpload(prefetch?: { count: number | undefined }): Promise<void> {
+		await this.runPreKeyPass(() => this.executePreKeyUpload(prefetch))
 	}
 
-	private async executePreKeyUpload(): Promise<void> {
+	private async executePreKeyUpload(prefetch?: { count: number | undefined }): Promise<void> {
 		try {
 			// Pass one mints no one-time keys: it only guarantees a local
 			// signed pre-key exists and reports whether it changed.
@@ -3920,7 +4806,11 @@ class ClientFacade implements Client, SessionPort {
 			// HB-895 add. 5: validate the resolved shape before the
 			// derefs below (signedPreKeyChanged, preKeys.length).
 			const initial = snapshotOwnPreKeyBundle(initialResolved)
-			const serverCount = await this.queryServerPreKeyCount()
+			// HB-1035 addendum 14: registered housekeeping already
+			// put the count iq on the wire in recorded order; a
+			// prefetched count (including its failure verdict,
+			// undefined) is consumed instead of re-asking.
+			const serverCount = prefetch !== undefined ? prefetch.count : await this.queryServerPreKeyCount()
 			if (
 				serverCount !== undefined &&
 				serverCount >= PREKEY_SUFFICIENT_COUNT &&
@@ -4435,6 +5325,11 @@ class ClientFacade implements Client, SessionPort {
 			if (this.machine.state === 'registered') {
 				this.onRegistered()
 			}
+
+			// HB-1035 addendum 14 (facet 5): the session is open
+			// and registered housekeeping has launched — replay
+			// the ib stanzas queued from the early-frame window.
+			this.replayPreOpenIb()
 		} catch (err) {
 			this.cleanupFailedAttempt()
 			let exhausted = false
@@ -5675,7 +6570,13 @@ class ClientFacade implements Client, SessionPort {
 				// settle, so end()/transport close clear every
 				// armed timer instead of leaving it (and the
 				// stanza closure) pending past the client.
+				// Addendum 13: at the cap the stanza joins the
+				// overflow deadline queue instead of losing
+				// its bound — a handler that never settles
+				// still acks at ACK_SETTLE_BOUND_MS, served by
+				// the one shared overflow timer.
 				let bound: ReturnType<typeof setTimeout> | undefined
+				let overflowEntry: { deadline: number; ackOnce: () => void } | undefined
 				if (this.ackBoundTimers.size < MAX_ACK_BOUND_TIMERS) {
 					bound = setTimeout(() => {
 						if (bound !== undefined) {
@@ -5686,12 +6587,26 @@ class ClientFacade implements Client, SessionPort {
 					}, ACK_SETTLE_BOUND_MS)
 					bound.unref?.()
 					this.ackBoundTimers.add(bound)
+				} else {
+					overflowEntry = { deadline: Date.now() + ACK_SETTLE_BOUND_MS, ackOnce }
+					this.ackOverflowEntries.add(overflowEntry)
+					if (this.ackOverflowTimer === undefined) {
+						this.armAckOverflowTimer()
+					}
 				}
 
 				void Promise.allSettled(handlerSettlements).then((results) => {
 					if (bound !== undefined) {
 						clearTimeout(bound)
 						this.ackBoundTimers.delete(bound)
+					}
+
+					if (overflowEntry !== undefined) {
+						this.ackOverflowEntries.delete(overflowEntry)
+						if (this.ackOverflowEntries.size === 0 && this.ackOverflowTimer !== undefined) {
+							clearTimeout(this.ackOverflowTimer)
+							this.ackOverflowTimer = undefined
+						}
 					}
 
 					const declined = results.some((r) => r.status === 'fulfilled' && r.value === ACK_DECLINED)
@@ -5782,6 +6697,21 @@ class ClientFacade implements Client, SessionPort {
 		// belongs to the connection that just died — the next
 		// session's first groups mark fetches afresh.
 		this.dirtyGroupsFetchedAt = 0
+		// HB-1035 addendum 14 (3.0.22): the account_sync
+		// coalesce state belongs to the dead connection too —
+		// the next session answers its first mark afresh
+		// instead of coalescing it into a clean the dead
+		// session may never have delivered.
+		this.dirtyAccountSyncLatestMark = undefined
+		this.dirtyAccountSyncCleanedMark = undefined
+		this.dirtyAccountSyncCleanedAt = 0
+		// HB-1035 addendum 14: the pre-open ib queue, the
+		// announced presence name and any in-flight resync all
+		// belong to the connection that just died — the next
+		// session queues, announces and syncs afresh.
+		this.preOpenIbQueue = []
+		this.announcedPresenceName = undefined
+		this.appStateResyncGeneration += 1
 		const unexpected = info.unexpected || failureClose
 		this.isOpen = false
 		// HB-1023: the keepalive belongs to the connection that
@@ -5878,11 +6808,31 @@ class ClientFacade implements Client, SessionPort {
 				}
 			}
 
+			// HB-1053: a terminal server verdict (401/403/411/440)
+			// revokes the session itself — reconnecting replays
+			// the same refusal until the attempt budget burns
+			// down through five futile cycles. Drive the machine
+			// to `failed` at once through the attempts-exhausted
+			// edge, with the revocation named as the cause, and
+			// schedule nothing. Transient codes (408 timeout,
+			// 5xx) keep the reconnect path below.
+			const serverRevoked = serverClose !== undefined && TERMINAL_SERVER_CLOSE_CODES.has(serverClose.code)
+			if (serverRevoked && this.machine.can('attempts-exhausted')) {
+				try {
+					this.transition('attempts-exhausted')
+				} catch {
+					// state already moved; the scheduling gate below reads it
+				}
+			}
+
 			if (this.reconnectEnabled && this.machine.state !== 'failed') {
 				this.events.emit('connection', { state: 'reconnecting' })
 				this.reconnectTimer.schedule()
 			} else {
-				this.events.emit('connection', { state: 'closed', reason: info.reason ?? 'transport closed' })
+				this.events.emit('connection', {
+					state: 'closed',
+					reason: serverRevoked && serverClose !== undefined ? `server-revoked-${serverClose.code}` : (info.reason ?? 'transport closed')
+				})
 			}
 		}
 	}
@@ -5893,6 +6843,13 @@ class ClientFacade implements Client, SessionPort {
 		this.stopQrChain()
 		this.pendingServerClose = undefined
 		this.cipher = undefined
+		// HB-1035 addendum 14: a failed attempt's queued ib
+		// stanzas and presence announcement die with it, and a
+		// resync still settling against the dead attempt must
+		// not persist into the next one.
+		this.preOpenIbQueue = []
+		this.announcedPresenceName = undefined
+		this.appStateResyncGeneration += 1
 		// HB-721 add. 3: a failed attempt must not keep the version
 		// memo. onTransportClosed clears it on every drop, but a
 		// handshake failure WITHOUT a close (a silent server, a

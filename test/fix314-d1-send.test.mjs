@@ -419,9 +419,23 @@ test('HB-632 add. 3: onPlaceholderResend skips null entries and still remembers 
 	assert.ok(downloader.recentMessages.get('c1', 'm1') !== undefined)
 })
 
-test('HB-632 add. 3 control: a record without identity still fails with the structured store verdict', () => {
+test('HB-632 add. 3 control: a record without identity is skipped per entry, never aborting the batch (add. 4)', () => {
 	const downloader = new ViewOnceDownloader(async () => new Uint8Array([1, 2, 3]))
-	assert.throws(() => downloader.onPlaceholderResend({ content: {} }), (err) => err instanceof KernelError && typeof err.code === 'string')
+	// HB-632 add. 4: entries are isolated — an identity-less
+	// record is skipped and the batch returns the count
+	// actually remembered instead of throwing.
+	assert.equal(downloader.onPlaceholderResend({ content: {} }), 0)
+	assert.equal(downloader.recentMessages.size, 0)
+	const good = {
+		id: 'm2',
+		chatId: 'c1',
+		from: B_JID,
+		fromMe: false,
+		timestamp: 1700000000,
+		content: { image: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/dl/x', viewOnce: true } }
+	}
+	assert.equal(downloader.onPlaceholderResend([{ content: {} }, good]), 1, 'the good entry behind the identity-less one is still remembered')
+	assert.ok(downloader.recentMessages.get('c1', 'm2') !== undefined)
 })
 
 // ---- HB-977 addendum 1 ---------------------------------------------------------

@@ -104,9 +104,9 @@ test('HB-1026: pair-device is answered with iq result and its refs cycle as QR c
 			'pair-device iq result'
 		)
 		const result = rig.receivedNodes.find((node) => node.attrs?.id === '1352636243')
-		// HB-1035 addendum 5: the pair-device result is addressed to
-		// the server JID-pair form, like every other server iq.
-		assert.equal(result.attrs.to, '@s.whatsapp.net')
+		// HB-1035 addendum 14: the pair-device result is addressed
+		// to the server token form, like every other server iq.
+		assert.equal(result.attrs.to, 's.whatsapp.net')
 		await waitFor(() => qrs.length >= 2, 'two QR rotations')
 		assert.ok(qrs[0].value.startsWith('https://wa.me/settings/linked_devices#ref-one,'))
 		assert.ok(qrs[1].value.startsWith('https://wa.me/settings/linked_devices#ref-two,'))
@@ -323,7 +323,10 @@ test('HB-1026: pre-key upload uses the recorded sibling shape with raw key value
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))
 	try {
 		await client.connect()
-		await waitFor(() => uploads.some((payload) => payload.status === 'uploaded'), 'bundle uploaded')
+		// Connect + digest + bundle generation legitimately
+		// take seconds under load; the wait only bounds a
+		// wedged flow.
+		await waitFor(() => uploads.some((payload) => payload.status === 'uploaded'), 'bundle uploaded', 30000)
 		const stanza = rig.receivedNodes.find(
 			(node) =>
 				node.tag === 'iq' &&

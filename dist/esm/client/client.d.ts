@@ -5,6 +5,7 @@ import { type Credentials, type CredsStore, type RawCredentials } from '../kerne
 import { type PairingEvent, type PairingState } from '../kernel/session/pairing.js';
 import { type BackoffOptions, type Transport } from '../kernel/transport/transport.js';
 import { type SignalProvider } from '../signal/index.js';
+import { type AppStateFetchResult } from '../services/appstate.js';
 import type { FetchLatestVersion } from '../services/version-store.js';
 import { type ClientPayloadOptions } from './payload.js';
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
@@ -55,7 +56,40 @@ export type ClientEventMap = {
         reason?: string;
         code?: string;
     };
+    /**
+     * HB-1035 addendum 14: outcome of a core app-state resync —
+     * the collections fetched, the version each now stands at,
+     * and the verified actions the fetch applied (surfaced for
+     * host derivation; the core applies state itself and never
+     * depends on a host patch derivation). A failed resync
+     * names the collections that did not sync and the
+     * structured code; the account_sync dirty-clean is withheld
+     * until a resync succeeds.
+     */
+    'appstate-sync': {
+        status: 'synced' | 'failed';
+        collections: Array<{
+            name: string;
+            version: number;
+            actions: AppStateFetchResult['collections'][number]['actions'];
+        }>;
+        failed: string[];
+        code?: string;
+    };
 };
+/**
+ * HB-1035 addendum 14: one app-state sync key as the receive
+ * path hands it to the core — the parsed appStateSyncKeyShare
+ * entry. Key material crosses this port in-process only; it
+ * is persisted through the credentials boundary and never
+ * emitted on an event.
+ */
+export interface AppStateSyncKeyShareKey {
+    keyId: Uint8Array;
+    keyData: Uint8Array;
+    fingerprint?: Uint8Array;
+    timestamp?: number;
+}
 /**
  * Event-safe view of the credentials: public keys and metadata only.
  * Private keys and the ADV secret never leave through an event payload.
@@ -70,6 +104,8 @@ export interface PublicCredentialsView {
     noiseKeyPublic: Buffer;
     advSecretPresent: boolean;
     accountDetailsPresent: boolean;
+    /** HB-1035 addendum 14: how many app-state sync keys are stored — key material itself never leaves through this view. */
+    appStateSyncKeyCount: number;
 }
 export interface PairingChallenge {
     kind: 'qr' | 'code';
@@ -107,6 +143,23 @@ export interface SessionPort {
     readonly identity: IdentityMap;
     /** The current validated credentials, if any have been loaded or issued. */
     creds(): Credentials | undefined;
+    /**
+     * HB-1035 addendum 14: hand the core the app-state sync keys
+     * a received appStateSyncKeyShare carried. The core persists
+     * them through the credentials boundary and fires the
+     * app-state resync; the promise resolves only once the keys
+     * are durable, so the receive path commits the share message
+     * after — never before — the keys survive a restart.
+     * Optional on the port: a host port without it leaves the
+     * share to the ordinary message commit.
+     */
+    noteAppStateSyncKeyShare?(keys: readonly AppStateSyncKeyShareKey[]): Promise<void>;
+    /**
+     * HB-1035 addendum 14: a history-sync message committed —
+     * one of the recorded app-state resync triggers. Optional
+     * on the port, fire-and-forget.
+     */
+    noteHistorySyncCommitted?(): void;
 }
 export interface ClientReconnectOptions {
     enabled?: boolean;

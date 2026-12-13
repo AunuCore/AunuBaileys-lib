@@ -344,7 +344,7 @@ test('HB-849 add. 1: leaveGroup carries the normalized id in its <group id> chil
 	const { port, groups } = makeService()
 	await groups.leaveGroup('12345')
 	assert.equal(port.queries.length, 1)
-	assert.equal(port.queries[0].attrs.to, '@g.us', 'the leave query itself is addressed to the group server')
+	assert.equal(port.queries[0].attrs.to, 'g.us', 'the leave query itself is addressed to the group server')
 	const leaveNode = childOf(port.queries[0], 'leave')
 	const groupChild = childOf(leaveNode, 'group')
 	assert.equal(groupChild.attrs.id, GID, 'the content id is normalized, not the bare caller id')

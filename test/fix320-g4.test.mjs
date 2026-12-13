@@ -5,7 +5,7 @@
 // display fields. Fully offline against stubs and pure builders.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/bus.js'
@@ -79,9 +79,28 @@ const genuineSessionText = async () => {
 	return storeA.loadSession('222.1')
 }
 
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so creds fixtures carry genuine X25519 pairs (one per fill).
+const genuinePairs = new Map()
+const genuinePair = (fillByte) => {
+	if (!genuinePairs.has(fillByte)) {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		genuinePairs.set(fillByte, {
+			publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		})
+	}
+
+	const pair = genuinePairs.get(fillByte)
+	return { publicKey: new Uint8Array(pair.publicKey), privateKey: new Uint8Array(pair.privateKey) }
+}
+const genuineRawPair = (fillByte) => {
+	const pair = genuinePair(fillByte)
+	return { public: pair.publicKey, private: pair.privateKey }
+}
 const credsFixture = () => ({
-	identityKey: { publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) },
-	noiseKey: { publicKey: new Uint8Array(32).fill(3), privateKey: new Uint8Array(32).fill(4) },
+	identityKey: genuinePair(1),
+	noiseKey: genuinePair(3),
 	registrationId: 7,
 	me: { id: '628123@s.whatsapp.net', name: 'Aunu' }
 })
@@ -89,8 +108,8 @@ const registrationFixture = {
 	signedPreKey: { keyId: 1, publicKey: new Uint8Array(32).fill(3), signature: new Uint8Array(64).fill(4) }
 }
 const rawCreds = (me) => ({
-	identityKey: { public: new Uint8Array(32).fill(1), private: new Uint8Array(32).fill(2) },
-	noiseKey: { public: new Uint8Array(32).fill(3), private: new Uint8Array(32).fill(4) },
+	identityKey: genuineRawPair(1),
+	noiseKey: genuineRawPair(3),
 	registrationId: 7,
 	me
 })

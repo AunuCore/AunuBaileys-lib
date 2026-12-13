@@ -46,6 +46,16 @@ export declare class PairingMachine {
     private _windowStartedAt;
     private _qrReissues;
     private _codeReissues;
+    /**
+     * HB-1028 addendum 1: whether each channel has issued its
+     * FIRST challenge within the current attempt. The first
+     * issuance is not a reissue — spec Bagian 10 caps re-issues
+     * (initial challenge + 6 QR reissues / 3 code reissues), so
+     * counting the first emission against the cap stopped QR
+     * cycling one challenge early.
+     */
+    private _qrIssued;
+    private _codeIssued;
     private readonly history;
     private readonly maxAttempts;
     private readonly attemptWindowMs;

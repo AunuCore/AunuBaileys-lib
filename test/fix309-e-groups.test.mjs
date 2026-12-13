@@ -113,7 +113,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHmac } from 'node:crypto'
+import { createHmac, generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, rename, rm, rmdir, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1603,9 +1603,18 @@ test('HB-755 add. 3 control: a stale lock is still stolen and a live lock still 
 
 // ---- HB-755 add. 4 ----------------------------------------------------------
 
+// HB-795 add. 43 (3.0.22): saves prove pair consistency, so the
+// fixture carries genuine X25519 pairs.
+const hb755Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+		privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+	}
+}
 const hb755Creds = () => ({
-	identityKey: { publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) },
-	noiseKey: { publicKey: new Uint8Array(32).fill(3), privateKey: new Uint8Array(32).fill(4) },
+	identityKey: hb755Pair(),
+	noiseKey: hb755Pair(),
 	registrationId: 1
 })
 

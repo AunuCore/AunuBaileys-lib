@@ -9,6 +9,23 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.decodeClientPayload = exports.encodeClientPayload = exports.decodeCertificateDetails = exports.encodeCertificateDetails = exports.decodeCertChain = exports.encodeCertChain = exports.decodeHandshakeMessage = exports.encodeClientFinish = exports.encodeServerHello = exports.encodeClientHello = exports.readProtoFields = exports.ProtoWriter = exports.MAX_PROTO_FIELDS = void 0;
 const errors_js_1 = require("../errors.js");
+// HB-1004 addendum 193: byte lengths at this boundary are
+// measured through the intrinsic TypedArray getter, never the
+// shadowable `length` property — a 4-byte view claiming 100
+// wrote a length prefix of 100 over 4 payload bytes, a corrupt
+// protobuf no reader can parse. An unmeasurable (Proxy-wrapped)
+// view measures -1 and is refused structured below.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+const typedArraySubarray = Uint8Array.prototype.subarray;
+const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
 // ---- generic writer -------------------------------------------------------
 /** Largest single length-delimited field the writer emits — aligned with the session frame cap. */
 const MAX_BYTES_FIELD_LENGTH = 10 * 1024 * 1024;
@@ -60,7 +77,7 @@ class ProtoWriter {
     }
     tag(field, wire) {
         if (!Number.isInteger(field) || field < 1 || field > MAX_FIELD_NUMBER) {
-            throw new errors_js_1.SessionError('bad-protobuf-value', `protobuf field number ${field} is outside the 1..${MAX_FIELD_NUMBER} range`);
+            throw new errors_js_1.SessionError('bad-protobuf-value', `protobuf field number ${(0, errors_js_1.safeStringify)(field)} is outside the 1..${MAX_FIELD_NUMBER} range`);
         }
         // Plain multiplication, not a bit shift: field << 3 overflows the
         // signed 32-bit shift for fields above 2^28 - 1 and would wrap the
@@ -80,15 +97,24 @@ class ProtoWriter {
         // into NUL bytes with the right length, and null/undefined died as
         // raw TypeErrors. Only real byte arrays are encodable.
         if (!(data instanceof Uint8Array)) {
-            throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${field} requires a Uint8Array, got ${typeof data}`);
+            throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${(0, errors_js_1.safeStringify)(field)} requires a Uint8Array, got ${typeof data}`);
         }
-        if (data.length > MAX_BYTES_FIELD_LENGTH) {
-            throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${field} carries ${data.length} bytes, above the ${MAX_BYTES_FIELD_LENGTH}-byte cap`);
+        // HB-1004 addendum 193: the declared length, the cap
+        // check, and the payload walk all read the intrinsic
+        // view — the shadowable `length` let the prefix and
+        // the payload disagree (see the helpers above).
+        const length = intrinsicByteLength(data);
+        if (length < 0) {
+            throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${(0, errors_js_1.safeStringify)(field)} could not be measured (not a genuine byte view)`);
+        }
+        if (length > MAX_BYTES_FIELD_LENGTH) {
+            throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${(0, errors_js_1.safeStringify)(field)} carries ${length} bytes, above the ${MAX_BYTES_FIELD_LENGTH}-byte cap`);
         }
         this.tag(field, 2);
-        this.varint(data.length);
-        for (const b of data) {
-            this.parts.push(b);
+        this.varint(length);
+        const view = intrinsicSubarray(data, 0, length);
+        for (let index = 0; index < length; index += 1) {
+            this.parts.push(view[index]);
         }
         return this;
     }

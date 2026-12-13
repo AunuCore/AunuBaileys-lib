@@ -862,8 +862,10 @@ test('HB-609 add. 46: a malformed first same-tag child no longer shadows a valid
 		await waitFor(() => h.events.upserts.some((m) => m.id === 'NL-1'), 'second plaintext candidate upserts')
 
 		// Participants: first candidate has no well-formed entry.
+		// (No stated type: delivery is the absent-type form —
+		// HB-723 add. 8; a stated 'delivery' earns no emit.)
 		h.inject(
-			node('receipt', { from: GROUP, id: 'RC-1', type: 'delivery' }, [
+			node('receipt', { from: GROUP, id: 'RC-1' }, [
 				node('participants', {}, [node('participant', { key: 'not-an-address' })]),
 				node('participants', {}, [node('participant', { key: PEER, message_id: 'M-9' })])
 			])

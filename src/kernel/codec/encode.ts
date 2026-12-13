@@ -149,17 +149,18 @@ const writeString = (writer: ByteWriter, value: string | undefined): void => {
 		return
 	}
 
-	// HB-1035 addendum 4: a bare server address ('@s.whatsapp.net',
-	// '@g.us') is a JID pair with an empty user list on the wire —
-	// the recorded form server-directed iqs are addressed with.
-	// parseJid rejects the empty user (identity paths must never
-	// see a server address as a peer), so without this branch the
-	// address fell through to a plain string token and the w:p
-	// ping addressed that way went unanswered in the field.
+	// HB-1035 addendum 14: a bare server address is the plain
+	// domain string on the wire — the dictionary token the
+	// recorded healthy encoder emits for server-bound iq `to`
+	// (byte-compared in the addendum-14 dive; addendum 4's
+	// JID-pair-with-empty-user reading was refuted by that
+	// comparison). The '@'-prefixed spelling is recognized
+	// here so a caller still writing it emits the same token
+	// form; the bare spelling already matched lookupToken
+	// above. parseJid keeps rejecting the empty user, so
+	// identity paths never see a server address as a peer.
 	const serverAddress = parseServerAddress(value)
 	if (serverAddress) {
-		writer.byte(TAG.JID_PAIR)
-		writer.byte(TAG.LIST_EMPTY)
 		writeString(writer, serverAddress)
 		return
 	}

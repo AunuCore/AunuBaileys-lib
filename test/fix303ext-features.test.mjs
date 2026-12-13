@@ -147,8 +147,11 @@ test('O-1690-A: when every recorded id fails, the fetch rejects after trying all
 // ---- F1: new envelopes unwrap + classify ---------------------------------------
 
 const MEDIA_KEY = new Uint8Array(32).fill(0x42)
+// The ready verdict requires the media hash beside the key
+// and locator (fix321 media-inspect envelope rules).
+const MEDIA_HASH = new Uint8Array(32).fill(0x05)
 const stickerEnvelope = (envelopeKey) => ({
-	[envelopeKey]: { message: { stickerMessage: { mediaKey: MEDIA_KEY, directPath: '/m/sticker', url: 'https://mmg.whatsapp.net/m/sticker' } } }
+	[envelopeKey]: { message: { stickerMessage: { mediaKey: MEDIA_KEY, directPath: '/m/sticker', url: 'https://mmg.whatsapp.net/m/sticker', fileSha256: MEDIA_HASH } } }
 })
 
 test('F1: a lottie sticker envelope unwraps to a ready sticker download', () => {
@@ -172,7 +175,7 @@ test('F1: a lottie sticker carrying its media fields directly classifies as a st
 
 test('F1: a spoiler envelope unwraps and marks the inspection as spoiler', () => {
 	const inspection = inspectMediaDownload({
-		spoilerMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img' } } }
+		spoilerMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img', fileSha256: MEDIA_HASH } } }
 	})
 	assert.equal(inspection.status, 'ready')
 	assert.equal(inspection.mediaType, 'image')
@@ -182,7 +185,7 @@ test('F1: a spoiler envelope unwraps and marks the inspection as spoiler', () =>
 
 test('F1: a group-mentioned envelope unwraps to its inner media', () => {
 	const inspection = inspectMediaDownload({
-		groupMentionedMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img' } } }
+		groupMentionedMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img', fileSha256: MEDIA_HASH } } }
 	})
 	assert.equal(inspection.status, 'ready')
 	assert.equal(inspection.mediaType, 'image')

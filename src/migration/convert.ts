@@ -26,12 +26,14 @@ import path from 'node:path'
 import { classifyAddress, type IdentityMap } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
 import {
+	MAX_EPOCH_SECONDS,
 	normalizeCredentials,
 	normalizeKeyMaterial,
 	snapshotCredentials,
 	type Credentials,
 	type CredsStore,
 	type KeyMaterialInput,
+	type PairingWindowStore,
 	type RawCredentials,
 	type RawKeyPair
 } from '../kernel/session/creds.js'
@@ -608,18 +610,26 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 	// mark with the recorded clean instead of only storing it.
 	// Malformed marks are dropped with a report line, never a
 	// conversion failure — the next dirty mark re-seeds them.
+	// HB-974 addendum 32: the converter's mark checks mirror
+	// the normalization boundary's domains exactly — the
+	// epoch-seconds ceiling and the full prop-hash character
+	// classes (zero-width, bidi, lone surrogates). A mark past
+	// the ceiling or carrying a zero-width character used to
+	// pass here and then fail normalizeCredentials as a fatal
+	// migration/bad-creds, vetoing the whole account over a
+	// mark that re-seeds itself.
 	const syncTimestampRaw = raw['lastAccountSyncTimestamp']
 	if (syncTimestampRaw !== undefined) {
-		if (typeof syncTimestampRaw === 'number' && Number.isSafeInteger(syncTimestampRaw) && syncTimestampRaw >= 0) {
+		if (typeof syncTimestampRaw === 'number' && Number.isSafeInteger(syncTimestampRaw) && syncTimestampRaw >= 0 && syncTimestampRaw <= MAX_EPOCH_SECONDS) {
 			rawCreds.lastAccountSyncTimestamp = syncTimestampRaw
 		} else {
-			report.add('creds/account-sync-timestamp', 'rejected', 'legacy "lastAccountSyncTimestamp" is not a non-negative safe integer; the mark re-seeds on the next dirty stanza')
+			report.add('creds/account-sync-timestamp', 'rejected', 'legacy "lastAccountSyncTimestamp" is not an epoch-second safe integer within the year-2100 ceiling; the mark re-seeds on the next dirty stanza')
 		}
 	}
 
 	const propHashRaw = raw['lastPropHash']
 	if (propHashRaw !== undefined) {
-		if (typeof propHashRaw === 'string' && propHashRaw.trim().length > 0 && propHashRaw.length <= 256 && !/[\s\u0000-\u001f\u007f-\u009f]/.test(propHashRaw)) {
+		if (typeof propHashRaw === 'string' && propHashRaw.trim().length > 0 && propHashRaw.length <= 256 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(propHashRaw)) {
 			rawCreds.lastPropHash = propHashRaw
 		} else {
 			report.add('creds/prop-hash', 'rejected', 'legacy "lastPropHash" is not a clean bounded string; the next props reply re-seeds it')
@@ -1192,6 +1202,18 @@ const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined =>
 	}
 
 	const messageKeysRaw = chosenState['senderMessageKeys']
+	// HB-975 addendum 63: a present-but-not-array
+	// senderMessageKeys used to fall through to an empty
+	// skipped list and report moved — the skipped keys
+	// vanished with no report line, and late messages at
+	// those iterations could never decrypt after migration.
+	// A present unusable field rejects the entry, like the
+	// signing-private facet above; only an absent field maps
+	// to an empty list.
+	if (messageKeysRaw !== undefined && !Array.isArray(messageKeysRaw)) {
+		return undefined
+	}
+
 	if (Array.isArray(messageKeysRaw)) {
 		// HB-975 addendum 13: two skipped entries for one iteration
 		// are a replay hole the destination refuses — keep the
@@ -1767,6 +1789,14 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	const loadPeerIdentityIds = readTarget(() => signalStore.peerIdentityIds)
 	const loadSenderKeyStateKeys = readTarget(() => signalStore.senderKeyStateKeys)
 	const loadPreKeyHighWater = readTarget(() => signalStore.loadPreKeyHighWater)
+	// HB-975 addendum 64: the derived slots both bundled
+	// stores own — the creds store's pairing window and the
+	// signal store's retired sender-key ids / group holders —
+	// join the emptiness proof below, snapshotted and guarded
+	// like the rest of the load surface.
+	const loadPairingWindow = readTarget(() => (credsStore as CredsStore & Partial<PairingWindowStore>).loadPairingWindow)
+	const loadRetiredSenderKeyIds = readTarget(() => signalStore.loadRetiredSenderKeyIds)
+	const loadGroupSenderKeyHolders = readTarget(() => signalStore.loadGroupSenderKeyHolders)
 	const linkIdentity = readTarget(() =>
 		identityMapRaw && typeof identityMapRaw === 'object' && !Array.isArray(identityMapRaw) ? identityMapRaw.link : undefined
 	)
@@ -1790,6 +1820,9 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		(loadPeerIdentityIds !== undefined && typeof loadPeerIdentityIds !== 'function') ||
 		(loadSenderKeyStateKeys !== undefined && typeof loadSenderKeyStateKeys !== 'function') ||
 		(loadPreKeyHighWater !== undefined && typeof loadPreKeyHighWater !== 'function') ||
+		(loadPairingWindow !== undefined && typeof loadPairingWindow !== 'function') ||
+		(loadRetiredSenderKeyIds !== undefined && typeof loadRetiredSenderKeyIds !== 'function') ||
+		(loadGroupSenderKeyHolders !== undefined && typeof loadGroupSenderKeyHolders !== 'function') ||
 		(identityMapRaw !== undefined && typeof linkIdentity !== 'function')
 	) {
 		badTargets()
@@ -2340,12 +2373,27 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	}
 
 	const probeEnumeration = async (slot: string, read: () => Promise<unknown>): Promise<void> => {
-		const entries: unknown = await probeTarget(slot, read)
-		if (!Array.isArray(entries)) {
-			nonEmptyTarget(`${slot} enumeration did not answer a list`)
-		}
+		// HB-1004 addendum 196: the enumeration's length is a
+		// host-answer dereference like the answer itself — a
+		// Proxy array whose length getter throws used to escape
+		// applyMigration as a raw host Error with no migration
+		// code. The length is read inside probeTarget, so an
+		// unreadable enumeration refuses as "could not be read
+		// to prove it empty", never as a raw throw.
+		const length = await probeTarget(slot, async (): Promise<number> => {
+			const entries: unknown = await read()
+			if (!Array.isArray(entries)) {
+				nonEmptyTarget(`${slot} enumeration did not answer a list`)
+			}
 
-		if ((entries as unknown[]).length > 0) {
+			const count: unknown = (entries as unknown[]).length
+			if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+				nonEmptyTarget(`${slot} enumeration did not answer a list`)
+			}
+
+			return count as number
+		})
+		if (length > 0) {
 			nonEmptyTarget(slot)
 		}
 	}
@@ -2372,6 +2420,86 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 
 	if (loadPreKeyHighWater !== undefined && (await probeTarget('pre-key high-water mark', () => loadPreKeyHighWater.call(signalStore))) !== undefined) {
 		nonEmptyTarget('pre-key high-water mark')
+	}
+
+	// HB-975 addendum 64: the derived slots are part of the
+	// emptiness proof. A partially cleared target (main
+	// records deleted, derived slots left behind) used to
+	// pass: the previous account's pairing window charged
+	// its spent attempts to the migrated identity, its
+	// retired sender-key ids could refuse a legitimate
+	// distribution reusing an id, and its group-holder
+	// baselines skewed departure detection — all under the
+	// new identity. Residue in any of them refuses before
+	// the first write, like every slot above.
+	if (loadPairingWindow !== undefined) {
+		const windowResidue = await probeTarget('pairing window', async (): Promise<boolean> => {
+			const window: unknown = await loadPairingWindow.call(credsStore)
+			if (window === undefined) {
+				return false
+			}
+
+			// The cleared state (no attempts, no window start)
+			// carries no budget to inherit; anything else —
+			// including a shape this proof cannot read — is
+			// residue.
+			if (!window || typeof window !== 'object' || Array.isArray(window)) {
+				return true
+			}
+
+			const attempts: unknown = (window as Record<string, unknown>)['attempts']
+			const windowStartedAt: unknown = (window as Record<string, unknown>)['windowStartedAt']
+			return !(attempts === 0 && windowStartedAt === 0)
+		})
+		if (windowResidue) {
+			nonEmptyTarget('pairing window')
+		}
+	}
+
+	const migratedStateKeys = [...new Set(senderKeys.map((senderKey) => senderKey.stateKey))]
+	if (loadRetiredSenderKeyIds !== undefined) {
+		for (const stateKey of migratedStateKeys) {
+			const retiredResidue = await probeTarget('retired sender-key ids', async (): Promise<boolean> => {
+				const ids: unknown = await loadRetiredSenderKeyIds.call(signalStore, stateKey)
+				if (ids === undefined) {
+					return false
+				}
+
+				if (!Array.isArray(ids)) {
+					return true
+				}
+
+				const count: unknown = (ids as unknown[]).length
+				return typeof count !== 'number' || count > 0
+			})
+			if (retiredResidue) {
+				nonEmptyTarget('retired sender-key ids')
+			}
+		}
+	}
+
+	if (loadGroupSenderKeyHolders !== undefined) {
+		// The holders slot is keyed by group; the migrated
+		// state keys name their groups (`own:<group>` /
+		// `peer:<group>:<sender>`). A state key in neither
+		// form names no group this proof can probe.
+		const migratedGroups = new Set<string>()
+		for (const stateKey of migratedStateKeys) {
+			if (stateKey.startsWith('own:') && stateKey.length > 'own:'.length) {
+				migratedGroups.add(stateKey.slice('own:'.length))
+			} else if (stateKey.startsWith('peer:')) {
+				const separator = stateKey.lastIndexOf(':')
+				if (separator > 'peer:'.length) {
+					migratedGroups.add(stateKey.slice('peer:'.length, separator))
+				}
+			}
+		}
+
+		for (const groupId of migratedGroups) {
+			if ((await probeTarget('group sender-key holders', () => loadGroupSenderKeyHolders.call(signalStore, groupId))) !== undefined) {
+				nonEmptyTarget('group sender-key holders')
+			}
+		}
 	}
 
 	await saveCreds.call(credsStore, creds)

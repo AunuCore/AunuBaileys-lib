@@ -21,7 +21,6 @@ import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/in
 import { decodeNode, encodeNode } from '../dist/esm/kernel/codec/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
 // HB-625 addendum 19 / HB-795 addendum 30: normalize proves
 // pair consistency and identity != noise.
 const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
@@ -74,11 +73,14 @@ test('credentials normalize through the single boundary and snapshot-isolate', a
 })
 
 test('credentials reject an out-of-range registration id', () => {
+	// HB-795 add. 43 (3.0.22): genuine distinct pairs, so the
+	// registrationId range — not pair consistency or cross-role
+	// reuse — is the refusal cause.
 	assert.throws(
 		() =>
 			normalizeCredentials({
-				identityKey: { public: KEY32, private: KEY32 },
-				noiseKey: { public: KEY32, private: KEY32 },
+				identityKey: { public: ID_PUB, private: ID_PRIV },
+				noiseKey: { public: NOISE_PUB, private: NOISE_PRIV },
 				registrationId: 99_999
 			}),
 		(err) => err.name === 'SessionError' && err.code === 'session/bad-credentials'

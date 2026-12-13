@@ -16,7 +16,9 @@ import {
 	assertSerializedSessionConsistent,
 	assertSignedPreKeySignatureConsistent,
 	intrinsicByteLength,
+	isLowOrderCurvePoint,
 	type SenderKeyState,
+	type SessionPruneTombstone,
 	type SignalStore,
 	type StoredIdentityKeyPair
 } from './signal-store.js'
@@ -33,6 +35,8 @@ const MAX_SENDER_KEY_STATES = 1_000
 // not be storable here in the first place.
 const MAX_SKIPPED_MESSAGE_KEYS = 200
 const MAX_RETIRED_SENDER_KEY_IDS = 64
+// HB-627 addendum 9: prune tombstones retained per session address.
+const MAX_PRUNE_TOMBSTONES_PER_ADDRESS = 64
 // HB-1044 addendum 1: per-group holder snapshot cap, mirroring
 // the messaging layer's distribution-record member bound — a
 // snapshot past it is a record the provider would refuse.
@@ -192,7 +196,10 @@ const reqId = (value: unknown, what: string, min = 0, max = Number.MAX_SAFE_INTE
 	return value
 }
 
-const reqRegistrationId = (value: unknown): number => reqId(value, 'a registration id', 0, 0x3fff)
+// HB-609 addendum 76: the save domain is [1, 0x3fff] — 0 names no
+// installation. Loads still answer a legacy stored 0 so the
+// provider bootstrap can heal it by re-mint.
+const reqRegistrationId = (value: unknown): number => reqId(value, 'a registration id', 1, 0x3fff)
 
 /**
  * HB-625 addendum 10: a 33-byte public key without the 0x05 type
@@ -220,6 +227,11 @@ const reqPublicKey = (value: unknown, what: string): Uint8Array => {
 
 	if (allZero) {
 		throw new SignalError('invalid-record', `${what} must not be the all-zero curve point`, { what })
+	}
+
+	// HB-609 addendum 75: neither is any other small-order point.
+	if (isLowOrderCurvePoint(bytes.subarray(1, 33))) {
+		throw new SignalError('invalid-record', `${what} must not be a small-order curve point`, { what })
 	}
 
 	return bytes
@@ -279,6 +291,7 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	const signingPublicKey: unknown = hostRead(() => state.signingPublicKey)
 	const signingPrivateKey: unknown = hostRead(() => state.signingPrivateKey)
 	const distributionMessage: unknown = hostRead(() => state.distributionMessage)
+	const skippedEvictedThrough: unknown = hostRead(() => state.skippedEvictedThrough)
 	const skippedRaw: unknown = hostRead(() => state.skippedMessageKeys)
 	if (!Array.isArray(skippedRaw)) {
 		throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
@@ -346,6 +359,10 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 			})
 		})()
 	}
+	if (skippedEvictedThrough !== undefined) {
+		out.skippedEvictedThrough = reqId(skippedEvictedThrough, 'sender-key skipped eviction watermark', 0, 0x7fffffff)
+	}
+
 	if (signingPrivateKey !== undefined) {
 		out.signingPrivateKey = copy(reqBytes(signingPrivateKey, 'sender-key signing private key', 32))
 	}
@@ -463,6 +480,7 @@ export class InMemorySignalStore implements SignalStore {
 	private readonly senderKeyStates = new Map<string, SenderKeyState>()
 	private readonly retiredSenderKeyIds = new Map<string, number[]>()
 	private readonly groupSenderKeyHolders = new Map<string, GroupSenderKeyHolders>()
+	private readonly sessionPruneTombstones = new Map<string, SessionPruneTombstone[]>()
 	// HB-625 addendum 21: fingerprint of the identity each signed
 	// pre-key verified against at save, mirroring the adapter's
 	// stamp. A load under a different identity returns the
@@ -939,8 +957,18 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined> {
-		const ids = this.retiredSenderKeyIds.get(reqEntryKey(stateKey, 'a retired sender-key state key'))
-		return ids ? [...ids] : undefined
+		const validStateKey = reqEntryKey(stateKey, 'a retired sender-key state key')
+		const ids = this.retiredSenderKeyIds.get(validStateKey)
+		if (!ids) return undefined
+		// HB-1046 addendum 4: retired ids are written only on
+		// rotation and read on every hydration, so
+		// insertion-order eviction dropped the most active
+		// slots first — and a forgotten retirement re-accepts a
+		// stale distribution as a rotation. Refresh recency on
+		// every hit, exactly like loadPeerIdentity.
+		this.retiredSenderKeyIds.delete(validStateKey)
+		this.retiredSenderKeyIds.set(validStateKey, ids)
+		return [...ids]
 	}
 
 	async saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void> {
@@ -1096,6 +1124,81 @@ export class InMemorySignalStore implements SignalStore {
 			validGroupId,
 			copied,
 			setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied)
+		)
+	}
+
+	async loadSessionPruneTombstones(address: string): Promise<SessionPruneTombstone[] | undefined> {
+		const validAddress = reqEntryKey(address, 'a session prune tombstone address')
+		const tombstones = this.sessionPruneTombstones.get(validAddress)
+		if (!tombstones) return undefined
+		// Read on every decrypt pre-check, written only when the
+		// prune evicts: refresh recency on a hit so the active
+		// session's mirror survives the address cap.
+		this.sessionPruneTombstones.delete(validAddress)
+		this.sessionPruneTombstones.set(validAddress, tombstones)
+		return tombstones.map((tombstone) => ({ ...tombstone }))
+	}
+
+	async saveSessionPruneTombstones(address: string, tombstones: SessionPruneTombstone[]): Promise<void> {
+		const validAddress = reqEntryKey(address, 'a session prune tombstone address')
+		if (!Array.isArray(tombstones)) {
+			throw new SignalError('invalid-record', 'session prune tombstones must be an array')
+		}
+
+		const copied: SessionPruneTombstone[] = []
+		const seen = new Set<string>()
+		let examined = 0
+		try {
+			for (const entry of tombstones as unknown[]) {
+				examined += 1
+				if (examined > MAX_PRUNE_TOMBSTONES_PER_ADDRESS * 64) {
+					throw new SignalError(
+						'invalid-record',
+						`session prune tombstones hold at most ${MAX_PRUNE_TOMBSTONES_PER_ADDRESS} entries`
+					)
+				}
+
+				if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+					throw new SignalError('invalid-record', 'a session prune tombstone must be an object')
+				}
+
+				const chainId: unknown = hostRead(() => (entry as { chainId?: unknown }).chainId)
+				const evictedThrough: unknown = hostRead(() => (entry as { evictedThrough?: unknown }).evictedThrough)
+				const wholeChain: unknown = hostRead(() => (entry as { wholeChain?: unknown }).wholeChain)
+				if (
+					typeof chainId !== 'string' ||
+					chainId.length === 0 ||
+					chainId.length > 256 ||
+					ENTRY_KEY_FORBIDDEN.test(chainId) ||
+					typeof wholeChain !== 'boolean'
+				) {
+					throw new SignalError('invalid-record', 'a session prune tombstone is malformed')
+				}
+
+				const validCounter = reqId(evictedThrough, 'session prune tombstone counter', 0, 0xffffffff)
+				if (seen.has(chainId)) {
+					continue
+				}
+
+				if (copied.length >= MAX_PRUNE_TOMBSTONES_PER_ADDRESS) {
+					throw new SignalError(
+						'invalid-record',
+						`session prune tombstones hold at most ${MAX_PRUNE_TOMBSTONES_PER_ADDRESS} entries`
+					)
+				}
+
+				seen.add(chainId)
+				copied.push({ chainId, evictedThrough: validCounter, wholeChain })
+			}
+		} catch (err) {
+			if (err instanceof SignalError) throw err
+			throw new SignalError('invalid-record', 'session prune tombstones could not be read')
+		}
+		this.noteEvictions(
+			'session',
+			validAddress,
+			copied,
+			setBounded(this.sessionPruneTombstones, MAX_SESSIONS, validAddress, copied)
 		)
 	}
 }

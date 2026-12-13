@@ -15,6 +15,8 @@ export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | '
  * is introduced.
  */
 export declare const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>>;
+/** The host a directPath-only locator is fetched from when no connection host is known; exported so the message parser derives the same url the downloader would fetch. */
+export declare const DEFAULT_MEDIA_HOST = "mmg.whatsapp.net";
 export declare const isAllowedMediaHost: (hostname: string) => boolean;
 /** HB-982 addendum 42: longest media locator (directPath/url) accepted — a 1.000.000-char locator passed the shape guards and rode into fetches and protos whole. Exported so the descriptor guards and the encoder's caller-allowed branch bind to the same cap instead of a copy that can drift. */
 export declare const MAX_MEDIA_LOCATOR_LENGTH = 8192;
@@ -69,6 +71,8 @@ export interface MediaServiceOptions {
     now?: () => number;
     /** Max downloaded media bytes; defaults to 256 MiB. The server-advertised per-host limit applies when smaller. */
     maxDownloadBytes?: number;
+    /** Max uploaded media bytes; defaults to 256 MiB. The server-advertised per-host limit applies when smaller. */
+    maxUploadBytes?: number;
     /** Bound on each media HTTP fetch in ms; defaults to 120000. A fetch that exceeds it fails with 'service/media-timeout'. */
     timeoutMs?: number;
     /** Extra upload hosts tried before the server-provided ones. Invalid entries are ignored. */
@@ -115,6 +119,7 @@ export declare class MediaService implements DomainService {
     private readonly fetchFn;
     private readonly now;
     private readonly maxDownloadBytes;
+    private readonly maxUploadBytes;
     private readonly timeoutMs;
     private readonly customUploadHosts;
     private cachedConn;

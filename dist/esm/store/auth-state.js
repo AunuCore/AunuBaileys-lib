@@ -20,7 +20,7 @@ import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../ke
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { isFarFuturePairingWindowStart, MAX_PAIRING_ATTEMPTS, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
-import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength } from '../signal/signal-store.js';
+import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength, isLowOrderCurvePoint } from '../signal/signal-store.js';
 // ---- errors, guards ---------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`auth-state/${code}`, message, context);
@@ -80,7 +80,10 @@ const decodeB64 = (value, what) => {
 // and only fail — or silently reopen a replay hole — downstream.
 const decodeB64Exact = (value, what, exactLength, publicKey = false) => {
     const bytes = decodeB64(value, what);
-    if (bytes.length !== exactLength || (publicKey && bytes[0] !== 0x05) || (publicKey && isZeroPoint(bytes))) {
+    if (bytes.length !== exactLength ||
+        (publicKey && bytes[0] !== 0x05) ||
+        (publicKey && isZeroPoint(bytes)) ||
+        (publicKey && isLowOrderCurvePoint(bytes.subarray(1)))) {
         fail('corrupt-record', `${what} must be exactly ${exactLength} bytes${publicKey ? ' with the 0x05 public-key prefix and a non-zero curve point' : ''} in the stored record`, { what });
     }
     return bytes;
@@ -413,6 +416,12 @@ const credentialsToRawView = (creds) => {
     // stores (the dirty mark looked perpetually first-seen).
     const lastAccountSyncTimestamp = credHostRead(() => creds.lastAccountSyncTimestamp);
     const lastPropHash = credHostRead(() => creds.lastPropHash);
+    // HB-1035 addendum 14: the app-state records travel with the
+    // creds — dropping them here would lose every shared key
+    // and collection version on the first adapter save.
+    const appStateSyncKeys = credHostRead(() => creds.appStateSyncKeys);
+    const appStateCollections = credHostRead(() => creds.appStateCollections);
+    const companionEncStatic = credHostRead(() => creds.companionEncStatic);
     // HB-975 addendum 52: a present non-record ephemeral
     // (a property-carrying array above all) is refused
     // before its fields are read — rebuilding a plain
@@ -445,7 +454,10 @@ const credentialsToRawView = (creds) => {
         ...(pairingCodeRef !== undefined ? { pairingCodeRef } : {}),
         ...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
         ...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-        ...(lastPropHash !== undefined ? { lastPropHash } : {})
+        ...(lastPropHash !== undefined ? { lastPropHash } : {}),
+        ...(appStateSyncKeys !== undefined ? { appStateSyncKeys } : {}),
+        ...(appStateCollections !== undefined ? { appStateCollections } : {}),
+        ...(companionEncStatic !== undefined ? { companionEncStatic } : {})
     };
 };
 const encodeCredentials = (creds) => {
@@ -489,6 +501,18 @@ const encodeCredentials = (creds) => {
     }
     if (normalized.lastPropHash !== undefined) {
         record['lastPropHash'] = normalized.lastPropHash;
+    }
+    // HB-1035 addendum 14: write the app-state records — they
+    // are canonical-base64 JSON shapes already, so the record
+    // carries them verbatim.
+    if (normalized.appStateSyncKeys !== undefined) {
+        record['appStateSyncKeys'] = normalized.appStateSyncKeys;
+    }
+    if (normalized.appStateCollections !== undefined) {
+        record['appStateCollections'] = normalized.appStateCollections;
+    }
+    if (normalized.companionEncStatic !== undefined) {
+        record['companionEncStatic'] = normalized.companionEncStatic;
     }
     return JSON.stringify(record);
 };
@@ -538,6 +562,17 @@ const decodeCredentials = (text) => {
     }
     if (record['lastPropHash'] !== undefined) {
         raw.lastPropHash = record['lastPropHash'];
+    }
+    // HB-1035 addendum 14: read the app-state records back —
+    // normalizeCredentials validates every field at the boundary.
+    if (record['appStateSyncKeys'] !== undefined) {
+        raw.appStateSyncKeys = record['appStateSyncKeys'];
+    }
+    if (record['appStateCollections'] !== undefined) {
+        raw.appStateCollections = record['appStateCollections'];
+    }
+    if (record['companionEncStatic'] !== undefined) {
+        raw.companionEncStatic = record['companionEncStatic'];
     }
     // Decode goes through the same normalization boundary as load: bad
     // lengths or a bad registrationId surface as structured errors.
@@ -632,6 +667,10 @@ const reqKeyBytes = (value, what, exactLength, publicKey = false, maxLength) => 
     // the provider on every load too — refuse it at save.
     if (publicKey && isZeroPoint(value)) {
         fail('invalid-record', `${what} must not be the all-zero curve point`, { what });
+    }
+    // HB-609 addendum 75: neither is any other small-order point.
+    if (publicKey && isLowOrderCurvePoint(value.subarray(1, 33))) {
+        fail('invalid-record', `${what} must not be a small-order curve point`, { what });
     }
     // HB-625 addendum 14: the one variable-length byte field (the
     // distribution snapshot) carries the in-memory store's 4096
@@ -734,6 +773,7 @@ const encodeSenderKeyState = (state) => {
     let signingPublicKey;
     let signingPrivateKey;
     let distributionMessage;
+    let skippedEvictedThrough;
     try {
         skippedMessageKeys = state.skippedMessageKeys;
         keyId = state.keyId;
@@ -742,6 +782,7 @@ const encodeSenderKeyState = (state) => {
         signingPublicKey = state.signingPublicKey;
         signingPrivateKey = state.signingPrivateKey;
         distributionMessage = state.distributionMessage;
+        skippedEvictedThrough = state.skippedEvictedThrough;
     }
     catch {
         fail('invalid-record', 'a sender-key state could not be read');
@@ -829,6 +870,12 @@ const encodeSenderKeyState = (state) => {
             });
         })()
     };
+    const validSkippedEvictedThrough = skippedEvictedThrough === undefined
+        ? undefined
+        : reqId(skippedEvictedThrough, 'sender-key skipped eviction watermark', 0, 0x7fffffff);
+    if (validSkippedEvictedThrough !== undefined) {
+        out['skippedEvictedThrough'] = validSkippedEvictedThrough;
+    }
     if (validSigningPrivateKey !== undefined) {
         out['signingPrivateKey'] = encodeB64(validSigningPrivateKey);
     }
@@ -845,6 +892,7 @@ const encodeSenderKeyState = (state) => {
         signingPublicKey: validSigningPublicKey,
         ...(validSigningPrivateKey !== undefined ? { signingPrivateKey: validSigningPrivateKey } : {}),
         skippedMessageKeys: skippedValidated,
+        ...(validSkippedEvictedThrough !== undefined ? { skippedEvictedThrough: validSkippedEvictedThrough } : {}),
         ...(validDistributionMessage !== undefined ? { distributionMessage: validDistributionMessage } : {})
     }, (reason) => fail('invalid-record', `a sender-key state is inconsistent: ${reason}`));
     return JSON.stringify(out);
@@ -877,6 +925,9 @@ const decodeSenderKeyState = (text) => {
             return { iteration: entryIteration, messageKey: decodeB64Exact(rec['messageKey'], 'skipped.messageKey', 32) };
         })
     };
+    if (record['skippedEvictedThrough'] !== undefined) {
+        state.skippedEvictedThrough = reqStoredId(record['skippedEvictedThrough'], 'sender-key skipped eviction watermark', 0, 0x7fffffff);
+    }
     if (record['signingPrivateKey'] !== undefined) {
         state.signingPrivateKey = decodeB64Exact(record['signingPrivateKey'], 'sender-key.signingPrivateKey', 32);
     }
@@ -1213,12 +1264,17 @@ const buildAuthState = (store, options, ownsStore) => {
      * while per-id loads kept working. Enumerations judge each
      * suffix on its own — canonical ids, entry-id guards — so
      * an over-cap own key is skipped, never a veto over the
-     * valid keys beside it. A control-bearing own key keeps
-     * the addendum 3 verdict instead: it is a corrupt record,
-     * refused loudly rather than skipped silently, because no
-     * suffix guard downstream can name it safely. A malformed
-     * backend list itself (non-string entries, or one past the
-     * enumeration walk cap) fails snapshotBackendKeys.
+     * valid keys beside it. A malformed backend list itself
+     * (non-string entries, or one past the enumeration walk
+     * cap) fails snapshotBackendKeys.
+     * HB-1015 addendum 22: a control-bearing own key is skipped
+     * the same way. Addendum 21 kept the loud corrupt-record
+     * verdict for it on the premise that no suffix guard could
+     * name it safely — but every enumeration caller guards its
+     * suffix per entry (reqAdapterEntryId in try/catch,
+     * canonicalPreKeyIdSuffix), so the veto only wedged the
+     * reseed sweeps over one foreign-written key. The loud
+     * verdict stays on the per-id load paths.
      */
     const listInnerForEnumeration = async (innerPrefix) => {
         // One snapshot, judged once (see listInnerForTrim): the
@@ -1229,9 +1285,7 @@ const buildAuthState = (store, options, ownsStore) => {
         // propagate; the per-key verdicts below are unchanged.
         assertOpen();
         const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
-        const own = full.filter((entry) => entry.startsWith(key(innerPrefix)));
-        assertBackendKeyCaps(own.filter((entry) => KEY_FORBIDDEN_CHARS.test(entry)), 'a backend key list');
-        return own.filter((entry) => entry.length <= MAX_KEY_LENGTH);
+        return full.filter((entry) => entry.startsWith(key(innerPrefix)) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry));
     };
     // Collection caps for the signal collections (HB-613), identical
     // to the in-memory store's budgets in src/signal/memory-store.ts:
@@ -1273,6 +1327,10 @@ const buildAuthState = (store, options, ownsStore) => {
     // per-group holder list stays bounded by the provider's
     // 1,024-member snapshot cap.
     const MAX_ADAPTER_GROUP_HOLDER_STATES = 1_000;
+    // HB-627 addendum 9: the prune-tombstone collection mirrors
+    // the session budget (one slot per session address).
+    const MAX_ADAPTER_TOMBSTONE_STATES = 2_000;
+    const MAX_PRUNE_TOMBSTONES_PER_ADDRESS = 64;
     // Write-order tracking for eviction (HB-725 addendum 1): a
     // per-collection map from full key to the sequence number of this
     // instance's most recent write of that key. Instance state only —
@@ -1779,12 +1837,20 @@ const buildAuthState = (store, options, ownsStore) => {
             return value;
         },
         async saveRegistrationId(registrationId) {
-            const encoded = String(reqId(registrationId, 'registration id', 0, 0x3fff));
+            // HB-609 addendum 76: the save domain is [1, 0x3fff];
+            // the load above still answers a legacy stored 0 so
+            // the provider bootstrap can heal it by re-mint.
+            const encoded = String(reqId(registrationId, 'registration id', 1, 0x3fff));
             await serializeCollection('registration-id', async () => {
                 await set('registration-id', encoded);
             });
         },
         async loadPreKey(keyId) {
+            // HB-1015 addendum 23: the disposed verdict binds
+            // the sentinel too — after dispose this answered
+            // undefined exactly like a live store, hiding the
+            // teardown on the engine's most frequent path.
+            assertOpen();
             // HB-1015 addendum 19: id 0 is the read-side
             // sentinel for "no one-time pre-key" — the engine
             // asks for it expecting undefined, so an SPK-only
@@ -1833,6 +1899,9 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async removePreKey(keyId) {
+            // HB-1015 addendum 23: disposed binds the sentinel
+            // (see loadPreKey).
+            assertOpen();
             // HB-1015 addendum 19: removing the 0 sentinel is
             // a no-op — no record lives under it.
             if (keyId === 0)
@@ -2291,6 +2360,18 @@ const buildAuthState = (store, options, ownsStore) => {
                 seenLoaded.add(id);
                 loadedIds.push(id);
             }
+            // HB-1046 addendum 4: refresh the slot's write-order
+            // recency on every load hit, mirroring
+            // loadPeerIdentity. Retired ids are written only on
+            // rotation and read on every hydration, so
+            // write-order-only eviction dropped the most active
+            // slots first — and a forgotten retirement
+            // re-accepts a stale distribution as a rotation
+            // after a restart.
+            const fullKey = key(`retired-sender-key-ids:${validStateKey}`);
+            writeSequence += 1;
+            writeOrderFor('retired-sender-key-ids:').set(fullKey, writeSequence);
+            baselineByCollection.get('retired-sender-key-ids:')?.delete(fullKey);
             return loadedIds;
         },
         async saveRetiredSenderKeyIds(stateKey, keyIds) {
@@ -2481,6 +2562,121 @@ const buildAuthState = (store, options, ownsStore) => {
                 await set(`group-sender-key-holders:${groupId}`, encoded);
                 await enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin);
             });
+        },
+        // HB-627 addendum 9 (adapter facet): the durable slot for
+        // 1:1 session prune tombstones — without it the provider's
+        // pruned-message classification on this backend was
+        // in-memory only and a restart forgot every eviction.
+        async loadSessionPruneTombstones(address) {
+            const validAddress = reqAdapterEntryId(address, 'a session prune tombstone address', 'session-prune-tombstones:');
+            const text = await get(`session-prune-tombstones:${validAddress}`);
+            if (text === undefined) {
+                return undefined;
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(text);
+            }
+            catch {
+                fail('corrupt-record', 'a stored session prune tombstone list is not valid JSON');
+            }
+            if (!Array.isArray(parsed)) {
+                fail('corrupt-record', 'a stored session prune tombstone list must be a JSON array');
+            }
+            const loaded = [];
+            const seenLoaded = new Set();
+            let examinedLoaded = 0;
+            for (const rawEntry of parsed) {
+                examinedLoaded += 1;
+                if (examinedLoaded > MAX_PRUNE_TOMBSTONES_PER_ADDRESS * 64) {
+                    fail('corrupt-record', 'a stored session prune tombstone list examines more entries than the examined budget');
+                }
+                if (!isRecord(rawEntry)) {
+                    fail('corrupt-record', 'a stored session prune tombstone is malformed');
+                }
+                const entry = rawEntry;
+                const chainId = reqStoredString(entry['chainId'], 'session prune tombstone chain id');
+                if (chainId.length > 256 || KEY_FORBIDDEN_CHARS.test(chainId) || typeof entry['wholeChain'] !== 'boolean') {
+                    fail('corrupt-record', 'a stored session prune tombstone is malformed');
+                }
+                const evictedThrough = reqStoredId(entry['evictedThrough'], 'session prune tombstone counter', 0, 0xffffffff);
+                if (seenLoaded.has(chainId)) {
+                    continue;
+                }
+                if (loaded.length >= MAX_PRUNE_TOMBSTONES_PER_ADDRESS) {
+                    fail('corrupt-record', `a stored session prune tombstone list holds more than ${MAX_PRUNE_TOMBSTONES_PER_ADDRESS} entries`);
+                }
+                seenLoaded.add(chainId);
+                loaded.push({ chainId, evictedThrough, wholeChain: entry['wholeChain'] });
+            }
+            // Read on every decrypt pre-check, written only on
+            // eviction: refresh recency on a hit (HB-1046).
+            const fullKey = key(`session-prune-tombstones:${validAddress}`);
+            writeSequence += 1;
+            writeOrderFor('session-prune-tombstones:').set(fullKey, writeSequence);
+            baselineByCollection.get('session-prune-tombstones:')?.delete(fullKey);
+            return loaded;
+        },
+        async saveSessionPruneTombstones(address, tombstones) {
+            if (typeof address !== 'string' || address.length > entryCapFor('session-prune-tombstones:') || address.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(address)) {
+                fail('invalid-id', `a session prune tombstone address must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('session-prune-tombstones:')}-character entry cap for this namespace`);
+            }
+            if (!Array.isArray(tombstones)) {
+                fail('invalid-record', 'session prune tombstones must be an array');
+            }
+            const entries = [];
+            const seenIds = new Set();
+            let examinedIds = 0;
+            try {
+                for (const rawEntry of tombstones) {
+                    examinedIds += 1;
+                    if (examinedIds > MAX_PRUNE_TOMBSTONES_PER_ADDRESS * 64) {
+                        fail('invalid-record', `session prune tombstones hold at most ${MAX_PRUNE_TOMBSTONES_PER_ADDRESS} entries`);
+                    }
+                    if (!isRecord(rawEntry)) {
+                        fail('invalid-record', 'a session prune tombstone must be an object');
+                    }
+                    const entry = rawEntry;
+                    let chainId;
+                    let evictedThrough;
+                    let wholeChain;
+                    try {
+                        chainId = entry['chainId'];
+                        evictedThrough = entry['evictedThrough'];
+                        wholeChain = entry['wholeChain'];
+                    }
+                    catch {
+                        fail('invalid-record', 'a session prune tombstone could not be read (an accessor threw)');
+                    }
+                    if (typeof chainId !== 'string' ||
+                        chainId.length === 0 ||
+                        chainId.length > 256 ||
+                        KEY_FORBIDDEN_CHARS.test(chainId) ||
+                        typeof wholeChain !== 'boolean') {
+                        fail('invalid-record', 'a session prune tombstone is malformed');
+                    }
+                    const validCounter = reqId(evictedThrough, 'session prune tombstone counter', 0, 0xffffffff);
+                    if (seenIds.has(chainId)) {
+                        continue;
+                    }
+                    if (entries.length >= MAX_PRUNE_TOMBSTONES_PER_ADDRESS) {
+                        fail('invalid-record', `session prune tombstones hold at most ${MAX_PRUNE_TOMBSTONES_PER_ADDRESS} entries`);
+                    }
+                    seenIds.add(chainId);
+                    entries.push({ chainId: chainId, evictedThrough: validCounter, wholeChain: wholeChain });
+                }
+            }
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                fail('invalid-record', 'session prune tombstones could not be read (an accessor threw)');
+            }
+            const encoded = JSON.stringify(entries);
+            await serializeCollection('session-prune-tombstones:', async (rescueOrigin) => {
+                await set(`session-prune-tombstones:${address}`, encoded);
+                await enforceCap('session-prune-tombstones:', MAX_ADAPTER_TOMBSTONE_STATES, false, 'session', key(`session-prune-tombstones:${address}`), encoded, rescueOrigin);
+            });
         }
     };
     return {
@@ -2523,11 +2719,6 @@ const buildAuthState = (store, options, ownsStore) => {
                 // only at the head, so the delete loop ran to
                 // completion on a closed auth state.
                 assertOpen();
-                const listed = await storeMethods.list(prefix);
-                assertOpen();
-                if (!Array.isArray(listed)) {
-                    fail('corrupt-record', 'a backend key list must be an array of key strings');
-                }
                 // HB-1015 addendum 3: per-key isolation. One foreign
                 // entry in this namespace (over the key cap, NUL-bearing,
                 // non-string) used to throw out of the first delete and
@@ -2544,6 +2735,33 @@ const buildAuthState = (store, options, ownsStore) => {
                     if (firstFailure === undefined)
                         firstFailure = err;
                 };
+                // HB-1014 addendum 6: the bare slots go first,
+                // before the enumeration sweep. The sweep stops
+                // at the enumeration cap, and a namespace flooded
+                // with foreign keys enumerated ahead of creds
+                // left the credentials themselves — the one
+                // record a logout exists to delete — surviving
+                // the clear purely by list position. Deleting
+                // the five bare slots up front (creds, identity,
+                // registration id, pre-key high-water, pairing
+                // window) means the cap can only ever strand
+                // collection records, never the credentials.
+                for (const bareSlot of ['creds', 'identity', 'registration-id', 'pre-key-high-water', 'pairing-window']) {
+                    assertOpen();
+                    const bareKey = `${prefix}${bareSlot}`;
+                    seen.add(bareKey);
+                    try {
+                        await storeMethods.delete(bareKey);
+                    }
+                    catch (err) {
+                        noteFailure(err);
+                    }
+                }
+                const listed = await storeMethods.list(prefix);
+                assertOpen();
+                if (!Array.isArray(listed)) {
+                    fail('corrupt-record', 'a backend key list must be an array of key strings');
+                }
                 let enumerated = 0;
                 // HB-1004 addendum 146: a throwing element getter
                 // mid-sweep is collected as a failure and reported
@@ -2832,10 +3050,21 @@ export class SingleFileKeyValueStore {
             // the other instance's records. Re-stat before trusting
             // the cache; a changed stamp (or a file that appeared /
             // vanished) invalidates it and the file is re-read.
-            if (this.stampKnown) {
-                const now = await this.statStamp();
-                const changed = now !== undefined &&
-                    ((now === null) !== (this.fileStamp === null) || (now !== null && this.fileStamp !== null && !sameStamp(now, this.fileStamp)));
+            // HB-755 addendum 6: the re-stat runs even when the
+            // stamp is unknown. One transient stat failure used
+            // to blind the instance permanently — stampKnown
+            // stayed false, the cache was trusted without a stat
+            // forever, and the next write renamed the stale
+            // snapshot over a sibling's records. An unknown stamp
+            // with a recovered stat cannot prove the cache
+            // current, so it invalidates and re-reads (which
+            // re-establishes the stamp); only a stat that still
+            // fails keeps the historical trust-the-cache fallback.
+            const now = await this.statStamp();
+            if (now !== undefined) {
+                const changed = !this.stampKnown ||
+                    (now === null) !== (this.fileStamp === null) ||
+                    (now !== null && this.fileStamp !== null && !sameStamp(now, this.fileStamp));
                 if (changed) {
                     this.cache = undefined;
                     this.loading = undefined;
@@ -3330,16 +3559,23 @@ export class SingleFileKeyValueStore {
                     await handle.close();
                 }
                 tempWritten = true;
-                if (loadedStamp !== undefined) {
-                    const now = await this.statStamp();
-                    const changed = now !== undefined &&
-                        ((now === null) !== (loadedStamp === null) || (now !== null && loadedStamp !== null && !sameStamp(now, loadedStamp)));
-                    if (changed) {
-                        if (Date.now() - writeStartedAt >= this.fileLockTimeoutMs) {
-                            fail('load-timeout', `timed out after ${this.fileLockTimeoutMs}ms writing the auth-state file at ${this.path}: other writers kept replacing it during every write`, { path: this.path, timeoutMs: this.fileLockTimeoutMs });
-                        }
-                        continue;
+                // HB-755 addendum 6: an unknown loaded stamp no
+                // longer skips the pre-rename check outright. If
+                // stat has recovered by rename time, the snapshot
+                // cannot be proven current, so the write reloads
+                // and re-applies instead of renaming stale bytes
+                // over a sibling's records; only a stat that
+                // still fails keeps the historical fallback.
+                const stampNow = await this.statStamp();
+                const changed = stampNow !== undefined &&
+                    (loadedStamp === undefined ||
+                        (stampNow === null) !== (loadedStamp === null) ||
+                        (stampNow !== null && loadedStamp !== null && !sameStamp(stampNow, loadedStamp)));
+                if (changed) {
+                    if (Date.now() - writeStartedAt >= this.fileLockTimeoutMs) {
+                        fail('load-timeout', `timed out after ${this.fileLockTimeoutMs}ms writing the auth-state file at ${this.path}: other writers kept replacing it during every write`, { path: this.path, timeoutMs: this.fileLockTimeoutMs });
                     }
+                    continue;
                 }
                 await rename(tempPath, this.path);
                 break;

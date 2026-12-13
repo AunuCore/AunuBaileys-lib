@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { generateX25519KeyPair } from '../dist/esm/kernel/session/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import {
 	makeAuthStateFromStore,
@@ -162,7 +163,11 @@ test('HB-1018 add. 26: control/whitespace keys refused at backend, backend-retur
 		list: async () => ['default:session:6281\u0001x']
 	}
 	const adapter = makeAuthStateFromStore(foreign)
-	await assert.rejects(adapter.signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
+	// HB-1015 add. 22 (3.0.22) supersedes the enumeration facet:
+	// one control-bearing foreign key no longer vetoes the whole
+	// enumeration — it is skipped, never surfaced verbatim; the
+	// per-id load boundary below keeps the loud refusal.
+	assert.deepEqual(await adapter.signalStore.sessionAddresses(), [])
 
 	const redisClient = {
 		get: async () => null,
@@ -299,8 +304,10 @@ test('HB-1014 add. 3: clearAll waits out a sibling instance in-flight save on sa
 	}
 	const a = makeAuthStateFromStore(gatedBackend)
 	const b = makeAuthStateFromStore(gatedBackend)
-	const pair = { publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) }
-	const pairB = { publicKey: new Uint8Array(32).fill(3), privateKey: new Uint8Array(32).fill(4) }
+	// HB-795 add. 43 / HB-625 add. 22: the creds boundary
+	// proves each pair, so the fixture pairs are genuine.
+	const pair = generateX25519KeyPair()
+	const pairB = generateX25519KeyPair()
 	const saveP = b.credsStore.save({ identityKey: pair, noiseKey: pairB, registrationId: 7 })
 	await tick()
 	const clearP = a.clearAll()

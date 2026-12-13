@@ -9,7 +9,7 @@
 // serialized string produced by the engine — the store never needs to
 // understand their contents.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.assertSerializedSessionConsistent = exports.assertSignedPreKeySignatureConsistent = exports.assertKeyPairConsistent = exports.isKeyPairConsistent = exports.assertSenderKeyStateConsistent = exports.intrinsicByteLength = void 0;
+exports.assertSerializedSessionConsistent = exports.assertSignedPreKeySignatureConsistent = exports.assertKeyPairConsistent = exports.isKeyPairConsistent = exports.assertSenderKeyStateConsistent = exports.isLowOrderCurvePoint = exports.intrinsicByteLength = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
 const engine_api_js_1 = require("./engine-api.js");
@@ -35,6 +35,45 @@ const intrinsicByteLength = (bytes) => {
 };
 exports.intrinsicByteLength = intrinsicByteLength;
 /**
+ * HB-609 addendum 75: a small-order Curve25519 u-coordinate is not
+ * a public key anyone holds the private half of — every DH against
+ * it collapses to the all-zero secret, so the engine fails later
+ * as a generic decrypt/session failure and the caller counts a
+ * strike against a healthy session. The shape checks (33 bytes,
+ * 0x05 prefix, non-zero) let u=1 and u=p-1 through at every
+ * boundary. One fixed test scalar probes the point: a small-order
+ * point (including its non-canonical spellings, which X25519
+ * reduces modulo p) makes the derivation throw or answer all
+ * zeros, while every genuine key pair derives a non-zero secret.
+ * The verdict is a pure function of the 32 u bytes.
+ */
+const LOW_ORDER_PROBE_PRIVATE_KEY = (0, node_crypto_1.createPrivateKey)({
+    key: Buffer.concat([
+        Buffer.from('302e020100300506032b656e04220420', 'hex'),
+        Buffer.from('a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4', 'hex')
+    ]),
+    format: 'der',
+    type: 'pkcs8'
+});
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const isLowOrderCurvePoint = (uCoordinate) => {
+    try {
+        if ((0, exports.intrinsicByteLength)(uCoordinate) !== 32)
+            return true;
+        const publicKey = (0, node_crypto_1.createPublicKey)({
+            key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(uCoordinate)]),
+            format: 'der',
+            type: 'spki'
+        });
+        const shared = (0, node_crypto_1.diffieHellman)({ privateKey: LOW_ORDER_PROBE_PRIVATE_KEY, publicKey });
+        return shared.every((byte) => byte === 0);
+    }
+    catch {
+        return true;
+    }
+};
+exports.isLowOrderCurvePoint = isLowOrderCurvePoint;
+/**
  * Save-boundary consistency guard for sender-key states (HB-625
  * addendum 12), shared by both bundled SignalStore implementations.
  * Shape guards alone let a host save a state the provider then
@@ -55,6 +94,13 @@ const assertSenderKeyStateConsistent = (state, fail) => {
         if (entry.iteration >= state.iteration) {
             fail('a skipped message key entry is not behind the chain iteration');
         }
+    }
+    // HB-627 addendum 8: the eviction watermark only ever names
+    // iterations the chain has already passed — a watermark at or
+    // ahead of the chain iteration would reclassify live-chain
+    // messages as evicted.
+    if (state.skippedEvictedThrough !== undefined && state.skippedEvictedThrough >= state.iteration) {
+        fail('the skipped-key eviction watermark is not behind the chain iteration');
     }
     const distribution = state.distributionMessage;
     if (distribution !== undefined) {
@@ -96,10 +142,12 @@ const assertSenderKeyStateConsistent = (state, fail) => {
             }
             // HB-974 addendum 16: the all-zero point is not a
             // signing public key, here as at every other
-            // public-key boundary.
+            // public-key boundary. HB-609 addendum 75: neither
+            // is any other small-order point.
             if (bytes.byteLength !== exactLength ||
                 (publicKey && bytes[0] !== 0x05) ||
-                (publicKey && bytes.subarray(1).every((byte) => byte === 0))) {
+                (publicKey && bytes.subarray(1).every((byte) => byte === 0)) ||
+                (publicKey && (0, exports.isLowOrderCurvePoint)(bytes.subarray(1)))) {
                 fail('distributionMessage is not a valid distribution envelope');
             }
             return bytes;

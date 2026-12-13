@@ -23,6 +23,7 @@ import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { buildOutgoing, snapshotPlainValue } from './content.js'
+import { parseInteropJid } from './interop.js'
 import { type ButtonsInput, type ContentInput, type InteractiveInput } from './message-proto.js'
 import { compileRichMessage, type RichDeferred, type RichPrimitive } from './rich-message.js'
 
@@ -179,15 +180,42 @@ const reqUrl = (value: unknown, what: string): string => {
  * (`999@evil.example`), a non-digit user (`abc@s.whatsapp.net`),
  * the status broadcast, or an empty-user `@newsletter` used
  * to pass the '@' check and reach the sender port verbatim.
+ *
+ * HB-858 addendum 13: the binding mirrors the send path's
+ * digit-chat binding (isDigitChatAddress in messages.ts) —
+ * a legacy dash group (`<creator>-<timestamp>@g.us`, at most
+ * two capped digit segments) and an interop peer are real
+ * send targets the service accepts, and the builder refused
+ * both with no builder route at all. The status broadcast
+ * stays refused here: it is not a builder send target.
  */
+const isCappedDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
 const isDigitChatTarget = (value: string): boolean => {
-	const kind = classifyAddress(value)
+	const interop = parseInteropJid(value)
+	if (interop !== undefined) {
+		return isCappedDigitSegment(interop.user)
+	}
+
 	const parsed = parseJid(value)
-	return (
-		(kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
-		parsed !== undefined &&
-		/^\d+$/.test(parsed.user)
-	)
+	if (parsed === undefined) {
+		return false
+	}
+
+	switch (classifyAddress(value)) {
+		case 'user-pn':
+		case 'user-lid':
+		case 'newsletter':
+			return isCappedDigitSegment(parsed.user)
+		case 'group': {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+		}
+
+		default:
+			return false
+	}
 }
 
 const reqJid = (value: unknown): string => {

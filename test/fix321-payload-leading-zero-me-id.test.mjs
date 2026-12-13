@@ -25,11 +25,15 @@ test('HB-1027 add. 7: a leading-zero me.id is refused at the payload boundary', 
 		(err) => err && err.code === 'session/bad-credentials'
 	)
 	// The creds boundary verdict on the same identity, for parity.
+	// HB-795 add. 43 (3.0.22): one credsWith() result supplies
+	// both halves of each pair — separate calls would mix pairs
+	// and mask the leading-zero verdict behind pair consistency.
+	const raw = credsWith('00123@s.whatsapp.net')
 	assert.throws(
 		() =>
 			normalizeCredentials({
-				identityKey: { public: credsWith('00123@s.whatsapp.net').identityKey.publicKey, private: credsWith('00123@s.whatsapp.net').identityKey.privateKey },
-				noiseKey: { public: credsWith('00123@s.whatsapp.net').noiseKey.publicKey, private: credsWith('00123@s.whatsapp.net').noiseKey.privateKey },
+				identityKey: { public: raw.identityKey.publicKey, private: raw.identityKey.privateKey },
+				noiseKey: { public: raw.noiseKey.publicKey, private: raw.noiseKey.privateKey },
 				registrationId: 4242,
 				me: { id: '00123@s.whatsapp.net' }
 			}),

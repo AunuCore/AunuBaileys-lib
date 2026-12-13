@@ -361,9 +361,9 @@ test('fix: a media key that is not exactly 32 bytes is rejected at the encode bo
 	// The relay path parses wire bytes first, so a short key can reach
 	// it from a peer: hand-build an image proto (Message field 3; url
 	// field 1, mimetype field 2, fileSha256 field 4, mediaKey field 8)
-	// carrying a 16-byte key. Parsing accepts it; rebuilding through
-	// the same writer must reject it — the earlier required fields are
-	// present so validation reaches the mediaKey check.
+	// carrying a 16-byte key. HB-982 add. 107: the parse now reads a
+	// wrong-length key as absent, so the relay rebuild rejects the
+	// media as keyless instead of encoding the short key.
 	const shortKeyWireBytes = new ProtoWriter()
 		.bytesField(
 			3,
@@ -375,10 +375,10 @@ test('fix: a media key that is not exactly 32 bytes is rejected at the encode bo
 				.finish()
 		)
 		.finish()
-	assert.equal(parseMessageProto(shortKeyWireBytes).content.image.mediaKey.length, 16)
+	assert.equal(parseMessageProto(shortKeyWireBytes).content.image.mediaKey, undefined)
 	assert.throws(
 		() => relayOutgoing(shortKeyWireBytes, { messageSecret: secret }),
-		isContentError('content/invalid-bytes')
+		isContentError('content/invalid-media-key')
 	)
 	// A 32-byte key still encodes and round-trips.
 	const bytes = buildMessageProto({ image: { ...media, mediaKey: mkey } })

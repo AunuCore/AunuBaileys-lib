@@ -151,6 +151,10 @@ const validImage = (extra = {}) => ({
 		mediaKey: new Uint8Array(32).fill(7),
 		directPath: '/mms/image/xyz',
 		mimetype: 'image/jpeg',
+		// HB-982 add. 107: a complete record carries its
+		// 32-byte plaintext digest — without it the verdict
+		// is missing-media-hash, not ready.
+		fileSha256: new Uint8Array(32).fill(5),
 		...extra
 	}
 })

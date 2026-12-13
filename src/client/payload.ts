@@ -22,6 +22,17 @@
 //     malformed bundle fails with a structured error instead of
 //     silently emitting a payload the server decodes as empty.
 //
+// HB-1035 addendum 14 (facet 7): the defaults below are aligned
+// field-by-field with the recorded healthy companion payload
+// (spec/noise-session.md Bagian 6). A payload declaring a
+// limited-sync companion profile — webSubPlatform WEB_BROWSER
+// with requireFullSync false — plausibly makes the server
+// classify the session as non-syncing at login: no initial
+// history/app-state sync, no offline preview or dirty marks,
+// and a close at the establishment deadline. syncFullHistory
+// therefore defaults true (the healthy companion default) and
+// drives both the hybrid webSubPlatform and requireFullSync.
+//
 // The userAgent is always composed: the wire schema expects it, and a
 // payload without it is another silent-empty failure mode. Values the
 // caller does not pin fall back to the recorded wire defaults below —
@@ -55,8 +66,18 @@ const hostRead = <T>(read: () => T): T => {
 const DEFAULT_PLATFORM = 14
 /** userAgent.releaseChannel default: the release channel code on the wire. */
 const DEFAULT_RELEASE_CHANNEL = 0
-/** webInfo.webSubPlatform default: the web browser code on the wire. */
-const DEFAULT_WEB_SUB_PLATFORM = 0
+/**
+ * webInfo.webSubPlatform codes (wire facts, recorded in
+ * spec/noise-session.md Bagian 6): WEB_BROWSER = 0,
+ * APP_STORE = 1, DARWIN = 2, WIN_HYBRID = 3, MAC_HYBRID = 4.
+ * A full-sync desktop companion declares a hybrid code; the
+ * default hybrid here is WIN_HYBRID, matching the recorded
+ * healthy flow for this client's Desktop/Chrome profile. A
+ * host on another desktop platform pins webSubPlatform
+ * explicitly (DARWIN/MAC_HYBRID).
+ */
+const WEB_SUB_PLATFORM_WEB_BROWSER = 0
+const WEB_SUB_PLATFORM_WIN_HYBRID = 3
 /** connectType default: WIFI_UNKNOWN on the wire. */
 const DEFAULT_CONNECT_TYPE = 1
 /** connectReason default: USER_ACTIVATED on the wire. */
@@ -102,21 +123,46 @@ export interface ClientPayloadOptions {
 	releaseChannel?: number
 	/** userAgent.localeLanguageIso6391. Default 'en'. */
 	localeLanguageIso6391?: string
-	/** userAgent.localeCountryIso31661Alpha2, from this country code option. Default 'ID'. */
+	/**
+	 * userAgent.localeCountryIso31661Alpha2. Omitted from the
+	 * payload unless the caller states it (HB-1035 addendum 14:
+	 * the recorded healthy flow carries the configured country
+	 * only — an invented default country misstates the
+	 * companion's locale profile at login).
+	 */
 	countryCode?: string
-	/** webInfo.webSubPlatform. Default 0 (web browser). */
+	/**
+	 * webInfo.webSubPlatform. Default: WIN_HYBRID (3) when
+	 * syncFullHistory is on, WEB_BROWSER (0) when it is off.
+	 * An explicit pin always wins.
+	 */
 	webSubPlatform?: number
 	/** connectType. Default 1 (WIFI_UNKNOWN). */
 	connectType?: number
 	/** connectReason. Default 1 (USER_ACTIVATED). */
 	connectReason?: number
-	/** pushName override. Default: the registered identity's name (login only). */
+	/**
+	 * pushName (login payloads only). Sent only when the caller
+	 * states it (HB-1035 addendum 14: the recorded healthy flow
+	 * takes pushName from configuration alone — the stored
+	 * identity name is not a payload source).
+	 */
 	pushName?: string
+	/**
+	 * Whether this companion syncs the full history (HB-1035
+	 * addendum 14). Default true, the healthy companion
+	 * default: it drives the hybrid webSubPlatform above and
+	 * deviceProps.requireFullSync below, the two payload
+	 * fields that declare a full-sync companion to the server
+	 * at login. Set false only for a deliberately
+	 * limited-sync companion.
+	 */
+	syncFullHistory?: boolean
 	/** deviceProps.os. Default 'Chrome'. */
 	devicePropsOs?: string
 	/** deviceProps.platformType. Default 1 (desktop browser). */
 	devicePropsPlatformType?: number
-	/** deviceProps.requireFullSync. Default false. */
+	/** deviceProps.requireFullSync. Default: the syncFullHistory value. An explicit pin always wins. */
 	requireFullSync?: boolean
 }
 
@@ -185,6 +231,7 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 	const connectType = optRead(() => raw.connectType)
 	const connectReason = optRead(() => raw.connectReason)
 	const pushName = optRead(() => raw.pushName)
+	const syncFullHistory = optRead(() => raw.syncFullHistory)
 	const devicePropsOs = optRead(() => raw.devicePropsOs)
 	const devicePropsPlatformType = optRead(() => raw.devicePropsPlatformType)
 	const requireFullSync = optRead(() => raw.requireFullSync)
@@ -206,6 +253,7 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 		...(connectType !== undefined ? { connectType } : {}),
 		...(connectReason !== undefined ? { connectReason } : {}),
 		...(pushName !== undefined ? { pushName } : {}),
+		...(syncFullHistory !== undefined ? { syncFullHistory } : {}),
 		...(devicePropsOs !== undefined ? { devicePropsOs } : {}),
 		...(devicePropsPlatformType !== undefined ? { devicePropsPlatformType } : {}),
 		...(requireFullSync !== undefined ? { requireFullSync } : {})
@@ -327,6 +375,20 @@ const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly num
 }
 
 /**
+ * HB-1035 addendum 14: the pairing fields eIdent/eSkeyVal carry
+ * the RAW 32-byte public key on the wire. The signal provider
+ * hands public keys in the 33-byte type-prefixed form, and the
+ * composer used to copy that form verbatim into eSkeyVal — a
+ * mis-shaped pairing field the server reads as a different key
+ * than the one the signature covers. Normalize the prefixed
+ * form to its 32 raw bytes here, at the one composition point.
+ */
+const requireRawPublicKey = (value: Uint8Array, label: string): Uint8Array => {
+	const key = requireKeyBytes(value, label, [32, 33])
+	return key.length === 33 ? key.subarray(1) : key
+}
+
+/**
  * The numeric user part of an identity id: the substring before the first
  * ':' (device separator) or '@' (domain separator), but only when it is
  * purely digits and fits a safe integer. Anything else yields undefined —
@@ -421,7 +483,7 @@ const resolveAppVersion = (options: ClientPayloadOptions): AppVersionData => {
 	return version
 }
 
-const composeDeviceProps = (opts: ClientPayloadOptions): DevicePropsData => {
+const composeDeviceProps = (opts: ClientPayloadOptions, syncFullHistory: boolean): DevicePropsData => {
 	const devicePropsOs = opts.devicePropsOs
 	const devicePropsPlatformType = opts.devicePropsPlatformType
 	const requireFullSync = opts.requireFullSync
@@ -436,7 +498,12 @@ const composeDeviceProps = (opts: ClientPayloadOptions): DevicePropsData => {
 			devicePropsPlatformType !== undefined
 				? requireNonNegativeInt(devicePropsPlatformType, 'devicePropsPlatformType')
 				: DEFAULT_DEVICE_PROPS_PLATFORM_TYPE,
-		requireFullSync: requireFullSync ?? false,
+		// HB-1035 addendum 14: requireFullSync follows
+		// syncFullHistory unless pinned — a full-sync companion
+		// that declares requireFullSync false at pairing is
+		// classified limited-sync by the server and never
+		// receives the initial sync.
+		requireFullSync: requireFullSync ?? syncFullHistory,
 		historySyncConfig: {
 			storageQuotaMb: 10240,
 			inlineInitialPayloadInE2EeMsg: true,
@@ -537,9 +604,9 @@ export const composeClientPayload = (
 
 		// A blank stored name counts as no name (the creds boundary
 		// accepts it, so refusing here would wedge every connect on
-		// stored credentials); it must not become a blank pushName.
-		// An explicitly supplied blank pushName option is refused
-		// by requireStringField below instead.
+		// stored credentials). The name itself no longer feeds the
+		// payload (HB-1035 addendum 14: pushName is caller-stated
+		// only); it is validated here for boundary parity alone.
 		me = { id: meId, ...(meName !== undefined && meName.trim().length > 0 ? { name: meName } : {}) }
 	}
 
@@ -561,6 +628,16 @@ export const composeClientPayload = (
 		throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof passive}`)
 	}
 
+	// HB-1035 addendum 14: syncFullHistory defaults true (the
+	// healthy companion default) and drives the hybrid
+	// webSubPlatform and requireFullSync below.
+	const syncFullHistory = opts.syncFullHistory
+	if (syncFullHistory !== undefined && typeof syncFullHistory !== 'boolean') {
+		throw new SessionError('bad-client-payload-options', `syncFullHistory must be a boolean, got ${typeof syncFullHistory}`)
+	}
+
+	const fullSync = syncFullHistory ?? true
+
 	const appVersion = resolveAppVersion(opts)
 	const userAgent: NonNullable<ClientPayloadData['userAgent']> = {
 		platform: opts.platform !== undefined ? requireNonNegativeInt(opts.platform, 'platform') : DEFAULT_PLATFORM,
@@ -573,9 +650,15 @@ export const composeClientPayload = (
 		releaseChannel:
 			opts.releaseChannel !== undefined ? requireNonNegativeInt(opts.releaseChannel, 'releaseChannel') : DEFAULT_RELEASE_CHANNEL,
 		localeLanguageIso6391:
-			opts.localeLanguageIso6391 !== undefined ? requireStringField(opts.localeLanguageIso6391, 'localeLanguageIso6391') : 'en',
-		localeCountryIso31661Alpha2: opts.countryCode !== undefined ? requireStringField(opts.countryCode, 'countryCode') : 'ID'
+			opts.localeLanguageIso6391 !== undefined ? requireStringField(opts.localeLanguageIso6391, 'localeLanguageIso6391') : 'en'
 	}
+	// HB-1035 addendum 14: the locale country rides only when
+	// the caller states it — the recorded healthy flow carries
+	// the configured country alone, never an invented default.
+	if (opts.countryCode !== undefined) {
+		userAgent.localeCountryIso31661Alpha2 = requireStringField(opts.countryCode, 'countryCode')
+	}
+
 	if (opts.manufacturer !== undefined) {
 		userAgent.manufacturer = requireStringField(opts.manufacturer, 'manufacturer')
 	}
@@ -588,7 +671,12 @@ export const composeClientPayload = (
 		passive: passive ?? registeredMe !== undefined,
 		userAgent,
 		webInfo: {
-			webSubPlatform: opts.webSubPlatform !== undefined ? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform') : DEFAULT_WEB_SUB_PLATFORM
+			webSubPlatform:
+				opts.webSubPlatform !== undefined
+					? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform')
+					: fullSync
+						? WEB_SUB_PLATFORM_WIN_HYBRID
+						: WEB_SUB_PLATFORM_WEB_BROWSER
 		},
 		connectType: opts.connectType !== undefined ? requireNonNegativeInt(opts.connectType, 'connectType') : DEFAULT_CONNECT_TYPE,
 		connectReason: opts.connectReason !== undefined ? requireNonNegativeInt(opts.connectReason, 'connectReason') : DEFAULT_CONNECT_REASON
@@ -605,9 +693,11 @@ export const composeClientPayload = (
 			payload.device = device
 		}
 
-		const pushName = opts.pushName ?? registeredMe.name
-		if (pushName !== undefined) {
-			payload.pushName = requireStringField(pushName, 'pushName', MAX_PUSH_NAME_LENGTH)
+		// HB-1035 addendum 14: pushName comes from the caller
+		// alone — the recorded healthy flow does not fall back
+		// to the stored identity name.
+		if (opts.pushName !== undefined) {
+			payload.pushName = requireStringField(opts.pushName, 'pushName', MAX_PUSH_NAME_LENGTH)
 		}
 
 		payload.pull = true
@@ -639,12 +729,12 @@ export const composeClientPayload = (
 	payload.devicePairingData = {
 		eRegid: encodeBigEndian(registrationId, 4, 'registrationId'),
 		eKeytype: Uint8Array.of(KEY_TYPE_BYTE),
-		eIdent: requireKeyBytes(identityPublicKey as Uint8Array, 'identityKey.publicKey', [32]),
+		eIdent: requireRawPublicKey(identityPublicKey as Uint8Array, 'identityKey.publicKey'),
 		eSkeyId: encodeBigEndian(signedPreKey.keyId, 3, 'signedPreKey.keyId'),
-		eSkeyVal: requireKeyBytes(signedPreKey.publicKey, 'signedPreKey.publicKey', [32, 33]),
+		eSkeyVal: requireRawPublicKey(signedPreKey.publicKey, 'signedPreKey.publicKey'),
 		eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature', [64]),
 		buildHash: createHash('md5').update(versionString).digest(),
-		deviceProps: composeDeviceProps(opts)
+		deviceProps: composeDeviceProps(opts, fullSync)
 	}
 	return payload
 }

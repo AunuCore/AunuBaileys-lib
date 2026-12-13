@@ -33,8 +33,58 @@ export interface AppStateCollectionState {
 }
 export interface AppStateKeysProvider {
     keys(): AppStateKeyMaterial | undefined;
+    /**
+     * HB-1035 addendum 14: key material for one named key id —
+     * the receive path verifies records against the key set
+     * each record names, which after a rotation is not always
+     * the newest. Absent, only the keys() material verifies.
+     */
+    keysFor?(keyId: Uint8Array): AppStateKeyMaterial | undefined;
     /** Optional persisted LT state for a collection; a fresh zero state is used when absent. */
     state?(collection: string): AppStateCollectionState | undefined;
+}
+/**
+ * HB-1035 addendum 14: the collections the recorded resync
+ * fetch names, in wire order.
+ */
+export declare const APP_STATE_COLLECTIONS: readonly string[];
+/**
+ * HB-1035 addendum 14: derive the five working keys from one
+ * shared key's 32-byte keyData — HKDF-SHA256 with the
+ * recorded info string, 160 bytes split into the
+ * AppStateKeyMaterial fields in declaration order (the same
+ * construction family the media key derivation records;
+ * spec/protocol-strings-audit.md carries the string). The
+ * salt is the RFC 5869 default (HashLen zero bytes), which
+ * hkdfSync takes explicitly.
+ */
+export declare const deriveAppStateKeyMaterial: (keyId: Uint8Array, keyData: Uint8Array) => AppStateKeyMaterial;
+/** HB-1035 addendum 14: one verified action a resync applied, surfaced for host derivation. */
+export interface AppliedAppStateAction {
+    collection: string;
+    /** The SyncActionData index parts (JSON array the record carried). */
+    index: string[];
+    operation: PatchOperation;
+    /** SyncActionValue field number carrying the action (0 when the value carried none). */
+    actionField: number;
+    /** SyncActionValue timestamp (ms) the record carried. */
+    timestampMs: number;
+    /** Encoded inner action message bytes. */
+    actionInner: Uint8Array;
+}
+/** HB-1035 addendum 14: one collection's resync outcome. */
+export interface AppStateFetchCollectionResult {
+    collection: string;
+    /** The version the collection stands at after the fetch. */
+    version: number;
+    snapshotApplied: boolean;
+    patchesApplied: number;
+    actions: AppliedAppStateAction[];
+}
+/** HB-1035 addendum 14: a resync fetch outcome — adopted collections plus the ones that did not sync. */
+export interface AppStateFetchResult {
+    collections: AppStateFetchCollectionResult[];
+    failed: string[];
 }
 export interface AppStatePatchSpec {
     /** Collection (patch) name, e.g. 'regular_low'. */
@@ -82,7 +132,19 @@ export declare class AppStatePatcher implements DomainService {
      */
     private callKeys;
     private callState;
+    /** HB-1035 addendum 14: the keysFor twin of callKeys — a throwing provider is a structured refusal. */
+    private callKeysFor;
+    /**
+     * HB-1035 addendum 14: resolve the key material a received
+     * record names — the provider's keysFor when it answers,
+     * else the newest material when the record names it. A
+     * record naming a key this client does not hold fails the
+     * collection's verification; unverified state is never
+     * adopted.
+     */
+    private resolveKeys;
     private requireKeys;
+    private validateKeyMaterial;
     private stateFor;
     /**
      * HB-593 addendum 4: the preview twin of stateFor. buildPatchNode
@@ -117,6 +179,72 @@ export declare class AppStatePatcher implements DomainService {
      * is copied in; later patches build on it.
      */
     resyncCollection(collection: string, snapshot: AppStateCollectionState): void;
+    /**
+     * HB-1035 addendum 14: fetch and apply the server state of
+     * the named collections — the recorded resync. One iq set
+     * (w:sync:app:state) names every pending collection with
+     * its current version and return_snapshot at version 0;
+     * each returned snapshot/patch payload is MAC-verified and
+     * folded through the same LT machinery the send path
+     * builds with, and only verified state is adopted (via
+     * resyncCollection's validated adoption). A collection
+     * whose payload fails verification — or whose patch chain
+     * has a version gap — retries once as a snapshot fetch;
+     * a second failure lands in `failed` with nothing adopted
+     * for it. has_more_patches rounds continue from the
+     * adopted version, bounded. Throws only when the fetch
+     * itself cannot run (no keys, a refused/failed iq, a
+     * dispose mid-flight); per-collection verification
+     * failures report in the result.
+     */
+    fetchCollections(names: readonly string[]): Promise<AppStateFetchResult>;
+    /**
+     * HB-1035 addendum 14: apply one fetched collection entry —
+     * its snapshot child, its patches child, or neither (an
+     * up-to-date collection answers empty). Adoption goes
+     * through resyncCollection so the budget and shape gates
+     * bind the receive path exactly like a host resync.
+     *
+     * HB-1035 addendum 16: the entry applies atomically. The
+     * snapshot and the patches fold into a working state and
+     * adopt into live state only after both folds pass every
+     * MAC check; adopting the snapshot first (the previous
+     * order) meant a patch MAC failure discarded the
+     * snapshot's actions from the result while the adopted
+     * version stayed live and was persisted by the resync
+     * path, so the next fetch resumed past the snapshot and
+     * its actions were lost permanently. On any failure the
+     * live state and version remain exactly as before the
+     * fetch, and the snapshot retry re-asks from that version.
+     */
+    private applyFetchedCollection;
+    /**
+     * HB-1035 addendum 14: fold a SyncdSnapshot from a fresh
+     * state — every record's value MAC verifies under the key
+     * it names, the fold follows the send path's LT rules
+     * (a repeated index subtracts its previous value first),
+     * and the snapshot MAC verifies over the folded hash
+     * before the state is returned for adoption.
+     */
+    private foldSnapshot;
+    /**
+     * HB-1035 addendum 14: fold SyncdPatch payloads onto
+     * `base`, in order. A patch at or below the base version
+     * is already reflected (an own patch echo) and skips; a
+     * patch past the next version is a gap the snapshot
+     * retry repairs. Every mutation's value MAC verifies
+     * under its operation byte, and each patch's
+     * snapshot/patch MACs verify over the folded state
+     * before the fold is returned.
+     *
+     * HB-1035 addendum 16: the base arrives from the caller
+     * instead of being read from live state — an entry
+     * carrying a snapshot folds its patches onto the staged
+     * snapshot state, and nothing adopts until the whole
+     * entry verifies. The fold works on copies of the base
+     * hash and index map, so the base is never mutated.
+     */
+    private foldPatches;
     /**
      * HB-1004 add. 44: read every spec field exactly once into a
      * plain copy. The guards and the encoder used to re-read the

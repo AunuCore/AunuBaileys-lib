@@ -6,6 +6,7 @@
  */
 export declare const intrinsicByteLength: (bytes: Uint8Array) => number;
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
+export declare const isLowOrderCurvePoint: (uCoordinate: Uint8Array) => boolean;
 export interface StoredIdentityKeyPair {
     publicKey: Uint8Array;
     privateKey: Uint8Array;
@@ -28,6 +29,18 @@ export interface SenderKeyState {
         messageKey: Uint8Array;
     }>;
     /**
+     * HB-627 addendum 8: the highest iteration whose message key
+     * was evicted from `skippedMessageKeys` without ever being
+     * consumed (monotonic; absent when nothing was evicted). A
+     * chain jump retains only the newest 200 skipped keys, so a
+     * never-delivered message at or below this watermark finds no
+     * slot — the watermark is what tells that eviction apart from
+     * a genuine replay, whose key was consumed. It only ever
+     * advances over iterations evicted unused, and always sits
+     * behind `iteration`.
+     */
+    skippedEvictedThrough?: number;
+    /**
      * The distribution message for this chain as first created
      * (iteration 0, original chain key), present on our own sending
      * states. A chain's distribution is immutable: re-encoding it
@@ -36,6 +49,23 @@ export interface SenderKeyState {
      * this snapshot, never a fresh encoding.
      */
     distributionMessage?: Uint8Array;
+}
+/**
+ * HB-627 addendum 9: one prune tombstone for a 1:1 session record.
+ * The record prune drops skipped message keys past the 200 budget
+ * and whole receiving chains past the 64-chain budget; without a
+ * mirror of that eviction, a never-delivered message whose key was
+ * pruned reads as a replay (or a strike-class decrypt failure)
+ * instead of the receipt-drawing corrupt-skipped-key outcome.
+ * `chainId` is the record's chain key (the sender ratchet key,
+ * base64); `evictedThrough` is the highest counter pruned without
+ * use on that chain (for a whole-chain prune, the chain's final
+ * counter); `wholeChain` marks a chain removed entire.
+ */
+export interface SessionPruneTombstone {
+    chainId: string;
+    evictedThrough: number;
+    wholeChain: boolean;
 }
 /**
  * Copy semantics: a store MAY return live references to its stored
@@ -177,6 +207,19 @@ export interface SignalStore {
     senderKeyStateKeys?(): Promise<string[]>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
+    /**
+     * Optional durable slot for 1:1 session prune tombstones
+     * (HB-627 addendum 9), keyed by session address. The provider
+     * records what its record prune evicted so a late message
+     * whose key was pruned unused classifies as corrupt-skipped-key
+     * (a receipt draws a re-send) instead of replayed-message or
+     * decrypt-failed. A store that omits this slot gets the
+     * provider's in-memory tombstones only, which do not survive
+     * a provider restart. Saves replace the address's whole list;
+     * the provider bounds it per address before saving.
+     */
+    loadSessionPruneTombstones?(address: string): Promise<SessionPruneTombstone[] | undefined>;
+    saveSessionPruneTombstones?(address: string, tombstones: SessionPruneTombstone[]): Promise<void>;
 }
 /**
  * Save-boundary consistency guard for sender-key states (HB-625

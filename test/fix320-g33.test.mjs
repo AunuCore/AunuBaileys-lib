@@ -112,7 +112,9 @@ test('HB-660 addendum 8 (fix320-encrypt-pin-failure-counter-burn): 2005 pin-comm
 		try {
 			await bob.encryptForPeer('alice', text('x'))
 		} catch (err) {
-			if (err instanceof SignalError && err.code === 'signal/encrypt-failed') failed += 1
+			// The pin-commit failure surfaces as the store
+			// verdict (signal/store-failed).
+			if (err instanceof SignalError && err.code === 'signal/store-failed') failed += 1
 		}
 	}
 	assert.equal(failed, 2005)
@@ -134,7 +136,8 @@ test('HB-660 addendum 8 (fix320-encrypt-pin-failure-counter-burn): a bundle whos
 		}
 	})
 	const bob = new EngineSignalProvider(store)
-	await assert.rejects(() => bob.processPeerBundle('alice', bundle), hasCode('session-init-failed'))
+	// The pin-commit failure surfaces as the store verdict.
+	await assert.rejects(() => bob.processPeerBundle('alice', bundle), hasCode('store-failed'))
 	assert.equal(await inner.loadSession('alice.1'), undefined, 'a failed init commits no session')
 	state.pinFails = false
 	await bob.processPeerBundle('alice', bundle)

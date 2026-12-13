@@ -79,7 +79,15 @@ const canonicalPictureTarget = (value) => {
     const parsed = parseJid(value);
     if (parsed === undefined) {
         if (/^\d+$/.test(value)) {
-            return `${value.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`;
+            // HB-849 addendum 18: the bare branch skipped the
+            // 32-digit cap the parsed branch below enforces,
+            // so a 100-digit bare target departed as a ghost
+            // picture owner. The stripped spelling takes the
+            // same cap.
+            const user = value.replace(/^0+(?=\d)/, '');
+            if (/^(?:0|[1-9][0-9]{0,31})$/.test(user)) {
+                return `${user}@s.whatsapp.net`;
+            }
         }
         throw new KernelError('service/invalid-request', 'profilePictureUrl requires a user, group or newsletter jid', {});
     }
@@ -190,6 +198,14 @@ export class ContactsService {
     name = 'contacts';
     iq;
     patcher;
+    /**
+     * HB-1004 addendum 200: the bus emit slot, snapshotted
+     * and bound at construction (the addendum 187 shape) —
+     * every emit site read `this.bus?.emit` live, so an
+     * emit getter turning hostile after construction threw
+     * raw after the query had already landed.
+     */
+    busEmit;
     constructor(port, bus, patcher) {
         this.port = port;
         this.bus = bus;
@@ -225,6 +241,7 @@ export class ContactsService {
             if (typeof emitSlot !== 'function') {
                 throw new KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {});
             }
+            this.busEmit = emitSlot.bind(bus);
         }
         if (patcher !== undefined) {
             if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
@@ -502,11 +519,22 @@ export class ContactsService {
                 if (answered.has(answerJid)) {
                     continue;
                 }
+                // HB-591 addendum 10: only the recorded pair
+                // answers — a contact child whose type is
+                // absent or unrecorded ('pending', 'IN') used
+                // to mint a verified exists:false the server
+                // never stated. Any other type earns no
+                // verdict, so the number falls to the
+                // unverified fallback below.
+                const contactType = attrOf(contactNode, 'type');
+                if (contactType !== 'in' && contactType !== 'out') {
+                    continue;
+                }
                 answered.add(answerJid);
                 if (contactDigits.length > 0) {
                     answered.add(`${contactDigits}@s.whatsapp.net`);
                 }
-                results.push({ jid: answerJid, exists: attrOf(contactNode, 'type') === 'in' });
+                results.push({ jid: answerJid, exists: contactType === 'in' });
             }
             // A requested number with no entry in the response was not
             // answered at all: report it explicitly as unverified
@@ -673,6 +701,15 @@ export class ContactsService {
                 continue;
             }
             const canonicalJid = canonicalUserJid(jid);
+            // HB-849 addendum 17: the canonical spelling was
+            // never bound to the capped decimal userpart
+            // the contact-book paths in this file enforce —
+            // a non-digit or 100-digit userpart surfaced as
+            // a blocked contact. Bind it the same way.
+            const parsedBlocked = parseJid(canonicalJid);
+            if (parsedBlocked === undefined || !/^(?:0|[1-9][0-9]{0,31})$/.test(parsedBlocked.user)) {
+                continue;
+            }
             if (seenBlocked.has(canonicalJid)) {
                 continue;
             }
@@ -684,7 +721,11 @@ export class ContactsService {
         }
         // A fetch returns the whole list at once: that is the 'set'
         // event, distinct from the per-jid 'update' of updateBlockStatus.
-        this.bus?.emit('blocklist.set', { blocklist });
+        // HB-1004 addendum 201: the emit and the return used to
+        // share one array instance, so a synchronous listener
+        // mutating the payload rewrote the caller's result.
+        // The emit carries its own copy.
+        this.busEmit?.('blocklist.set', { blocklist: [...blocklist] });
         return blocklist;
     }
     async updateBlockStatus(jid, action) {
@@ -708,8 +749,16 @@ export class ContactsService {
         // blocked — a group jid departed as a blocklist item
         // and resolved as applied. The wire and the emit
         // carry the canonical spelling.
+        // HB-849 addendum 17: the domain check alone let a
+        // non-digit or 100-digit userpart depart and emit
+        // as applied — bind the canonical spelling to the
+        // capped decimal userpart the contact-book paths
+        // in this file enforce.
         const canonicalJid = canonicalUserJid(jid);
-        if (classifyAddress(canonicalJid) !== 'user-pn' && classifyAddress(canonicalJid) !== 'user-lid') {
+        const parsedBlockTarget = parseJid(canonicalJid);
+        if ((classifyAddress(canonicalJid) !== 'user-pn' && classifyAddress(canonicalJid) !== 'user-lid') ||
+            parsedBlockTarget === undefined ||
+            !/^(?:0|[1-9][0-9]{0,31})$/.test(parsedBlockTarget.user)) {
             throw new KernelError('service/invalid-request', 'updateBlockStatus requires a user jid', {});
         }
         await this.iq.queryIq({
@@ -718,7 +767,7 @@ export class ContactsService {
             type: 'set',
             child: { tag: 'item', attrs: { action, jid: canonicalJid } }
         });
-        this.bus?.emit('blocklist.update', { blocklist: [canonicalJid], action });
+        this.busEmit?.('blocklist.update', { blocklist: [canonicalJid], action });
     }
     async addOrEditContact(jid, contact) {
         // HB-951: only fullName was validated — an empty-string jid
@@ -774,7 +823,7 @@ export class ContactsService {
             actionField: SYNC_ACTION_FIELD.contact,
             actionInner: writer.finish()
         }));
-        this.bus?.emit('contacts.upsert', {
+        this.busEmit?.('contacts.upsert', {
             contacts: [{ jid: contactJid, name: fullName, ...(firstName ? { firstName } : {}) }]
         });
     }

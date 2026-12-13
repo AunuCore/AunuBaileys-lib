@@ -191,7 +191,10 @@ test('HB-897 add. 1 controls: garbage, absent, valid and zero sizes keep their r
 	assert.equal(parseGroupNode(groupNode({ size: 'abc' })).size, 2)
 	assert.equal(parseGroupNode(groupNode({})).size, 2)
 	assert.equal(parseGroupNode(groupNode({ size: '50' })).size, 50)
-	assert.equal(parseGroupNode(groupNode({ size: '0' })).size, 0)
+	// HB-897 addendum 4 (batch 3.0.22): a stated size below
+	// the listed roster — zero included — floors to the
+	// roster count instead of surfacing an impossible fact.
+	assert.equal(parseGroupNode(groupNode({ size: '0' })).size, 2)
 })
 
 // ---- HB-914: strict member_add_mode parsing ----------------------------------

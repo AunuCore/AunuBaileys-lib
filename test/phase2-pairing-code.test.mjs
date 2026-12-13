@@ -26,7 +26,6 @@ import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/sessi
 import { createClient } from '../dist/esm/client/client.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
 // HB-625 addendum 19 / HB-795 addendum 30: normalize proves
 // pair consistency and identity != noise.
 const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()

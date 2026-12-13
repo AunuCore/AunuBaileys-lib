@@ -142,7 +142,9 @@ test('HB-1018 add. 15: inspect drops a whitespace-only mimetype and a padded url
 			mediaKey: new Uint8Array(32).fill(3),
 			directPath: '/v/x',
 			url: ' https://mmg.whatsapp.net/v/x ',
-			mimetype: ' '
+			mimetype: ' ',
+			// HB-982 add. 107: complete media carries its 32-byte digest.
+			fileSha256: new Uint8Array(32).fill(4)
 		}
 	})
 	assert.equal(verdict.status, 'ready')
@@ -155,7 +157,8 @@ test('HB-1018 add. 15: inspect drops a whitespace-only mimetype and a padded url
 			mediaKey: new Uint8Array(32).fill(3),
 			directPath: '/v/x',
 			url: 'https://mmg.whatsapp.net/v/x',
-			mimetype: 'image/jpeg'
+			mimetype: 'image/jpeg',
+			fileSha256: new Uint8Array(32).fill(4)
 		}
 	})
 	assert.equal(control.media.url, 'https://mmg.whatsapp.net/v/x')

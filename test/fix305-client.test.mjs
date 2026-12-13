@@ -20,6 +20,7 @@
 // manager harness pattern from test/phase2-pairing-code.test.mjs.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test, { after } from 'node:test'
 
 import { WebSocketServer } from 'ws'
@@ -380,14 +381,23 @@ test('HB-676 add.4 control: a finite clock still shifts the window and un-latche
 
 // ---- pairing-code manager harness (HB-731, HB-677 add.2, HB-750 add.2) -----
 
-const PCM_KEY32 = Buffer.alloc(32, 7).toString('base64')
-const PCM_KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const PCM_IDENTITY = genuineB64Pair()
+const PCM_NOISE = genuineB64Pair()
 const PCM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcmBaseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: PCM_KEY32, private: PCM_KEY32 },
-		noiseKey: { public: PCM_KEY32B, private: PCM_KEY32B },
+		identityKey: PCM_IDENTITY,
+		noiseKey: PCM_NOISE,
 		registrationId: 42
 	})
 

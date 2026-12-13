@@ -39,6 +39,7 @@
 // test/fix307-e-pairing-code.test.mjs.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test, { after } from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
@@ -478,14 +479,23 @@ test('HB-949: a savePairingWindow that never settles does not wedge later window
 
 // ---- manager rig ---------------------------------------------------------------
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const IDENTITY_PAIR = genuineB64Pair()
+const NOISE_PAIR = genuineB64Pair()
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32B, private: KEY32B },
+		identityKey: IDENTITY_PAIR,
+		noiseKey: NOISE_PAIR,
 		registrationId: 42
 	})
 
@@ -722,11 +732,24 @@ test('HB-958: manager creds saves land in issue order — a slow expiry rollback
 
 // ---- HB-945: composeClientPayload key lengths -----------------------------------
 
-const payloadCreds = (identityLength) => ({
-	registrationId: 42,
-	identityKey: { publicKey: new Uint8Array(identityLength), privateKey: new Uint8Array(32) },
-	noiseKey: { publicKey: new Uint8Array(32), privateKey: new Uint8Array(32) }
-})
+// HB-795 add. 43 (3.0.22): genuine pairs; the hostile facet is
+// the identity public key truncated to the stated length, so
+// the length gate is what refuses.
+const payloadGenuinePair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+		privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+	}
+}
+const payloadCreds = (identityLength) => {
+	const identity = payloadGenuinePair()
+	return {
+		registrationId: 42,
+		identityKey: { publicKey: identity.publicKey.slice(0, identityLength), privateKey: identity.privateKey },
+		noiseKey: payloadGenuinePair()
+	}
+}
 
 const registrationMaterial = (skeyLength, sigLength) => {
 	const publicKey = new Uint8Array(skeyLength)
@@ -751,7 +774,10 @@ test('HB-945: composeClientPayload rejects wrong-length key material with a stru
 	assert.equal(composed.devicePairingData.eSkeyVal.length, 32)
 	assert.equal(composed.devicePairingData.eSkeySig.length, 64)
 	const composed33 = composeClientPayload(payloadCreds(32), {}, registrationMaterial(33, 64))
-	assert.equal(composed33.devicePairingData.eSkeyVal.length, 33)
+	// HB-1035 addendum 14: the composer normalizes the 33-byte
+	// type-prefixed form to the raw 32-byte eSkeyVal.
+	assert.equal(composed33.devicePairingData.eSkeyVal.length, 32)
+	assert.deepEqual([...composed33.devicePairingData.eSkeyVal], Array(32).fill(0), 'the 0x05 type prefix is stripped')
 })
 
 // ---- HB-963: SessionWatchdogService interval clamp -------------------------------

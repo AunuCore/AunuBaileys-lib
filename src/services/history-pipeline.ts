@@ -24,9 +24,11 @@
 //     participant fields carry the two address forms.
 //   - Status tracking: the first INITIAL_BOOTSTRAP chunk completes
 //     explicitly, once; a RECENT chunk at progress 100 completes
-//     explicitly, once, and clears the pause timer; any other RECENT
-//     chunk (re)arms the pause timer, whose expiry reports the sync
-//     as paused (non-explicit), once.
+//     explicitly, once per sync episode, and clears the pause
+//     timer; any other RECENT chunk (re)arms the pause timer,
+//     whose expiry reports the sync as paused (non-explicit),
+//     once per episode — a short-of-100 chunk after a completed
+//     episode opens the next one.
 //
 // isLatest boundary: the credentials this tree carries have no
 // processed-history record, so "latest" cannot be derived from
@@ -144,6 +146,23 @@ const sanitizeCount = (value: number | undefined, max: number): number | undefin
 	}
 
 	return Math.min(Math.trunc(value), max)
+}
+
+/**
+ * HB-974 addendum 31: a progress is a percentage with the
+ * recorded domain 0–100 — a value past it is outside the
+ * domain and reads as absent, exactly as the document
+ * decoder's fCount already treats it. Clamping 150 to 100
+ * fabricated an explicit RECENT completion out of a value
+ * that never stated one.
+ */
+const sanitizeProgress = (value: number | undefined): number | undefined => {
+	if (value === undefined || !Number.isFinite(value) || value < 0) {
+		return undefined
+	}
+
+	const progress = Math.trunc(value)
+	return progress <= 100 ? progress : undefined
 }
 
 const toHistoryMessage = (entry: HistoryWebMessage): MessagingHistoryMessage => {
@@ -298,7 +317,7 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 		result.syncType = syncType
 	}
 
-	const progress = sanitizeCount(hostRead(() => document.progress, 'invalid-history-sync'), 100)
+	const progress = sanitizeProgress(hostRead(() => document.progress, 'invalid-history-sync'))
 	if (progress !== undefined) {
 		result.progress = progress
 	}
@@ -564,12 +583,25 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 
 		const document = decodeHistorySync(chunkBytes)
 		const processed = processHistoryDocument(document)
+		// HB-1054: the gates above judged the NOTIFICATION's
+		// sync type; a document stating a different defined
+		// type must not inherit that verdict — a RECENT
+		// notification carrying a FULL document used to
+		// process and emit FULL conversations past the
+		// predicate's refusal, and the reverse emitted
+		// RECENT content the FULL gate had accepted on other
+		// terms. A defined mismatch refuses the chunk
+		// outright, before anything is emitted or tracked.
+		if (processed.syncType !== undefined && processed.syncType !== syncType) {
+			return false
+		}
+
 		const isLatest = !this.processedAnyChunk
 		this.processedAnyChunk = true
 		const chunkOrder =
 			sanitizeCount(hostRead(() => notification.chunkOrder, 'invalid-request'), 1_000_000) ??
 			sanitizeCount(hostRead(() => document.chunkOrder, 'invalid-history-sync'), 1_000_000)
-		const progress = sanitizeCount(hostRead(() => notification.progress, 'invalid-request'), 100) ?? processed.progress
+		const progress = sanitizeProgress(hostRead(() => notification.progress, 'invalid-request')) ?? processed.progress
 		const peerDataRequestSessionId = hostRead(() => notification.peerDataRequestSessionId, 'invalid-request')
 		const effectiveSyncType = processed.syncType ?? syncType
 
@@ -587,6 +619,20 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 				? { peerDataRequestSessionId }
 				: {})
 		})
+		// HB-987 addendum 1: the set emit runs host listeners
+		// synchronously, and a listener may dispose() this
+		// service mid-emit — dispose cleared the pause timer
+		// (not yet armed), and trackStatus then armed a fresh
+		// one on the disposed service. The callback suppressed
+		// itself while disposed, but a start() before expiry
+		// revived it and a stale 'paused' fired in the new run
+		// for the disposed run's episode. Recheck disposed
+		// after the emit: the chunk was processed and emitted,
+		// so the notification still counts as handled.
+		if (this.disposed) {
+			return true
+		}
+
 		this.trackStatus(effectiveSyncType, progress)
 		return true
 	}
@@ -678,6 +724,21 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 			return
 		}
 
+		// HB-918 addendum 2: a RECENT chunk short of 100 after
+		// an earlier episode completed starts a NEW episode —
+		// the completion latch belongs to the episode that
+		// finished, not to the instance. Without the reset the
+		// pause callback suppressed its report against the old
+		// latch and the second episode never reported either
+		// verdict.
+		// HB-918 addendum 2: a RECENT chunk short of 100 after
+		// an earlier episode completed starts a NEW episode —
+		// the completion latch belongs to the episode that
+		// finished, not to the instance. Without the reset the
+		// pause callback suppressed its report against the old
+		// latch and the second episode never reported either
+		// verdict.
+		this.recentCompleted = false
 		// Any other RECENT chunk (re)arms the pause timer; its expiry
 		// reports the sync paused exactly once per episode (a later
 		// chunk re-arms the report by clearing the latch below).

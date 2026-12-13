@@ -191,6 +191,15 @@ class WsTransport {
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     lastActivityAt = 0;
     options;
+    /**
+     * HB-1018 addendum 91: the URL as error messages may render
+     * it — protocol, host, and path only. The configured URL
+     * can carry credentials (userinfo, a signed-URL query
+     * token), and error text reaches onError handlers and
+     * third-party logs; the connection itself keeps using the
+     * full URL.
+     */
+    diagnosticUrl;
     constructor(options) {
         // HB-975 addendum 29: an array is not an options record.
         if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -324,6 +333,7 @@ class WsTransport {
         else {
             reconnect = reconnectOption;
         }
+        this.diagnosticUrl = `${parsedUrl.protocol}//${parsedUrl.host}${parsedUrl.pathname}`;
         this.options = {
             url,
             ...(headers !== undefined ? { headers } : {}),
@@ -371,7 +381,7 @@ class WsTransport {
                 // The constructor throws raw errors (e.g. SyntaxError for a
                 // malformed URL); the caller only ever sees TransportError.
                 this._state = 'closed';
-                const error = wrapSocketError(err, 'connect-failed', `connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`);
+                const error = wrapSocketError(err, 'connect-failed', `connection to ${this.diagnosticUrl} failed`);
                 this.emitError(error);
                 reject(copyTransportError(error));
                 // No socket exists, so no 'close' event will ever fire for
@@ -459,10 +469,10 @@ class WsTransport {
             });
             socket.on('error', (err) => {
                 if (!settled) {
-                    fail(wrapSocketError(err, 'connect-failed', `connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`));
+                    fail(wrapSocketError(err, 'connect-failed', `connection to ${this.diagnosticUrl} failed`));
                 }
                 else if (this.socket === socket) {
-                    this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${(0, errors_js_1.safeStringify)(this.options.url)}`));
+                    this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.diagnosticUrl}`));
                 }
             });
             socket.on('close', (code, reason) => {
@@ -511,7 +521,7 @@ class WsTransport {
         try {
             socket.send(data, (err) => {
                 if (err) {
-                    this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`));
+                    this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`));
                     // HB-891 addendum 4: an async write failure
                     // left the socket open and the session
                     // desynchronized — the frame is lost but
@@ -532,7 +542,7 @@ class WsTransport {
             });
         }
         catch (err) {
-            throw wrapSocketError(err, 'send-failed', `send on connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`);
+            throw wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
         }
     }
     sendTracked(data) {
@@ -547,7 +557,7 @@ class WsTransport {
             try {
                 socket.send(data, (err) => {
                     if (err) {
-                        const error = wrapSocketError(err, 'send-failed', `send on connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`);
+                        const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
                         this.emitError(error);
                         // HB-891 addendum 4: as send() — a failed
                         // write terminates the socket into the
@@ -567,7 +577,7 @@ class WsTransport {
                 });
             }
             catch (err) {
-                const error = wrapSocketError(err, 'send-failed', `send on connection to ${(0, errors_js_1.safeStringify)(this.options.url)} failed`);
+                const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
                 this.emitError(error);
                 reject(copyTransportError(error));
             }
@@ -759,7 +769,7 @@ class WsTransport {
             if (this.disposed || this.socket !== socket) {
                 return;
             }
-            this.emitError(new errors_js_1.TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${(0, errors_js_1.safeStringify)(this.options.url)}`));
+            this.emitError(new errors_js_1.TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.diagnosticUrl}`));
             try {
                 socket.terminate();
             }

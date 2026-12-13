@@ -511,7 +511,14 @@ export const withMediaSpoiler = (content: ContentInput): ContentInput => {
 		throw new KernelError('content/invalid-content', `the spoiler flag needs a readable "${kind}" media value`, { kind })
 	}
 
-	return { [kind]: { ...inner, spoiler: true } } as ContentInput
+	// HB-1004 addendum 198: the spread itself is guarded —
+	// an enumerable getter on the inner record threw raw
+	// out of the spread, past the slot guard above.
+	try {
+		return { [kind]: { ...inner, spoiler: true } } as ContentInput
+	} catch {
+		throw new KernelError('content/invalid-content', `the spoiler flag needs a readable "${kind}" media value`, { kind })
+	}
 }
 
 /** True when a media content value carries the spoiler mark (D-1506-A). */
@@ -573,7 +580,14 @@ export const withGroupStatus = (content: ContentInput): ContentInput => {
 		throw new KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind })
 	}
 
-	return { [kind]: { ...inner, groupStatus: true } } as ContentInput
+	// HB-1004 addendum 198: the spread itself is guarded,
+	// as on the spoiler surface above — an enumerable
+	// getter on the inner record threw raw out of it.
+	try {
+		return { [kind]: { ...(inner as Record<string, unknown>), groupStatus: true } } as ContentInput
+	} catch {
+		throw new KernelError('content/invalid-group-status', `the group status flag needs a readable "${kind}" content value`, { kind })
+	}
 }
 
 /** True when a content value carries the group status mark (D-2387-A). */

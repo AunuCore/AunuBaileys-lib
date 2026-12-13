@@ -131,7 +131,12 @@ test('HB-609 add. 47: a handled history-sync notification is receipted at once a
 	first.fire('message', msgNode(PEER, 'HIST1', encNode()))
 	await tick()
 	assert.equal(processorCalls, 1)
-	assert.equal(first.sent.filter((node) => node.tag === 'receipt').length, 1, 'the handled stanza draws its receipt immediately')
+	// HB-1035 add. 14: a handled history-sync stanza draws
+	// its delivery receipt AND the typed hist_sync receipt.
+	const receipts = first.sent.filter((node) => node.tag === 'receipt')
+	assert.equal(receipts.length, 2, 'the handled stanza draws its receipts immediately')
+	assert.deepEqual(receipts.map((node) => node.attrs.type), [undefined, 'hist_sync'])
+	assert.ok(receipts.every((node) => node.attrs.id === 'HIST1' && node.attrs.to === PEER))
 	first.fire('message', msgNode(PEER, 'HIST1', encNode()))
 	await tick()
 	assert.equal(processorCalls, 1, 'the redelivery is deduped')
@@ -158,7 +163,11 @@ test('HB-609 add. 47: a handled history-sync notification is receipted at once a
 	assert.equal(processorCalls, 1, 'the handled notification is not reprocessed after restart')
 	assert.equal(decryptCalls, 0, 'the durable marker is recognised before decryption')
 	assert.deepEqual(failures, [], 'no decrypt-failure strikes over an already handled notification')
-	assert.equal(second.sent.filter((node) => node.tag === 'receipt').length, 1, 'the owed receipt is re-sent')
+	// The owed receipts are re-sent: delivery + hist_sync
+	// (HB-1035 add. 14 facet 1).
+	const resent = second.sent.filter((node) => node.tag === 'receipt')
+	assert.equal(resent.length, 2, 'the owed receipts are re-sent')
+	assert.deepEqual(resent.map((node) => node.attrs.type), [undefined, 'hist_sync'])
 	second.svc.dispose()
 })
 
@@ -733,14 +742,17 @@ test('HB-676 add. 48: malformed injected-fetch shapes refuse structurally in the
 
 test('HB-984 add. 2: an incomplete first media record no longer shadows a complete sibling', () => {
 	const key = new Uint8Array(32).fill(1)
+	// The ready verdict requires the media hash beside the
+	// key and locator (fix321 media-inspect envelope rules).
+	const hash = new Uint8Array(32).fill(5)
 	const url = 'https://mmg.whatsapp.net/b'
-	const imageFirst = inspectMediaDownload({ imageMessage: { url }, videoMessage: { mediaKey: key, url } })
+	const imageFirst = inspectMediaDownload({ imageMessage: { url }, videoMessage: { mediaKey: key, url, fileSha256: hash } })
 	assert.equal(imageFirst.status, 'ready')
 	assert.equal(imageFirst.mediaType, 'video')
-	const instantFirst = inspectMediaDownload({ instantImageMessage: {}, imageMessage: { mediaKey: key, url } })
+	const instantFirst = inspectMediaDownload({ instantImageMessage: {}, imageMessage: { mediaKey: key, url, fileSha256: hash } })
 	assert.equal(instantFirst.status, 'ready')
 	assert.equal(instantFirst.mediaType, 'image')
-	const documentFirst = inspectMediaDownload({ documentMessage: { mediaKey: key }, stickerMessage: { mediaKey: key, url } })
+	const documentFirst = inspectMediaDownload({ documentMessage: { mediaKey: key }, stickerMessage: { mediaKey: key, url, fileSha256: hash } })
 	assert.equal(documentFirst.status, 'ready')
 	assert.equal(documentFirst.mediaType, 'sticker')
 	const onlyIncomplete = inspectMediaDownload({ imageMessage: { url } })

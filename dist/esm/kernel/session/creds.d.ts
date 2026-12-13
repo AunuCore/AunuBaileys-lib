@@ -1,9 +1,41 @@
-import type { KeyPairBytes } from './crypto.js';
+import { type KeyPairBytes } from './crypto.js';
 /** Key material as a host may supply it: raw bytes, or a base64 string. */
 export type KeyMaterialInput = Uint8Array | string;
 export interface RawKeyPair {
     public: KeyMaterialInput;
     private: KeyMaterialInput;
+}
+/**
+ * HB-1035 addendum 14 (facet 2): one app-state sync key as
+ * persisted. The byte fields are canonical base64 — the same
+ * encoding the auth-state adapter writes — so a record is
+ * JSON-native and survives every store unchanged. keyData is
+ * the 32-byte mutation key material the phone shares through
+ * the appStateSyncKeyShare protocol message; the five working
+ * keys derive from it at sync time, never persist derived.
+ */
+export interface AppStateSyncKeyRecord {
+    /** Canonical base64 of the key id bytes (1..1024 decoded bytes). */
+    keyId: string;
+    /** Canonical base64 of the 32-byte key data. */
+    keyData: string;
+    /** Canonical base64 of the optional key fingerprint (1..1024 decoded bytes). */
+    fingerprint?: string;
+    /** Epoch-seconds timestamp the share carried, when present. */
+    timestamp?: number;
+}
+/**
+ * HB-1035 addendum 14 (facet 3): one app-state collection's
+ * persisted sync state — the version the next fetch resumes
+ * from, the 128-byte LT hash, and the indexMac -> valueMac
+ * map the hash folds over (both canonical base64 of 32-byte
+ * values). Bounded like the patcher state it mirrors.
+ */
+export interface AppStateCollectionRecord {
+    version: number;
+    /** Canonical base64 of the 128-byte LT hash. */
+    hash: string;
+    indexValueMap: Record<string, string>;
 }
 export interface RawCredentials {
     identityKey: RawKeyPair;
@@ -25,6 +57,12 @@ export interface RawCredentials {
     lastAccountSyncTimestamp?: number;
     /** HB-1035 addendum 6: opaque props hash from the last props reply, echoed on the next props query. */
     lastPropHash?: string;
+    /** HB-1035 addendum 14: app-state sync keys shared by the phone, newest last. */
+    appStateSyncKeys?: AppStateSyncKeyRecord[];
+    /** HB-1035 addendum 14: persisted app-state collection states by collection name. */
+    appStateCollections?: Record<string, AppStateCollectionRecord>;
+    /** HB-1035 addendum 14: opaque companion_enc_static value from the success stanza, stored verbatim. */
+    companionEncStatic?: string;
 }
 export interface Credentials {
     identityKey: KeyPairBytes;
@@ -45,7 +83,15 @@ export interface Credentials {
     lastAccountSyncTimestamp?: number;
     /** HB-1035 addendum 6: see RawCredentials. */
     lastPropHash?: string;
+    /** HB-1035 addendum 14: see RawCredentials. */
+    appStateSyncKeys?: AppStateSyncKeyRecord[];
+    /** HB-1035 addendum 14: see RawCredentials. */
+    appStateCollections?: Record<string, AppStateCollectionRecord>;
+    /** HB-1035 addendum 14: see RawCredentials. */
+    companionEncStatic?: string;
 }
+export declare const MAX_APP_STATE_SYNC_KEYS = 16;
+export declare const MAX_APP_STATE_COLLECTIONS = 16;
 export declare const MAX_EPOCH_SECONDS = 4102444800;
 /**
  * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing

@@ -39,6 +39,7 @@ export type MediaDownloadUnavailableReason =
 	| 'missing-media'
 	| 'missing-media-key'
 	| 'missing-media-location'
+	| 'missing-media-hash'
 	| 'wrapper-cycle'
 	| 'wrapper-too-deep'
 
@@ -232,11 +233,20 @@ const spoilerOf = (node: RecordLike): boolean => {
 	// HB-1004 addendum 182: both reads are guarded — a throwing
 	// contextInfo (or isSpoiler) getter used to degrade the
 	// whole inspection to message-absent; unreadable is unspoiled.
+	// HB-687 addendum 2: the content shape carries the mark on
+	// the media record itself (`spoiler: true`, the form
+	// mediaSpoilerOf reads) — judging only the wire context
+	// flag reported such media unspoiled, and host blur policy
+	// keyed on this verdict showed it bare.
+	if (readField(node, 'spoiler') === true) {
+		return true
+	}
+
 	const context = readField(node, 'contextInfo')
 	return isRecord(context) && readField(context, 'isSpoiler') === true
 }
 
-type ExtractedMedia = { media: InspectedMedia; hasKey: boolean; hasLocation: boolean }
+type ExtractedMedia = { media: InspectedMedia; hasKey: boolean; hasLocation: boolean; hasHash: boolean }
 const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike; extracted?: ExtractedMedia } | undefined => {
 	// HB-984 addendum 2: candidates are collected in the
 	// established order and the first COMPLETE one wins — a
@@ -294,7 +304,7 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 	for (const candidate of candidates) {
 		const extracted = extractMedia(candidate.record, candidate.mediaType)
 		first ??= { ...candidate, extracted }
-		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash) {
 			return { ...candidate, extracted }
 		}
 	}
@@ -327,7 +337,7 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 			// caller re-extract and judge a second, possibly
 			// flipped, read of the half that just proved complete.
 			const extracted = extractMedia(half, mediaType)
-			if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+			if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash) {
 				return { mediaType, record: half, extracted }
 			}
 		}
@@ -351,7 +361,7 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 		// the stickerAudio branch — the extraction that proved
 		// completeness is the one the caller judges.
 		const extracted = extractMedia(image, 'product')
-		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash) {
 			return { mediaType: 'product', record: image, extracted }
 		}
 	}
@@ -431,7 +441,7 @@ type FoundMedia = { mediaType: MediaType; record: RecordLike; extracted?: Extrac
 /** True when the found candidate can actually be downloaded (usable key or plaintext pair, plus a location). */
 const isCompleteFound = (found: FoundMedia): boolean => {
 	const extracted = found.extracted ?? extractMedia(found.record, found.mediaType)
-	return (extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation
+	return (extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash
 }
 
 /**
@@ -547,8 +557,18 @@ const findLocation = (node: RecordLike): InspectedLocation | undefined => {
 		// corrupt degreesLatitude ('bad') shadowed a valid
 		// latitude fallback and a sound location reported
 		// missing-media.
-		const latitude = finiteNumber(readField(value, 'degreesLatitude')) ?? finiteNumber(readField(value, 'latitude'))
-		const longitude = finiteNumber(readField(value, 'degreesLongitude')) ?? finiteNumber(readField(value, 'longitude'))
+		// HB-609 addendum 73: the per-spelling judgement covers
+		// the coordinate domain too — a finite but out-of-range
+		// degreesLatitude (999) won the fallback choice and
+		// then failed the range gate below, discarding the
+		// valid latitude spelling beside it. An out-of-range
+		// spelling reads as absent for the fallback.
+		const inRange = (coordinate: number | undefined, bound: number): number | undefined =>
+			coordinate !== undefined && coordinate >= -bound && coordinate <= bound ? coordinate : undefined
+		const latitude =
+			inRange(finiteNumber(readField(value, 'degreesLatitude')), 90) ?? inRange(finiteNumber(readField(value, 'latitude')), 90)
+		const longitude =
+			inRange(finiteNumber(readField(value, 'degreesLongitude')), 180) ?? inRange(finiteNumber(readField(value, 'longitude')), 180)
 		// HB-633 addendum 6: coordinates are bound to their
 		// domains (the encoder refuses out-of-range values) —
 		// an impossible latitude/longitude used to report
@@ -599,7 +619,7 @@ const mimetypeFitsMediaType = (mimetype: string, mediaType: MediaType): boolean 
 	return domain === undefined || base.startsWith(domain)
 }
 
-const extractMedia = (record: RecordLike, mediaType: MediaType): { media: InspectedMedia; hasKey: boolean; hasLocation: boolean } => {
+const extractMedia = (record: RecordLike, mediaType: MediaType): ExtractedMedia => {
 	const media: InspectedMedia = {}
 	// HB-1004 addenda 8 + 17: snapshot every field exactly
 	// once and copy byte fields into the result. Re-reading a
@@ -703,7 +723,13 @@ const extractMedia = (record: RecordLike, mediaType: MediaType): { media: Inspec
 		media.fileLength = fileLength
 	}
 
-	return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined }
+	// HB-982 addendum 107: the plaintext digest is part of a
+	// complete media description — a record whose fileSha256
+	// is absent or wrong-length downloads on MAC alone but
+	// cannot be relayed or verified against its advertised
+	// digest, so it surfaces incomplete (missing-media-hash)
+	// instead of earning a plain ready verdict.
+	return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined, hasHash: media.fileSha256 !== undefined }
 }
 
 /**
@@ -755,18 +781,23 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 	// held pending while the walk continues to the location and
 	// the descent — it stands only when nothing complete is
 	// reachable. The first incomplete candidate met names it.
-	let pendingIncomplete: { reason: MediaDownloadUnavailableReason; mediaType: MediaType } | undefined
+	// HB-984 addendum 6: a stub verdict is pending in the
+	// same slot — the first tier-1 verdict met (stub or
+	// incomplete media) names the fallback, and a complete
+	// media or location found later in the walk outranks
+	// it, exactly as the descent tiers rank them.
+	let pending: { reason: MediaDownloadUnavailableReason; mediaType?: MediaType } | undefined
 	const pendingVerdict = (): MediaDownloadInspection =>
-		pendingIncomplete !== undefined ? unavailable(pendingIncomplete.reason, pendingIncomplete.mediaType) : unavailable('message-absent')
+		pending !== undefined ? unavailable(pending.reason, pending.mediaType) : unavailable('message-absent')
 
 	try {
 		for (;;) {
 			if (!isRecord(current)) {
-				return pendingIncomplete !== undefined ? pendingVerdict() : unavailable('message-absent')
+				return pending !== undefined ? pendingVerdict() : unavailable('message-absent')
 			}
 
 		if (visited.has(current)) {
-			return pendingIncomplete !== undefined ? pendingVerdict() : unavailable('wrapper-cycle')
+			return pending !== undefined ? pendingVerdict() : unavailable('wrapper-cycle')
 		}
 
 		visited.add(current)
@@ -790,9 +821,18 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 			spoiler = true
 		}
 
+		// HB-984 addendum 6: the stub no longer closes
+		// the walk — a wrapper node carrying a stub AND
+		// complete media below it answered the stub
+		// verdict without descending. The stub stands
+		// only when nothing complete is reachable.
+		// HB-984 addendum 5: the same discipline holds
+		// within one node — complete media or a location
+		// on the stub's own node outranks the stub
+		// verdict below instead of being discarded by it.
 		const stub = stubReason(current)
 		if (stub !== undefined) {
-			return unavailable(stub)
+			pending ??= { reason: stub }
 		}
 
 		const found = findMedia(current)
@@ -806,19 +846,24 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 				spoiler = true
 			}
 
-			const { media, hasKey, hasLocation } = found.extracted ?? extractMedia(found.record, found.mediaType)
+			const { media, hasKey, hasLocation, hasHash } = found.extracted ?? extractMedia(found.record, found.mediaType)
 			// The plaintext exception (HB-633 addendum 4): a blob
 			// whose hashes prove it was stored unencrypted downloads
 			// fine with NO media key (MediaService.downloadMedia),
 			// so reporting it 'missing-media-key' here contradicted
 			// the downloader and made hosts skip media that would
 			// have downloaded.
-			if ((hasKey || isPlaintextMedia(media)) && hasLocation) {
+			// HB-982 addendum 107: a keyed, located record whose
+			// plaintext digest is absent or wrong-length is
+			// incomplete the same way — it cannot be verified
+			// or relayed, so it does not earn a plain ready.
+			if ((hasKey || isPlaintextMedia(media)) && hasLocation && hasHash) {
 				return { status: 'ready', reason: 'ready', viewOnce, spoiler, wrappers: [...wrappers], mediaType: found.mediaType, media }
 			}
 
-			pendingIncomplete ??= {
-				reason: !hasKey && !isPlaintextMedia(media) ? 'missing-media-key' : 'missing-media-location',
+			pending ??= {
+				reason:
+					!hasKey && !isPlaintextMedia(media) ? 'missing-media-key' : !hasLocation ? 'missing-media-location' : 'missing-media-hash',
 				mediaType: found.mediaType
 			}
 		}
@@ -845,7 +890,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 
 		if (wrapper !== undefined) {
 			if (wrappers.length >= MAX_UNWRAP_DEPTH) {
-				return pendingIncomplete !== undefined ? pendingVerdict() : unavailable('wrapper-too-deep')
+				return pending !== undefined ? pendingVerdict() : unavailable('wrapper-too-deep')
 			}
 
 			wrappers.push(wrapper)
@@ -860,16 +905,16 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 
 			descents += 1
 			if (descents > MAX_UNWRAP_DEPTH) {
-				return pendingIncomplete !== undefined ? pendingVerdict() : unavailable('wrapper-too-deep')
+				return pending !== undefined ? pendingVerdict() : unavailable('wrapper-too-deep')
 			}
 
 			current = next
 		}
 	} catch {
-		return pendingIncomplete !== undefined ? pendingVerdict() : unavailable('message-absent')
+		return pending !== undefined ? pendingVerdict() : unavailable('message-absent')
 	}
 
-	if (pendingIncomplete !== undefined) {
+	if (pending !== undefined) {
 		return pendingVerdict()
 	}
 

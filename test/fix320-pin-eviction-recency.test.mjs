@@ -10,6 +10,7 @@
 // hit, so eviction tracks last use instead of first contact.
 
 import assert from 'node:assert/strict'
+import { createHash, createPrivateKey, createPublicKey } from 'node:crypto'
 import test from 'node:test'
 
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
@@ -26,11 +27,24 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // for eviction to bite at all.
 const PIN_CAP = 10_000
 
+// HB-795 add. 43 (3.0.22) companion hardening: the store
+// refuses small-order peer identity keys, so churn pins are
+// genuine X25519 public keys derived from seeded privates
+// (deterministic per seed, 0x05-prefixed wire form).
+const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const pinKeyCache = new Map()
 const pinKey = (seed) => {
-	const key = new Uint8Array(33)
-	key[0] = 5
-	key[1] = seed & 0xff
-	key[2] = (seed >> 8) & 0xff
+	let key = pinKeyCache.get(seed)
+	if (!key) {
+		const privateBytes = createHash('sha256').update(`pin-${seed}`).digest()
+		const privateKey = createPrivateKey({ key: Buffer.concat([PKCS8_X25519_PREFIX, privateBytes]), format: 'der', type: 'pkcs8' })
+		const publicBytes = createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).subarray(-32)
+		key = new Uint8Array(33)
+		key[0] = 5
+		key.set(publicBytes, 1)
+		pinKeyCache.set(seed, key)
+	}
+
 	return key
 }
 

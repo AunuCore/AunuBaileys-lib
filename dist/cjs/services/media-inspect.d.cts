@@ -12,7 +12,7 @@ export interface InspectedLocation {
     degreesLatitude: number;
     degreesLongitude: number;
 }
-export type MediaDownloadUnavailableReason = 'message-absent' | 'view-once-unavailable' | 'missing-media' | 'missing-media-key' | 'missing-media-location' | 'wrapper-cycle' | 'wrapper-too-deep';
+export type MediaDownloadUnavailableReason = 'message-absent' | 'view-once-unavailable' | 'missing-media' | 'missing-media-key' | 'missing-media-location' | 'missing-media-hash' | 'wrapper-cycle' | 'wrapper-too-deep';
 export interface MediaDownloadInspection {
     status: 'ready' | 'unavailable';
     reason: 'ready' | MediaDownloadUnavailableReason;

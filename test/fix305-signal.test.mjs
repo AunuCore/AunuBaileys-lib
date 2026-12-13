@@ -129,7 +129,7 @@ test('HB-625 add.4: InMemorySignalStore.saveSenderKeyState rejects a non-string 
 
 // ---------------------------------------------------------------- HB-570 addendum
 
-test('HB-570 addendum: resetPeer removes the pin first, so a failing session removal leaves no half-reset peer', async () => {
+test('HB-570 addendum 3: a failing session removal restores the pin, so a half-failed reset leaves no half-reset peer', async () => {
 	class FailOnceStore extends InMemorySignalStore {
 		constructor() {
 			super()
@@ -159,15 +159,18 @@ test('HB-570 addendum: resetPeer removes the pin first, so a failing session rem
 	const back = await b.encryptForPeer(A_ID, enc.encode('hi'))
 	assert.equal(dec.decode(await a.decryptFromPeer(B_ID, back.kind, back.body)), 'hi')
 	assert.ok(await storeA.loadSession(`${B_ID}.1`))
-	assert.ok(await storeA.loadPeerIdentity(`${B_ID}.1`))
+	const originalPin = await storeA.loadPeerIdentity(`${B_ID}.1`)
+	assert.ok(originalPin)
 
-	// The SECOND removal (session) fails: the pin is already gone
-	// and the session is untouched — the exact opposite of the
-	// half-reset the old order produced (session gone, stale pin
-	// still locking the peer's new identity out).
+	// The SECOND removal (session) fails: the pin removal is
+	// rolled back and the session is untouched — pin and session
+	// stay consistent, so ordinary traffic cannot silently
+	// re-pin the dead session's identity (HB-570 addendum 3;
+	// supersedes the pin-first-only order this test originally
+	// pinned).
 	storeA.failRemoveSession = true
 	await assert.rejects(() => a.resetPeer(B_ID), hasCode('signal/reset-failed'))
-	assert.equal(await storeA.loadPeerIdentity(`${B_ID}.1`), undefined, 'pin removal did not land first')
+	assert.deepEqual(await storeA.loadPeerIdentity(`${B_ID}.1`), originalPin, 'pin was not restored after the failed session removal')
 	assert.ok(await storeA.loadSession(`${B_ID}.1`), 'session was removed before the pin')
 
 	// A retry with a healthy store completes the reset.

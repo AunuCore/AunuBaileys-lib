@@ -22,6 +22,14 @@ export declare class PresenceService implements DomainService {
     dispose(): void;
     private handlePresence;
     private handleChatstate;
+    /**
+     * HB-1004 addendum 200: snapshot the session identity
+     * under a guard — a creds/me/id/name getter throwing
+     * escaped raw before the not-authenticated verdict
+     * could form. An identity that cannot be read is an
+     * identity not known.
+     */
+    private snapshotIdentity;
     private emitPresence;
     sendPresenceUpdate(type: PresenceType, jid?: string): Promise<void>;
     presenceSubscribe(jid: string): Promise<void>;

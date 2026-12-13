@@ -20,6 +20,14 @@
 // per connection), and exposes `sendNode(node)` — rig-wide (all open
 // connections) and per connection — so a test can push stanzas to the
 // client through the same encrypted channel.
+//
+// HB-1035 addendum 14 rig extensions: the rig also records the raw
+// decrypted frame bytes aligned with `receivedNodes`
+// (`receivedFrames`, so a test can byte-compare a stanza the real
+// client emitted), the decoded-handshake ClientPayload bytes per
+// connection (`clientPayloads`, so payload assertions run on the
+// bytes the client actually sent), and accepts an `onHandshake`
+// hook fired the moment a connection's transport cipher exists.
 
 import { WebSocketServer } from 'ws'
 
@@ -77,7 +85,7 @@ const buildChain = (rootPair, serverIdentity) => {
  *   to send back, or undefined for silence.
  */
 export const startFakeServer = async (options = {}) => {
-	const { onStanza, script } = options
+	const { onStanza, script, onHandshake } = options
 	const rootPair = generateX25519KeyPair()
 	const serverIdentity = generateX25519KeyPair()
 	const certChain = buildChain(rootPair, serverIdentity)
@@ -87,6 +95,8 @@ export const startFakeServer = async (options = {}) => {
 	const { port } = wss.address()
 
 	const receivedNodes = []
+	const receivedFrames = []
+	const clientPayloads = []
 	const connections = []
 
 	wss.on('connection', (socket) => {
@@ -101,6 +111,8 @@ export const startFakeServer = async (options = {}) => {
 
 		const connection = {
 			receivedNodes: [],
+			receivedFrames: [],
+			clientPayload: undefined,
 			closed: false,
 			sendNode(node) {
 				if (!cipher) {
@@ -146,12 +158,25 @@ export const startFakeServer = async (options = {}) => {
 							continue
 						}
 
-						responder.acceptClientFinish(frame)
+						const finish = responder.acceptClientFinish(frame)
+						connection.clientPayload = finish.clientPayload
+						clientPayloads.push(finish.clientPayload)
 						cipher = responder.transport()
+						if (onHandshake !== undefined) {
+							try {
+								onHandshake(connection)
+							} catch {
+								// Observation must never break the rig.
+							}
+						}
+
 						continue
 					}
 
-					const node = decodeNode(cipher.decrypt(frame))
+					const plain = cipher.decrypt(frame)
+					const node = decodeNode(plain)
+					connection.receivedFrames.push(plain)
+					receivedFrames.push(plain)
 					connection.receivedNodes.push(node)
 					receivedNodes.push(node)
 					if (onStanza !== undefined) {
@@ -179,6 +204,10 @@ export const startFakeServer = async (options = {}) => {
 		serverIdentity,
 		/** Every decrypted inbound node, in arrival order, across connections. */
 		receivedNodes,
+		/** Raw decrypted frame bytes aligned index-for-index with receivedNodes. */
+		receivedFrames,
+		/** ClientPayload bytes from each completed handshake, in order. */
+		clientPayloads,
 		/** One entry per accepted socket, in accept order. */
 		connections,
 		/** Push a stanza to every open connection through its cipher. */

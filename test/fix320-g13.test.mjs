@@ -6,7 +6,7 @@
 // success statuses. Fully offline against stubs and in-memory stores.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -297,9 +297,17 @@ test('HB-974 add. 12: fractional sound-sticker seconds/maxSeconds are refused, n
 
 // ---- HB-974 addendum 7 --------------------------------------------------------
 
+// HB-795 add. 43 / HB-625 add. 22 (3.0.22): normalization proves
+// pair consistency, so fixtures carry genuine X25519 pairs.
+const fixturePair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	const pub = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
+	const priv = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)
+	return { public: new Uint8Array(pub), private: new Uint8Array(priv) }
+}
 const rawCreds = (patch = {}) => ({
-	identityKey: { public: new Uint8Array(32).fill(1), private: new Uint8Array(32).fill(2) },
-	noiseKey: { public: new Uint8Array(32).fill(3), private: new Uint8Array(32).fill(4) },
+	identityKey: fixturePair(),
+	noiseKey: fixturePair(),
 	registrationId: 4242,
 	...patch
 })
@@ -819,15 +827,15 @@ test('HB-974 add. 18: media outcomes and inspected file lengths take their domai
 	assert.equal((await goodUploadService.uploadMedia(new Uint8Array([1]), { mediaType: 'image' })).directPath, '/v/a')
 
 	const fractional = inspectMediaDownload({
-		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1.9 }
+		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1.9, fileSha256: new Uint8Array(32).fill(5) }
 	})
 	assert.equal(fractional.media.fileLength, undefined, 'a fractional fileLength is omitted, not truncated to 1')
 	const astronomical = inspectMediaDownload({
-		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1e21 }
+		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1e21, fileSha256: new Uint8Array(32).fill(5) }
 	})
 	assert.equal(astronomical.media.fileLength, undefined)
 	const honest = inspectMediaDownload({
-		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1234 }
+		imageMessage: { mediaKey: new Uint8Array(32), directPath: '/v/a', fileLength: 1234, fileSha256: new Uint8Array(32).fill(5) }
 	})
 	assert.equal(honest.media.fileLength, 1234)
 	assert.equal(honest.status, 'ready')

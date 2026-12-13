@@ -19,7 +19,7 @@ import {
 	type KeyObject
 } from 'node:crypto'
 
-import { SessionError } from '../errors.js'
+import { safeStringify, SessionError } from '../errors.js'
 
 export interface KeyPairBytes {
 	publicKey: Buffer
@@ -96,6 +96,40 @@ export const generateEd25519KeyPair = (): KeyPairBytes => {
 	return exportRawPair(publicKey, privateKey)
 }
 
+// HB-795 addendum 43 / HB-625 addendum 22: derive the X25519
+// public key a private key actually pairs with, so the creds
+// normalization boundary can refuse a public-A/private-B pair
+// (or an all-zero public key) as bad-credentials at load time
+// instead of letting the handshake blame the peer's curve
+// point. The private key enters as a PKCS#8 DER document (the
+// fixed 16-byte X25519 prefix plus the 32 raw bytes) because a
+// JWK private key cannot be constructed without already
+// knowing the public half this derivation exists to compute.
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+
+export const deriveX25519PublicKey = (privateKey: Uint8Array): Buffer => {
+	if (intrinsicLength(privateKey) !== 32) {
+		throw new SessionError('bad-key-material', 'an X25519 private key must be 32 bytes to derive its public key')
+	}
+
+	try {
+		const der = Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(intrinsicSubarray(privateKey, 0, 32))])
+		const privateObject = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })
+		const exported = createPublicKey(privateObject).export({ format: 'jwk' }) as { x?: string }
+		if (!exported.x) {
+			throw new SessionError('key-export-failed', 'derived X25519 public key could not be exported as raw bytes')
+		}
+
+		return Buffer.from(exported.x, 'base64url')
+	} catch (error) {
+		if (error instanceof SessionError) {
+			throw error
+		}
+
+		throw new SessionError('bad-key-material', 'an X25519 private key could not be used to derive its public key')
+	}
+}
+
 const privateKeyObject = (crv: 'X25519' | 'Ed25519', pair: KeyPairBytes): KeyObject => {
 	return createPrivateKey({ key: jwkFromRaw(crv, pair.publicKey, pair.privateKey), format: 'jwk' })
 }
@@ -157,13 +191,33 @@ const requireCipherParams = (key: Uint8Array, iv: Uint8Array): void => {
 	}
 }
 
+// HB-1004 addendum 193: the AAD presence/length decision reads
+// the intrinsic view length — a shadowed `length: 0` over real
+// AAD bytes used to skip setAAD silently, encrypting without
+// the associated data the caller supplied (and decrypt then
+// failed authentication against the real AAD). An unmeasurable
+// AAD is a structured refusal, never a silent skip.
+const aadBytes = (aad: Uint8Array | undefined): Buffer | undefined => {
+	if (aad === undefined) {
+		return undefined
+	}
+
+	const length = intrinsicLength(aad)
+	if (length < 0) {
+		throw new SessionError('bad-cipher-aad', 'AES-GCM associated data is not a usable byte view')
+	}
+
+	return length > 0 ? Buffer.from(intrinsicSubarray(aad, 0, length)) : undefined
+}
+
 /** AES-256-GCM encrypt; output is ciphertext with the 16-byte tag appended. */
 export const aesGcmEncrypt = (key: Uint8Array, iv: Uint8Array, plaintext: Uint8Array, aad?: Uint8Array): Buffer => {
 	requireCipherParams(key, iv)
+	const aadBuffer = aadBytes(aad)
 	try {
 		const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_LENGTH })
-		if (aad && aad.length > 0) {
-			cipher.setAAD(Buffer.from(aad))
+		if (aadBuffer) {
+			cipher.setAAD(aadBuffer)
 		}
 
 		const body = Buffer.concat([cipher.update(plaintext), cipher.final()])
@@ -187,11 +241,12 @@ export const aesGcmDecrypt = (key: Uint8Array, iv: Uint8Array, ciphertext: Uint8
 
 	const body = intrinsicSubarray(ciphertext, 0, ciphertextLength - GCM_TAG_LENGTH)
 	const tag = intrinsicSubarray(ciphertext, ciphertextLength - GCM_TAG_LENGTH)
+	const aadBuffer = aadBytes(aad)
 	try {
 		const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_LENGTH })
 		decipher.setAuthTag(Buffer.from(tag))
-		if (aad && aad.length > 0) {
-			decipher.setAAD(Buffer.from(aad))
+		if (aadBuffer) {
+			decipher.setAAD(aadBuffer)
 		}
 
 		return Buffer.concat([decipher.update(body), decipher.final()])
@@ -217,7 +272,10 @@ export const hkdfSha256 = (ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, 
 	// RFC 5869 caps the output at 255 hash outputs; node:crypto enforces the
 	// same bound with a raw error, so the range is checked here first.
 	if (!Number.isInteger(length) || length < 1 || length > 255 * 32) {
-		throw new SessionError('bad-hkdf-length', `HKDF output length must be an integer in [1, ${255 * 32}], got ${String(length)}`)
+		// HB-1004 addendum 193: safeStringify, not String() — a
+		// length whose toString throws escaped raw from inside
+		// the structured refusal itself.
+		throw new SessionError('bad-hkdf-length', `HKDF output length must be an integer in [1, ${255 * 32}], got ${safeStringify(length)}`)
 	}
 
 	try {
@@ -233,7 +291,10 @@ export const counterIv = (counter: number): Buffer => {
 	// 32-bit range would silently wrap into another frame's nonce, so it is
 	// rejected instead of coerced.
 	if (!Number.isInteger(counter) || counter < 0 || counter > 0xffffffff) {
-		throw new SessionError('bad-counter', `frame counter must be an integer in [0, 4294967295], got ${String(counter)}`)
+		// HB-1004 addendum 193: safeStringify, not String() — a
+		// counter whose toString throws escaped raw from inside
+		// the structured refusal itself.
+		throw new SessionError('bad-counter', `frame counter must be an integer in [0, 4294967295], got ${safeStringify(counter)}`)
 	}
 
 	const iv = Buffer.alloc(12)
@@ -276,9 +337,21 @@ function modInv(value: bigint, modulus: bigint): bigint {
 const modP = (value: bigint): bigint => ((value % ED_P) + ED_P) % ED_P
 
 const bytesToBigIntLE = (bytes: Uint8Array): bigint => {
+	// HB-1004 addendum 193: iterate the intrinsic view, never
+	// the shadowable `length` — a 32-byte view claiming 100
+	// walked past its end into BigInt(undefined), a raw
+	// TypeError out of xeddsaVerify. An unmeasurable view
+	// converts as zero; every caller gates exact lengths
+	// intrinsically before converting.
+	const length = intrinsicLength(bytes)
+	if (length < 0) {
+		return 0n
+	}
+
+	const view = intrinsicSubarray(bytes, 0, length)
 	let value = 0n
-	for (let index = bytes.length - 1; index >= 0; index -= 1) {
-		value = (value << 8n) | BigInt(bytes[index]!)
+	for (let index = length - 1; index >= 0; index -= 1) {
+		value = (value << 8n) | BigInt(view[index]!)
 	}
 
 	return value
@@ -404,9 +477,13 @@ export const xeddsaVerify = (publicKey: Uint8Array, message: Uint8Array, signatu
 
 	const y = modP((u - 1n) * modInv(u + 1n, ED_P))
 	const edwardsPublic = bigIntToBytesLE(y, 32)
-	const signBit = signature[63]! & 0x80
+	// HB-1004 addendum 193: read and copy the signature
+	// through the intrinsic view — the exact-length gate
+	// above is intrinsic, so the bytes consumed must be too.
+	const signatureView = intrinsicSubarray(signature, 0, 64)
+	const signBit = signatureView[63]! & 0x80
 	edwardsPublic[31] = (edwardsPublic[31]! & 0x7f) | signBit
-	const edwardsSignature = Buffer.from(signature)
+	const edwardsSignature = Buffer.from(signatureView)
 	edwardsSignature[63] = edwardsSignature[63]! & 0x7f
 	return ed25519Verify(edwardsPublic, message, edwardsSignature)
 }

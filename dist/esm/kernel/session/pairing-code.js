@@ -347,20 +347,40 @@ const findChildOfTag = (node, tag, snapshots) => {
     }
     return undefined;
 };
+// HB-1004 addendum 199: the node walks below are iterative
+// with a depth cap and a visited set. Wire-decoded nodes are
+// acyclic and depth-capped by the decoder (MAX_NODE_DEPTH),
+// but these walks also serve public surfaces that accept
+// host-built nodes verbatim — a cyclic node or one nested
+// 200.000 levels deep used to blow the stack with a raw
+// RangeError carrying no code. Past the cap (or on a revisit)
+// the walk simply finds nothing, the same verdict as an
+// absent node.
+const MAX_PAIRING_NODE_DEPTH = 512;
 const findDescendant = (node, tag, snapshots) => {
     if (!node || typeof node !== 'object') {
         return undefined;
     }
-    if (snapshotNode(node, snapshots).tag === tag) {
-        return node;
-    }
-    for (const entry of childEntriesOf(node, snapshots)) {
-        if (!isChildNode(entry, snapshots)) {
+    // Pre-order, children in document order — the same first
+    // match the recursive walk returned, driven by an
+    // explicit stack (children pushed in reverse).
+    const visited = new WeakSet();
+    const stack = [{ node, depth: 0 }];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (current.depth > MAX_PAIRING_NODE_DEPTH || visited.has(current.node)) {
             continue;
         }
-        const found = findDescendant(entry, tag, snapshots);
-        if (found) {
-            return found;
+        visited.add(current.node);
+        if (snapshotNode(current.node, snapshots).tag === tag) {
+            return current.node;
+        }
+        const children = childEntriesOf(current.node, snapshots);
+        for (let index = children.length - 1; index >= 0; index -= 1) {
+            const entry = children[index];
+            if (isChildNode(entry, snapshots)) {
+                stack.push({ node: entry, depth: current.depth + 1 });
+            }
         }
     }
     return undefined;
@@ -399,12 +419,25 @@ export const extractPairingReference = (node) => {
     // The pre-order search below tries each link node in
     // document order (its ref children, then its own bytes)
     // and returns as soon as one yields a usable ref.
-    const search = (current) => {
-        if (!current || typeof current !== 'object') {
-            return undefined;
+    // HB-1004 addendum 199: iterative pre-order with the
+    // depth cap and visited set findDescendant carries — a
+    // cyclic or over-deep host node yields no ref instead of
+    // a raw RangeError. Each link node is still tried in
+    // document order (its ref children, then its own bytes)
+    // before the walk descends.
+    if (!node || typeof node !== 'object') {
+        return undefined;
+    }
+    const visited = new WeakSet();
+    const stack = [{ node, depth: 0 }];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (current.depth > MAX_PAIRING_NODE_DEPTH || visited.has(current.node)) {
+            continue;
         }
-        if (snapshotNode(current, snapshots).tag === 'link_code_companion_reg') {
-            for (const entry of childEntriesOf(current, snapshots)) {
+        visited.add(current.node);
+        if (snapshotNode(current.node, snapshots).tag === 'link_code_companion_reg') {
+            for (const entry of childEntriesOf(current.node, snapshots)) {
                 if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'ref') {
                     continue;
                 }
@@ -413,23 +446,20 @@ export const extractPairingReference = (node) => {
                     return bytes;
                 }
             }
-            const own = bytesOf(current, snapshots);
+            const own = bytesOf(current.node, snapshots);
             if (own !== undefined) {
                 return own;
             }
         }
-        for (const entry of childEntriesOf(current, snapshots)) {
-            if (!isChildNode(entry, snapshots)) {
-                continue;
-            }
-            const found = search(entry);
-            if (found !== undefined) {
-                return found;
+        const children = childEntriesOf(current.node, snapshots);
+        for (let index = children.length - 1; index >= 0; index -= 1) {
+            const entry = children[index];
+            if (isChildNode(entry, snapshots)) {
+                stack.push({ node: entry, depth: current.depth + 1 });
             }
         }
-        return undefined;
-    };
-    return search(node);
+    }
+    return undefined;
 };
 /**
  * The companion-finish stanza (PARTIAL sub-shape: the record fixes the

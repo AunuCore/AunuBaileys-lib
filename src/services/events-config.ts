@@ -194,13 +194,19 @@ export type ServiceEventMap = {
 //     where `index` is the SyncActionData.index JSON parts array.
 //   chats.lock: { id, locked: !!locked }
 //
-// Why this stays BLOCKED: this tree has no app-state RECEIVE pipeline
-// — there is no SyncdPatch/SyncdSnapshot decoder, no processSyncAction
-// equivalent, and the credentials carry no app-state sync keys (they
-// only ever arrive via migration). src/services/appstate.ts is the
-// SEND side only, and even it expands LT-hashes under a recorded
-// verification debt. Until a receive pipeline exists, tightening
-// these payload types would describe events nothing can produce.
+// Why this stays BLOCKED: HB-1035 addendum 14 built the app-state
+// RECEIVE pipeline — credentials now carry the shared sync keys,
+// src/services/appstate.ts decodes and MAC-verifies
+// SyncdSnapshot/SyncdPatch payloads, and the client core resyncs
+// the recorded collections, surfacing verified actions on its
+// 'appstate-sync' event. What still does not exist is the
+// processSyncAction equivalent that derives these typed service
+// events (labels.*, chats.lock, …) from the applied actions —
+// the actions surface raw (index parts + action field + inner
+// bytes) for host derivation. Until that derivation exists,
+// tightening these payload types would describe events nothing
+// can produce. The LT-hash expansion also still carries its
+// recorded verification debt.
 
 /**
  * The v3 client configuration surface (options carried over; the

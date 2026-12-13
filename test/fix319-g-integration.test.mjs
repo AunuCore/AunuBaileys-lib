@@ -119,6 +119,9 @@ test('HB-1018 add. 25: media-inspect drops a control-bearing mimetype and locato
 		imageMessage: {
 			mediaKey: new Uint8Array(32).fill(1),
 			directPath: '/v/x',
+			// The ready verdict requires the media hash
+			// (fix321 media-inspect envelope rules).
+			fileSha256: new Uint8Array(32).fill(5),
 			mimetype: `image/webp${CTRL}`
 		}
 	})
@@ -339,14 +342,26 @@ test('HB-1004 add. 68: shadowed length/byteLength cannot pass media-inspect key/
 	const realKey = new Uint8Array(32).fill(7)
 	Object.defineProperty(realKey, 'length', { value: 1 })
 	Object.defineProperty(realKey, 'byteLength', { value: 1 })
+	// A 1-byte hash shadowed to 32 cannot pass the hash gate:
+	// with the hash now required for ready, the lie refuses
+	// as missing-media-hash instead of being dropped.
 	const lyingHash = new Uint8Array(1)
 	Object.defineProperty(lyingHash, 'byteLength', { value: 32 })
-	const ready = inspectMediaDownload({
+	const hashRefused = inspectMediaDownload({
 		imageMessage: { mediaKey: realKey, directPath: '/v/x', fileSha256: lyingHash }
+	})
+	assert.equal(hashRefused.status, 'unavailable')
+	assert.equal(hashRefused.reason, 'missing-media-hash')
+
+	const realHash = new Uint8Array(32).fill(5)
+	Object.defineProperty(realHash, 'length', { value: 1 })
+	Object.defineProperty(realHash, 'byteLength', { value: 1 })
+	const ready = inspectMediaDownload({
+		imageMessage: { mediaKey: realKey, directPath: '/v/x', fileSha256: realHash }
 	})
 	assert.equal(ready.status, 'ready')
 	assert.equal(ready.media.mediaKey.length, 32)
-	assert.equal(ready.media.fileSha256, undefined)
+	assert.equal(ready.media.fileSha256.length, 32)
 })
 
 test('HB-1004 add. 68: shadowed length cannot make view-once credentials usable', () => {

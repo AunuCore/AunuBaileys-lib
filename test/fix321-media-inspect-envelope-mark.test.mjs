@@ -18,7 +18,7 @@ const parsed = (viewOnce) => ({
 	id: 'm1',
 	chatId: '111@s.whatsapp.net',
 	viewOnce,
-	content: { image: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x' } }
+	content: { image: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(32).fill(5) } }
 })
 
 test('item 26: envelope version strings mark the inspection view-once', () => {
@@ -36,9 +36,9 @@ test('item 26 controls: non-version values stay unmarked, true/1 and wrappers st
 	assert.equal(inspectMediaDownload(parsed(true)).viewOnce, true)
 	assert.equal(inspectMediaDownload(parsed(1)).viewOnce, true)
 	const wrapped = inspectMediaDownload({
-		viewOnceMessage: { message: { imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x' } } }
+		viewOnceMessage: { message: { imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(32).fill(5) } } }
 	})
 	assert.equal(wrapped.viewOnce, true)
-	const mediaNumeric = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x', viewOnce: 1 } })
+	const mediaNumeric = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x', viewOnce: 1, fileSha256: new Uint8Array(32).fill(5) } })
 	assert.equal(mediaNumeric.viewOnce, true, 'the media-level numeric mark keeps its recorded inspector reading')
 })

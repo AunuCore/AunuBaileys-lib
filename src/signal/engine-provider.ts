@@ -33,8 +33,8 @@ import type {
 	SignalProvider,
 	SignedPreKeyRecord
 } from './provider.js'
-import { isKeyPairConsistent } from './signal-store.js'
-import type { SenderKeyState, SignalStore, StoredIdentityKeyPair } from './signal-store.js'
+import { isKeyPairConsistent, isLowOrderCurvePoint } from './signal-store.js'
+import type { SenderKeyState, SessionPruneTombstone, SignalStore, StoredIdentityKeyPair } from './signal-store.js'
 
 const MAX_REGISTRATION_ID = 0x3fff
 const MAX_KEY_ID = 0x7fffffff
@@ -118,6 +118,8 @@ const MAX_RECEIVING_CHAINS_PER_SESSION = 64
  * total footprint stays bounded (invariant A).
  */
 const MAX_RETIRED_SENDER_KEY_IDS = 64
+/** HB-627 addendum 9: prune tombstones retained per session address (one per pruned chain, newest last). */
+const MAX_PRUNE_TOMBSTONES_PER_ADDRESS = 64
 /**
  * Bound on one serialised signal operation and on the identity
  * bootstrap (HB-577): the same 30s default the per-chat locks and
@@ -189,6 +191,8 @@ interface PinnedSignalStoreSlots {
 	saveRetiredSenderKeyIds: SignalStore['saveRetiredSenderKeyIds']
 	loadGroupSenderKeyHolders: SignalStore['loadGroupSenderKeyHolders']
 	saveGroupSenderKeyHolders: SignalStore['saveGroupSenderKeyHolders']
+	loadSessionPruneTombstones: SignalStore['loadSessionPruneTombstones']
+	saveSessionPruneTombstones: SignalStore['saveSessionPruneTombstones']
 }
 
 const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): SignalStore => {
@@ -278,6 +282,12 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			: {}),
 		...(typeof pinned.saveGroupSenderKeyHolders === 'function'
 			? { saveGroupSenderKeyHolders: (groupId: string, holders: GroupSenderKeyHolders) => callSlot('saveGroupSenderKeyHolders', () => pinned.saveGroupSenderKeyHolders, (fn) => fn.call(store, groupId, holders)) }
+			: {}),
+		...(typeof pinned.loadSessionPruneTombstones === 'function'
+			? { loadSessionPruneTombstones: (address: string) => callSlot('loadSessionPruneTombstones', () => pinned.loadSessionPruneTombstones, (fn) => fn.call(store, address)) }
+			: {}),
+		...(typeof pinned.saveSessionPruneTombstones === 'function'
+			? { saveSessionPruneTombstones: (address: string, tombstones: SessionPruneTombstone[]) => callSlot('saveSessionPruneTombstones', () => pinned.saveSessionPruneTombstones, (fn) => fn.call(store, address, tombstones)) }
 			: {})
 	}
 }
@@ -367,13 +377,27 @@ const isPublicKey = (value: unknown): value is Uint8Array => {
 		return false
 	}
 
+	let nonZero = false
 	for (let index = 1; index < 33; index += 1) {
 		if (value[index] !== 0) {
-			return true
+			nonZero = true
+			break
 		}
 	}
 
-	return false
+	if (!nonZero) {
+		return false
+	}
+
+	// HB-609 addendum 75: shape is not curve validity — a
+	// small-order point (u=1, u=p-1, and their non-canonical
+	// spellings) passed this predicate at the bundle guard, the
+	// pkmsg/msg mirrors and the distribution parse, then failed
+	// inside the engine as a strike-class decrypt failure (or
+	// poisoned group state no same-id distribution could heal).
+	// No genuine key pair ever carries one, so the one shared
+	// predicate refuses it at every boundary at once.
+	return !isLowOrderCurvePoint(value.subarray(1, 33))
 }
 
 /**
@@ -672,8 +696,11 @@ const MAX_PENDING_PEER_IDENTITIES = 10_000
  * records, and pruning must never break a store the engine
  * asked for.
  */
-const pruneSerializedReceivingChains = (serialized: unknown): unknown => {
-	if (!isRecord(serialized) || !isRecord(serialized['_sessions'])) return serialized
+const pruneSerializedReceivingChains = (
+	serialized: unknown
+): { serialized: unknown; evictions: SessionPruneTombstone[] } => {
+	const evictions: SessionPruneTombstone[] = []
+	if (!isRecord(serialized) || !isRecord(serialized['_sessions'])) return { serialized, evictions }
 	for (const entry of Object.values(serialized['_sessions'])) {
 		if (!isRecord(entry) || !isRecord(entry['_chains'])) continue
 		const chains = entry['_chains']
@@ -683,13 +710,23 @@ const pruneSerializedReceivingChains = (serialized: unknown): unknown => {
 		// forever. Keep the highest counters, the same 200 budget
 		// the group path uses; older skipped keys are the least
 		// likely to still be redelivered.
-		for (const chain of Object.values(chains)) {
+		// HB-627 addendum 9: every key this trim drops unused is
+		// reported as a tombstone, so the decrypt pre-check can
+		// tell a pruned-never-delivered message from a replay.
+		for (const [chainId, chain] of Object.entries(chains)) {
 			if (!isRecord(chain) || chain['chainType'] !== 2 || !isRecord(chain['messageKeys'])) continue
 			const counters = Object.keys(chain['messageKeys'])
 			if (counters.length <= MAX_SKIPPED_MESSAGE_KEYS) continue
 			counters.sort((a, b) => Number(b) - Number(a))
+			let evictedThrough = -1
 			for (const counter of counters.slice(MAX_SKIPPED_MESSAGE_KEYS)) {
 				delete chain['messageKeys'][counter]
+				const numeric = Number(counter)
+				if (Number.isInteger(numeric) && numeric > evictedThrough) evictedThrough = numeric
+			}
+
+			if (evictedThrough >= 0) {
+				evictions.push({ chainId, evictedThrough, wholeChain: false })
 			}
 		}
 		const receiving = Object.entries(chains).filter(
@@ -721,11 +758,23 @@ const pruneSerializedReceivingChains = (serialized: unknown): unknown => {
 				if (holdsSkippedKeys(pair[1]) === wantSkipped) keep.add(pair[0])
 			}
 		}
-		for (const [chainId] of receiving) {
-			if (!keep.has(chainId)) delete chains[chainId]
+		for (const [chainId, chain] of receiving) {
+			if (keep.has(chainId)) continue
+			// HB-627 addendum 9: a chain removed entire leaves a
+			// whole-chain tombstone at its final counter — a
+			// delayed message on it classifies as
+			// corrupt-skipped-key, never as a strike.
+			if (isRecord(chain) && isRecord(chain['chainKey'])) {
+				const counter = chain['chainKey']['counter']
+				if (typeof counter === 'number' && Number.isInteger(counter) && counter >= 0) {
+					evictions.push({ chainId, evictedThrough: counter, wholeChain: true })
+				}
+			}
+
+			delete chains[chainId]
 		}
 	}
-	return serialized
+	return { serialized, evictions }
 }
 
 /**
@@ -734,13 +783,21 @@ const pruneSerializedReceivingChains = (serialized: unknown): unknown => {
  * capture in DeviceHintStorageView uses this too, so a retried
  * write can never resurrect the unpruned record.
  */
-const serializeSessionRecordForStore = (session: { serialize(): unknown }): string =>
-	JSON.stringify(pruneSerializedReceivingChains(session.serialize()))
+const serializeSessionRecordForStore = (
+	session: { serialize(): unknown }
+): { serialized: string; evictions: SessionPruneTombstone[] } => {
+	const pruned = pruneSerializedReceivingChains(session.serialize())
+	return { serialized: JSON.stringify(pruned.serialized), evictions: pruned.evictions }
+}
 
 /** Adapter from our pluggable SignalStore to the engine's storage shape. */
 class EngineStorageAdapter implements EngineStorage {
 	private readonly store: SignalStore
 	private readonly ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>
+	/** HB-627 addendum 9: reports what the record prune evicted, per save. */
+	private readonly onSessionPruneEvictions:
+		| ((address: string, evictions: SessionPruneTombstone[]) => void)
+		| undefined
 	/**
 	 * TOFU pins staged by isTrustedIdentity but not yet committed
 	 * (HB-550 facet). The engine asks the trust question in the
@@ -840,17 +897,32 @@ class EngineStorageAdapter implements EngineStorage {
 	}
 	constructor(
 		store: SignalStore,
-		ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>
+		ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>,
+		onSessionPruneEvictions?: (address: string, evictions: SessionPruneTombstone[]) => void
 	) {
 		this.store = store
 		this.ensureIdentity = ensureIdentity
+		this.onSessionPruneEvictions = onSessionPruneEvictions
 	}
 
 	/** Persist a staged pin after the operation that asked for it succeeded. */
 	async commitPendingPeerIdentity(canonical: string): Promise<void> {
 		const pending = this.pendingPeerIdentities.get(canonical)
 		if (pending === undefined) return
-		await this.store.savePeerIdentity(canonical, new Uint8Array(pending))
+		// HB-660 addendum 9: a pin-commit write failure is a
+		// store failure, like the read arms beside it — the raw
+		// host error used to surface as encrypt-failed /
+		// session-init-failed, indistinguishable from a broken
+		// peer session.
+		try {
+			await this.store.savePeerIdentity(canonical, new Uint8Array(pending))
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('store-failed', `failed to persist the peer identity: ${describe(err)}`, {
+				address: canonical
+			})
+		}
+
 		this.pendingPeerIdentities.delete(canonical)
 	}
 
@@ -980,7 +1052,34 @@ class EngineStorageAdapter implements EngineStorage {
 	}
 
 	async storeSession(id: string, session: { serialize(): unknown }): Promise<void> {
-		await this.store.saveSession(id, serializeSessionRecordForStore(session))
+		const { serialized, evictions } = serializeSessionRecordForStore(session)
+		if (evictions.length > 0) {
+			// HB-627 addendum 9: report the prune's evictions
+			// before the save is attempted — a save that fails
+			// and is retried from the captured payload never
+			// re-enters this path, and the tombstones are what
+			// classify the pruned messages afterwards. The
+			// report never fails the save itself.
+			try {
+				this.onSessionPruneEvictions?.(id, evictions)
+			} catch {
+				// Tombstone bookkeeping never breaks a session save.
+			}
+		}
+
+		// HB-660 addendum 9: a session-record write failure is a
+		// store failure, mirroring the read arms (addendum 6) —
+		// the raw host error used to surface as encrypt-failed /
+		// session-init-failed, indistinguishable from a broken
+		// peer session.
+		try {
+			await this.store.saveSession(id, serialized)
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('store-failed', `failed to persist the stored session: ${describe(err)}`, {
+				address: id
+			})
+		}
 	}
 
 	async isTrustedIdentity(identifier: string, identityKey: Uint8Array): Promise<boolean> {
@@ -1227,7 +1326,7 @@ class DeviceHintStorageView implements EngineStorage {
 			if (this.sinks?.onStoreSessionFailed === undefined) throw err
 			let payload: string
 			try {
-				payload = serializeSessionRecordForStore(session)
+				payload = serializeSessionRecordForStore(session).serialized
 			} catch {
 				// The record itself cannot be serialised: there is
 				// no faithful retry payload, so do not capture —
@@ -1409,7 +1508,11 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 }
 
 const assertStoredRegistrationId = (registrationId: number): number => {
-	if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
+	// HB-609 addendum 76: the shared registration-id domain is
+	// [1, MAX_REGISTRATION_ID] — 0 names no installation (the
+	// message layer reads it as "unknown"), so a stored 0 is
+	// corrupt here and healed by re-mint at bootstrap.
+	if (!isIntegerInRange(registrationId, 1, MAX_REGISTRATION_ID)) {
 		throw new SignalError('corrupt-identity', `stored registration id ${safeStringify(registrationId)} is out of range`, {
 			// HB-1018 addendum 73: a non-number registration id
 			// echoes sanitized; a number keeps its numeric form.
@@ -1588,6 +1691,35 @@ const assertStoredSignedPreKeySignature = (record: SignedPreKeyRecord, identity:
 	}
 }
 
+/**
+ * HB-976 addendum 2: the heal verdict is the bundle guard in
+ * full — shape, key-id range, pair consistency AND signature.
+ * The heal sites used to test the signature alone (plus a keyId-0
+ * special case), so a pair-mismatched record with a valid
+ * signature, or a record whose keyId sat outside [1, MAX_KEY_ID],
+ * survived bootstrap and then wedged the bundle path AND the
+ * rotate path behind the same corrupt-signed-pre-key refusal.
+ */
+const storedSignedPreKeyWhole = (record: SignedPreKeyRecord, identity: StoredIdentityKeyPair): boolean => {
+	try {
+		assertStoredSignedPreKeySignature(assertStoredSignedPreKey(record), identity)
+		return true
+	} catch {
+		return false
+	}
+}
+
+/**
+ * HB-976 addendum 2: the floor a heal mint starts from. A corrupt
+ * record's keyId may sit outside the mintable range (2^31 from a
+ * partial restore); feeding it to the verified-empty selection
+ * made the heal itself throw invalid-argument. An out-of-range
+ * id contributes no floor — the selection's enumeration raises
+ * the candidate above every stored id that can be named.
+ */
+const signedPreKeyHealFloor = (keyId: unknown): number =>
+	isIntegerInRange(keyId, 1, MAX_KEY_ID) ? keyId : INITIAL_SIGNED_PRE_KEY_ID - 1
+
 /** Largest counter value the wire formats carry (an unsigned 32-bit field). */
 const MAX_WIRE_COUNTER = 0xffffffff
 
@@ -1656,7 +1788,13 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 	let openEntries = 0
 	for (const [mapKey, entryRaw] of Object.entries(sessions)) {
 		const entry = rec(entryRaw, 'a session entry is not an object')
-		if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, MAX_REGISTRATION_ID)) {
+		// HB-609 addendum 76: an entry registrationId of 0 is
+		// outside the shared [1, MAX] domain — a session planted
+		// by a regId-0 pkmsg before the mirror refused it. It
+		// takes the corrupt-session verdict (and its retry
+		// recovery) instead of speaking as a healthy session
+		// whose stale-registration recovery can never fire.
+		if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID)) {
 			fail('a session entry registrationId is out of range')
 		}
 		const indexInfo = rec(entry['indexInfo'], 'a session entry indexInfo is missing')
@@ -1932,6 +2070,19 @@ const parseDistributionEnvelope = (bytes: Uint8Array): SenderKeyState => {
 }
 
 /**
+ * HB-627 addendum 8: advance a sender-key state's skipped-key
+ * eviction watermark over one iteration whose message key was
+ * dropped unused. Monotonic by construction — the watermark
+ * never moves backwards, so a consumed iteration above it keeps
+ * its replay verdict.
+ */
+const noteSkippedEviction = (state: SenderKeyState, evictedIteration: number): void => {
+	if (state.skippedEvictedThrough === undefined || evictedIteration > state.skippedEvictedThrough) {
+		state.skippedEvictedThrough = evictedIteration
+	}
+}
+
+/**
  * Same guard for sender-key states: every field the group paths are
  * about to feed into curve/HMAC primitives is shape-checked at load,
  * so damaged store data produces a structured error instead of a raw
@@ -1980,8 +2131,19 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	const signingPrivateKey: unknown = readState(() => state.signingPrivateKey)
 	const skippedRaw: unknown = readState(() => state.skippedMessageKeys)
 	const distributionMessage: unknown = readState(() => state.distributionMessage)
+	const skippedEvictedThrough: unknown = readState(() => state.skippedEvictedThrough)
 	if (!isIntegerInRange(keyId, 0, 0xffffffff)) fail('keyId is out of range')
 	if (!isIntegerInRange(iteration, 0, MAX_KEY_ID)) fail('iteration is out of range')
+	// HB-627 addendum 8: the eviction watermark is shape-checked
+	// like every other field — an out-of-domain or
+	// not-behind-the-chain watermark would reclassify live
+	// messages as evicted.
+	if (
+		skippedEvictedThrough !== undefined &&
+		(!isIntegerInRange(skippedEvictedThrough, 0, MAX_KEY_ID) || skippedEvictedThrough >= (iteration as number))
+	) {
+		fail('skippedEvictedThrough is out of range')
+	}
 	if (!isBytes(chainKey) || byteLengthOf(chainKey) !== 32) fail('chainKey must be 32 bytes')
 	if (!isPublicKey(signingPublicKey)) fail('signingPublicKey must be a 33-byte prefixed curve public key')
 	if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || byteLengthOf(signingPrivateKey) !== 32)) {
@@ -2129,7 +2291,8 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 		iteration: validIteration,
 		chainKey: new Uint8Array(validChainKey),
 		signingPublicKey: new Uint8Array(validSigningPublicKey),
-		skippedMessageKeys
+		skippedMessageKeys,
+		...(skippedEvictedThrough !== undefined ? { skippedEvictedThrough: skippedEvictedThrough as number } : {})
 	}
 	if (validSigningPrivateKey !== undefined) {
 		snapshotState.signingPrivateKey = new Uint8Array(validSigningPrivateKey)
@@ -2252,6 +2415,18 @@ export class EngineSignalProvider implements SignalProvider {
 	private readonly retiredSenderKeyIds = new Map<string, number[]>()
 	/** State keys whose retired list has been hydrated from the store's durable slot. */
 	private readonly retiredHydrated = new Set<string>()
+	/**
+	 * HB-627 addendum 9: prune tombstones per session address —
+	 * what the record prune evicted unused, mirrored so the
+	 * decrypt pre-check classifies a pruned message as
+	 * corrupt-skipped-key instead of replayed/decrypt-failed.
+	 * Persisted through the store's optional tombstone slot and
+	 * hydrated on first use per address (the HB-695 pattern);
+	 * bounded per address and overall (invariant A).
+	 */
+	private readonly sessionPruneTombstones = new Map<string, Map<string, SessionPruneTombstone>>()
+	/** Addresses whose tombstones have been hydrated from the store's durable slot. */
+	private readonly tombstonesHydrated = new Set<string>()
 	/**
 	 * Recorded holders of our own group sender-key chains
 	 * (HB-1044 addendum 1), cached per group and persisted
@@ -2438,7 +2613,9 @@ export class EngineSignalProvider implements SignalProvider {
 			'loadRetiredSenderKeyIds',
 			'saveRetiredSenderKeyIds',
 			'loadGroupSenderKeyHolders',
-			'saveGroupSenderKeyHolders'
+			'saveGroupSenderKeyHolders',
+			'loadSessionPruneTombstones',
+			'saveSessionPruneTombstones'
 		] as const) {
 			let slotValue: unknown
 			try {
@@ -2458,7 +2635,9 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 
 		this.store = adoptSignalStore(store, pinnedSlots as unknown as PinnedSignalStoreSlots)
-		this.storage = new EngineStorageAdapter(this.store, () => this.ensureIdentity())
+		this.storage = new EngineStorageAdapter(this.store, () => this.ensureIdentity(), (address, evictions) =>
+			this.noteSessionPruneEvictions(address, evictions)
+		)
 		// HB-1004 addendum 122: the option reads are guarded — a
 		// throwing getter escaped raw from the constructor instead
 		// of the structured invalid-argument verdict below.
@@ -3182,15 +3361,15 @@ export class EngineSignalProvider implements SignalProvider {
 
 						if (loadedSignedPreKey !== undefined) {
 							const currentSignedPreKey = snapshotSignedPreKeyRecord(loadedSignedPreKey)
-							let pairWhole = true
-							try {
-								assertStoredSignedPreKeySignature(currentSignedPreKey, identity)
-							} catch {
-								pairWhole = false
-							}
-
-							if (!pairWhole) {
-								await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey.keyId), true)
+							// HB-976 addendum 2: full-guard verdict
+							// and a range-safe mint floor, as at
+							// bootstrap.
+							if (!storedSignedPreKeyWhole(currentSignedPreKey, identity)) {
+								await this.createSignedPreKeyRaw(
+									identity,
+									await this.nextVerifiedEmptySignedPreKeyId(signedPreKeyHealFloor(currentSignedPreKey.keyId)),
+									true
+								)
 							}
 							await this.invalidateSupersededSignedPreKeys(
 								existingIdentity,
@@ -3358,7 +3537,12 @@ export class EngineSignalProvider implements SignalProvider {
 				try {
 					const current = await this.store.loadSignedPreKey()
 					if (current !== undefined && existingIdentity !== undefined) {
-						assertStoredSignedPreKeySignature(current, existingIdentity)
+						// HB-976 addendum 2: the no-op verdict
+						// needs the full guard — a
+						// pair-mismatched record verified by
+						// signature alone and the retry no-oped
+						// over a wedged bundle.
+						pairWhole = storedSignedPreKeyWhole(snapshotSignedPreKeyRecord(current), existingIdentity)
 					}
 				} catch {
 					pairWhole = false
@@ -3554,14 +3738,11 @@ export class EngineSignalProvider implements SignalProvider {
 
 		const current = loaded === undefined ? undefined : snapshotSignedPreKeyRecord(loaded)
 		if (current !== undefined) {
-			let whole = true
-			try {
-				assertStoredSignedPreKeySignature(current, identity)
-			} catch {
-				whole = false
-			}
-
-			if (!whole) {
+			// HB-976 addendum 2: the witness verdict is the full
+			// bundle guard, mirroring bootstrap — a
+			// pair-mismatched or out-of-range record is foreign
+			// state to re-mint, not a healthy witness.
+			if (!storedSignedPreKeyWhole(current, identity)) {
 				foreign = true
 			}
 		}
@@ -3581,7 +3762,13 @@ export class EngineSignalProvider implements SignalProvider {
 		// HB-795 add. 25: a duplicated candidate id re-ran
 		// the load/verify (and possible recreate) per copy.
 		// Candidates dedupe first-wins before the loop.
-		const candidateIds = [...new Set(enumerated ?? (current === undefined ? [] : [current.keyId]))]
+		// HB-976 addendum 2: an out-of-range fallback id names
+		// no mintable slot — it is dropped here, and the
+		// bootstrap heal's verified-empty mint covers the
+		// current record.
+		const candidateIds = [...new Set(enumerated ?? (current === undefined ? [] : [current.keyId]))].filter((keyId) =>
+			isIntegerInRange(keyId, 1, MAX_KEY_ID)
+		)
 		for (const keyId of candidateIds) {
 			let record: SignedPreKeyRecord | undefined
 			try {
@@ -3605,14 +3792,10 @@ export class EngineSignalProvider implements SignalProvider {
 				continue
 			}
 
-			let verifies = true
-			try {
-				assertStoredSignedPreKeySignature(record, identity)
-			} catch {
-				verifies = false
-			}
-
-			if (!verifies) {
+			// HB-976 addendum 2: re-mint on the full guard's
+			// verdict — a pair-mismatched record carries a
+			// verifying signature and used to survive the sweep.
+			if (!storedSignedPreKeyWhole(record, identity)) {
 				await this.createSignedPreKeyRaw(identity, keyId, true)
 			}
 		}
@@ -3845,18 +4028,18 @@ export class EngineSignalProvider implements SignalProvider {
 				}
 				const current = snapshotSignedPreKeyRecord(loaded)
 
-				try {
-					// HB-870 addendum 2: id 0 is unpublishable even
-					// with a valid signature; heal it like a mismatch.
-					if (current.keyId === 0) throw new Error('signed pre-key id 0')
-					assertStoredSignedPreKeySignature(current, identity)
+				// HB-870 addendum 2 / HB-976 addendum 2: id 0 is
+				// unpublishable even with a valid signature, and
+				// the heal verdict is the full bundle guard.
+				if (storedSignedPreKeyWhole(current, identity)) {
 					return
-				} catch {
-					// The current record is signed by a replaced
-					// identity: mint the next id under the current one.
 				}
 
-				await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(current.keyId), true)
+				await this.createSignedPreKeyRaw(
+					identity,
+					await this.nextVerifiedEmptySignedPreKeyId(signedPreKeyHealFloor(current.keyId)),
+					true
+				)
 			} catch {
 				// Best-effort heal; see the note above.
 			}
@@ -4066,11 +4249,28 @@ export class EngineSignalProvider implements SignalProvider {
 					identity = assertStoredIdentity(identity)
 				}
 				let registrationId = await this.store.loadRegistrationId()
-				if (registrationId !== undefined) {
+				// HB-609 addendum 76: a stored 0 (minted before
+				// the domain closed, or restored) heals by
+				// re-mint instead of failing the bootstrap —
+				// 0 reads as "unknown" downstream, so keeping
+				// it wedged every bundled retry receipt for
+				// this installation.
+				if (registrationId !== undefined && registrationId !== 0) {
 					assertStoredRegistrationId(registrationId)
 				}
-				if (registrationId === undefined) {
+				if (registrationId === undefined || registrationId === 0) {
+					// The engine generator masks to 14 bits and
+					// can answer 0 (1 in 16384 mints); the
+					// shared domain starts at 1.
 					registrationId = engine.keyhelper.generateRegistrationId()
+					for (let attempt = 0; registrationId === 0 && attempt < 100; attempt += 1) {
+						registrationId = engine.keyhelper.generateRegistrationId()
+					}
+
+					if (registrationId === 0) {
+						registrationId = randomInt(1, MAX_REGISTRATION_ID + 1)
+					}
+
 					await this.store.saveRegistrationId(registrationId)
 				}
 				// A fresh identity must be reachable for a first inbound
@@ -4109,15 +4309,16 @@ export class EngineSignalProvider implements SignalProvider {
 					// every peer rejects a bundle whose signed
 					// pre-key id is 0. It heals exactly like a
 					// signature mismatch: mint the next id (1).
-					let pairWhole = signedPreKey.keyId !== 0
-					try {
-						assertStoredSignedPreKeySignature(signedPreKey, identity)
-					} catch {
-						pairWhole = false
-					}
-
-					if (!pairWhole) {
-						await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(signedPreKey.keyId), true)
+					// HB-976 addendum 2: the verdict is the full
+					// bundle guard — a pair-mismatched record or an
+					// out-of-range keyId heals here too, instead of
+					// wedging the bundle and rotate paths.
+					if (!storedSignedPreKeyWhole(signedPreKey, identity)) {
+						await this.createSignedPreKeyRaw(
+							identity,
+							await this.nextVerifiedEmptySignedPreKeyId(signedPreKeyHealFloor(signedPreKey.keyId)),
+							true
+						)
 					}
 				}
 				const preKeyIds = await this.loadValidatedPreKeyIds()
@@ -4743,8 +4944,12 @@ export class EngineSignalProvider implements SignalProvider {
 		const identityKey: unknown = read(() => candidate['identityKey'], 'identityKey')
 		const signedRaw: unknown = read(() => candidate['signedPreKey'], 'signedPreKey')
 		const oneTimeRaw: unknown = read(() => candidate['oneTimePreKey'], 'oneTimePreKey')
-		if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
-			fail(`registrationId must be an integer in [0, ${MAX_REGISTRATION_ID}]`)
+		// HB-609 addendum 76: a bundle registrationId of 0 planted
+		// a session whose stale-registration recovery could never
+		// fire (0 reads as "unknown" downstream). The shared
+		// domain is [1, MAX_REGISTRATION_ID].
+		if (!isIntegerInRange(registrationId, 1, MAX_REGISTRATION_ID)) {
+			fail(`registrationId must be an integer in [1, ${MAX_REGISTRATION_ID}]`)
 		}
 		if (!isPublicKey(identityKey)) {
 			fail('identityKey must be a 33-byte prefixed curve public key')
@@ -4985,7 +5190,10 @@ export class EngineSignalProvider implements SignalProvider {
 				// base64 33-byte prefixed public key, is not a
 				// session this introspection can speak for.
 				const registrationId = session['registrationId']
-				if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
+				// HB-609 addendum 76: 0 is outside the shared
+				// domain — it answers "unknown" here, exactly
+				// as the message layer's guard reads it.
+				if (!isIntegerInRange(registrationId, 1, MAX_REGISTRATION_ID)) {
 					continue
 				}
 				// HB-982 addenda 23/29: a 33-byte key encodes to
@@ -5050,6 +5258,20 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		try {
 			this.storage.discardPendingPeerIdentity(address)
+			// HB-570 addendum 3: snapshot the pin before any
+			// removal. Pin-first ordering alone left a
+			// half-reset state when the SESSION removal failed:
+			// pin gone, dead session alive, and the next
+			// ordinary encrypt/decrypt silently re-pinned the
+			// dead session's identity (TOFU with no pin), so
+			// the lockout the reset meant to clear restored
+			// itself with no signal.
+			let pinSnapshot: Uint8Array | undefined
+			const storedPin = await store.loadPeerIdentity(address)
+			if (storedPin !== undefined && isBytes(storedPin)) {
+				pinSnapshot = new Uint8Array(storedPin)
+			}
+
 			// Pin first, session second (HB-570 addendum): the pin is
 			// the record that locks the peer out — if its removal is
 			// the one that fails, nothing has changed and a retry
@@ -5058,7 +5280,39 @@ export class EngineSignalProvider implements SignalProvider {
 			// gone, stale pin still rejecting the peer's new
 			// identity) whenever the second removal failed.
 			await removePeerIdentity.call(store, address)
-			await removeSession.call(store, address)
+			try {
+				await removeSession.call(store, address)
+			} catch (sessionError) {
+				// Roll the pin back so the failed reset leaves
+				// the pre-reset state whole: with the pin
+				// restored, ordinary traffic keeps answering
+				// identity-changed instead of re-pinning the
+				// dead session. Best-effort — a failing
+				// restore is surfaced on the host seam and the
+				// reset still answers reset-failed.
+				if (pinSnapshot !== undefined) {
+					try {
+						await store.savePeerIdentity(address, pinSnapshot)
+					} catch (restoreError) {
+						this.noteStoreFailure(
+							new SignalError(
+								'store-failed',
+								`failed to restore the peer identity pin after a failed reset: ${describe(restoreError)}`,
+								{ peerId: address }
+							)
+						)
+					}
+				}
+
+				throw sessionError
+			}
+
+			// The session the tombstones describe is gone; a
+			// rebuilt session's chains are new ratchet keys, so
+			// the mirror starts empty with it.
+			this.tombstoneMapFor(address).clear()
+			this.tombstonesHydrated.add(address)
+			void this.persistSessionPruneTombstones(address).catch(() => undefined)
 		} catch (err) {
 			if (isSignalError(err)) throw err
 			throw new SignalError('reset-failed', `failed to reset peer state: ${describe(err)}`, { peerId: address })
@@ -5326,16 +5580,20 @@ export class EngineSignalProvider implements SignalProvider {
 				// the first decrypt succeeded, the poisoned
 				// session record then failed every reply as
 				// corrupt-session until a manual reset. The
-				// mirror takes the bundle range [0,
-				// MAX_REGISTRATION_ID] and refuses it as
+				// mirror takes the bundle range and refuses it as
 				// invalid-ciphertext before the engine.
+				// HB-609 addendum 76: the range is [1,
+				// MAX_REGISTRATION_ID] — a 0 (or, in the strict
+				// walk, an absent field 5) planted a session
+				// whose registration recovery could never fire.
 				if (
 					rule.kind === 'varint-registration' &&
 					(occurrence.wire !== 0 ||
 						occurrence.varint === undefined ||
+						occurrence.varint < 1n ||
 						occurrence.varint > BigInt(MAX_REGISTRATION_ID))
 				) {
-					return `field ${rule.field} is not a registration id in [0, ${MAX_REGISTRATION_ID}]`
+					return `field ${rule.field} is not a registration id in [1, ${MAX_REGISTRATION_ID}]`
 				}
 			}
 			return undefined
@@ -5422,7 +5680,12 @@ export class EngineSignalProvider implements SignalProvider {
 					{ field: 2, kind: 'key', required: true },
 					{ field: 3, kind: 'key', required: true },
 					{ field: 4, kind: 'bytes', required: true },
-					{ field: 5, kind: 'varint-registration', required: false },
+					// HB-609 addendum 76: field 5 is required in
+					// the strict walk — an envelope without it
+					// planted a regId-0 session. The trimmed
+					// fallback below keeps it optional (the trim
+					// may have cut it) but still refuses a 0.
+					{ field: 5, kind: 'varint-registration', required: true },
 					{ field: 6, kind: 'varint-key-id', required: true }
 				])
 				if (violation !== undefined) {
@@ -5565,6 +5828,12 @@ export class EngineSignalProvider implements SignalProvider {
 		// addendum 35 unknown-chain control keeps its classification.
 		let msgChainFresh = false
 		let freshPreviousMatches = false
+		// Set by the pre-check when the message's key is provably
+		// one the record prune evicted unused (HB-627 addendum 9):
+		// its engine failure is the receipt-drawing
+		// corrupt-skipped-key outcome, never a replay or a strike.
+		let msgPruneEvicted = false
+		const pruneTombstones = await this.sessionPruneTombstonesFor(address)
 		const recordForPreCheck = kind === 'msg' ? sessionSnapshot : await this.snapshotSession(address)
 		// HB-982 addendum 79: the pre-check parse takes the same
 		// pre-parse cap as the adapter load — an oversize record
@@ -5773,6 +6042,25 @@ export class EngineSignalProvider implements SignalProvider {
 							{ peerId }
 						)
 					}
+					// HB-627 addendum 9: mirror the prune's
+					// evictions into the classification. A
+					// consumed-range counter with no slot at or
+					// below the chain's eviction watermark was
+					// pruned unused; an ephemeral naming no live
+					// chain but a whole-chain tombstone was
+					// pruned entire. A present slot (checked
+					// above) always wins — the key is still here.
+					if (!msgSkippedSlotPresent) {
+						const tombstone = pruneTombstones.get(ephemeralId)
+						if (tombstone !== undefined && msgCounter <= BigInt(tombstone.evictedThrough)) {
+							if (msgChainConsumed && !tombstone.wholeChain) {
+								msgPruneEvicted = true
+							} else if (matchedCounter === undefined && !sendingChainSeen && tombstone.wholeChain) {
+								msgPruneEvicted = true
+							}
+						}
+					}
+
 					if (matchedCounter === undefined && !sendingChainSeen && msgCounter === 0n && freshPreviousMatches) {
 						msgChainFresh = true
 					}
@@ -5797,6 +6085,7 @@ export class EngineSignalProvider implements SignalProvider {
 					// receipt-drawing corrupt-slot outcome, not
 					// the pre-key content failure below.
 					const innerEphemeralId = Buffer.from(pkInnerEphemeralKey).toString('base64')
+					let innerChainSeen = false
 					for (const session of Object.values(sessions)) {
 						if (!isRecord(session) || !isRecord(session['_chains'])) continue
 						const sessionClosed =
@@ -5806,6 +6095,7 @@ export class EngineSignalProvider implements SignalProvider {
 						if (sessionClosed) continue
 						const chain = session['_chains'][innerEphemeralId]
 						if (!isRecord(chain) || chain['chainType'] !== 2 || !isRecord(chain['chainKey'])) continue
+						innerChainSeen = true
 						const counter = chain['chainKey']['counter']
 						if (typeof counter !== 'number' || !Number.isInteger(counter) || pkInnerCounter > BigInt(counter)) continue
 						const slots = chain['messageKeys']
@@ -5813,6 +6103,17 @@ export class EngineSignalProvider implements SignalProvider {
 							const slot = slots[String(pkInnerCounter)]
 							if (typeof slot === 'string' && slot.length > 0) {
 								msgSkippedSlotPresent = true
+							}
+						}
+					}
+
+					// HB-627 addendum 9, pre-key arm: the same
+					// prune mirror for the inner ratchet message.
+					if (!msgSkippedSlotPresent) {
+						const tombstone = pruneTombstones.get(innerEphemeralId)
+						if (tombstone !== undefined && pkInnerCounter <= BigInt(tombstone.evictedThrough)) {
+							if ((innerChainSeen && !tombstone.wholeChain) || (!innerChainSeen && tombstone.wholeChain)) {
+								msgPruneEvicted = true
 							}
 						}
 					}
@@ -6001,6 +6302,24 @@ export class EngineSignalProvider implements SignalProvider {
 				throw new SignalError(
 					'invalid-ciphertext',
 					`decryptFromPeer: ciphertext rejected before decryption: ${engineMessage}`,
+					{ peerId }
+				)
+			}
+			if (
+				msgPruneEvicted &&
+				(engineMessage.includes('Key used already or never filled') ||
+					engineMessage.includes('No matching sessions found for message') ||
+					engineMessage.includes('Bad MAC'))
+			) {
+				// A key the record prune evicted unused (HB-627
+				// addendum 9): the pre-check proved this message
+				// was never delivered and its key is gone by
+				// eviction, not consumption — the
+				// receipt-drawing corrupt-skipped-key outcome,
+				// never the replay verdict below or a strike.
+				throw new SignalError(
+					'corrupt-skipped-key',
+					'decryptFromPeer: the message key was pruned from the stored session before this message was ever delivered',
 					{ peerId }
 				)
 			}
@@ -6473,7 +6792,12 @@ export class EngineSignalProvider implements SignalProvider {
 				// chains the prune already removed from the
 				// current record (HB-1025) — prune the merged
 				// record again before it is written back.
-				const payload = JSON.stringify(pruneSerializedReceivingChains(current))
+				const restoredPrune = pruneSerializedReceivingChains(current)
+				// HB-627 addendum 9: the restore's own re-prune
+				// evictions take the same tombstone mirror as
+				// every other prune (merging is idempotent).
+				this.noteSessionPruneEvictions(address, restoredPrune.evictions)
+				const payload = JSON.stringify(restoredPrune.serialized)
 				try {
 					await this.store.saveSession(address, payload)
 				} catch (saveError) {
@@ -6532,6 +6856,19 @@ export class EngineSignalProvider implements SignalProvider {
 		// changing getter take the mint arm and overwrite a live
 		// own state.
 		const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined
+		if (existing && existing.signingPrivateKey && existing.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
+			// HB-751 addendum 5: our own chain parked inside the
+			// ceiling window encodes a distribution every
+			// receiver arm refuses (fresh, rotation and
+			// re-delivery alike) while encryptForGroup keeps
+			// working for existing holders — onboarding dies
+			// silently with no rotation signal. Rotate to a
+			// fresh chain instead of handing out a distribution
+			// that is certain to be rejected.
+			await this.noteRetiredSenderKeyId(stateKey, existing.keyId)
+			return this.mintOwnSenderKeyState(stateKey, existing.keyId)
+		}
+
 		if (existing && existing.signingPrivateKey) {
 			// HB-1044: the distribution encodes the chain at its
 			// CURRENT iteration, never the creation-time snapshot
@@ -6932,6 +7269,14 @@ export class EngineSignalProvider implements SignalProvider {
 				{ groupId: group, senderId, keyId: state.keyId }
 			)
 		}
+		// HB-695 addendum 7: the replaced id is retired only AFTER
+		// the new state is durably saved (below). Retiring first
+		// persisted the retirement while the state save could
+		// still fail — the stored chain stayed on the old id, the
+		// middle rotation was never recorded as retired, and its
+		// delayed copy was later accepted as a rotation onto the
+		// abandoned chain.
+		let pendingRetireKeyId: number | undefined
 		if (existing) {
 			if (existing.keyId === state.keyId) {
 				// One key id, one signing identity: a different signing
@@ -7012,6 +7357,17 @@ export class EngineSignalProvider implements SignalProvider {
 						carried.shift()
 					}
 					state.skippedMessageKeys = carried
+					// HB-627 addendum 8: every iteration behind the
+					// new chain position that holds no carried key
+					// was discarded unused by this resync — the
+					// watermark carries that verdict forward (a
+					// carried slot still decrypts; the slot check
+					// runs first).
+					if (existing.skippedEvictedThrough !== undefined) {
+						noteSkippedEviction(state, existing.skippedEvictedThrough)
+					}
+
+					noteSkippedEviction(state, state.iteration - 1)
 				} else {
 					let chainKey: Uint8Array = existing.chainKey
 					const derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }> = []
@@ -7054,8 +7410,22 @@ export class EngineSignalProvider implements SignalProvider {
 					const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration)
 					const carriedIterations = new Set(carried.map((entry) => entry.iteration))
 					const merged = [...carried, ...derivedSkipped.filter((entry) => !carriedIterations.has(entry.iteration))]
+					// HB-627 addendum 8: the watermark carries over
+					// and advances over every key this merge drops
+					// unused — including derived keys the bounded
+					// tail above already shed (the jump range below
+					// the retained tail's first iteration).
+					if (existing.skippedEvictedThrough !== undefined) {
+						noteSkippedEviction(state, existing.skippedEvictedThrough)
+					}
+
+					if (jump > MAX_SKIPPED_MESSAGE_KEYS) {
+						noteSkippedEviction(state, state.iteration - MAX_SKIPPED_MESSAGE_KEYS - 1)
+					}
+
 					while (merged.length > MAX_SKIPPED_MESSAGE_KEYS) {
-						merged.shift()
+						const evicted = merged.shift()
+						if (evicted !== undefined) noteSkippedEviction(state, evicted.iteration)
 					}
 					state.skippedMessageKeys = merged
 				}
@@ -7093,7 +7463,7 @@ export class EngineSignalProvider implements SignalProvider {
 						{ groupId: group, senderId, iteration: state.iteration }
 					)
 				}
-				await this.noteRetiredSenderKeyId(stateKey, existing.keyId)
+				pendingRetireKeyId = existing.keyId
 			}
 		} else {
 			// HB-751 addendum 3: the rotation arm above refuses a chain
@@ -7121,6 +7491,30 @@ export class EngineSignalProvider implements SignalProvider {
 		} catch (err) {
 			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to persist the sender-key state: ${describe(err)}`, { stateKey })
+		}
+
+		if (pendingRetireKeyId !== undefined) {
+			// HB-695 addendum 7: retire the replaced id now that
+			// the new chain is durable. One retry (the HB-660
+			// pattern); a still-failing retirement is surfaced
+			// on the host seam, never thrown — the distribution
+			// itself was accepted and stored, and failing it
+			// here would misreport a landed rotation.
+			try {
+				await this.noteRetiredSenderKeyId(stateKey, pendingRetireKeyId)
+			} catch (firstError) {
+				try {
+					await this.noteRetiredSenderKeyId(stateKey, pendingRetireKeyId)
+				} catch {
+					this.noteStoreFailure(
+						new SignalError(
+							'store-failed',
+							`failed to persist the retired sender-key ids after a group rotation: ${describe(firstError)}`,
+							{ stateKey, groupId: group, senderId }
+						)
+					)
+				}
+			}
 		}
 	}
 
@@ -7320,6 +7714,153 @@ export class EngineSignalProvider implements SignalProvider {
 				})
 			}
 		}
+	}
+
+	/** Merge one tombstone into an address map: counters only advance, whole-chain only widens. */
+	private mergePruneTombstone(into: Map<string, SessionPruneTombstone>, tombstone: SessionPruneTombstone): void {
+		const existing = into.get(tombstone.chainId)
+		into.delete(tombstone.chainId)
+		into.set(tombstone.chainId, {
+			chainId: tombstone.chainId,
+			evictedThrough: Math.max(existing?.evictedThrough ?? -1, tombstone.evictedThrough),
+			wholeChain: (existing?.wholeChain ?? false) || tombstone.wholeChain
+		})
+		while (into.size > MAX_PRUNE_TOMBSTONES_PER_ADDRESS) {
+			const oldest = into.keys().next()
+			if (oldest.done) break
+			into.delete(oldest.value)
+		}
+	}
+
+	/** The tombstone map for an address, creating it inside the overall address budget. */
+	private tombstoneMapFor(address: string): Map<string, SessionPruneTombstone> {
+		let map = this.sessionPruneTombstones.get(address)
+		if (map === undefined) {
+			if (this.sessionPruneTombstones.size >= 1_000) {
+				const oldest = this.sessionPruneTombstones.keys().next()
+				if (!oldest.done) {
+					this.sessionPruneTombstones.delete(oldest.value)
+					this.tombstonesHydrated.delete(oldest.value)
+				}
+			}
+
+			map = new Map()
+			this.sessionPruneTombstones.set(address, map)
+		}
+
+		return map
+	}
+
+	/**
+	 * HB-627 addendum 9: record what a record prune evicted. The
+	 * in-memory merge is synchronous (the next decrypt's
+	 * pre-check consults it); persistence through the store's
+	 * optional slot is best-effort behind it — a failing slot
+	 * surfaces on the host seam, never into the session save
+	 * that reported the evictions.
+	 */
+	private noteSessionPruneEvictions(address: string, evictions: SessionPruneTombstone[]): void {
+		const map = this.tombstoneMapFor(address)
+		for (const eviction of evictions) {
+			this.mergePruneTombstone(map, eviction)
+		}
+
+		void this.persistSessionPruneTombstones(address).catch(() => undefined)
+	}
+
+	private async persistSessionPruneTombstones(address: string): Promise<void> {
+		let saveSlot: SignalStore['saveSessionPruneTombstones']
+		try {
+			saveSlot = this.store.saveSessionPruneTombstones
+		} catch {
+			return
+		}
+
+		if (typeof saveSlot !== 'function') return
+		const map = this.sessionPruneTombstones.get(address)
+		if (map === undefined) return
+		try {
+			await saveSlot.call(this.store, address, [...map.values()])
+		} catch (err) {
+			this.noteStoreFailure(
+				new SignalError('store-failed', `failed to persist the session prune tombstones: ${describe(err)}`, {
+					address
+				})
+			)
+		}
+	}
+
+	/**
+	 * HB-627 addendum 9: the tombstones for an address, hydrated
+	 * from the store's durable slot on first use (the HB-695
+	 * pattern). A failed load leaves the address un-hydrated so
+	 * the next call retries; the in-memory map answers meanwhile.
+	 */
+	private async sessionPruneTombstonesFor(address: string): Promise<Map<string, SessionPruneTombstone>> {
+		if (!this.tombstonesHydrated.has(address)) {
+			let loadSlot: SignalStore['loadSessionPruneTombstones']
+			try {
+				loadSlot = this.store.loadSessionPruneTombstones
+			} catch {
+				return this.tombstoneMapFor(address)
+			}
+
+			if (typeof loadSlot === 'function') {
+				let raw: unknown
+				try {
+					raw = await loadSlot.call(this.store, address)
+				} catch {
+					return this.tombstoneMapFor(address)
+				}
+
+				if (raw !== undefined) {
+					if (!Array.isArray(raw)) {
+						throw new SignalError('corrupt-session', 'the store returned an invalid session prune tombstone list', {
+							address
+						})
+					}
+
+					const map = this.tombstoneMapFor(address)
+					let examined = 0
+					for (const entry of raw as unknown[]) {
+						examined += 1
+						if (examined > MAX_PRUNE_TOMBSTONES_PER_ADDRESS * 64) {
+							throw new SignalError('corrupt-session', 'the store returned too many session prune tombstones', {
+								address
+							})
+						}
+
+						if (
+							!isRecord(entry) ||
+							typeof entry['chainId'] !== 'string' ||
+							entry['chainId'].length === 0 ||
+							entry['chainId'].length > 256 ||
+							!isIntegerInRange(entry['evictedThrough'], 0, MAX_WIRE_COUNTER) ||
+							typeof entry['wholeChain'] !== 'boolean'
+						) {
+							throw new SignalError('corrupt-session', 'the store returned an invalid session prune tombstone list', {
+								address
+							})
+						}
+
+						this.mergePruneTombstone(map, {
+							chainId: entry['chainId'],
+							evictedThrough: entry['evictedThrough'],
+							wholeChain: entry['wholeChain']
+						})
+					}
+				}
+			}
+
+			if (this.tombstonesHydrated.size >= 1_000) {
+				const oldest = this.tombstonesHydrated.values().next()
+				if (!oldest.done) this.tombstonesHydrated.delete(oldest.value)
+			}
+
+			this.tombstonesHydrated.add(address)
+		}
+
+		return this.tombstoneMapFor(address)
 	}
 
 	/** One sender-key chain step: message key for the current position, then advance. */
@@ -7540,6 +8081,24 @@ export class EngineSignalProvider implements SignalProvider {
 				messageKey = Buffer.from(skipped.messageKey)
 				state.skippedMessageKeys.splice(skippedIndex, 1)
 			} else if (envelope.iteration < state.iteration) {
+				// HB-627 addendum 8: an iteration at or below the
+				// eviction watermark whose key was pruned unused
+				// was never delivered — classifying it as a
+				// replay acked it silently with no recovery
+				// signal. It takes the no-sender-key class
+				// instead, which draws a redistribution.
+				if (state.skippedEvictedThrough !== undefined && envelope.iteration <= state.skippedEvictedThrough) {
+					throw new SignalError(
+						'no-sender-key',
+						'group ciphertext iteration was evicted from the skipped-key window before it was ever delivered',
+						{
+							groupId: group,
+							senderId,
+							iteration: envelope.iteration
+						}
+					)
+				}
+
 				// A group iteration the chain has already passed
 				// (HB-627 addendum 4): the mirror of the 1:1
 				// consumed-key classification (addendum 3). The
@@ -7574,7 +8133,8 @@ export class EngineSignalProvider implements SignalProvider {
 					if (at < envelope.iteration) {
 						state.skippedMessageKeys.push({ iteration: at, messageKey: new Uint8Array(derived.messageKey) })
 						while (state.skippedMessageKeys.length > MAX_SKIPPED_MESSAGE_KEYS) {
-							state.skippedMessageKeys.shift()
+							const evicted = state.skippedMessageKeys.shift()
+							if (evicted !== undefined) noteSkippedEviction(state, evicted.iteration)
 						}
 					}
 					chainKey = new Uint8Array(derived.nextChainKey)

@@ -6,7 +6,35 @@
 // layout (spec/noise-session.md) instead of pulling in a generated schema
 // for the whole protocol — the message schema is maintained separately.
 
-import { SessionError } from '../errors.js'
+import { safeStringify, SessionError } from '../errors.js'
+
+// HB-1004 addendum 193: byte lengths at this boundary are
+// measured through the intrinsic TypedArray getter, never the
+// shadowable `length` property — a 4-byte view claiming 100
+// wrote a length prefix of 100 over 4 payload bytes, a corrupt
+// protobuf no reader can parse. An unmeasurable (Proxy-wrapped)
+// view measures -1 and is refused structured below.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+const intrinsicByteLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		return -1
+	}
+}
+
+const typedArraySubarray = Uint8Array.prototype.subarray as (
+	this: Uint8Array,
+	begin?: number,
+	end?: number
+) => Uint8Array
+
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
+	typedArraySubarray.call(bytes, begin, end)
 
 // ---- generic writer -------------------------------------------------------
 
@@ -76,7 +104,7 @@ export class ProtoWriter {
 		if (!Number.isInteger(field) || field < 1 || field > MAX_FIELD_NUMBER) {
 			throw new SessionError(
 				'bad-protobuf-value',
-				`protobuf field number ${field} is outside the 1..${MAX_FIELD_NUMBER} range`
+				`protobuf field number ${safeStringify(field)} is outside the 1..${MAX_FIELD_NUMBER} range`
 			)
 		}
 
@@ -101,20 +129,30 @@ export class ProtoWriter {
 		// into NUL bytes with the right length, and null/undefined died as
 		// raw TypeErrors. Only real byte arrays are encodable.
 		if (!(data instanceof Uint8Array)) {
-			throw new SessionError('bad-protobuf-value', `bytes field ${field} requires a Uint8Array, got ${typeof data}`)
+			throw new SessionError('bad-protobuf-value', `bytes field ${safeStringify(field)} requires a Uint8Array, got ${typeof data}`)
 		}
 
-		if (data.length > MAX_BYTES_FIELD_LENGTH) {
+		// HB-1004 addendum 193: the declared length, the cap
+		// check, and the payload walk all read the intrinsic
+		// view — the shadowable `length` let the prefix and
+		// the payload disagree (see the helpers above).
+		const length = intrinsicByteLength(data)
+		if (length < 0) {
+			throw new SessionError('bad-protobuf-value', `bytes field ${safeStringify(field)} could not be measured (not a genuine byte view)`)
+		}
+
+		if (length > MAX_BYTES_FIELD_LENGTH) {
 			throw new SessionError(
 				'bad-protobuf-value',
-				`bytes field ${field} carries ${data.length} bytes, above the ${MAX_BYTES_FIELD_LENGTH}-byte cap`
+				`bytes field ${safeStringify(field)} carries ${length} bytes, above the ${MAX_BYTES_FIELD_LENGTH}-byte cap`
 			)
 		}
 
 		this.tag(field, 2)
-		this.varint(data.length)
-		for (const b of data) {
-			this.parts.push(b)
+		this.varint(length)
+		const view = intrinsicSubarray(data, 0, length)
+		for (let index = 0; index < length; index += 1) {
+			this.parts.push(view[index]!)
 		}
 
 		return this

@@ -8,7 +8,7 @@
 // serialized string produced by the engine — the store never needs to
 // understand their contents.
 
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, diffieHellman, type KeyObject } from 'node:crypto'
 
 import { SignalError } from '../kernel/errors.js'
 import { engine } from './engine-api.js'
@@ -38,6 +38,44 @@ export const intrinsicByteLength = (bytes: Uint8Array): number => {
 }
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js'
 
+/**
+ * HB-609 addendum 75: a small-order Curve25519 u-coordinate is not
+ * a public key anyone holds the private half of — every DH against
+ * it collapses to the all-zero secret, so the engine fails later
+ * as a generic decrypt/session failure and the caller counts a
+ * strike against a healthy session. The shape checks (33 bytes,
+ * 0x05 prefix, non-zero) let u=1 and u=p-1 through at every
+ * boundary. One fixed test scalar probes the point: a small-order
+ * point (including its non-canonical spellings, which X25519
+ * reduces modulo p) makes the derivation throw or answer all
+ * zeros, while every genuine key pair derives a non-zero secret.
+ * The verdict is a pure function of the 32 u bytes.
+ */
+const LOW_ORDER_PROBE_PRIVATE_KEY: KeyObject = createPrivateKey({
+	key: Buffer.concat([
+		Buffer.from('302e020100300506032b656e04220420', 'hex'),
+		Buffer.from('a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4', 'hex')
+	]),
+	format: 'der',
+	type: 'pkcs8'
+})
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+
+export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
+	try {
+		if (intrinsicByteLength(uCoordinate) !== 32) return true
+		const publicKey = createPublicKey({
+			key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(uCoordinate)]),
+			format: 'der',
+			type: 'spki'
+		})
+		const shared = diffieHellman({ privateKey: LOW_ORDER_PROBE_PRIVATE_KEY, publicKey })
+		return shared.every((byte) => byte === 0)
+	} catch {
+		return true
+	}
+}
+
 export interface StoredIdentityKeyPair {
 	publicKey: Uint8Array
 	privateKey: Uint8Array
@@ -58,6 +96,18 @@ export interface SenderKeyState {
 	signingPrivateKey?: Uint8Array
 	skippedMessageKeys: Array<{ iteration: number; messageKey: Uint8Array }>
 	/**
+	 * HB-627 addendum 8: the highest iteration whose message key
+	 * was evicted from `skippedMessageKeys` without ever being
+	 * consumed (monotonic; absent when nothing was evicted). A
+	 * chain jump retains only the newest 200 skipped keys, so a
+	 * never-delivered message at or below this watermark finds no
+	 * slot — the watermark is what tells that eviction apart from
+	 * a genuine replay, whose key was consumed. It only ever
+	 * advances over iterations evicted unused, and always sits
+	 * behind `iteration`.
+	 */
+	skippedEvictedThrough?: number
+	/**
 	 * The distribution message for this chain as first created
 	 * (iteration 0, original chain key), present on our own sending
 	 * states. A chain's distribution is immutable: re-encoding it
@@ -66,6 +116,24 @@ export interface SenderKeyState {
 	 * this snapshot, never a fresh encoding.
 	 */
 	distributionMessage?: Uint8Array
+}
+
+/**
+ * HB-627 addendum 9: one prune tombstone for a 1:1 session record.
+ * The record prune drops skipped message keys past the 200 budget
+ * and whole receiving chains past the 64-chain budget; without a
+ * mirror of that eviction, a never-delivered message whose key was
+ * pruned reads as a replay (or a strike-class decrypt failure)
+ * instead of the receipt-drawing corrupt-skipped-key outcome.
+ * `chainId` is the record's chain key (the sender ratchet key,
+ * base64); `evictedThrough` is the highest counter pruned without
+ * use on that chain (for a whole-chain prune, the chain's final
+ * counter); `wholeChain` marks a chain removed entire.
+ */
+export interface SessionPruneTombstone {
+	chainId: string
+	evictedThrough: number
+	wholeChain: boolean
 }
 
 /**
@@ -208,6 +276,19 @@ export interface SignalStore {
 	senderKeyStateKeys?(): Promise<string[]>
 	loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>
 	saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>
+	/**
+	 * Optional durable slot for 1:1 session prune tombstones
+	 * (HB-627 addendum 9), keyed by session address. The provider
+	 * records what its record prune evicted so a late message
+	 * whose key was pruned unused classifies as corrupt-skipped-key
+	 * (a receipt draws a re-send) instead of replayed-message or
+	 * decrypt-failed. A store that omits this slot gets the
+	 * provider's in-memory tombstones only, which do not survive
+	 * a provider restart. Saves replace the address's whole list;
+	 * the provider bounds it per address before saving.
+	 */
+	loadSessionPruneTombstones?(address: string): Promise<SessionPruneTombstone[] | undefined>
+	saveSessionPruneTombstones?(address: string, tombstones: SessionPruneTombstone[]): Promise<void>
 }
 
 /**
@@ -234,6 +315,14 @@ export const assertSenderKeyStateConsistent = (
 		if (entry.iteration >= state.iteration) {
 			fail('a skipped message key entry is not behind the chain iteration')
 		}
+	}
+
+	// HB-627 addendum 8: the eviction watermark only ever names
+	// iterations the chain has already passed — a watermark at or
+	// ahead of the chain iteration would reclassify live-chain
+	// messages as evicted.
+	if (state.skippedEvictedThrough !== undefined && state.skippedEvictedThrough >= state.iteration) {
+		fail('the skipped-key eviction watermark is not behind the chain iteration')
 	}
 
 	const distribution = state.distributionMessage
@@ -281,11 +370,13 @@ export const assertSenderKeyStateConsistent = (
 			}
 			// HB-974 addendum 16: the all-zero point is not a
 			// signing public key, here as at every other
-			// public-key boundary.
+			// public-key boundary. HB-609 addendum 75: neither
+			// is any other small-order point.
 			if (
 				bytes.byteLength !== exactLength ||
 				(publicKey && bytes[0] !== 0x05) ||
-				(publicKey && bytes.subarray(1).every((byte) => byte === 0))
+				(publicKey && bytes.subarray(1).every((byte) => byte === 0)) ||
+				(publicKey && isLowOrderCurvePoint(bytes.subarray(1)))
 			) {
 				fail('distributionMessage is not a valid distribution envelope')
 			}

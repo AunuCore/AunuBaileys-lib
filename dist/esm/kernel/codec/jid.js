@@ -100,13 +100,16 @@ export const formatJid = (user, server, device) => {
 /** True when the value parses as a JID. */
 export const isJid = (value) => parseJid(value) !== undefined;
 /**
- * Servers that carry a bare server address: a JID with an empty user
- * part ('@s.whatsapp.net', '@g.us') naming the server itself rather
- * than any account on it. The recorded wire form is a JID pair with
- * an empty user list (spec/wire-codec.md); parseJid deliberately
- * keeps rejecting the empty user so identity paths never classify a
- * server address as a peer, and this predicate is the one place the
- * encoder recognises the form (HB-1035 addendum 4).
+ * Servers that carry a bare server address: the server domain
+ * itself naming the server rather than any account on it. The
+ * recorded wire form is the plain domain string — its
+ * dictionary token (spec/wire-codec.md); inbound JID pairs
+ * with an empty user decode to the '@'-prefixed spelling
+ * ('@s.whatsapp.net'), which this predicate recognises so the
+ * encoder and the ack/address bindings treat both spellings
+ * as the one server address. parseJid deliberately keeps
+ * rejecting the empty user so identity paths never classify a
+ * server address as a peer (HB-1035 addendum 14).
  */
 const SERVER_ADDRESS_SERVERS = new Set(['s.whatsapp.net', 'g.us']);
 /** The server named by a bare server address ('@s.whatsapp.net' → 's.whatsapp.net'), or undefined when the value is not one. */

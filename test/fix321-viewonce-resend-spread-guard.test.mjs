@@ -35,10 +35,15 @@ test('item 81: a throwing getter on the resend spread fails structured, not raw'
 		}
 	})
 	const downloader = new ViewOnceDownloader(async () => new Uint8Array([1]))
-	assert.throws(
-		() => downloader.onPlaceholderResend([hostile]),
-		(err) => err instanceof KernelError && err.code === 'runtime/view-once-invalid-input'
-	)
+	// HB-632 add. 4: entries are isolated — the structured
+	// refusal skips this entry (the raw 'boom-from' never
+	// escapes) and the batch returns the remembered count.
+	assert.equal(downloader.onPlaceholderResend([hostile]), 0)
+	assert.equal(downloader.recentMessages.get('111@s.whatsapp.net', 'R1'), undefined)
+	const good = resend()
+	good.id = 'R2'
+	assert.equal(downloader.onPlaceholderResend([hostile, good]), 1, 'the good entry behind the hostile one is still remembered')
+	assert.equal(downloader.recentMessages.get('111@s.whatsapp.net', 'R2').content.image.url, 'https://mmg.whatsapp.net/x')
 })
 
 test('item 81 control: a clean device-sent resend is still unwrapped and remembered', () => {

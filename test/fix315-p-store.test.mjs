@@ -196,14 +196,16 @@ test('HB-1018 add. 4: whitespace status id/author never store or extract', () =>
 
 test('HB-1018 add. 4: legacy conversion refuses a whitespace me.id', async () => {
 	const dir = await mkdtemp(join(tmpdir(), 'fix315-p-'))
-	const b64 = (n) => Buffer.from(b32(n)).toString('base64')
+	// HB-795 add. 43 (3.0.22): genuine pairs in the legacy
+	// record, so the whitespace me.id — not pair consistency —
+	// is the conversion refusal cause.
 	await writeFile(
 		join(dir, 'creds.json'),
 		JSON.stringify({
 			registered: true,
 			registrationId: 42,
-			signedIdentityKey: { public: b64(1), private: b64(2) },
-			noiseKey: { public: b64(3), private: b64(4) },
+			signedIdentityKey: { public: Buffer.from(genuineIdentity.publicKey.slice(1)).toString('base64'), private: Buffer.from(genuineIdentity.privateKey).toString('base64') },
+			noiseKey: { public: Buffer.from(genuineNoise.publicKey.slice(1)).toString('base64'), private: Buffer.from(genuineNoise.privateKey).toString('base64') },
 			me: { id: ' @s.whatsapp.net' }
 		})
 	)

@@ -120,6 +120,9 @@ const MIN_PREKEY_COUNT = 5
 /** Longest disappearing-message duration the server offers (90 days). */
 const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
 
+/** HB-859 addendum 1: ceiling for a stated epoch stamp (the contacts status-t bound) — a t beyond it is not a stated stamp. */
+const MAX_EPOCH_SECONDS = 8_640_000_000_000
+
 /**
  * HB-657: a group notification is only meaningful from the group it
  * describes (its state changes are addressed from the group JID, with
@@ -398,6 +401,14 @@ export class NotificationsService implements DomainService {
 	readonly name = 'notifications'
 	private readonly offs: Array<() => void> = []
 	private readonly options: NotificationsOptions
+	/**
+	 * HB-1004 addendum 200: the bus emit slot, snapshotted
+	 * and bound at construction (the addendum 187 shape) —
+	 * every emit site read `this.bus?.emit` live, so an
+	 * emit getter turning hostile after construction threw
+	 * raw mid-stanza and dropped the children behind it.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -445,6 +456,8 @@ export class NotificationsService implements DomainService {
 			if (typeof emitSlot !== 'function') {
 				throw new KernelError('service/invalid-request', 'NotificationsService bus must be an event bus with an emit() method', {})
 			}
+
+			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 
 		// HB-775: a null options object used to be stored verbatim
@@ -627,7 +640,7 @@ export class NotificationsService implements DomainService {
 			// exist.
 			const chatId = canonicalChatAddressOf(from)
 			if (chatId !== undefined) {
-				this.bus?.emit('chats.update', { chats: [{ id: chatId }] })
+				this.busEmit?.('chats.update', { chats: [{ id: chatId }] })
 			}
 		} else if (type === 'account_sync') {
 			// HB-657 add. 1: sender authority per type, like the
@@ -780,7 +793,7 @@ export class NotificationsService implements DomainService {
 				// a change with nobody in it (same guard as HB-682).
 				participantBudget -= participants.length
 				if (participants.length > 0) {
-					this.bus?.emit('group-participants.update', { id: from, participants, action: childTag, ...actorFields })
+					this.busEmit?.('group-participants.update', { id: from, participants, action: childTag, ...actorFields })
 				}
 			} else if (childTag === 'modify') {
 				// A participant changed number: same payload shape as the
@@ -809,7 +822,7 @@ export class NotificationsService implements DomainService {
 				// participant-action branch above.
 				participantBudget -= participants.length
 				if (participants.length > 0) {
-					this.bus?.emit('group-participants.update', { id: from, participants, action: 'modify', ...actorFields })
+					this.busEmit?.('group-participants.update', { id: from, participants, action: 'modify', ...actorFields })
 				}
 			} else if (childTag === 'create') {
 				// The <group> child carries the new group's metadata in
@@ -862,8 +875,8 @@ export class NotificationsService implements DomainService {
 						const chatId = metadata.id
 						const chatName = metadata.subject
 						const chatCreation = metadata.creation
-						this.bus?.emit('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
-						this.bus?.emit('chats.upsert', {
+						this.busEmit?.('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+						this.busEmit?.('chats.upsert', {
 							chats: [
 								{
 									id: chatId,
@@ -881,7 +894,7 @@ export class NotificationsService implements DomainService {
 			} else if (childTag === 'subject') {
 				const subject = attrOf(child, 'subject')
 				if (isNonBlankText(subject)) {
-					this.bus?.emit('groups.update', { groups: [{ id: from, subject, ...actorFields }] })
+					this.busEmit?.('groups.update', { groups: [{ id: from, subject, ...actorFields }] })
 				}
 			} else if (childTag === 'description') {
 				// HB-609 addendum 63: the first <body> used to
@@ -931,7 +944,7 @@ export class NotificationsService implements DomainService {
 				// the next own edit chained from a stale prev.
 				const descriptionId = attrOf(child, 'id')
 				if (description !== undefined) {
-					this.bus?.emit('groups.update', {
+					this.busEmit?.('groups.update', {
 						groups: [
 							{
 								id: from,
@@ -977,7 +990,7 @@ export class NotificationsService implements DomainService {
 					}
 				}
 				if (participant) {
-					this.bus?.emit('group.join-request', {
+					this.busEmit?.('group.join-request', {
 						id: from,
 						participant,
 						action: childTag,
@@ -994,16 +1007,28 @@ export class NotificationsService implements DomainService {
 				// states no revocation — reading it as null made
 				// hosts drop a live cached code. Present-but-
 				// malformed is not absent: skip the emit.
-				const code = attrOf(child, 'code')
-				if (code === undefined || isNonBlankId(code)) {
-					this.bus?.emit('groups.update', {
-						groups: [{ id: from, inviteCode: isNonBlankId(code) ? code : null, ...actorFields }]
+				// HB-914 addendum 7: attrOf maps a present
+				// code="" to absent, so the empty form slipped
+				// the addendum 5 distinction and fabricated a
+				// revocation — presence is read raw here, and
+				// only a truly absent attribute revokes.
+				let rawCode: unknown
+				let codeUnreadable = false
+				try {
+					rawCode = child.attrs?.['code']
+				} catch {
+					codeUnreadable = true
+				}
+
+				if (!codeUnreadable && (rawCode === undefined || isNonBlankId(rawCode))) {
+					this.busEmit?.('groups.update', {
+						groups: [{ id: from, inviteCode: isNonBlankId(rawCode) ? rawCode : null, ...actorFields }]
 					})
 				}
 			} else if (childTag === 'announcement' || childTag === 'not_announcement') {
-				this.bus?.emit('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] })
+				this.busEmit?.('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] })
 			} else if (childTag === 'locked' || childTag === 'unlocked') {
-				this.bus?.emit('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] })
+				this.busEmit?.('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] })
 			} else if (childTag === 'ephemeral') {
 				// Without an expiration attribute the stanza states no
 				// duration; reporting 0 would fabricate "ephemeral off".
@@ -1018,11 +1043,11 @@ export class NotificationsService implements DomainService {
 					// not a stated duration — the cache merge refuses
 					// it, so emitting it made event and cache disagree.
 					if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS) {
-						this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] })
+						this.busEmit?.('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] })
 					}
 				}
 			} else if (childTag === 'not_ephemeral') {
-				this.bus?.emit('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] })
+				this.busEmit?.('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] })
 			} else if (childTag === 'member_add_mode') {
 				// HB-914: only the two recorded texts state a mode —
 				// any other present text used to fall through to
@@ -1032,7 +1057,7 @@ export class NotificationsService implements DomainService {
 				// branch above.
 				const mode = textOf(child)
 				if (mode === 'all_member_add' || mode === 'admin_add') {
-					this.bus?.emit('groups.update', {
+					this.busEmit?.('groups.update', {
 						groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
 					})
 				}
@@ -1065,7 +1090,7 @@ export class NotificationsService implements DomainService {
 					}
 				}
 				if (state === 'on' || state === 'off') {
-					this.bus?.emit('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] })
+					this.busEmit?.('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] })
 				}
 			} else if (childTag === 'member_tag') {
 				// HB-682: same guard as the join-request branch — a tag
@@ -1094,7 +1119,7 @@ export class NotificationsService implements DomainService {
 
 				participant ??= participantIdOf(child)
 				if (participant) {
-					this.bus?.emit('group.member-tag.update', {
+					this.busEmit?.('group.member-tag.update', {
 						id: from,
 						participant
 					})
@@ -1158,13 +1183,29 @@ export class NotificationsService implements DomainService {
 				// update entirely instead of fabricating (0, 0). An
 				// absent t keeps the recorded default of 0.
 				const duration = strictNonNegativeInt(attrOf(child, 'duration'))
-				const tAttr = attrOf(child, 't')
-				const t = tAttr === undefined ? 0 : strictNonNegativeInt(tAttr)
+				// HB-859 addendum 1: attrOf mapped a present
+				// t="" to absent, so it took the 0 default
+				// and announced epoch 0 as a stated fact —
+				// present-but-empty is malformed, like
+				// t="xyz", and skips the update. Only a
+				// truly absent t keeps the 0 default. The
+				// stated stamp also takes the epoch ceiling
+				// the contacts status t carries.
+				let tPresent = true
+				let tRaw: unknown
+				try {
+					tRaw = child.attrs?.['t']
+					tPresent = tRaw !== undefined
+				} catch {
+					tRaw = undefined
+				}
+
+				const t = !tPresent ? 0 : strictNonNegativeInt(tRaw)
 				// HB-912 add. 3: same cap as the group ephemeral
 				// branch — a duration past the server maximum is
 				// not a stated default, so nothing is announced.
-				if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined) {
-					this.bus?.emit('creds.update', { changed: ['defaultDisappearingMode'] })
+				if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined && t <= MAX_EPOCH_SECONDS) {
+					this.busEmit?.('creds.update', { changed: ['defaultDisappearingMode'] })
 					this.invokeCallback(this.options.onDisappearingMode, duration, t)
 				}
 			} else if (childTag === 'blocklist') {
@@ -1231,7 +1272,7 @@ export class NotificationsService implements DomainService {
 					seenBlocklistDeltas.add(deltaKey)
 					itemBudget -= 1
 					itemsEmitted += 1
-					this.bus?.emit('blocklist.update', {
+					this.busEmit?.('blocklist.update', {
 						blocklist: [canonicalJid],
 						action
 					})
@@ -1311,7 +1352,7 @@ export class NotificationsService implements DomainService {
 			return
 		}
 
-		this.bus?.emit('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] })
+		this.busEmit?.('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] })
 		if (from.endsWith('@g.us')) {
 			// HB-672 add. 5: a picture delete (or a set carrying no
 			// id) has no group field to report — emitting a bare
@@ -1319,7 +1360,7 @@ export class NotificationsService implements DomainService {
 			// it and still bumps the metadata cache sequence. The
 			// contacts.update above already carries the removal.
 			if (pictureId !== undefined) {
-				this.bus?.emit('groups.update', { groups: [{ id: from, pictureId }] })
+				this.busEmit?.('groups.update', { groups: [{ id: from, pictureId }] })
 			}
 		}
 	}
@@ -1376,7 +1417,7 @@ export class NotificationsService implements DomainService {
 				if (!messageId && !code) {
 					continue
 				}
-				this.bus?.emit('newsletter.reaction', {
+				this.busEmit?.('newsletter.reaction', {
 					jid: from,
 					...(messageId ? { messageId } : {}),
 					...(code ? { reaction: code } : {})
@@ -1388,7 +1429,7 @@ export class NotificationsService implements DomainService {
 				// is not a real non-negative number.
 				const countText = textOf(child)
 				const count = countText !== undefined ? strictNonNegativeInt(countText) : undefined
-				this.bus?.emit('newsletter.view', {
+				this.busEmit?.('newsletter.view', {
 					jid: from,
 					...(count !== undefined ? { count } : {})
 				})
@@ -1422,7 +1463,7 @@ export class NotificationsService implements DomainService {
 				if (!action && !user && !role && !author) {
 					continue
 				}
-				this.bus?.emit('newsletter-participants.update', {
+				this.busEmit?.('newsletter-participants.update', {
 					jid: from,
 					...(action ? { action } : {}),
 					...(user ? { user } : {}),
@@ -1476,7 +1517,7 @@ export class NotificationsService implements DomainService {
 				// empty settings object would report a change that
 				// never happened.
 				if (Object.keys(settings).length > 0) {
-					this.bus?.emit('newsletter-settings.update', { jid: from, settings })
+					this.busEmit?.('newsletter-settings.update', { jid: from, settings })
 				}
 			}
 			// A <message> child carries proto-encoded channel content:
@@ -1559,11 +1600,11 @@ export class NotificationsService implements DomainService {
 				return false
 			}
 
-			this.bus?.emit('message-capping.update', { cap })
+			this.busEmit?.('message-capping.update', { cap })
 			return true
 		}
 
-		this.bus?.emit('message-capping.update', {})
+		this.busEmit?.('message-capping.update', {})
 		return true
 	}
 
@@ -1630,11 +1671,18 @@ export class NotificationsService implements DomainService {
 				// one device — dedupe keys on the canonical
 				// device spelling (numeric device, canonical
 				// user), and the callback carries it.
+				// HB-795 addendum 46: the primary device keyed
+				// differently bare vs explicit :0, so one
+				// primary listed twice in two spellings — the
+				// canonical key strips :0. A device index
+				// above the uint16 wire range names no device
+				// this protocol can represent and is refused.
 				const parsedDevice = isNonBlankId(jid) ? parseJid(jid) : undefined
+				const deviceIndex = parsedDevice?.device ?? 0
 				const deviceKey =
-					parsedDevice === undefined
+					parsedDevice === undefined || deviceIndex > 0xffff
 						? undefined
-						: `${canonicalUserPart(jid as string)}${parsedDevice.device !== undefined ? `:${parsedDevice.device}` : ''}@${parsedDevice.server}`
+						: `${canonicalUserPart(jid as string)}${deviceIndex > 0 ? `:${deviceIndex}` : ''}@${parsedDevice.server}`
 				if (
 					isNonBlankId(jid) &&
 					senderUser !== undefined &&

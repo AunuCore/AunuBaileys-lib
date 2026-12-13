@@ -295,6 +295,14 @@ const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallp
 export class ChatsService implements DomainService {
 	readonly name = 'chats'
 	private readonly patcher: AppStatePatcher
+	/**
+	 * HB-1004 addendum 200: the bus emit slot, snapshotted
+	 * and bound at construction (the addendum 187 shape) —
+	 * every emit site read `this.bus?.emit` live, so an
+	 * emit getter turning hostile after construction threw
+	 * raw after the patch had already landed.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		port: SessionPort,
@@ -326,6 +334,8 @@ export class ChatsService implements DomainService {
 			if (typeof emitSlot !== 'function') {
 				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
 			}
+
+			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 
 		if (patcher !== undefined) {
@@ -352,7 +362,24 @@ export class ChatsService implements DomainService {
 	dispose(): void {}
 
 	private async apply(spec: AppStatePatchSpec): Promise<void> {
-		await adoptThenable(this.patcher.applyPatch(spec))
+		// HB-1004 addendum 200: the patcher is a host
+		// injection — a synchronous throw (or a hostile
+		// applyPatch slot) escaped raw before adoptThenable
+		// ever saw a result. The call itself is wrapped:
+		// a structured failure passes through, anything
+		// else is the app-state provider verdict.
+		let result: Promise<void>
+		try {
+			result = this.patcher.applyPatch(spec)
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('service/app-state-provider-failed', 'the app-state patcher threw when a patch was applied', {})
+		}
+
+		await adoptThenable(result)
 	}
 
 	/** Apply one chat modification: every key present is applied, in the order below. */
@@ -556,7 +583,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.archive,
 				actionInner: boolAction(archive)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId, archived: archive }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId, archived: archive }] })
 			applied = true
 		}
 
@@ -569,7 +596,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.pin,
 				actionInner: boolAction(pin)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId, pinned: pin }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId, pinned: pin }] })
 			applied = true
 		}
 
@@ -588,7 +615,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.mute,
 				actionInner: writer.finish()
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
 			applied = true
 		}
 
@@ -601,7 +628,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.markRead,
 				actionInner: boolAction(markRead)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId, markRead }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId, markRead }] })
 			applied = true
 		}
 
@@ -621,7 +648,7 @@ export class ChatsService implements DomainService {
 				})
 				// The deleteChat patch is the recorded wire path for a chat
 				// leaving the list: announce it as a deletion, not an update.
-				this.bus?.emit('chats.delete', { ids: [chatId] })
+				this.busEmit?.('chats.delete', { ids: [chatId] })
 			}
 			applied = true
 		}
@@ -639,7 +666,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.clearChat,
 				actionInner: new Uint8Array(0)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId, cleared: true }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId, cleared: true }] })
 			applied = true
 		}
 
@@ -652,7 +679,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.star,
 				actionInner: boolAction(star.starred)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: chatId }] })
+			this.busEmit?.('chats.update', { chats: [{ id: chatId }] })
 			applied = true
 		}
 
@@ -744,63 +771,77 @@ export class ChatsService implements DomainService {
 		// total on unique validated ids under a separate
 		// examined budget (a lying iterator cannot outrun the
 		// length claim either way).
-		if (Array.isArray(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
-			throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
-				count: jids.length,
-				max: MAX_FAVORITES_TOTAL
-			})
-		}
-
-		// HB-1004 (+ add. 30): snapshot the caller's array once, at
-		// the head — batches used to be sliced from the live array
-		// after each await, so a mid-flight mutation sent
-		// unvalidated ids or dropped validated ones, and an element
-		// getter could flip between validation and the patch.
-		if (!Array.isArray(jids)) {
-			throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {})
-		}
-
+		// HB-1004 addendum 200: the caller's list is host
+		// data — a Proxy length/iterator (or element) getter
+		// throwing mid-walk escaped raw. The whole snapshot
+		// walk is guarded: a structured refusal passes
+		// through, anything else is the invalid-request
+		// verdict for an unreadable list.
 		const jidList: string[] = []
-		const seenFavorites = new Set<string>()
-		let examinedFavorites = 0
-		for (const jid of jids as unknown[]) {
-			examinedFavorites++
-			if (examinedFavorites > MAX_FAVORITES_TOTAL * 16) {
-				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${examinedFavorites}`, {
-					count: examinedFavorites,
+		try {
+			if (Array.isArray(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
+				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
+					count: jids.length,
 					max: MAX_FAVORITES_TOTAL
 				})
 			}
 
-			// HB-857: every element is validated before any patch is
-			// built — an empty-string id used to pass the proto
-			// writer's string gate, so an empty-id favorite patch was
-			// sent, resolved, and emitted as a chats.update.
-			// HB-858 add. 1: same whitespace facet as chatModify.
-			// HB-1018 add. 14: whitespace anywhere neither.
-			if (!isCleanIdentifier(jid)) {
-				throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {})
+			// HB-1004 (+ add. 30): snapshot the caller's array once, at
+			// the head — batches used to be sliced from the live array
+			// after each await, so a mid-flight mutation sent
+			// unvalidated ids or dropped validated ones, and an element
+			// getter could flip between validation and the patch.
+			if (!Array.isArray(jids)) {
+				throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {})
 			}
 
-			// HB-795 addendum 29: dedupe, the patch and the
-			// emit all carry the canonical spelling.
-			// HB-858 addendum 2: the same choke point binds
-			// the domain — a ghost favorite id refuses
-			// before any patch is built.
-			const chatId = canonicalChatId(jid)
-			if (seenFavorites.has(chatId)) {
-				continue
+			const seenFavorites = new Set<string>()
+			let examinedFavorites = 0
+			for (const jid of jids as unknown[]) {
+				examinedFavorites++
+				if (examinedFavorites > MAX_FAVORITES_TOTAL * 16) {
+					throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${examinedFavorites}`, {
+						count: examinedFavorites,
+						max: MAX_FAVORITES_TOTAL
+					})
+				}
+
+				// HB-857: every element is validated before any patch is
+				// built — an empty-string id used to pass the proto
+				// writer's string gate, so an empty-id favorite patch was
+				// sent, resolved, and emitted as a chats.update.
+				// HB-858 add. 1: same whitespace facet as chatModify.
+				// HB-1018 add. 14: whitespace anywhere neither.
+				if (!isCleanIdentifier(jid)) {
+					throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {})
+				}
+
+				// HB-795 addendum 29: dedupe, the patch and the
+				// emit all carry the canonical spelling.
+				// HB-858 addendum 2: the same choke point binds
+				// the domain — a ghost favorite id refuses
+				// before any patch is built.
+				const chatId = canonicalChatId(jid)
+				if (seenFavorites.has(chatId)) {
+					continue
+				}
+
+				if (jidList.length >= MAX_FAVORITES_TOTAL) {
+					throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jidList.length + 1}`, {
+						count: jidList.length + 1,
+						max: MAX_FAVORITES_TOTAL
+					})
+				}
+
+				seenFavorites.add(chatId)
+				jidList.push(chatId)
+			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
 			}
 
-			if (jidList.length >= MAX_FAVORITES_TOTAL) {
-				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jidList.length + 1}`, {
-					count: jidList.length + 1,
-					max: MAX_FAVORITES_TOTAL
-				})
-			}
-
-			seenFavorites.add(chatId)
-			jidList.push(chatId)
+			throw new KernelError('service/invalid-request', 'favorites chat ids could not be read', {})
 		}
 
 		if (jidList.length === 0) {
@@ -833,7 +874,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.favorites,
 				actionInner: writer.finish()
 			})
-			this.bus?.emit('chats.update', { chats: batch.map((id) => ({ id })) })
+			this.busEmit?.('chats.update', { chats: batch.map((id) => ({ id })) })
 		}
 	}
 

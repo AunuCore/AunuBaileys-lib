@@ -95,12 +95,12 @@ test('HB-1015 add. 2: backend get refuses a row/document for another key; duplic
 	})
 	await assert.rejects(mongoWrong.get('default:creds'), hasCode('auth-state/corrupt-record'))
 
-	let deleteCount = 0
+	const deleteCounts = new Map()
 	const dupAuth = makeAuthStateFromStore({
 		get: async () => undefined,
 		set: async () => undefined,
-		delete: async () => {
-			deleteCount += 1
+		delete: async (key) => {
+			deleteCounts.set(key, (deleteCounts.get(key) ?? 0) + 1)
 		},
 		list: async (prefix) =>
 			prefix.includes('pre-key:')
@@ -112,7 +112,11 @@ test('HB-1015 add. 2: backend get refuses a row/document for another key; duplic
 	assert.deepEqual(await dupAuth.signalStore.preKeyIds(), [5, 7])
 	assert.deepEqual(await dupAuth.signalStore.sessionAddresses(), ['6281.1'])
 	await dupAuth.clearAll()
-	assert.equal(deleteCount, 1, 'one key is deleted once')
+	// HB-1014 add. 6: clearAll deletes the five bare slots
+	// before the sweep; the duplicated creds entry in the
+	// enumeration is still deleted exactly once.
+	assert.equal(deleteCounts.get('default:creds'), 1, 'one key is deleted once')
+	assert.equal(deleteCounts.size, 5, 'only the five bare slots were deleted')
 })
 
 test('HB-1014 add. 2: clearAll stops when dispose lands mid-flight', async () => {

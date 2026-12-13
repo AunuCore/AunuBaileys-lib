@@ -8,6 +8,7 @@
 // they become mentions.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -79,11 +80,24 @@ const pub = () => {
 	return b
 }
 const priv = (fill = 9) => new Uint8Array(32).fill(fill)
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so creds fixtures carry genuine X25519 pairs (one per fill).
+const genuinePairs = new Map()
+const genuinePair = (fill = 9) => {
+	if (!genuinePairs.has(fill)) {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		genuinePairs.set(fill, {
+			public: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			private: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		})
+	}
+	return genuinePairs.get(fill)
+}
 const rawCreds = () => ({
-	identityKey: { public: priv(), private: priv() },
+	identityKey: genuinePair(),
 	// HB-795 add. 24: identity and noise roles must not share a
 	// key pair, so the fixture's noise pair differs.
-	noiseKey: { public: priv(7), private: priv(7) },
+	noiseKey: genuinePair(7),
 	registrationId: 42,
 	me: { id: '628@s.whatsapp.net' }
 })

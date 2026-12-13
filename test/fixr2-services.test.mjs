@@ -250,7 +250,9 @@ test('HB-631: a resync landing mid-flight survives the patch commit (stale commi
 	patcher.resyncCollection('regular_low', snapshot(7))
 	assert.equal(patcher.collectionState('regular_low').version, 7)
 	port.resolve(iqResult([]))
-	await run
+	// The stale commit is refused with the divergence
+	// verdict instead of landing over the resynced state.
+	await assert.rejects(run, isCode('service/app-state-diverged'))
 	assert.equal(patcher.collectionState('regular_low').version, 7, 'the stale commit must not overwrite the resynced state')
 })
 
@@ -263,7 +265,9 @@ test('HB-631: dispose mid-flight is not undone by the patch commit (no state res
 	patcher.dispose()
 	assert.equal(patcher.collectionState('regular_low'), undefined)
 	port.resolve(iqResult([]))
-	await run
+	// Disposed during the send: the commit refuses instead
+	// of resurrecting the collection.
+	await assert.rejects(run, isCode('service/disposed'))
 	assert.equal(patcher.collectionState('regular_low'), undefined, 'the commit must not resurrect a disposed collection')
 })
 
@@ -357,7 +361,9 @@ test('HB-633: a base64 string media key classifies as missing-media-key', () => 
 })
 
 test('HB-633 control: a bytes media key is ready with a 32-byte mediaKey', () => {
-	const result = inspectMediaDownload({ imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/x/y', mimetype: 'image/jpeg' } })
+	// The ready verdict requires the media hash beside the
+	// key and locator (fix321 media-inspect envelope rules).
+	const result = inspectMediaDownload({ imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/x/y', fileSha256: new Uint8Array(32).fill(5), mimetype: 'image/jpeg' } })
 	assert.equal(result.status, 'ready')
 	assert.equal(result.media?.mediaKey?.length, 32)
 })

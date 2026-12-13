@@ -1,5 +1,5 @@
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
-import { type SenderKeyState, type SignalStore, type StoredIdentityKeyPair } from './signal-store.js';
+import { type SenderKeyState, type SessionPruneTombstone, type SignalStore, type StoredIdentityKeyPair } from './signal-store.js';
 /**
  * Which collection an eviction came from. The event carries the kind
  * and the key only — never the evicted value, which is key material
@@ -34,6 +34,7 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly senderKeyStates;
     private readonly retiredSenderKeyIds;
     private readonly groupSenderKeyHolders;
+    private readonly sessionPruneTombstones;
     private readonly signedPreKeyIdentityStamps;
     constructor(options?: InMemorySignalStoreOptions);
     /**
@@ -79,5 +80,7 @@ export declare class InMemorySignalStore implements SignalStore {
     saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void>;
     loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
     saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
+    loadSessionPruneTombstones(address: string): Promise<SessionPruneTombstone[] | undefined>;
+    saveSessionPruneTombstones(address: string, tombstones: SessionPruneTombstone[]): Promise<void>;
 }
 //# sourceMappingURL=memory-store.d.ts.map

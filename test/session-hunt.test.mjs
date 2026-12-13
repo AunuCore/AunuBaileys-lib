@@ -508,7 +508,6 @@ test('x25519SharedSecret wraps a low-order peer key failure in SessionError', ()
 
 // ---- creds.ts ---------------------------------------------------------------
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
 // HB-795 addendum 24: identity and noise must be different,
 // consistent pairs — the shared fill pair is refused before
 // the verdicts under test.
@@ -544,7 +543,7 @@ test('normalizeCredentials rejects oversize accountDetails', () => {
 
 test('normalizeCredentials rejects missing key-pair fields and bad advSecretKey as SessionError (characterization)', () => {
 	assert.throws(
-		() => normalizeCredentials({ ...baseRawCreds(), identityKey: { public: KEY32 } }),
+		() => normalizeCredentials({ ...baseRawCreds(), identityKey: { public: pairRaw(identityPair).public } }),
 		(err) => err.name === 'SessionError'
 	)
 	assert.throws(

@@ -49,10 +49,16 @@ const sanitizePortTimeoutMs = (value) => {
     if (value === undefined) {
         return VERSION_PORT_TIMEOUT_MS;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-        fail('version-invalid-options', 'portTimeoutMs must be a positive finite number of milliseconds when present');
+    // HB-974 addendum 33: the port deadline is a written
+    // domain, not a rounding — a fractional timeout (1.5, 0.4)
+    // used to be rounded and clamped silently, so the
+    // deadline in force was never the one the host configured.
+    // The other timeout domains in this tree refuse fractions
+    // the same way.
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_PORT_TIMER_MS) {
+        fail('version-invalid-options', `portTimeoutMs must be an integer in 1..${MAX_PORT_TIMER_MS} when present`);
     }
-    return Math.min(Math.max(1, Math.round(value)), MAX_PORT_TIMER_MS);
+    return value;
 };
 const sanitizeVersion = (value, what) => {
     // HB-1004 addendum 153: the shape reads are guarded —

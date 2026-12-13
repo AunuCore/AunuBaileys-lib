@@ -86,7 +86,8 @@ test('HB-984: no complete half — the sound sticker stays missing-media and unt
 })
 
 test('HB-984 control: top-level media classification is unchanged', () => {
-	const keyed = { imageMessage: { mediaKey: KEY, directPath: '/mms/image/xyz', mimetype: 'image/jpeg' } }
+	// HB-982 add. 107: complete media carries its 32-byte digest.
+	const keyed = { imageMessage: { mediaKey: KEY, directPath: '/mms/image/xyz', mimetype: 'image/jpeg', fileSha256: new Uint8Array(32).fill(5) } }
 	const ready = inspectMediaDownload(keyed)
 	assert.equal(ready.status, 'ready')
 	assert.equal(ready.mediaType, 'image')

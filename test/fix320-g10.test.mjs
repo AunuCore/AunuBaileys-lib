@@ -12,7 +12,7 @@
 // delta of exactly zero.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 import { deflateSync } from 'node:zlib'
 
@@ -65,6 +65,16 @@ import {
 	SqlKeyValueStore
 } from '../dist/esm/store/auth-state.js'
 import { BoundedMap } from '../dist/esm/store/bounded-map.js'
+
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
 
 const SELF = '628111@s.whatsapp.net'
 const PEER = '628222@s.whatsapp.net'
@@ -182,12 +192,12 @@ const encMessage = (id, from = PEER, type = 'msg') =>
 // ---- HB-676 addendum 49 -----------------------------------------------------
 
 test('HB-676 add. 49: a throwing pairing timer rolls the provisional credentials back', async () => {
-	const key32 = Buffer.alloc(32, 7).toString('base64')
-	const noise32 = Buffer.alloc(32, 8).toString('base64')
+	const identityPair = genuineB64Pair()
+	const noisePair = genuineB64Pair()
 	const freshCreds = () =>
 		normalizeCredentials({
-			identityKey: { public: key32, private: key32 },
-			noiseKey: { public: noise32, private: noise32 },
+			identityKey: identityPair,
+			noiseKey: noisePair,
 			registrationId: 42
 		})
 	const pairingPort = {
@@ -1102,11 +1112,11 @@ test('HB-676 add. 61: then()-returning-rejected stays isolated at socket/pairing
 	})
 
 	await delta(async () => {
-		const key32 = Buffer.alloc(32, 7).toString('base64')
-		const noise32 = Buffer.alloc(32, 8).toString('base64')
+		const identityPair = genuineB64Pair()
+		const noisePair = genuineB64Pair()
 		let current = normalizeCredentials({
-			identityKey: { public: key32, private: key32 },
-			noiseKey: { public: noise32, private: noise32 },
+			identityKey: identityPair,
+			noiseKey: noisePair,
 			registrationId: 42
 		})
 		const manager = new PairingCodeManager({

@@ -449,6 +449,14 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes) => 
     if (parsedUrl.protocol !== 'https:' || parsedUrl.port.length > 0 || parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
         return invalid(`the sound sticker upload port answered a ${what} descriptor with a url that is not a plain https media url`);
     }
+    // HB-974 addendum 37: the pathname is judged on its
+    // own, as on the plain sticker surface — a root or
+    // empty-segment pathname passed here when no
+    // directPath rode along, and the encoder refused it
+    // only after both uploads had landed.
+    if (!isValidMediaDirectPath(parsedUrl.pathname)) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor with a url carrying no usable direct path`);
+    }
     if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
         return invalid(`the sound sticker upload port answered a ${what} descriptor whose url path disagrees with its directPath`);
     }
@@ -639,13 +647,13 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
     const stickerAudio = {
         sticker: {
             ...sticker,
-            fileSha256: copyIntrinsicBytes(sticker.fileSha256),
+            fileSha256: copyIntrinsicBytes(stickerUpload.fileSha256),
             ...(sticker.fileEncSha256 !== undefined ? { fileEncSha256: copyIntrinsicBytes(sticker.fileEncSha256) } : {}),
             ...(sticker.mediaKey !== undefined ? { mediaKey: copyIntrinsicBytes(sticker.mediaKey) } : {})
         },
         audio: {
             ...audio,
-            fileSha256: copyIntrinsicBytes(audio.fileSha256),
+            fileSha256: copyIntrinsicBytes(audioUpload.fileSha256),
             ...(audio.fileEncSha256 !== undefined ? { fileEncSha256: copyIntrinsicBytes(audio.fileEncSha256) } : {}),
             ...(audio.mediaKey !== undefined ? { mediaKey: copyIntrinsicBytes(audio.mediaKey) } : {})
         },

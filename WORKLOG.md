@@ -7024,3 +7024,79 @@ kegagalan (HB-518 add. 1 ×2, HB-636 add. 14 ×2,
 HB-955, HB-981) pra-ada — identik pada kompilasi
 pra-fix, di luar kontrak kedua fix ini. Tanpa
 amendemen tes lama; tanpa perubahan di wilayah parent.
+
+## HB-1035 addendum 14 — rantai sinkronisasi awal + penyelarasan payload login (13 Des 2026)
+
+- Facet 7 (payload login, `src/client/payload.ts`): opsi
+  `syncFullHistory` (default true) menggerakkan
+  `webSubPlatform` (3 WIN_HYBRID saat sync penuh, 0 selain
+  itu; pin eksplisit menang) dan `deviceProps.requireFullSync`;
+  `localeCountryIso31661Alpha2` dihilangkan saat `countryCode`
+  tak diset (default 'ID' lama dibuang); `pushName` hanya dari
+  opsi eksplisit (fallback me.name dibuang); kunci publik
+  provider 33-byte berprefix 0x05 dinormalisasi ke 32-byte
+  mentah untuk `eIdent`/`eSkeyVal`. Atribut success
+  `abprops` menyemai `lastPropHash` bila kosong dan
+  `companion_enc_static` disimpan opak di kredensial (tak ada
+  fakta tercatat yang mengikatnya ke derivasi kunci app-state;
+  kunci diturunkan dari keyData berbagi kunci). Urutan
+  housekeeping pasca-login diselaraskan ke urutan flight
+  (props, blocklist, privacy, count, passive, presence,
+  digest) sebagai urutan peluncuran — tak ada langkah yang
+  menunggu jawaban langkah lain.
+- Facet 6 (`to` server): iq ke server kini dikodekan sebagai
+  token kamus `s.whatsapp.net`/`g.us` lewat konstanta bersama
+  `SERVER_JID`/`GROUP_SERVER_JID`; pengikatan respons tetap
+  menelan '@' di kedua sisi; atribut iq keluar kini id-pertama.
+  Frame ping klien nyata identik byte-per-byte dengan template
+  sehat dari dive.
+- Facet 4 (presence): `presence type='available'` diumumkan
+  tanpa syarat saat registered (atribut name hanya bila
+  diketahui) dan dikirim ulang saat nama tiba/berubah sesudah
+  open lewat titik mutasi kredensial.
+- Facet 5 (antrean ib pra-open): stanza ib sebelum isOpen
+  diantrekan (batas 16, buang-terbaru) dan diputar ulang
+  sesudah open; stanza pra-auth tetap tak diproses sebelum
+  open.
+- Facet 1 (receipt hist_sync): setiap pesan history-sync yang
+  ter-commit menarik receipt kedua `type='hist_sync'` ke JID
+  pengguna ternormalisasi di inti (tanpa bergantung wiring
+  processor host), termasuk jalur commit biasa dan retry
+  redelivery (pola HB-561); chunk yang ditolak processor tak
+  menarik hist_sync.
+- Facet 2 (penyimpanan berbagi kunci): pesan protokol tipe 7
+  `appStateSyncKeyShare` kini ter-parse (parse-only, entri
+  katalog + vektor emas) dan kuncinya diteruskan ke
+  penyimpanan kunci inti sebelum titik commit; rekaman
+  `appStateSyncKeys`/`appStateCollections`/
+  `companionEncStatic` bertahan restart lewat semua permukaan
+  store kredensial.
+- Facet 3 (trigger resync syncd): resync app-state inti
+  terpicu saat registered, saat ib offline (drain selesai),
+  saat berbagi kunci mendarat, dan saat chunk history
+  ter-commit; fetch iq `w:sync:app:state` lima koleksi dengan
+  versi persisten + `return_snapshot` saat versi 0; snapshot/
+  patch dilipat lewat mesin AppStatePatcher dengan verifikasi
+  MAC penuh (derivasi HKDF 'WhatsApp Mutation Keys' tercatat
+  di spec/protocol-strings-audit.md); state teradopsi
+  dipersistenkan; clean dirty account_sync hanya sesudah
+  resync terkait berhasil (tanpa kunci, jalur clean lama
+  tetap). Single-flight, berbatas, aman-dispose; event
+  `appstate-sync` menerbitkan hasil + aksi terapan.
+
+Bukti hijau: build dual rc 0; test:types rc 0; tujuh berkas
+fix322 baru (login-payload-alignment 8, server-to-token 1,
+presence-available-unnamed 3, ib-preopen-queue 2,
+hist-sync-receipt 5, appstate-key-share-store 5,
+syncd-resync-trigger 7) + set wajib (fix320-session-sync,
+fix320-dirty-all-children-answered, fix320-ack-after-commit,
+fix320-server-jid) 51/51. Wilayah terkait (content,
+fix320-creds-marks-persist, fix303-head, massive-payload,
+fix320-g34, fix317-session-stanzas, fix316-a-keepalive,
+followup-client, massive-unsupported, e2e, client,
+fix317-a-client) hijau. fix319-a-client menyisakan 3
+kegagalan HB-795 add. 43/HB-625 add. 22 (konsistensi pasangan
+kunci di batas kredensial menolak fixture lama
+public=private) — wilayah batch 3.0.22 parent, bukan facet
+ini; HB-520 di berkas yang sama hijau sesudah perbaikan
+peluncuran housekeeping.

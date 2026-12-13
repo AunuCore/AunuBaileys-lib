@@ -495,7 +495,10 @@ test('HB-945 add. 1: a 33-byte public key without the 0x05 prefix is refused at 
 		(err) => err.code === 'session/bad-credentials'
 	)
 	const composed = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: good, signature: Buffer.alloc(64, 2) } })
-	assert.equal(composed.devicePairingData.eSkeyVal[0], 0x05)
+	// HB-1035 add. 14: the composed eSkeyVal is the raw
+	// 32-byte key — the 0x05 prefix is stripped, not carried.
+	assert.equal(composed.devicePairingData.eSkeyVal.length, 32)
+	assert.deepEqual([...composed.devicePairingData.eSkeyVal], [...Buffer.alloc(32, 9)])
 	assert.ok(composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: Buffer.alloc(32, 9), signature: Buffer.alloc(64, 2) } }))
 
 	for (const [key, expectBundleFailure] of [
@@ -824,7 +827,9 @@ test('HB-878 add. 12: non-default ports and userinfo are refused at every media 
 
 test('HB-633 add. 8: an incomplete first media and an empty first wrapper do not shadow complete media behind them', () => {
 	const KEY = new Uint8Array(32).fill(7)
-	const complete = { mediaKey: KEY, directPath: '/v/ok' }
+	// The ready verdict requires the media hash beside the
+	// key and locator (fix321 media-inspect envelope rules).
+	const complete = { mediaKey: KEY, directPath: '/v/ok', fileSha256: new Uint8Array(32).fill(5) }
 	const r1 = inspectMediaDownload({ imageMessage: { directPath: '/v/no-key' }, videoMessage: complete })
 	assert.equal(r1.status, 'ready')
 	assert.equal(r1.mediaType, 'video')

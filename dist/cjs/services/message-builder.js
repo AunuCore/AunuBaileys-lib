@@ -25,6 +25,7 @@ const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const content_js_1 = require("./content.js");
+const interop_js_1 = require("./interop.js");
 const rich_message_js_1 = require("./rich-message.js");
 // ---- errors, bounds, sender port ---------------------------------------------
 const fail = (code, message, context) => {
@@ -126,13 +127,37 @@ const reqUrl = (value, what) => {
  * (`999@evil.example`), a non-digit user (`abc@s.whatsapp.net`),
  * the status broadcast, or an empty-user `@newsletter` used
  * to pass the '@' check and reach the sender port verbatim.
+ *
+ * HB-858 addendum 13: the binding mirrors the send path's
+ * digit-chat binding (isDigitChatAddress in messages.ts) —
+ * a legacy dash group (`<creator>-<timestamp>@g.us`, at most
+ * two capped digit segments) and an interop peer are real
+ * send targets the service accepts, and the builder refused
+ * both with no builder route at all. The status broadcast
+ * stays refused here: it is not a builder send target.
  */
+const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 const isDigitChatTarget = (value) => {
-    const kind = (0, identity_js_1.classifyAddress)(value);
+    const interop = (0, interop_js_1.parseInteropJid)(value);
+    if (interop !== undefined) {
+        return isCappedDigitSegment(interop.user);
+    }
     const parsed = (0, jid_js_1.parseJid)(value);
-    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
-        parsed !== undefined &&
-        /^\d+$/.test(parsed.user));
+    if (parsed === undefined) {
+        return false;
+    }
+    switch ((0, identity_js_1.classifyAddress)(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
+        default:
+            return false;
+    }
 };
 const reqJid = (value) => {
     // HB-1018 add. 6: a whitespace-bearing target (' @lid')

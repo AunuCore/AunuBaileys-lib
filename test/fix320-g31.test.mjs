@@ -336,12 +336,17 @@ test('fix320-builder-jid-cap (HB-982 add. 85): an overlong builder target is ref
 	await assert.rejects(() => builder.send(hugeJid), hasCode('content/builder-invalid-input'))
 	assert.deepEqual(received, [], 'the sender port never sees the overlong target')
 
-	// Boundary: a target of exactly 256 characters passes, 257 refuses.
-	const atCap = `${'6'.repeat(256 - '@s.whatsapp.net'.length)}@s.whatsapp.net`
+	// Boundary: the digit-segment cap (HB-858 add. 13) now
+	// binds tighter than the 256 length cap — a 32-digit
+	// userpart passes, 33 digits refuses, and a 257-char
+	// target refuses on length before any parse.
+	const atCap = `${'6'.repeat(32)}@s.whatsapp.net`
 	assert.equal(await builder.send(atCap), 'ok')
-	const overCap = `${'6'.repeat(257 - '@s.whatsapp.net'.length)}@s.whatsapp.net`
-	await assert.rejects(() => builder.send(overCap), hasCode('content/builder-invalid-input'))
-	assert.deepEqual(received, [256])
+	const overSegment = `${'6'.repeat(33)}@s.whatsapp.net`
+	await assert.rejects(() => builder.send(overSegment), hasCode('content/builder-invalid-input'))
+	const overLength = `${'6'.repeat(257 - '@s.whatsapp.net'.length)}@s.whatsapp.net`
+	await assert.rejects(() => builder.send(overLength), hasCode('content/builder-invalid-input'))
+	assert.deepEqual(received, [atCap.length])
 })
 
 // ---- HB-1004 addendum 164: addTable/addSuggest guarded reads ----------------

@@ -8,7 +8,7 @@
 // store and the fake-server rig only.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -43,6 +43,7 @@ const codeOf = (fn) => {
 }
 const tick = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms))
 const KEY = new Uint8Array(32).fill(9)
+const HASH = new Uint8Array(32).fill(5)
 // HB-957 addendum 2 fixture amendment: descriptor hashes
 // are the SHA-256 of the bytes handed to the port.
 const sha256Of = (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest())
@@ -303,36 +304,38 @@ test('HB-878 add. 10: a sound-sticker descriptor url is bound the same way', asy
 // ---- HB-633 addendum 7 + HB-878 addendum 11 ----------------------------------
 
 test('HB-633 add. 7: a mimetype outside its mediaType domain is dropped from the verdict', () => {
-	const image = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'text/html', fileLength: 10 } })
+	// The ready verdict requires the media hash beside the key
+	// and locator (fix321 media-inspect envelope rules).
+	const image = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'text/html', fileLength: 10, fileSha256: HASH } })
 	assert.equal(image.status, 'ready')
 	assert.equal(image.media?.mimetype, undefined)
 
-	const sticker = inspectMediaDownload({ stickerMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: '../../evil.sh' } })
+	const sticker = inspectMediaDownload({ stickerMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: '../../evil.sh', fileSha256: HASH } })
 	assert.equal(sticker.status, 'ready')
 	assert.equal(sticker.media?.mimetype, undefined)
 
-	const audio = inspectMediaDownload({ audioMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'audio/ogg; codecs=opus' } })
+	const audio = inspectMediaDownload({ audioMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'audio/ogg; codecs=opus', fileSha256: HASH } })
 	assert.equal(audio.media?.mimetype, 'audio/ogg; codecs=opus', 'parameters ride with a fitting base type')
 })
 
 test('HB-633 add. 7: a fitting mimetype stands (control)', () => {
-	const image = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'image/jpeg' } })
+	const image = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'image/jpeg', fileSha256: HASH } })
 	assert.equal(image.media?.mimetype, 'image/jpeg')
 
-	const doc = inspectMediaDownload({ documentMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'application/pdf' } })
+	const doc = inspectMediaDownload({ documentMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'application/pdf', fileSha256: HASH } })
 	assert.equal(doc.media?.mimetype, 'application/pdf', 'a document names no single domain')
 })
 
 test('HB-878 add. 11: an inspect url disagreeing with its directPath is dropped', () => {
 	const mismatch = inspectMediaDownload({
-		imageMessage: { mediaKey: KEY, directPath: '/v/aaa', url: 'https://mmg.whatsapp.net/v/bbb', mimetype: 'image/jpeg' }
+		imageMessage: { mediaKey: KEY, directPath: '/v/aaa', url: 'https://mmg.whatsapp.net/v/bbb', mimetype: 'image/jpeg', fileSha256: HASH }
 	})
 	assert.equal(mismatch.status, 'ready')
 	assert.equal(mismatch.media?.directPath, '/v/aaa')
 	assert.equal(mismatch.media?.url, undefined)
 
 	const consistent = inspectMediaDownload({
-		imageMessage: { mediaKey: KEY, directPath: '/v/aaa', url: 'https://mmg.whatsapp.net/v/aaa?x=1', mimetype: 'image/jpeg' }
+		imageMessage: { mediaKey: KEY, directPath: '/v/aaa', url: 'https://mmg.whatsapp.net/v/aaa?x=1', mimetype: 'image/jpeg', fileSha256: HASH }
 	})
 	assert.equal(consistent.media?.url, 'https://mmg.whatsapp.net/v/aaa?x=1', 'a query string is the url\u2019s own (control)')
 })
@@ -763,9 +766,18 @@ test('HB-609 add. 48: a ref-bearing pair-device behind an empty one still issues
 
 // ---- HB-729 addendum 9 -------------------------------------------------------
 
-const KEY32A = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 8).toString('base64')
-const rawCreds = () => ({ identityKey: { public: KEY32A, private: KEY32A }, noiseKey: { public: KEY32B, private: KEY32B }, registrationId: 42 })
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const IDENTITY_PAIR = genuineB64Pair()
+const NOISE_PAIR = genuineB64Pair()
+const rawCreds = () => ({ identityKey: IDENTITY_PAIR, noiseKey: NOISE_PAIR, registrationId: 42 })
 
 test('HB-729 add. 9: only a literal true isRegistered refuses a pairing code', async () => {
 	const makeManager = (isRegistered) => {

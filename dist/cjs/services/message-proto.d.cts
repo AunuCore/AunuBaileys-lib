@@ -75,7 +75,14 @@ export interface MediaInput extends Contextual {
     spoiler?: boolean;
     url: string;
     mimetype: string;
-    fileSha256: Uint8Array;
+    /**
+     * The plaintext digest. Optional at the type level because
+     * the parser must not fabricate one for wire media whose
+     * digest is absent or wrong-length (HB-982 addendum 107);
+     * the encoder still requires a 32-byte digest, so such
+     * parsed media surfaces incomplete instead of relaying.
+     */
+    fileSha256?: Uint8Array;
     fileEncSha256?: Uint8Array;
     mediaKey?: Uint8Array;
     fileLength?: number;
@@ -323,6 +330,31 @@ export interface HistorySyncNotificationInput {
     initialHistBootstrapInlinePayload?: Uint8Array;
     peerDataRequestSessionId?: string;
 }
+/**
+ * An app-state sync key share carried by a protocol message of
+ * type 7 (parse-only, HB-1035 addendum 14). The phone pushes
+ * the app-state mutation keys to the linked device through
+ * this message; without it the companion holds no key material
+ * and can never run the app-state sync the server expects.
+ * Layout: the protocol message's field 7 carries
+ * AppStateSyncKeyShare{keys = 1 (repeated)}; each
+ * AppStateSyncKey carries keyId = 1 (a message wrapping the
+ * key id bytes at its field 1) and keyData = 2 (a message
+ * wrapping keyData bytes at field 1, fingerprint bytes at
+ * field 2, timestamp at field 3). There is deliberately no
+ * encoder: the share is only ever received, so
+ * `buildMessageProto` refuses the kind like the history-sync
+ * notification.
+ */
+export interface AppStateSyncKeyInput {
+    keyId: Uint8Array;
+    keyData: Uint8Array;
+    fingerprint?: Uint8Array;
+    timestamp?: number;
+}
+export interface AppStateSyncKeyShareInput {
+    keys: AppStateSyncKeyInput[];
+}
 export interface DisappearingSettingInput {
     expirationSeconds: number;
     settingTimestamp?: number;
@@ -530,6 +562,8 @@ export type ContentInput = {
     senderKeyDistribution: SenderKeyDistributionInput;
 } | {
     historySyncNotification: HistorySyncNotificationInput;
+} | {
+    appStateSyncKeyShare: AppStateSyncKeyShareInput;
 };
 export interface SenderKeyDistributionInput {
     groupId: string;

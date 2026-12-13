@@ -14,7 +14,7 @@ import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
-import { isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
+import { DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 
 // ---- errors and input guards ----------------------------------------------
@@ -175,6 +175,30 @@ const optString = (value: unknown, what: string): string | undefined => {
 
 	return value as string
 }
+
+// HB-1018 addendum 93: media display text (captions, a
+// document title, sticker emojis) is rendered by hosts
+// into terminals and logs — the escape-injection class
+// the view-once caption gate already closes. Tab and
+// newline are ordinary caption whitespace and stay; C0
+// controls (ESC, CR above all), DEL, C1 controls and
+// bidi/zero-width marks refuse, and the length cap is
+// the preview-text class bound.
+const MAX_MEDIA_TEXT_LENGTH = 65_536
+const MEDIA_TEXT_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/
+
+const optMediaText = (value: unknown, what: string): string | undefined => {
+	const text = optString(value, what)
+	if (text !== undefined && (text.length > MAX_MEDIA_TEXT_LENGTH || MEDIA_TEXT_CONTROL.test(text))) {
+		fail('invalid-string', `${what} must be display text within the media text cap, without control or bidi marks`, { what })
+	}
+
+	return text
+}
+
+/** The parse-side twin: media display text outside the encoder's domain reads as absent, so the media itself still relays. */
+const mediaTextInDomain = (value: string): boolean =>
+	value.length <= MAX_MEDIA_TEXT_LENGTH && !MEDIA_TEXT_CONTROL.test(value) && !hasLoneSurrogate(value)
 
 // HB-1004 addendum 71: an own 'length' property shadows the
 // typed-array accessor, so a 1-byte array could claim the exact
@@ -485,7 +509,14 @@ export interface MediaInput extends Contextual {
 	spoiler?: boolean
 	url: string
 	mimetype: string
-	fileSha256: Uint8Array
+	/**
+	 * The plaintext digest. Optional at the type level because
+	 * the parser must not fabricate one for wire media whose
+	 * digest is absent or wrong-length (HB-982 addendum 107);
+	 * the encoder still requires a 32-byte digest, so such
+	 * parsed media surfaces incomplete instead of relaying.
+	 */
+	fileSha256?: Uint8Array
 	fileEncSha256?: Uint8Array
 	mediaKey?: Uint8Array
 	fileLength?: number
@@ -861,6 +892,33 @@ export interface HistorySyncNotificationInput {
 	peerDataRequestSessionId?: string
 }
 
+/**
+ * An app-state sync key share carried by a protocol message of
+ * type 7 (parse-only, HB-1035 addendum 14). The phone pushes
+ * the app-state mutation keys to the linked device through
+ * this message; without it the companion holds no key material
+ * and can never run the app-state sync the server expects.
+ * Layout: the protocol message's field 7 carries
+ * AppStateSyncKeyShare{keys = 1 (repeated)}; each
+ * AppStateSyncKey carries keyId = 1 (a message wrapping the
+ * key id bytes at its field 1) and keyData = 2 (a message
+ * wrapping keyData bytes at field 1, fingerprint bytes at
+ * field 2, timestamp at field 3). There is deliberately no
+ * encoder: the share is only ever received, so
+ * `buildMessageProto` refuses the kind like the history-sync
+ * notification.
+ */
+export interface AppStateSyncKeyInput {
+	keyId: Uint8Array
+	keyData: Uint8Array
+	fingerprint?: Uint8Array
+	timestamp?: number
+}
+
+export interface AppStateSyncKeyShareInput {
+	keys: AppStateSyncKeyInput[]
+}
+
 export interface DisappearingSettingInput {
 	expirationSeconds: number
 	settingTimestamp?: number
@@ -1026,6 +1084,7 @@ export type ContentInput =
 	| { a2ui: A2uiInput }
 	| { senderKeyDistribution: SenderKeyDistributionInput }
 	| { historySyncNotification: HistorySyncNotificationInput }
+	| { appStateSyncKeyShare: AppStateSyncKeyShareInput }
 
 export interface SenderKeyDistributionInput {
 	groupId: string
@@ -1073,7 +1132,8 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'list',
 	'a2ui',
 	'senderKeyDistribution',
-	'historySyncNotification'
+	'historySyncNotification',
+	'appStateSyncKeyShare'
 ])
 
 /** The single shape key of a content value; malformed unions are rejected structurally. */
@@ -2153,23 +2213,43 @@ const MEDIA_MIMETYPE_DOMAINS: Readonly<Record<string, string>> = {
 
 type MediaCoreKind = 'image' | 'video' | 'audio' | 'sticker' | 'document'
 
-const reqMediaMimetype = (value: unknown, kind: MediaCoreKind): string => {
-	const mimetype = reqString(value, 'media.mimetype')
+const isMediaMimetypeInDomain = (mimetype: string, kind: MediaCoreKind): boolean => {
 	const segments = mimetype.split(';')
 	const base = (segments[0] as string).trim().toLowerCase()
 	const domain = MEDIA_MIMETYPE_DOMAINS[kind]
-	if (
-		mimetype.length > 256 ||
-		mimetype !== mimetype.trim() ||
-		MIMETYPE_CONTROL.test(mimetype) ||
-		!MIMETYPE_BASE_SHAPE.test(base) ||
-		(domain !== undefined && !base.startsWith(domain)) ||
-		segments.slice(1).some((segment) => !MIMETYPE_PARAMETER_SHAPE.test(segment.trim()))
-	) {
+	return (
+		mimetype.length > 0 &&
+		mimetype.length <= 256 &&
+		mimetype === mimetype.trim() &&
+		!MIMETYPE_CONTROL.test(mimetype) &&
+		!hasLoneSurrogate(mimetype) &&
+		MIMETYPE_BASE_SHAPE.test(base) &&
+		(domain === undefined || base.startsWith(domain)) &&
+		!segments.slice(1).some((segment) => !MIMETYPE_PARAMETER_SHAPE.test(segment.trim()))
+	)
+}
+
+const reqMediaMimetype = (value: unknown, kind: MediaCoreKind): string => {
+	const mimetype = reqString(value, 'media.mimetype')
+	if (!isMediaMimetypeInDomain(mimetype, kind)) {
 		fail('invalid-mimetype', `media.mimetype must name a ${kind} media type`, { what: 'media.mimetype' })
 	}
 
 	return mimetype
+}
+
+// HB-982 addendum 106: the parse-side mimetype domain — wire
+// media whose mimetype is absent or outside its kind's domain
+// used to parse verbatim (or as ''), inspect ready, download,
+// and then fail the relay encode. The parse substitutes the
+// kind's plain default so the media it surfaces is the media
+// the encoder accepts; an in-domain wire mimetype stands.
+const MEDIA_MIMETYPE_DEFAULTS: Readonly<Record<MediaCoreKind, string>> = {
+	image: 'image/jpeg',
+	video: 'video/mp4',
+	audio: 'audio/ogg',
+	sticker: 'image/webp',
+	document: 'application/octet-stream'
 }
 
 // HB-1018 addendum 87: a document fileName is a name a
@@ -2178,21 +2258,48 @@ const reqMediaMimetype = (value: unknown, kind: MediaCoreKind): string => {
 // rides whole. One plain file name: no separator, no
 // control, at most 255 characters.
 const MAX_MEDIA_FILE_NAME_LENGTH = 255
+/** Largest blob the media downloader accepts (its 1 GiB cap ceiling) — a fileLength past it names nothing downloadable. */
+const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
+/** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+
+const isPlainMediaFileName = (fileName: string): boolean =>
+	fileName.length > 0 &&
+	fileName.length <= MAX_MEDIA_FILE_NAME_LENGTH &&
+	fileName !== '.' &&
+	fileName !== '..' &&
+	!fileName.includes('/') &&
+	!fileName.includes('\\') &&
+	!MIMETYPE_CONTROL.test(fileName) &&
+	!hasLoneSurrogate(fileName)
 
 const reqMediaFileName = (value: unknown, what: string): string => {
 	const fileName = reqString(value, what)
-	if (
-		fileName.length > MAX_MEDIA_FILE_NAME_LENGTH ||
-		fileName === '.' ||
-		fileName === '..' ||
-		fileName.includes('/') ||
-		fileName.includes('\\') ||
-		MIMETYPE_CONTROL.test(fileName)
-	) {
+	if (!isPlainMediaFileName(fileName)) {
 		fail('invalid-file-name', `${what} must be a plain file name without separators`, { what })
 	}
 
 	return fileName
+}
+
+// HB-1018 addendum 90: the parse side of the fileName domain
+// — a peer document named '../../evil.sh' surfaced verbatim
+// to the host (whose store-by-name would escape its
+// directory) and then failed the relay encode. An
+// out-of-domain wire name is replaced at parse by its last
+// path segment with controls stripped, or a plain fallback
+// name when no usable segment survives, so the surfaced
+// document is storable and relayable.
+const parseMediaFileName = (value: string | undefined): string => {
+	if (value !== undefined && isPlainMediaFileName(value)) {
+		return value
+	}
+
+	const segment = (value ?? '').split(/[\\/]/).pop() ?? ''
+	const cleaned = segment.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/g, '')
+	const bounded = cleaned.length > MAX_MEDIA_FILE_NAME_LENGTH ? cleaned.slice(0, MAX_MEDIA_FILE_NAME_LENGTH) : cleaned
+	const candidate = bounded.length > 0 && !/[\ud800-\udbff]$/.test(bounded) ? bounded : bounded.slice(0, -1)
+	return isPlainMediaFileName(candidate) ? candidate : 'file'
 }
 
 const writeMediaCore = (
@@ -2217,12 +2324,25 @@ const writeMediaCore = (
 
 	const mimetype = reqMediaMimetype(media.mimetype, kind)
 	const fileSha256 = reqBytes(media.fileSha256, 'media.fileSha256', 32)
-	const caption = optString(media.caption, 'media.caption')
+	const caption = optMediaText(media.caption, 'media.caption')
+	// HB-974 addendum 38: the media counts take their
+	// real domains at this boundary — a fileLength names
+	// a blob this tree can download (at least one byte,
+	// at most the 1 GiB ceiling), and a mediaKeyTimestamp
+	// is epoch seconds inside the 2100 ceiling. Values
+	// outside encoded verbatim and relayed whole.
 	const fileLength = optCount(media.fileLength, 'media.fileLength')
+	if (fileLength !== undefined && (fileLength < 1 || fileLength > MAX_MEDIA_FILE_LENGTH)) {
+		fail('invalid-number', `media.fileLength must name a downloadable blob of 1 to ${MAX_MEDIA_FILE_LENGTH} bytes`, { what: 'media.fileLength' })
+	}
+
 	const mediaKey = optBytes(media.mediaKey, 'media.mediaKey', 32)
 	const fileEncSha256 = optBytes(media.fileEncSha256, 'media.fileEncSha256', 32)
 	const directPath = optString(media.directPath, 'media.directPath')
 	const mediaKeyTimestamp = optCount(media.mediaKeyTimestamp, 'media.mediaKeyTimestamp')
+	if (mediaKeyTimestamp !== undefined && mediaKeyTimestamp > MAX_EPOCH_SECONDS) {
+		fail('invalid-number', 'media.mediaKeyTimestamp must be epoch seconds within the 2100 ceiling', { what: 'media.mediaKeyTimestamp' })
+	}
 	const jpegThumbnail = optThumbnailBytes(media.jpegThumbnail, 'media.jpegThumbnail')
 
 	// HB-729 addendum 14: a supplied media field this shape
@@ -2321,7 +2441,7 @@ const writeMediaCore = (
 interface MediaCoreParsed {
 	url: string
 	mimetype: string
-	fileSha256: Uint8Array
+	fileSha256?: Uint8Array
 	fileEncSha256?: Uint8Array
 	mediaKey?: Uint8Array
 	fileLength?: number
@@ -2333,51 +2453,100 @@ interface MediaCoreParsed {
 
 const readMediaCore = (
 	fields: ProtoField[],
-	map: { url: number; mimetype: number; fileSha256: number; fileLength?: number; mediaKey?: number; fileEncSha256?: number; directPath?: number; mediaKeyTimestamp?: number; jpegThumbnail?: number; caption?: number }
+	map: { url: number; mimetype: number; fileSha256: number; fileLength?: number; mediaKey?: number; fileEncSha256?: number; directPath?: number; mediaKeyTimestamp?: number; jpegThumbnail?: number; caption?: number },
+	kind: MediaCoreKind
 ): MediaCoreParsed => {
+	// HB-982 addenda 106 + 107: the parse normalises the media
+	// core to the domains the inspector and the encoder judge,
+	// so media the tree surfaces as downloadable is media it
+	// can also relay (invariant D). A locator the downloader
+	// refuses reads as absent; when no usable url survives
+	// but a valid directPath does, the url is derived from
+	// it on the default media host — the fetch the
+	// downloader itself would make. A url disagreeing with
+	// the directPath loses to it, the inspector's rule.
+	const rawDirectPath = map.directPath !== undefined ? fString(fields, map.directPath) : undefined
+	const directPath = rawDirectPath !== undefined && isValidMediaDirectPath(rawDirectPath) ? rawDirectPath : undefined
+	const rawUrl = fString(fields, map.url)
+	let url = rawUrl !== undefined && isValidMediaDownloadUrl(rawUrl) ? rawUrl : undefined
+	if (url !== undefined && directPath !== undefined) {
+		let pathname: string | undefined
+		try {
+			pathname = new URL(url).pathname
+		} catch {
+			pathname = undefined
+		}
+
+		if (pathname !== directPath) {
+			url = undefined
+		}
+	}
+
+	if (url === undefined && directPath !== undefined) {
+		url = `https://${DEFAULT_MEDIA_HOST}${directPath}`
+	}
+
+	const rawMimetype = fString(fields, map.mimetype)
 	const parsed: MediaCoreParsed = {
-		url: fString(fields, map.url) ?? '',
-		mimetype: fString(fields, map.mimetype) ?? '',
-		fileSha256: fBytes(fields, map.fileSha256) ?? new Uint8Array(0)
+		url: url ?? '',
+		mimetype:
+			rawMimetype !== undefined && isMediaMimetypeInDomain(rawMimetype, kind) ? rawMimetype : MEDIA_MIMETYPE_DEFAULTS[kind]
+	}
+	if (directPath !== undefined) {
+		parsed.directPath = directPath
+	}
+
+	// HB-982 addendum 107: the hashes and the key take the
+	// 32-byte domain at parse — a wrong-length digest or key
+	// reads as absent instead of riding verbatim into a
+	// relay encode that refuses it, and an absent or
+	// wrong-length fileSha256 fabricates no empty digest:
+	// the parsed media simply carries none, and the
+	// inspector surfaces it incomplete.
+	const fileSha256 = fBytes(fields, map.fileSha256)
+	if (fileSha256 !== undefined && trueByteLength(fileSha256) === 32) {
+		parsed.fileSha256 = fileSha256
 	}
 	if (map.caption !== undefined) {
 		const caption = fString(fields, map.caption)
-		if (caption !== undefined) {
+		// HB-1018 addendum 93: a caption outside the
+		// encoder's display-text domain reads as absent,
+		// the thumbnail discipline — the media relays,
+		// the escape-bearing caption does not.
+		if (caption !== undefined && mediaTextInDomain(caption)) {
 			parsed.caption = caption
 		}
 	}
 
 	if (map.fileLength !== undefined) {
 		const value = fNum(fields, map.fileLength)
-		if (value !== undefined) {
+		// HB-974 addendum 38: a fileLength outside the
+		// downloadable domain reads as absent, as an
+		// out-of-domain dimension does.
+		if (value !== undefined && value >= 1 && value <= MAX_MEDIA_FILE_LENGTH) {
 			parsed.fileLength = value
 		}
 	}
 
 	if (map.mediaKey !== undefined) {
 		const value = fBytes(fields, map.mediaKey)
-		if (value !== undefined) {
+		if (value !== undefined && trueByteLength(value) === 32) {
 			parsed.mediaKey = value
 		}
 	}
 
 	if (map.fileEncSha256 !== undefined) {
 		const value = fBytes(fields, map.fileEncSha256)
-		if (value !== undefined) {
+		if (value !== undefined && trueByteLength(value) === 32) {
 			parsed.fileEncSha256 = value
-		}
-	}
-
-	if (map.directPath !== undefined) {
-		const value = fString(fields, map.directPath)
-		if (value !== undefined) {
-			parsed.directPath = value
 		}
 	}
 
 	if (map.mediaKeyTimestamp !== undefined) {
 		const value = fNum(fields, map.mediaKeyTimestamp)
-		if (value !== undefined) {
+		// HB-974 addendum 38: a timestamp past the epoch
+		// ceiling reads as absent, matching the encoder.
+		if (value !== undefined && value <= MAX_EPOCH_SECONDS) {
 			parsed.mediaKeyTimestamp = value
 		}
 	}
@@ -2587,7 +2756,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.boolField(21, true)
 			}
 
-			const emojis = optString(input.emojis, 'sticker.emojis')
+			const emojis = optMediaText(input.emojis, 'sticker.emojis')
 			if (emojis !== undefined) {
 				inner.stringField(25, emojis)
 			}
@@ -2601,7 +2770,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const fileName = reqMediaFileName(record['fileName'], 'document.fileName')
 			const inner = new ProtoWriter()
 			writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 }, allowedMediaHosts, 'document')
-			const title = optString(record['title'], 'document.title')
+			const title = optMediaText(record['title'], 'document.title')
 			if (title !== undefined) {
 				inner.stringField(3, title)
 			}
@@ -3374,7 +3543,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.boolField(21, true)
 			}
 
-			const stickerEmojis = optString(sticker['emojis'], 'stickerAudio.sticker.emojis')
+			const stickerEmojis = optMediaText(sticker['emojis'], 'stickerAudio.sticker.emojis')
 			if (stickerEmojis !== undefined) {
 				inner.stringField(25, stickerEmojis)
 			}
@@ -4158,7 +4327,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (image !== undefined) {
 		const inner = readProtoFields(image)
 		const parsed: ImageInput = {
-			...readMediaCore(inner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 })
+			...readMediaCore(inner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, 'image')
 		}
 		const height = fDimension(inner, 6)
 		if (height !== undefined) {
@@ -4192,28 +4361,37 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const location = present(5)
 	if (location !== undefined) {
 		const inner = readProtoFields(location)
-		const parsed: LocationInput = {
-			latitude: fDouble(inner, 1) ?? 0,
-			longitude: fDouble(inner, 2) ?? 0
-		}
-		const name = fString(inner, 3)
-		if (name !== undefined) {
-			parsed.name = name
-		}
+		// HB-974 addendum 34: an absent coordinate is not 0 —
+		// a name-only locationMessage used to parse as the
+		// fabricated 0,0 (Null Island), inspect ready, and
+		// relay coordinates the sender never sent. A
+		// sub-message missing either coordinate (or carrying
+		// a non-finite one) produces no location content,
+		// the omission discipline fDimension applies; an
+		// explicit fixed64 0,0 remains a real location.
+		const latitude = fDouble(inner, 1)
+		const longitude = fDouble(inner, 2)
+		if (latitude !== undefined && longitude !== undefined && Number.isFinite(latitude) && Number.isFinite(longitude)) {
+			const parsed: LocationInput = { latitude, longitude }
+			const name = fString(inner, 3)
+			if (name !== undefined) {
+				parsed.name = name
+			}
 
-		const address = fString(inner, 4)
-		if (address !== undefined) {
-			parsed.address = address
-		}
+			const address = fString(inner, 4)
+			if (address !== undefined) {
+				parsed.address = address
+			}
 
-		const accuracy = fNum(inner, 7)
-		if (accuracy !== undefined) {
-			parsed.accuracyInMeters = accuracy
-		}
+			const accuracy = fNum(inner, 7)
+			if (accuracy !== undefined) {
+				parsed.accuracyInMeters = accuracy
+			}
 
-		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
-		result.content = { location: parsed }
-		return result
+			applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
+			result.content = { location: parsed }
+			return result
+		}
 	}
 
 	const extended = present(6)
@@ -4261,11 +4439,13 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (document !== undefined) {
 		const inner = readProtoFields(document)
 		const parsed: DocumentInput = {
-			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 }),
-			fileName: fString(inner, 8) ?? ''
+			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 }, 'document'),
+			fileName: parseMediaFileName(fString(inner, 8))
 		}
 		const title = fString(inner, 3)
-		if (title !== undefined) {
+		// HB-1018 addendum 93: an out-of-domain title
+		// reads as absent, the caption discipline above.
+		if (title !== undefined && mediaTextInDomain(title)) {
 			parsed.title = title
 		}
 
@@ -4283,7 +4463,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (audio !== undefined) {
 		const inner = readProtoFields(audio)
 		const parsed: AudioInput = {
-			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
+			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
 		}
 		const seconds = fUint32(inner, 5)
 		if (seconds !== undefined) {
@@ -4313,7 +4493,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (videoBytes !== undefined) {
 		const inner = readProtoFields(videoBytes)
 		const parsed: VideoInput = {
-			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 })
+			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, 'video')
 		}
 		const seconds = fUint32(inner, 5)
 		if (seconds !== undefined) {
@@ -4424,8 +4604,13 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 					parsed.originalMessageId = originalMessageId
 				}
 
+				// HB-974 addendum 31: progress is a percentage
+				// with the recorded domain 0–100; a wire value
+				// past it reads as absent (the history
+				// decoder's fCount rule), never as a
+				// completion the peer did not state.
 				const progress = fNum(notification, 9)
-				if (progress !== undefined) {
+				if (progress !== undefined && progress <= 100) {
 					parsed.progress = progress
 				}
 
@@ -4446,6 +4631,64 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			}
 
 			result.content = { historySyncNotification: parsed }
+			return result
+		}
+
+		if (type === 7) {
+			// App-state sync key share (parse-only, HB-1035
+			// addendum 14): field 7 carries the share. A share
+			// with no usable key entry is an unknown shape,
+			// like the member-label arm — never a silent drop
+			// of the keys the sync depends on. Byte caps mirror
+			// the credentials boundary that will judge the
+			// records (keyId/fingerprint ≤ 1024, keyData ≤ 1024
+			// here and exactly 32 at the store).
+			const shareBytes = fBytes(inner, 7)
+			if (shareBytes === undefined) {
+				fail('unknown-shape', 'protocol message type 7 (app-state key share) carried no key share payload')
+			}
+
+			const share = readProtoFields(shareBytes as Uint8Array)
+			const keyEntries = fAllBytes(share, 1)
+			if (keyEntries.length === 0 || keyEntries.length > 16) {
+				fail('unknown-shape', 'protocol message type 7 (app-state key share) carried no usable key entries')
+			}
+
+			const keys: AppStateSyncKeyInput[] = []
+			for (const entryBytes of keyEntries) {
+				const entry = readProtoFields(entryBytes)
+				const keyIdMessage = fBytes(entry, 1)
+				const keyDataMessage = fBytes(entry, 2)
+				if (keyIdMessage === undefined || keyDataMessage === undefined) {
+					fail('unknown-shape', 'an app-state key share entry is missing its keyId or keyData')
+				}
+
+				const keyId = fBytes(readProtoFields(keyIdMessage as Uint8Array), 1)
+				const keyDataFields = readProtoFields(keyDataMessage as Uint8Array)
+				const keyData = fBytes(keyDataFields, 1)
+				const fingerprint = fBytes(keyDataFields, 2)
+				const timestamp = fNum(keyDataFields, 3)
+				if (
+					keyId === undefined ||
+					keyId.length === 0 ||
+					keyId.length > 1024 ||
+					keyData === undefined ||
+					keyData.length === 0 ||
+					keyData.length > 1024 ||
+					(fingerprint !== undefined && fingerprint.length > 1024)
+				) {
+					fail('unknown-shape', 'an app-state key share entry carries unusable key material')
+				}
+
+				keys.push({
+					keyId: keyId as Uint8Array,
+					keyData: keyData as Uint8Array,
+					...(fingerprint !== undefined ? { fingerprint } : {}),
+					...(timestamp !== undefined && Number.isSafeInteger(timestamp) && timestamp >= 0 ? { timestamp } : {})
+				})
+			}
+
+			result.content = { appStateSyncKeyShare: { keys } }
 			return result
 		}
 
@@ -4521,24 +4764,27 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const liveLocation = present(18)
 	if (liveLocation !== undefined) {
 		const inner = readProtoFields(liveLocation)
-		const parsed: LocationInput = {
-			latitude: fDouble(inner, 1) ?? 0,
-			longitude: fDouble(inner, 2) ?? 0,
-			live: true
-		}
-		const accuracy = fNum(inner, 3)
-		if (accuracy !== undefined) {
-			parsed.accuracyInMeters = accuracy
-		}
+		// HB-974 addendum 34: the live-location sub-message
+		// takes the same absent-coordinate omission — a
+		// caption-only live location fabricates no 0,0.
+		const latitude = fDouble(inner, 1)
+		const longitude = fDouble(inner, 2)
+		if (latitude !== undefined && longitude !== undefined && Number.isFinite(latitude) && Number.isFinite(longitude)) {
+			const parsed: LocationInput = { latitude, longitude, live: true }
+			const accuracy = fNum(inner, 3)
+			if (accuracy !== undefined) {
+				parsed.accuracyInMeters = accuracy
+			}
 
-		const caption = fString(inner, 6)
-		if (caption !== undefined) {
-			parsed.caption = caption
-		}
+			const caption = fString(inner, 6)
+			if (caption !== undefined) {
+				parsed.caption = caption
+			}
 
-		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
-		result.content = { location: parsed }
-		return result
+			applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
+			result.content = { location: parsed }
+			return result
+		}
 	}
 
 	const sticker = present(26)
@@ -4547,7 +4793,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		const audioBytes = fBytes(inner, 26)
 		if (audioBytes !== undefined) {
 			const stickerParsed: StickerInput = {
-				...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
+				...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, 'sticker')
 			}
 			// HB-1041 addendum 1: the sticker facts the
 			// encoder now writes are read back, so a relay
@@ -4576,13 +4822,15 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			}
 
 			const stickerEmojis = fString(inner, 25)
-			if (stickerEmojis !== undefined) {
+			// HB-1018 addendum 93: out-of-domain emojis
+			// read as absent, the caption discipline.
+			if (stickerEmojis !== undefined && mediaTextInDomain(stickerEmojis)) {
 				stickerParsed.emojis = stickerEmojis
 			}
 
 			const audioInner = readProtoFields(audioBytes)
 			const audioParsed: AudioInput = {
-				...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
+				...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
 			}
 			const seconds = fUint32(audioInner, 5)
 			if (seconds !== undefined) {
@@ -4605,7 +4853,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		}
 
 		const parsed: StickerInput = {
-			...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
+			...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, 'sticker')
 		}
 		const height = fDimension(inner, 6)
 		if (height !== undefined) {
@@ -4630,7 +4878,9 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		}
 
 		const emojis = fString(inner, 25)
-		if (emojis !== undefined) {
+		// HB-1018 addendum 93: out-of-domain emojis read
+		// as absent, the caption discipline.
+		if (emojis !== undefined && mediaTextInDomain(emojis)) {
 			parsed.emojis = emojis
 		}
 
@@ -4692,7 +4942,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		const imageBytes = fBytes(snapshot, 1)
 		if (imageBytes !== undefined) {
 			const imageInner = readProtoFields(imageBytes)
-			parsed.image = readMediaCore(imageInner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 })
+			parsed.image = readMediaCore(imageInner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, 'image')
 		}
 
 		const description = fString(snapshot, 4)

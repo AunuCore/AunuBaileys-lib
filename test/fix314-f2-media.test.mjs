@@ -592,7 +592,8 @@ test('HB-1004 add. 26: a mediaKey getter flipping to a string never forwards a b
 
 test('HB-1004 add. 26: an inspect descent getter flipping the inner message still classifies', () => {
 	const inner = {
-		imageMessage: { mediaKey: new Uint8Array(32).fill(5), directPath: '/v/x', mimetype: 'image/jpeg' }
+		// HB-982 add. 107: complete media carries its 32-byte digest.
+		imageMessage: { mediaKey: new Uint8Array(32).fill(5), directPath: '/v/x', mimetype: 'image/jpeg', fileSha256: new Uint8Array(32).fill(6) }
 	}
 	const wrapper = flip({}, 'message', inner, 42, 1)
 	const input = { viewOnceMessage: wrapper }

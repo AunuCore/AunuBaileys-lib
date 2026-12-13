@@ -10,6 +10,7 @@
 // load walk (HB-982 addendum 75). Fully offline.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -54,10 +55,29 @@ const throwsWithCode = (fn, code) => {
 }
 
 const fill = (byte, length = 32) => new Uint8Array(length).fill(byte)
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so creds fixtures carry genuine X25519 pairs (one per fill).
+const genuinePairs = new Map()
+const genuinePair = (fillByte) => {
+	if (!genuinePairs.has(fillByte)) {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		genuinePairs.set(fillByte, {
+			publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		})
+	}
+
+	const pair = genuinePairs.get(fillByte)
+	return { publicKey: new Uint8Array(pair.publicKey), privateKey: new Uint8Array(pair.privateKey) }
+}
+const genuineRawPair = (fillByte) => {
+	const pair = genuinePair(fillByte)
+	return { public: pair.publicKey, private: pair.privateKey }
+}
 const plainCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: fill(0x11), private: fill(0x12) },
-		noiseKey: { public: fill(0x13), private: fill(0x14) },
+		identityKey: genuineRawPair(0x11),
+		noiseKey: genuineRawPair(0x13),
 		registrationId: 1234,
 		me: { id: '628111@s.whatsapp.net', name: 'Uji' }
 	})
@@ -138,7 +158,11 @@ test('HB-1004 addendum 153: adapter savePreKey/saveSignedPreKey throwing getters
 })
 
 test('HB-1004 addendum 153: shadowed subarray getter on a genuine view copies intrinsically, proxy view stays bad-key-material', () => {
-	const shadowed = fill(0x21)
+	// HB-795 add. 43 (3.0.22): the shadowed view carries a genuine
+	// pair's public half, so pair consistency passes and the
+	// intrinsic copy is what the snapshot exercises.
+	const identity = genuinePair(0x21)
+	const shadowed = new Uint8Array(identity.publicKey)
 	Object.defineProperty(shadowed, 'subarray', {
 		get() {
 			throw new Error('boom-subarray')
@@ -146,10 +170,10 @@ test('HB-1004 addendum 153: shadowed subarray getter on a genuine view copies in
 	})
 	const normalized = normalizeKeyMaterial(shadowed, 32, 'probe.key')
 	assert.equal(normalized.length, 32)
-	assert.equal(normalized[0], 0x21)
+	assert.equal(normalized[0], identity.publicKey[0])
 	const creds = plainCreds()
-	const snapshot = snapshotCredentials({ ...creds, identityKey: { publicKey: shadowed, privateKey: fill(0x12) } })
-	assert.equal(snapshot.identityKey.publicKey[0], 0x21)
+	const snapshot = snapshotCredentials({ ...creds, identityKey: { publicKey: shadowed, privateKey: identity.privateKey } })
+	assert.equal(snapshot.identityKey.publicKey[0], identity.publicKey[0])
 	const proxyBytes = new Proxy(fill(0x21), { get: (target, prop) => Reflect.get(target, prop) })
 	throwsWithCode(() => normalizeKeyMaterial(proxyBytes, 32, 'probe.key'), 'session/bad-key-material')
 	assert.equal(normalizeKeyMaterial(fill(0x21), 32, 'probe.key').length, 32)
@@ -301,22 +325,26 @@ test('HB-975 addendum 50: makeStatusStore maxEntries past the written ceiling is
 // ---- HB-795 addendum 30: snapshot cross-role refusal ----
 
 test('HB-795 addendum 30: snapshotCredentials refuses identity/noise and ephemeral cross-role public-key reuse', () => {
+	// HB-795 add. 43 (3.0.22): one genuine pair reused across
+	// roles — within-pair consistency passes, so the cross-role
+	// refusal is what fires.
+	const sharedPair = genuinePair(0x31)
 	const shared = {
-		identityKey: { publicKey: fill(0x31), privateKey: fill(0x32) },
-		noiseKey: { publicKey: fill(0x31), privateKey: fill(0x33) },
+		identityKey: sharedPair,
+		noiseKey: { publicKey: new Uint8Array(sharedPair.publicKey), privateKey: new Uint8Array(sharedPair.privateKey) },
 		registrationId: 7
 	}
 	throwsWithCode(() => snapshotCredentials(shared), 'session/bad-credentials')
 	const ephemeralReuse = {
 		...plainCreds(),
-		pairingEphemeralKeyPair: { publicKey: fill(0x13), privateKey: fill(0x34) }
+		pairingEphemeralKeyPair: genuinePair(0x13)
 	}
 	throwsWithCode(() => snapshotCredentials(ephemeralReuse), 'session/bad-credentials')
 	throwsWithCode(
 		() =>
 			normalizeCredentials({
-				identityKey: { public: fill(0x31), private: fill(0x32) },
-				noiseKey: { public: fill(0x31), private: fill(0x33) },
+				identityKey: genuineRawPair(0x31),
+				noiseKey: genuineRawPair(0x31),
 				registrationId: 7
 			}),
 		'session/bad-credentials'

@@ -23,6 +23,14 @@ export declare class ChatsService implements DomainService {
     private readonly bus?;
     readonly name = "chats";
     private readonly patcher;
+    /**
+     * HB-1004 addendum 200: the bus emit slot, snapshotted
+     * and bound at construction (the addendum 187 shape) —
+     * every emit site read `this.bus?.emit` live, so an
+     * emit getter turning hostile after construction threw
+     * raw after the patch had already landed.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
     start(): void;
     dispose(): void;

@@ -7,6 +7,14 @@ export declare class TypedBus<Events extends Record<string, unknown>> {
     /** Number of listener failures swallowed because no error hook was set. */
     listenerErrorCount: number;
     constructor(onListenerError?: BusErrorHook<Events> | undefined);
+    /**
+     * HB-975 addendum 62: the event-shape half of the
+     * registration verdict, shared by emit/listenerCount — an
+     * invalid event name at emit time (a typo'd or null event
+     * from a JS host) used to vanish silently, and
+     * listenerCount(null) answered 0 as if the name were real.
+     */
+    private assertEvent;
     /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
     private assertRegistration;
     get isDisposed(): boolean;

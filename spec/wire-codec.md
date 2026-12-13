@@ -141,6 +141,7 @@ Decoder menolak nilai nibble yang tidak terpetakan untuk bentuk nibble (12, 13, 
 
 - String user — atau LIST_EMPTY bila user kosong — diikuti string server.
 - Bentuk umum untuk JID pengguna dan grup biasa.
+- Alamat server telanjang (domain server itu sendiri sebagai `to` iq server-bound) **bukan** JID_PAIR: bentuk tercatatnya adalah string domain polos — token kamusnya (`s.whatsapp.net` = token tunggal 3, `g.us` = token tunggal 28). Perbandingan byte HB-1035 addendum 14 terhadap ping penerbangan sehat membuktikan bentuk token ini; pembacaan addendum 4 (JID_PAIR user kosong) gugur oleh perbandingan itu. Stanza masuk dapat membawa alamat server sebagai JID_PAIR user kosong (terdecode `'@s.whatsapp.net'`); pengikatan respons membuang `@` di kedua sisi sehingga kedua ejaan terikat satu sama lain. Atribut iq yang dikirim klien berurutan `id, to, type, xmlns`.
 
 ### 9.2 AD_JID (247)
 

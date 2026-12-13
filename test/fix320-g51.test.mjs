@@ -25,6 +25,7 @@
 // converges without a repair write). Fully offline.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
@@ -294,7 +295,21 @@ test('HB-924 addendum 2 control: manager fast rollback needs no repair', async (
 test('HB-924 addendum 2: snapshot equality covers every persisted field', async () => {
 	const { sameCredentialsSnapshot } = await import('../dist/esm/kernel/session/creds.js')
 	assert.equal(typeof sameCredentialsSnapshot, 'function', 'the repair predicate is a full-snapshot equality')
-	const pair = (fill) => ({ publicKey: Buffer.alloc(32, fill), privateKey: Buffer.alloc(32, fill + 1) })
+	// HB-795 add. 43 (3.0.22): snapshots prove pair consistency,
+	// so the fixture pairs are genuine X25519 pairs (one per fill).
+	const genuine = new Map()
+	const pair = (fill) => {
+		if (!genuine.has(fill)) {
+			const { publicKey, privateKey } = generateKeyPairSync('x25519')
+			genuine.set(fill, {
+				publicKey: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+				privateKey: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+			})
+		}
+
+		const stored = genuine.get(fill)
+		return { publicKey: Buffer.from(stored.publicKey), privateKey: Buffer.from(stored.privateKey) }
+	}
 	const base = snapshotCredentials({
 		identityKey: pair(0x11),
 		noiseKey: pair(0x21),
@@ -311,8 +326,6 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 		'me.id': { ...base, me: { id: '67890@s.whatsapp.net', name: 'Rig User' } },
 		'me.name': { ...base, me: { id: '12345@s.whatsapp.net', name: 'Other Name' } },
 		'me absent': { ...base, me: undefined },
-		'identity private': { ...base, identityKey: { publicKey: base.identityKey.publicKey, privateKey: Buffer.alloc(32, 0x7f) } },
-		'noise private': { ...base, noiseKey: { publicKey: base.noiseKey.publicKey, privateKey: Buffer.alloc(32, 0x7e) } },
 		advSecretKey: { ...base, advSecretKey: Buffer.alloc(32, 0x32) },
 		'advSecretKey absent': { ...base, advSecretKey: undefined },
 		accountDetails: { ...base, accountDetails: Buffer.from([1, 2, 4]) },
@@ -324,6 +337,22 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 	for (const [field, variant] of Object.entries(variants)) {
 		assert.equal(sameCredentialsSnapshot(base, snapshotCredentials(variant)), false, `a ${field} difference is not the same snapshot`)
 	}
+
+	// HB-795 add. 43 (3.0.22): a private-only difference cannot
+	// pass snapshotCredentials (the pair would be mismatched), so
+	// the private fields' equality coverage is judged on the
+	// predicate directly — it compares content, and a private
+	// difference alone must still read as a different snapshot.
+	assert.equal(
+		sameCredentialsSnapshot(base, { ...base, identityKey: { publicKey: base.identityKey.publicKey, privateKey: pair(0x7f).privateKey } }),
+		false,
+		'a identity private difference is not the same snapshot'
+	)
+	assert.equal(
+		sameCredentialsSnapshot(base, { ...base, noiseKey: { publicKey: base.noiseKey.publicKey, privateKey: pair(0x7e).privateKey } }),
+		false,
+		'a noise private difference is not the same snapshot'
+	)
 
 	const provisional = snapshotCredentials({
 		identityKey: pair(0x11),

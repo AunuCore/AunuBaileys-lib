@@ -7,6 +7,7 @@
 // stores, mirroring the adjudication probes of runs 2708-2721.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -172,14 +173,23 @@ test('HB-975 add. 34: array peerBundle/groupPeerBundles, identity, creds me and 
 
 // ---- HB-975 addendum 35: socket/pairing residuals ----------------------------
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const IDENTITY_PAIR = genuineB64Pair()
+const NOISE_PAIR = genuineB64Pair()
 const baseCreds = () =>
-	normalizeCredentials({ identityKey: { public: KEY32, private: KEY32 }, noiseKey: { public: KEY32B, private: KEY32B }, registrationId: 42 })
+	normalizeCredentials({ identityKey: IDENTITY_PAIR, noiseKey: NOISE_PAIR, registrationId: 42 })
 const regCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32B, private: KEY32B },
+		identityKey: IDENTITY_PAIR,
+		noiseKey: NOISE_PAIR,
 		registrationId: 42,
 		me: { id: SELF, name: 'Rig' }
 	})
@@ -480,7 +490,15 @@ test('HB-975 add. 39: array sql/mongo/redis clients, migration targets and statu
 		'config/invalid-redis-client'
 	)
 
-	const pair = () => ({ publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) })
+	// HB-795 add. 43 (3.0.22): genuine pairs, so the array-target
+	// refusal — not pair consistency — is what applyMigration hits.
+	const pair = () => {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		return {
+			publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		}
+	}
 	const migrationResult = () => ({
 		creds: { identityKey: pair(), noiseKey: pair(), registrationId: 7 },
 		preKeys: [],

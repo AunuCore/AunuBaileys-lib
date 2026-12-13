@@ -18,15 +18,29 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import { adoptThenable } from '../kernel/thenable.js'
 
-/** The server JID most iq namespaces are addressed to (wire fact: the recorded flow addresses server iqs to the JID-pair form '@s.whatsapp.net' — an empty user on the server domain — and inbound results decode `from` the same way. HB-1035 addendum 4: the bare spelling 's.whatsapp.net' encoded as a plain token instead of a JID pair, and the w:p ping addressed that way went unanswered in two field captures while JID-pair-addressed housekeeping resolved). */
-export const SERVER_JID = '@s.whatsapp.net'
+/**
+ * The server address most iq namespaces are addressed to.
+ * HB-1035 addendum 14: the canonical spelling is the bare
+ * domain 's.whatsapp.net', which the encoder writes as the
+ * single dictionary token (0x03) — the byte form the recorded
+ * healthy flow emits for server-bound iq `to` (byte-compared
+ * against the healthy flight ping in the addendum-14 dive).
+ * Addenda 4/5 had aligned the other way (the JID-pair form
+ * '@s.whatsapp.net') on a misread of the encoder's output;
+ * the dive's byte comparison refuted it: the healthy encoder
+ * emits the token, this tree emitted the JID pair. Inbound
+ * stanzas still decode `from` as the JID-pair spelling, and
+ * response binding strips '@' on both sides, so the two
+ * spellings bind to each other.
+ */
+export const SERVER_JID = 's.whatsapp.net'
 
-/** True for the server JID in either spelling ('@s.whatsapp.net' canonical, 's.whatsapp.net' as some callers/fixtures still write it) — HB-1029. */
+/** True for the server address in either spelling ('s.whatsapp.net' canonical, '@s.whatsapp.net' as inbound JID pairs decode) — HB-1029, HB-1035 addendum 14. */
 export const isServerJid = (value: unknown): boolean =>
-	value === SERVER_JID || value === 's.whatsapp.net'
+	value === SERVER_JID || value === '@s.whatsapp.net'
 
-/** The group server JID used by group-level iq addressing (wire fact). */
-export const GROUP_SERVER_JID = '@g.us'
+/** The group server address used by group-level iq addressing — the bare domain, encoded as its dictionary token like SERVER_JID (HB-1035 addendum 14). */
+export const GROUP_SERVER_JID = 'g.us'
 
 // ---- identifier shape --------------------------------------------------------
 
@@ -203,8 +217,16 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
 		return content
 	}
 
-	if (content instanceof Uint8Array) {
-		return new TextDecoder().decode(content)
+	// HB-1004 addendum 204: the instanceof/decode pair sat
+	// outside any guard — a proxy-wrapped or revoked view
+	// threw raw out of a helper whose contract is "no text
+	// payload -> undefined", like the attrOf read below.
+	try {
+		if (content instanceof Uint8Array) {
+			return new TextDecoder().decode(content)
+		}
+	} catch {
+		return undefined
 	}
 
 	return undefined

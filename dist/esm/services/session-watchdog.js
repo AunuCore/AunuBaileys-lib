@@ -30,6 +30,12 @@ export const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000;
 /** Node's timer ceiling: a delay above this overflows setInterval to ~1 ms (HB-963). */
 const MAX_TIMER_MS = 2_147_483_647;
 /**
+ * HB-974 addendum 35: the epoch-millisecond domain a clock
+ * reading must sit in (the PairingMachine boundary of HB-974
+ * addendum 21) — year 2100 in epoch ms.
+ */
+const MAX_EPOCH_MS = 4_102_444_800_000;
+/**
  * A usable duration is a finite positive number; anything else falls back,
  * per the header. The result is clamped to the timer ceiling: a host
  * interval above it (a 30-day check interval is plausible) would
@@ -247,7 +253,17 @@ export class SessionWatchdogService {
         catch {
             return Date.now();
         }
-        return Number.isFinite(value) ? value : Date.now();
+        // HB-974 addendum 35: a finite reading outside the
+        // epoch domain is not a usable clock — a far-past
+        // construction stamp made the first check report a
+        // deaf session that was never quiet, and a far-future
+        // stamp kept quietForMs negative forever, silencing
+        // the watchdog. Out-of-domain readings degrade to the
+        // wall clock, like a throwing clock. A fractional
+        // in-domain reading is a usable clock (HB-963
+        // addendum 2 drives the watchdog on fractional test
+        // time): it floors to whole milliseconds.
+        return Number.isFinite(value) && value >= 0 && value <= MAX_EPOCH_MS ? Math.floor(value) : Date.now();
     }
 }
 //# sourceMappingURL=session-watchdog.js.map

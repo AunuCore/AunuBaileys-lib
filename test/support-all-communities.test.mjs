@@ -106,7 +106,7 @@ test('communities: communityCreate sends the recorded create shape and parses th
 	const created = await service.communityCreate('Fresh Community', 'a description body')
 	assert.equal(port.queries.length, 1)
 	const sent = port.queries[0]
-	assert.equal(sent.attrs.to, '@g.us')
+	assert.equal(sent.attrs.to, 'g.us')
 	assert.equal(sent.attrs.type, 'set')
 	assert.equal(sent.attrs.xmlns, 'w:g2')
 	const create = sent.content[0]
@@ -133,7 +133,7 @@ test('communities: communityCreateGroup sends participants plus linked_parent an
 	const service = new CommunitiesService(port)
 	const created = await service.communityCreateGroup('Sub Group', [USER_JID, '6281234567891@s.whatsapp.net'], COMMUNITY_JID)
 	const sent = port.queries[0]
-	assert.equal(sent.attrs.to, '@g.us')
+	assert.equal(sent.attrs.to, 'g.us')
 	assert.equal(sent.attrs.type, 'set')
 	const create = sent.content[0]
 	assert.equal(create.tag, 'create')
@@ -277,7 +277,7 @@ test('communities: communityAcceptInvite returns the community jid from the repl
 	const service = new CommunitiesService(port)
 	assert.equal(await service.communityAcceptInvite('XyZ789'), COMMUNITY_JID)
 	const sent = port.queries[0]
-	assert.equal(sent.attrs.to, '@g.us')
+	assert.equal(sent.attrs.to, 'g.us')
 	assert.equal(sent.attrs.type, 'set')
 	assert.equal(sent.content[0].tag, 'invite')
 	assert.equal(sent.content[0].attrs.code, 'XyZ789')
@@ -351,7 +351,7 @@ test('communities: communityFetchAllParticipating parses the communities node an
 	assert.deepEqual(Object.keys(all).sort(), [COMMUNITY_JID, '120363000000000055@g.us'])
 	assert.equal(all[COMMUNITY_JID].isCommunity, true)
 	const sent = port.queries[0]
-	assert.equal(sent.attrs.to, '@g.us')
+	assert.equal(sent.attrs.to, 'g.us')
 	assert.equal(sent.attrs.type, 'get')
 	assert.equal(sent.content[0].tag, 'participating')
 	assert.deepEqual(

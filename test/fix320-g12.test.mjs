@@ -12,7 +12,7 @@
 // here as the named addendum's regression coverage.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -429,10 +429,14 @@ test('HB-795 add. 15: readMessages sends one receipt for a duplicated id', async
 test('HB-795 add. 15: a duplicated receipt participant announces one receipt', async () => {
 	const { port, receiptUpdates, service } = makeMessagesService()
 	const entry = () => node('participant', { key: PEER, message_id: 'M1' })
-	port.inject(node('receipt', { from: GROUP, id: 'M1', type: 'delivery' }, [node('participants', {}, [entry(), entry(), entry()])]))
+	// HB-723 add. 8: a stated type outside the recorded set
+	// earns no emit — 'read' is recorded; delivery is the
+	// absent-type form.
+	port.inject(node('receipt', { from: GROUP, id: 'M1', type: 'read' }, [node('participants', {}, [entry(), entry(), entry()])]))
 	await tick(60)
 	assert.equal(receiptUpdates.length, 1)
 	assert.equal(receiptUpdates[0].receipts.length, 1)
+	assert.deepEqual(receiptUpdates[0].receipts[0], { chatId: GROUP, messageId: 'M1', participant: PEER, type: 'read' })
 	service.dispose()
 })
 
@@ -755,7 +759,19 @@ test('HB-795 add. 24: the same start/dispose pair under two names is refused', a
 })
 
 test('HB-795 add. 24: one keypair serving identity, noise and ephemeral roles is refused', () => {
-	const pair = (fill) => ({ public: Buffer.alloc(32, fill), private: Buffer.alloc(32, fill + 1) })
+	// HB-795 add. 43 (3.0.22): pairs must be genuine; one generated
+	// pair per fill value, reused across roles where the test asks.
+	const genuine = new Map()
+	const pair = (fill) => {
+		if (!genuine.has(fill)) {
+			const { publicKey, privateKey } = generateKeyPairSync('x25519')
+			genuine.set(fill, {
+				public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+				private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+			})
+		}
+		return genuine.get(fill)
+	}
 	assert.throws(
 		() =>
 			normalizeCredentials({

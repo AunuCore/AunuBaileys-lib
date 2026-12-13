@@ -10,19 +10,27 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { hasProvisionalPairingMarkers, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
+import { generateX25519KeyPair, hasProvisionalPairingMarkers, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 import { MemoryAuthKeyValueStore, makeAuthStateFromStore, useSingleFileAuthState } from '../dist/esm/store/auth-state.js'
 
 const bytes = (fill, length = 32) => Buffer.alloc(length, fill)
 
+// HB-795 add. 43 / HB-625 add. 22: the normalization boundary
+// proves each pair, so fixture pairs are genuine key pairs,
+// not fill bytes.
+const pair = () => {
+	const generated = generateX25519KeyPair()
+	return { public: generated.publicKey, private: generated.privateKey }
+}
+
 const provisionalCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: bytes(0x11), private: bytes(0x12) },
-		noiseKey: { public: bytes(0x13), private: bytes(0x14) },
+		identityKey: pair(),
+		noiseKey: pair(),
 		registrationId: 1234,
 		me: { id: '628123456789@s.whatsapp.net' },
 		pairingCode: 'ABCD1234',
-		pairingEphemeralKeyPair: { public: bytes(0x21), private: bytes(0x22) },
+		pairingEphemeralKeyPair: pair(),
 		pairingCodeRef: bytes(0x23, 16),
 		pairingCodeGeneratedAt: 1700000000000
 	})
@@ -67,8 +75,8 @@ test('SCAN-S1: registered creds without markers roundtrip with no phantom marker
 	const store = new MemoryAuthKeyValueStore()
 	const auth = makeAuthStateFromStore(store)
 	const creds = normalizeCredentials({
-		identityKey: { public: bytes(0x11), private: bytes(0x12) },
-		noiseKey: { public: bytes(0x13), private: bytes(0x14) },
+		identityKey: pair(),
+		noiseKey: pair(),
 		registrationId: 1234,
 		me: { id: '628123456789@s.whatsapp.net', name: 'Terdaftar' },
 		advSecretKey: bytes(0x15)

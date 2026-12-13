@@ -438,76 +438,86 @@ export class ViewOnceDownloader {
 		// tuple, since either part may carry a separator.
 		const seenBatch = new Set<string>()
 		for (const message of list) {
-			if (isRecord(message)) {
-				let chatId: unknown
-				let messageId: unknown
 				try {
-					chatId = message.chatId
-					messageId = message.id
-				} catch {
-					fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
-				}
-
-				if (typeof chatId === 'string' && typeof messageId === 'string') {
-					const batchKey = JSON.stringify([chatId, messageId])
-					if (seenBatch.has(batchKey)) {
-						continue
+				if (isRecord(message)) {
+					let chatId: unknown
+					let messageId: unknown
+					try {
+						chatId = message.chatId
+						messageId = message.id
+					} catch {
+						fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
 					}
 
-					seenBatch.add(batchKey)
+					if (typeof chatId === 'string' && typeof messageId === 'string') {
+						const batchKey = JSON.stringify([chatId, messageId])
+						if (seenBatch.has(batchKey)) {
+							continue
+						}
+
+						seenBatch.add(batchKey)
+					}
 				}
-			}
 
-			let candidate = message
-			let messageContent: unknown
-			try {
-				messageContent = isRecord(message) ? message.content : undefined
-			} catch {
-				fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
-			}
-
-			// HB-1004 addendum 166: the `in` probe is guarded
-			// like the reads around it — a Proxy content whose
-			// has trap throws escaped raw from this public
-			// hook instead of the structured refusal.
-			let hasDeviceSent = false
-			if (isRecord(message) && isRecord(messageContent)) {
+				let candidate = message
+				let messageContent: unknown
 				try {
-					hasDeviceSent = 'deviceSentMessage' in messageContent
+					messageContent = isRecord(message) ? message.content : undefined
 				} catch {
 					fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
 				}
-			}
 
-			if (hasDeviceSent && isRecord(messageContent)) {
-				const unwrapped = unwrapMessageRecord(messageContent)
-				if (unwrapped.envelopes.includes('deviceSentMessage')) {
-					// HB-1004 addendum 189: the spread evaluates
-					// every enumerable getter on the message — a
-					// throwing non-identity getter escaped this
-					// public hook raw. It takes the same
-					// structured refusal as the guarded reads
-					// around it.
+				// HB-1004 addendum 166: the `in` probe is guarded
+				// like the reads around it — a Proxy content whose
+				// has trap throws escaped raw from this public
+				// hook instead of the structured refusal.
+				let hasDeviceSent = false
+				if (isRecord(message) && isRecord(messageContent)) {
 					try {
-						candidate = { ...message, content: unwrapped.record as StoredMessage['content'] }
+						hasDeviceSent = 'deviceSentMessage' in messageContent
 					} catch {
 						fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
 					}
 				}
-			}
 
-			// HB-853 add. 3: route through the usefulness guard —
-			// a direct remember() let a resend copy WITHOUT usable
-			// credentials evict the good copy already in the store,
-			// the exact eviction the guard exists to prevent.
-			// HB-632 addendum 3: a null / non-record entry is
-			// skipped per entry (rememberIfUseful reports it)
-			// instead of dereferencing into a raw TypeError that
-			// aborted the rest of the batch; a record without
-			// identity still fails structured from the store.
-			if (this.rememberIfUseful(candidate)) {
-				remembered += 1
-			}
+				if (hasDeviceSent && isRecord(messageContent)) {
+					const unwrapped = unwrapMessageRecord(messageContent)
+					if (unwrapped.envelopes.includes('deviceSentMessage')) {
+						// HB-1004 addendum 189: the spread evaluates
+						// every enumerable getter on the message — a
+						// throwing non-identity getter escaped this
+						// public hook raw. It takes the same
+						// structured refusal as the guarded reads
+						// around it.
+						try {
+							candidate = { ...message, content: unwrapped.record as StoredMessage['content'] }
+						} catch {
+							fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)')
+						}
+					}
+				}
+
+				// HB-853 add. 3: route through the usefulness guard —
+				// a direct remember() let a resend copy WITHOUT usable
+				// credentials evict the good copy already in the store,
+				// the exact eviction the guard exists to prevent.
+				// HB-632 addendum 3: a null / non-record entry is
+				// skipped per entry (rememberIfUseful reports it)
+				// instead of dereferencing into a raw TypeError that
+				// aborted the rest of the batch.
+				if (this.rememberIfUseful(candidate)) {
+					remembered += 1
+				}
+				} catch {
+					// HB-632 addendum 4: one recovered entry that
+					// cannot be read or remembered (a wire-recovered
+					// record without identity, say) used to abort
+					// the whole batch — every later good entry lost
+					// its recovery silently. Entries are isolated:
+					// a failing entry is skipped and the batch
+					// returns the count actually remembered.
+					continue
+				}
 		}
 
 		return remembered
@@ -596,7 +606,19 @@ export class ViewOnceDownloader {
 		// below, once the direct branch has failed — remembering
 		// it here let a store refusal for the quoted copy kill a
 		// download the direct message fully satisfied.
-		this.rememberIfUseful(message, messagePin)
+		// HB-909 addendum 3: the entry remember is non-fatal
+		// the same way — a store refusal here (a clock failure,
+		// a copy-budget overflow) used to reject the whole
+		// download before the direct branch ran, although the
+		// message's own credentials were fully usable. The
+		// failure is recorded like a re-fetch failure below
+		// and reported only when no branch yields media.
+		let refetchFailure: unknown
+		try {
+			this.rememberIfUseful(message, messagePin)
+		} catch (error) {
+			refetchFailure = error
+		}
 
 		// Sufficiency gate (D-1715-A): a stored message that is a
 		// placeholder stub or carries media without usable
@@ -610,7 +632,6 @@ export class ViewOnceDownloader {
 		// whose re-fetch failed continues with its original copy;
 		// the recorded failure is reported only when no branch
 		// yields media (below).
-		let refetchFailure: unknown
 		const resolveBranch = async (candidate: StoredMessage, pin: IdentityPin | undefined): Promise<StoredMessage> => {
 			try {
 				return await this.resolveSufficient(candidate, pin)

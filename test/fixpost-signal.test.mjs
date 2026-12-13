@@ -113,18 +113,25 @@ test('HB-577: a store that hangs mid-chain times out the queued operation and it
 		constructor() {
 			super()
 			this.calls = 0
+			this.armed = false
 		}
 		async preKeyIds() {
 			this.calls += 1
-			if (this.calls > 1) return new Promise(() => {})
+			if (this.armed && this.calls > 1) return new Promise(() => {})
 			return super.preKeyIds()
 		}
 	}
-	// The bootstrap mint is proof-bound (HB-625 addendum 19)
-	// and legitimately exceeds the old 120ms budget; 1500ms
-	// clears the bootstrap while the hang still times out
-	// inside settleWithin's 3s.
-	const provider = new EngineSignalProvider(new HangAfterBootstrapStore(), { operationTimeoutMs: 1500 })
+	// Pre-seed the identity through a donor: the cold
+	// bootstrap mint (seed-heal) legitimately exceeds the
+	// 1500ms operation budget, and the bootstrap is not
+	// the wedged chain operation under test. The hang arms
+	// only after seeding.
+	const store = new HangAfterBootstrapStore()
+	const donor = new EngineSignalProvider(store)
+	await donor.ownPreKeyBundle({ oneTimeCount: 5 })
+	store.calls = 0
+	store.armed = true
+	const provider = new EngineSignalProvider(store, { operationTimeoutMs: 1500 })
 	await provider.identityKeyPair()
 	const first = await settleWithin(provider.ownPreKeyBundle({ oneTimeCount: 1 }), 3_000)
 	assert.equal(first.state, 'rejected')
@@ -196,7 +203,9 @@ test('HB-550 facet: a failed session init does not commit the TOFU pin; a later 
 	const alice = new EngineSignalProvider(store)
 	await alice.identityKeyPair()
 
-	await assert.rejects(() => alice.processPeerBundle(B_ID, bundleV1), isSignalErrorWithCode('signal/session-init-failed'))
+	// HB-660 addendum 9: the injected failure is a store write,
+	// so it classifies store-failed, not the generic init failure.
+	await assert.rejects(() => alice.processPeerBundle(B_ID, bundleV1), isSignalErrorWithCode('signal/store-failed'))
 	assert.equal(
 		await store.loadPeerIdentity(`${B_ID}.1`),
 		undefined,

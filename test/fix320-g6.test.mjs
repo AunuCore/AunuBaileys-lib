@@ -321,8 +321,10 @@ test('HB-982 add. 42: oversize media locators, auth, mimetype and preview fields
 	assert.equal(isValidMediaDownloadUrl(`https://mmg.whatsapp.net/${'a'.repeat(1_000_000)}`), false)
 	assert.equal(isValidMediaDownloadUrl('https://mmg.whatsapp.net/dl/ok'), true)
 
+	// The ready verdict requires the media hash beside the
+	// key and locator (fix321 media-inspect envelope rules).
 	const inspected = inspectMediaDownload({
-		imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz', mimetype: 'x'.repeat(1_000_000) }
+		imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz', fileSha256: new Uint8Array(32).fill(5), mimetype: 'x'.repeat(1_000_000) }
 	})
 	assert.equal(inspected.status, 'ready')
 	assert.equal(inspected.media?.mimetype, undefined, 'oversize mimetype is dropped, media still ready')
@@ -365,7 +367,7 @@ test('HB-982 add. 43: deep content/message chains hit the unwrap depth cap', () 
 	}
 	assert.equal(inspectMediaDownload(wrapped).reason, 'wrapper-too-deep')
 
-	const shallow = inspectMediaDownload({ content: { message: { imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz' } } } })
+	const shallow = inspectMediaDownload({ content: { message: { imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz', fileSha256: new Uint8Array(32).fill(5) } } } })
 	assert.equal(shallow.status, 'ready', 'a shallow chain still resolves')
 })
 

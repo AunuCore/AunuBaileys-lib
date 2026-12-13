@@ -686,6 +686,14 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     if (frames.some((frame) => frame.data.length > MAX_CODE3_FRAME_DATA)) {
         return input;
     }
+    // HB-801 addendum 7: a TOC-only code-0 packet carries a
+    // zero-byte frame — regrouping it minted a code-3 packet
+    // whose empty frame no decoder can open, while the parse
+    // still reported a complete stream. Like the over-length
+    // frame above, such a stream keeps the untouched promise.
+    if (frames.some((frame) => frame.data.length === 0)) {
+        return input;
+    }
     const pages = [];
     let sequence = 0;
     const headPages = buildOggPage(0x02, 0, serial, sequence, packets[0]);

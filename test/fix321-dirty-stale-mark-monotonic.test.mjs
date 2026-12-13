@@ -95,13 +95,19 @@ test('HB-1035 add. 11: a stale account_sync mark never regresses the persisted m
 		assert.equal(client.session.state(), 'registered')
 		await pushDirty(rig, 222)
 		await waitFor(() => client.creds().lastAccountSyncTimestamp === 222, 'mark 222 persisted')
+		assert.deepEqual(cleanStamps(rig), ['111'], 'the 222 mark cleans with the previous persisted mark')
 		await pushDirty(rig, 150)
-		await waitFor(() => cleanStamps(rig).includes('222'), 'clean vouches for 222')
+		// HB-1035 add. 14: a stale mark at or below the
+		// cleaned mark inside the coalesce window draws no
+		// second clean — and never regresses the store.
 		await new Promise((resolve) => setTimeout(resolve, 300))
+		assert.deepEqual(cleanStamps(rig), ['111'], 'the stale mark draws no clean inside the coalesce window')
 		assert.equal(client.creds().lastAccountSyncTimestamp, 222, 'stale mark 150 must not regress the persisted mark')
-		// A genuinely newer mark still advances.
+		// A genuinely newer mark still advances, cleaning
+		// with the persisted 222.
 		await pushDirty(rig, 333)
 		await waitFor(() => client.creds().lastAccountSyncTimestamp === 333, 'mark 333 persisted')
+		assert.deepEqual(cleanStamps(rig), ['111', '222'], 'the newer mark cleans with the persisted mark')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

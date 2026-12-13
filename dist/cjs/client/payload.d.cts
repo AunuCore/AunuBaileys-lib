@@ -34,21 +34,46 @@ export interface ClientPayloadOptions {
     releaseChannel?: number;
     /** userAgent.localeLanguageIso6391. Default 'en'. */
     localeLanguageIso6391?: string;
-    /** userAgent.localeCountryIso31661Alpha2, from this country code option. Default 'ID'. */
+    /**
+     * userAgent.localeCountryIso31661Alpha2. Omitted from the
+     * payload unless the caller states it (HB-1035 addendum 14:
+     * the recorded healthy flow carries the configured country
+     * only — an invented default country misstates the
+     * companion's locale profile at login).
+     */
     countryCode?: string;
-    /** webInfo.webSubPlatform. Default 0 (web browser). */
+    /**
+     * webInfo.webSubPlatform. Default: WIN_HYBRID (3) when
+     * syncFullHistory is on, WEB_BROWSER (0) when it is off.
+     * An explicit pin always wins.
+     */
     webSubPlatform?: number;
     /** connectType. Default 1 (WIFI_UNKNOWN). */
     connectType?: number;
     /** connectReason. Default 1 (USER_ACTIVATED). */
     connectReason?: number;
-    /** pushName override. Default: the registered identity's name (login only). */
+    /**
+     * pushName (login payloads only). Sent only when the caller
+     * states it (HB-1035 addendum 14: the recorded healthy flow
+     * takes pushName from configuration alone — the stored
+     * identity name is not a payload source).
+     */
     pushName?: string;
+    /**
+     * Whether this companion syncs the full history (HB-1035
+     * addendum 14). Default true, the healthy companion
+     * default: it drives the hybrid webSubPlatform above and
+     * deviceProps.requireFullSync below, the two payload
+     * fields that declare a full-sync companion to the server
+     * at login. Set false only for a deliberately
+     * limited-sync companion.
+     */
+    syncFullHistory?: boolean;
     /** deviceProps.os. Default 'Chrome'. */
     devicePropsOs?: string;
     /** deviceProps.platformType. Default 1 (desktop browser). */
     devicePropsPlatformType?: number;
-    /** deviceProps.requireFullSync. Default false. */
+    /** deviceProps.requireFullSync. Default: the syncFullHistory value. An explicit pin always wins. */
     requireFullSync?: boolean;
 }
 /**

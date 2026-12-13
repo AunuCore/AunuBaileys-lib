@@ -474,6 +474,15 @@ test('HB-895 add. 1: a synchronously-throwing handshake ownPreKeyBundle() surfac
 
 test('HB-895 add. 1: a synchronously-throwing pre-key ownPreKeyBundle() reports code session/prekey-bundle-failed on the prekeys.upload event, not unknown', async () => {
 	const rig = makeRig()
+	// Replenishment asks the server count first — answer 0 so
+	// the flow reaches the bundle call under test.
+	rig.script = (node) => {
+		if (node.tag === 'iq' && node.attrs?.type === 'get' && Array.isArray(node.content) && node.content[0]?.tag === 'count') {
+			return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result' }, content: [{ tag: 'count', attrs: { value: '0' } }] }
+		}
+
+		return undefined
+	}
 	const provider = {
 		ownPreKeyBundle() {
 			throw new Error('boom-sync-bundle')

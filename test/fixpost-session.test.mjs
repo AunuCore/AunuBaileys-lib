@@ -240,7 +240,9 @@ const toAwaiting = (mode) => {
 
 test('fix HB-576: QR challenge reissues are capped at 6 per attempt', () => {
 	const machine = toAwaiting('scan')
-	for (let i = 0; i < 6; i++) {
+	// HB-1028 add. 1: the first challenge is an issuance —
+	// 1 issuance + 6 reissues = 7 accepted dispatches.
+	for (let i = 0; i < 7; i++) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -256,7 +258,8 @@ test('fix HB-576: QR challenge reissues are capped at 6 per attempt', () => {
 
 test('fix HB-576: pairing-code reissues are capped at 3 per attempt', () => {
 	const machine = toAwaiting('code')
-	for (let i = 0; i < 3; i++) {
+	// HB-1028 add. 1: 1 issuance + 3 reissues.
+	for (let i = 0; i < 4; i++) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -269,7 +272,7 @@ test('fix HB-576: pairing-code reissues are capped at 3 per attempt', () => {
 
 test('fix HB-576: the reissue budget is per attempt — a fresh attempt re-arms it, a channel switch does not', () => {
 	const machine = toAwaiting('scan')
-	for (let i = 0; i < 6; i++) {
+	for (let i = 0; i < 7; i++) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -288,7 +291,7 @@ test('fix HB-576: the reissue budget is per attempt — a fresh attempt re-arms 
 	machine.dispatch('retry')
 	machine.dispatch('transport-open')
 	machine.dispatch('handshake-done')
-	for (let i = 0; i < 6; i++) {
+	for (let i = 0; i < 7; i++) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -303,15 +306,16 @@ test('fix HB-576: supplyChallenge at the client enforces the QR cap and emits on
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'awaiting-scan')
-		for (let i = 0; i < 6; i++) {
+		// HB-1028 add. 1: 1 issuance + 6 reissues accepted.
+		for (let i = 0; i < 7; i++) {
 			client.supplyChallenge({ kind: 'qr', value: `QR-${i}` })
 		}
 
 		assert.throws(
-			() => client.supplyChallenge({ kind: 'qr', value: 'QR-7' }),
+			() => client.supplyChallenge({ kind: 'qr', value: 'QR-8' }),
 			(err) => err.name === 'SessionError' && err.code === 'session/challenge-reissue-exhausted'
 		)
-		assert.equal(qrEvents.length, 6, 'a refused reissue is never announced')
+		assert.equal(qrEvents.length, 7, 'a refused reissue is never announced')
 		assert.equal(client.session.state(), 'awaiting-scan')
 	} finally {
 		await client.end()
@@ -326,15 +330,16 @@ test('fix HB-576: supplyChallenge at the client enforces the code cap at 3', asy
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'awaiting-code')
-		for (let i = 0; i < 3; i++) {
+		// HB-1028 add. 1: 1 issuance + 3 reissues accepted.
+		for (let i = 0; i < 4; i++) {
 			client.supplyChallenge({ kind: 'code', value: `CODE-${i}` })
 		}
 
 		assert.throws(
-			() => client.supplyChallenge({ kind: 'code', value: 'CODE-4' }),
+			() => client.supplyChallenge({ kind: 'code', value: 'CODE-5' }),
 			(err) => err.name === 'SessionError' && err.code === 'session/challenge-reissue-exhausted'
 		)
-		assert.equal(codeEvents.length, 3)
+		assert.equal(codeEvents.length, 4)
 	} finally {
 		await client.end()
 	}

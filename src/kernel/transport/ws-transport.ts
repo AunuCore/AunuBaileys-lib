@@ -231,6 +231,15 @@ export class WsTransport implements Transport {
 	/** Last moment the peer proved liveness (any inbound message or a pong). */
 	private lastActivityAt = 0
 	private readonly options: WsTransportOptions
+	/**
+	 * HB-1018 addendum 91: the URL as error messages may render
+	 * it — protocol, host, and path only. The configured URL
+	 * can carry credentials (userinfo, a signed-URL query
+	 * token), and error text reaches onError handlers and
+	 * third-party logs; the connection itself keeps using the
+	 * full URL.
+	 */
+	private readonly diagnosticUrl: string
 
 	constructor(options: WsTransportOptions) {
 		// HB-975 addendum 29: an array is not an options record.
@@ -368,6 +377,7 @@ export class WsTransport implements Transport {
 			reconnect = reconnectOption
 		}
 
+		this.diagnosticUrl = `${parsedUrl.protocol}//${parsedUrl.host}${parsedUrl.pathname}`
 		this.options = {
 			url,
 			...(headers !== undefined ? { headers } : {}),
@@ -418,7 +428,7 @@ export class WsTransport implements Transport {
 				// The constructor throws raw errors (e.g. SyntaxError for a
 				// malformed URL); the caller only ever sees TransportError.
 				this._state = 'closed'
-				const error = wrapSocketError(err as Error, 'connect-failed', `connection to ${safeStringify(this.options.url)} failed`)
+				const error = wrapSocketError(err as Error, 'connect-failed', `connection to ${this.diagnosticUrl} failed`)
 				this.emitError(error)
 				reject(copyTransportError(error))
 				// No socket exists, so no 'close' event will ever fire for
@@ -517,9 +527,9 @@ export class WsTransport implements Transport {
 			})
 			socket.on('error', (err: Error) => {
 				if (!settled) {
-					fail(wrapSocketError(err, 'connect-failed', `connection to ${safeStringify(this.options.url)} failed`))
+					fail(wrapSocketError(err, 'connect-failed', `connection to ${this.diagnosticUrl} failed`))
 				} else if (this.socket === socket) {
-					this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${safeStringify(this.options.url)}`))
+					this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.diagnosticUrl}`))
 				}
 			})
 			socket.on('close', (code: number, reason: Buffer) => {
@@ -573,7 +583,7 @@ export class WsTransport implements Transport {
 		try {
 			socket.send(data, (err: Error | undefined) => {
 				if (err) {
-					this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`))
+					this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`))
 					// HB-891 addendum 4: an async write failure
 					// left the socket open and the session
 					// desynchronized — the frame is lost but
@@ -592,7 +602,7 @@ export class WsTransport implements Transport {
 				}
 			})
 		} catch (err) {
-			throw wrapSocketError(err as Error, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`)
+			throw wrapSocketError(err as Error, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`)
 		}
 	}
 
@@ -610,7 +620,7 @@ export class WsTransport implements Transport {
 			try {
 				socket.send(data, (err: Error | undefined) => {
 					if (err) {
-						const error = wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`)
+						const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`)
 						this.emitError(error)
 						// HB-891 addendum 4: as send() — a failed
 						// write terminates the socket into the
@@ -629,7 +639,7 @@ export class WsTransport implements Transport {
 					resolve()
 				})
 			} catch (err) {
-				const error = wrapSocketError(err as Error, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`)
+				const error = wrapSocketError(err as Error, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`)
 				this.emitError(error)
 				reject(copyTransportError(error))
 			}
@@ -845,7 +855,7 @@ export class WsTransport implements Transport {
 			}
 
 			this.emitError(
-				new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${safeStringify(this.options.url)}`)
+				new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.diagnosticUrl}`)
 			)
 			try {
 				socket.terminate()

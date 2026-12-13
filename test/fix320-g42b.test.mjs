@@ -189,7 +189,11 @@ test('HB-851 addendum 4: communityUpdateDescription refuses whitespace and decla
 	assert.equal(descriptionSets().at(-1).content[0].attrs.delete, 'true')
 	const deleteEmit = events.at(-1).groups[0]
 	assert.equal(deleteEmit.id, COMMUNITY)
-	assert.equal('description' in deleteEmit, false, 'the delete emit names no description')
+	// HB-912 addendum 9 (batch 3.0.22): the delete states
+	// description: null explicitly, so a merging cache
+	// clears the body instead of pairing it with the
+	// deletion id.
+	assert.equal(deleteEmit.description, null, 'the delete emit states the deletion explicitly')
 
 	// Control: a real description still sets and is announced.
 	await communities.communityUpdateDescription(COMMUNITY, 'Baru')
@@ -249,7 +253,9 @@ test('HB-912 addendum 6: a description notification forwards its id so the next 
 	assert.equal(reseeded.descriptionId, thirdId)
 
 	// Controls: a notification without an id, or with a malformed
-	// one, updates the body and keeps the standing id.
+	// one, updates the body and clears the standing id — the
+	// pair is unknown, never the new body on the superseded
+	// id (HB-912 addendum 10, batch 3.0.22).
 	notifPort.inject(
 		groupNotif('N2', [{ tag: 'description', attrs: {}, content: [{ tag: 'body', attrs: {}, content: 'Keempat' }] }])
 	)
@@ -258,7 +264,7 @@ test('HB-912 addendum 6: a description notification forwards its id so the next 
 	assert.equal('descriptionId' in events.at(-1).groups[0], false)
 	const kept = await groups.getGroupMetadata(GROUP)
 	assert.equal(kept.description, 'Kelima')
-	assert.equal(kept.descriptionId, thirdId)
+	assert.equal(kept.descriptionId, undefined)
 	notifications.dispose()
 	groups.dispose()
 })

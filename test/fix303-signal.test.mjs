@@ -300,19 +300,31 @@ test('HB-693: one never-settling store call in a hinted op does not wedge other 
 	}
 	const storeB = new HangingStore()
 	const a = new EngineSignalProvider()
+	// Pre-seed B's identity through a donor on the same store:
+	// a cold identity bootstrap (seed-heal mint) takes longer
+	// than this test's 2s operation budget, and the bootstrap
+	// is not the hinted peer operation under test.
+	const donor = new EngineSignalProvider(storeB)
+	await donor.ownPreKeyBundle({ oneTimeCount: 5 })
 	const b = new EngineSignalProvider(storeB, { operationTimeoutMs: 2_000 })
 	await a.processPeerBundle(HB, await bundleFor(b))
 	await b.processPeerBundle(HA, await bundleFor(a, 600))
 	const message = await a.encryptForPeer(HB, enc.encode('wedged message'))
+	// Pre-generate every bundle before the wedge: bundle
+	// generation runs identity bootstrap / pre-key heal work
+	// on the identity chain, which is not the hinted peer
+	// operation under test.
+	const carol = new EngineSignalProvider()
+	const carolBundle = await bundleFor(carol, 700)
+	const bBundleForCarol = await bundleFor(b, 900)
 
 	storeB.hangAlice = true
 	await assert.rejects(() => b.decryptFromPeer(HA, message.kind, message.body), hasCode('signal/lock-timeout'))
 
 	// A different peer's hinted operation must still reach the engine
 	// and complete, even though the wedged operation never settles.
-	const carol = new EngineSignalProvider()
-	await b.processPeerBundle(HC, await bundleFor(carol, 700))
-	await carol.processPeerBundle(HB, await bundleFor(b, 900))
+	await b.processPeerBundle(HC, carolBundle)
+	await carol.processPeerBundle(HB, bBundleForCarol)
 	const carolMessage = await carol.encryptForPeer(HB, enc.encode('carol still works'))
 	storeB.hangAlice = false
 	assert.equal(dec.decode(await b.decryptFromPeer(HC, carolMessage.kind, carolMessage.body)), 'carol still works')

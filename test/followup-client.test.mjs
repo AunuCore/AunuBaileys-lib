@@ -389,6 +389,10 @@ test('fix: a tracked send still in flight is rejected transport-closed by end() 
 	await client.connect()
 	const pending = client.session.sendNodeTracked({ tag: 'iq', attrs: { id: 'stuck-2', type: 'get' } })
 	pending.catch(() => {})
+	// Let the serialized dispatch take its turn so the write
+	// is genuinely in flight (handed to the never-settling
+	// tracked send) before end() closes the session.
+	await new Promise((resolve) => setTimeout(resolve, 25))
 	await client.end()
 	await assert.rejects(pending, (err) => err.name === 'SessionError' && err.code === 'session/transport-closed')
 })
@@ -517,7 +521,7 @@ test('fix: after registering with an empty server pre-key pool, the client uploa
 		assert.equal(stanza.tag, 'iq')
 		assert.equal(stanza.attrs.type, 'set')
 		assert.equal(stanza.attrs.xmlns, 'encrypt')
-		assert.equal(stanza.attrs.to, '@s.whatsapp.net')
+		assert.equal(stanza.attrs.to, 's.whatsapp.net')
 		// HB-1026: the recorded upload wire shape — siblings under
 		// the iq, raw 32-byte key values.
 		assert.deepEqual(childTags(stanza), ['registration', 'type', 'identity', 'list', 'skey'])

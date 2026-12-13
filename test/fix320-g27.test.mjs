@@ -164,13 +164,22 @@ test('HB-849 add. 9: community roster identity fields carry canonical userparts'
 	assert.equal(comm.owner, '628111@s.whatsapp.net')
 	assert.equal(comm.participants[0].phoneNumber, undefined)
 	assert.equal(comm.participants[0].lid, undefined)
-	// Control: canonical forms surface unchanged.
+	// Control: canonical cross-domain pairings surface
+	// unchanged (HB-849 add. 16: a same-domain field naming
+	// a different userpart is omitted, asserted below).
 	const comm2 = parseCommunityNode(n('community', { id: '123@g.us', subject: 'C' }, [
-		n('participant', { jid: '628222@s.whatsapp.net', phone_number: '628111@s.whatsapp.net', lid: '123@lid' }),
+		n('participant', { jid: '123@lid', phone_number: '628111@s.whatsapp.net' }),
+		n('participant', { jid: '628222@s.whatsapp.net', lid: '456@lid' }),
 		n('parent', {})
 	]))
 	assert.equal(comm2.participants[0].phoneNumber, '628111@s.whatsapp.net')
-	assert.equal(comm2.participants[0].lid, '123@lid')
+	assert.equal(comm2.participants[1].lid, '456@lid')
+	const comm3 = parseCommunityNode(n('community', { id: '123@g.us', subject: 'C' }, [
+		n('participant', { jid: '628222@s.whatsapp.net', phone_number: '628111@s.whatsapp.net', lid: '123@lid' }),
+		n('parent', {})
+	]))
+	assert.equal(comm3.participants[0].phoneNumber, undefined, 'same-domain phone_number naming another userpart is omitted')
+	assert.equal(comm3.participants[0].lid, '123@lid')
 })
 
 test('HB-849 add. 9: notification actor, devices and newsletter identities are canonical', async () => {

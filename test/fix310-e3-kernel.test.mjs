@@ -85,7 +85,7 @@
 // except the HB-925 pinning test noted above.
 
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -151,14 +151,23 @@ const iqResult = (content) => node('iq', { type: 'result' }, content)
 
 // ---- HB-676 add. 13 + HB-731 add. 1 (manager): PairingCodeManager rig ---------
 
-const PM_KEY32 = Buffer.alloc(32, 7).toString('base64')
-const PM_KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const PM_IDENTITY = genuineB64Pair()
+const PM_NOISE = genuineB64Pair()
 const PM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pmBaseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: PM_KEY32, private: PM_KEY32 },
-		noiseKey: { public: PM_KEY32B, private: PM_KEY32B },
+		identityKey: PM_IDENTITY,
+		noiseKey: PM_NOISE,
 		registrationId: 42
 	})
 
@@ -1202,8 +1211,27 @@ test('HB-924 add. 1: controls — fast saves keep both scenarios sound', async (
 
 // ---- HB-731 add. 1: client entry points after end() --------------------------------
 
-const fixedPair = (fill) => ({ public: Buffer.alloc(32, fill), private: Buffer.alloc(32, fill + 1) })
-const fixedCredPair = (fill) => ({ publicKey: Buffer.alloc(32, fill), privateKey: Buffer.alloc(32, fill + 1) })
+// HB-795 add. 43 (3.0.22): normalization and store saves prove
+// pair consistency, so the fixed pairs are genuine X25519 pairs
+// (one per fill).
+const fixedGenuine = new Map()
+const fixedGenuinePair = (fill) => {
+	if (!fixedGenuine.has(fill)) {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		fixedGenuine.set(fill, {
+			publicKey: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		})
+	}
+
+	const pair = fixedGenuine.get(fill)
+	return { publicKey: Buffer.from(pair.publicKey), privateKey: Buffer.from(pair.privateKey) }
+}
+const fixedPair = (fill) => {
+	const pair = fixedGenuinePair(fill)
+	return { public: pair.publicKey, private: pair.privateKey }
+}
+const fixedCredPair = (fill) => fixedGenuinePair(fill)
 
 class RecordingCredsStore extends MemoryCredsStore {
 	constructor() {

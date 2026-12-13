@@ -58,6 +58,8 @@ export interface StoredMessage {
     botMsmsgPending?: boolean;
     /** Receive-side only: this record is the durable commit point of a handled history-sync notification (HB-609 addendum 47) — the notification is not a chat message, so this marker record is what a post-restart redelivery is recognised by. */
     historySync?: boolean;
+    /** Receive-side only (HB-1035 addendum 14): this record is the durable commit point of an app-state key share whose keys the core persisted — the share is not a chat message, so this marker record is what a post-restart redelivery is recognised by. */
+    appStateSyncKeyShare?: boolean;
     /**
      * Receive-side only (HB-1013): the 1:1 peer's username as the
      * stanza itself carried it — the `username` attribute on an
@@ -500,6 +502,9 @@ export declare class MessagesService implements DomainService {
     private readonly portCredsFn;
     private readonly portSendNode;
     private readonly portSendNodeTracked;
+    /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
+    private readonly portNoteAppStateSyncKeyShare;
+    private readonly portNoteHistorySyncCommitted;
     private readonly portIdentity;
     private readonly busOn;
     private readonly busEmit;
@@ -534,16 +539,47 @@ export declare class MessagesService implements DomainService {
     private readonly dedupEvicted;
     private readonly dedup;
     private readonly deadLetterList;
-    /** Error acks parked before their outbound commit landed (HB-1043): the ack handler parks first, then looks the record up, so a commit racing the ack either finds the parked rejection or leaves a record the lookup finds. Keyed by structured chat+id, one entry per address form. */
+    /**
+     * HB-1043 addendum 5: second retention tiers for the three
+     * ack tables below, the HB-825 mirror pattern — a capacity
+     * eviction lands here instead of vanishing, and every read
+     * consults both tiers. Eviction from these tables is not
+     * benign (a parked rejection lost mid-commit reads as a
+     * false send success, a lost surfaced mark dead-letters
+     * twice, a lost distribution tracking leaves a member
+     * recorded as supplied), so a flood must outnumber both
+     * tiers before any of those verdicts can be forgotten.
+     */
+    private readonly pendingAckRejectionsEvicted;
+    /** Error acks parked before their outbound commit landed (HB-1043): the ack handler parks first, then looks the record up, so a commit racing the ack either finds the parked rejection or leaves a record the lookup finds. Keyed by structured chat+id, one entry per address form. Addendum 5: only ids whose commit is in flight park (see ackCommitInFlight), so acks naming ids this service never sent cannot flood the table. */
     private readonly pendingAckRejections;
+    private readonly surfacedAckRejectionsEvicted;
     /** Rejections already surfaced as event + dead letter (HB-1043), so a repeated ack for the same message never records twice. */
     private readonly surfacedAckRejections;
+    /**
+     * HB-1043 addendum 5: chat+id keys whose outbound commit
+     * is in flight (frame flush through the commit point's
+     * parked-rejection consumption), held as per-send tokens
+     * so a stale generation's settle can never unregister a
+     * fresh send under the same key. An error ack parks only
+     * for these ids — the only window where no committed
+     * record exists yet for the ack handler's lookup to
+     * find. Entries delete as their commits settle, so the
+     * map is bounded by concurrent sends, never by ack
+     * traffic.
+     */
+    private readonly ackCommitInFlight;
+    private readonly ackFlushCountsEvicted;
     /**
      * Outbound flush counts per chat+id (HB-1043 addendum 4):
      * each flushed frame raises its key's count, and an ack
      * rejection is stamped with the count current when it
      * arrived — the frame index that keeps a parked rejection
-     * from being charged to a later same-id frame.
+     * from being charged to a later same-id frame. Addendum
+     * 5: the count carries the same mirror tier as the
+     * surfaced marks it stamps — an evicted count restamped
+     * a repeated ack with frame 0, which no surviving
+     * surfaced mark could retire.
      */
     private readonly ackFlushCounts;
     /**
@@ -554,7 +590,8 @@ export declare class MessagesService implements DomainService {
      * entry deletes itself when its chain drains.
      */
     private readonly holdersPersistChains;
-    /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. */
+    private readonly distributionAckTrackingEvicted;
+    /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. Addendum 5: a clean ack retires its entry, so the table holds only distributions still awaiting a verdict. */
     private readonly distributionAckTracking;
     /** Content keys of commits whose bare-form mirror failed (HB-737 addendum 7), keyed by structured bare chat+id, so the duplicate-id guard stays able to judge a bare-form re-send the store cannot answer for. */
     private readonly mirrorFallbacks;
@@ -694,6 +731,24 @@ export declare class MessagesService implements DomainService {
      * swallowed by the dedup early-return. Same bound as the dedup map.
      */
     private readonly receipted;
+    /**
+     * HB-1035 addendum 14 (facet 1): dedup keys whose hist_sync
+     * receipt actually left — the HB-561 pattern for the second
+     * receipt a committed history-sync message draws. A failed
+     * hist_sync send leaves its keys unmarked, so a redelivery
+     * re-sends it instead of the phone waiting forever on sync
+     * progress this client already consumed.
+     */
+    private readonly histSyncReceipted;
+    /**
+     * HB-1035 addendum 14: dedup keys of history-sync messages
+     * this process committed. The pre-decrypt dedup branch
+     * cannot see the (encrypted) content kind, so this map is
+     * how a redelivery there knows a hist_sync receipt may
+     * still be owed. Bounded like the dedup map; an evicted
+     * entry degrades to the durable-record branch.
+     */
+    private readonly historyCommittedKeys;
     /**
      * Bot payloads still pending per (chat, canonical sender,
      * id) (HB-1038 addendum 1). The durable flag rides the
@@ -948,6 +1003,20 @@ export declare class MessagesService implements DomainService {
      * Receipt stanzas stay on the plain sendNode — they are
      * fire-and-forget by design and never feed a delivery record.
      */
+    /**
+     * HB-1044 addendum 8: one send-path signal call, wrapped
+     * like the send port (addendum 7). The signal provider
+     * is a host seam: a plain Error from a host store hiccup
+     * used to escape send() uncoded, read as non-transient,
+     * and dead-letter on the first attempt — while the same
+     * failure as a structured SignalError retries and
+     * recovers. A foreign throw becomes the canonical
+     * transient SignalError for the operation (the in-tree
+     * engine's own codes, message preserved so the
+     * no-session classification keeps its evidence);
+     * structured errors keep their own code.
+     */
+    private signalCall;
     private sendStanza;
     private sendStanzaPort;
     /**
@@ -1135,6 +1204,15 @@ export declare class MessagesService implements DomainService {
      * delete the rest, mirroring uncommittedMessageKeysFor.
      */
     private failureKeysFor;
+    /**
+     * Every session slot a retry-stamp series for this sender
+     * may sit under (HB-609 addendum 72): the slot that just
+     * decrypted, the canonical slot the stamp was written
+     * under, each linked form's slot at either device, and
+     * the legacy bare names — the failureKeysFor peer-id
+     * space, applied to the stamp map.
+     */
+    private retryStampPeerIdsFor;
     /** The channel's consecutive-failure count across every linked form (HB-630 addendum 2). */
     private decryptFailureRunOf;
     /** Write the run onto the canonical key and canonicalise away the other forms' entries (HB-630 addendum 2). */
@@ -1275,6 +1353,32 @@ export declare class MessagesService implements DomainService {
      * from the dedup branch instead of acknowledging nothing.
      */
     private sendReceipt;
+    /**
+     * HB-1035 addendum 14 (facet 1): the second receipt a
+     * committed history-sync message draws — type 'hist_sync'
+     * addressed to the normalized (device-stripped) user JID,
+     * the phone's sync-progress acknowledgement. The recorded
+     * flow sends it for every committed history chunk, from
+     * the core, whether or not a host history processor is
+     * wired; without it the phone's initial sync stalls
+     * mid-chain. Own-device history draws it too: the
+     * HB-684 exemption covers the delivery receipt (our own
+     * message needs no delivery ack), while hist_sync acks
+     * sync progress to the account, not delivery to a peer.
+     * Marking follows HB-561: only a confirmed handoff marks
+     * the keys, so a failed send is retried on redelivery.
+     */
+    private sendHistSyncReceipt;
+    /**
+     * HB-1035 addendum 14 (facets 1+3): record a history-sync
+     * commit — the keys feed the pre-decrypt dedup branch's
+     * hist_sync retry, and the core port hears the commit so
+     * its app-state resync trigger fires. The port call is
+     * fire-and-forget core plumbing (the resync also triggers
+     * on ib/offline and the dirty mark), so a port failure
+     * never breaks the pipeline behind a landed commit.
+     */
+    private noteHistoryCommitted;
     /**
      * Encrypted message-edit wiring (D-1475-A): when the decoded
      * message carries a secret-encrypted edit add-on in the object
@@ -1894,6 +1998,24 @@ export declare class MessagesService implements DomainService {
     readMessages(chatId: string, ids: string[]): number | Promise<number>;
     /** Structured chat+id key for the ack-rejection tables (HB-1043), the retry-key discipline: a separator join would let one chat+id pair alias another. */
     private ackRejectionKey;
+    /** Parked ack rejection across both tiers (HB-1043 addendum 5). */
+    private pendingAckRejectionGet;
+    private pendingAckRejectionSet;
+    private pendingAckRejectionDelete;
+    /** Surfaced-rejection frame mark across both tiers (HB-1043 addendum 5). */
+    private surfacedAckRejectionGet;
+    private surfacedAckRejectionSet;
+    private surfacedAckRejectionDelete;
+    /** Outbound flush count across both tiers (HB-1043 addendum 5). */
+    private ackFlushCountGet;
+    private ackFlushCountSet;
+    /** Distribution ack tracking across both tiers (HB-1043 addendum 5). */
+    private distributionAckTrackingGet;
+    private distributionAckTrackingSet;
+    private distributionAckTrackingDelete;
+    /** Register one in-flight outbound commit's chat+id keys (HB-1043 addendum 5); the returned token owns the registration. */
+    private markAckCommitInFlight;
+    private unmarkAckCommitInFlight;
     /**
      * Surface one server ack rejection (HB-1043): the dead letter
      * lands first, then the event, so a host hearing the event
@@ -1924,14 +2046,20 @@ export declare class MessagesService implements DomainService {
     /**
      * A server ack stanza (HB-1043): only an error ack of
      * class=message naming a committed outbound message is
-     * this service's business — every other ack (a clean ack,
-     * another class, an id we never committed) is left exactly
-     * as silent as before. The rejection is parked BEFORE the
+     * this service's business — every other ack (another
+     * class, an id we never committed) is left exactly as
+     * silent as before. The rejection is parked BEFORE the
      * store lookup, so a commit racing this ack either finds
      * the parked rejection at its commit point or has already
      * landed the record this lookup finds; no interleaving
      * loses it. A store failure keeps the parked rejection
-     * for the commit point instead of guessing.
+     * for the commit point instead of guessing. Addendum 5:
+     * a clean ack retires the distribution tracking it names
+     * (the frame's verdict is in), and parking is gated —
+     * an in-flight commit parks before the lookup, a store
+     * failure or a flushed frame with no findable record
+     * parks at the lookup, and an ack naming an id this
+     * service never flushed parks nowhere.
      */
     private handleServerAck;
     private recordDeadLetter;

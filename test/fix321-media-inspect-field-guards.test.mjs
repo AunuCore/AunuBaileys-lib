@@ -13,7 +13,7 @@ import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 
 const KEY = new Uint8Array(32).fill(7)
 const URL = 'https://mmg.whatsapp.net/x'
-const completeImage = () => ({ mediaKey: KEY, url: URL })
+const completeImage = () => ({ mediaKey: KEY, url: URL, fileSha256: new Uint8Array(32).fill(5) })
 
 test('item 28: a throwing contextInfo getter no longer discards the ready verdict', () => {
 	const node = { imageMessage: completeImage() }
@@ -52,7 +52,7 @@ test('item 28: a throwing stub-parameters or spoiler-flag read degrades per fiel
 })
 
 test('item 28: an unreadable media slot does not discard a complete sibling', () => {
-	const node = { videoMessage: { mediaKey: KEY, url: URL } }
+	const node = { videoMessage: { mediaKey: KEY, url: URL, fileSha256: new Uint8Array(32).fill(5) } }
 	Object.defineProperty(node, 'imageMessage', {
 		enumerable: true,
 		get() {

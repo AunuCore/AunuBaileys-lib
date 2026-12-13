@@ -9,7 +9,7 @@
 
 import { parseJid } from '../codec/jid.js'
 import { safeStringify, SessionError } from '../errors.js'
-import type { KeyPairBytes } from './crypto.js'
+import { deriveX25519PublicKey, type KeyPairBytes } from './crypto.js'
 
 /** Key material as a host may supply it: raw bytes, or a base64 string. */
 export type KeyMaterialInput = Uint8Array | string
@@ -17,6 +17,40 @@ export type KeyMaterialInput = Uint8Array | string
 export interface RawKeyPair {
 	public: KeyMaterialInput
 	private: KeyMaterialInput
+}
+
+/**
+ * HB-1035 addendum 14 (facet 2): one app-state sync key as
+ * persisted. The byte fields are canonical base64 — the same
+ * encoding the auth-state adapter writes — so a record is
+ * JSON-native and survives every store unchanged. keyData is
+ * the 32-byte mutation key material the phone shares through
+ * the appStateSyncKeyShare protocol message; the five working
+ * keys derive from it at sync time, never persist derived.
+ */
+export interface AppStateSyncKeyRecord {
+	/** Canonical base64 of the key id bytes (1..1024 decoded bytes). */
+	keyId: string
+	/** Canonical base64 of the 32-byte key data. */
+	keyData: string
+	/** Canonical base64 of the optional key fingerprint (1..1024 decoded bytes). */
+	fingerprint?: string
+	/** Epoch-seconds timestamp the share carried, when present. */
+	timestamp?: number
+}
+
+/**
+ * HB-1035 addendum 14 (facet 3): one app-state collection's
+ * persisted sync state — the version the next fetch resumes
+ * from, the 128-byte LT hash, and the indexMac -> valueMac
+ * map the hash folds over (both canonical base64 of 32-byte
+ * values). Bounded like the patcher state it mirrors.
+ */
+export interface AppStateCollectionRecord {
+	version: number
+	/** Canonical base64 of the 128-byte LT hash. */
+	hash: string
+	indexValueMap: Record<string, string>
 }
 
 export interface RawCredentials {
@@ -36,6 +70,12 @@ export interface RawCredentials {
 	lastAccountSyncTimestamp?: number
 	/** HB-1035 addendum 6: opaque props hash from the last props reply, echoed on the next props query. */
 	lastPropHash?: string
+	/** HB-1035 addendum 14: app-state sync keys shared by the phone, newest last. */
+	appStateSyncKeys?: AppStateSyncKeyRecord[]
+	/** HB-1035 addendum 14: persisted app-state collection states by collection name. */
+	appStateCollections?: Record<string, AppStateCollectionRecord>
+	/** HB-1035 addendum 14: opaque companion_enc_static value from the success stanza, stored verbatim. */
+	companionEncStatic?: string
 }
 
 export interface Credentials {
@@ -54,6 +94,12 @@ export interface Credentials {
 	lastAccountSyncTimestamp?: number
 	/** HB-1035 addendum 6: see RawCredentials. */
 	lastPropHash?: string
+	/** HB-1035 addendum 14: see RawCredentials. */
+	appStateSyncKeys?: AppStateSyncKeyRecord[]
+	/** HB-1035 addendum 14: see RawCredentials. */
+	appStateCollections?: Record<string, AppStateCollectionRecord>
+	/** HB-1035 addendum 14: see RawCredentials. */
+	companionEncStatic?: string
 }
 
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -157,6 +203,23 @@ const MAX_ME_NAME_LENGTH = 1024
 const MAX_PAIRING_CODE_LENGTH = 64
 const MAX_PROP_HASH_LENGTH = 256
 
+// HB-1035 addendum 14: written caps for the app-state records.
+// Key rotation keeps a handful of live keys; the collection
+// set and the per-collection index map take the same ceilings
+// the patcher state enforces, so a persisted record can never
+// describe state the sync engine would refuse to adopt.
+export const MAX_APP_STATE_SYNC_KEYS = 16
+const MAX_APP_STATE_KEY_ID_BYTES = 1024
+const APP_STATE_KEY_DATA_BYTES = 32
+const MAX_APP_STATE_FINGERPRINT_BYTES = 1024
+export const MAX_APP_STATE_COLLECTIONS = 16
+const MAX_APP_STATE_INDEX_ENTRIES = 16_384
+const MAX_APP_STATE_COLLECTION_VERSION = 0xff_ff_ff_fe
+const APP_STATE_HASH_BYTES = 128
+const APP_STATE_MAC_BYTES = 32
+const MAX_COMPANION_ENC_STATIC_LENGTH = 4096
+const APP_STATE_COLLECTION_NAME = /^[a-z][a-z0-9_]{0,63}$/
+
 // HB-974 addenda 7 + 19: epoch-millisecond fields in the
 // credential record take the epoch domain — a safe integer
 // no later than the year-2100 wire ceiling. A fractional or
@@ -176,6 +239,121 @@ export const MAX_EPOCH_SECONDS = 4_102_444_800
 
 const isEpochSeconds = (value: unknown): value is number =>
 	typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_SECONDS
+
+/**
+ * HB-1035 addendum 14: judge one canonical-base64 record field.
+ * The stored form is the canonical encoding (padded, no
+ * whitespace) of a byte string within the written range — a
+ * non-canonical spelling (missing padding, embedded spaces,
+ * url-safe alphabet) would decode differently across stores,
+ * so it is refused here instead of being silently rewritten.
+ * Returns the value unchanged once judged.
+ */
+const requireCanonicalBase64 = (value: unknown, label: string, minBytes: number, maxBytes: number): string => {
+	if (typeof value !== 'string' || value.length === 0 || value.length > Math.ceil(maxBytes / 3) * 4 + 4 || !BASE64_SHAPE.test(value)) {
+		throw new SessionError('bad-credentials', `credentials.${label} must be canonical base64 within the size cap`)
+	}
+
+	const decoded = Buffer.from(value, 'base64')
+	if (decoded.length < minBytes || decoded.length > maxBytes || decoded.toString('base64') !== value) {
+		throw new SessionError('bad-credentials', `credentials.${label} must be canonical base64 of ${minBytes === maxBytes ? `exactly ${minBytes}` : `${minBytes}..${maxBytes}`} bytes`)
+	}
+
+	return value
+}
+
+/** HB-1035 addendum 14: validate and copy the app-state sync key records. */
+const normalizeAppStateSyncKeys = (raw: unknown): AppStateSyncKeyRecord[] => {
+	if (!Array.isArray(raw) || raw.length > MAX_APP_STATE_SYNC_KEYS) {
+		throw new SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${MAX_APP_STATE_SYNC_KEYS} key records`)
+	}
+
+	const seenKeyIds = new Set<string>()
+	const keys: AppStateSyncKeyRecord[] = []
+	for (let index = 0; index < raw.length; index += 1) {
+		const entry = hostRead(() => raw[index])
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+			throw new SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] must be a key record`)
+		}
+
+		const keyId = requireCanonicalBase64(hostRead(() => (entry as AppStateSyncKeyRecord).keyId), `appStateSyncKeys[${index}].keyId`, 1, MAX_APP_STATE_KEY_ID_BYTES)
+		const keyData = requireCanonicalBase64(hostRead(() => (entry as AppStateSyncKeyRecord).keyData), `appStateSyncKeys[${index}].keyData`, APP_STATE_KEY_DATA_BYTES, APP_STATE_KEY_DATA_BYTES)
+		const fingerprintRaw = hostRead(() => (entry as AppStateSyncKeyRecord).fingerprint)
+		const timestampRaw = hostRead(() => (entry as AppStateSyncKeyRecord).timestamp)
+		if (seenKeyIds.has(keyId)) {
+			throw new SessionError('bad-credentials', 'credentials.appStateSyncKeys carries a duplicate keyId')
+		}
+
+		seenKeyIds.add(keyId)
+		const record: AppStateSyncKeyRecord = { keyId, keyData }
+		if (fingerprintRaw !== undefined) {
+			record.fingerprint = requireCanonicalBase64(fingerprintRaw, `appStateSyncKeys[${index}].fingerprint`, 1, MAX_APP_STATE_FINGERPRINT_BYTES)
+		}
+
+		if (timestampRaw !== undefined) {
+			if (!isEpochSeconds(timestampRaw)) {
+				throw new SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}].timestamp must be an epoch-second safe integer within the year-2100 ceiling`)
+			}
+
+			record.timestamp = timestampRaw
+		}
+
+		keys.push(record)
+	}
+
+	return keys
+}
+
+/** HB-1035 addendum 14: validate and copy the app-state collection records. */
+const normalizeAppStateCollections = (raw: unknown): Record<string, AppStateCollectionRecord> => {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		throw new SessionError('bad-credentials', 'credentials.appStateCollections must be a record of collection states')
+	}
+
+	const names = hostRead(() => Object.keys(raw))
+	if (names.length > MAX_APP_STATE_COLLECTIONS) {
+		throw new SessionError('bad-credentials', `credentials.appStateCollections carries more than ${MAX_APP_STATE_COLLECTIONS} collections`)
+	}
+
+	const entries: Array<[string, AppStateCollectionRecord]> = []
+	for (const name of names) {
+		if (!APP_STATE_COLLECTION_NAME.test(name)) {
+			throw new SessionError('bad-credentials', 'credentials.appStateCollections keys must be collection names')
+		}
+
+		const value = hostRead(() => (raw as Record<string, unknown>)[name])
+		if (!value || typeof value !== 'object' || Array.isArray(value)) {
+			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name} must be a collection record`)
+		}
+
+		const version = hostRead(() => (value as AppStateCollectionRecord).version)
+		if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || version > MAX_APP_STATE_COLLECTION_VERSION) {
+			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name}.version must be an integer within the sync version domain`)
+		}
+
+		const hash = requireCanonicalBase64(hostRead(() => (value as AppStateCollectionRecord).hash), `appStateCollections.${name}.hash`, APP_STATE_HASH_BYTES, APP_STATE_HASH_BYTES)
+		const mapRaw = hostRead(() => (value as AppStateCollectionRecord).indexValueMap)
+		if (!mapRaw || typeof mapRaw !== 'object' || Array.isArray(mapRaw)) {
+			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap must be a record`)
+		}
+
+		const mapKeys = hostRead(() => Object.keys(mapRaw))
+		if (mapKeys.length > MAX_APP_STATE_INDEX_ENTRIES) {
+			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap exceeds the entry cap`)
+		}
+
+		const mapEntries: Array<[string, string]> = []
+		for (const mapKey of mapKeys) {
+			const indexMac = requireCanonicalBase64(mapKey, `appStateCollections.${name}.indexValueMap key`, APP_STATE_MAC_BYTES, APP_STATE_MAC_BYTES)
+			const valueMac = requireCanonicalBase64(hostRead(() => (mapRaw as Record<string, unknown>)[mapKey]), `appStateCollections.${name}.indexValueMap value`, APP_STATE_MAC_BYTES, APP_STATE_MAC_BYTES)
+			mapEntries.push([indexMac, valueMac])
+		}
+
+		entries.push([name, { version, hash, indexValueMap: Object.fromEntries(mapEntries) }])
+	}
+
+	return Object.fromEntries(entries)
+}
 
 /**
  * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing
@@ -288,9 +466,35 @@ const normalizePair = (pair: RawKeyPair, label: string): KeyPairBytes => {
 	// unvalidated material for the value that was checked.
 	const publicMaterial = hostRead(() => pair.public)
 	const privateMaterial = hostRead(() => pair.private)
-	return {
+	const normalized: KeyPairBytes = {
 		publicKey: normalizeKeyMaterial(publicMaterial, 32, `${label}.public`),
 		privateKey: normalizeKeyMaterial(privateMaterial, 32, `${label}.private`)
+	}
+	assertPairConsistent(normalized, label)
+	return normalized
+}
+
+// HB-795 addendum 43 / HB-625 addendum 22: length is not
+// consistency. A public key from one pair beside the private
+// key of another (or an all-zero public key) used to pass this
+// boundary, persist over healthy creds, and surface only as a
+// handshake dh-failed blaming the peer's curve point. The
+// public key must be the one the private key derives; every
+// role at this boundary (identity, noise, pairing ephemeral)
+// is an X25519 pair, so one derivation judges all three. The
+// comparison runs by index over the normalized buffers, like
+// samePublicKey below.
+const assertPairConsistent = (pair: KeyPairBytes, label: string): void => {
+	const derived = deriveX25519PublicKey(pair.privateKey)
+	let consistent = derived.length === pair.publicKey.length
+	for (let index = 0; consistent && index < derived.length; index += 1) {
+		if (derived[index] !== pair.publicKey[index]) {
+			consistent = false
+		}
+	}
+
+	if (!consistent) {
+		throw new SessionError('bad-credentials', `credentials.${label} private key is not the pair of its public key`)
 	}
 }
 
@@ -342,6 +546,9 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	const pairingCodeGeneratedAtRaw = hostRead(() => raw.pairingCodeGeneratedAt)
 	const lastAccountSyncTimestampRaw = hostRead(() => raw.lastAccountSyncTimestamp)
 	const lastPropHashRaw = hostRead(() => raw.lastPropHash)
+	const appStateSyncKeysRaw = hostRead(() => raw.appStateSyncKeys)
+	const appStateCollectionsRaw = hostRead(() => raw.appStateCollections)
+	const companionEncStaticRaw = hostRead(() => raw.companionEncStatic)
 	const identityKey = normalizePair(identityKeyRaw, 'identityKey')
 	const noiseKey = normalizePair(noiseKeyRaw, 'noiseKey')
 	// HB-795 add. 24: one keypair serving two roles
@@ -471,6 +678,22 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 		creds.lastPropHash = lastPropHashRaw
 	}
 
+	if (appStateSyncKeysRaw !== undefined) {
+		creds.appStateSyncKeys = normalizeAppStateSyncKeys(appStateSyncKeysRaw)
+	}
+
+	if (appStateCollectionsRaw !== undefined) {
+		creds.appStateCollections = normalizeAppStateCollections(appStateCollectionsRaw)
+	}
+
+	if (companionEncStaticRaw !== undefined) {
+		if (typeof companionEncStaticRaw !== 'string' || companionEncStaticRaw.trim().length === 0 || companionEncStaticRaw.length > MAX_COMPANION_ENC_STATIC_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(companionEncStaticRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.companionEncStatic must be a non-empty string within the length cap')
+		}
+
+		creds.companionEncStatic = companionEncStaticRaw
+	}
+
 	return creds
 }
 
@@ -496,6 +719,12 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 		throw new SessionError('bad-credentials', `credentials.${label} must be a key pair of 32-byte arrays`)
 	}
 
+	// HB-625 addendum 22: the snapshot boundary takes the
+	// within-pair consistency refusal normalizePair applies —
+	// a snapshot is the pairing rollback source and the stores'
+	// save path, so a mismatched pair must not enter through
+	// it either. Judged on copies, never the host views.
+	assertPairConsistent({ publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) }, label)
 	return { publicKey, privateKey }
 }
 
@@ -536,6 +765,9 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	const pairingCodeGeneratedAtRaw = hostRead(() => creds.pairingCodeGeneratedAt)
 	const lastAccountSyncTimestampRaw = hostRead(() => creds.lastAccountSyncTimestamp)
 	const lastPropHashRaw = hostRead(() => creds.lastPropHash)
+	const appStateSyncKeysRaw = hostRead(() => creds.appStateSyncKeys)
+	const appStateCollectionsRaw = hostRead(() => creds.appStateCollections)
+	const companionEncStaticRaw = hostRead(() => creds.companionEncStatic)
 	// HB-975 add. 4: snapshot validation matches normalizeCredentials
 	// — registrationId range, me shape, and the byte-field lengths
 	// were previously unchecked here, so a hand-assembled object
@@ -664,6 +896,26 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 		copy.lastPropHash = lastPropHashRaw
 	}
 
+	// HB-1035 addendum 14: the snapshot boundary takes the same
+	// app-state record verdicts as normalizeCredentials — the
+	// helpers validate and copy, so a snapshot never aliases
+	// the host's record objects.
+	if (appStateSyncKeysRaw !== undefined) {
+		copy.appStateSyncKeys = normalizeAppStateSyncKeys(appStateSyncKeysRaw)
+	}
+
+	if (appStateCollectionsRaw !== undefined) {
+		copy.appStateCollections = normalizeAppStateCollections(appStateCollectionsRaw)
+	}
+
+	if (companionEncStaticRaw !== undefined) {
+		if (typeof companionEncStaticRaw !== 'string' || companionEncStaticRaw.trim().length === 0 || companionEncStaticRaw.length > MAX_COMPANION_ENC_STATIC_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(companionEncStaticRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.companionEncStatic must be a non-empty string within the length cap')
+		}
+
+		copy.companionEncStatic = companionEncStaticRaw
+	}
+
 	return copy
 }
 
@@ -692,6 +944,80 @@ const sameByteField = (a: Uint8Array | undefined, b: Uint8Array | undefined): bo
 
 const sameKeyPair = (a: KeyPairBytes | undefined, b: KeyPairBytes | undefined): boolean =>
 	a !== undefined && b !== undefined && sameByteField(a.publicKey, b.publicKey) && sameByteField(a.privateKey, b.privateKey)
+
+/** HB-1035 addendum 14: content equality over the app-state key records (order is part of the record). */
+const sameAppStateSyncKeys = (a: AppStateSyncKeyRecord[] | undefined, b: AppStateSyncKeyRecord[] | undefined): boolean => {
+	if (a === undefined || b === undefined) {
+		return a === b
+	}
+
+	if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+		return false
+	}
+
+	for (let index = 0; index < a.length; index += 1) {
+		const left = a[index]
+		const right = b[index]
+		if (
+			!left ||
+			!right ||
+			left.keyId !== right.keyId ||
+			left.keyData !== right.keyData ||
+			left.fingerprint !== right.fingerprint ||
+			left.timestamp !== right.timestamp
+		) {
+			return false
+		}
+	}
+
+	return true
+}
+
+/** HB-1035 addendum 14: content equality over the app-state collection records. */
+const sameAppStateCollections = (
+	a: Record<string, AppStateCollectionRecord> | undefined,
+	b: Record<string, AppStateCollectionRecord> | undefined
+): boolean => {
+	if (a === undefined || b === undefined) {
+		return a === b
+	}
+
+	if (!a || typeof a !== 'object' || Array.isArray(a) || !b || typeof b !== 'object' || Array.isArray(b)) {
+		return false
+	}
+
+	const aNames = Object.keys(a)
+	if (aNames.length !== Object.keys(b).length) {
+		return false
+	}
+
+	for (const name of aNames) {
+		const left = a[name]
+		const right = b[name]
+		if (!left || !right || left.version !== right.version || left.hash !== right.hash) {
+			return false
+		}
+
+		const leftMap = left.indexValueMap
+		const rightMap = right.indexValueMap
+		if (!leftMap || typeof leftMap !== 'object' || !rightMap || typeof rightMap !== 'object') {
+			return false
+		}
+
+		const leftKeys = Object.keys(leftMap)
+		if (leftKeys.length !== Object.keys(rightMap).length) {
+			return false
+		}
+
+		for (const key of leftKeys) {
+			if (leftMap[key] !== rightMap[key]) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
 
 /**
  * HB-924 addendum 2: full content equality over every field
@@ -740,8 +1066,17 @@ export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean
 			a.pairingCode !== b.pairingCode ||
 			a.pairingCodeGeneratedAt !== b.pairingCodeGeneratedAt ||
 			a.lastAccountSyncTimestamp !== b.lastAccountSyncTimestamp ||
-			a.lastPropHash !== b.lastPropHash
+			a.lastPropHash !== b.lastPropHash ||
+			a.companionEncStatic !== b.companionEncStatic
 		) {
+			return false
+		}
+
+		// HB-1035 addendum 14: the app-state records are compared
+		// by content like every other field — a stale snapshot
+		// differing only in a shared key or a collection version
+		// must not pass as already persisted.
+		if (!sameAppStateSyncKeys(a.appStateSyncKeys, b.appStateSyncKeys) || !sameAppStateCollections(a.appStateCollections, b.appStateCollections)) {
 			return false
 		}
 
@@ -936,6 +1271,12 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 		// every save/load round-trip.
 		const lastAccountSyncTimestamp = hostRead(() => creds.lastAccountSyncTimestamp)
 		const lastPropHash = hostRead(() => creds.lastPropHash)
+		// HB-1035 addendum 14: the app-state records travel with
+		// the creds like the marks above — dropping them here
+		// would lose every shared key on the first save.
+		const appStateSyncKeys = hostRead(() => creds.appStateSyncKeys)
+		const appStateCollections = hostRead(() => creds.appStateCollections)
+		const companionEncStatic = hostRead(() => creds.companionEncStatic)
 		// HB-975 addendum 52: an array is not a pair at this
 		// boundary either. Reading publicKey/privateKey off a
 		// property-carrying array and rebuilding a plain
@@ -982,7 +1323,10 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 			...(pairingCodeRef !== undefined ? { pairingCodeRef } : {}),
 			...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
 			...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-			...(lastPropHash !== undefined ? { lastPropHash } : {})
+			...(lastPropHash !== undefined ? { lastPropHash } : {}),
+			...(appStateSyncKeys !== undefined ? { appStateSyncKeys } : {}),
+			...(appStateCollections !== undefined ? { appStateCollections } : {}),
+			...(companionEncStatic !== undefined ? { companionEncStatic } : {})
 		}
 		this.stored = snapshotCredentials(normalizeCredentials(rawView))
 	}

@@ -141,13 +141,28 @@ const runQuiescenceCase = async (marks) => {
 		const landedBefore = landed
 		const cleanCount = () => rig.receivedNodes.filter((n) => n.tag === 'iq' && n.content?.[0]?.tag === 'clean').length
 		const cleansBefore = cleanCount()
-		rig.connections.at(-1).sendNode({
-			tag: 'ib',
-			attrs: {},
-			content: marks.map((ts) => ({ tag: 'dirty', attrs: { type: 'account_sync', timestamp: String(ts) } }))
-		})
+		// HB-1035 add. 14: marks in one stanza coalesce onto
+		// the newest, and a first-ever mark only persists (no
+		// previous sync to vouch for). Space the marks so each
+		// draws its own clean + persist save: mark 1 persists,
+		// mark 2 cleans with mark 1 and persists, mark 3
+		// queues behind mark 2's save — the serialized chain
+		// end() must wait out.
+		const sendMark = (ts) =>
+			rig.connections.at(-1).sendNode({
+				tag: 'ib',
+				attrs: {},
+				content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: String(ts) } }]
+			})
+		sendMark(marks[0])
+		assert.equal(await waitFor(() => landed - landedBefore >= 1), true, 'first mark persists')
 		if (marks.length > 1) {
-			assert.equal(await waitFor(() => cleanCount() >= cleansBefore + marks.length - 1), true)
+			sendMark(marks[1])
+			assert.equal(await waitFor(() => cleanCount() >= cleansBefore + 1), true, 'second mark cleans with the first')
+		}
+
+		if (marks.length > 2) {
+			sendMark(marks[2])
 		}
 
 		await sleep(60)
@@ -169,7 +184,10 @@ const runQuiescenceCase = async (marks) => {
 
 test('HB-944 add. 2: end() waits out the serialized save chain — no save lands over the successor', async () => {
 	const result = await runQuiescenceCase([1001, 1002, 1003])
-	assert.equal(result.landedAtEnd, 3)
+	// Two persist saves (marks 2 and 3) chain behind the
+	// first mark's save: 2 x 300 ms against the 350 ms
+	// budget — end() returns only after both land.
+	assert.equal(result.landedAtEnd, 2)
 	assert.equal(result.landedAfterEnd, 0)
 	assert.equal(result.successorSurvives, true)
 })

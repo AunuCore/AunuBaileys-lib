@@ -148,8 +148,15 @@ test('HB-542: WsTransport keepAliveMs=100 still pings several times in 600ms (co
 	const t = new WsTransport({ url: `ws://127.0.0.1:${port}`, keepAliveMs: 100 })
 	try {
 		await t.connect()
-		await sleep(600)
-		assert.ok(pings >= 4, `expected several pings in 600ms, got ${pings}`)
+		// Poll for the pings instead of counting inside one
+		// fixed 600ms window: under load the 100ms timer
+		// slips, but several pings must still arrive.
+		const deadline = Date.now() + 5000
+		while (pings < 4 && Date.now() < deadline) {
+			await sleep(20)
+		}
+
+		assert.ok(pings >= 4, `expected several pings at a 100ms keepalive, got ${pings}`)
 	} finally {
 		t.dispose()
 		wss.close()

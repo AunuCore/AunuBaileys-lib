@@ -268,21 +268,28 @@ class PresenceService {
             return;
         }
         const rawType = node.attrs?.type;
-        const type = typeof rawType === 'string' && rawType.length > 0 ? rawType : undefined;
         // A stanza without a type attribute is the wire's default shape
         // and means the peer is available; the type attribute is only
         // written for the other states and the handshakes.
-        if (type === undefined) {
+        // HB-752 addendum 2: only a truly absent type takes that
+        // default — a present-but-empty or non-string type used to
+        // collapse into the absent path and fabricate an
+        // availability the stanza never stated. A malformed type
+        // states nothing and is dropped.
+        if (rawType === undefined) {
             this.emitPresence(from, 'available');
+            return;
+        }
+        if (typeof rawType !== 'string' || rawType.length === 0) {
             return;
         }
         // Subscription handshakes (subscribe/subscribed/unsubscribe and
         // friends) carry no presence state of their own; only the
         // server's availability answer is surfaced.
-        if (type !== 'available' && type !== 'unavailable') {
+        if (rawType !== 'available' && rawType !== 'unavailable') {
             return;
         }
-        this.emitPresence(from, type);
+        this.emitPresence(from, rawType);
     }
     handleChatstate(node) {
         const from = peerId(node);
@@ -321,6 +328,29 @@ class PresenceService {
             }
         }
     }
+    /**
+     * HB-1004 addendum 200: snapshot the session identity
+     * under a guard — a creds/me/id/name getter throwing
+     * escaped raw before the not-authenticated verdict
+     * could form. An identity that cannot be read is an
+     * identity not known.
+     */
+    snapshotIdentity(what) {
+        let meId;
+        let name;
+        try {
+            const me = this.port.creds()?.me;
+            meId = me?.id;
+            name = me?.name;
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/not-authenticated', `cannot send a ${what} before the session identity is known`, {});
+        }
+        if (!isNonBlankId(meId)) {
+            throw new errors_js_1.KernelError('service/not-authenticated', `cannot send a ${what} before the session identity is known`, {});
+        }
+        return { id: meId, name };
+    }
     emitPresence(id, lastKnownPresence) {
         this.busEmit?.('presence.update', {
             id,
@@ -333,17 +363,12 @@ class PresenceService {
             // to attribute the self-echo to; sending anyway produced a
             // phantom presence.update with an empty id. The chatstate
             // branch below refuses the same state, so refuse here too.
-            const me = this.port.creds()?.me;
             // HB-1004 add. 37: snapshot the identity fields exactly
             // once — the guard read me.id and the emit read it again,
             // so a getter flipping to '' between the reads emitted
             // the phantom empty-id presence.update HB-686 prevents
             // (and a non-string name would throw raw on replace).
-            const meId = me?.id;
-            const name = me?.name;
-            if (!isNonBlankId(meId)) {
-                throw new errors_js_1.KernelError('service/not-authenticated', 'cannot send a presence update before the session identity is known', {});
-            }
+            const { id: meId, name } = this.snapshotIdentity('presence update');
             this.port.sendNode({
                 tag: 'presence',
                 attrs: { type, ...(typeof name === 'string' && name ? { name: name.replace(/@/g, '') } : {}) }
@@ -378,10 +403,7 @@ class PresenceService {
         // addressed a ghost chat, and a newsletter
         // address departed as a chatstate target.
         const target = canonicalPresenceTarget(jid, true);
-        const meId = this.port.creds()?.me?.id;
-        if (!isNonBlankId(meId)) {
-            throw new errors_js_1.KernelError('service/not-authenticated', 'cannot send a chatstate before the session identity is known', {});
-        }
+        const { id: meId } = this.snapshotIdentity('chatstate');
         this.port.sendNode({
             tag: 'chatstate',
             // HB-795 addendum 42: the target and the self-echo

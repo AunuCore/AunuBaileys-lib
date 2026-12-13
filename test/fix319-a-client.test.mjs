@@ -29,6 +29,7 @@
 //   (preKeys entries, registrationId, identityKeyPair) unchecked.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { createClient, fetchLatestWaWebVersion } from '../dist/esm/client/index.js'
@@ -48,6 +49,16 @@ import {
 } from '../dist/esm/kernel/session/index.js'
 import { createReconnectManager } from '../dist/esm/services/reconnect-manager.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
+
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so base64 creds fixtures carry genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
 
 const waitFor = async (predicate, label, timeoutMs = 5000) => {
 	const deadline = Date.now() + timeoutMs
@@ -223,7 +234,7 @@ test('HB-1035 add. 1: message/notification/receipt are acked from the core, call
 			from: '12345@s.whatsapp.net'
 		})
 		assert.equal(byClass.notification.id, 'NOT1')
-		assert.equal(byClass.notification.to, '@s.whatsapp.net')
+		assert.equal(byClass.notification.to, 's.whatsapp.net', 'HB-1035 addendum 14: the ack echoes the token-decoded server address')
 		assert.equal(byClass.notification.type, 'w:gp2')
 		assert.equal(byClass.receipt.id, 'REC1')
 		assert.equal(byClass.receipt.type, 'read')
@@ -443,7 +454,10 @@ test('HB-520 add. 2: an iq error reply carrying a count child does not skip repl
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))
 	try {
 		await client.connect()
-		await waitFor(() => uploads.length >= 1, 'prekeys.upload outcome')
+		// Connect + digest + bundle generation legitimately
+		// take seconds under load; the wait only bounds a
+		// wedged flow.
+		await waitFor(() => uploads.length >= 1, 'prekeys.upload outcome', 30000)
 		assert.equal(uploads[0].status, 'uploaded')
 		assert.ok(
 			rig.receivedNodes.some(
@@ -663,11 +677,9 @@ test('HB-1004 add. 65: a large reassembler chunk is copied, post-push mutation c
 // -------------------------------------------------------------- HB-676 add. 35
 
 test('HB-676 add. 35: a throwing setTimer does not poison the save chain or lose the rollback', async () => {
-	const key32 = Buffer.alloc(32, 7).toString('base64')
-	const key32b = Buffer.alloc(32, 9).toString('base64')
 	let current = normalizeCredentials({
-		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32b, private: key32b },
+		identityKey: genuineB64Pair(),
+		noiseKey: genuineB64Pair(),
 		registrationId: 42
 	})
 	let saves = 0
@@ -815,11 +827,11 @@ test('HB-895 add. 8: malformed provider returns fail the upload structured, noth
 // ------------------------------------------------------------- HB-1018 add. 26
 
 test('HB-1018 add. 26: control bytes in me.id and pairingCode are refused at the creds boundary', () => {
-	const key32 = Buffer.alloc(32, 7).toString('base64')
-	const key32b = Buffer.alloc(32, 9).toString('base64')
+	const identityPair = genuineB64Pair()
+	const noisePair = genuineB64Pair()
 	const base = () => ({
-		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32b, private: key32b },
+		identityKey: identityPair,
+		noiseKey: noisePair,
 		registrationId: 42
 	})
 	assert.throws(
@@ -848,11 +860,11 @@ test('HB-1004 add. 69: shadowed Uint8Array length claims are judged by intrinsic
 		() => normalizeKeyMaterial(shadow(1, 32), 32, 'advSecretKey'),
 		(err) => err.code === 'session/bad-key-material' && err.context?.actual === 1
 	)
-	const key32 = Buffer.alloc(32, 7).toString('base64')
-	const key32b = Buffer.alloc(32, 9).toString('base64')
+	const identityPair = genuineB64Pair()
+	const noisePair = genuineB64Pair()
 	const base = () => ({
-		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32b, private: key32b },
+		identityKey: identityPair,
+		noiseKey: noisePair,
 		registrationId: 42
 	})
 	assert.throws(

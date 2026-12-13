@@ -8,6 +8,7 @@
 // Fully offline; loopback WebSocket server only.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { WebSocketServer } from 'ws'
@@ -85,20 +86,33 @@ test('HB-1004 add. 53: wa-version headers are a fresh object per fetch', async (
 })
 
 test('HB-1004 add. 53: composeClientPayload copies the caller key bytes', () => {
-	const identityPublic = new Uint8Array(32).fill(7)
+	// HB-795 add. 43 (3.0.22): the creds carry genuine X25519
+	// pairs; the copy verdict is judged against the bytes as
+	// composed, before the caller-side mutations below.
+	const genuinePair = () => {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		return {
+			publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		}
+	}
+	const identity = genuinePair()
+	const identityPublic = identity.publicKey
 	const signedPublic = new Uint8Array(32).fill(8)
 	const signature = new Uint8Array(64).fill(9)
+	const expectedIdent = identityPublic[0]
 	const creds = {
 		registrationId: 42,
-		identityKey: { publicKey: identityPublic, privateKey: new Uint8Array(32).fill(1) },
-		noiseKey: { publicKey: new Uint8Array(32).fill(2), privateKey: new Uint8Array(32).fill(3) }
+		identityKey: identity,
+		noiseKey: genuinePair()
 	}
 	const payload = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: signedPublic, signature } })
-	identityPublic[0] = 238
+	identityPublic[0] = expectedIdent ^ 0xff
 	signedPublic[0] = 239
 	signature[0] = 240
 	assert.deepEqual(
 		[payload.devicePairingData.eIdent[0], payload.devicePairingData.eSkeyVal[0], payload.devicePairingData.eSkeySig[0]],
-		[7, 8, 9]
+		[expectedIdent, 8, 9]
 	)
+	assert.notEqual(payload.devicePairingData.eIdent[0], identityPublic[0], 'the composed copy is not the caller view')
 })

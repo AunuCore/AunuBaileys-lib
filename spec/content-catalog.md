@@ -3202,6 +3202,38 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
 }
 ```
 
+### HB-1035 addendum 14 — Berbagi kunci sinkronisasi app-state (`appStateSyncKeyShare`)
+
+- Bentuk: pesan protokol (field pesan 12) tipe 7, payload di
+  field protokol 7: `keys` (field 1, berulang, maks 16);
+  tiap kunci membawa `keyId` (field 1: pesan pembungkus,
+  byte key id di field 1-nya, 1–1024 byte) dan `keyData`
+  (field 2: pesan pembungkus — byte material kunci di field
+  1, 1–1024 byte di parse dan tepat 32 byte di batas
+  kredensial; `fingerprint` field 2 maks 1024 byte;
+  `timestamp` field 3 int64 detik epoch). Parse-only:
+  telepon mendorong kunci mutasi app-state ke perangkat
+  tertaut lewat pesan ini, jadi `buildMessageProto` menolak
+  bentuk ini dengan `content/unknown-shape` seperti
+  notifikasi history-sync. Berbagi tanpa entri kunci yang
+  dapat dipakai juga `content/unknown-shape`, tidak pernah
+  dibuang diam-diam.
+- Penerimaan: kunci diteruskan ke penyimpanan kunci
+  app-state inti (kredensial `appStateSyncKeys`, bertahan
+  restart) sebelum commit penanda; kegagalan penyimpanan
+  meninggalkan pesan tak-tercommit agar redelivery
+  menawarkan kunci lagi. Commit memicu resync app-state
+  inti (iq `w:sync:app:state`).
+
+```json
+{
+  "name": "appstate-key-share-basic",
+  "shape": "appStateSyncKeyShare",
+  "bytes": "624210073a3e0a3c0a100a0e61707073746174652d6b65792d3112280a202a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a18c086cfc906",
+  "notes": "Satu kunci: keyId 'appstate-key-1', keyData 32 byte 0x2a, timestamp 1765000000. Vektor parse-only (tanpa encoder)."
+}
+```
+
 ### D-1710-B / D-1767-D (+ addendum 1) — Kosakata tombol native-flow
 
 - Bukan bentuk konten baru: nama tombol pada bentuk interaktif yang

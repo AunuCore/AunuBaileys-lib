@@ -1,4 +1,4 @@
-// App-state patch builder (SyncData subset).
+// App-state patch builder and resync fetcher (SyncData subset).
 //
 // A patch is one mutation against a named collection: the action is
 // encoded as a SyncActionData protobuf (index JSON + SyncActionValue),
@@ -6,10 +6,24 @@
 // MACed, folded into the collection's LT-hash state, and sent as a
 // SyncdPatch protobuf inside a 'w:sync:app:state' iq.
 //
-// Key material is NOT part of the v3 credentials yet, so the patcher
-// takes an optional keys provider. Without one, every send throws
-// 'service/requires-app-state-keys' — an honest recorded debt, never a
-// silently dropped or fabricated patch.
+// HB-1035 addendum 14 added the receive half: fetchCollections
+// issues the recorded resync fetch (one iq naming every collection
+// with its persisted version, return_snapshot at version 0), and
+// applies the returned SyncdSnapshot/SyncdPatch payloads through
+// the same MAC chain and LT fold the send path builds with —
+// every record's value MAC, the snapshot MAC and the patch MAC
+// verify before any state is adopted, and a verification failure
+// adopts nothing. Applied actions surface in the fetch result for
+// host derivation; state application itself is core-side and
+// never depends on a host patch derivation.
+//
+// Key material arrives through the keys provider: the client
+// core backs it with the credentials' app-state key store
+// (keys shared by the phone via appStateSyncKeyShare, derived
+// with deriveAppStateKeyMaterial below), and a host may still
+// inject its own provider. Without keys, sends throw
+// 'service/requires-app-state-keys' — an honest recorded debt,
+// never a silently dropped or fabricated patch.
 //
 // The LT-hash update here is the v3 subset the design brief fixes:
 // each value MAC is expanded to the 128-byte hash width with
@@ -17,12 +31,12 @@
 // compatibility of this expansion with the server-side LT hash is
 // verification debt; the MAC chain (index/value/snapshot/patch) follows
 // the recorded construction facts exactly.
-import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
-import { ProtoWriter } from '../kernel/session/proto.js';
-import { SERVER_JID, isCleanIdentifier, stanzaErrorOf } from './iq.js';
+import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
+import { SERVER_JID, attrOf, childOf, childrenNamed, isCleanIdentifier, stanzaErrorOf } from './iq.js';
 /** SyncActionValue field numbers (wire facts from the generated schema). */
 // HB-988 add. 2: frozen — `as const` is type-level only, and the
 // live reads in chats/contacts meant one host mutation of this
@@ -42,6 +56,45 @@ export const SYNC_ACTION_FIELD = Object.freeze({
 const OPERATION_VALUE = { SET: 0, REMOVE: 1 };
 /** MAC operation byte (construction fact): SET = 0x01, REMOVE = 0x02. */
 const OPERATION_MAC_BYTE = { SET: 0x01, REMOVE: 0x02 };
+/**
+ * HB-1035 addendum 14: the collections the recorded resync
+ * fetch names, in wire order.
+ */
+export const APP_STATE_COLLECTIONS = Object.freeze([
+    'critical_block',
+    'critical_unblock_low',
+    'regular_high',
+    'regular_low',
+    'regular'
+]);
+/**
+ * HB-1035 addendum 14: derive the five working keys from one
+ * shared key's 32-byte keyData — HKDF-SHA256 with the
+ * recorded info string, 160 bytes split into the
+ * AppStateKeyMaterial fields in declaration order (the same
+ * construction family the media key derivation records;
+ * spec/protocol-strings-audit.md carries the string). The
+ * salt is the RFC 5869 default (HashLen zero bytes), which
+ * hkdfSync takes explicitly.
+ */
+export const deriveAppStateKeyMaterial = (keyId, keyData) => {
+    if (!(keyId instanceof Uint8Array) || keyId.length === 0 || keyId.length > MAX_KEY_ID_BYTES) {
+        throw new KernelError('service/requires-app-state-keys', 'app-state key derivation needs a keyId within the written cap', { field: 'keyId' });
+    }
+    if (!(keyData instanceof Uint8Array) || keyData.length !== 32) {
+        throw new KernelError('service/requires-app-state-keys', 'app-state key derivation needs exactly 32 bytes of keyData', { field: 'keyData' });
+    }
+    const derived = new Uint8Array(hkdfSync('sha256', keyData, new Uint8Array(32), 'WhatsApp Mutation Keys', 160));
+    const part = (index) => derived.subarray(index * 32, index * 32 + 32);
+    return {
+        keyId: new Uint8Array(keyId),
+        indexKey: part(0),
+        valueEncryptionKey: part(1),
+        valueMacKey: part(2),
+        snapshotMacKey: part(3),
+        patchMacKey: part(4)
+    };
+};
 const HASH_WIDTH = 128;
 const MAX_COLLECTIONS = 16;
 /** HB-982 addendum 80: ceiling on live index entries per collection — adoption past it refuses, and a SET that would grow the map past it refuses instead of evicting silently (invariant A). */
@@ -82,6 +135,150 @@ const aesEncryptPrefixed = (plaintext, key) => {
     const iv = randomBytes(16);
     const cipher = createCipheriv('aes-256-cbc', key, iv);
     return concatBytes([new Uint8Array(iv), new Uint8Array(cipher.update(plaintext)), new Uint8Array(cipher.final())]);
+};
+/** HB-1035 addendum 14: receive-side caps — a hostile or corrupt sync payload refuses structured instead of folding unbounded records. */
+const MAX_PATCHES_PER_FETCH = 1024;
+const MAX_MUTATIONS_PER_PATCH = 1024;
+const MAX_FETCH_ROUNDS = 8;
+const MAX_SYNC_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const VALUE_MAC_BYTES = 32;
+/** HB-1035 addendum 14: structured resync refusal — the collection adopts nothing. */
+const syncFailed = (collection, reason) => new KernelError('service/app-state-sync-failed', `app-state resync for collection ${collection} failed verification: ${reason}`, {
+    collection,
+    reason
+});
+/** HB-1035 addendum 14: constant-time MAC comparison; unequal lengths never compare equal. */
+const macEquals = (a, b) => a.length === b.length && timingSafeEqual(a, b);
+const aesDecryptPrefixed = (encValue, key, collection) => {
+    // IV (16) + at least one padded block (16): anything shorter
+    // is not an AES-256-CBC payload this construction produced.
+    if (encValue.length < 32 || (encValue.length - 16) % 16 !== 0) {
+        throw syncFailed(collection, 'record value is not a well-formed encrypted payload');
+    }
+    try {
+        const decipher = createDecipheriv('aes-256-cbc', key, encValue.subarray(0, 16));
+        return concatBytes([new Uint8Array(decipher.update(encValue.subarray(16))), new Uint8Array(decipher.final())]);
+    }
+    catch {
+        throw syncFailed(collection, 'record value did not decrypt');
+    }
+};
+/** HB-1035 addendum 14: guarded protobuf field readers over readProtoFields output. */
+const fieldsBytes = (fields, field) => {
+    const out = [];
+    for (const entry of fields) {
+        if (entry.field === field && entry.wire === 2 && entry.bytes !== undefined) {
+            out.push(entry.bytes);
+        }
+    }
+    return out;
+};
+const fieldBytesOne = (fields, field) => fieldsBytes(fields, field)[0];
+const fieldVarintNum = (fields, field) => {
+    for (const entry of fields) {
+        if (entry.field === field && entry.wire === 0 && entry.varint !== undefined) {
+            return entry.varint <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(entry.varint) : undefined;
+        }
+    }
+    return undefined;
+};
+const readSyncFields = (bytes, collection, what) => {
+    if (bytes.length > MAX_SYNC_PAYLOAD_BYTES) {
+        throw syncFailed(collection, `${what} exceeds the payload cap`);
+    }
+    try {
+        return readProtoFields(bytes);
+    }
+    catch {
+        throw syncFailed(collection, `${what} is not well-formed protobuf`);
+    }
+};
+/** HB-1035 addendum 14: the keyId a Syncd* keyId message ({keyId: bytes}) names. */
+const keyIdOfMessage = (bytes, collection, what) => {
+    if (bytes === undefined) {
+        throw syncFailed(collection, `${what} carries no keyId`);
+    }
+    const keyId = fieldBytesOne(readSyncFields(bytes, collection, what), 1);
+    if (keyId === undefined || keyId.length === 0 || keyId.length > MAX_KEY_ID_BYTES) {
+        throw syncFailed(collection, `${what} carries an unusable keyId`);
+    }
+    return keyId;
+};
+/** HB-1035 addendum 14: the version a Syncd* version message ({version: varint}) names. */
+const versionOfMessage = (bytes, collection, what) => {
+    if (bytes === undefined) {
+        throw syncFailed(collection, `${what} carries no version`);
+    }
+    const version = fieldVarintNum(readSyncFields(bytes, collection, what), 1);
+    if (version === undefined || version > 0xfffffffe) {
+        throw syncFailed(collection, `${what} carries an unusable version`);
+    }
+    return version;
+};
+/** HB-1035 addendum 14: parse one SyncdRecord (index/value/keyId messages) without trusting any of it. */
+const parseSyncdRecord = (bytes, collection) => {
+    const fields = readSyncFields(bytes, collection, 'sync record');
+    const indexMessage = fieldBytesOne(fields, 1);
+    const valueMessage = fieldBytesOne(fields, 2);
+    const keyId = keyIdOfMessage(fieldBytesOne(fields, 3), collection, 'sync record');
+    if (indexMessage === undefined || valueMessage === undefined) {
+        throw syncFailed(collection, 'sync record is missing its index or value');
+    }
+    const indexMac = fieldBytesOne(readSyncFields(indexMessage, collection, 'sync record index'), 1);
+    if (indexMac === undefined || indexMac.length !== VALUE_MAC_BYTES) {
+        throw syncFailed(collection, 'sync record index is not a 32-byte index MAC');
+    }
+    const valueBlob = fieldBytesOne(readSyncFields(valueMessage, collection, 'sync record value'), 1);
+    if (valueBlob === undefined || valueBlob.length <= VALUE_MAC_BYTES) {
+        throw syncFailed(collection, 'sync record value is too short to carry a value MAC');
+    }
+    return {
+        indexMac,
+        encValue: valueBlob.subarray(0, valueBlob.length - VALUE_MAC_BYTES),
+        valueMac: valueBlob.subarray(valueBlob.length - VALUE_MAC_BYTES),
+        keyId
+    };
+};
+/**
+ * HB-1035 addendum 14: parse one decrypted SyncActionData —
+ * index JSON (field 1) and SyncActionValue (field 2: timestamp
+ * varint at field 1, the action at its own field). The record
+ * already passed MAC verification when this runs, so a
+ * malformed payload is an integrity failure, not data to
+ * surface partially.
+ */
+const parseSyncActionData = (plaintext, collection, operation) => {
+    const fields = readSyncFields(plaintext, collection, 'sync action data');
+    const indexBytes = fieldBytesOne(fields, 1);
+    const valueBytes = fieldBytesOne(fields, 2);
+    if (indexBytes === undefined || valueBytes === undefined) {
+        throw syncFailed(collection, 'sync action data is missing its index or value');
+    }
+    let index;
+    try {
+        index = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(indexBytes));
+    }
+    catch {
+        throw syncFailed(collection, 'sync action index is not JSON');
+    }
+    if (!Array.isArray(index) ||
+        index.length === 0 ||
+        index.length > MAX_INDEX_PARTS ||
+        !index.every((part) => isCleanIdentifier(part))) {
+        throw syncFailed(collection, 'sync action index is not a clean index array');
+    }
+    const valueFields = readSyncFields(valueBytes, collection, 'sync action value');
+    const timestampMs = fieldVarintNum(valueFields, 1) ?? 0;
+    let actionField = 0;
+    let actionInner = new Uint8Array(0);
+    for (const entry of valueFields) {
+        if (entry.field !== 1 && entry.wire === 2 && entry.bytes !== undefined) {
+            actionField = entry.field;
+            actionInner = entry.bytes;
+            break;
+        }
+    }
+    return { collection, index: index, operation, actionField, timestampMs, actionInner };
 };
 /** Expand a 32-byte value MAC to the hash width with HMAC-SHA256 blocks. */
 const expandMac = (valueMac) => {
@@ -302,8 +499,40 @@ export class AppStatePatcher {
             });
         }
     }
+    /** HB-1035 addendum 14: the keysFor twin of callKeys — a throwing provider is a structured refusal. */
+    callKeysFor(keyId) {
+        try {
+            return this.keysProvider?.keysFor?.(keyId);
+        }
+        catch (error) {
+            throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its keys were read for a key id', {
+                reason: safeErrorMessage(error)
+            });
+        }
+    }
+    /**
+     * HB-1035 addendum 14: resolve the key material a received
+     * record names — the provider's keysFor when it answers,
+     * else the newest material when the record names it. A
+     * record naming a key this client does not hold fails the
+     * collection's verification; unverified state is never
+     * adopted.
+     */
+    resolveKeys(keyId, collection) {
+        const named = this.callKeysFor(keyId);
+        if (named !== undefined) {
+            return this.validateKeyMaterial(named);
+        }
+        const latest = this.requireKeys();
+        if (latest.keyId.length === keyId.length && timingSafeEqual(latest.keyId, keyId)) {
+            return latest;
+        }
+        throw syncFailed(collection, 'a sync record names a key this client does not hold');
+    }
     requireKeys() {
-        const provided = this.callKeys();
+        return this.validateKeyMaterial(this.callKeys());
+    }
+    validateKeyMaterial(provided) {
         if (!provided || typeof provided !== 'object' || Array.isArray(provided)) {
             throw new KernelError('service/requires-app-state-keys', 'app-state patches need app-state sync keys, which the v3 credentials do not carry yet; supply an AppStateKeysProvider to enable this surface', {});
         }
@@ -439,6 +668,353 @@ export class AppStatePatcher {
             throw new KernelError('service/invalid-request', `app-state collection budget of ${MAX_COLLECTIONS} is exhausted`, { collection });
         }
         this.states.set(collection, adopted);
+    }
+    /**
+     * HB-1035 addendum 14: fetch and apply the server state of
+     * the named collections — the recorded resync. One iq set
+     * (w:sync:app:state) names every pending collection with
+     * its current version and return_snapshot at version 0;
+     * each returned snapshot/patch payload is MAC-verified and
+     * folded through the same LT machinery the send path
+     * builds with, and only verified state is adopted (via
+     * resyncCollection's validated adoption). A collection
+     * whose payload fails verification — or whose patch chain
+     * has a version gap — retries once as a snapshot fetch;
+     * a second failure lands in `failed` with nothing adopted
+     * for it. has_more_patches rounds continue from the
+     * adopted version, bounded. Throws only when the fetch
+     * itself cannot run (no keys, a refused/failed iq, a
+     * dispose mid-flight); per-collection verification
+     * failures report in the result.
+     */
+    async fetchCollections(names) {
+        const wanted = [];
+        for (const name of names) {
+            if (!isCleanIdentifier(name)) {
+                throw new KernelError('service/invalid-request', 'a resync fetch needs clean collection names', {});
+            }
+            if (!wanted.includes(name)) {
+                wanted.push(name);
+            }
+        }
+        if (wanted.length === 0 || wanted.length > MAX_COLLECTIONS) {
+            throw new KernelError('service/invalid-request', `a resync fetch names 1..${MAX_COLLECTIONS} collections`, {});
+        }
+        // Fail before any wire traffic when no key material can
+        // verify what comes back.
+        this.requireKeys();
+        const generation = this.generation;
+        const results = new Map();
+        const failed = [];
+        // Per collection: rounds still owed (has_more_patches)
+        // and whether the snapshot retry is already spent.
+        const pending = new Map();
+        for (const name of wanted) {
+            // Spend the collection slot up front (budget-checked);
+            // the fetch resumes from the persisted version.
+            this.stateFor(name);
+            pending.set(name, { snapshotRetrySpent: false });
+            results.set(name, { collection: name, version: this.stateFor(name).version, snapshotApplied: false, patchesApplied: 0, actions: [] });
+        }
+        for (let round = 0; round < MAX_FETCH_ROUNDS && pending.size > 0; round += 1) {
+            const roundNames = [...pending.keys()];
+            const node = {
+                tag: 'iq',
+                attrs: { to: SERVER_JID, type: 'set', xmlns: 'w:sync:app:state' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: roundNames.map((name) => {
+                            const version = this.stateFor(name).version;
+                            const forceSnapshot = pending.get(name)?.snapshotRetrySpent === true;
+                            return {
+                                tag: 'collection',
+                                attrs: {
+                                    name,
+                                    version: String(version),
+                                    return_snapshot: version === 0 || forceSnapshot ? 'true' : 'false'
+                                }
+                            };
+                        })
+                    }
+                ]
+            };
+            const reply = await adoptThenable(this.port.query(node));
+            if (generation !== this.generation) {
+                throw new KernelError('service/disposed', 'the app-state patcher was disposed during a resync fetch', {});
+            }
+            if (!reply || reply.tag !== 'iq') {
+                throw new KernelError('service/invalid-response', 'app-state resync received no usable iq response', {});
+            }
+            const stanzaError = stanzaErrorOf(reply);
+            if (stanzaError) {
+                throw new KernelError('iq/error', 'app-state resync was rejected by the server', {
+                    ...(stanzaError.code !== undefined ? { stanzaCode: stanzaError.code } : {}),
+                    ...(stanzaError.text !== undefined ? { stanzaText: stanzaError.text } : {})
+                });
+            }
+            const syncNode = childOf(reply, 'sync');
+            const collectionNodes = syncNode ? childrenNamed(syncNode, 'collection', MAX_COLLECTIONS) : [];
+            const byName = new Map();
+            for (const entry of collectionNodes) {
+                const name = attrOf(entry, 'name');
+                if (name !== undefined && !byName.has(name)) {
+                    byName.set(name, entry);
+                }
+            }
+            for (const name of roundNames) {
+                const entry = byName.get(name);
+                const result = results.get(name);
+                if (entry === undefined) {
+                    pending.delete(name);
+                    failed.push(name);
+                    continue;
+                }
+                try {
+                    const outcome = this.applyFetchedCollection(name, entry);
+                    result.version = outcome.version;
+                    result.snapshotApplied = result.snapshotApplied || outcome.snapshotApplied;
+                    result.patchesApplied += outcome.patchesApplied;
+                    result.actions.push(...outcome.actions);
+                    if (attrOf(entry, 'has_more_patches') === 'true') {
+                        // More patches wait server-side: fetch the
+                        // next round from the adopted version.
+                        pending.set(name, { snapshotRetrySpent: false });
+                    }
+                    else {
+                        pending.delete(name);
+                    }
+                }
+                catch (error) {
+                    const state = pending.get(name);
+                    if (error instanceof KernelError && error.code === 'service/app-state-sync-failed' && !state.snapshotRetrySpent) {
+                        // One snapshot retry: a gap or a MAC
+                        // failure against incremental state is
+                        // exactly what a fresh snapshot repairs.
+                        pending.set(name, { snapshotRetrySpent: true });
+                    }
+                    else {
+                        pending.delete(name);
+                        failed.push(name);
+                    }
+                }
+            }
+        }
+        // Rounds exhausted with collections still owed: they did
+        // not finish syncing.
+        for (const name of pending.keys()) {
+            failed.push(name);
+        }
+        return { collections: wanted.map((name) => results.get(name)), failed };
+    }
+    /**
+     * HB-1035 addendum 14: apply one fetched collection entry —
+     * its snapshot child, its patches child, or neither (an
+     * up-to-date collection answers empty). Adoption goes
+     * through resyncCollection so the budget and shape gates
+     * bind the receive path exactly like a host resync.
+     *
+     * HB-1035 addendum 16: the entry applies atomically. The
+     * snapshot and the patches fold into a working state and
+     * adopt into live state only after both folds pass every
+     * MAC check; adopting the snapshot first (the previous
+     * order) meant a patch MAC failure discarded the
+     * snapshot's actions from the result while the adopted
+     * version stayed live and was persisted by the resync
+     * path, so the next fetch resumed past the snapshot and
+     * its actions were lost permanently. On any failure the
+     * live state and version remain exactly as before the
+     * fetch, and the snapshot retry re-asks from that version.
+     */
+    applyFetchedCollection(collection, entry) {
+        if (childOf(entry, 'error') !== undefined) {
+            throw syncFailed(collection, 'the server answered the collection with an error');
+        }
+        const snapshotNode = childOf(entry, 'snapshot');
+        const patchesNode = childOf(entry, 'patches');
+        let snapshotApplied = false;
+        let patchesApplied = 0;
+        const actions = [];
+        // The staged fold result; live state adopts it only
+        // once every child of the entry has verified.
+        let working;
+        if (snapshotNode !== undefined) {
+            const snapshotBytes = snapshotNode.content;
+            if (!(snapshotBytes instanceof Uint8Array)) {
+                throw syncFailed(collection, 'the snapshot payload is not bytes');
+            }
+            const folded = this.foldSnapshot(collection, snapshotBytes);
+            working = folded.state;
+            snapshotApplied = true;
+            actions.push(...folded.actions);
+        }
+        if (patchesNode !== undefined) {
+            const patchNodes = childrenNamed(patchesNode, 'patch', MAX_PATCHES_PER_FETCH + 1);
+            if (patchNodes.length > MAX_PATCHES_PER_FETCH) {
+                throw syncFailed(collection, 'the fetch carries more patches than the cap allows');
+            }
+            const patchBytes = [];
+            for (const patchNode of patchNodes) {
+                if (!(patchNode.content instanceof Uint8Array)) {
+                    throw syncFailed(collection, 'a patch payload is not bytes');
+                }
+                patchBytes.push(patchNode.content);
+            }
+            // The patches fold onto the staged snapshot when
+            // the entry carried one, else onto live state —
+            // either way onto copies, so a verification
+            // failure leaves both untouched.
+            const folded = this.foldPatches(collection, patchBytes, working ?? this.stateFor(collection));
+            working = folded.state;
+            patchesApplied = folded.applied;
+            actions.push(...folded.actions);
+        }
+        if (working !== undefined) {
+            this.resyncCollection(collection, working);
+        }
+        return { version: this.stateFor(collection).version, snapshotApplied, patchesApplied, actions };
+    }
+    /**
+     * HB-1035 addendum 14: fold a SyncdSnapshot from a fresh
+     * state — every record's value MAC verifies under the key
+     * it names, the fold follows the send path's LT rules
+     * (a repeated index subtracts its previous value first),
+     * and the snapshot MAC verifies over the folded hash
+     * before the state is returned for adoption.
+     */
+    foldSnapshot(collection, snapshotBytes) {
+        const fields = readSyncFields(snapshotBytes, collection, 'sync snapshot');
+        const version = versionOfMessage(fieldBytesOne(fields, 1), collection, 'sync snapshot');
+        const recordBytes = fieldsBytes(fields, 2);
+        if (recordBytes.length > MAX_INDEX_VALUE_ENTRIES) {
+            throw syncFailed(collection, 'the snapshot carries more records than the entry ceiling');
+        }
+        const mac = fieldBytesOne(fields, 3);
+        if (mac === undefined || mac.length !== VALUE_MAC_BYTES) {
+            throw syncFailed(collection, 'the snapshot carries no usable snapshot MAC');
+        }
+        const snapshotKeyId = keyIdOfMessage(fieldBytesOne(fields, 4), collection, 'sync snapshot');
+        let hash = new Uint8Array(HASH_WIDTH);
+        const indexValueMap = new Map();
+        const actions = [];
+        for (const bytes of recordBytes) {
+            const record = parseSyncdRecord(bytes, collection);
+            const keys = this.resolveKeys(record.keyId, collection);
+            if (!macEquals(this.generateMac('SET', record.encValue, keys), record.valueMac)) {
+                throw syncFailed(collection, 'a snapshot record failed value MAC verification');
+            }
+            const plaintext = aesDecryptPrefixed(record.encValue, keys.valueEncryptionKey, collection);
+            actions.push(parseSyncActionData(plaintext, collection, 'SET'));
+            const indexKey = Buffer.from(record.indexMac).toString('base64');
+            const previous = indexValueMap.get(indexKey);
+            if (previous) {
+                hash = mixHash(hash, expandMac(previous), -1);
+            }
+            hash = mixHash(hash, expandMac(record.valueMac), 1);
+            indexValueMap.set(indexKey, new Uint8Array(record.valueMac));
+        }
+        const snapshotKeys = this.resolveKeys(snapshotKeyId, collection);
+        const expectedMac = hmacSha256(snapshotKeys.snapshotMacKey, concatBytes([hash, versionBytes(version), new TextEncoder().encode(collection)]));
+        if (!macEquals(expectedMac, mac)) {
+            throw syncFailed(collection, 'the snapshot MAC did not verify over the folded state');
+        }
+        return { state: { version, hash, indexValueMap }, actions };
+    }
+    /**
+     * HB-1035 addendum 14: fold SyncdPatch payloads onto
+     * `base`, in order. A patch at or below the base version
+     * is already reflected (an own patch echo) and skips; a
+     * patch past the next version is a gap the snapshot
+     * retry repairs. Every mutation's value MAC verifies
+     * under its operation byte, and each patch's
+     * snapshot/patch MACs verify over the folded state
+     * before the fold is returned.
+     *
+     * HB-1035 addendum 16: the base arrives from the caller
+     * instead of being read from live state — an entry
+     * carrying a snapshot folds its patches onto the staged
+     * snapshot state, and nothing adopts until the whole
+     * entry verifies. The fold works on copies of the base
+     * hash and index map, so the base is never mutated.
+     */
+    foldPatches(collection, patchBytesList, base) {
+        let version = base.version;
+        let hash = new Uint8Array(base.hash);
+        const indexValueMap = new Map();
+        for (const [key, value] of base.indexValueMap) {
+            indexValueMap.set(key, new Uint8Array(value));
+        }
+        const actions = [];
+        let applied = 0;
+        for (const patchBytes of patchBytesList) {
+            const fields = readSyncFields(patchBytes, collection, 'sync patch');
+            const patchVersion = versionOfMessage(fieldBytesOne(fields, 1), collection, 'sync patch');
+            if (patchVersion <= version) {
+                continue;
+            }
+            if (patchVersion > version + 1) {
+                throw syncFailed(collection, `patch version ${patchVersion} leaves a gap after version ${version}`);
+            }
+            const mutationBytes = fieldsBytes(fields, 2);
+            if (mutationBytes.length > MAX_MUTATIONS_PER_PATCH) {
+                throw syncFailed(collection, 'a patch carries more mutations than the cap allows');
+            }
+            const snapshotMac = fieldBytesOne(fields, 4);
+            const patchMac = fieldBytesOne(fields, 5);
+            if (snapshotMac === undefined || snapshotMac.length !== VALUE_MAC_BYTES || patchMac === undefined || patchMac.length !== VALUE_MAC_BYTES) {
+                throw syncFailed(collection, 'a patch carries no usable snapshot/patch MAC');
+            }
+            const patchKeyId = keyIdOfMessage(fieldBytesOne(fields, 6), collection, 'sync patch');
+            const valueMacs = [];
+            for (const bytes of mutationBytes) {
+                const mutationFields = readSyncFields(bytes, collection, 'sync mutation');
+                const operationValue = fieldVarintNum(mutationFields, 1);
+                if (operationValue !== OPERATION_VALUE.SET && operationValue !== OPERATION_VALUE.REMOVE) {
+                    throw syncFailed(collection, 'a mutation carries an unrecorded operation');
+                }
+                const operation = operationValue === OPERATION_VALUE.SET ? 'SET' : 'REMOVE';
+                const recordBytes = fieldBytesOne(mutationFields, 2);
+                if (recordBytes === undefined) {
+                    throw syncFailed(collection, 'a mutation carries no record');
+                }
+                const record = parseSyncdRecord(recordBytes, collection);
+                const keys = this.resolveKeys(record.keyId, collection);
+                if (!macEquals(this.generateMac(operation, record.encValue, keys), record.valueMac)) {
+                    throw syncFailed(collection, 'a mutation failed value MAC verification');
+                }
+                const plaintext = aesDecryptPrefixed(record.encValue, keys.valueEncryptionKey, collection);
+                actions.push(parseSyncActionData(plaintext, collection, operation));
+                valueMacs.push(record.valueMac);
+                const indexKey = Buffer.from(record.indexMac).toString('base64');
+                const previous = indexValueMap.get(indexKey);
+                if (previous) {
+                    hash = mixHash(hash, expandMac(previous), -1);
+                }
+                if (operation === 'SET') {
+                    if (!indexValueMap.has(indexKey) && indexValueMap.size >= MAX_INDEX_VALUE_ENTRIES) {
+                        throw syncFailed(collection, 'the collection index map is at the entry ceiling');
+                    }
+                    hash = mixHash(hash, expandMac(record.valueMac), 1);
+                    indexValueMap.set(indexKey, new Uint8Array(record.valueMac));
+                }
+                else {
+                    indexValueMap.delete(indexKey);
+                }
+            }
+            const patchKeys = this.resolveKeys(patchKeyId, collection);
+            const expectedSnapshotMac = hmacSha256(patchKeys.snapshotMacKey, concatBytes([hash, versionBytes(patchVersion), new TextEncoder().encode(collection)]));
+            if (!macEquals(expectedSnapshotMac, snapshotMac)) {
+                throw syncFailed(collection, 'a patch snapshot MAC did not verify over the folded state');
+            }
+            const expectedPatchMac = hmacSha256(patchKeys.patchMacKey, concatBytes([expectedSnapshotMac, ...valueMacs, versionBytes(patchVersion), new TextEncoder().encode(collection)]));
+            if (!macEquals(expectedPatchMac, patchMac)) {
+                throw syncFailed(collection, 'a patch MAC did not verify');
+            }
+            version = patchVersion;
+            applied += 1;
+        }
+        return { state: { version, hash, indexValueMap }, actions, applied };
     }
     /**
      * HB-1004 add. 44: read every spec field exactly once into a
@@ -686,7 +1262,8 @@ export class AppStatePatcher {
                 ]
             },
             nextState: { version, hash, indexValueMap },
-            base
+            base,
+            fold: { indexKey, valueMac, operation: spec.operation }
         };
     }
     /**
@@ -724,7 +1301,7 @@ export class AppStatePatcher {
                     collection: spec.collection
                 });
             }
-            return this.applyPatchOnce(spec);
+            return this.applyPatchOnce(spec, generation);
         });
         this.applyQueue.set(spec.collection, run);
         const settleDepth = () => {
@@ -749,9 +1326,19 @@ export class AppStatePatcher {
         void run.then(settleDepth, settleDepth);
         return run;
     }
-    async applyPatchOnce(spec) {
-        const { node, nextState, base } = this.computePatch(spec);
+    async applyPatchOnce(spec, generation) {
+        const { node, nextState, base, fold } = this.computePatch(spec);
         const result = await adoptThenable(this.port.query(node));
+        // HB-631 addendum 3: a dispose landing during the
+        // query cleared every state and bumped the
+        // generation — the accepted patch must not
+        // resurrect state in the disposed patcher, and
+        // resolving would claim a fold that never landed.
+        if (generation !== this.generation) {
+            throw new KernelError('service/disposed', 'the app-state patcher was disposed during a patch send', {
+                collection: spec.collection
+            });
+        }
         if (!result || result.tag !== 'iq') {
             throw new KernelError('service/invalid-response', 'app-state patch received no usable iq response', { collection: spec.collection });
         }
@@ -775,20 +1362,67 @@ export class AppStatePatcher {
         //
         // The commit is also conditional on the base still being the
         // collection's live state (HB-631): resyncCollection replaces
-        // the state object outright and dispose() drops it, both
-        // bypassing this collection's apply queue, so either can land
-        // while this patch is in flight. If the live entry is no longer
-        // the exact object the patch was computed from, the commit is
-        // dropped — the patch WAS accepted by the server, but folding
-        // its stale nextState over the resynced snapshot (or
-        // resurrecting state after dispose) would desync the
-        // collection again; the next patch recomputes from the
-        // resynced state, which is the correct base.
-        if (this.states.get(spec.collection) === base) {
+        // the state object outright, bypassing this collection's
+        // apply queue, so it can land while this patch is in flight.
+        // Folding the stale nextState over the resynced snapshot
+        // would desync the collection again — but dropping the
+        // commit silently (HB-631 addendum 3) left the local
+        // version behind a patch the server accepted, resolved
+        // success to the caller, and sent the next patch out on
+        // the version the server no longer holds. The accepted
+        // mutation is therefore re-folded onto the live state
+        // when the live version is still the base version (the
+        // snapshot predates the acceptance, so the server's fold
+        // of this mutation onto that state is exactly the
+        // re-fold); a live version past the accepted one whose
+        // index entry already carries this patch's value MAC is
+        // the same fold arrived by fetch, and the commit is
+        // already landed. Anything else is a divergence the
+        // caller must hear about, never a silent success.
+        const live = this.states.get(spec.collection);
+        if (live === base) {
             base.version = nextState.version;
             base.hash = nextState.hash;
             base.indexValueMap = nextState.indexValueMap;
+            return;
         }
+        if (live !== undefined && live.version === base.version) {
+            let hash = new Uint8Array(live.hash);
+            const indexValueMap = new Map(live.indexValueMap);
+            const previous = indexValueMap.get(fold.indexKey);
+            if (previous) {
+                hash = mixHash(hash, expandMac(previous), -1);
+            }
+            if (fold.operation === 'SET') {
+                if (!indexValueMap.has(fold.indexKey) && indexValueMap.size >= MAX_INDEX_VALUE_ENTRIES) {
+                    throw new KernelError('service/app-state-diverged', `the server accepted the patch for collection ${spec.collection} but the resynced local state cannot fold it (index map at the entry ceiling); resync the collection before patching again`, { collection: spec.collection, baseVersion: base.version, liveVersion: live.version, acceptedVersion: nextState.version });
+                }
+                hash = mixHash(hash, expandMac(fold.valueMac), 1);
+                indexValueMap.set(fold.indexKey, fold.valueMac);
+            }
+            else {
+                indexValueMap.delete(fold.indexKey);
+            }
+            live.version = nextState.version;
+            live.hash = hash;
+            live.indexValueMap = indexValueMap;
+            return;
+        }
+        const landedValueMac = live?.indexValueMap.get(fold.indexKey);
+        if (live !== undefined &&
+            live.version >= nextState.version &&
+            fold.operation === 'SET' &&
+            landedValueMac !== undefined &&
+            landedValueMac.length === fold.valueMac.length &&
+            timingSafeEqual(landedValueMac, fold.valueMac)) {
+            return;
+        }
+        throw new KernelError('service/app-state-diverged', `the server accepted the patch for collection ${spec.collection} but the local state diverged during the send (base version ${base.version}, live version ${live?.version ?? 'none'}); resync the collection before patching again`, {
+            collection: spec.collection,
+            baseVersion: base.version,
+            ...(live !== undefined ? { liveVersion: live.version } : {}),
+            acceptedVersion: nextState.version
+        });
     }
     generateMac(operation, data, keys) {
         const keyData = concatBytes([new Uint8Array([OPERATION_MAC_BYTE[operation]]), keys.keyId]);

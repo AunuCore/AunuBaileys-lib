@@ -4,6 +4,7 @@ export interface KeyPairBytes {
 }
 export declare const generateX25519KeyPair: () => KeyPairBytes;
 export declare const generateEd25519KeyPair: () => KeyPairBytes;
+export declare const deriveX25519PublicKey: (privateKey: Uint8Array) => Buffer;
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 export declare const x25519SharedSecret: (own: KeyPairBytes, peerPublic: Uint8Array) => Buffer;
 export declare const ed25519Sign: (pair: KeyPairBytes, data: Uint8Array) => Buffer;

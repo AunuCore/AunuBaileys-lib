@@ -14,7 +14,7 @@ import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 const KEY = new Uint8Array(32).fill(7)
 const GIB = 1024 * 1024 * 1024
 const withLength = (fileLength) =>
-	inspectMediaDownload({ imageMessage: { mediaKey: KEY, directPath: '/v/a', fileLength } })
+	inspectMediaDownload({ imageMessage: { mediaKey: KEY, directPath: '/v/a', fileLength, fileSha256: new Uint8Array(32).fill(5) } })
 
 test('item 29: a fileLength past the 1 GiB download ceiling is omitted', () => {
 	const astronomical = withLength(9e15)

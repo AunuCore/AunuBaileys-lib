@@ -1,5 +1,5 @@
 export { buildStreamIntro, FrameReassembler, MAX_FRAME_SIZE, NoiseInitiator, NoiseResponder, PINNED_CERT_ROOT, STREAM_HEADER, TransportCipher, frameMessage, verifyCertChain } from './noise.js';
-export { MemoryCredsStore, normalizeCredentials, normalizeKeyMaterial, sameCredentialsSnapshot, snapshotCredentials } from './creds.js';
+export { MAX_APP_STATE_COLLECTIONS, MAX_APP_STATE_SYNC_KEYS, MemoryCredsStore, normalizeCredentials, normalizeKeyMaterial, sameCredentialsSnapshot, snapshotCredentials } from './creds.js';
 export { MAX_CODE_CHALLENGE_REISSUES, MAX_QR_CHALLENGE_REISSUES, PAIRING_EVENTS, PAIRING_STATES, PAIRING_TRANSITIONS, PairingMachine } from './pairing.js';
 export { aesGcmDecrypt, aesGcmEncrypt, counterIv, ed25519Sign, ed25519Verify, generateEd25519KeyPair, generateX25519KeyPair, hkdfSha256, sha256, x25519SharedSecret, xeddsaSign, xeddsaVerify } from './crypto.js';
 export { decodeCertChain, decodeCertificateDetails, decodeClientPayload, decodeHandshakeMessage, encodeCertChain, encodeCertificateDetails, encodeClientFinish, encodeClientHello, encodeClientPayload, encodeServerHello, MAX_PROTO_FIELDS, ProtoWriter, readProtoFields } from './proto.js';

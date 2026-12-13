@@ -40,10 +40,15 @@ export {
 	type ParticipantOutcome
 } from './groups.js'
 export {
+	APP_STATE_COLLECTIONS,
 	AppStatePatcher,
 	SYNC_ACTION_FIELD,
 	boolAction,
+	deriveAppStateKeyMaterial,
+	type AppliedAppStateAction,
 	type AppStateCollectionState,
+	type AppStateFetchCollectionResult,
+	type AppStateFetchResult,
 	type AppStateKeyMaterial,
 	type AppStateKeysProvider,
 	type AppStatePatchSpec,
@@ -185,6 +190,8 @@ export {
 	type ForwardInput,
 	type ForwardedNewsletterInfo,
 	type GroupInviteInput,
+	type AppStateSyncKeyInput,
+	type AppStateSyncKeyShareInput,
 	type HistorySyncNotificationInput,
 	type ImageInput,
 	type InteractiveButtonInput,

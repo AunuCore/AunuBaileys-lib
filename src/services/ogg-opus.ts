@@ -810,6 +810,15 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 		return input
 	}
 
+	// HB-801 addendum 7: a TOC-only code-0 packet carries a
+	// zero-byte frame — regrouping it minted a code-3 packet
+	// whose empty frame no decoder can open, while the parse
+	// still reported a complete stream. Like the over-length
+	// frame above, such a stream keeps the untouched promise.
+	if (frames.some((frame) => frame.data.length === 0)) {
+		return input
+	}
+
 	const pages: Uint8Array[] = []
 	let sequence = 0
 	const headPages = buildOggPage(0x02, 0, serial, sequence, packets[0] as Uint8Array)

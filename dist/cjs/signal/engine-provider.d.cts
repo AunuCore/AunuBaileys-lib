@@ -90,6 +90,18 @@ export declare class EngineSignalProvider implements SignalProvider {
     /** State keys whose retired list has been hydrated from the store's durable slot. */
     private readonly retiredHydrated;
     /**
+     * HB-627 addendum 9: prune tombstones per session address —
+     * what the record prune evicted unused, mirrored so the
+     * decrypt pre-check classifies a pruned message as
+     * corrupt-skipped-key instead of replayed/decrypt-failed.
+     * Persisted through the store's optional tombstone slot and
+     * hydrated on first use per address (the HB-695 pattern);
+     * bounded per address and overall (invariant A).
+     */
+    private readonly sessionPruneTombstones;
+    /** Addresses whose tombstones have been hydrated from the store's durable slot. */
+    private readonly tombstonesHydrated;
+    /**
      * Recorded holders of our own group sender-key chains
      * (HB-1044 addendum 1), cached per group and persisted
      * through the store's optional holders slot whenever the
@@ -653,6 +665,27 @@ export declare class EngineSignalProvider implements SignalProvider {
     private retiredSenderKeyIdsFor;
     /** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
     private noteRetiredSenderKeyId;
+    /** Merge one tombstone into an address map: counters only advance, whole-chain only widens. */
+    private mergePruneTombstone;
+    /** The tombstone map for an address, creating it inside the overall address budget. */
+    private tombstoneMapFor;
+    /**
+     * HB-627 addendum 9: record what a record prune evicted. The
+     * in-memory merge is synchronous (the next decrypt's
+     * pre-check consults it); persistence through the store's
+     * optional slot is best-effort behind it — a failing slot
+     * surfaces on the host seam, never into the session save
+     * that reported the evictions.
+     */
+    private noteSessionPruneEvictions;
+    private persistSessionPruneTombstones;
+    /**
+     * HB-627 addendum 9: the tombstones for an address, hydrated
+     * from the store's durable slot on first use (the HB-695
+     * pattern). A failed load leaves the address un-hydrated so
+     * the next call retries; the in-memory map answers meanwhile.
+     */
+    private sessionPruneTombstonesFor;
     /** One sender-key chain step: message key for the current position, then advance. */
     private stepChain;
     private messageKeysFor;

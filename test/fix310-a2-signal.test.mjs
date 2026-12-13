@@ -316,9 +316,16 @@ test('HB-751 add. 2: encryptForGroup at iteration MAX refuses instead of persist
 	assert.equal(await codeOf(() => a.encryptForGroup(GROUP, enc.encode('x'))), 'signal/corrupt-sender-key-state')
 	const after = await store.loadSenderKeyState(`own:${GROUP}`)
 	assert.equal(after.iteration, MAX_KEY_ID, 'the brick value MAX + 1 was never persisted')
-	// The chain is parked, not bricked: the distribution path still loads it.
+	// The chain is parked, not bricked: createGroupSession
+	// rotates it to a fresh chain instead of re-issuing a
+	// distribution every receiver arm refuses (HB-751
+	// addendum 5; supersedes the same-keyId expectation this
+	// test originally pinned).
 	const session = await a.createGroupSession(GROUP)
-	assert.equal(session.keyId, state.keyId)
+	assert.notEqual(session.keyId, state.keyId)
+	const rotated = await store.loadSenderKeyState(`own:${GROUP}`)
+	assert.equal(rotated.iteration, 0)
+	assert.equal(rotated.keyId, session.keyId)
 })
 
 test('HB-751 add. 2 control: a chain below the ceiling encrypts and decrypts normally', async () => {

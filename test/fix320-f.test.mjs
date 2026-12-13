@@ -24,6 +24,7 @@
 // - HB-1007 add. 7: postStatus metadata identity unbound.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -39,6 +40,16 @@ import { MessagesService } from '../dist/esm/services/messages.js'
 import { NewsletterService, parseNewsletterMetadata, parseNewsletterPendingInvites } from '../dist/esm/services/newsletter.js'
 import { ChannelStatusService } from '../dist/esm/services/newsletter-status.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
+
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
 
 const GROUP = '120363000@g.us'
 const PEER = '628222@s.whatsapp.net'
@@ -239,10 +250,13 @@ test('HB-614 add. 15: retry receipts from non-user domains inject no bundle', as
 test('HB-723 add. 1: receipt/mediaretry updates bind chat, participant and type', async () => {
 	const h = makeService()
 	try {
-		h.inject({ tag: 'receipt', attrs: { from: CHANNEL, participant: GROUP, id: 'D1', type: 'bogus-type' }, content: [] })
+		// No stated type: delivery is the absent-type form.
+		// (A stated unrecorded type earns no emit at all —
+		// HB-723 add. 8, pinned by D5 below.)
+		h.inject({ tag: 'receipt', attrs: { from: CHANNEL, participant: GROUP, id: 'D1' }, content: [] })
 		h.inject({
 			tag: 'receipt',
-			attrs: { from: GROUP, id: 'D2', type: 'bogus-type' },
+			attrs: { from: GROUP, id: 'D2' },
 			content: [
 				{
 					tag: 'participants',
@@ -256,15 +270,19 @@ test('HB-723 add. 1: receipt/mediaretry updates bind chat, participant and type'
 		})
 		h.inject({ tag: 'receipt', attrs: { from: '999@evil.example', participant: GROUP, id: 'D3', type: 'mediaretry' }, content: [] })
 		h.inject({ tag: 'receipt', attrs: { from: GROUP, participant: GROUP, id: 'D4', type: 'read' }, content: [] })
+		// D5: a stated unrecorded type earns no emit (add. 8).
+		h.inject({ tag: 'receipt', attrs: { from: GROUP, id: 'D5', type: 'bogus-type' }, content: [] })
 		await settle()
-		// D1: channel chat is known, but participant/type are unbound -> omitted.
+		// D1: channel chat is known, but the ghost participant is unbound -> omitted.
 		assert.deepEqual(h.events.receipts[0].receipts, [{ chatId: CHANNEL, messageId: 'D1' }])
-		// D2: ghost entry key skipped, valid entry kept, bogus type omitted.
+		// D2: ghost entry key skipped, valid entry kept.
 		assert.deepEqual(h.events.receipts[1].receipts, [{ chatId: GROUP, messageId: 'M2', participant: PEER }])
 		// D3: ghost mediaretry chat draws no update.
 		assert.equal(h.events.media.length, 0)
 		// D4 control: read type kept, ghost participant omitted.
 		assert.deepEqual(h.events.receipts[2].receipts, [{ chatId: GROUP, messageId: 'D4', type: 'read' }])
+		// D5: no fourth receipt event.
+		assert.equal(h.events.receipts.length, 3)
 	} finally {
 		h.svc.dispose()
 	}
@@ -517,13 +535,13 @@ test('HB-1035 add. 3: core ack binds chat, participant, recipient and type', asy
 // ---- HB-1032 addendum 1 -----------------------------------------------------
 
 test('HB-1032 add. 1: primary_hello from a peer spends no companion-finish attempt', async () => {
-	const KEY32 = Buffer.alloc(32, 7).toString('base64')
-	const NOISE32 = Buffer.alloc(32, 9).toString('base64')
+	const identityPair = genuineB64Pair()
+	const noisePair = genuineB64Pair()
 	const REF = Buffer.from('ref-test-01', 'utf8')
 	const store = new MemoryCredsStore()
 	let current = normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: NOISE32, private: NOISE32 },
+		identityKey: identityPair,
+		noiseKey: noisePair,
 		registrationId: 42
 	})
 	const sent = []
@@ -569,11 +587,11 @@ test('HB-1032 add. 1: primary_hello from a peer spends no companion-finish attem
 // ---- HB-1018 addendum 32 ----------------------------------------------------
 
 test('HB-1018 add. 32: ghost me.id is refused at normalize, snapshot and payload', () => {
-	const KEY32 = Buffer.alloc(32, 7).toString('base64')
-	const NOISE32 = Buffer.alloc(32, 9).toString('base64')
+	const identityPair = genuineB64Pair()
+	const noisePair = genuineB64Pair()
 	const raw = (id) => ({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: NOISE32, private: NOISE32 },
+		identityKey: identityPair,
+		noiseKey: noisePair,
 		registrationId: 42,
 		me: { id }
 	})

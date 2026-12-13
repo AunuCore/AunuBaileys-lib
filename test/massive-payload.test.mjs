@@ -80,10 +80,11 @@ test('payload: a single userAgent option composes over the wire defaults (HB-715
 		device: 'RigPhone',
 		osBuildNumber: '0.1',
 		releaseChannel: 0,
-		localeLanguageIso6391: 'en',
-		localeCountryIso31661Alpha2: 'ID'
+		localeLanguageIso6391: 'en'
+		// HB-1035 addendum 14: no locale country unless stated.
 	})
-	assert.deepEqual(payload.webInfo, { webSubPlatform: 0 })
+	// HB-1035 addendum 14: full-sync default declares WIN_HYBRID (3).
+	assert.deepEqual(payload.webInfo, { webSubPlatform: 3 })
 	const roundTripped = decodeClientPayload(encodeClientPayload(payload))
 	assert.deepEqual(roundTripped, payload)
 })

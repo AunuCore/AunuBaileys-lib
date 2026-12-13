@@ -122,7 +122,7 @@ test('HB-849 add. 3: empty/whitespace/server group ids are refused before any qu
 	// Control: a bare id still normalizes and the leave child carries it.
 	await groups.leaveGroup('111')
 	assert.equal(port.queries.length, 1)
-	assert.equal(port.queries[0].attrs.to, '@g.us')
+	assert.equal(port.queries[0].attrs.to, 'g.us')
 	assert.equal(port.queries[0].content[0].content[0].attrs.id, '111@g.us')
 })
 

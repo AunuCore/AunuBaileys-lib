@@ -113,8 +113,18 @@ export declare class GroupsService implements DomainService {
      * write can tell it is stale and must not overwrite the fresher
      * entry (see fetchAllParticipating). The map is bounded by the
      * cache itself — evicting an entry drops its sequence too.
+     * HB-795 addendum 45: sequence values come from one global
+     * counter, never a per-key +1 — a per-key sequence reset to 1
+     * after eviction and aliased a bulk snapshot taken at 1, so
+     * the guard waved a pre-fetch record over the refetched
+     * entry. The epoch moves whenever a tombstone is pruned:
+     * pruning returns a key to "no sequence", which would alias
+     * a snapshot that also read none, so the bulk guard compares
+     * epoch + sequence.
      */
     private readonly metadataCacheSeq;
+    private metadataSeqCounter;
+    private metadataCacheEpoch;
     /** HB-631 add. 1: set by dispose(), cleared by start() — cache writes are refused while disposed, so an in-flight create resolving after dispose() cannot resurrect a cache entry the dispose cleared. */
     private disposedFlag;
     /** HB-912: unsubscribe handle for the groups.update merge listener. */
@@ -122,7 +132,27 @@ export declare class GroupsService implements DomainService {
     /** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
     private unsubscribeGroupParticipantsUpdate;
     private readonly metadataCacheSize;
+    /**
+     * HB-1004 addendum 204: the bus emit slot, snapshotted
+     * and bound at construction. Every emit site read
+     * `this.bus?.emit` live, so an emit getter turning
+     * hostile after construction threw raw AFTER the write
+     * had landed — a created group was already cached when
+     * its upsert emit threw, inviting a retry that creates
+     * a second group.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: GroupsServiceOptions);
+    /**
+     * HB-1004 addendum 204: forward one event through the
+     * bound snapshot, isolated — a host emit that throws
+     * synchronously (or returns a rejecting thenable)
+     * loses this event only; it must never fail a call
+     * whose write already landed, nor replace the
+     * original error on a failure path (the settingUpdate
+     * finally emit included).
+     */
+    private emitEvent;
     /**
      * HB-912 / HB-912 add. 1: the cache-coherence subscriptions —
      * inbound group notifications change the group's state on the

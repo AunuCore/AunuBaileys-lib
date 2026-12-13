@@ -7,7 +7,7 @@
 // unbounded, and a Proxy iterator bypassed the skipped/retired caps.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -379,18 +379,29 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 	assert.ok(mongoCounter.reads <= 50_001, `doc reads ${mongoCounter.reads}`)
 
 	const clearCounter = { reads: 0 }
-	let deletes = 0
+	const deletedKeys = []
 	const clearBackend = {
 		...backend,
-		delete: async () => {
-			deletes += 1
+		delete: async (key) => {
+			deletedKeys.push(key)
 		},
 		list: async () => countedList('default:session:6281@s.whatsapp.net.0', clearCounter)
 	}
 	const clearing = makeAuthStateFromStore(clearBackend)
 	await assert.rejects(() => clearing.clearAll(), hasCode('auth-state/corrupt-record'))
 	assert.ok(clearCounter.reads <= 50_001, `clear reads ${clearCounter.reads}`)
-	assert.equal(deletes, 1)
+	// HB-1014 addendum 6: clearAll deletes the five bare slots
+	// before the enumeration sweep, so the capped sweep strands
+	// only collection records — the one deduped session key is
+	// still deleted exactly once, and nothing else is.
+	assert.deepEqual([...deletedKeys].sort(), [
+		'default:creds',
+		'default:identity',
+		'default:pairing-window',
+		'default:pre-key-high-water',
+		'default:registration-id',
+		'default:session:6281@s.whatsapp.net.0'
+	])
 
 	const small = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	// HB-625 addendum 19: saveSession refuses deep shapes the
@@ -472,16 +483,34 @@ test('HB-1004 add. 76: Proxy iterator cannot bypass the skipped/retired caps or 
 // ---- HB-982 addendum 27 ------------------------------------------------------
 
 test('HB-982 add. 27: creds me.id/me.name/pairingCode length caps bind normalize and snapshot', async () => {
-	// HB-795 addendum 24: the identity and noise publics must
-	// differ — identical fills are refused as a collapsed pair.
+	// HB-795 add. 43 (3.0.22): normalization proves pair
+	// consistency, so the fixture pairs are genuine X25519
+	// pairs — and distinct per role (HB-795 addendum 24).
+	const genuine = new Map()
+	const genuinePair = (fill) => {
+		if (!genuine.has(fill)) {
+			const { publicKey, privateKey } = generateKeyPairSync('x25519')
+			genuine.set(fill, {
+				publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+				privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+			})
+		}
+
+		const pair = genuine.get(fill)
+		return { publicKey: new Uint8Array(pair.publicKey), privateKey: new Uint8Array(pair.privateKey) }
+	}
+	const genuineRawPair = (fill) => {
+		const pair = genuinePair(fill)
+		return { public: pair.publicKey, private: pair.privateKey }
+	}
 	const rawBase = () => ({
-		identityKey: { public: new Uint8Array(32).fill(7), private: new Uint8Array(32).fill(7) },
-		noiseKey: { public: new Uint8Array(32).fill(9), private: new Uint8Array(32).fill(9) },
+		identityKey: genuineRawPair(7),
+		noiseKey: genuineRawPair(9),
 		registrationId: 1234
 	})
 	const credsBase = () => ({
-		identityKey: { publicKey: new Uint8Array(32).fill(7), privateKey: new Uint8Array(32).fill(7) },
-		noiseKey: { publicKey: new Uint8Array(32).fill(9), privateKey: new Uint8Array(32).fill(9) },
+		identityKey: genuinePair(7),
+		noiseKey: genuinePair(9),
 		registrationId: 1234
 	})
 	const over = [

@@ -29,13 +29,19 @@ const codeOf = (error) => (error && typeof error === 'object' && typeof error.co
 const hasCode = (code) => (error) => codeOf(error) === code
 const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const mkCreds = (meId) =>
-	normalizeCredentials({
-		identityKey: { public: generateX25519KeyPair().publicKey, private: generateX25519KeyPair().privateKey },
-		noiseKey: { public: generateX25519KeyPair().publicKey, private: generateX25519KeyPair().privateKey },
+// HB-795 add. 43 (3.0.22): one generated pair per role — two
+// generateX25519KeyPair() calls per pair would mix halves from
+// different pairs and fail pair consistency.
+const mkCreds = (meId) => {
+	const identity = generateX25519KeyPair()
+	const noise = generateX25519KeyPair()
+	return normalizeCredentials({
+		identityKey: { public: identity.publicKey, private: identity.privateKey },
+		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 1234,
 		me: { id: meId }
 	})
+}
 
 // ---- HB-609 addendum 57: pair-device selection ref parity ----------------
 

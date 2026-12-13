@@ -332,7 +332,9 @@ test('HB-530 facet 2: a fetch rejecting after losing the timeout race leaves no 
 // ---- D-1475-B: inspectMediaDownload ----------------------------------------------
 
 const KEY = new Uint8Array(32).fill(3)
-const readyImage = { mediaKey: KEY, directPath: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc', mimetype: 'image/jpeg' }
+// HB-982 add. 107: complete media carries its 32-byte digest.
+const SHA = new Uint8Array(32).fill(5)
+const readyImage = { mediaKey: KEY, directPath: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc', mimetype: 'image/jpeg', fileSha256: SHA }
 
 test('D-1475-B: a bare media message with key and path is ready', () => {
 	const result = inspectMediaDownload({ imageMessage: readyImage })
@@ -353,7 +355,7 @@ test('D-1475-B: wrappers unwrap to the inner media (view-once, ephemeral, docume
 	assert.deepEqual(viewOnce.wrappers, ['viewOnceMessageV2'])
 
 	const nested = inspectMediaDownload({
-		ephemeralMessage: { message: { documentWithCaptionMessage: { message: { documentMessage: { mediaKey: KEY, directPath: '/mms/document/x', mimetype: 'application/pdf' } } } } }
+		ephemeralMessage: { message: { documentWithCaptionMessage: { message: { documentMessage: { mediaKey: KEY, directPath: '/mms/document/x', mimetype: 'application/pdf', fileSha256: SHA } } } } }
 	})
 	assert.equal(nested.status, 'ready')
 	assert.equal(nested.mediaType, 'document')
@@ -362,7 +364,7 @@ test('D-1475-B: wrappers unwrap to the inner media (view-once, ephemeral, docume
 
 test('D-1475-B: deviceSent, edited and associated-child wrappers unwrap too', () => {
 	const result = inspectMediaDownload({
-		deviceSentMessage: { message: { associatedChildMessage: { message: { editedMessage: { message: { videoMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/mms/video/y' } } } } } } }
+		deviceSentMessage: { message: { associatedChildMessage: { message: { editedMessage: { message: { videoMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/mms/video/y', fileSha256: SHA } } } } } } }
 	})
 	assert.equal(result.status, 'ready')
 	assert.equal(result.mediaType, 'video')
@@ -421,7 +423,7 @@ test('D-1475-B: wrapper cycles and excessive nesting are unavailable, never a ha
 })
 
 test('D-1475-B: the internal parsed-message shape is classified too, junk input never throws', () => {
-	const parsed = inspectMediaDownload({ content: { image: { mediaKey: KEY, directPath: '/mms/image/abc' } } })
+	const parsed = inspectMediaDownload({ content: { image: { mediaKey: KEY, directPath: '/mms/image/abc', fileSha256: SHA } } })
 	assert.equal(parsed.status, 'ready')
 	assert.equal(parsed.mediaType, 'image')
 

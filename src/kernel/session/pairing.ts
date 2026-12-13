@@ -168,6 +168,16 @@ export class PairingMachine {
 	private _windowStartedAt: number | undefined
 	private _qrReissues = 0
 	private _codeReissues = 0
+	/**
+	 * HB-1028 addendum 1: whether each channel has issued its
+	 * FIRST challenge within the current attempt. The first
+	 * issuance is not a reissue — spec Bagian 10 caps re-issues
+	 * (initial challenge + 6 QR reissues / 3 code reissues), so
+	 * counting the first emission against the cap stopped QR
+	 * cycling one challenge early.
+	 */
+	private _qrIssued = false
+	private _codeIssued = false
 	private readonly history: { from: PairingState; event: PairingEvent; to: PairingState }[] = []
 	private readonly maxAttempts: number
 	private readonly attemptWindowMs: number
@@ -389,6 +399,8 @@ export class PairingMachine {
 	private clearReissues(): void {
 		this._qrReissues = 0
 		this._codeReissues = 0
+		this._qrIssued = false
+		this._codeIssued = false
 	}
 
 	get transitions(): readonly { from: PairingState; event: PairingEvent; to: PairingState }[] {
@@ -433,20 +445,33 @@ export class PairingMachine {
 		// below) and clear with the attempt window on reset/validation.
 		if (event === 'challenge-reissued') {
 			const isQr = transition.from === 'awaiting-scan'
-			const reissues = isQr ? this._qrReissues : this._codeReissues
-			const limit = isQr ? MAX_QR_CHALLENGE_REISSUES : MAX_CODE_CHALLENGE_REISSUES
-			if (reissues >= limit) {
-				throw new SessionError(
-					'challenge-reissue-exhausted',
-					`${isQr ? 'QR challenge' : 'pairing code'} reissue budget (${limit} per attempt) is spent for this pairing attempt`,
-					{ kind: isQr ? 'qr' : 'code', limit, reissues, state: this._state }
-				)
-			}
-
-			if (isQr) {
-				this._qrReissues += 1
+			// HB-1028 addendum 1: the first challenge of an attempt
+			// is an issuance, not a reissue — it arms the channel
+			// without spending the reissue budget, so the attempt
+			// emits the initial challenge plus the full cap of
+			// reissues (7 QR / 4 code emissions) the spec allows.
+			if (isQr ? !this._qrIssued : !this._codeIssued) {
+				if (isQr) {
+					this._qrIssued = true
+				} else {
+					this._codeIssued = true
+				}
 			} else {
-				this._codeReissues += 1
+				const reissues = isQr ? this._qrReissues : this._codeReissues
+				const limit = isQr ? MAX_QR_CHALLENGE_REISSUES : MAX_CODE_CHALLENGE_REISSUES
+				if (reissues >= limit) {
+					throw new SessionError(
+						'challenge-reissue-exhausted',
+						`${isQr ? 'QR challenge' : 'pairing code'} reissue budget (${limit} per attempt) is spent for this pairing attempt`,
+						{ kind: isQr ? 'qr' : 'code', limit, reissues, state: this._state }
+					)
+				}
+
+				if (isQr) {
+					this._qrReissues += 1
+				} else {
+					this._codeReissues += 1
+				}
 			}
 		}
 

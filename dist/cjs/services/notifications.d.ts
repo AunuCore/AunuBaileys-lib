@@ -43,6 +43,14 @@ export declare class NotificationsService implements DomainService {
     readonly name = "notifications";
     private readonly offs;
     private readonly options;
+    /**
+     * HB-1004 addendum 200: the bus emit slot, snapshotted
+     * and bound at construction (the addendum 187 shape) —
+     * every emit site read `this.bus?.emit` live, so an
+     * emit getter turning hostile after construction threw
+     * raw mid-stanza and dropped the children behind it.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: NotificationsOptions);
     /**
      * HB-676 add. 27: host callbacks may be async (the option types

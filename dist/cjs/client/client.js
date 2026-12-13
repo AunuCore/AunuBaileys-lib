@@ -30,6 +30,7 @@ const pairing_code_js_1 = require("../kernel/session/pairing-code.js");
 const transport_js_1 = require("../kernel/transport/transport.js");
 const ws_transport_js_1 = require("../kernel/transport/ws-transport.js");
 const index_js_2 = require("../signal/index.js");
+const appstate_js_1 = require("../services/appstate.js");
 const interop_js_1 = require("../services/interop.js");
 const iq_js_1 = require("../services/iq.js");
 const notifications_js_1 = require("../services/notifications.js");
@@ -121,6 +122,12 @@ const normalizeLoadedCreds = (stored) => {
     // mark as a first-ever mark.
     const lastAccountSyncTimestamp = credsRead(() => stored.lastAccountSyncTimestamp);
     const lastPropHash = credsRead(() => stored.lastPropHash);
+    // HB-1035 addendum 14: the app-state records ride the same
+    // boundary — dropping them here would lose every shared key
+    // and collection version on restart.
+    const appStateSyncKeys = credsRead(() => stored.appStateSyncKeys);
+    const appStateCollections = credsRead(() => stored.appStateCollections);
+    const companionEncStatic = credsRead(() => stored.companionEncStatic);
     const provisionalPairing = credsRead(() => (0, pairing_code_js_1.hasProvisionalPairingMarkers)(stored));
     return (0, creds_js_1.normalizeCredentials)({
         identityKey: { public: identityPublic, private: identityPrivate },
@@ -130,7 +137,10 @@ const normalizeLoadedCreds = (stored) => {
         ...(advSecretKey !== undefined ? { advSecretKey } : {}),
         ...(accountDetails !== undefined ? { accountDetails } : {}),
         ...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-        ...(lastPropHash !== undefined ? { lastPropHash } : {})
+        ...(lastPropHash !== undefined ? { lastPropHash } : {}),
+        ...(appStateSyncKeys !== undefined ? { appStateSyncKeys } : {}),
+        ...(appStateCollections !== undefined ? { appStateCollections } : {}),
+        ...(companionEncStatic !== undefined ? { companionEncStatic } : {})
     });
 };
 const publicCredsView = (creds) => {
@@ -140,7 +150,8 @@ const publicCredsView = (creds) => {
         identityKeyPublic: Buffer.from(creds.identityKey.publicKey),
         noiseKeyPublic: Buffer.from(creds.noiseKey.publicKey),
         advSecretPresent: creds.advSecretKey !== undefined,
-        accountDetailsPresent: creds.accountDetails !== undefined
+        accountDetailsPresent: creds.accountDetails !== undefined,
+        appStateSyncKeyCount: creds.appStateSyncKeys?.length ?? 0
     };
 };
 const PENDING_QUERY_LIMIT = 1000;
@@ -151,6 +162,8 @@ const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000;
 /** Default bound on one tracked send's confirmed write (HB-891 addendum 1); see the ClientOptions field. */
 const DEFAULT_SEND_TIMEOUT_MS = 30_000;
 const EARLY_FRAME_LIMIT = 64;
+/** HB-1035 addendum 14: cap on ib stanzas queued before the session opens (see preOpenIbQueue). */
+const PRE_OPEN_IB_LIMIT = 16;
 /** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
 const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024;
 const DEFAULT_KEEP_ALIVE_MS = 25_000;
@@ -185,6 +198,20 @@ const MAX_TIMER_MS = 2_147_483_647;
 const OFFLINE_BATCH_COALESCE_MS = 30_000;
 /** HB-1035 addendum 11: one dirty-groups participating fetch per window; marks repeating inside it coalesce. */
 const DIRTY_GROUPS_COALESCE_MS = 30_000;
+/** HB-1035 addendum 14 (3.0.22): one account_sync clean per mark per window; identical marks repeating inside it coalesce instead of serializing one clean each. */
+const DIRTY_ACCOUNT_SYNC_COALESCE_MS = 30_000;
+/** HB-982 addendum 105: cap on a host-supplied pairing challenge value — a QR payload is a short token string, never a flood vector for QR consumers. */
+const MAX_CHALLENGE_VALUE_CHARS = 4096;
+/** HB-982 addendum 105: epoch-millisecond ceiling (year 2100) for a challenge expiry, the same domain the creds boundary enforces. */
+const MAX_CHALLENGE_EXPIRES_AT_MS = 4_102_444_800_000;
+/**
+ * HB-1053: server close codes that revoke the session itself
+ * (unauthorized, forbidden, session replaced, logged out) —
+ * reconnecting cannot change the verdict, so the client goes
+ * straight to `failed` instead of burning its attempt budget
+ * on reconnect cycles the server will refuse identically.
+ */
+const TERMINAL_SERVER_CLOSE_CODES = new Set([401, 403, 411, 440]);
 /**
  * HB-1035 addendum 2: bound on waiting for async stanza handlers to
  * settle before the core ack goes out anyway — the ack means the
@@ -192,7 +219,13 @@ const DIRTY_GROUPS_COALESCE_MS = 30_000;
  * strand the ack (and the server's redelivery state) forever.
  */
 const ACK_SETTLE_BOUND_MS = 5_000;
-/** HB-1035 addendum 12: ceiling on simultaneously armed ack settle-bound timers. */
+/**
+ * HB-1035 addendum 12: ceiling on simultaneously armed ack
+ * settle-bound timers. Addendum 13: past the ceiling a stanza
+ * keeps its deadline through the single shared overflow timer
+ * (see ackOverflowEntries) — the cap bounds timer count, it
+ * never drops a stanza's ack bound.
+ */
 const MAX_ACK_BOUND_TIMERS = 1_000;
 /**
  * HB-895 addendum 9: bound on waiting for a host transport's
@@ -236,7 +269,11 @@ const isNonBlankAttr = (value) => typeof value === 'string' && value.length > 0 
  * notification carries. Participant/recipient name users.
  */
 const isAckChatAddress = (value) => {
-    if ((0, index_js_1.parseServerAddress)(value) !== undefined) {
+    // HB-1035 addendum 14: the server address binds in both
+    // decoded spellings — the JID-pair form ('@s.whatsapp.net')
+    // and the dictionary-token form ('s.whatsapp.net') a
+    // token-encoded stanza decodes to.
+    if ((0, iq_js_1.isServerJid)(value) || (0, index_js_1.parseServerAddress)(value) !== undefined) {
         return true;
     }
     // The recorded interop form is a chat domain of its own.
@@ -642,6 +679,62 @@ const snapshotRawCredentials = (raw) => {
     const pairingCodeGeneratedAt = hostRead(() => raw.pairingCodeGeneratedAt);
     const lastAccountSyncTimestamp = hostRead(() => raw.lastAccountSyncTimestamp);
     const lastPropHash = hostRead(() => raw.lastPropHash);
+    const appStateSyncKeys = hostRead(() => raw.appStateSyncKeys);
+    const appStateCollections = hostRead(() => raw.appStateCollections);
+    const companionEncStatic = hostRead(() => raw.companionEncStatic);
+    // HB-1035 addendum 14: the app-state records are copied
+    // record-by-record like `me` below — a host mutating its
+    // record objects after construction must not rewrite the
+    // credentials this client already accepted. Shapes stay
+    // unvalidated here; normalization judges them on load.
+    const copyAppStateSyncKeys = (value) => {
+        if (!Array.isArray(value)) {
+            return value;
+        }
+        return value.map((entry) => {
+            if (!entry || typeof entry !== 'object') {
+                return entry;
+            }
+            const record = entry;
+            const keyId = hostRead(() => record.keyId);
+            const keyData = hostRead(() => record.keyData);
+            const fingerprint = hostRead(() => record.fingerprint);
+            const timestamp = hostRead(() => record.timestamp);
+            return {
+                keyId,
+                keyData,
+                ...(fingerprint !== undefined ? { fingerprint } : {}),
+                ...(timestamp !== undefined ? { timestamp } : {})
+            };
+        });
+    };
+    const copyAppStateCollections = (value) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            return value;
+        }
+        const entries = [];
+        for (const name of hostRead(() => Object.keys(value))) {
+            const entry = hostRead(() => value[name]);
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                entries.push([name, entry]);
+                continue;
+            }
+            const record = entry;
+            const version = hostRead(() => record.version);
+            const hash = hostRead(() => record.hash);
+            const indexValueMap = hostRead(() => record.indexValueMap);
+            let mapSnapshot = indexValueMap;
+            if (indexValueMap && typeof indexValueMap === 'object' && !Array.isArray(indexValueMap)) {
+                const mapEntries = [];
+                for (const key of hostRead(() => Object.keys(indexValueMap))) {
+                    mapEntries.push([key, hostRead(() => indexValueMap[key])]);
+                }
+                mapSnapshot = Object.fromEntries(mapEntries);
+            }
+            entries.push([name, { version, hash, indexValueMap: mapSnapshot }]);
+        }
+        return Object.fromEntries(entries);
+    };
     let meSnapshot = me;
     if (me && typeof me === 'object') {
         const meId = hostRead(() => me.id);
@@ -662,7 +755,10 @@ const snapshotRawCredentials = (raw) => {
         ...(pairingCodeRef !== undefined ? { pairingCodeRef: copyMaterial(pairingCodeRef) } : {}),
         ...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
         ...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
-        ...(lastPropHash !== undefined ? { lastPropHash } : {})
+        ...(lastPropHash !== undefined ? { lastPropHash } : {}),
+        ...(appStateSyncKeys !== undefined ? { appStateSyncKeys: copyAppStateSyncKeys(appStateSyncKeys) } : {}),
+        ...(appStateCollections !== undefined ? { appStateCollections: copyAppStateCollections(appStateCollections) } : {}),
+        ...(companionEncStatic !== undefined ? { companionEncStatic } : {})
     };
 };
 class ClientFacade {
@@ -792,12 +888,26 @@ class ClientFacade {
      * HB-1035 addendum 12: the ack settle-bound timers currently
      * armed, owned by this client — end() and a transport close
      * clear every one instead of leaving a timer (and its
-     * stanza closure) pending per hanging handler. Capped:
-     * past the cap a stanza's ack waits on handler settlement
-     * alone, so a flood cannot grow the registry without
-     * bound.
+     * stanza closure) pending per hanging handler. Capped at
+     * MAX_ACK_BOUND_TIMERS so a flood cannot grow the registry
+     * without bound.
      */
     ackBoundTimers = new Set();
+    /**
+     * HB-1035 addendum 13: ack deadlines for stanzas that
+     * arrived while the bound-timer registry was at its cap.
+     * One shared timer serves the whole queue — it is armed
+     * for the earliest outstanding deadline and re-armed as
+     * entries settle or fire — so every over-cap stanza keeps
+     * the same ACK_SETTLE_BOUND_MS deadline its own timer
+     * would have given it, while the timer count stays
+     * bounded at cap + 1 however deep the backlog runs.
+     * Entries leave on handler settlement (the ack then
+     * follows the settlement verdict, ACK_DECLINED included)
+     * or when their deadline fires the transport-receipt ack.
+     */
+    ackOverflowEntries = new Set();
+    ackOverflowTimer;
     /**
      * HB-1035 addendum 11: dirty marks are answered one at a
      * time per type — two account_sync marks racing read the
@@ -814,6 +924,53 @@ class ClientFacade {
      * fetch re-arms it so the server's next mark retries.
      */
     dirtyGroupsFetchedAt = 0;
+    /**
+     * HB-1035 addendum 14 (3.0.22): dirty-mark types with a
+     * chain link already queued but not yet started. A mark
+     * arriving while its type sits here coalesces into that
+     * link instead of appending another — the per-type chain
+     * holds at most one running and one queued link however
+     * fast marks arrive (invariant A), where N identical
+     * account_sync marks used to serialize N cleans.
+     */
+    dirtyMarkQueued = new Set();
+    /** HB-1035 addendum 14 (3.0.22): the newest account_sync mark seen on this connection; a queued link answers this mark, not the one that queued it. */
+    dirtyAccountSyncLatestMark;
+    /** HB-1035 addendum 14 (3.0.22): the newest account_sync mark a completed clean already vouched for, and when — an identical replay inside the coalesce window draws no second clean. */
+    dirtyAccountSyncCleanedMark;
+    dirtyAccountSyncCleanedAt = 0;
+    /**
+     * HB-1035 addendum 14 (facet 5): ib stanzas that arrived
+     * after the handshake cipher existed but before the session
+     * opened (the early-frame window). They are queued — never
+     * processed pre-open, never dropped — and replayed once the
+     * session opens, in arrival order. Bounded: past the cap
+     * the newest stanza is dropped, so the first establishment
+     * signals (offline_preview, the first dirty marks) are the
+     * ones replayed. Cleared with the connection that carried
+     * them (close, failed attempt, end).
+     */
+    preOpenIbQueue = [];
+    /**
+     * HB-1035 addendum 14 (facet 4): the presence name last
+     * announced on this connection ('' for an unnamed
+     * announcement); undefined until the first announcement.
+     * A creds change that moves the name re-announces.
+     */
+    announcedPresenceName;
+    /**
+     * HB-1035 addendum 14 (facet 3): the core app-state
+     * patcher, built lazily on the first resync and disposed
+     * at end(). Its key/state provider reads the live creds,
+     * so a key share landing mid-session is picked up without
+     * rebuilding it.
+     */
+    appStatePatcher;
+    /** HB-1035 addendum 14: the single-flight resync run; triggers arriving mid-run queue one more pass. */
+    appStateResyncInFlight;
+    appStateResyncQueued = false;
+    /** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
+    appStateResyncGeneration = 0;
     /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
     pendingServerClose;
     /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
@@ -1635,16 +1792,42 @@ class ClientFacade {
         // outgoing spread and the response binding let a changing
         // getter send one stanza and bind its response to another
         // destination entirely.
-        const rawAttrs = node.attrs;
+        // HB-1004 addendum 193 (query facet): every read of the
+        // caller's node here — attrs, tag, the prototype probe,
+        // the attribute spread — can throw raw through a hostile
+        // accessor or Proxy trap. query() owes its caller a
+        // rejected promise, never a synchronous raw throw, so an
+        // unreadable node refuses as session/bad-query-node.
+        let rawAttrs;
+        let nodeTag;
+        try {
+            rawAttrs = node.attrs;
+            nodeTag = node.tag;
+        }
+        catch {
+            return Promise.reject(new errors_js_1.SessionError('bad-query-node', 'the query node could not be read (an accessor threw)'));
+        }
         if (rawAttrs !== undefined && rawAttrs !== null) {
-            const proto = typeof rawAttrs === 'object' ? Object.getPrototypeOf(rawAttrs) : undefined;
+            let proto;
+            try {
+                proto = typeof rawAttrs === 'object' ? Object.getPrototypeOf(rawAttrs) : undefined;
+            }
+            catch {
+                return Promise.reject(new errors_js_1.SessionError('bad-query-node', 'the query node attributes could not be read (an accessor threw)'));
+            }
             if (proto !== Object.prototype && proto !== null) {
-                return Promise.reject(new errors_js_1.CodecError('invalid-attrs', `node "${node.tag}" attributes must be a plain string record`, {
+                return Promise.reject(new errors_js_1.CodecError('invalid-attrs', `node "${(0, errors_js_1.safeStringify)(nodeTag)}" attributes must be a plain string record`, {
                     received: Array.isArray(rawAttrs) ? 'array' : typeof rawAttrs
                 }));
             }
         }
-        const attrsSnapshot = { ...(rawAttrs ?? {}) };
+        let attrsSnapshot;
+        try {
+            attrsSnapshot = { ...(rawAttrs ?? {}) };
+        }
+        catch {
+            return Promise.reject(new errors_js_1.SessionError('bad-query-node', 'the query node attributes could not be read (an accessor threw)'));
+        }
         // HB-547 addendum 6: floor at 1 ms like every sibling
         // sanitizer — a fractional 0.4 ms rounded to a 0 ms
         // timer and the query failed before any answer could
@@ -1676,7 +1859,24 @@ class ClientFacade {
         if (this.pendingIds.has(id)) {
             return Promise.reject(new errors_js_1.SessionError('duplicate-query-id', `a query with id "${id}" is already pending`, { id }));
         }
-        const outgoing = { ...node, attrs: { ...attrsSnapshot, id } };
+        // HB-1035 addendum 14: the id rides first in the
+        // attribute order (id, to, type, xmlns) — the order the
+        // recorded healthy flow emits. The encoder writes
+        // attributes in object order, so the spread alone put
+        // the id last on every query this client sent.
+        const restAttrs = { ...attrsSnapshot };
+        delete restAttrs['id'];
+        // HB-1004 addendum 193 (query facet): the node spread
+        // reads every own enumerable getter on the caller's
+        // node — a throwing one refuses as bad-query-node
+        // instead of escaping query() synchronously.
+        let outgoing;
+        try {
+            outgoing = { ...node, attrs: { id, ...restAttrs } };
+        }
+        catch {
+            return Promise.reject(new errors_js_1.SessionError('bad-query-node', 'the query node could not be read (an accessor threw)'));
+        }
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.dropPending(id);
@@ -1857,10 +2057,75 @@ class ClientFacade {
             clearTimeout(timer);
         }
         this.ackBoundTimers.clear();
+        // Addendum 13: the overflow queue and its shared
+        // timer belong to the same connection — a dead
+        // session's deadlines must not ack into the next one.
+        if (this.ackOverflowTimer !== undefined) {
+            clearTimeout(this.ackOverflowTimer);
+            this.ackOverflowTimer = undefined;
+        }
+        this.ackOverflowEntries.clear();
+    }
+    /**
+     * HB-1035 addendum 13: (re)arm the single overflow timer
+     * for the earliest outstanding overflow deadline. The
+     * queue is insertion-ordered and deadlines are minted in
+     * arrival order, so the first entry carries the earliest
+     * deadline; the timer fires every entry due by then and
+     * re-arms for the next. An entry whose handlers settle
+     * first removes itself, which can leave the timer aimed
+     * at a deadline no entry still holds — the firing then
+     * finds nothing due and simply re-arms.
+     */
+    armAckOverflowTimer() {
+        if (this.ackOverflowTimer !== undefined) {
+            clearTimeout(this.ackOverflowTimer);
+            this.ackOverflowTimer = undefined;
+        }
+        const earliest = this.ackOverflowEntries.values().next().value;
+        if (earliest === undefined) {
+            return;
+        }
+        const timer = setTimeout(() => {
+            if (this.ackOverflowTimer === timer) {
+                this.ackOverflowTimer = undefined;
+            }
+            const now = Date.now();
+            for (const entry of [...this.ackOverflowEntries]) {
+                if (entry.deadline <= now) {
+                    this.ackOverflowEntries.delete(entry);
+                    entry.ackOnce();
+                }
+            }
+            this.armAckOverflowTimer();
+        }, Math.max(0, earliest.deadline - Date.now()));
+        timer.unref?.();
+        this.ackOverflowTimer = timer;
     }
     async performEnd() {
         this.ended = true;
+        // HB-690 addendum 3: the session stops accepting sends
+        // the moment teardown begins, not when it finishes.
+        // isOpen used to stay true through the whole teardown
+        // window (which widens with a slow creds store), so
+        // sendNode/query issued after end() was called still
+        // put frames on the wire — query frames whose answers
+        // could never be processed, the reassembler already
+        // disposed. Closing the gate here makes every send
+        // surface refuse from the first teardown step; queued
+        // tracked dispatches re-check isOpen at their turn.
+        this.isOpen = false;
         this.clearAckBoundTimers();
+        // HB-1035 addendum 14: release the pre-open ib queue and
+        // the app-state patcher with the client — dispose leaves
+        // zero timers, listeners and queued stanzas behind, and
+        // the generation bump keeps a settling resync from
+        // persisting past end().
+        this.preOpenIbQueue = [];
+        this.announcedPresenceName = undefined;
+        this.appStateResyncGeneration += 1;
+        this.appStatePatcher?.dispose();
+        this.appStatePatcher = undefined;
         // HB-734: parked pre-handshake frames are released at end(),
         // not retained on a client the host may hold indefinitely.
         this.earlyFrames = [];
@@ -2037,11 +2302,26 @@ class ClientFacade {
         if ((kind !== 'qr' && kind !== 'code') || typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
             throw new errors_js_1.SessionError('bad-challenge', 'a pairing challenge needs a kind (qr|code) and a non-empty value');
         }
+        // HB-982 addendum 105: an unbounded value rode verbatim
+        // into the qr/pairingCode event — a host bridge feeding
+        // challenges from an untrusted source could flood every
+        // QR consumer with a 100k-char payload. A real challenge
+        // is a short token string; cap it at this boundary.
+        if (value.length > MAX_CHALLENGE_VALUE_CHARS) {
+            throw new errors_js_1.SessionError('bad-challenge', `a pairing challenge value must be at most ${MAX_CHALLENGE_VALUE_CHARS} characters`, {
+                length: value.length
+            });
+        }
         // HB-1018 addendum 53: a non-finite expiry was emitted
         // verbatim (expiresAt=NaN) — the host's countdown math
         // inherits whatever rides here.
-        if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt))) {
-            throw new errors_js_1.SessionError('bad-challenge', 'a pairing challenge expiresAt must be a finite number when present');
+        // HB-982 addendum 105: finite is not enough — an expiry
+        // in the past (or outside the epoch-ms domain entirely)
+        // was emitted as a live challenge. The expiry must be a
+        // safe-integer epoch-ms reading still in the future.
+        if (expiresAt !== undefined &&
+            (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > MAX_CHALLENGE_EXPIRES_AT_MS)) {
+            throw new errors_js_1.SessionError('bad-challenge', 'a pairing challenge expiresAt must be a future epoch-millisecond time when present');
         }
         const expectedState = kind === 'qr' ? 'awaiting-scan' : 'awaiting-code';
         if (this.machine.state !== expectedState) {
@@ -2159,6 +2439,19 @@ class ClientFacade {
         delete stripped.pairingCodeGeneratedAt;
         delete stripped.pairingEphemeralKeyPair;
         const normalized = (0, creds_js_1.normalizeCredentials)(stripped);
+        // HB-611 addendum 3: registered means complete creds —
+        // normalizeCredentials deliberately allows `me` to be
+        // absent (an unregistered set), but a pairing completion
+        // without the server-issued identity used to promote
+        // straight to registered. The next reconnect then ran
+        // the registration handshake against a `registered`
+        // machine, burned its attempt budget to `failed`, and a
+        // restart forced a full re-pairing of a device the
+        // server still considers registered. Refuse before any
+        // transition: no identity, no completion.
+        if (!normalized.me) {
+            throw new errors_js_1.SessionError('bad-credentials', 'pairing completion requires the server-issued identity (me) in the credentials');
+        }
         if (state === 'awaiting-scan') {
             this.transition('scan-completed');
         }
@@ -2366,25 +2659,33 @@ class ClientFacade {
         this.stopQrChain();
         this.startSignedPreKeyRotation();
         // HB-1026: the post-login housekeeping the healthy wire flow
-        // performs — unified-session telemetry, passive 'active',
-        // presence 'available', then the key-bundle digest — all
+        // performs — unified-session telemetry, the init queries,
+        // the pre-key count, passive 'active', presence
+        // 'available', then the key-bundle digest — all
         // fire-and-forget with the no-orphan catch: a failed
         // announcement must not fail registration, and the keepalive
         // holds the socket either way.
         void this.runRegisteredHousekeeping().catch(() => {
             // Best-effort housekeeping; nothing further to surface.
         });
-        void this.ensurePreKeyUpload().catch(() => {
-            // ensurePreKeyUpload reports failures on the
-            // 'prekeys.upload' event and never throws by design; this
-            // catch is the no-orphan guarantee should that contract
-            // ever break.
-        });
+        // HB-1035 addendum 14: a registered session holding
+        // app-state keys resyncs on open — the reconnect case of
+        // the recorded resync triggers. Keys-gated inside.
+        this.triggerAppStateResync();
     }
     async runRegisteredHousekeeping() {
-        // Launched in recorded order but not awaited step-by-step: a
-        // server that never answers the passive iq must not park the
-        // presence/digest steps behind its query timeout.
+        // HB-1035 addendum 14: launched in the recorded healthy
+        // order — unified session, props, blocklist, privacy,
+        // pre-key count, passive 'active', presence, digest
+        // (flight iq ids -1..-7). The count leg used to launch
+        // beside housekeeping (behind key minting) and land
+        // after passive/digest. Launch order is the recorded
+        // order; nothing waits on another leg's ANSWER — a
+        // server (or rig) that leaves one query unanswered
+        // must not park the announcements or the pre-key
+        // outcome behind that query's timeout. The
+        // replenishment pass consumes the prefetched count
+        // when it settles instead of re-asking.
         this.sendUnifiedSession();
         // HB-1035 addendum 6: the recorded healthy flow fires the
         // init queries (props, blocklist, privacy) on connection
@@ -2395,6 +2696,9 @@ class ClientFacade {
         // the housekeeping: a failed init query must not fail
         // registration.
         const initQueries = this.fireInitQueries ? this.runInitQueries() : Promise.resolve();
+        // The count iq itself is the -4 step; it fires directly
+        // (no key minting in front of it).
+        const countPromise = this.queryServerPreKeyCount();
         const passive = this.query({
             tag: 'iq',
             attrs: { to: iq_js_1.SERVER_JID, type: 'set', xmlns: 'passive' },
@@ -2403,14 +2707,25 @@ class ClientFacade {
             // Best-effort announcement; the steps below still run.
         });
         this.sendPresenceAvailable();
-        const digest = this.ended || !this.isOpen
-            ? Promise.resolve()
-            : this.digestKeyBundle().catch(() => {
-                // A failed digest already triggered its upload
-                // fallback inside digestKeyBundle; registration
-                // stands either way.
-            });
-        await Promise.all([passive, digest, initQueries]);
+        const digest = this.digestKeyBundle().catch(() => {
+            // A failed digest already triggered its upload
+            // fallback inside digestKeyBundle; registration
+            // stands either way.
+        });
+        const preKeyPass = countPromise
+            .then(async (serverCount) => {
+            if (this.ended || !this.isOpen) {
+                return;
+            }
+            await this.ensurePreKeyUpload({ count: serverCount });
+        })
+            .catch(() => {
+            // ensurePreKeyUpload reports failures on the
+            // 'prekeys.upload' event and never throws by design; this
+            // catch is the no-orphan guarantee should that contract
+            // ever break.
+        });
+        await Promise.all([initQueries, passive, digest, preKeyPass]);
     }
     /**
      * HB-1035 addendum 6: the post-login init queries of the
@@ -2483,6 +2798,10 @@ class ClientFacade {
         if (!this.ended) {
             this.events.emit('creds', { creds: publicCredsView(next) });
         }
+        // HB-1035 addendum 14 (facet 4): a creds change is the
+        // one choke point a post-open name arrival/change can
+        // pass through — re-announce presence when it moved.
+        this.maybeResendPresence();
     }
     /**
      * HB-1026: unified-session telemetry stanza. The id is the
@@ -2507,20 +2826,47 @@ class ClientFacade {
             // the send-poison close path, not here.
         }
     }
-    /** HB-1026: announce presence 'available' with the account push name, when one is known. */
+    /**
+     * HB-1035 addendum 14 (facet 4): announce presence
+     * 'available' unconditionally at registration — the name
+     * attribute rides only when a name is known. The name gate
+     * this replaces left an unnamed companion permanently
+     * unannounced: the recorded flow announces availability at
+     * open and lets the name follow when it lands.
+     */
     sendPresenceAvailable() {
-        const name = this.currentCreds?.me?.name;
-        if (!this.isOpen || this.ended || typeof name !== 'string' || name.length === 0) {
+        if (!this.isOpen || this.ended) {
             return;
         }
+        const name = this.currentCreds?.me?.name;
+        const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : '';
         try {
             this.sendNode({
                 tag: 'presence',
-                attrs: { name: name.replace(/@/g, ''), type: 'available' }
+                attrs: { ...(announced.length > 0 ? { name: announced } : {}), type: 'available' }
             });
+            this.announcedPresenceName = announced;
         }
         catch {
             // Best-effort announcement, same contract as above.
+        }
+    }
+    /**
+     * HB-1035 addendum 14 (facet 4): re-announce presence when
+     * the account name arrives or changes after the session
+     * opened. Runs off the creds-mutation choke point
+     * (updateSessionCreds) and only once an announcement
+     * stands on this connection, so a name learned mid-session
+     * reaches the server without a reconnect.
+     */
+    maybeResendPresence() {
+        if (!this.isOpen || this.ended || this.announcedPresenceName === undefined || this.machine.state !== 'registered') {
+            return;
+        }
+        const name = this.currentCreds?.me?.name;
+        const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : '';
+        if (announced !== this.announcedPresenceName) {
+            this.sendPresenceAvailable();
         }
     }
     /**
@@ -2872,6 +3218,41 @@ class ClientFacade {
                 // A malformed lid attr must not break the session.
             }
         }
+        // HB-1035 addendum 14 (facet 7): the recorded success
+        // stanza also carries abprops and companion_enc_static.
+        // abprops is the props hash the props query echoes, so
+        // it seeds lastPropHash when none is stored yet (the
+        // props reply stays the fresher source and overwrites
+        // through runInitQueries). companion_enc_static is
+        // stored verbatim: no recorded fact ties it to
+        // app-state key derivation — those keys derive from the
+        // key-share keyData — so it is kept opaque for the
+        // surfaces that do consume it, never fed into the key
+        // store. mc_ep_version/creation have no recorded
+        // consumer in this tree and are not stored. Best-effort
+        // like the lid link: a malformed attr never breaks the
+        // session, and the creds snapshot boundary has the
+        // final say on what persists.
+        const patch = {};
+        const abprops = node.attrs?.abprops;
+        if (typeof abprops === 'string' &&
+            abprops.length > 0 &&
+            abprops.length <= 256 &&
+            this.currentCreds?.lastPropHash === undefined) {
+            patch.lastPropHash = abprops;
+        }
+        const companionEncStatic = node.attrs?.companion_enc_static;
+        if (typeof companionEncStatic === 'string' &&
+            companionEncStatic.length > 0 &&
+            companionEncStatic.length <= 4096 &&
+            companionEncStatic !== this.currentCreds?.companionEncStatic) {
+            patch.companionEncStatic = companionEncStatic;
+        }
+        if (Object.keys(patch).length > 0 && this.currentCreds !== undefined) {
+            void this.updateSessionCreds(patch).catch(() => {
+                // Best-effort bookkeeping; the next success retries.
+            });
+        }
     }
     /** Server refused the session: close with its code visible to the host, never swallowed. */
     handleServerFailure(node) {
@@ -2916,18 +3297,34 @@ class ClientFacade {
      * persisted sync mark and the new mark is then persisted
      * (a first-ever mark is only persisted — there is no
      * previous sync to vouch for); for groups the participating
-     * fetch runs first and the clean follows its success. The
-     * app-state content sync itself stays the host services'
-     * surface (the dirty mark still passes to host handlers via
-     * the notifications route); the clean vouches for the sync
-     * mark bookkeeping the core now owns, exactly the recorded
-     * flow's division.
+     * fetch runs first and the clean follows its success.
+     *
+     * HB-1035 addendum 14: the account_sync clean now vouches
+     * for a sync the core actually performed — with app-state
+     * keys stored, the core resync (facet 3) runs before the
+     * clean and a failed resync withholds it. The dirty mark
+     * still passes to host handlers via the notifications
+     * route, and the resync's applied actions surface on the
+     * 'appstate-sync' event for host derivation.
      */
     handleIb(node) {
         // HB-1035 addendum 2: ib is a server session stanza like the
         // HB-1032 set — only the server itself may start an offline
         // drain; a peer-spoofed preview must not draw a batch request.
-        if (this.ended || !this.isOpen || !isServerStanza(node)) {
+        if (this.ended || !isServerStanza(node)) {
+            return;
+        }
+        // HB-1035 addendum 14 (facet 5): an ib stanza arriving in
+        // the early-frame window (cipher up, session not yet
+        // open) used to be dropped on the isOpen guard — the
+        // server's first offline_preview/dirty could vanish
+        // before the session even opened. Queue it instead:
+        // nothing is processed pre-open, and the queue replays
+        // in arrival order once the session opens.
+        if (!this.isOpen) {
+            if (this.preOpenIbQueue.length < PRE_OPEN_IB_LIMIT) {
+                this.preOpenIbQueue.push(node);
+            }
             return;
         }
         const children = Array.isArray(node.content) ? node.content : [];
@@ -2935,6 +3332,12 @@ class ClientFacade {
         if (hasChild('offline')) {
             // Drain complete: the next preview is a new drain window.
             this.offlineBatchRequestedAt = 0;
+            // HB-1035 addendum 14 (facet 3): drain completion is
+            // the recorded app-state resync trigger (the healthy
+            // flow starts its sync when the offline drain
+            // completes) — keys-gated inside, and a key share
+            // landing later fires it then instead.
+            this.triggerAppStateResync();
         }
         // HB-1035 addendum 9: one ib may carry several dirty marks
         // (account_sync + groups) — answer every mark, not just the
@@ -2951,8 +3354,33 @@ class ClientFacade {
                 });
                 continue;
             }
+            // HB-1035 addendum 14 (3.0.22): coalesce at enqueue.
+            // The 8-per-stanza cap never bounded the stanza rate,
+            // so a mark flood appended one chain link (and one
+            // clean round-trip) per mark, faster than cleans
+            // drain. A mark whose type already has a queued link
+            // folds into it: account_sync keeps only the newest
+            // timestamp (the queued link answers that mark), and
+            // the chain never holds more than one queued link
+            // per type.
+            if (type === 'account_sync') {
+                const mark = this.accountSyncMarkOf(dirty);
+                if (mark === undefined) {
+                    continue;
+                }
+                if (this.dirtyAccountSyncLatestMark === undefined || mark > this.dirtyAccountSyncLatestMark) {
+                    this.dirtyAccountSyncLatestMark = mark;
+                }
+            }
+            if (this.dirtyMarkQueued.has(type)) {
+                continue;
+            }
+            this.dirtyMarkQueued.add(type);
             const prior = this.dirtyMarkChains.get(type) ?? Promise.resolve();
-            const next = prior.then(() => this.handleDirtyMark(dirty));
+            const next = prior.then(() => {
+                this.dirtyMarkQueued.delete(type);
+                return this.handleDirtyMark(dirty);
+            });
             const tracked = next.catch(() => {
                 // Best-effort sync duty; never crash the receive loop.
             });
@@ -2996,33 +3424,33 @@ class ClientFacade {
      * best-effort; a failed clean is retried by the server's
      * next dirty mark, never a receive-loop crash.
      */
+    /** The validated epoch-seconds mark an account_sync dirty carries, or undefined when the mark is malformed and draws no reply. */
+    accountSyncMarkOf(dirty) {
+        const rawTimestamp = (0, iq_js_1.attrOf)(dirty, 'timestamp');
+        if (rawTimestamp === undefined || !/^\d+$/.test(rawTimestamp)) {
+            return undefined;
+        }
+        const timestamp = Number(rawTimestamp);
+        // HB-974 addendum 30: the mark is an epoch-seconds
+        // value inside the creds domain — a mark past the
+        // ceiling can never persist, so it draws no clean
+        // vouching for a sync the store refused.
+        if (!Number.isSafeInteger(timestamp) || timestamp > creds_js_1.MAX_EPOCH_SECONDS) {
+            return undefined;
+        }
+        return timestamp;
+    }
     async handleDirtyMark(dirty) {
         const type = (0, iq_js_1.attrOf)(dirty, 'type');
         if (type === 'account_sync') {
-            const rawTimestamp = (0, iq_js_1.attrOf)(dirty, 'timestamp');
-            if (rawTimestamp === undefined || !/^\d+$/.test(rawTimestamp)) {
+            const mark = this.accountSyncMarkOf(dirty);
+            if (mark === undefined) {
                 return;
             }
-            const timestamp = Number(rawTimestamp);
-            // HB-974 addendum 30: the mark is an epoch-seconds
-            // value inside the creds domain — a mark past the
-            // ceiling can never persist, so it draws no clean
-            // vouching for a sync the store refused.
-            if (!Number.isSafeInteger(timestamp) || timestamp > creds_js_1.MAX_EPOCH_SECONDS) {
-                return;
+            if (this.dirtyAccountSyncLatestMark === undefined || mark > this.dirtyAccountSyncLatestMark) {
+                this.dirtyAccountSyncLatestMark = mark;
             }
-            const previous = this.currentCreds?.lastAccountSyncTimestamp;
-            if (previous !== undefined) {
-                await this.sendDirtyClean('account_sync', previous);
-            }
-            // HB-1035 addendum 11: the persisted mark is
-            // monotonic — a stale or replayed mark at or below
-            // the persisted one still draws its clean (the
-            // recorded mark-equal behavior) but never regresses
-            // the store into a clean+save ping-pong.
-            if (previous === undefined || timestamp > previous) {
-                await this.updateSessionCreds({ lastAccountSyncTimestamp: timestamp });
-            }
+            await this.handleAccountSyncMark();
             return;
         }
         if (type === 'groups') {
@@ -3064,6 +3492,66 @@ class ClientFacade {
         }
     }
     /**
+     * HB-1035 addendum 14 (3.0.22): answer the newest
+     * account_sync mark. Marks coalesce onto dirtyAccountSyncLatestMark
+     * at enqueue, so this runs at most once per queued link
+     * however many marks folded into it; a mark at or below
+     * the one a completed clean already vouched for, replayed
+     * inside the coalesce window, draws no second clean (the
+     * groups window pattern). The addendum 11 monotonic
+     * semantics stand: the persisted mark never regresses,
+     * and a mark-equal replay OUTSIDE the window still draws
+     * its recorded clean.
+     */
+    async handleAccountSyncMark() {
+        const timestamp = this.dirtyAccountSyncLatestMark;
+        if (timestamp === undefined) {
+            return;
+        }
+        if (this.dirtyAccountSyncCleanedMark !== undefined &&
+            timestamp <= this.dirtyAccountSyncCleanedMark &&
+            Date.now() - this.dirtyAccountSyncCleanedAt < DIRTY_ACCOUNT_SYNC_COALESCE_MS) {
+            return;
+        }
+        try {
+            // HB-1035 addendum 14 (facet 3): the account_sync
+            // clean vouches that the sync the mark names has
+            // happened — with app-state keys stored, the resync
+            // runs first and a failed resync draws no clean and
+            // persists no mark (the server re-marks, and the
+            // retry syncs then). Without keys there is nothing
+            // to sync with, so the bookkeeping clean of addendum
+            // 6 stands as recorded.
+            if (this.appStateKeysAvailable()) {
+                const synced = await this.runAppStateResync();
+                if (!synced) {
+                    return;
+                }
+            }
+            const previous = this.currentCreds?.lastAccountSyncTimestamp;
+            if (previous !== undefined) {
+                await this.sendDirtyClean('account_sync', previous);
+            }
+            // HB-1035 addendum 11: the persisted mark is
+            // monotonic — a stale or replayed mark at or below
+            // the persisted one still draws its clean (the
+            // recorded mark-equal behavior) but never regresses
+            // the store into a clean+save ping-pong.
+            if (previous === undefined || timestamp > previous) {
+                await this.updateSessionCreds({ lastAccountSyncTimestamp: timestamp });
+            }
+            this.dirtyAccountSyncCleanedMark = Math.max(timestamp, previous ?? timestamp);
+            this.dirtyAccountSyncCleanedAt = Date.now();
+        }
+        catch (err) {
+            // A failed clean re-arms the window: the server's
+            // next mark retries instead of being coalesced into
+            // a clean that never landed.
+            this.dirtyAccountSyncCleanedAt = 0;
+            throw err;
+        }
+    }
+    /**
      * HB-1035 addendum 6: the recorded dirty-clean iq (set,
      * urn:xmpp:whatsapp:dirty). HB-520 addendum 3: a refused clean
      * (iq error) throws, so the account_sync mark is not persisted
@@ -3081,6 +3569,273 @@ class ClientFacade {
             ]
         });
         (0, iq_js_1.requireIqResult)(reply, 'dirty-clean');
+    }
+    /**
+     * HB-1035 addendum 14 (facet 5): replay the ib stanzas
+     * queued before the session opened, in arrival order.
+     * Called once the session is open and registered
+     * housekeeping has launched, so a replayed dirty mark
+     * answers after the init queries the flight shows first.
+     * Each replay re-enters handleIb, which re-judges the
+     * stanza against the now-open session.
+     */
+    replayPreOpenIb() {
+        if (this.ended || !this.isOpen || this.preOpenIbQueue.length === 0) {
+            return;
+        }
+        const queued = this.preOpenIbQueue;
+        this.preOpenIbQueue = [];
+        for (const node of queued) {
+            this.handleIb(node);
+        }
+    }
+    /** HB-1035 addendum 14: whether any app-state sync key is stored. */
+    appStateKeysAvailable() {
+        return (this.currentCreds?.appStateSyncKeys?.length ?? 0) > 0;
+    }
+    /**
+     * HB-1035 addendum 14 (facet 2): persist the keys a
+     * received appStateSyncKeyShare carried. Records merge by
+     * keyId (a re-share replaces its record), newest last,
+     * capped at MAX_APP_STATE_SYNC_KEYS with the oldest
+     * evicted first (written eviction policy: key rotation
+     * keeps the newest keys; an evicted key's patches can no
+     * longer verify, which the resync reports as a failed
+     * collection rather than adopting unverified state).
+     * Resolves only once the merged records are durable; then
+     * the resync fires — the key-share landing is one of its
+     * recorded triggers, including when ib/offline already
+     * passed with no keys stored.
+     */
+    async noteAppStateSyncKeyShare(keys) {
+        if (this.ended) {
+            throw new errors_js_1.SessionError('client-closed', 'the client was closed before the app-state key share could be stored');
+        }
+        if (!this.currentCreds) {
+            throw new errors_js_1.SessionError('no-credentials', 'app-state key share arrived before any credentials were loaded');
+        }
+        const incoming = [];
+        for (const key of keys) {
+            if (!(key?.keyId instanceof Uint8Array) || !(key?.keyData instanceof Uint8Array)) {
+                throw new errors_js_1.SessionError('bad-credentials', 'an app-state key share entry must carry byte keyId and keyData');
+            }
+            incoming.push({
+                keyId: Buffer.from(key.keyId).toString('base64'),
+                keyData: Buffer.from(key.keyData).toString('base64'),
+                ...(key.fingerprint instanceof Uint8Array ? { fingerprint: Buffer.from(key.fingerprint).toString('base64') } : {}),
+                ...(typeof key.timestamp === 'number' ? { timestamp: key.timestamp } : {})
+            });
+        }
+        const merged = [...(this.currentCreds.appStateSyncKeys ?? [])];
+        for (const record of incoming) {
+            const existing = merged.findIndex((entry) => entry.keyId === record.keyId);
+            if (existing >= 0) {
+                merged.splice(existing, 1);
+            }
+            merged.push(record);
+        }
+        while (merged.length > creds_js_1.MAX_APP_STATE_SYNC_KEYS) {
+            merged.shift();
+        }
+        // The creds snapshot boundary re-validates every record
+        // (canonical base64, exact keyData length, caps): a
+        // share carrying unusable key material fails here,
+        // structured, and the receive path leaves the message
+        // uncommitted for redelivery.
+        await this.updateSessionCreds({ appStateSyncKeys: merged });
+        this.triggerAppStateResync();
+    }
+    /** HB-1035 addendum 14 (facet 3): a committed history-sync message is a resync trigger. */
+    noteHistorySyncCommitted() {
+        this.triggerAppStateResync();
+    }
+    /**
+     * HB-1035 addendum 14 (facet 3): fire the app-state resync
+     * when keys are stored. Recorded triggers: key share
+     * landing, first history chunk committing, ib/offline
+     * drain completion, the account_sync dirty mark, and
+     * registration with keys already stored. Fire-and-forget:
+     * the run is single-flight and never rejects.
+     */
+    triggerAppStateResync() {
+        if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+            return;
+        }
+        void this.runAppStateResync();
+    }
+    /**
+     * HB-1035 addendum 14: the single-flight resync run.
+     * Triggers arriving mid-run queue exactly one more pass;
+     * the dirty-clean gate awaits this and reads its verdict.
+     * Never rejects — failure is the false verdict plus the
+     * 'appstate-sync' event.
+     */
+    runAppStateResync() {
+        if (this.appStateResyncInFlight) {
+            this.appStateResyncQueued = true;
+            return this.appStateResyncInFlight;
+        }
+        const run = (async () => {
+            let synced = false;
+            do {
+                this.appStateResyncQueued = false;
+                synced = await this.executeAppStateResync();
+            } while (this.appStateResyncQueued && !this.ended && this.isOpen);
+            return synced;
+        })();
+        this.appStateResyncInFlight = run;
+        const clear = () => {
+            if (this.appStateResyncInFlight === run) {
+                this.appStateResyncInFlight = undefined;
+            }
+        };
+        run.then(clear, clear);
+        return run;
+    }
+    /**
+     * HB-1035 addendum 14: one resync pass — fetch every
+     * recorded collection through the patcher (snapshot/patch
+     * application and MAC verification live there), persist
+     * the adopted states through the creds boundary, and
+     * surface the outcome. A pass whose connection died
+     * mid-flight (generation moved, session closed) persists
+     * and emits nothing; the next trigger on the new
+     * connection re-fetches from the persisted versions.
+     */
+    async executeAppStateResync() {
+        if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+            return false;
+        }
+        const generation = this.appStateResyncGeneration;
+        let result;
+        try {
+            result = await this.ensureAppStatePatcher().fetchCollections(appstate_js_1.APP_STATE_COLLECTIONS);
+        }
+        catch (err) {
+            if (generation === this.appStateResyncGeneration && !this.ended) {
+                this.events.emit('appstate-sync', {
+                    status: 'failed',
+                    collections: [],
+                    failed: [...appstate_js_1.APP_STATE_COLLECTIONS],
+                    code: err instanceof errors_js_1.KernelError ? err.code : 'unknown'
+                });
+            }
+            return false;
+        }
+        if (generation !== this.appStateResyncGeneration || this.ended || !this.isOpen) {
+            return false;
+        }
+        // Persist the adopted states beside whatever collections
+        // earlier passes stored; the creds boundary re-validates
+        // the serialized records (hash/map shapes, caps).
+        const patcher = this.ensureAppStatePatcher();
+        const collections = { ...(this.currentCreds?.appStateCollections ?? {}) };
+        let adopted = false;
+        for (const fetched of result.collections) {
+            const state = patcher.collectionState(fetched.collection);
+            if (state === undefined) {
+                continue;
+            }
+            // A collection that adopted nothing (still the
+            // pristine version-0 state) and has no earlier
+            // persisted record stays absent from the creds:
+            // a failed verification must not write state the
+            // sync never earned.
+            if (state.version === 0 && state.indexValueMap.size === 0 && collections[fetched.collection] === undefined) {
+                continue;
+            }
+            const indexValueMap = {};
+            for (const [indexMac, valueMac] of state.indexValueMap) {
+                indexValueMap[indexMac] = Buffer.from(valueMac).toString('base64');
+            }
+            collections[fetched.collection] = {
+                version: state.version,
+                hash: Buffer.from(state.hash).toString('base64'),
+                indexValueMap
+            };
+            adopted = true;
+        }
+        try {
+            if (adopted) {
+                await this.updateSessionCreds({ appStateCollections: collections });
+            }
+        }
+        catch (err) {
+            if (generation === this.appStateResyncGeneration && !this.ended) {
+                this.events.emit('appstate-sync', {
+                    status: 'failed',
+                    collections: [],
+                    failed: [...appstate_js_1.APP_STATE_COLLECTIONS],
+                    code: err instanceof errors_js_1.KernelError ? err.code : 'unknown'
+                });
+            }
+            return false;
+        }
+        if (generation !== this.appStateResyncGeneration || this.ended) {
+            return false;
+        }
+        this.events.emit('appstate-sync', {
+            status: result.failed.length === 0 ? 'synced' : 'failed',
+            collections: result.collections.map((fetched) => ({
+                name: fetched.collection,
+                version: fetched.version,
+                actions: fetched.actions
+            })),
+            failed: result.failed,
+            ...(result.failed.length > 0 ? { code: 'service/app-state-sync-failed' } : {})
+        });
+        return result.failed.length === 0;
+    }
+    /**
+     * HB-1035 addendum 14: the core patcher over the creds key
+     * store. The provider reads the live creds on every call:
+     * keys() derives from the newest stored key (greatest
+     * share timestamp, latest record on a tie), keysFor()
+     * derives from the record a patch/snapshot names, and
+     * state() seeds a collection from its persisted record.
+     * Derivation is the recorded HKDF construction in
+     * services/appstate.ts; key material never leaves the
+     * creds boundary except as derived working keys inside
+     * the patcher.
+     */
+    ensureAppStatePatcher() {
+        if (this.appStatePatcher !== undefined) {
+            return this.appStatePatcher;
+        }
+        const provider = {
+            keys: () => {
+                const records = this.currentCreds?.appStateSyncKeys ?? [];
+                let newest;
+                for (const record of records) {
+                    if (newest === undefined || (record.timestamp ?? 0) >= (newest.timestamp ?? 0)) {
+                        newest = record;
+                    }
+                }
+                return newest === undefined
+                    ? undefined
+                    : (0, appstate_js_1.deriveAppStateKeyMaterial)(Buffer.from(newest.keyId, 'base64'), Buffer.from(newest.keyData, 'base64'));
+            },
+            keysFor: (keyId) => {
+                const wanted = Buffer.from(keyId).toString('base64');
+                const record = (this.currentCreds?.appStateSyncKeys ?? []).find((entry) => entry.keyId === wanted);
+                return record === undefined
+                    ? undefined
+                    : (0, appstate_js_1.deriveAppStateKeyMaterial)(Buffer.from(record.keyId, 'base64'), Buffer.from(record.keyData, 'base64'));
+            },
+            state: (collection) => {
+                const record = this.currentCreds?.appStateCollections?.[collection];
+                if (record === undefined) {
+                    return undefined;
+                }
+                const indexValueMap = new Map();
+                for (const [indexMac, valueMac] of Object.entries(record.indexValueMap)) {
+                    indexValueMap.set(indexMac, Buffer.from(valueMac, 'base64'));
+                }
+                return { version: record.version, hash: Buffer.from(record.hash, 'base64'), indexValueMap };
+            }
+        };
+        this.appStatePatcher = new appstate_js_1.AppStatePatcher(this, provider);
+        return this.appStatePatcher;
     }
     /**
      * HB-1035 addendum 1: ack one inbound message/notification/receipt
@@ -3217,11 +3972,11 @@ class ClientFacade {
             this.keepAliveTimer = undefined;
         }
     }
-    ensurePreKeyUpload() {
+    ensurePreKeyUpload(prefetch) {
         if (this.preKeyUploadInFlight) {
             return this.preKeyUploadInFlight;
         }
-        const run = this.runPreKeyUpload();
+        const run = this.runPreKeyUpload(prefetch);
         this.preKeyUploadInFlight = run;
         const clear = () => {
             if (this.preKeyUploadInFlight === run) {
@@ -3231,10 +3986,10 @@ class ClientFacade {
         run.then(clear, clear);
         return run;
     }
-    async runPreKeyUpload() {
-        await this.runPreKeyPass(() => this.executePreKeyUpload());
+    async runPreKeyUpload(prefetch) {
+        await this.runPreKeyPass(() => this.executePreKeyUpload(prefetch));
     }
-    async executePreKeyUpload() {
+    async executePreKeyUpload(prefetch) {
         try {
             // Pass one mints no one-time keys: it only guarantees a local
             // signed pre-key exists and reports whether it changed.
@@ -3242,7 +3997,11 @@ class ClientFacade {
             // HB-895 add. 5: validate the resolved shape before the
             // derefs below (signedPreKeyChanged, preKeys.length).
             const initial = snapshotOwnPreKeyBundle(initialResolved);
-            const serverCount = await this.queryServerPreKeyCount();
+            // HB-1035 addendum 14: registered housekeeping already
+            // put the count iq on the wire in recorded order; a
+            // prefetched count (including its failure verdict,
+            // undefined) is consumed instead of re-asking.
+            const serverCount = prefetch !== undefined ? prefetch.count : await this.queryServerPreKeyCount();
             if (serverCount !== undefined &&
                 serverCount >= PREKEY_SUFFICIENT_COUNT &&
                 !initial.signedPreKeyChanged &&
@@ -3690,6 +4449,10 @@ class ClientFacade {
             if (this.machine.state === 'registered') {
                 this.onRegistered();
             }
+            // HB-1035 addendum 14 (facet 5): the session is open
+            // and registered housekeeping has launched — replay
+            // the ib stanzas queued from the early-frame window.
+            this.replayPreOpenIb();
         }
         catch (err) {
             this.cleanupFailedAttempt();
@@ -4813,7 +5576,13 @@ class ClientFacade {
                 // settle, so end()/transport close clear every
                 // armed timer instead of leaving it (and the
                 // stanza closure) pending past the client.
+                // Addendum 13: at the cap the stanza joins the
+                // overflow deadline queue instead of losing
+                // its bound — a handler that never settles
+                // still acks at ACK_SETTLE_BOUND_MS, served by
+                // the one shared overflow timer.
                 let bound;
+                let overflowEntry;
                 if (this.ackBoundTimers.size < MAX_ACK_BOUND_TIMERS) {
                     bound = setTimeout(() => {
                         if (bound !== undefined) {
@@ -4824,10 +5593,24 @@ class ClientFacade {
                     bound.unref?.();
                     this.ackBoundTimers.add(bound);
                 }
+                else {
+                    overflowEntry = { deadline: Date.now() + ACK_SETTLE_BOUND_MS, ackOnce };
+                    this.ackOverflowEntries.add(overflowEntry);
+                    if (this.ackOverflowTimer === undefined) {
+                        this.armAckOverflowTimer();
+                    }
+                }
                 void Promise.allSettled(handlerSettlements).then((results) => {
                     if (bound !== undefined) {
                         clearTimeout(bound);
                         this.ackBoundTimers.delete(bound);
+                    }
+                    if (overflowEntry !== undefined) {
+                        this.ackOverflowEntries.delete(overflowEntry);
+                        if (this.ackOverflowEntries.size === 0 && this.ackOverflowTimer !== undefined) {
+                            clearTimeout(this.ackOverflowTimer);
+                            this.ackOverflowTimer = undefined;
+                        }
                     }
                     const declined = results.some((r) => r.status === 'fulfilled' && r.value === exports.ACK_DECLINED);
                     if (!declined) {
@@ -4916,6 +5699,21 @@ class ClientFacade {
         // belongs to the connection that just died — the next
         // session's first groups mark fetches afresh.
         this.dirtyGroupsFetchedAt = 0;
+        // HB-1035 addendum 14 (3.0.22): the account_sync
+        // coalesce state belongs to the dead connection too —
+        // the next session answers its first mark afresh
+        // instead of coalescing it into a clean the dead
+        // session may never have delivered.
+        this.dirtyAccountSyncLatestMark = undefined;
+        this.dirtyAccountSyncCleanedMark = undefined;
+        this.dirtyAccountSyncCleanedAt = 0;
+        // HB-1035 addendum 14: the pre-open ib queue, the
+        // announced presence name and any in-flight resync all
+        // belong to the connection that just died — the next
+        // session queues, announces and syncs afresh.
+        this.preOpenIbQueue = [];
+        this.announcedPresenceName = undefined;
+        this.appStateResyncGeneration += 1;
         const unexpected = info.unexpected || failureClose;
         this.isOpen = false;
         // HB-1023: the keepalive belongs to the connection that
@@ -5010,12 +5808,32 @@ class ClientFacade {
                     // state already moved; recovery scheduling below stands
                 }
             }
+            // HB-1053: a terminal server verdict (401/403/411/440)
+            // revokes the session itself — reconnecting replays
+            // the same refusal until the attempt budget burns
+            // down through five futile cycles. Drive the machine
+            // to `failed` at once through the attempts-exhausted
+            // edge, with the revocation named as the cause, and
+            // schedule nothing. Transient codes (408 timeout,
+            // 5xx) keep the reconnect path below.
+            const serverRevoked = serverClose !== undefined && TERMINAL_SERVER_CLOSE_CODES.has(serverClose.code);
+            if (serverRevoked && this.machine.can('attempts-exhausted')) {
+                try {
+                    this.transition('attempts-exhausted');
+                }
+                catch {
+                    // state already moved; the scheduling gate below reads it
+                }
+            }
             if (this.reconnectEnabled && this.machine.state !== 'failed') {
                 this.events.emit('connection', { state: 'reconnecting' });
                 this.reconnectTimer.schedule();
             }
             else {
-                this.events.emit('connection', { state: 'closed', reason: info.reason ?? 'transport closed' });
+                this.events.emit('connection', {
+                    state: 'closed',
+                    reason: serverRevoked && serverClose !== undefined ? `server-revoked-${serverClose.code}` : (info.reason ?? 'transport closed')
+                });
             }
         }
     }
@@ -5025,6 +5843,13 @@ class ClientFacade {
         this.stopQrChain();
         this.pendingServerClose = undefined;
         this.cipher = undefined;
+        // HB-1035 addendum 14: a failed attempt's queued ib
+        // stanzas and presence announcement die with it, and a
+        // resync still settling against the dead attempt must
+        // not persist into the next one.
+        this.preOpenIbQueue = [];
+        this.announcedPresenceName = undefined;
+        this.appStateResyncGeneration += 1;
         // HB-721 add. 3: a failed attempt must not keep the version
         // memo. onTransportClosed clears it on every drop, but a
         // handshake failure WITHOUT a close (a silent server, a

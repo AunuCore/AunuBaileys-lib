@@ -59,13 +59,31 @@ export type CommunitySetting = 'announcement' | 'not_announcement' | 'locked' | 
 export type CommunityMemberAddMode = 'admin_add' | 'all_member_add';
 export type CommunityJoinApprovalState = 'on' | 'off';
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-export declare const parseCommunityNode: (community: BinaryNode | undefined, participantBudget?: number) => CommunityMetadata;
+export declare const parseCommunityNode: (community: BinaryNode | undefined, participantBudget?: number, pinnedId?: string) => CommunityMetadata;
 export declare class CommunitiesService implements DomainService {
     private readonly port;
     private readonly bus?;
     readonly name = "communities";
     private readonly iq;
+    /**
+     * HB-1004 addendum 204: the bus emit slot, snapshotted
+     * and bound at construction. Every emit site read
+     * `this.bus?.emit` live, so an emit getter turning
+     * hostile after construction threw raw AFTER the write
+     * had landed — and in mutate()'s catch path the emit
+     * throw replaced the original failure.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    /**
+     * HB-1004 addendum 204: forward one event through the
+     * bound snapshot, isolated — a host emit that throws
+     * synchronously (or returns a rejecting thenable)
+     * loses this event only; it must never fail a call
+     * whose write already landed, nor replace the
+     * original error on a failure path.
+     */
+    private emitEvent;
     start(): void;
     dispose(): void;
     private communityQuery;

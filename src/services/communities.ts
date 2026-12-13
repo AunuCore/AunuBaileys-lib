@@ -19,6 +19,7 @@ import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import { copyGroupMetadata, parseGroupNode, participantOutcomeStatus, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
@@ -86,7 +87,7 @@ export type CommunityJoinApprovalState = 'on' | 'off'
 
 const MAX_PARTICIPANTS = 1024
 
-/** HB-982 addendum 41: roster entries examined per community parse (mirrors groups) — the participant cap counts valid unique participants. */
+/** HB-982 addendum 41: roster entries examined per community parse (mirrors groups) — the participant cap counts valid unique participants. HB-982 addendum 108: the budget counts every child examined, whatever its tag, in the node parse and the response/outcome scans below. */
 const MAX_PARTICIPANT_EXAMINE = 8192
 
 /** HB-982 addendum 56: entries examined per bulk community pass — the community cap counts entries that pass validation. */
@@ -246,7 +247,16 @@ const canonicalOutboundUser = (value: string, what: string): string => {
 	const parsed = parseJid(value)
 	if (parsed === undefined) {
 		if (/^\d+$/.test(value)) {
-			return `${value.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`
+			// HB-849 addendum 18: the bare branch skipped
+			// the 32-digit cap the qualified branch below
+			// enforces, so a 100-digit bare participant
+			// departed while its qualified spelling was
+			// refused. The stripped spelling takes the
+			// same cap.
+			const user = value.replace(/^0+(?=\d)/, '')
+			if (/^(?:0|[1-9][0-9]{0,31})$/.test(user)) {
+				return `${user}@s.whatsapp.net`
+			}
 		}
 
 		throw new KernelError('service/invalid-request', `${what} must be a user jid`, {})
@@ -315,54 +325,75 @@ const assertParticipants = (participants: string[], what: string): string[] => {
 	// examined budget keeps a lying iterator bounded, and an
 	// absurd claimed length is refused before any element is
 	// read (HB-982 addendum 9).
-	if (participants.length > MAX_PARTICIPANTS * 64) {
+	// HB-1004 addendum 203: the length claim and the walk
+	// below were read outside any guard — a throwing length
+	// getter or iterator escaped raw without a code (the
+	// lying-length facet was closed by addendum 74, the
+	// throwing one was not). Both reads take the structured
+	// refusal.
+	let claimedLength: number
+	try {
+		claimedLength = participants.length
+	} catch {
+		throw new KernelError('service/invalid-request', `${what} participants could not be read (an accessor threw)`, {})
+	}
+
+	if (claimedLength > MAX_PARTICIPANTS * 64) {
 		throw new KernelError(
 			'service/invalid-request',
-			`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${participants.length}`,
-			{ count: participants.length, max: MAX_PARTICIPANTS }
+			`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got ${claimedLength}`,
+			{ count: claimedLength, max: MAX_PARTICIPANTS }
 		)
 	}
 	const participantList: string[] = []
 	const seenParticipants = new Set<string>()
 	let examinedParticipants = 0
-	for (const participant of participants as unknown[]) {
-		examinedParticipants++
-		if (examinedParticipants > MAX_PARTICIPANTS * 64) {
-			throw new KernelError(
-				'service/invalid-request',
-				`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got more than ${MAX_PARTICIPANTS}`,
-				{ count: examinedParticipants, max: MAX_PARTICIPANTS }
-			)
+	try {
+		for (const participant of participants as unknown[]) {
+			examinedParticipants++
+			if (examinedParticipants > MAX_PARTICIPANTS * 64) {
+				throw new KernelError(
+					'service/invalid-request',
+					`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got more than ${MAX_PARTICIPANTS}`,
+					{ count: examinedParticipants, max: MAX_PARTICIPANTS }
+				)
+			}
+
+			// HB-851 addendum 2: whitespace-only is not a jid.
+			// HB-1018 add. 14: whitespace anywhere in an identifier neither.
+			if (!isCleanIdentifier(participant)) {
+				throw new KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {})
+			}
+
+			// HB-795 addendum 29: dedupe and the wire both carry
+			// the canonical spelling — a device-suffixed or
+			// leading-zero copy of a listed participant is the
+			// same participant, not a second one.
+			// HB-849 addendum 11: the spelling is also the
+			// domain binding — a non-user address refuses
+			// here, before any stanza is sent.
+			const participantId = canonicalOutboundUser(participant, `${what} participants`)
+			if (seenParticipants.has(participantId)) {
+				continue
+			}
+
+			if (participantList.length >= MAX_PARTICIPANTS) {
+				throw new KernelError(
+					'service/invalid-request',
+					`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got more than ${MAX_PARTICIPANTS}`,
+					{ count: participantList.length + 1, max: MAX_PARTICIPANTS }
+				)
+			}
+
+			seenParticipants.add(participantId)
+			participantList.push(participantId)
+		}
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
 		}
 
-		// HB-851 addendum 2: whitespace-only is not a jid.
-		// HB-1018 add. 14: whitespace anywhere in an identifier neither.
-		if (!isCleanIdentifier(participant)) {
-			throw new KernelError('service/invalid-request', `${what} participants must be non-empty string jids`, {})
-		}
-
-		// HB-795 addendum 29: dedupe and the wire both carry
-		// the canonical spelling — a device-suffixed or
-		// leading-zero copy of a listed participant is the
-		// same participant, not a second one.
-		// HB-849 addendum 11: the spelling is also the
-		// domain binding — a non-user address refuses
-		// here, before any stanza is sent.
-		const participantId = canonicalOutboundUser(participant, `${what} participants`)
-		if (seenParticipants.has(participantId)) {
-			continue
-		}
-
-		if (participantList.length >= MAX_PARTICIPANTS) {
-			throw new KernelError(
-				'service/invalid-request',
-				`${what} accepts at most ${MAX_PARTICIPANTS} participants per call, got more than ${MAX_PARTICIPANTS}`,
-				{ count: participantList.length + 1, max: MAX_PARTICIPANTS }
-			)
-		}
-
-		seenParticipants.add(participantId)
-		participantList.push(participantId)
+		throw new KernelError('service/invalid-request', `${what} participants could not be read (an accessor threw)`, {})
 	}
 
 	if (participantList.length === 0) {
@@ -421,6 +452,25 @@ const strictNonNegativeInt = (value: unknown): number | undefined => {
 }
 
 /**
+ * HB-897 addendum 5 (mirrors groups): epoch-second fields
+ * share the tree's 2100-01-01 ceiling and a size beyond the
+ * membership ceiling reads as unstated — a strict integer
+ * outside the representable range is not a stated fact.
+ */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+const MAX_GROUP_SIZE = 1_000_000
+
+const strictEpochSeconds = (value: unknown): number | undefined => {
+	const parsed = strictNonNegativeInt(value)
+	return parsed !== undefined && parsed <= MAX_EPOCH_SECONDS ? parsed : undefined
+}
+
+const strictGroupSize = (value: unknown): number | undefined => {
+	const parsed = strictNonNegativeInt(value)
+	return parsed !== undefined && parsed <= MAX_GROUP_SIZE ? parsed : undefined
+}
+
+/**
  * HB-609 addendum 63: the first child of a tag used to win
  * unconditionally, so a blank or broken first candidate
  * shadowed the valid field behind it (mirrors the group
@@ -443,12 +493,18 @@ const usableDescriptionBodyOf = (descNode: BinaryNode): string | undefined => {
 }
 
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-export const parseCommunityNode = (community: BinaryNode | undefined, participantBudget = MAX_PARTICIPANTS): CommunityMetadata => {
+export const parseCommunityNode = (community: BinaryNode | undefined, participantBudget = MAX_PARTICIPANTS, pinnedId?: string): CommunityMetadata => {
 	if (!community) {
 		throw new KernelError('communities/invalid-response', 'community response carried no community node', {})
 	}
 
-	const rawId = attrOf(community, 'id')
+	// HB-1004 addendum 202: a caller that already pinned the
+	// id (the bulk dedup pre-check) hands it in — re-reading
+	// attrs.id here let a flipping getter answer one id to
+	// the pre-check and another to the parse, so the record
+	// keyed under the flipped id and shadowed its twin
+	// (mirrors the group parser).
+	const rawId = pinnedId ?? attrOf(community, 'id')
 	if (!rawId) {
 		throw new KernelError('communities/invalid-response', 'community node carried no id', {})
 	}
@@ -491,9 +547,25 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 	// HB-982 addendum 41: the cap counts valid UNIQUE participants
 	// (mirrors groups) — raw counting let invalid/duplicate
 	// entries spend the roster budget ahead of a valid one.
-	const seenParticipantIds = new Set<string>()
-	let participantsExamined = 0
+	// HB-795 addendum 44 / HB-897 addendum 6 (mirrors groups):
+	// uniqueness is cross-form (every identity form an entry
+	// carries keys one slot, later forms merge their fields),
+	// and unique participants past the storage cap still
+	// count toward the size fallback.
+	const seenIdentities = new Map<string, GroupParticipant | undefined>()
+	let seenParticipantCount = 0
+	// HB-982 addendum 108: the examined budget counted only
+	// participant children, so junk-tag children never spent
+	// it — a node whose fields never settle (no parent, no
+	// addressing mode) walked its whole content, however
+	// long. Every child examined spends the budget now.
+	let childrenExamined = 0
 	for (const { tag, node: entry } of iterateChildren(community)) {
+		childrenExamined += 1
+		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
 		if (tag !== 'participant') {
 			seenTags.add(tag)
 			if (tag === 'description') {
@@ -556,32 +628,89 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 					}
 				}
 			}
-		} else if (participants.length < participantCap && participantsExamined < MAX_PARTICIPANT_EXAMINE) {
-			participantsExamined += 1
+		} else {
 			const participantId = userAddressOf(participantIdOf(entry))
-			if (participantId && !seenParticipantIds.has(participantId)) {
-				seenParticipantIds.add(participantId)
-				const participant: GroupParticipant = { id: participantId }
-				const admin = nonBlankId(attrOf(entry, 'type'))
-				if (admin !== undefined && RECORDED_PARTICIPANT_ADMIN.has(admin)) {
-					participant.admin = admin
+			if (participantId) {
+				const idUser = participantId.split('@')[0] as string
+				const idIsLid = participantId.endsWith('@lid')
+				// HB-849 addendum 16 (mirrors groups): an
+				// identity field in the id's own domain
+				// naming a different userpart is omitted;
+				// a cross-domain field is the legitimate
+				// PN<->LID pairing and stands.
+				const phoneCandidate = pnAddressOf(nonBlankId(attrOf(entry, 'phone_number')))
+				const phoneNumber =
+					phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate
+				const lidCandidate = lidAddressOf(nonBlankId(attrOf(entry, 'lid')))
+				const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate
+				const adminCandidate = nonBlankId(attrOf(entry, 'type'))
+				const admin = adminCandidate !== undefined && RECORDED_PARTICIPANT_ADMIN.has(adminCandidate) ? adminCandidate : undefined
+				const identities = [participantId, phoneNumber, lid].filter((identity): identity is string => identity !== undefined)
+				let matched = false
+				let existing: GroupParticipant | undefined
+				for (const identity of identities) {
+					if (seenIdentities.has(identity)) {
+						matched = true
+						existing = seenIdentities.get(identity)
+						break
+					}
 				}
 
-				const phoneNumber = pnAddressOf(nonBlankId(attrOf(entry, 'phone_number')))
-				if (phoneNumber !== undefined) {
-					participant.phoneNumber = phoneNumber
-				}
+				if (matched) {
+					if (existing !== undefined) {
+						// HB-795 addendum 44 (mirrors groups):
+						// an exact same-id duplicate keeps the
+						// first copy's admin verdict (addendum
+						// 9); a cross-form match completes it.
+						if (existing.id !== participantId && existing.admin === undefined && admin !== undefined) {
+							existing.admin = admin
+						}
 
-				const lid = lidAddressOf(nonBlankId(attrOf(entry, 'lid')))
-				if (lid !== undefined) {
-					participant.lid = lid
-				}
+						if (existing.phoneNumber === undefined && phoneNumber !== undefined) {
+							existing.phoneNumber = phoneNumber
+						}
 
-				participants.push(participant)
+						if (existing.lid === undefined && lid !== undefined) {
+							existing.lid = lid
+						}
+					}
+
+					for (const identity of identities) {
+						seenIdentities.set(identity, existing)
+					}
+				} else {
+					seenParticipantCount += 1
+					let stored: GroupParticipant | undefined
+					if (participants.length < participantCap) {
+						stored = { id: participantId }
+						if (admin !== undefined) {
+							stored.admin = admin
+						}
+
+						if (phoneNumber !== undefined) {
+							stored.phoneNumber = phoneNumber
+						}
+
+						if (lid !== undefined) {
+							stored.lid = lid
+						}
+
+						participants.push(stored)
+					}
+
+					for (const identity of identities) {
+						seenIdentities.set(identity, stored)
+					}
+				}
 			}
 		}
 
-		if (participants.length >= participantCap && fieldsSettled()) {
+		// HB-897 addendum 6 (mirrors groups): the walk no
+		// longer stops at the storage cap — unique
+		// participants past it still feed the size fallback,
+		// so the scan runs until the examined budget is
+		// spent and every field is settled.
+		if (childrenExamined >= MAX_PARTICIPANT_EXAMINE && fieldsSettled()) {
 			break
 		}
 	}
@@ -593,7 +722,11 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 	// non-decimal-integer forms Number() used to accept (' ',
 	// '0x10', '1.5'), so those fall back to the participant
 	// count like any other unstated size.
-	const size = strictNonNegativeInt(attrOf(community, 'size')) ?? participants.length
+	// HB-897 addenda 4/5/6 (mirrors groups): the size floors
+	// at the unique participants seen under the examined
+	// budget, and a size beyond the membership ceiling is
+	// unstated.
+	const size = Math.max(strictGroupSize(attrOf(community, 'size')) ?? 0, seenParticipantCount)
 
 	const metadata: CommunityMetadata = {
 		id,
@@ -626,7 +759,9 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 
 	const creation = attrOf(community, 'creation')
 	if (creation !== undefined) {
-		const parsed = strictNonNegativeInt(creation)
+		// HB-897 addendum 5 (mirrors groups): a stamp beyond
+		// the shared epoch ceiling is omitted, like absence.
+		const parsed = strictEpochSeconds(creation)
 		if (parsed !== undefined) {
 			metadata.creation = parsed
 		}
@@ -685,7 +820,18 @@ const copyCommunityMetadata = (metadata: CommunityMetadata): CommunityMetadata =
 const parseCommunityResponse = (result: BinaryNode, requested?: string): CommunityMetadata => {
 	let firstParsed: CommunityMetadata | undefined
 	let firstError: unknown
+	// HB-982 addendum 108: the scan counts every child
+	// examined — junk children ahead of the community
+	// answer used to be walked (and each candidate fully
+	// parsed) without bound, where the group mirror stops
+	// at its budget.
+	let childrenExamined = 0
 	for (const { tag, node } of iterateChildren(result)) {
+		childrenExamined += 1
+		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
 		if (tag !== 'community') {
 			continue
 		}
@@ -722,7 +868,15 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetadata => {
 	let firstParsed: GroupMetadata | undefined
 	let firstError: unknown
+	// HB-982 addendum 108: same examined budget as the
+	// community scan above.
+	let childrenExamined = 0
 	for (const { tag, node } of iterateChildren(result)) {
+		childrenExamined += 1
+		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
 		if (tag !== 'group') {
 			continue
 		}
@@ -761,7 +915,15 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
  * behind it. The first invite carrying a code wins.
  */
 const inviteCodeOf = (result: BinaryNode): string | undefined => {
+	// HB-982 addendum 108: same examined budget as the
+	// metadata scans above — every child examined spends it.
+	let childrenExamined = 0
 	for (const { tag, node } of iterateChildren(result)) {
+		childrenExamined += 1
+		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
 		if (tag !== 'invite') {
 			continue
 		}
@@ -810,13 +972,16 @@ const parseParticipantOutcomes = (
 	// budget bounds the scan (mirrors the groups parser).
 	let outcomesExamined = 0
 	for (const { tag: entryTag, node: entry } of iterateChildren(node)) {
-		if (entryTag !== 'participant') {
-			continue
-		}
-
+		// HB-982 addendum 108: junk-tag children spend the
+		// budget too — counting only participant entries
+		// let an unbounded junk prefix walk whole.
 		outcomesExamined++
 		if (outcomesExamined > MAX_PARTICIPANT_EXAMINE || outcomes.length >= MAX_PARTICIPANTS) {
 			break
+		}
+
+		if (entryTag !== 'participant') {
+			continue
 		}
 
 		const jid = participantIdOf(entry)
@@ -902,13 +1067,15 @@ const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[]
 	const seenRequests = new Set<string>()
 	let examinedRequests = 0
 	for (const { tag: requestTag, node: entry } of iterateChildren(node)) {
-		if (requestTag !== 'membership_approval_request') {
-			continue
-		}
-
+		// HB-982 addendum 108: junk-tag children spend the
+		// budget too, like the outcome scan above.
 		examinedRequests++
 		if (examinedRequests > MAX_APPROVAL_REQUESTS * 8) {
 			break
+		}
+
+		if (requestTag !== 'membership_approval_request') {
+			continue
 		}
 
 		const record = ((): Record<string, string> => {
@@ -918,31 +1085,64 @@ const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[]
 			// — one entry carrying 100_000 attrs cost a full
 			// copy. Copy at most the per-entry budget and
 			// skip oversize values.
+			// HB-982 addendum 108: Object.entries
+			// materialised the whole map (every value read)
+			// before the copy budget could break. The
+			// enumeration now walks keys lazily under its
+			// own examined budget, reading a value only
+			// when its key is examined.
 			let copied = 0
+			let attrsExamined = 0
 			// HB-1004 addendum 143: a throwing attrs getter
 			// is a malformed response entry, refused
 			// structurally instead of escaping raw.
-			let attrEntries: Array<[string, string]>
+			let attrsRecord: Record<string, unknown>
 			try {
-				attrEntries = Object.entries(entry.attrs ?? {})
+				const rawAttrs: unknown = entry.attrs
+				attrsRecord = rawAttrs !== null && typeof rawAttrs === 'object' ? (rawAttrs as Record<string, unknown>) : {}
 			} catch {
 				throw new KernelError('communities/invalid-response', 'approval request entry attributes could not be read', {})
 			}
 
-			for (const [name, value] of attrEntries) {
-				if (copied >= MAX_APPROVAL_ATTRS_PER_ENTRY) {
-					break
-				}
+			try {
+				for (const name in attrsRecord) {
+					attrsExamined += 1
+					if (attrsExamined > MAX_APPROVAL_ATTRS_PER_ENTRY * 8 || copied >= MAX_APPROVAL_ATTRS_PER_ENTRY) {
+						break
+					}
 
-				// HB-1018 addendum 79: a lone-surrogate
-				// value was copied verbatim into the
-				// host record — it states nothing
-				// well-formed, so it is omitted like a
-				// blank one.
-				if (typeof value === 'string' && value.length <= MAX_APPROVAL_ATTR_VALUE_CHARS && !hasLoneSurrogate(value)) {
-					record[name] = value
-					copied += 1
+					if (!Object.prototype.hasOwnProperty.call(attrsRecord, name)) {
+						continue
+					}
+
+					const value: unknown = attrsRecord[name]
+					// HB-1018 addendum 79: a lone-surrogate
+					// value was copied verbatim into the
+					// host record — it states nothing
+					// well-formed, so it is omitted like a
+					// blank one.
+					// HB-1018 addendum 92: a blank value
+					// states nothing either — a record
+					// {jid: ''} passed the stated-attribute
+					// check below, surfaced as a requester,
+					// and its '' dedupe key swallowed every
+					// later blank-jid request. Blank values
+					// are not copied; a record left with no
+					// copied attribute is skipped below, and
+					// a blank-jid record dedupes by its whole
+					// remaining record.
+					if (
+						typeof value === 'string' &&
+						value.length <= MAX_APPROVAL_ATTR_VALUE_CHARS &&
+						!hasLoneSurrogate(value) &&
+						value.trim().length > 0
+					) {
+						record[name] = value
+						copied += 1
+					}
 				}
+			} catch {
+				throw new KernelError('communities/invalid-response', 'approval request entry attributes could not be read', {})
 			}
 
 			return record
@@ -956,8 +1156,20 @@ const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[]
 		// device-suffixed spelling is the same request —
 		// dedupe keys on the canonical spelling, and the
 		// record carries it too.
+		// HB-849 addendum 19: the spelling helper only
+		// normalised — a newsletter, group or non-digit
+		// jid surfaced verbatim as a requester fact and
+		// dedupe key. The record's jid binds to the
+		// canonical capped user address like every other
+		// surfaced identity in this file; a present jid
+		// naming no user omits the record.
 		if (record['jid'] !== undefined) {
-			record['jid'] = canonicalParticipantSpelling(record['jid'])
+			const boundJid = userAddressOf(canonicalParticipantSpelling(record['jid']))
+			if (boundJid === undefined) {
+				continue
+			}
+
+			record['jid'] = boundJid
 		}
 
 		const requestKey = record['jid'] ?? JSON.stringify(record)
@@ -978,6 +1190,15 @@ const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[]
 export class CommunitiesService implements DomainService {
 	readonly name = 'communities'
 	private readonly iq: IqClient
+	/**
+	 * HB-1004 addendum 204: the bus emit slot, snapshotted
+	 * and bound at construction. Every emit site read
+	 * `this.bus?.emit` live, so an emit getter turning
+	 * hostile after construction threw raw AFTER the write
+	 * had landed — and in mutate()'s catch path the emit
+	 * throw replaced the original failure.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -1023,9 +1244,31 @@ export class CommunitiesService implements DomainService {
 			if (typeof emitSlot !== 'function') {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {})
 			}
+
+			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 
 		this.iq = new IqClient(port)
+	}
+
+	/**
+	 * HB-1004 addendum 204: forward one event through the
+	 * bound snapshot, isolated — a host emit that throws
+	 * synchronously (or returns a rejecting thenable)
+	 * loses this event only; it must never fail a call
+	 * whose write already landed, nor replace the
+	 * original error on a failure path.
+	 */
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+		if (this.busEmit === undefined) {
+			return
+		}
+
+		try {
+			settleThenable(this.busEmit(event, payload))
+		} catch {
+			// A throwing host bus loses this event only.
+		}
 	}
 
 	start(): void {}
@@ -1061,7 +1304,7 @@ export class CommunitiesService implements DomainService {
 	 * refetches the roster.
 	 */
 	private emitCommunityUpdate(update: Record<string, unknown>): void {
-		this.bus?.emit('groups.update', { groups: [update] })
+		this.emitEvent('groups.update', { groups: [update] })
 	}
 
 	/**
@@ -1078,7 +1321,7 @@ export class CommunitiesService implements DomainService {
 	 * the original failure.
 	 */
 	private emitCacheInvalidation(id: string): void {
-		this.bus?.emit('group-participants.update', { id })
+		this.emitEvent('group-participants.update', { id })
 	}
 
 	private async mutate<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -1103,7 +1346,7 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.bus?.emit('groups.upsert', { groups: [copyCommunityMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyCommunityMetadata(metadata)] })
 		return metadata
 	}
 
@@ -1172,7 +1415,7 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.bus?.emit('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
 		return metadata
 	}
 
@@ -1212,7 +1455,7 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.bus?.emit('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
 		return metadata
 	}
 
@@ -1284,43 +1527,53 @@ export class CommunitiesService implements DomainService {
 		// used to decide the verdict — an empty first
 		// container shadowed the listing behind it and the
 		// call resolved with no linked groups. Candidates
-		// are tried in order until one yields entries (the
-		// addendum 61 shape); a response with no container
-		// at all keeps the invalid-response refusal, and
-		// containers that all state no group are a genuine
-		// empty listing.
+		// are merged in order (addendum 70); a response with
+		// no container at all keeps the invalid-response
+		// refusal, and containers that all state no group
+		// are a genuine empty listing.
 		let linkedGroups: CommunityLinkedGroup[] = []
 		let sawSubGroups = false
+		// HB-609 addendum 70: candidates MERGE — a first
+		// container listing one group used to shadow the
+		// fuller listing behind it and the remaining groups
+		// vanished silently. Entries accumulate across
+		// containers (first copy of an id wins); the scan
+		// stops at the listing cap. The dedupe set
+		// therefore lives outside the candidate loop.
+		// HB-795 add. 9: a duplicated linked id was listed twice
+		// (the later copy's subject riding along as a second
+		// fact). The first copy of an id wins; a duplicate does
+		// not spend the listing cap either.
+		const seenLinkedIds = new Set<string>()
 		let candidatesExamined = 0
 		for (const { tag: candidateTag, node: subGroupsNode } of iterateChildren(result)) {
-			if (candidateTag !== 'sub_groups') {
-				continue
-			}
-
-			sawSubGroups = true
+			// HB-982 addendum 108: every child examined
+			// spends the budget, whatever its tag.
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 				break
 			}
 
-			linkedGroups = []
-			// HB-795 add. 9: a duplicated linked id was listed twice
-			// (the later copy's subject riding along as a second
-			// fact). The first copy of an id wins; a duplicate does
-			// not spend the listing cap either.
-			const seenLinkedIds = new Set<string>()
+			if (candidateTag !== 'sub_groups') {
+				continue
+			}
+
+			sawSubGroups = true
 			// HB-982 addendum 56: the cap counts entries that pass id
 			// validation — capping the raw scan first let 2048
 			// invalid entries shadow a valid linked group behind
 			// them. A separate examined budget bounds the scan.
 			let linkedExamined = 0
 			for (const { tag: groupTag, node: groupNode } of iterateChildren(subGroupsNode)) {
-				if (groupTag !== 'group') {
-					continue
-				}
+				// HB-982 addendum 108: junk-tag children
+				// spend the budget too.
 				linkedExamined += 1
 				if (linkedExamined > MAX_COMMUNITY_EXAMINE || linkedGroups.length >= MAX_COMMUNITIES) {
 					break
+				}
+
+				if (groupTag !== 'group') {
+					continue
 				}
 				const rawId = attrOf(groupNode, 'id')
 				if (!rawId) {
@@ -1349,7 +1602,10 @@ export class CommunitiesService implements DomainService {
 				// negatives, fractions, hex and rounded unsafe values
 				// as stated creation/size facts. A value that does not
 				// parse strictly is omitted, never fabricated.
-				const creation = strictNonNegativeInt(attrOf(groupNode, 'creation'))
+				// HB-897 addendum 5: the range ceilings apply
+				// here too — an out-of-range stamp or size is
+				// omitted like a garbage one.
+				const creation = strictEpochSeconds(attrOf(groupNode, 'creation'))
 				if (creation !== undefined) {
 					entry.creation = creation
 				}
@@ -1359,7 +1615,7 @@ export class CommunitiesService implements DomainService {
 					entry.owner = owner
 				}
 
-				const size = strictNonNegativeInt(attrOf(groupNode, 'size'))
+				const size = strictGroupSize(attrOf(groupNode, 'size'))
 				if (size !== undefined) {
 					entry.size = size
 				}
@@ -1367,7 +1623,7 @@ export class CommunitiesService implements DomainService {
 				linkedGroups.push(entry)
 			}
 
-			if (linkedGroups.length > 0) {
+			if (linkedGroups.length >= MAX_COMMUNITIES) {
 				break
 			}
 		}
@@ -1396,7 +1652,7 @@ export class CommunitiesService implements DomainService {
 		)
 		// HB-865 add. 3: the left community's cached metadata must
 		// not keep being served as if still a member.
-		this.bus?.emit('group-participants.update', { id: communityId, action: 'remove' })
+		this.emitEvent('group-participants.update', { id: communityId, action: 'remove' })
 	}
 
 	async communityUpdateSubject(jid: string, subject: string): Promise<void> {
@@ -1423,30 +1679,52 @@ export class CommunitiesService implements DomainService {
 		// no candidate parses at all. A response with no
 		// container keeps the invalid-response refusal.
 		let records: Record<string, string>[] = []
+		const seenRecordKeys = new Set<string>()
 		let sawRequests = false
 		let sawCleanParse = false
 		let firstError: unknown
 		let candidatesExamined = 0
 		for (const { tag: candidateTag, node } of iterateChildren(result)) {
-			if (candidateTag !== 'membership_approval_requests') {
-				continue
-			}
-
-			sawRequests = true
+			// HB-982 addendum 108: every child examined
+			// spends the budget, whatever its tag.
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 				break
 			}
 
+			if (candidateTag !== 'membership_approval_requests') {
+				continue
+			}
+
+			sawRequests = true
+
 			try {
-				records = parseApprovalRequestRecords(node)
+				// HB-609 addendum 70: candidates merge —
+				// a partial first container used to shadow
+				// the records behind it. The cross-
+				// container dedupe mirrors the parser's
+				// own (HB-795 addendum 26): by jid when
+				// stated, else by the whole record; first
+				// copy wins.
+				for (const record of parseApprovalRequestRecords(node)) {
+					if (records.length >= MAX_APPROVAL_REQUESTS) {
+						break
+					}
+
+					const recordKey = record['jid'] !== undefined ? `jid:${record['jid']}` : JSON.stringify(record)
+					if (!seenRecordKeys.has(recordKey)) {
+						seenRecordKeys.add(recordKey)
+						records.push(record)
+					}
+				}
+
 				sawCleanParse = true
 			} catch (error) {
 				firstError ??= error
 				continue
 			}
 
-			if (records.length > 0) {
+			if (records.length >= MAX_APPROVAL_REQUESTS) {
 				break
 			}
 		}
@@ -1503,28 +1781,48 @@ export class CommunitiesService implements DomainService {
 			let sawActionNode = false
 			let candidatesExamined = 0
 			for (const { tag: wrapperTag, node: wrapper } of iterateChildren(result)) {
+				// HB-982 addendum 108: every child examined
+				// spends the shared budget, whatever its tag.
+				candidatesExamined += 1
+				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+					break
+				}
+
 				if (wrapperTag !== 'membership_requests_action') {
 					continue
 				}
 
 				for (const { tag: actionTag, node: actionNode } of iterateChildren(wrapper)) {
-					if (actionTag !== action) {
-						continue
-					}
-
-					sawActionNode = true
 					candidatesExamined += 1
 					if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 						break
 					}
 
-					outcomes = parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList)
-					if (outcomes.length > 0) {
+					if (actionTag !== action) {
+						continue
+					}
+
+					sawActionNode = true
+
+					// HB-609 addendum 70: candidates merge
+					// (first outcome per jid wins) — a
+					// partial first container used to shadow
+					// the fuller answer behind it and the
+					// missing-fill reported unstated
+					// failures. The scan stops once every
+					// requested participant is answered.
+					for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList)) {
+						if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
+							outcomes.push(outcome)
+						}
+					}
+
+					if (outcomes.length >= participantList.length) {
 						break
 					}
 				}
 
-				if (outcomes.length > 0 || candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				if (outcomes.length >= participantList.length || candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 					break
 				}
 			}
@@ -1545,7 +1843,7 @@ export class CommunitiesService implements DomainService {
 		// group cache serves; announce the applied subset.
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (applied.length > 0) {
-			this.bus?.emit('group-participants.update', {
+			this.emitEvent('group-participants.update', {
 				id,
 				participants: applied.map((entry) => entry.jid),
 				action
@@ -1588,18 +1886,32 @@ export class CommunitiesService implements DomainService {
 			let sawActionNode = false
 			let candidatesExamined = 0
 			for (const { tag: candidateTag, node: actionNode } of iterateChildren(result)) {
-				if (candidateTag !== action) {
-					continue
-				}
-
-				sawActionNode = true
+				// HB-982 addendum 108: every child examined
+				// spends the budget, whatever its tag.
 				candidatesExamined += 1
 				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 					break
 				}
 
-				outcomes = parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList)
-				if (outcomes.length > 0) {
+				if (candidateTag !== action) {
+					continue
+				}
+
+				sawActionNode = true
+
+				// HB-609 addendum 70: candidates merge
+				// (first outcome per jid wins), stopping
+				// once every requested participant is
+				// answered — a partial first container
+				// used to shadow the fuller answer
+				// behind it.
+				for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList)) {
+					if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
+						outcomes.push(outcome)
+					}
+				}
+
+				if (outcomes.length >= participantList.length) {
 					break
 				}
 			}
@@ -1621,7 +1933,7 @@ export class CommunitiesService implements DomainService {
 		// dropped instead of serving the pre-write participants.
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (applied.length > 0) {
-			this.bus?.emit('group-participants.update', {
+			this.emitEvent('group-participants.update', {
 				id,
 				participants: applied.map((entry) => entry.jid),
 				action
@@ -1694,7 +2006,11 @@ export class CommunitiesService implements DomainService {
 		// empty string) state no description in the emit —
 		// carrying description:'' read as "set to empty", not
 		// "deleted", against the wire delete just sent.
-		this.emitCommunityUpdate({ id: communityId, ...(description ? { description } : {}), descriptionId: id })
+		// HB-912 addendum 9: the delete states description:
+		// null explicitly — an id-only emit merged as a
+		// version bump and kept the deleted body paired with
+		// the deletion id in the group cache.
+		this.emitCommunityUpdate({ id: communityId, description: description ? description : null, descriptionId: id })
 		return id
 	}
 
@@ -1738,13 +2054,15 @@ export class CommunitiesService implements DomainService {
 		let joined: string | undefined
 		let candidatesExamined = 0
 		for (const { tag: candidateTag, node: candidate } of iterateChildren(result)) {
-			if (candidateTag !== 'community') {
-				continue
-			}
-
+			// HB-982 addendum 108: every child examined
+			// spends the budget, whatever its tag.
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
 				break
+			}
+
+			if (candidateTag !== 'community') {
+				continue
 			}
 
 			const joinedRaw = nonBlankId(attrOf(candidate, 'jid'))
@@ -1847,7 +2165,11 @@ export class CommunitiesService implements DomainService {
 				tag: 'accept',
 				attrs: {
 					code: inviteCode,
-					...(inviteExpiration ? { expiration: String(inviteExpiration) } : {}),
+					// HB-1005 addendum 1: a stated expiration of
+					// 0 is a valid stamp — the truthiness spread
+					// dropped it, sending the accept with no
+					// expiration attribute at all.
+					...(inviteExpiration !== undefined ? { expiration: String(inviteExpiration) } : {}),
 					admin: adminJid
 				}
 			}
@@ -2008,7 +2330,16 @@ export class CommunitiesService implements DomainService {
 		// the group bulk pass).
 		let data: Record<string, CommunityMetadata> = {}
 		let sawCommunitiesNode = false
+		// HB-982 addendum 108: the candidate scan counts
+		// every child examined — junk children ahead of
+		// the container used to walk without bound.
+		let candidatesExamined = 0
 		for (const { tag: candidateTag, node: communitiesNode } of iterateChildren(result)) {
+			candidatesExamined += 1
+			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				break
+			}
+
 			if (candidateTag !== 'communities') {
 				continue
 			}
@@ -2032,12 +2363,15 @@ export class CommunitiesService implements DomainService {
 			let communitiesExamined = 0
 			let communitiesParsed = 0
 			for (const { tag: communityTag, node: communityNode } of iterateChildren(communitiesNode)) {
-				if (communityTag !== 'community') {
-					continue
-				}
+				// HB-982 addendum 108: junk-tag children
+				// spend the budget too.
 				communitiesExamined += 1
 				if (communitiesExamined > MAX_COMMUNITY_EXAMINE || communitiesParsed >= MAX_COMMUNITIES) {
 					break
+				}
+
+				if (communityTag !== 'community') {
+					continue
 				}
 				try {
 					// A duplicate id is skipped before parsing, so it
@@ -2047,7 +2381,11 @@ export class CommunitiesService implements DomainService {
 						continue
 					}
 
-					const metadata = parseCommunityNode(communityNode, participantBudget)
+					// HB-1004 addendum 202: hand the pinned
+					// id to the parse — a flipping attrs.id
+					// getter must not key the record under
+					// a second id the pre-check never saw.
+					const metadata = parseCommunityNode(communityNode, participantBudget, rawId)
 					// The dedup key must be the PARSED id — a
 					// getter-backed attrs.id answering one id to the
 					// pre-check and another to the parse would let a
@@ -2077,7 +2415,7 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit copies so a listener cannot poison
 		// the records this caller receives.
-		this.bus?.emit('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) })
+		this.emitEvent('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) })
 		return data
 	}
 }

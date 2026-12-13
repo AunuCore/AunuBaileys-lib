@@ -13,11 +13,15 @@ export {
 	type ResponderOptions
 } from './noise.js'
 export {
+	MAX_APP_STATE_COLLECTIONS,
+	MAX_APP_STATE_SYNC_KEYS,
 	MemoryCredsStore,
 	normalizeCredentials,
 	normalizeKeyMaterial,
 	sameCredentialsSnapshot,
 	snapshotCredentials,
+	type AppStateCollectionRecord,
+	type AppStateSyncKeyRecord,
 	type Credentials,
 	type CredsStore,
 	type KeyMaterialInput,

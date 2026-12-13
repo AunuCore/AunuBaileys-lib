@@ -8,7 +8,7 @@ export { ServiceHost } from './host.js';
 export { ClientEventBridge } from './event-bridge.js';
 export { GROUP_SERVER_JID, SERVER_JID, assertIqOk, attrOf, childOf, childText, childrenNamed, childrenOf, requireIqResult, sanitizeInt, sanitizeLimit, stanzaErrorOf, textOf, unsupportedError, IqClient } from './iq.js';
 export { GROUP_BOT_PRODUCTS, GroupsService, parseGroupNode } from './groups.js';
-export { AppStatePatcher, SYNC_ACTION_FIELD, boolAction } from './appstate.js';
+export { APP_STATE_COLLECTIONS, AppStatePatcher, SYNC_ACTION_FIELD, boolAction, deriveAppStateKeyMaterial } from './appstate.js';
 export { ChatsService } from './chats.js';
 export { ContactsService } from './contacts.js';
 export { PresenceService } from './presence.js';

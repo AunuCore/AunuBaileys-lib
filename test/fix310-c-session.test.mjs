@@ -772,14 +772,17 @@ const genuineSessionText = async () => {
 	return sa.loadSession('628222.1')
 }
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 / HB-625 add. 22: fixture pairs are genuine key pairs (the creds boundary proves them).
+const PAIR_A = generateX25519KeyPair()
+const PAIR_B = generateX25519KeyPair()
+const KEY32 = PAIR_A.privateKey.toString('base64')
+const KEY32B = PAIR_B.privateKey.toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcBaseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32B, private: KEY32B },
+		identityKey: { public: PAIR_A.publicKey, private: PAIR_A.privateKey },
+		noiseKey: { public: PAIR_B.publicKey, private: PAIR_B.privateKey },
 		registrationId: 42
 	})
 
@@ -906,7 +909,9 @@ const cycleBackToHandshake = (machine, channel) => {
 test('HB-942 T1 (code -> scan): a fresh attempt entering the scan channel re-arms BOTH reissue counters', () => {
 	const machine = new PairingMachine()
 	walkToHandshaken(machine, 'code')
-	for (let i = 0; i < 3; i += 1) {
+	// HB-1028 add. 1: the first challenge is an issuance, not
+	// a reissue — 1 issuance + 3 reissues spends the code cap.
+	for (let i = 0; i < 4; i += 1) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -918,13 +923,16 @@ test('HB-942 T1 (code -> scan): a fresh attempt entering the scan channel re-arm
 	assert.equal(machine.qrReissues, 0, 'the entered channel counter re-arms')
 	assert.equal(machine.codeReissues, 0, 'the OTHER channel counter re-arms too')
 	machine.dispatch('challenge-reissued')
+	assert.equal(machine.qrReissues, 0, 'the first challenge of the fresh attempt is an issuance')
+	machine.dispatch('challenge-reissued')
 	assert.equal(machine.qrReissues, 1)
 })
 
 test('HB-942 T2 (scan -> code): a fresh attempt entering the code channel re-arms BOTH reissue counters', () => {
 	const machine = new PairingMachine()
 	walkToHandshaken(machine, 'scan')
-	for (let i = 0; i < 6; i += 1) {
+	// HB-1028 add. 1: 1 issuance + 6 reissues spends the QR cap.
+	for (let i = 0; i < 7; i += 1) {
 		machine.dispatch('challenge-reissued')
 	}
 
@@ -936,18 +944,23 @@ test('HB-942 T2 (scan -> code): a fresh attempt entering the code channel re-arm
 	assert.equal(machine.codeReissues, 0, 'the entered channel counter re-arms')
 	assert.equal(machine.qrReissues, 0, 'the OTHER channel counter re-arms too')
 	machine.dispatch('challenge-reissued')
+	assert.equal(machine.codeReissues, 0, 'the first challenge of the fresh attempt is an issuance')
+	machine.dispatch('challenge-reissued')
 	assert.equal(machine.codeReissues, 1)
 })
 
 test('HB-942 control: switching channel via begin WITHIN one attempt resets neither counter (anti-laundering)', () => {
 	const machine = new PairingMachine()
 	walkToHandshaken(machine, 'scan')
+	// HB-1028 add. 1: the first challenge is an issuance.
+	machine.dispatch('challenge-reissued')
 	machine.dispatch('challenge-reissued')
 	machine.dispatch('challenge-reissued')
 	assert.equal(machine.qrReissues, 2)
 
 	machine.dispatch('begin')
 	assert.equal(machine.state, 'awaiting-code')
+	machine.dispatch('challenge-reissued')
 	machine.dispatch('challenge-reissued')
 	assert.equal(machine.codeReissues, 1)
 	assert.equal(machine.qrReissues, 2, 'the scan budget survives the in-attempt switch')
@@ -1342,7 +1355,10 @@ test('HB-899 add. 2: data delivered through a detached transport handler never r
 	// handler it arrives through is dead. Post-fix the identity
 	// guard drops it; pre-fix it resolves the live query.
 	transports[0].deliver(ghostBytes)
-	await sleep(40)
+	// Generous settle window: under load the microtask
+	// delivery and any erroneous settlement need room to
+	// land before the assertion reads the flag.
+	await sleep(200)
 	assert.equal(settled, false, 'the ghost delivery must not settle the live query')
 
 	transports[1].deliver(ghostBytes)

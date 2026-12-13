@@ -19,6 +19,10 @@ import { TypedBus } from '../dist/esm/bus/bus.js'
 import { composeClientPayload } from '../dist/esm/client/payload.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { normalizeCredentials, snapshotCredentials, normalizeKeyMaterial, MemoryCredsStore } from '../dist/esm/kernel/session/creds.js'
+import { generateX25519KeyPair } from '../dist/esm/kernel/session/crypto.js'
+
+// HB-795 add. 43 / HB-625 add. 22: fixture pairs are genuine key pairs (the creds boundary proves them).
+const b64pair = () => { const g = generateX25519KeyPair(); return { public: g.publicKey.toString('base64'), private: g.privateKey.toString('base64') } }
 import { PairingMachine } from '../dist/esm/kernel/session/pairing.js'
 import {
 	normalizePairingPhone,
@@ -292,7 +296,9 @@ test('HB-1018 add. 56: lone-surrogate media locators, mimetype and media-conn au
 	assert.equal(isValidMediaDirectPath(`/v/ok${encodeURIComponent(EMOJI)}`), true)
 	assert.equal(isValidMediaDirectPath(`/v/ok${EMOJI}`), false)
 
-	const image = (mimetype) => ({ imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz', mimetype } })
+	// HB-982 add. 107 (3.0.22): inspector completeness includes the
+	// 32-byte fileSha256, so the fixture carries one.
+	const image = (mimetype) => ({ imageMessage: { mediaKey: new Uint8Array(32).fill(7), fileSha256: new Uint8Array(32).fill(9), directPath: '/mms/image/xyz', mimetype } })
 	const loneMime = inspectMediaDownload(image(`image/jpeg${LONE}`))
 	assert.equal(loneMime.status, 'ready')
 	assert.equal(loneMime.media.mimetype, undefined)
@@ -334,7 +340,7 @@ test('HB-1018 add. 57: lone-surrogate auth keys, values, sessions and creds fiel
 		hasCode('config/invalid-redis-prefix')
 	)
 
-	const creds = { identityKey: { public: Buffer.alloc(32, 7).toString('base64'), private: Buffer.alloc(32, 7).toString('base64') }, noiseKey: { public: Buffer.alloc(32, 9).toString('base64'), private: Buffer.alloc(32, 9).toString('base64') }, registrationId: 1, me: { id: SELF, name: 'Aunu' } }
+	const creds = { identityKey: b64pair(), noiseKey: b64pair(), registrationId: 1, me: { id: SELF, name: 'Aunu' } }
 	assert.throws(() => normalizeCredentials({ ...creds, me: { id: PEER_LONE } }), hasCode('session/bad-credentials'))
 	assert.throws(() => normalizeCredentials({ ...creds, me: { id: SELF, name: `A${LONE}` } }), hasCode('session/bad-credentials'))
 	assert.throws(() => normalizeCredentials({ ...creds, pairingCode: `AB${LONE}` }), hasCode('session/bad-credentials'))
@@ -378,9 +384,9 @@ test('HB-1018 add. 59: lone-surrogate transport URL/headers, payload push name a
 	const okTransport = new WsTransport({ url: 'wss://example.test/' })
 	okTransport.dispose()
 
-	const creds = { identityKey: { public: Buffer.alloc(32, 7).toString('base64'), private: Buffer.alloc(32, 7).toString('base64') }, noiseKey: { public: Buffer.alloc(32, 9).toString('base64'), private: Buffer.alloc(32, 9).toString('base64') }, registrationId: 1, me: { id: SELF, name: `A${LONE}` } }
+	const creds = { identityKey: b64pair(), noiseKey: b64pair(), registrationId: 1, me: { id: SELF, name: `A${LONE}` } }
 	assert.throws(() => composeClientPayload(creds), hasCode('session/bad-credentials'))
-	assert.throws(() => composeClientPayload({ identityKey: { public: Buffer.alloc(32, 7).toString('base64'), private: Buffer.alloc(32, 7).toString('base64') }, noiseKey: { public: Buffer.alloc(32, 9).toString('base64'), private: Buffer.alloc(32, 9).toString('base64') }, registrationId: 1, me: { id: PEER_LONE } }), hasCode('session/bad-credentials'))
+	assert.throws(() => composeClientPayload({ identityKey: b64pair(), noiseKey: b64pair(), registrationId: 1, me: { id: PEER_LONE } }), hasCode('session/bad-credentials'))
 
 	assert.throws(() => normalizePairingPhone(`62812${LONE}`), (error) => error && typeof error.code === 'string')
 	assert.throws(() => validatePairingCustomCode(`ABCD${LONE}`), (error) => error && typeof error.code === 'string')
@@ -534,8 +540,11 @@ test('HB-1018 add. 64: lone-surrogate message text, poll text and relay text ref
 // ---- HB-1018 addendum 65: payload identity, pairing error text, host names ----
 
 test('HB-1018 add. 65: lone-surrogate payload identity, pairing error text and service names handled', () => {
-	const payload = composeClientPayload({ registrationId: 1, me: { id: SELF, name: `A${EMOJI}` } })
+	// HB-1035 add. 15 (3.0.22): pushName comes from configuration
+	// alone, never from the stored identity name.
+	const payload = composeClientPayload({ registrationId: 1, me: { id: SELF, name: `A${EMOJI}` } }, { pushName: `A${EMOJI}` })
 	assert.equal(payload.pushName, `A${EMOJI}`)
+	assert.equal(composeClientPayload({ registrationId: 1, me: { id: SELF, name: `A${EMOJI}` } }).pushName, undefined)
 
 	const classified = classifyNodeError(node('error', { code: `4${LONE}01`, text: `bad${LONE}` }))
 	assert.ok(classified)
@@ -741,11 +750,12 @@ test('HB-1018 add. 70: lone-surrogate receipt and media-retry identifiers are no
 	)
 	await tick()
 
-	assert.equal(receiptEvents.length, 3)
+	// R2's stated type is unrecorded once the lone surrogate
+	// is read (HB-723 add. 8): it earns no emit at all.
+	assert.equal(receiptEvents.length, 2)
 	assert.equal(receiptEvents[0].receipts[0].participant, undefined)
 	assert.equal(receiptEvents[0].receipts[0].type, 'read')
-	assert.equal(receiptEvents[1].receipts[0].type, undefined)
-	assert.deepEqual(receiptEvents[2].receipts, [{ chatId: GROUP, messageId: 'R3', participant: PEER, type: 'read' }])
+	assert.deepEqual(receiptEvents[1].receipts, [{ chatId: GROUP, messageId: 'R3', participant: PEER, type: 'read' }])
 	assert.equal(mediaEvents.length, 1)
 	assert.equal(mediaEvents[0].updates[0].id, 'R4')
 	assert.equal(mediaEvents[0].updates[0].participant, undefined)
@@ -783,7 +793,7 @@ test('HB-1018 add. 71: lone-surrogate encoder display text, captions and direct 
 // ---- HB-1018 addendum 72: creds echoes and pairing/client mode echoes ----
 
 test('HB-1018 add. 72: lone-surrogate creds fields refused and label/mode echoes well-formed', async () => {
-	const creds = normalizeCredentials({ identityKey: { public: Buffer.alloc(32, 7).toString('base64'), private: Buffer.alloc(32, 7).toString('base64') }, noiseKey: { public: Buffer.alloc(32, 9).toString('base64'), private: Buffer.alloc(32, 9).toString('base64') }, registrationId: 1, me: { id: SELF, name: 'Aunu' } })
+	const creds = normalizeCredentials({ identityKey: b64pair(), noiseKey: b64pair(), registrationId: 1, me: { id: SELF, name: 'Aunu' } })
 	assert.throws(() => snapshotCredentials({ ...creds, me: { id: SELF, name: `A${LONE}` } }), hasCode('session/bad-credentials'))
 
 	const credsStore = new MemoryCredsStore()

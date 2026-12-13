@@ -5,6 +5,7 @@
 // (verified by temporary revert).
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { decodeNode, encodeNode } from '../dist/esm/kernel/codec/index.js'
@@ -33,9 +34,18 @@ const nest = (depth) => {
 	return node
 }
 
+// HB-795 add. 43 (3.0.22): snapshots prove pair consistency,
+// so the well-formed fixture carries genuine X25519 pairs.
+const genuinePair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		publicKey: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+		privateKey: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+	}
+}
 const validCreds = () => ({
-	identityKey: { publicKey: Buffer.alloc(32, 1), privateKey: Buffer.alloc(32, 2) },
-	noiseKey: { publicKey: Buffer.alloc(32, 3), privateKey: Buffer.alloc(32, 4) },
+	identityKey: genuinePair(),
+	noiseKey: genuinePair(),
 	registrationId: 42
 })
 
@@ -83,9 +93,11 @@ test('fix: snapshotCredentials rejects malformed input with a structured Session
 
 test('fix: snapshotCredentials still deep-copies well-formed credentials', () => {
 	const creds = validCreds()
+	const originalFirstByte = creds.identityKey.publicKey[0]
 	const copy = snapshotCredentials(creds)
-	copy.identityKey.publicKey[0] = 99
-	assert.equal(creds.identityKey.publicKey[0], 1)
+	copy.identityKey.publicKey[0] = originalFirstByte ^ 0xff
+	assert.equal(creds.identityKey.publicKey[0], originalFirstByte)
+	assert.notEqual(copy.identityKey.publicKey[0], creds.identityKey.publicKey[0])
 })
 
 // --- Protobuf: input shape and numeric precision guards --------------------

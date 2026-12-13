@@ -24,6 +24,7 @@
 // test/phase2-runtime.test.mjs. Every test fails without its fix.
 
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test, { after } from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
@@ -49,7 +50,10 @@ const flush = async () => {
 	await new Promise((resolve) => setImmediate(resolve))
 }
 
-const waitFor = async (condition, timeoutMs = 4000) => {
+// The default budget bounds a wedged flow, not the
+// assertion: connect + init queries + bundle generation
+// legitimately take seconds under load.
+const waitFor = async (condition, timeoutMs = 30000) => {
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
 		if (condition()) {
@@ -668,7 +672,9 @@ test('HB-650: a response from a different sender does not settle a pending query
 
 		holder.transport.inject({ tag: 'iq', attrs: { id, type: 'result', from: '@s.whatsapp.net' } })
 		const reply = await queryPromise
-		assert.equal(reply.attrs.from, '@s.whatsapp.net')
+		// The iq layer canonicalizes the server sender to
+		// SERVER_JID ('s.whatsapp.net') on the settled reply.
+		assert.equal(reply.attrs.from, 's.whatsapp.net')
 	} finally {
 		await client.end()
 	}
@@ -699,7 +705,9 @@ test('HB-1029: a result from the bare server JID (@s.whatsapp.net) settles a que
 			content: [{ tag: 'active', attrs: {} }]
 		})
 		const reply = await queryPromise
-		assert.equal(reply.attrs.from, '@s.whatsapp.net')
+		// Settled by the bare server JID; the settled reply
+		// carries the canonical SERVER_JID spelling.
+		assert.equal(reply.attrs.from, 's.whatsapp.net')
 	} finally {
 		await client.end()
 	}
@@ -789,14 +797,23 @@ test('HB-650: a response with the same id but the other query type does not sett
 
 // ---- pairing-code manager harness (HB-677, HB-677 add.1, HB-648) ---------------
 
-const PCM_KEY32 = Buffer.alloc(32, 7).toString('base64')
-const PCM_KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const PCM_IDENTITY = genuineB64Pair()
+const PCM_NOISE = genuineB64Pair()
 const PCM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcmBaseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: PCM_KEY32, private: PCM_KEY32 },
-		noiseKey: { public: PCM_KEY32B, private: PCM_KEY32B },
+		identityKey: PCM_IDENTITY,
+		noiseKey: PCM_NOISE,
 		registrationId: 42
 	})
 

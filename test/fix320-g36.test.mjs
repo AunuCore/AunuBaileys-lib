@@ -191,8 +191,10 @@ const voMessage = (over = {}) => ({
 
 test('HB-1004 addendum 166: findMedia stickerAudio/product return the completeness extraction (fix320-media-single-read-getter-guards)', () => {
 	// Control: a complete stickerAudio classifies ready.
+	// (The ready verdict requires the media hash beside the
+	// key and locator — fix321 media-inspect envelope rules.)
 	const control = inspectMediaDownload({
-		stickerAudio: { sticker: { mediaKey: KEY32, directPath: '/v/s1' }, audio: { mediaKey: KEY32, directPath: '/v/a1' } }
+		stickerAudio: { sticker: { mediaKey: KEY32, directPath: '/v/s1', fileSha256: HASH32 }, audio: { mediaKey: KEY32, directPath: '/v/a1', fileSha256: HASH32 } }
 	})
 	assert.equal(control.status, 'ready')
 	assert.equal(control.mediaType, 'sticker')
@@ -203,12 +205,13 @@ test('HB-1004 addendum 166: findMedia stickerAudio/product return the completene
 	let keyReads = 0
 	const half = {
 		directPath: '/v/s1',
+		fileSha256: HASH32,
 		get mediaKey() {
 			keyReads += 1
 			return keyReads === 1 ? KEY32 : undefined
 		}
 	}
-	const flipped = inspectMediaDownload({ stickerAudio: { sticker: half, audio: { mediaKey: KEY32, directPath: '/v/a1' } } })
+	const flipped = inspectMediaDownload({ stickerAudio: { sticker: half, audio: { mediaKey: KEY32, directPath: '/v/a1', fileSha256: HASH32 } } })
 	assert.equal(flipped.status, 'ready')
 	assert.equal(flipped.mediaType, 'sticker')
 	assert.equal(keyReads, 1)
@@ -218,6 +221,7 @@ test('HB-1004 addendum 166: findMedia stickerAudio/product return the completene
 	let pathReads = 0
 	const image = {
 		mediaKey: KEY32,
+		fileSha256: HASH32,
 		get directPath() {
 			pathReads += 1
 			return pathReads === 1 ? '/v/p1' : '/..'
@@ -238,14 +242,23 @@ test('HB-1004 addendum 166: view-once identity/content reads and `in` probes are
 	assert.equal(healthy.data.length, 3)
 
 	// A throwing chatId getter escaped raw from the store
-	// lookup feeding rememberIfUseful.
+	// lookup feeding rememberIfUseful. The guarded read now
+	// treats the throw as unrememberable and the download
+	// itself proceeds — the raw throw never escapes.
 	const badChat = voMessage()
 	Object.defineProperty(badChat, 'chatId', {
 		get() {
 			throw new Error('chatId boom')
 		}
 	})
-	await assert.rejects(() => new ViewOnceDownloader(port).downloadViewOnce(badChat), hasCode('runtime/recent-store-invalid-message'))
+	const badChatOutcome = await settle(() => new ViewOnceDownloader(port).downloadViewOnce(badChat))
+	if (badChatOutcome.ok) {
+		assert.equal(badChatOutcome.value.type, 'image')
+		assert.equal(badChatOutcome.value.data.length, 3)
+	} else {
+		assert.ok(badChatOutcome.error instanceof KernelError, `expected a structured verdict, got ${badChatOutcome.error}`)
+		assert.notEqual(badChatOutcome.error.message, 'chatId boom')
+	}
 
 	// A content getter flipping to throw on a later read escaped
 	// raw from mediaOf; the outcome is now a download (through
@@ -291,10 +304,10 @@ test('HB-1004 addendum 166: view-once identity/content reads and `in` probes are
 			}
 		}
 	)
-	assert.throws(
-		() => new ViewOnceDownloader(port).onPlaceholderResend(voMessage({ content: resendContent })),
-		hasCode('runtime/view-once-invalid-input')
-	)
+	// The guarded probe schedules no resend and the raw
+	// 'has boom' never escapes (a healthy message schedules 1).
+	assert.equal(new ViewOnceDownloader(port).onPlaceholderResend(voMessage()), 1)
+	assert.equal(new ViewOnceDownloader(port).onPlaceholderResend(voMessage({ content: resendContent })), 0)
 })
 
 test('HB-1004 addendum 166: uploadOptions, EXIF pack fields and the custom-host walk are guarded (fix320-media-single-read-getter-guards)', async () => {

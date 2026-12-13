@@ -37,6 +37,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { normalizeCredentials } from '../dist/esm/kernel/session/creds.js'
+import { generateX25519KeyPair } from '../dist/esm/kernel/session/crypto.js'
 import { engine } from '../dist/esm/signal/engine-api.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { isKeyPairConsistent } from '../dist/esm/signal/signal-store.js'
@@ -204,8 +205,9 @@ test('HB-1014 addendum 5 (fix320-clearall-concurrent-save): saves issued during 
 	}
 	const auth = makeAuthStateFromStore(gated)
 	const bytes = (fill, length = 32) => Buffer.alloc(length, fill)
-	const creds1 = normalizeCredentials({ identityKey: { public: bytes(0x11), private: bytes(0x12) }, noiseKey: { public: bytes(0x13), private: bytes(0x14) }, registrationId: 1111 })
-	const creds2 = normalizeCredentials({ identityKey: { public: bytes(0x21), private: bytes(0x22) }, noiseKey: { public: bytes(0x23), private: bytes(0x24) }, registrationId: 2222 })
+	const pair = () => { const g = generateX25519KeyPair(); return { public: g.publicKey, private: g.privateKey } }
+	const creds1 = normalizeCredentials({ identityKey: pair(), noiseKey: pair(), registrationId: 1111 })
+	const creds2 = normalizeCredentials({ identityKey: pair(), noiseKey: pair(), registrationId: 2222 })
 	await auth.credsStore.save(creds1)
 	await auth.signalStore.savePeerIdentity('oldpeer', pin(1))
 	const clearing = auth.clearAll()
@@ -308,7 +310,8 @@ test('HB-1015 addendum 20 control: a signed pre-key superseded by an identity re
 
 test('HB-1035 addendum 7 control: session-sync marks still round-trip through the adapter', async () => {
 	const bytes = (fill, length = 32) => Buffer.alloc(length, fill)
-	const creds = normalizeCredentials({ identityKey: { public: bytes(0x11), private: bytes(0x12) }, noiseKey: { public: bytes(0x13), private: bytes(0x14) }, registrationId: 4321, lastAccountSyncTimestamp: 1700000000, lastPropHash: 'propshash1' })
+	const pair = () => { const g = generateX25519KeyPair(); return { public: g.publicKey, private: g.privateKey } }
+	const creds = normalizeCredentials({ identityKey: pair(), noiseKey: pair(), registrationId: 4321, lastAccountSyncTimestamp: 1700000000, lastPropHash: 'propshash1' })
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	await auth.credsStore.save(creds)
 	const loaded = await auth.credsStore.load()

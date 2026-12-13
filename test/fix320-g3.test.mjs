@@ -267,7 +267,14 @@ test('HB-1004 add. 137: preview/ad/voice/photo/music field getters are structure
 	const track = { title: 'T', url: 'https://example.test/t' }
 	getter(track, 'title')
 	assert.equal(codeOf(() => buildMusicMessage(track)), 'content/sticker-invalid-input')
-	const img = { mediaKey: new Uint8Array(32).fill(1), directPath: '/mms/image/x' }
+	// The ready verdict requires the media hashes beside the
+	// key and locator (fix321 media-inspect envelope rules).
+	const img = {
+		mediaKey: new Uint8Array(32).fill(1),
+		directPath: '/mms/image/x',
+		fileSha256: new Uint8Array(32).fill(2),
+		fileEncSha256: new Uint8Array(32).fill(3)
+	}
 	getter(img, 'url')
 	const verdict = inspectMediaDownload({ imageMessage: img })
 	// HB-1004 add. 182 (3.0.21): per-field guards keep the ready
@@ -327,7 +334,14 @@ test('HB-1004 add. 141: pairing phone, noise identity, cert leaf and watchdog em
 	const hello = { code: 'ABCD1234', ephemeralPublicKey: new Uint8Array(32).fill(8) }
 	getter(hello, 'phone')
 	assert.equal(codeOf(() => buildPairingCompanionHelloNode(hello)), 'session/bad-pairing-phone')
-	const noiseOpts = { identity: { publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) }, prologue: new Uint8Array([1]), clientPayload: {} }
+	// HB-795 add. 43 (3.0.22): a genuine pair behind the
+	// throwing identity getter.
+	const noiseIdentity = generateX25519KeyPair()
+	const noiseOpts = {
+		identity: { publicKey: noiseIdentity.publicKey, privateKey: noiseIdentity.privateKey },
+		prologue: new Uint8Array([1]),
+		clientPayload: {}
+	}
 	getter(noiseOpts, 'identity')
 	assert.match(codeOf(() => new NoiseInitiator(noiseOpts)) ?? '', /bad-noise-options/)
 	const chain = { intermediate: { details: new Uint8Array([1]), signature: new Uint8Array(64) } }
@@ -440,7 +454,16 @@ test('HB-1004 add. 145: length-shadowed bytes are judged by their true length', 
 
 test('HB-1004 add. 146: Proxy key material, store shape, row getters and clearAll sweep are structured', async () => {
 	assert.equal(codeOf(() => normalizeKeyMaterial(new Proxy(new Uint8Array(32).fill(1), {}), 32, 'k')), 'session/bad-key-material')
-	const creds = { me: { id: SELF }, registrationId: 1, identityKey: { public: pub(1), private: new Uint8Array(32).fill(2) }, noiseKey: { public: pub(3), private: new Uint8Array(32).fill(4) } }
+	// HB-795 add. 43 (3.0.22): genuine pairs, so the throwing
+	// me getter — not pair consistency — is the refusal cause.
+	const identityPair = generateX25519KeyPair()
+	const noisePair = generateX25519KeyPair()
+	const creds = {
+		me: { id: SELF },
+		registrationId: 1,
+		identityKey: { public: identityPair.publicKey, private: identityPair.privateKey },
+		noiseKey: { public: noisePair.publicKey, private: noisePair.privateKey }
+	}
 	getter(creds, 'me')
 	assert.equal(codeOf(() => normalizeCredentials(creds)), 'session/bad-credentials')
 	const backend = new MemoryAuthKeyValueStore()

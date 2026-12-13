@@ -16,7 +16,8 @@ import { getMediaType, inspectMediaDownload } from '../dist/esm/services/media-i
 const KEY = new Uint8Array(32).fill(7)
 const URL = 'https://mmg.whatsapp.net/x'
 const incompleteImage = () => ({ imageMessage: { mediaKey: KEY } })
-const completeVideo = () => ({ videoMessage: { mediaKey: KEY, url: URL } })
+const SHA = new Uint8Array(32).fill(5)
+const completeVideo = () => ({ videoMessage: { mediaKey: KEY, url: URL, fileSha256: SHA } })
 
 test('item 86: a complete branch wins the descent over an incomplete sibling branch', () => {
 	const message = {

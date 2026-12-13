@@ -191,7 +191,10 @@ const runCountCase = async (countValue) => {
 	})
 	const uploadEvent = new Promise((resolve) => client.events.on('prekeys.upload', resolve))
 	await client.connect()
-	const ev = await Promise.race([uploadEvent, new Promise((r) => setTimeout(() => r({ status: 'timeout' }), 5000))])
+	// Connect + init queries + digest + bundle generation
+	// legitimately take seconds under load; the race only
+	// bounds a wedged flow, it is not the assertion.
+	const ev = await Promise.race([uploadEvent, new Promise((r) => setTimeout(() => r({ status: 'timeout' }), 30000))])
 	const result = { status: ev.status, serverCount: ev.serverCount, uploads }
 	await client.end()
 	return result

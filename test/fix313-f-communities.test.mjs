@@ -146,7 +146,9 @@ test('HB-968: communityLeave normalizes a bare id in the <community> child', asy
 	const { port, service } = serviceWith(() => iqResult([]))
 	await service.communityLeave('123456789')
 	const sent = port.queries[0]
-	assert.equal(sent.attrs.to, '@g.us')
+	// HB-1035 add. 15 facet 6 (3.0.22): server-bound `to` uses the
+	// dictionary-token form ('g.us'), the healthy recorded encoding.
+	assert.equal(sent.attrs.to, 'g.us')
 	assert.equal(sent.content[0].tag, 'leave')
 	assert.equal(sent.content[0].content[0].tag, 'community')
 	assert.equal(sent.content[0].content[0].attrs.id, '123456789@g.us')
@@ -331,9 +333,12 @@ test('HB-897 add. 3: parseCommunityNode falls back to the participant count for 
 
 test('HB-897 add. 3 controls: valid, zero and absent sizes keep their recorded readings in both parsers', () => {
 	assert.equal(parseGroupNode(groupNodeWithSize('50')).size, 50)
-	assert.equal(parseGroupNode(groupNodeWithSize('0')).size, 0)
+	// HB-897 addendum 4 (batch 3.0.22): a stated size below
+	// the listed roster — zero included — floors to the
+	// roster count in both parsers.
+	assert.equal(parseGroupNode(groupNodeWithSize('0')).size, 2)
 	assert.equal(parseGroupNode(groupNodeWithSize(undefined)).size, 2)
 	assert.equal(parseCommunityNode(communityNodeWithSize('50')).size, 50)
-	assert.equal(parseCommunityNode(communityNodeWithSize('0')).size, 0)
+	assert.equal(parseCommunityNode(communityNodeWithSize('0')).size, 2)
 	assert.equal(parseCommunityNode(communityNodeWithSize(undefined)).size, 2)
 })

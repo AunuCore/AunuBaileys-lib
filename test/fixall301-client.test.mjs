@@ -486,7 +486,10 @@ test('fix HB-563: repeated transport drops while awaiting-scan reach failed afte
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'awaiting-scan')
-		await waitFor(() => client.session.state() === 'failed', 5000)
+		// Each reconnect cycle re-resolves the wire version (HB-721 add. 1);
+		// under sandbox network latency a cycle takes ~1s, so the budget
+		// must cover five full cycles plus handshake time.
+		await waitFor(() => client.session.state() === 'failed', 20000)
 		assert.ok(
 			pairingEvents.some((p) => p.event === 'attempts-exhausted' && p.to === 'failed'),
 			'the cooldown is announced as attempts-exhausted -> failed'

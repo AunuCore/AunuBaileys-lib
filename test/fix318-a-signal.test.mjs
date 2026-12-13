@@ -296,7 +296,22 @@ test('HB-1015 add. 3: clearAll isolates foreign over-cap/NUL keys and still dele
 		list: async () => [...entries.keys()]
 	})
 	await assert.rejects(auth.clearAll(), hasCode('auth-state/corrupt-record'))
-	assert.deepEqual(deleted.sort(), ['default:creds', 'default:session:6281.1'], 'own records deleted despite residue')
+	// HB-1015 addendum 22: enumeration now isolates the
+	// control-bearing/over-cap residue instead of vetoing, so
+	// clearAll also reaches the singleton deletions before the
+	// residue surfaces as corrupt-record.
+	assert.deepEqual(
+		deleted.sort(),
+		[
+			'default:creds',
+			'default:identity',
+			'default:pairing-window',
+			'default:pre-key-high-water',
+			'default:registration-id',
+			'default:session:6281.1'
+		],
+		'own records deleted despite residue'
+	)
 	assert.deepEqual([...entries.keys()].sort(), [foreign, nulKey].sort(), 'only the undeletable foreign keys remain')
 
 	// Control: a clean namespace clears and resolves.
@@ -320,7 +335,12 @@ test('HB-1015 add. 3: over-cap backend values and NUL session keys are refused a
 		list: async () => ['default:session:bad\0addr']
 	})
 	await assert.rejects(auth.signalStore.loadSession('6281.1'), hasCode('auth-state/corrupt-record'))
-	await assert.rejects(auth.signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
+	// HB-1015 addendum 22 supersedes the enumeration veto: the
+	// NUL-bearing foreign key is isolated by the enumeration
+	// fallback (sessionAddresses resolves past it), while the
+	// per-id load keeps its loud refusal.
+	assert.deepEqual(await auth.signalStore.sessionAddresses(), [])
+	await assert.rejects(auth.signalStore.loadSession('bad\0addr'), hasCode('auth-state/invalid-id'))
 
 	// SQL and redis funnels enforce the same value cap.
 	const sql = new SqlKeyValueStore(

@@ -24,7 +24,7 @@
 //   item with no list-length cap.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
@@ -95,9 +95,19 @@ test('HB-982 add. 22: ref/error search stops at the first match instead of tag-r
 })
 
 test('HB-1004 add. 72: shadow length is refused at the payload, ephemeral, and encoder gates', () => {
+	// HB-795 add. 43 (3.0.22): genuine pairs; the hostile facet
+	// is the shadow-length identity public key on top.
+	const genuinePair = () => {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		return {
+			publicKey: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			privateKey: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		}
+	}
+	const identityPair = genuinePair()
 	const creds = (identity) => ({
-		identityKey: { publicKey: identity, privateKey: new Uint8Array(32) },
-		noiseKey: { publicKey: new Uint8Array(32), privateKey: new Uint8Array(32) },
+		identityKey: { publicKey: identity, privateKey: identityPair.privateKey },
+		noiseKey: genuinePair(),
 		registrationId: 7
 	})
 	const registration = {
@@ -108,8 +118,9 @@ test('HB-1004 add. 72: shadow length is refused at the payload, ephemeral, and e
 		() => composeClientPayload(creds(shadowLen(1, 32)), {}, registration),
 		(err) => codeOf(err) === 'session/bad-credentials'
 	)
-	const built = composeClientPayload(creds(new Uint8Array(32).fill(9)), {}, registration)
+	const built = composeClientPayload(creds(identityPair.publicKey), {}, registration)
 	assert.equal(built.devicePairingData.eIdent.length, 32)
+	assert.deepEqual([...built.devicePairingData.eIdent], [...identityPair.publicKey])
 
 	assert.throws(
 		() =>

@@ -27,13 +27,23 @@ class TypedBus {
             });
         }
     }
-    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
-    assertRegistration(event, handler) {
+    /**
+     * HB-975 addendum 62: the event-shape half of the
+     * registration verdict, shared by emit/listenerCount — an
+     * invalid event name at emit time (a typo'd or null event
+     * from a JS host) used to vanish silently, and
+     * listenerCount(null) answered 0 as if the name were real.
+     */
+    assertEvent(event) {
         if (typeof event !== 'string' || event.length === 0) {
             throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus event must be a non-empty string', {
                 received: event === null ? 'null' : typeof event
             });
         }
+    }
+    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+    assertRegistration(event, handler) {
+        this.assertEvent(event);
         if (typeof handler !== 'function') {
             throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus handler must be a function', {
                 received: handler === null ? 'null' : typeof handler
@@ -127,6 +137,10 @@ class TypedBus {
         if (this.disposed) {
             return;
         }
+        // HB-975 addendum 62: emit is where a mistyped event
+        // name is most likely — refuse it with the registration
+        // verdict instead of dropping the event in silence.
+        this.assertEvent(event);
         const set = this.handlers.get(event);
         if (!set || set.size === 0) {
             return;
@@ -171,6 +185,10 @@ class TypedBus {
     }
     listenerCount(event) {
         if (event !== undefined) {
+            // HB-975 addendum 62: a supplied event name takes
+            // the same shape verdict as registration — only an
+            // absent argument means "count everything".
+            this.assertEvent(event);
             return this.handlers.get(event)?.size ?? 0;
         }
         let total = 0;

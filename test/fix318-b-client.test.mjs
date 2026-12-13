@@ -104,8 +104,10 @@ test('HB-1028: a ref chain past the reissue cap closes 408 instead of crashing t
 			pairDeviceStanza('7001', ['ref-1', 'ref-2', 'ref-3', 'ref-4', 'ref-5', 'ref-6', 'ref-7', 'ref-8'])
 		)
 		const info = await closed
-		assert.equal(qrs.length, 6, 'the six budgeted challenges were issued')
-		assert.ok(qrs[5].value.includes('#ref-6,'))
+		// HB-1028 add. 1: the budget is 1 issuance + 6
+		// reissues = 7 emissions; the 8th ref closes 408.
+		assert.equal(qrs.length, 7, 'the seven budgeted challenges were issued')
+		assert.ok(qrs[6].value.includes('#ref-7,'))
 		assert.equal(info.unexpected, true)
 		assert.equal(info.code, 408)
 		assert.equal(info.reason, 'qr-refs-exhausted')
@@ -118,15 +120,17 @@ test('HB-1028: a ref chain past the reissue cap closes 408 instead of crashing t
 test('HB-1028: budget spent before the chain starts closes 408 on the first emit, no wedge', async () => {
 	const { rig, client, qrs } = await qrClient()
 	try {
-		for (let i = 0; i < 6; i += 1) {
+		// HB-1028 add. 1: spend the full budget — 1 issuance
+		// + 6 reissues = 7 host-supplied challenges.
+		for (let i = 0; i < 7; i += 1) {
 			client.session.supplyChallenge({ kind: 'qr', value: `host-qr-${i}` })
 		}
 
-		assert.equal(qrs.length, 6)
+		assert.equal(qrs.length, 7)
 		const closed = closeInfo(client)
 		await pushNode(rig, pairDeviceStanza('7002', ['ref-late']))
 		const info = await closed
-		assert.equal(qrs.length, 6, 'no seventh challenge was issued')
+		assert.equal(qrs.length, 7, 'no eighth challenge was issued')
 		assert.equal(info.code, 408)
 		assert.equal(info.reason, 'qr-refs-exhausted')
 	} finally {

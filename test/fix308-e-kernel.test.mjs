@@ -19,6 +19,7 @@
 //
 // Fully offline: fake ports, a fake creds host, injected clocks.
 import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -148,14 +149,23 @@ test('HB-676 add. 9 control: a healthy clock stamps its own reading', () => {
 
 // ---- HB-676 addendum 10 -------------------------------------------------------------
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so the base64 fixture pairs are genuine X25519 pairs.
+const genuineB64Pair = () => {
+	const { publicKey, privateKey } = generateKeyPairSync('x25519')
+	return {
+		public: Buffer.from(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)).toString('base64'),
+		private: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32)).toString('base64')
+	}
+}
+const IDENTITY_PAIR = genuineB64Pair()
+const NOISE_PAIR = genuineB64Pair()
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32B, private: KEY32B },
+		identityKey: IDENTITY_PAIR,
+		noiseKey: NOISE_PAIR,
 		registrationId: 42
 	})
 

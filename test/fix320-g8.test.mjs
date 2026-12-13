@@ -8,7 +8,7 @@
 // fake ports and in-memory stores only.
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -117,10 +117,25 @@ const makeBus = () => {
 	}
 }
 
+// HB-795 add. 43 (3.0.22): normalization proves pair consistency,
+// so creds fixtures carry genuine X25519 pairs (one per fill).
+const genuinePairs = new Map()
+const genuineRawPair = (fillByte) => {
+	if (!genuinePairs.has(fillByte)) {
+		const { publicKey, privateKey } = generateKeyPairSync('x25519')
+		genuinePairs.set(fillByte, {
+			public: new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
+			private: new Uint8Array(privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32))
+		})
+	}
+
+	const pair = genuinePairs.get(fillByte)
+	return { public: new Uint8Array(pair.public), private: new Uint8Array(pair.private) }
+}
 const validCreds = (patch = {}) =>
 	normalizeCredentials({
-		identityKey: { public: new Uint8Array(32).fill(3), private: new Uint8Array(32).fill(4) },
-		noiseKey: { public: new Uint8Array(32).fill(5), private: new Uint8Array(32).fill(6) },
+		identityKey: genuineRawPair(3),
+		noiseKey: genuineRawPair(5),
 		registrationId: 42,
 		...patch
 	})

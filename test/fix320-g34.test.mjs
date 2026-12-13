@@ -130,7 +130,9 @@ test('HB-1040 control: a registered me without markers still composes a login pa
 	assert.equal(payload.passive, true)
 	assert.equal(payload.username, 6281234567890)
 	assert.equal(payload.device, 5)
-	assert.equal(payload.pushName, 'Rig User')
+	// HB-1035 addendum 14: pushName is caller-stated only; the stored
+	// identity name no longer rides out as a login pushName.
+	assert.equal(payload.pushName, undefined)
 	assert.equal(payload.lidDbMigrated, false)
 	assert.equal(payload.devicePairingData, undefined, 'registration material is ignored for a true login')
 

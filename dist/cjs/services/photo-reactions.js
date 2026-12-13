@@ -862,19 +862,19 @@ class PhotoReactions {
             CONTROL_OR_SPACE.test(descriptor.mimetype)) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no mimetype');
         }
-        if (!(descriptor.fileSha256 instanceof Uint8Array) || descriptor.fileSha256.length !== 32) {
-            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no 32-byte fileSha256');
-        }
+        const descriptorSha256 = descriptor.fileSha256 instanceof Uint8Array && descriptor.fileSha256.length === 32
+            ? descriptor.fileSha256
+            : fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no 32-byte fileSha256');
         // HB-957 addendum 2: the hash is verified against the
         // bytes actually uploaded — a port answering another
         // blob's hash used to be sent as fact and cached for
         // the full reuse window, so every later reaction
         // repeated the wrong hash without uploading again.
         const actualSha256 = (0, node_crypto_1.createHash)('sha256').update(webp).digest();
-        let sha256Matches = actualSha256.length === descriptor.fileSha256.length;
+        let sha256Matches = actualSha256.length === descriptorSha256.length;
         if (sha256Matches) {
             for (let i = 0; i < actualSha256.length; i++) {
-                if (actualSha256[i] !== descriptor.fileSha256[i]) {
+                if (actualSha256[i] !== descriptorSha256[i]) {
                     sha256Matches = false;
                     break;
                 }
@@ -1160,7 +1160,19 @@ class ReactionTapWatcher {
         return Number.isFinite(value) ? value : Date.now();
     }
     handle(event, handler) {
-        if (this.stopped || !event || typeof event !== 'object' || Array.isArray(event)) {
+        // HB-1004 addendum 194: Array.isArray on a revoked
+        // proxy throws — the shape check itself is guarded,
+        // like the constructor's probes (addendum 175). An
+        // unreadable event is dropped, never thrown into
+        // the event source.
+        let eventIsArray = false;
+        try {
+            eventIsArray = Array.isArray(event);
+        }
+        catch {
+            return;
+        }
+        if (this.stopped || !event || typeof event !== 'object' || eventIsArray) {
             return;
         }
         // HB-1004 addendum 171: the event fields are host

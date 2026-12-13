@@ -102,7 +102,8 @@ export const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>> = Object.
 	gif: '/newsletter/newsletter-video'
 })
 
-const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net'
+/** The host a directPath-only locator is fetched from when no connection host is known; exported so the message parser derives the same url the downloader would fetch. */
+export const DEFAULT_MEDIA_HOST = 'mmg.whatsapp.net'
 /**
  * Placeholder host some messages carry in their download url
  * (D-1698-A): it does not resolve, but the path it carries is a
@@ -115,6 +116,12 @@ const MAC_LENGTH = 10
 const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 /** HB-975 addendum 20: ceiling for a host-configured download cap — past it the cap no longer bounds memory. */
 const MAX_DOWNLOAD_BYTES_CAP = 1024 * 1024 * 1024
+/** Epoch-ms domain ceiling (2100), the tree's shared clock bound (HB-974 addendum 36). */
+const MAX_EPOCH_MS = 4_102_444_800_000
+/** Default upload cap, parallel to the download default (HB-982 addendum 109). */
+const DEFAULT_MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+/** Ceiling for a host-configured upload cap, parallel to the download cap ceiling. */
+const MAX_UPLOAD_BYTES_CAP = 1024 * 1024 * 1024
 
 /**
  * Hosts a media download may be fetched from. Media is served from
@@ -664,6 +671,8 @@ export interface MediaServiceOptions {
 	now?: () => number
 	/** Max downloaded media bytes; defaults to 256 MiB. The server-advertised per-host limit applies when smaller. */
 	maxDownloadBytes?: number
+	/** Max uploaded media bytes; defaults to 256 MiB. The server-advertised per-host limit applies when smaller. */
+	maxUploadBytes?: number
 	/** Bound on each media HTTP fetch in ms; defaults to 120000. A fetch that exceeds it fails with 'service/media-timeout'. */
 	timeoutMs?: number
 	/** Extra upload hosts tried before the server-provided ones. Invalid entries are ignored. */
@@ -902,6 +911,7 @@ export class MediaService implements DomainService {
 	private readonly fetchFn: MediaFetch
 	private readonly now: () => number
 	private readonly maxDownloadBytes: number
+	private readonly maxUploadBytes: number
 	private readonly timeoutMs: number
 	private readonly customUploadHosts: string[]
 	private cachedConn: MediaConnInfo | undefined
@@ -970,12 +980,14 @@ export class MediaService implements DomainService {
 		let fetchOption: MediaServiceOptions['fetch']
 		let nowOption: MediaServiceOptions['now']
 		let maxDownloadBytesOption: MediaServiceOptions['maxDownloadBytes']
+		let maxUploadBytesOption: MediaServiceOptions['maxUploadBytes']
 		let timeoutMsOption: MediaServiceOptions['timeoutMs']
 		let customUploadHostsOption: MediaServiceOptions['customUploadHosts']
 		try {
 			fetchOption = options.fetch
 			nowOption = options.now
 			maxDownloadBytesOption = options.maxDownloadBytes
+			maxUploadBytesOption = options.maxUploadBytes
 			timeoutMsOption = options.timeoutMs
 			customUploadHostsOption = options.customUploadHosts
 		} catch {
@@ -1018,6 +1030,18 @@ export class MediaService implements DomainService {
 		}
 
 		this.maxDownloadBytes = configuredCap ?? DEFAULT_MAX_DOWNLOAD_BYTES
+		// HB-982 addendum 109: the upload cap takes the
+		// download cap's validation — an invalid bound is
+		// a host misconfiguration of a security bound,
+		// refused here, never silently defaulted.
+		const configuredUploadCap = maxUploadBytesOption
+		if (configuredUploadCap !== undefined && (!Number.isInteger(configuredUploadCap) || configuredUploadCap <= 0 || configuredUploadCap > MAX_UPLOAD_BYTES_CAP)) {
+			throw new KernelError('service/invalid-request', 'maxUploadBytes must be a positive integer number of bytes within the upload cap ceiling', {
+				maxUploadBytes: configuredUploadCap
+			})
+		}
+
+		this.maxUploadBytes = configuredUploadCap ?? DEFAULT_MAX_UPLOAD_BYTES
 		const configuredTimeout = timeoutMsOption
 		if (configuredTimeout !== undefined && (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0)) {
 			throw new KernelError('service/invalid-request', 'timeoutMs must be a finite positive number of milliseconds', {
@@ -1514,7 +1538,13 @@ export class MediaService implements DomainService {
 			// media_conn cache forever after the clock recovered,
 			// and NaN forced a query on every call. Fall back to
 			// the wall clock, the safeNow pattern.
-			return Number.isFinite(value) ? value : Date.now()
+			// HB-974 addendum 36: a finite reading outside the
+			// epoch-ms domain (1e21, a negative) is not a time
+			// either — stamped verbatim it made the cache age
+			// negative forever once the clock recovered. The
+			// domain is the tree's 2100 ceiling; outside it the
+			// wall clock answers, as for a non-finite reading.
+			return Number.isFinite(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now()
 		} catch (error) {
 			throw new KernelError('service/clock-failed', 'the injected media clock threw when called', {
 				reason: safeErrorMessage(error)
@@ -1534,7 +1564,13 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'refreshMediaConn force must be a boolean when supplied', {})
 		}
 
-		if (!force && this.cachedConn && this.clockNow() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
+		// HB-974 addendum 36: a fetchedAt ahead of the
+		// current reading (the clock stepped back inside
+		// its domain) is stale, not fresh — a negative age
+		// satisfied the freshness test for as long as the
+		// step lasted.
+		const cacheAgeMs = this.cachedConn ? this.clockNow() - this.cachedConn.fetchedAt : -1
+		if (!force && this.cachedConn && cacheAgeMs >= 0 && cacheAgeMs < this.cachedConn.ttlSeconds * 1000) {
 			return snapshotMediaConn(this.cachedConn)
 		}
 
@@ -1683,6 +1719,15 @@ export class MediaService implements DomainService {
 		// gate above — a shadowed claim let an empty upload through.
 		if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) <= 0) {
 			throw new KernelError('service/invalid-request', 'uploadMedia requires non-empty bytes', {})
+		}
+
+		// HB-982 addendum 109: the upload side had no
+		// intrinsic byte cap — host bytes of any size were
+		// copied through encryption, hashing and the
+		// request body whole. The cap refuses before any
+		// of that work, charged by the true length.
+		if (trueByteLength(bytes) > this.maxUploadBytes) {
+			throw new KernelError('service/media-too-large', `media upload exceeded the limit of ${this.maxUploadBytes} bytes`, { limit: this.maxUploadBytes })
 		}
 
 		if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -3368,9 +3413,21 @@ export class MediaService implements DomainService {
 			)
 		}
 
-		const rawBuffered: unknown = await this.bodyWithTimeout(signal, () =>
-			(arrayBufferMethod as (this: unknown) => Promise<unknown>).call(response)
-		)
+		// HB-676 addendum 100: the arrayBuffer() invocation
+		// is guarded like the reader read (addendum 89) —
+		// a real arrayBuffer() never throws synchronously
+		// (its failures reject), so a synchronous throw is
+		// a malformed response, refused at once instead of
+		// burning the download resume budget (or masquerading
+		// as a per-host upload failure). An asynchronously
+		// rejecting call keeps the resume discipline.
+		const rawBuffered: unknown = await this.bodyWithTimeout(signal, () => {
+			try {
+				return (arrayBufferMethod as (this: unknown) => Promise<unknown>).call(response)
+			} catch {
+				throw new KernelError('service/invalid-response', `${label} response arrayBuffer threw synchronously`, {})
+			}
+		})
 		if (!(rawBuffered instanceof ArrayBuffer)) {
 			throw new KernelError(
 				label.includes('upload') ? 'service/invalid-response' : 'service/download-failed',
@@ -3405,6 +3462,13 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit })
 		}
 
-		return buffered
+		// HB-1004 addendum 205: the fallback returns a copy,
+		// never a view over the fetch's own ArrayBuffer —
+		// the stream and encrypted paths already hand back
+		// owned bytes, but this view let a caller's mutation
+		// of a plaintext download rewrite the buffer a
+		// later fetch answering the same ArrayBuffer would
+		// be judged against.
+		return buffered.slice()
 	}
 }

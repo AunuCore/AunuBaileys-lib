@@ -32,16 +32,20 @@ import {
 	MAX_PAIRING_CODE_TIMEOUT_MS,
 	PairingCodeManager
 } from '../dist/esm/kernel/session/pairing-code.js'
+import { generateX25519KeyPair } from '../dist/esm/kernel/session/crypto.js'
 import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 
-const KEY32 = Buffer.alloc(32, 7).toString('base64')
-const KEY32B = Buffer.alloc(32, 9).toString('base64')
+// HB-795 add. 43 / HB-625 add. 22: fixture pairs are genuine key pairs (the creds boundary proves them).
+const PAIR_A = generateX25519KeyPair()
+const PAIR_B = generateX25519KeyPair()
+const KEY32 = PAIR_A.privateKey.toString('base64')
+const KEY32B = PAIR_B.privateKey.toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32B, private: KEY32B },
+		identityKey: { public: PAIR_A.publicKey, private: PAIR_A.privateKey },
+		noiseKey: { public: PAIR_B.publicKey, private: PAIR_B.privateKey },
 		registrationId: 42
 	})
 

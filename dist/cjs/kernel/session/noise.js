@@ -299,6 +299,11 @@ class FrameReassembler {
         if (this.disposed) {
             throw new errors_js_1.SessionError('client-closed', 'the frame reassembler has been disposed', { reason: 'disposed' });
         }
+        // HB-527 addendum 4: reset starts a clean stream, so a
+        // parked expiry error must not survive it — the first
+        // push after a post-expiry reset used to throw the stale
+        // frame-reassembly-timeout and drop that frame.
+        this.expiredError = undefined;
         this.clearBuffer();
     }
     clearBuffer() {
@@ -635,11 +640,23 @@ const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = Math.flo
         throw new errors_js_1.SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures');
     }
     const now = Number.isFinite(nowSeconds) ? Math.floor(nowSeconds) : Math.floor(Date.now() / 1000);
-    const leafDetailsBytes = Buffer.from(leafDetailsRaw);
-    const leafSignature = Buffer.from(leafSignatureRaw);
-    const intermediateDetailsBytes = Buffer.from(intermediateDetailsRaw);
-    const intermediateSignature = Buffer.from(intermediateSignatureRaw);
-    const rootKey = Buffer.from(rootPublicKey);
+    // HB-1004 addendum 193: copy through the intrinsic view
+    // accessors — Buffer.from over a Proxy-wrapped view (which
+    // passes the instanceof gate above) escaped as a raw Error
+    // instead of the structured certificate refusal. An
+    // unmeasurable view takes that refusal here.
+    const copyCertBytes = (raw) => {
+        const length = intrinsicByteLength(raw);
+        if (length < 0) {
+            throw new errors_js_1.SessionError('bad-certificate', 'certificate chain bytes could not be measured (not a genuine byte view)');
+        }
+        return Buffer.from(intrinsicSubarray(raw, 0, length));
+    };
+    const leafDetailsBytes = copyCertBytes(leafDetailsRaw);
+    const leafSignature = copyCertBytes(leafSignatureRaw);
+    const intermediateDetailsBytes = copyCertBytes(intermediateDetailsRaw);
+    const intermediateSignature = copyCertBytes(intermediateSignatureRaw);
+    const rootKey = copyCertBytes(rootPublicKey);
     const leafDetails = (0, proto_js_1.decodeCertificateDetails)(leafDetailsBytes);
     const intermediateDetails = (0, proto_js_1.decodeCertificateDetails)(intermediateDetailsBytes);
     if (leafDetails.key.length !== 32 || intermediateDetails.key.length !== 32) {
