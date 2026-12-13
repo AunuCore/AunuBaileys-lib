@@ -8,6 +8,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TypedBus = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 class TypedBus {
     onListenerError;
     handlers = new Map();
@@ -16,6 +17,28 @@ class TypedBus {
     listenerErrorCount = 0;
     constructor(onListenerError) {
         this.onListenerError = onListenerError;
+        // HB-975 addendum 11: a non-function error hook used to
+        // be accepted silently and every listener failure then
+        // vanished into a dead hook. Refuse it at construction,
+        // like the other host hooks in this tree.
+        if (onListenerError !== undefined && typeof onListenerError !== 'function') {
+            throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus onListenerError must be a function when supplied', {
+                received: onListenerError === null ? 'null' : typeof onListenerError
+            });
+        }
+    }
+    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+    assertRegistration(event, handler) {
+        if (typeof event !== 'string' || event.length === 0) {
+            throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus event must be a non-empty string', {
+                received: event === null ? 'null' : typeof event
+            });
+        }
+        if (typeof handler !== 'function') {
+            throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus handler must be a function', {
+                received: handler === null ? 'null' : typeof handler
+            });
+        }
     }
     get isDisposed() {
         return this.disposed;
@@ -25,23 +48,62 @@ class TypedBus {
         if (this.disposed) {
             throw new errors_js_1.KernelError('bus/disposed', 'cannot subscribe on a disposed bus');
         }
+        this.assertRegistration(event, handler);
         let set = this.handlers.get(event);
         if (!set) {
             set = new Set();
             this.handlers.set(event, set);
         }
-        const registration = { handler: handler };
-        set.add(registration);
+        // HB-795 add. 11: the same handler subscribed twice to
+        // one event ran twice per emit — the Set keyed fresh
+        // registration objects, not handlers, unlike the
+        // Set<handler> registries elsewhere in the tree. One
+        // (event, handler) pair is one registration; a repeat
+        // subscription returns a handle on the existing record.
+        // HB-795 addendum 39: each handle on the shared record
+        // holds one reference — the first owner's unsubscribe
+        // used to delete the record under the second owner,
+        // whose subscription then died without a signal. The
+        // record leaves the set only when its refcount reaches
+        // zero; a spent handle's decrement lands on its own
+        // record, so it can never delete a newer registration.
+        let registration;
+        for (const existing of set) {
+            if (existing.handler === handler) {
+                registration = existing;
+                break;
+            }
+        }
+        if (!registration) {
+            registration = { handler: handler, refs: 0 };
+            set.add(registration);
+        }
+        registration.refs += 1;
         let active = true;
         return () => {
             if (!active) {
                 return;
             }
             active = false;
+            registration.refs -= 1;
+            if (registration.refs > 0) {
+                return;
+            }
             set.delete(registration);
+            // HB-975 addendum 11: an emptied set leaves the map
+            // too — a stale empty entry per event ever touched
+            // accumulated without bound. HB-795 addendum 39:
+            // the map entry leaves only while it still names
+            // this set — a spent handle settling after off()
+            // and a fresh subscription used to delete the
+            // newer registration's entry along with its own.
+            if (set.size === 0 && this.handlers.get(event) === set) {
+                this.handlers.delete(event);
+            }
         };
     }
     off(event, handler) {
+        this.assertRegistration(event, handler);
         const set = this.handlers.get(event);
         if (!set) {
             return;
@@ -50,6 +112,9 @@ class TypedBus {
             if (registration.handler === handler) {
                 set.delete(registration);
             }
+        }
+        if (set.size === 0) {
+            this.handlers.delete(event);
         }
     }
     /**
@@ -73,23 +138,30 @@ class TypedBus {
             try {
                 const result = registration.handler(payload);
                 if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-                    const then = result.then;
-                    if (typeof then === 'function') {
-                        // HB-676 addendum 37: assimilate the thenable
-                        // through Promise.resolve (the reportError
-                        // shape) — looking only for .catch orphaned
-                        // a thenable without one, and discarding
-                        // .catch's return orphaned a rejection from
-                        // the catch callback itself.
-                        void Promise.resolve(result).catch((err) => {
-                            // dispose() is terminal for the async path too: a
-                            // failure that settles after teardown is dropped,
-                            // never reported to a hook whose owner is gone.
-                            if (!this.disposed) {
-                                this.reportError(err, event);
-                            }
-                        });
-                    }
+                    // HB-676 addendum 37: assimilate the thenable
+                    // through Promise.resolve (the reportError
+                    // shape) — looking only for .catch orphaned
+                    // a thenable without one, and discarding
+                    // .catch's return orphaned a rejection from
+                    // the catch callback itself.
+                    // HB-676 addenda 68/73: adopt instead of
+                    // assimilating so a then() returning a
+                    // rejected promise cannot orphan it.
+                    // HB-676 addendum 88: adopt directly, with no
+                    // pre-read of `then` at this call site — the
+                    // pre-read consumed a flipping getter's one
+                    // rejecting answer and the helper's own read
+                    // then saw a non-thenable, so the rejection
+                    // vanished silently. The helper's single
+                    // read is the only read.
+                    void (0, thenable_js_1.adoptThenable)(result).then(undefined, (err) => {
+                        // dispose() is terminal for the async path too: a
+                        // failure that settles after teardown is dropped,
+                        // never reported to a hook whose owner is gone.
+                        if (!this.disposed) {
+                            this.reportError(err, event);
+                        }
+                    });
                 }
             }
             catch (err) {
@@ -117,17 +189,17 @@ class TypedBus {
             try {
                 const result = this.onListenerError(error, event);
                 if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-                    const then = result.then;
-                    if (typeof then === 'function') {
-                        // An async hook is legal for a void type; a late
-                        // rejection counts like a synchronous throw
-                        // instead of orphaning (HB-676 add. 25).
-                        void Promise.resolve(result).catch(() => {
-                            if (!this.disposed) {
-                                this.listenerErrorCount += 1;
-                            }
-                        });
-                    }
+                    // An async hook is legal for a void type; a late
+                    // rejection counts like a synchronous throw
+                    // instead of orphaning (HB-676 add. 25).
+                    // HB-676 addendum 88: no pre-read of `then`
+                    // here either (see emit) — the helper's
+                    // single read is the only read.
+                    void (0, thenable_js_1.adoptThenable)(result).then(undefined, () => {
+                        if (!this.disposed) {
+                            this.listenerErrorCount += 1;
+                        }
+                    });
                 }
             }
             catch {

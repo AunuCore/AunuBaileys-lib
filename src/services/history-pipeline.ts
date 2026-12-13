@@ -44,6 +44,8 @@ import { inflateSync } from 'node:zlib'
 
 import type { TypedBus } from '../bus/bus.js'
 import { KernelError } from '../kernel/errors.js'
+import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import type {
 	MessagingHistoryChat,
 	MessagingHistoryContact,
@@ -118,6 +120,20 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
+// HB-1004 addendum 143: read one host/document-supplied field,
+// converting a throwing getter into the structured refusal.
+const hostRead = <T>(read: () => T, code: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return fail(code, 'history sync input could not be read (an accessor threw)')
+	}
+}
+
 /** Address-form check: a LID address is the one whose domain is the lid domain; a PN address carries the classic user domain. */
 const isLidJid = (jid: string): boolean => jid.endsWith('@lid')
 const isPnJid = (jid: string): boolean => jid.endsWith('@s.whatsapp.net')
@@ -155,7 +171,9 @@ const toHistoryMessage = (entry: HistoryWebMessage): MessagingHistoryMessage => 
 		message.participant = entry.participant
 	}
 
-	if (entry.pushName !== undefined) {
+	// HB-1018 addendum 74: a lone-surrogate push name states
+	// nothing — omitted like an absent one.
+	if (entry.pushName !== undefined && !hasLoneSurrogate(entry.pushName)) {
 		message.pushName = entry.pushName
 	}
 
@@ -180,11 +198,14 @@ const toHistoryChat = (conversation: HistoryConversation): MessagingHistoryChat 
 		chat.unreadCount = conversation.unreadCount
 	}
 
-	if (conversation.name !== undefined) {
+	// HB-1018 addendum 74: a lone-surrogate name states
+	// nothing — it is omitted like an absent one, never
+	// surfaced as the chat/contact name.
+	if (conversation.name !== undefined && !hasLoneSurrogate(conversation.name)) {
 		chat.name = conversation.name
 	}
 
-	if (conversation.displayName !== undefined) {
+	if (conversation.displayName !== undefined && !hasLoneSurrogate(conversation.displayName)) {
 		chat.displayName = conversation.displayName
 	}
 
@@ -216,7 +237,7 @@ const toHistoryChat = (conversation: HistoryConversation): MessagingHistoryChat 
 		chat.lidJid = conversation.lidJid
 	}
 
-	if (conversation.username !== undefined) {
+	if (conversation.username !== undefined && !hasLoneSurrogate(conversation.username)) {
 		chat.username = conversation.username
 	}
 
@@ -241,23 +262,43 @@ const toHistoryChat = (conversation: HistoryConversation): MessagingHistoryChat 
  * and conversation semantics are testable without the download path.
  */
 export const processHistoryDocument = (document: HistorySyncDocument): ProcessedHistory => {
-	if (!isRecord(document) || !Array.isArray(document.conversations)) {
+	const conversationsRaw = isRecord(document) ? hostRead(() => document.conversations, 'invalid-history-sync') : undefined
+	if (!isRecord(document) || !Array.isArray(conversationsRaw)) {
 		fail('invalid-history-sync', 'processHistoryDocument requires a decoded history document')
 	}
 
-	const syncType = sanitizeCount(document.syncType, 9)
+	const syncType = sanitizeCount(hostRead(() => document.syncType, 'invalid-history-sync'), 9)
+	// HB-795 add. 22: a past-participant record repeated in
+	// the document surfaced per copy. Records dedupe by
+	// their bytes, first copy wins (the mappings below
+	// already dedupe; the other collections now match).
+	const pastParticipantsRaw = hostRead(() => (Array.isArray(document.pastParticipants) ? [...document.pastParticipants] : []), 'invalid-history-sync')
+	const seenPastParticipants = new Set<string>()
+	const pastParticipants = pastParticipantsRaw.filter((entry) => {
+		if (!(entry instanceof Uint8Array)) {
+			return true
+		}
+
+		const key = [...entry].join(',')
+		if (seenPastParticipants.has(key)) {
+			return false
+		}
+
+		seenPastParticipants.add(key)
+		return true
+	})
 	const result: ProcessedHistory = {
 		chats: [],
 		contacts: [],
 		messages: [],
 		lidPnMappings: [],
-		pastParticipants: Array.isArray(document.pastParticipants) ? [...document.pastParticipants] : []
+		pastParticipants
 	}
 	if (syncType !== undefined) {
 		result.syncType = syncType
 	}
 
-	const progress = sanitizeCount(document.progress, 100)
+	const progress = sanitizeCount(hostRead(() => document.progress, 'invalid-history-sync'), 100)
 	if (progress !== undefined) {
 		result.progress = progress
 	}
@@ -277,18 +318,26 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 		result.lidPnMappings.push({ lid, pn })
 	}
 
-	for (const mapping of document.phoneNumberToLidMappings ?? []) {
-		if (isRecord(mapping) && typeof mapping.lidJid === 'string' && typeof mapping.pnJid === 'string') {
-			addMapping(mapping.lidJid, mapping.pnJid)
+	for (const mapping of hostRead(() => document.phoneNumberToLidMappings ?? [], 'invalid-history-sync')) {
+		const lidJid = isRecord(mapping) ? hostRead(() => mapping.lidJid, 'invalid-history-sync') : undefined
+		const pnJid = isRecord(mapping) ? hostRead(() => mapping.pnJid, 'invalid-history-sync') : undefined
+		if (typeof lidJid === 'string' && typeof pnJid === 'string') {
+			addMapping(lidJid, pnJid)
 		}
 	}
 
 	if (syncType === SYNC_TYPE_PUSH_NAME) {
-		for (const entry of document.pushnames ?? []) {
-			if (isRecord(entry) && typeof entry.id === 'string' && entry.id.length > 0) {
-				const contact: MessagingHistoryContact = { id: entry.id }
-				if (typeof entry.pushname === 'string' && entry.pushname.length > 0) {
-					contact.notify = entry.pushname
+		// HB-795 add. 22: one contact listed twice surfaced
+		// twice. Contacts dedupe by id, first copy wins.
+		const seenContactIds = new Set<string>()
+		for (const entry of hostRead(() => document.pushnames ?? [], 'invalid-history-sync')) {
+			const entryId = isRecord(entry) ? hostRead(() => entry.id, 'invalid-history-sync') : undefined
+			const entryPushname = isRecord(entry) ? hostRead(() => entry.pushname, 'invalid-history-sync') : undefined
+			if (typeof entryId === 'string' && entryId.length > 0 && !seenContactIds.has(entryId)) {
+				seenContactIds.add(entryId)
+				const contact: MessagingHistoryContact = { id: entryId }
+				if (typeof entryPushname === 'string' && entryPushname.length > 0 && !hasLoneSurrogate(entryPushname)) {
+					contact.notify = entryPushname
 				}
 
 				result.contacts.push(contact)
@@ -302,44 +351,77 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 		return result
 	}
 
-	for (const conversation of document.conversations) {
-		if (!isRecord(conversation) || typeof conversation.id !== 'string' || conversation.id.length === 0) {
+	// HB-795 add. 22: a conversation listed twice produced
+	// two chats, two contacts and two copies of every
+	// message. Chats and contacts dedupe by conversation
+	// id (first copy wins; a repeated conversation's
+	// messages still pass through the message dedupe
+	// below), messages dedupe by their invariant-C
+	// namespace (chat + participant + direction + id).
+	const seenChatIds = new Set<string>()
+	const seenMessageKeys = new Set<string>()
+	for (const conversation of conversationsRaw ?? []) {
+		const conversationId = isRecord(conversation) ? hostRead(() => conversation.id, 'invalid-history-sync') : undefined
+		if (!isRecord(conversation) || typeof conversationId !== 'string' || conversationId.length === 0) {
 			continue
 		}
 
-		result.chats.push(toHistoryChat(conversation))
-		const contact: MessagingHistoryContact = { id: conversation.id }
-		const contactName = conversation.name ?? conversation.displayName
-		if (contactName !== undefined && contactName.length > 0) {
-			contact.name = contactName
+		if (!seenChatIds.has(conversationId)) {
+			seenChatIds.add(conversationId)
+			result.chats.push(hostRead(() => toHistoryChat(conversation), 'invalid-history-sync'))
+			const contact: MessagingHistoryContact = { id: conversationId }
+			const contactName = hostRead(() => conversation.name, 'invalid-history-sync') ?? hostRead(() => conversation.displayName, 'invalid-history-sync')
+			if (contactName !== undefined && contactName.length > 0 && !hasLoneSurrogate(contactName)) {
+				contact.name = contactName
+			}
+
+			result.contacts.push(contact)
 		}
 
-		result.contacts.push(contact)
-
-		if (typeof conversation.lidJid === 'string' && typeof conversation.pnJid === 'string') {
-			addMapping(conversation.lidJid, conversation.pnJid)
+		const convLidJid = hostRead(() => conversation.lidJid, 'invalid-history-sync')
+		const convPnJid = hostRead(() => conversation.pnJid, 'invalid-history-sync')
+		const convAccountLid = hostRead(() => conversation.accountLid, 'invalid-history-sync')
+		if (typeof convLidJid === 'string' && typeof convPnJid === 'string') {
+			addMapping(convLidJid, convPnJid)
 		}
 
-		if (typeof conversation.accountLid === 'string' && typeof conversation.pnJid === 'string') {
-			addMapping(conversation.accountLid, conversation.pnJid)
+		if (typeof convAccountLid === 'string' && typeof convPnJid === 'string') {
+			addMapping(convAccountLid, convPnJid)
 		}
 
-		for (const entry of conversation.messages ?? []) {
-			if (!isRecord(entry) || !isRecord(entry.message)) {
+		for (const entry of hostRead(() => conversation.messages ?? [], 'invalid-history-sync')) {
+			const entryMessage = isRecord(entry) ? hostRead(() => entry.message, 'invalid-history-sync') : undefined
+			if (!isRecord(entry) || !isRecord(entryMessage)) {
 				continue
 			}
 
-			if (!isRecord((entry.message as Record<string, unknown>)['key'])) {
+			if (!isRecord(hostRead(() => (entryMessage as Record<string, unknown>)['key'], 'invalid-history-sync'))) {
 				continue
 			}
 
-			const webMessage = entry.message as unknown as HistoryWebMessage
-			result.messages.push(toHistoryMessage(webMessage))
+			const webMessage = entryMessage as unknown as HistoryWebMessage
+			const historyMessage = hostRead(() => toHistoryMessage(webMessage), 'invalid-history-sync')
+			const messageKey =
+				typeof historyMessage.key.id === 'string' && historyMessage.key.id.length > 0
+					? JSON.stringify([
+							historyMessage.key.remoteJid,
+							historyMessage.key.participant ?? historyMessage.participant ?? '',
+							historyMessage.key.fromMe === true ? '1' : '0',
+							historyMessage.key.id
+						])
+					: undefined
+			if (messageKey === undefined || !seenMessageKeys.has(messageKey)) {
+				if (messageKey !== undefined) {
+					seenMessageKeys.add(messageKey)
+				}
+
+				result.messages.push(historyMessage)
+			}
 			// Fallback mapping source: a message whose key names one
 			// address form of a user while its participant names the
 			// other links the two forms for that user.
-			const remoteJid = webMessage.key?.remoteJid
-			const participant = webMessage.participant ?? webMessage.key?.participant
+			const remoteJid = hostRead(() => webMessage.key?.remoteJid, 'invalid-history-sync')
+			const participant = hostRead(() => webMessage.participant, 'invalid-history-sync') ?? hostRead(() => webMessage.key?.participant, 'invalid-history-sync')
 			if (typeof remoteJid === 'string' && typeof participant === 'string') {
 				if (isLidJid(remoteJid) && isPnJid(participant)) {
 					addMapping(remoteJid, participant)
@@ -369,30 +451,54 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 	private disposed = false
 
 	constructor(options: HistorySyncServiceOptions) {
-		if (!isRecord(options) || !isRecord(options.bus) || typeof options.bus.emit !== 'function') {
+		// HB-1004 addendum 143: snapshot every option (and the
+		// downloader method) exactly once under a guard — a
+		// throwing bus/downloader getter escaped raw, and a
+		// downloadMedia getter that flipped after validation
+		// threw raw at download time.
+		const bus = isRecord(options) ? hostRead(() => options.bus, 'invalid-request') : undefined
+		const busEmit = isRecord(bus) ? hostRead(() => bus.emit, 'invalid-request') : undefined
+		if (!isRecord(options) || !isRecord(bus) || typeof busEmit !== 'function') {
 			fail('invalid-request', 'HistorySyncService requires options with a service bus')
 		}
 
-		if (options.downloader !== undefined && (!isRecord(options.downloader) || typeof options.downloader.downloadMedia !== 'function')) {
+		const downloader = hostRead(() => options.downloader, 'invalid-request')
+		const downloadMedia = isRecord(downloader) ? hostRead(() => downloader.downloadMedia, 'invalid-request') : undefined
+		if (downloader !== undefined && (!isRecord(downloader) || typeof downloadMedia !== 'function')) {
 			fail('invalid-request', 'HistorySyncService downloader must implement downloadMedia() when supplied')
 		}
 
-		if (options.shouldSyncHistoryMessage !== undefined && typeof options.shouldSyncHistoryMessage !== 'function') {
+		const shouldSync = hostRead(() => options.shouldSyncHistoryMessage, 'invalid-request')
+		if (shouldSync !== undefined && typeof shouldSync !== 'function') {
 			fail('invalid-request', 'HistorySyncService shouldSyncHistoryMessage must be a function when supplied')
 		}
 
-		this.bus = options.bus
-		this.downloader = options.downloader
+		const pausedTimeoutMs = hostRead(() => options.pausedTimeoutMs, 'invalid-request')
+		this.bus = bus as TypedBus<ServiceEventMap>
+		this.downloader =
+			downloader === undefined
+				? undefined
+				: { downloadMedia: (request: DownloadRequest) => (downloadMedia as HistorySyncDownloader['downloadMedia']).call(downloader, request) }
 		this.shouldSyncHistoryMessage =
-			options.shouldSyncHistoryMessage ??
+			shouldSync ??
 			((input: HistorySyncRouteInput): boolean => input.notification.syncType !== SYNC_TYPE_FULL)
 		this.pausedTimeoutMs =
-			options.pausedTimeoutMs !== undefined && Number.isFinite(options.pausedTimeoutMs) && options.pausedTimeoutMs > 0
-				? Math.min(Math.round(options.pausedTimeoutMs), MAX_TIMER_MS)
+			pausedTimeoutMs !== undefined && Number.isFinite(pausedTimeoutMs) && pausedTimeoutMs > 0
+				? Math.min(Math.round(pausedTimeoutMs), MAX_TIMER_MS)
 				: HISTORY_SYNC_PAUSED_TIMEOUT_MS
 	}
 
-	start(): void {}
+	start(): void {
+		// HB-918 addendum 1: a host that restarts this same
+		// instance (disposeAll -> startAll) must process
+		// again — the disposed latch belongs to the current
+		// run, not the instance lifetime. The status
+		// latches (processedAnyChunk, bootstrap/recent
+		// completion) deliberately survive: they describe
+		// this instance's sync progress, and resetting them
+		// would re-report the next chunk as the latest.
+		this.disposed = false
+	}
 
 	/** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. */
 	dispose(): void {
@@ -412,20 +518,21 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 			return false
 		}
 
-		if (!isRecord(input) || !isRecord(input.notification)) {
+		const notificationRaw = isRecord(input) ? hostRead(() => input.notification, 'invalid-request') : undefined
+		if (!isRecord(input) || !isRecord(notificationRaw)) {
 			fail('invalid-request', 'handleNotification requires a route input carrying a notification object')
 		}
 
-		const { notification } = input
+		const notification = notificationRaw as HistorySyncNotificationInput
 		// Gate 1: history is pushed by the phone to its own linked
 		// devices — a notification that is not fromMe is not ours to
 		// process.
-		if (input.fromMe !== true) {
+		if (hostRead(() => input.fromMe, 'invalid-request') !== true) {
 			return false
 		}
 
 		// Gate 2: the sync type must be one the pipeline processes.
-		const syncType = sanitizeCount(notification.syncType, 9)
+		const syncType = sanitizeCount(hostRead(() => notification.syncType, 'invalid-request'), 9)
 		if (syncType === undefined || !PROCESSABLE_HISTORY_TYPES.includes(syncType)) {
 			return false
 		}
@@ -459,8 +566,11 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 		const processed = processHistoryDocument(document)
 		const isLatest = !this.processedAnyChunk
 		this.processedAnyChunk = true
-		const chunkOrder = sanitizeCount(notification.chunkOrder, 1_000_000) ?? sanitizeCount(document.chunkOrder, 1_000_000)
-		const progress = sanitizeCount(notification.progress, 100) ?? processed.progress
+		const chunkOrder =
+			sanitizeCount(hostRead(() => notification.chunkOrder, 'invalid-request'), 1_000_000) ??
+			sanitizeCount(hostRead(() => document.chunkOrder, 'invalid-history-sync'), 1_000_000)
+		const progress = sanitizeCount(hostRead(() => notification.progress, 'invalid-request'), 100) ?? processed.progress
+		const peerDataRequestSessionId = hostRead(() => notification.peerDataRequestSessionId, 'invalid-request')
 		const effectiveSyncType = processed.syncType ?? syncType
 
 		this.bus.emit('messaging-history.set', {
@@ -473,8 +583,8 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 			syncType: effectiveSyncType,
 			...(processed.pastParticipants.length > 0 ? { pastParticipants: processed.pastParticipants } : {}),
 			...(chunkOrder !== undefined ? { chunkOrder } : {}),
-			...(typeof notification.peerDataRequestSessionId === 'string' && notification.peerDataRequestSessionId.length > 0
-				? { peerDataRequestSessionId: notification.peerDataRequestSessionId }
+			...(typeof peerDataRequestSessionId === 'string' && peerDataRequestSessionId.length > 0
+				? { peerDataRequestSessionId }
 				: {})
 		})
 		this.trackStatus(effectiveSyncType, progress)
@@ -483,7 +593,7 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 
 	/** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. */
 	private async fetchChunkBytes(notification: HistorySyncNotificationInput): Promise<Uint8Array> {
-		const inline = notification.initialHistBootstrapInlinePayload
+		const inline = hostRead(() => notification.initialHistBootstrapInlinePayload, 'invalid-history-sync')
 		if (inline !== undefined) {
 			if (!(inline instanceof Uint8Array) || inline.length === 0) {
 				fail('invalid-history-sync', 'the inline history payload must be a non-empty Uint8Array')
@@ -497,16 +607,18 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 			fail('history-sync-download-unavailable', 'the notification carries no inline payload and no media downloader is configured')
 		}
 
+		const directPath = hostRead(() => notification.directPath, 'invalid-history-sync')
+		const mediaKey = hostRead(() => notification.mediaKey, 'invalid-history-sync')
+		const fileSha256 = hostRead(() => notification.fileSha256, 'invalid-history-sync')
+		const fileEncSha256 = hostRead(() => notification.fileEncSha256, 'invalid-history-sync')
 		const request: DownloadRequest = {
 			mediaType: 'md-msg-hist',
-			...(typeof notification.directPath === 'string' && notification.directPath.length > 0
-				? { directPath: notification.directPath }
-				: {}),
-			...(notification.mediaKey !== undefined ? { mediaKey: notification.mediaKey } : {}),
-			...(notification.fileSha256 !== undefined ? { fileSha256: notification.fileSha256 } : {}),
-			...(notification.fileEncSha256 !== undefined ? { fileEncSha256: notification.fileEncSha256 } : {})
+			...(typeof directPath === 'string' && directPath.length > 0 ? { directPath } : {}),
+			...(mediaKey !== undefined ? { mediaKey } : {}),
+			...(fileSha256 !== undefined ? { fileSha256 } : {}),
+			...(fileEncSha256 !== undefined ? { fileEncSha256 } : {})
 		}
-		const plaintext = await (downloader as HistorySyncDownloader).downloadMedia(request)
+		const plaintext = await adoptThenable((downloader as HistorySyncDownloader).downloadMedia(request))
 		if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
 			fail('invalid-history-sync', 'the history download returned no bytes')
 		}

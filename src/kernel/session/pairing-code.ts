@@ -12,9 +12,43 @@
 import { randomBytes } from 'node:crypto'
 
 import type { BinaryNode } from '../codec/node.js'
-import { SessionError } from '../errors.js'
-import { snapshotCredentials, type Credentials } from './creds.js'
+import { safeErrorMessage, SessionError } from '../errors.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../safe-render.js'
+import { adoptThenable } from '../thenable.js'
+import { sameCredentialsSnapshot, snapshotCredentials, type Credentials } from './creds.js'
 import { generateX25519KeyPair } from './crypto.js'
+
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+// HB-1004 addendum 149: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view (incompatible receiver).
+// An unmeasurable view reports -1 — a length no exact-length
+// gate accepts — so callers refuse it through their own
+// structured paths instead of leaking the raw throw.
+const intrinsicByteLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		return -1
+	}
+}
+
+// HB-1004 addenda 134/141: read one host-supplied value, converting
+// a throwing getter into the structured refusal for that boundary.
+const hostRead = <T>(read: () => T, code: string, message: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof SessionError) {
+			throw error
+		}
+
+		throw new SessionError(code, message)
+	}
+}
 
 /** Recorded fact: a pairing reference stays valid for 180 s after issue. */
 export const PAIRING_REF_TTL_MS = 180_000
@@ -44,6 +78,8 @@ export const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000
  */
 export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000
 
+/** HB-974 addendum 21: epoch-millisecond ceiling (year 2100) for ref timestamps. */
+const MAX_EPOCH_MS = 4_102_444_800_000
 const MAX_PAIRING_REF_BYTES = 4096
 /** Raw phone-input character cap judged before any formatting strip (HB-982 addendum 15). */
 const MAX_PAIRING_PHONE_INPUT_CHARS = 64
@@ -155,10 +191,23 @@ export const normalizePairingPhone = (input: unknown): string => {
  * decode them.
  */
 export const validatePairingCustomCode = (input: unknown): string => {
+	// HB-906 addendum 1: the case fold is ASCII a-z only.
+	// String.prototype.toUpperCase folds Unicode lookalikes
+	// onto alphabet letters (U+017F long-s folds to S), so a
+	// code spelled with them passed here verbatim while the
+	// server's Crockford decoding reads ASCII bytes only —
+	// pairing then failed opaquely instead of refusing the
+	// code up front. Any non-ASCII character is simply not
+	// in the alphabet.
+	const inAlphabet = (ch: string): boolean => {
+		const folded = ch >= 'a' && ch <= 'z' ? String.fromCharCode(ch.charCodeAt(0) - 32) : ch
+		return CODE_ALPHABET.includes(folded)
+	}
+
 	if (
 		typeof input !== 'string' ||
 		input.length !== PAIRING_CODE_LENGTH ||
-		![...input].every((ch) => CODE_ALPHABET.includes(ch.toUpperCase()))
+		![...input].every(inAlphabet)
 	) {
 		throw new SessionError('bad-pairing-code', 'a custom pairing code must be exactly 8 characters from the pairing alphabet (123456789ABCDEFGHJKLMNPQRSTVWXYZ)')
 	}
@@ -187,23 +236,6 @@ export const generatePairingCode = (): string => {
 
 export type PairingRefInput = Uint8Array | string
 
-/**
- * HB-924 add. 1: does a late-landing save already carry the SAME
- * identity as the host's live credentials? Compared by content
- * (registration id, account, provisional marker, identity key)
- * because snapshots are copies — a reference check would never
- * match.
- */
-const sameCredsIdentity = (a: Credentials, b: Credentials): boolean => {
-	if (a.registrationId !== b.registrationId || a.me?.id !== b.me?.id || a.pairingCode !== b.pairingCode) {
-		return false
-	}
-
-	const aKey = a.identityKey.publicKey
-	const bKey = b.identityKey.publicKey
-	return aKey.byteLength === bKey.byteLength && aKey.every((byte, index) => byte === bKey[index])
-}
-
 const refToBuffer = (ref: PairingRefInput | undefined): Buffer | undefined => {
 	if (ref === undefined) {
 		return undefined
@@ -213,14 +245,22 @@ const refToBuffer = (ref: PairingRefInput | undefined): Buffer | undefined => {
 	// a string's UTF-8 byte length is never below its character
 	// count, so an over-cap character count is already over cap.
 	if (typeof ref === 'string') {
-		if (ref.length === 0 || ref.length > MAX_PAIRING_REF_BYTES) {
+		// HB-1018 addendum 59: Buffer.from(..., 'utf8') mangles a
+		// lone surrogate to the U+FFFD bytes, so a ref carrying
+		// one compared EQUAL to the ref carrying U+FFFD itself —
+		// two different refs collided. A lone-surrogate string
+		// is not a ref.
+		if (ref.length === 0 || ref.length > MAX_PAIRING_REF_BYTES || hasLoneSurrogate(ref)) {
 			return undefined
 		}
-	} else if (ref.byteLength === 0 || ref.byteLength > MAX_PAIRING_REF_BYTES) {
+	} else if (intrinsicByteLength(ref) <= 0 || intrinsicByteLength(ref) > MAX_PAIRING_REF_BYTES) {
+		// HB-1004 addendum 83: judge the intrinsic byte length —
+		// a shadowed byteLength claim (999999 over 4 real bytes)
+		// rejected a legitimate ref as over-cap.
 		return undefined
 	}
 
-	const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(ref)
+	const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(ref.subarray(0, intrinsicByteLength(ref)))
 	return bytes.length > 0 && bytes.length <= MAX_PAIRING_REF_BYTES ? bytes : undefined
 }
 
@@ -247,7 +287,18 @@ export const isValidPairingRef = (
 		return false
 	}
 
-	if (!Number.isFinite(generatedAt) || generatedAt < 0 || !Number.isFinite(nowMs)) {
+	// HB-974 addendum 21: both timestamps take the epoch
+	// domain — a fractional generatedAt/nowMs used to
+	// validate a ref against a window measured in times
+	// that are not epoch milliseconds at all.
+	if (
+		!Number.isSafeInteger(generatedAt) ||
+		generatedAt < 0 ||
+		generatedAt > MAX_EPOCH_MS ||
+		!Number.isSafeInteger(nowMs) ||
+		nowMs < 0 ||
+		nowMs > MAX_EPOCH_MS
+	) {
 		return false
 	}
 
@@ -276,18 +327,22 @@ export const buildPairingCompanionHelloNode = (input: {
 	// to ride into the stanza verbatim. The manager only ever passes
 	// a normalized phone and an alphabet code, so no legitimate
 	// caller carries whitespace here.
-	const phone: unknown = input && typeof input === 'object' ? input.phone : undefined
-	const code: unknown = input && typeof input === 'object' ? input.code : undefined
-	const ephemeralPublicKey = input && typeof input === 'object' ? input.ephemeralPublicKey : undefined
-	if (typeof phone !== 'string' || phone.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(phone)) {
-		throw new SessionError('bad-pairing-phone', 'a pairing phone number must be a non-empty string without whitespace')
-	}
+	// HB-982 addendum 34: the builder applies the same domains as
+	// the pairing entry points — a direct caller could stamp a
+	// 100,000-character or non-digit phone and an off-alphabet
+	// code verbatim, values normalizePairingPhone and
+	// validatePairingCustomCode both refuse. Route through them
+	// so the stanza only ever carries the normalized forms.
+	const phoneInput: unknown = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.phone : undefined), 'bad-pairing-phone', 'a pairing phone number could not be read (an accessor threw)')
+	const codeInput: unknown = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.code : undefined), 'bad-pairing-code', 'a pairing code could not be read (an accessor threw)')
+	const ephemeralPublicKey = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.ephemeralPublicKey : undefined), 'bad-pairing-ephemeral', 'a pairing ephemeral public key could not be read (an accessor threw)')
+	const phone = normalizePairingPhone(phoneInput)
+	const code = validatePairingCustomCode(codeInput)
 
-	if (typeof code !== 'string' || code.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(code)) {
-		throw new SessionError('bad-pairing-code', 'a pairing code must be a non-empty string without whitespace')
-	}
-
-	if (!(ephemeralPublicKey instanceof Uint8Array) || ephemeralPublicKey.length !== 32) {
+	// HB-1004 addendum 72: judge the intrinsic view length, not a
+	// shadowable own `length` — a 1-byte view claiming 32 used to
+	// pass and Buffer.from copied bytes from outside it.
+	if (!(ephemeralPublicKey instanceof Uint8Array) || intrinsicByteLength(ephemeralPublicKey) !== 32) {
 		throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array')
 	}
 
@@ -302,7 +357,7 @@ export const buildPairingCompanionHelloNode = (input: {
 					{ tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
 					{ tag: 'phone', attrs: {}, content: phone },
 					{ tag: 'pairing_code', attrs: {}, content: code },
-					{ tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey) }
+					{ tag: 'ephemeral', attrs: {}, content: Buffer.from(ephemeralPublicKey.subarray(0, intrinsicByteLength(ephemeralPublicKey))) }
 				]
 			}
 		]
@@ -322,25 +377,46 @@ const snapshotNode = (node: BinaryNode, snapshots?: NodeSnapshots): NodeSnapshot
 	// content getter answering the ref bytes then a swapped string
 	// (or an array then null) used to change the extracted ref or
 	// throw a raw TypeError on a later read in the same walk.
-	const snapshot: NodeSnapshot = { tag: node.tag, content: node.content }
+	// HB-1004 addendum 149: a getter that THROWS on the first
+	// read escaped raw from extractPairingReference and from
+	// classifyNodeError (whose contract is no-error-shape →
+	// undefined). An unreadable node snapshots as shapeless:
+	// no tag, no content, nothing extractable, nothing
+	// classifiable.
+	let snapshot: NodeSnapshot
+	try {
+		snapshot = { tag: node.tag, content: node.content }
+	} catch {
+		snapshot = { tag: undefined, content: undefined }
+	}
 	snapshots?.set(node, snapshot)
 	return snapshot
 }
 
-const childrenOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): BinaryNode[] => {
+// HB-982 addendum 22: walk children lazily and stop at the first
+// match — materializing (and tag-reading) every child up front made
+// a ref/error search pay for the whole sibling list even when the
+// wanted child sat first.
+const childEntriesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): unknown[] => {
 	if (!node || typeof node !== 'object') {
 		return []
 	}
 
 	const content = snapshotNode(node, snapshots).content
-	if (!Array.isArray(content)) {
-		return []
+	return Array.isArray(content) ? content : []
+}
+
+const isChildNode = (entry: unknown, snapshots?: NodeSnapshots): entry is BinaryNode =>
+	typeof entry === 'object' && entry !== null && typeof snapshotNode(entry as BinaryNode, snapshots).tag === 'string'
+
+const findChildOfTag = (node: BinaryNode | undefined, tag: string, snapshots?: NodeSnapshots): BinaryNode | undefined => {
+	for (const entry of childEntriesOf(node, snapshots)) {
+		if (isChildNode(entry, snapshots) && snapshotNode(entry, snapshots).tag === tag) {
+			return entry
+		}
 	}
 
-	return content.filter(
-		(entry): entry is BinaryNode =>
-			typeof entry === 'object' && entry !== null && typeof snapshotNode(entry, snapshots).tag === 'string'
-	)
+	return undefined
 }
 
 const findDescendant = (node: BinaryNode | undefined, tag: string, snapshots?: NodeSnapshots): BinaryNode | undefined => {
@@ -352,8 +428,12 @@ const findDescendant = (node: BinaryNode | undefined, tag: string, snapshots?: N
 		return node
 	}
 
-	for (const child of childrenOf(node, snapshots)) {
-		const found = findDescendant(child, tag, snapshots)
+	for (const entry of childEntriesOf(node, snapshots)) {
+		if (!isChildNode(entry, snapshots)) {
+			continue
+		}
+
+		const found = findDescendant(entry, tag, snapshots)
 		if (found) {
 			return found
 		}
@@ -388,13 +468,55 @@ const bytesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): Buffe
  */
 export const extractPairingReference = (node: BinaryNode | undefined): Buffer | undefined => {
 	const snapshots: NodeSnapshots = new WeakMap()
-	const linkNode = findDescendant(node, 'link_code_companion_reg', snapshots)
-	if (!linkNode) {
+	// HB-609 addendum 48: the first USABLE ref wins, not the
+	// first ref-shaped child — an empty leading ref (or an
+	// empty leading link node) used to shadow a valid ref
+	// behind it and fail the request as ref-less. Every
+	// link node is tried in order, every ref child within
+	// it, then the link node's own bytes.
+	// HB-982 addendum 22: the walk stops at the first usable
+	// ref — collecting every link node first tag-read the
+	// whole sibling list even when the wanted ref sat first.
+	// The pre-order search below tries each link node in
+	// document order (its ref children, then its own bytes)
+	// and returns as soon as one yields a usable ref.
+	const search = (current: BinaryNode | undefined): Buffer | undefined => {
+		if (!current || typeof current !== 'object') {
+			return undefined
+		}
+
+		if (snapshotNode(current, snapshots).tag === 'link_code_companion_reg') {
+			for (const entry of childEntriesOf(current, snapshots)) {
+				if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'ref') {
+					continue
+				}
+
+				const bytes = bytesOf(entry, snapshots)
+				if (bytes !== undefined) {
+					return bytes
+				}
+			}
+
+			const own = bytesOf(current, snapshots)
+			if (own !== undefined) {
+				return own
+			}
+		}
+
+		for (const entry of childEntriesOf(current, snapshots)) {
+			if (!isChildNode(entry, snapshots)) {
+				continue
+			}
+
+			const found = search(entry)
+			if (found !== undefined) {
+				return found
+			}
+		}
+
 		return undefined
 	}
-
-	const refNode = childrenOf(linkNode, snapshots).find((entry) => snapshotNode(entry, snapshots).tag === 'ref')
-	return bytesOf(refNode, snapshots) ?? bytesOf(linkNode, snapshots)
+	return search(node)
 }
 
 /**
@@ -409,7 +531,7 @@ export const buildCompanionFinishNode = (ref: PairingRefInput): BinaryNode => {
 	// zero-byte content — refuse both structured instead. Byte refs
 	// stay byte-exact (a space byte is legitimate binary content);
 	// only the empty/oversized shapes refToBuffer rejects are refused.
-	if (typeof ref === 'string' && (ref.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(ref))) {
+	if (typeof ref === 'string' && (ref.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(ref))) {
 		throw new SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes')
 	}
 
@@ -443,6 +565,29 @@ const parseNonNegativeInt = (value: string | undefined): number | undefined => {
 }
 
 const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined => {
+	// HB-1004 addendum 112: the classifier consumes a snapshot of
+	// the four fields it reads, each read exactly once under a
+	// guard. The shape check used to read `code`/`text` and the
+	// classifier re-read them, so a changing getter classified
+	// '429' as a plain node-error with no retryAfterMs. A field
+	// whose read throws counts as absent.
+	const snapshot = (attrs: Record<string, unknown>): Record<string, string> => {
+		const out: Record<string, string> = {}
+		for (const key of ['code', 'text', 'retry_after_ms', 'retry_after']) {
+			let value: unknown
+			try {
+				value = attrs[key]
+			} catch {
+				continue
+			}
+
+			if (typeof value === 'string') {
+				out[key] = value
+			}
+		}
+
+		return out
+	}
 	if (!input || typeof input !== 'object') {
 		return undefined
 	}
@@ -451,30 +596,81 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 	// explicitly carries count — its own `code` property is a library
 	// error code, never a stanza code, and must not be reclassified.
 	if (input instanceof Error) {
-		const carried = (input as Error & { attrs?: unknown }).attrs
-		return carried && typeof carried === 'object' ? (carried as Record<string, string>) : undefined
+		let carried: unknown
+		try {
+			carried = (input as Error & { attrs?: unknown }).attrs
+		} catch {
+			return undefined
+		}
+
+		return carried && typeof carried === 'object' ? snapshot(carried as Record<string, unknown>) : undefined
 	}
 
 	const candidate = input as BinaryNode & { attrs?: Record<string, string> }
-	if (typeof candidate.tag === 'string') {
+	let tag: unknown
+	try {
+		tag = candidate.tag
+	} catch {
+		tag = undefined
+	}
+
+	if (typeof tag === 'string') {
 		// A stanza: the <error> child wins, then the stanza's own attrs.
 		// HB-1004 add. 47: match on the snapshot tag childrenOf already
 		// took (add. 42) — a direct entry.tag re-read let a tag getter
 		// hide a real error child or fabricate one from a non-error.
+		// HB-609 addendum 48: the first error child CARRYING a
+		// code or text wins — an empty leading <error/> used
+		// to shadow a coded one behind it and the stanza
+		// classified as no error at all.
 		const snapshots: NodeSnapshots = new WeakMap()
-		const errorChild = childrenOf(candidate, snapshots).find((entry) => snapshotNode(entry, snapshots).tag === 'error')
-		return errorChild?.attrs ?? candidate.attrs
+		for (const entry of childEntriesOf(candidate, snapshots)) {
+			if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'error') {
+				continue
+			}
+
+			let childAttrs: unknown
+			try {
+				childAttrs = entry.attrs
+			} catch {
+				childAttrs = undefined
+			}
+
+			if (childAttrs && typeof childAttrs === 'object') {
+				const childSnapshot = snapshot(childAttrs as Record<string, unknown>)
+				const usable = (value: string | undefined): boolean => value !== undefined && value.trim().length > 0
+				if (usable(childSnapshot['code']) || usable(childSnapshot['text'])) {
+					return childSnapshot
+				}
+			}
+		}
+
+		let ownAttrs: unknown
+		try {
+			ownAttrs = candidate.attrs
+		} catch {
+			return undefined
+		}
+
+		return ownAttrs && typeof ownAttrs === 'object' ? snapshot(ownAttrs as Record<string, unknown>) : undefined
 	}
 
-	const attrs = candidate.attrs
+	let attrs: unknown
+	try {
+		attrs = candidate.attrs
+	} catch {
+		attrs = undefined
+	}
+
 	if (attrs && typeof attrs === 'object') {
-		return attrs
+		return snapshot(attrs as Record<string, unknown>)
 	}
 
-	// A plain attrs record (the classifier's documented input shape).
-	const record = input as Record<string, unknown>
-	if (typeof record['code'] === 'string' || typeof record['text'] === 'string') {
-		return record as Record<string, string>
+	// A plain attrs record (the classifier's documented input shape):
+	// the snapshot's own code/text verdict decides, read once.
+	const record = snapshot(input as Record<string, unknown>)
+	if (record['code'] !== undefined || record['text'] !== undefined) {
+		return record
 	}
 
 	return undefined
@@ -510,7 +706,10 @@ export const classifyNodeError = (input: unknown): SessionError | undefined => {
 			return undefined
 		}
 
-		const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, cap)
+		// HB-1018 addendum 65: the cap slice must not split a
+		// surrogate pair either — a cleaned text ending in half
+		// an emoji is the manufactured lone surrogate again.
+		const cleaned = sliceWellFormed(value.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, ' ').trim(), cap)
 		return cleaned.length > 0 ? cleaned : undefined
 	}
 	const code = sanitize(codeRaw, MAX_NODE_ERROR_CODE_CHARS)
@@ -610,8 +809,6 @@ export class PairingCodeManager {
 	private requestCancelled = false
 	/** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
 	private inFlightRequest: Promise<string> | undefined
-	/** HB-924 add. 1: the live credentials a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
-	private lastSaveRepair: Credentials | undefined
 	/** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
 	private closed = false
 	/**
@@ -634,7 +831,7 @@ export class PairingCodeManager {
 	private readonly savesInFlight = new Set<Promise<void>>()
 
 	constructor(options: PairingCodeManagerOptions) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host')
 		}
 
@@ -643,11 +840,12 @@ export class PairingCodeManager {
 		// answering 5000 x3 then NaN stored NaN; port/host method
 		// getters answering a function then 42 passed HB-840
 		// validation and threw raw TypeErrors mid-request.
-		const nowOption = options.now
-		const setTimerOption = options.setTimer
-		const clearTimerOption = options.clearTimer
-		const timeoutMsOption = options.timeoutMs
-		const saveTimeoutMsOption = options.saveTimeoutMs
+		const optFail = 'PairingCodeManager options could not be read (an accessor threw)'
+		const nowOption = hostRead(() => options.now, 'bad-pairing-code-options', optFail)
+		const setTimerOption = hostRead(() => options.setTimer, 'bad-pairing-code-options', optFail)
+		const clearTimerOption = hostRead(() => options.clearTimer, 'bad-pairing-code-options', optFail)
+		const timeoutMsOption = hostRead(() => options.timeoutMs, 'bad-pairing-code-options', optFail)
+		const saveTimeoutMsOption = hostRead(() => options.saveTimeoutMs, 'bad-pairing-code-options', optFail)
 		for (const [name, value] of [
 			['now', nowOption],
 			['setTimer', setTimerOption],
@@ -660,21 +858,22 @@ export class PairingCodeManager {
 			}
 		}
 
-		const port = options.port as PairingCodePort | undefined
-		const portQuery = port && typeof port === 'object' ? port.query : undefined
-		const portSendNode = port && typeof port === 'object' ? port.sendNode : undefined
-		if (!port || typeof port !== 'object' || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
+		const port = hostRead(() => options.port, 'bad-pairing-code-options', optFail) as PairingCodePort | undefined
+		const portQuery = hostRead(() => (port && typeof port === 'object' ? port.query : undefined), 'bad-pairing-code-options', optFail)
+		const portSendNode = hostRead(() => (port && typeof port === 'object' ? port.sendNode : undefined), 'bad-pairing-code-options', optFail)
+		if (!port || typeof port !== 'object' || Array.isArray(port) || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions')
 		}
 
-		const host = options.host as PairingCodeCredsHost | undefined
-		const hostGetCreds = host && typeof host === 'object' ? host.getCreds : undefined
-		const hostSetCreds = host && typeof host === 'object' ? host.setCreds : undefined
-		const hostSaveCreds = host && typeof host === 'object' ? host.saveCreds : undefined
-		const hostIsRegistered = host && typeof host === 'object' ? host.isRegistered : undefined
+		const host = hostRead(() => options.host, 'bad-pairing-code-options', optFail) as PairingCodeCredsHost | undefined
+		const hostGetCreds = hostRead(() => (host && typeof host === 'object' ? host.getCreds : undefined), 'bad-pairing-code-options', optFail)
+		const hostSetCreds = hostRead(() => (host && typeof host === 'object' ? host.setCreds : undefined), 'bad-pairing-code-options', optFail)
+		const hostSaveCreds = hostRead(() => (host && typeof host === 'object' ? host.saveCreds : undefined), 'bad-pairing-code-options', optFail)
+		const hostIsRegistered = hostRead(() => (host && typeof host === 'object' ? host.isRegistered : undefined), 'bad-pairing-code-options', optFail)
 		if (
 			!host ||
 			typeof host !== 'object' ||
+			Array.isArray(host) ||
 			typeof hostGetCreds !== 'function' ||
 			typeof hostSetCreds !== 'function' ||
 			typeof hostSaveCreds !== 'function' ||
@@ -734,11 +933,14 @@ export class PairingCodeManager {
 			value = this.now()
 		} catch (error) {
 			throw new SessionError('clock-failed', 'the injected pairing clock threw when called', {
-				reason: error instanceof Error ? error.message : String(error)
+				reason: safeErrorMessage(error)
 			})
 		}
 
-		return Number.isFinite(value) ? value : Date.now()
+		// HB-974 addendum 21: the reading takes the epoch
+		// domain — a fractional clock stamped a
+		// pairingCodeGeneratedAt the creds boundary refuses.
+		return Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now()
 	}
 
 	/**
@@ -806,7 +1008,11 @@ export class PairingCodeManager {
 			throw new PairingConflictError('a pairing-code request is already pending for this client', { reason: 'pending' })
 		}
 
-		if (this.host.isRegistered()) {
+		// HB-729 addendum 9: only a literal true is a
+		// registration — a truthy non-boolean host answer
+		// (the string 'false') refused every pairing-code
+		// request as already-registered.
+		if (this.host.isRegistered() === true) {
 			throw new PairingConflictError('this client is already registered; a pairing code cannot be requested', { reason: 'registered' })
 		}
 
@@ -833,10 +1039,12 @@ export class PairingCodeManager {
 
 		let response: BinaryNode
 		try {
-			response = await this.port.query(
+			// HB-676 addendum 61: adopt the port result so a
+			// then() returning a rejected promise cannot orphan.
+			response = await adoptThenable(this.port.query(
 				buildPairingCompanionHelloNode({ phone, code, ephemeralPublicKey: provisionalSnapshot.pairingEphemeralKeyPair?.publicKey ?? ephemeral.publicKey }),
 				this.timeoutMs
-			)
+			))
 		} catch (err) {
 			await this.rollbackUnlessRegistered(snapshot, code)
 			// A thrown error carrying stanza attrs goes through the same
@@ -907,7 +1115,7 @@ export class PairingCodeManager {
 			await this.saveCredsBounded(snapshotCredentials(withRef))
 		} catch (err) {
 			await this.rollbackUnlessRegistered(snapshot, code)
-			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${err instanceof Error ? err.message : String(err)}`)
+			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${safeErrorMessage(err)}`)
 		}
 
 		if (this.registrationIntervened(code)) {
@@ -951,14 +1159,25 @@ export class PairingCodeManager {
 			lastFinishError: undefined,
 			cancelled: false
 		}
-		pending.timer = this.setTimer(() => {
-			void this.expirePending(pending).catch(() => {
-				// Expiry is timer-driven housekeeping: expirePending
-				// guards each of its own steps (HB-841), and this
-				// catch is the final guarantee that nothing escapes
-				// the timer callback as an unhandled rejection.
-			})
-		}, this.timeoutMs)
+		// HB-676 addendum 49: a throwing injected setTimer at this
+		// exact point used to strand the provisional credentials —
+		// already staged in the host and persisted — with no pending
+		// record, no expiry and no rollback, behind a raw throw.
+		// Roll back like every other pre-pending failure and surface
+		// a structured timer error instead.
+		try {
+			pending.timer = this.setTimer(() => {
+				void this.expirePending(pending).catch(() => {
+					// Expiry is timer-driven housekeeping: expirePending
+					// guards each of its own steps (HB-841), and this
+					// catch is the final guarantee that nothing escapes
+					// the timer callback as an unhandled rejection.
+				})
+			}, this.timeoutMs)
+		} catch {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw new SessionError('pairing-timer-failed', 'the injected pairing timer threw before the pending pairing could be armed', { operation: 'setTimer' })
+		}
 		this.pending = pending
 		return code
 	}
@@ -1064,8 +1283,54 @@ export class PairingCodeManager {
 	 * Returns true when a finish was started.
 	 */
 	handleLinkCodeNotification(node: BinaryNode): boolean {
+		// HB-1004 addendum 149: a null (or non-object) node from
+		// a JS host is not a notification — the attrs deref
+		// below used to throw a raw TypeError instead of
+		// answering false like every other non-match.
+		if (!node || typeof node !== 'object') {
+			return false
+		}
+
+		// HB-1032 addendum 1: primary_hello is a server stage
+		// of the pairing — only the server itself (an absent
+		// `from`, or the bare server address in either
+		// spelling) may trigger a companion_finish. A peer
+		// stanza echoing a valid ref spent the finish budget
+		// and could exhaust it before the server's own hello
+		// arrived. The binding runs before any attempt is
+		// counted.
+		// HB-1004 addendum 149: a throwing attrs getter cannot
+		// prove the server binding, so it answers false like a
+		// peer stanza instead of escaping raw.
+		let from: unknown
+		try {
+			from = node.attrs?.['from']
+		} catch {
+			return false
+		}
+		if (from !== undefined) {
+			if (typeof from !== 'string') {
+				return false
+			}
+
+			const bare = from.startsWith('@') ? from.slice(1) : from
+			if (bare.trim().length !== 0 && bare !== 's.whatsapp.net') {
+				return false
+			}
+		}
+
 		const linkNode = findDescendant(node, 'link_code_companion_reg')
-		if (!linkNode || linkNode.attrs?.['stage'] !== 'primary_hello') {
+		// HB-1004 addendum 149: same guarded stage read — a
+		// throwing attrs getter on the link node is no
+		// primary_hello.
+		let stage: unknown
+		try {
+			stage = linkNode?.attrs?.['stage']
+		} catch {
+			return false
+		}
+
+		if (!linkNode || stage !== 'primary_hello') {
 			return false
 		}
 
@@ -1108,7 +1373,7 @@ export class PairingCodeManager {
 				// Background by design: a failed finish is recorded on
 				// the pending state, never thrown into the receive loop
 				// and never left as an orphan rejection.
-				pending.lastFinishError = err instanceof Error ? err.message : String(err)
+				pending.lastFinishError = safeErrorMessage(err)
 			})
 			.finally(() => {
 				if (pending.finishInFlight === flight) {
@@ -1134,7 +1399,11 @@ export class PairingCodeManager {
 		// intervened, so the rollback below still runs.
 		let registered = false
 		try {
-			registered = this.host.isRegistered()
+			// HB-729 addendum 9: literal true only, as at
+			// the request gate — a truthy non-boolean probe
+			// answer skipped the rollback of provisional
+			// credentials that no registration replaced.
+			registered = this.host.isRegistered() === true
 		} catch {
 			registered = false
 		}
@@ -1169,7 +1438,7 @@ export class PairingCodeManager {
 		// isRegistered(), re-read here for the same reason.
 		let registeredAfter = false
 		try {
-			registeredAfter = this.host.isRegistered()
+			registeredAfter = this.host.isRegistered() === true
 		} catch {
 			registeredAfter = false
 		}
@@ -1185,7 +1454,17 @@ export class PairingCodeManager {
 		// flag before it sends.
 		pending.cancelled = true
 		if (pending.timer !== undefined) {
-			this.clearTimer(pending.timer)
+			// HB-676 addendum 49: a throwing injected clearTimer
+			// must not abort the detach halfway — the pending state
+			// is dropped either way.
+			try {
+				this.clearTimer(pending.timer)
+			} catch {
+				// The detach below stands; a timer that could not be
+				// cleared fires into expirePending, which no-ops
+				// once this pending state is gone.
+			}
+
 			pending.timer = undefined
 		}
 
@@ -1225,7 +1504,9 @@ export class PairingCodeManager {
 		// land after a newer provisional save. The timeout race
 		// below is unchanged: it bounds the CALLER's wait from the
 		// moment the save is issued, not the write's landing.
-		const underlying: Promise<void> = this.saveChain.then(() => this.host.saveCreds(snapshot))
+		// HB-676 addendum 61: adopt the host save result so a
+		// then() returning a rejected promise cannot orphan.
+		const underlying: Promise<void> = this.saveChain.then(() => adoptThenable(this.host.saveCreds(snapshot)))
 		// HB-949 add. 1: bound each chain link by the save budget,
 		// mirroring runPairingWindowWrite — one never-settling save
 		// used to park every later save (rollback and provisional
@@ -1308,7 +1589,15 @@ export class PairingCodeManager {
 			])
 		} finally {
 			if (timer !== undefined) {
-				this.clearTimer(timer)
+				// HB-676 addendum 49: a throwing injected
+				// clearTimer in this finally used to replace the
+				// save outcome and surface mislabelled as a
+				// credentials-save failure.
+				try {
+					this.clearTimer(timer)
+				} catch {
+					// The save outcome above stands either way.
+				}
 			}
 		}
 	}
@@ -1317,11 +1606,14 @@ export class PairingCodeManager {
 	 * HB-924 add. 1 repair: a timed-out save landed late.
 	 * Re-persist the host's live credentials so the store matches
 	 * memory again. Skipped when this manager is disposed, when
-	 * the host has no credentials, when the late write already
-	 * carries the live identity, and when this exact live object
-	 * was already the subject of a repair — the last guard keeps
-	 * a permanently stalling store from spinning an endless
-	 * repair chain.
+	 * the host has no credentials, and when the late write
+	 * already carries the live content in full. HB-924 addendum
+	 * 2: the comparison is full snapshot equality, not identity
+	 * alone — a late snapshot differing only in a session-sync
+	 * mark still regressed the store. The equality itself bounds
+	 * the repair chain (a repair landing identical to live draws
+	 * no further repair), so no already-repaired reference guard
+	 * stands in front of a second, distinct late landing.
 	 */
 	private repairStoreAfterLateSave(lateSnapshot: Credentials): void {
 		if (this.closed) {
@@ -1329,11 +1621,10 @@ export class PairingCodeManager {
 		}
 
 		const live = this.host.getCreds()
-		if (live === undefined || live === this.lastSaveRepair || sameCredsIdentity(live, lateSnapshot)) {
+		if (live === undefined || sameCredentialsSnapshot(live, lateSnapshot)) {
 			return
 		}
 
-		this.lastSaveRepair = live
 		void this.saveCredsBounded(live).catch(() => {
 			// Best-effort repair: a failed repair leaves the
 			// store divergence to the next save.

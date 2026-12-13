@@ -28,10 +28,11 @@ import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { assertIqOk, attrOf, childOf, childrenOf } from './iq.js'
+import { assertIqOk, attrOf, childOf, childrenOf, isCleanIdentifier } from './iq.js'
 
 export interface CallRejectedEvent {
 	from: string
@@ -196,23 +197,26 @@ export const buildCallAckNode = (node: unknown): BinaryNode | undefined => {
 	const stanza = node as BinaryNode
 	const from = attrOf(stanza, 'from')
 	const id = attrOf(stanza, 'id')
-	if (!from || !id) {
+	// HB-1018 addendum 30: a whitespace/C0/DEL-bearing identifier
+	// names no stanza — the length-only guard acked id ' ' to ' '
+	// and echoed control-bearing fields verbatim.
+	if (!isCleanIdentifier(from) || !isCleanIdentifier(id)) {
 		return undefined
 	}
 
 	const attrs: Record<string, string> = { class: 'call', id, to: from }
 	const type = attrOf(stanza, 'type')
-	if (type) {
+	if (isCleanIdentifier(type)) {
 		attrs['type'] = type
 	}
 
 	const participant = attrOf(stanza, 'participant')
-	if (participant) {
+	if (isCleanIdentifier(participant)) {
 		attrs['participant'] = participant
 	}
 
 	const recipient = attrOf(stanza, 'recipient')
-	if (recipient) {
+	if (isCleanIdentifier(recipient)) {
 		attrs['recipient'] = recipient
 	}
 
@@ -403,7 +407,7 @@ export class CallsService implements DomainService {
 	}
 
 	async rejectCall(fromJid: string, callId: string): Promise<void> {
-		const result = await this.port.query(this.buildRejectNode(fromJid, callId))
+		const result = await adoptThenable(this.port.query(this.buildRejectNode(fromJid, callId)))
 		// The outgoing reject is a <call> stanza, but its response is
 		// held to the same shape standard as the sibling services: a
 		// missing response or a non-iq node is a structured failure,
@@ -431,7 +435,7 @@ export class CallsService implements DomainService {
 		}
 
 		const node = buildCallLinkNode(kind, options.eventStartTime)
-		const result = await this.port.query(node, options.timeoutMs)
+		const result = await adoptThenable(this.port.query(node, options.timeoutMs))
 		if (!result || typeof result !== 'object') {
 			throw new KernelError('service/invalid-response', 'call link creation received no usable response', {})
 		}

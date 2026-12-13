@@ -22,7 +22,11 @@
 //     fail-closed: without a caller-supplied allowlist no host passes.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.buildMessageSticker = exports.buildLocationSticker = exports.buildLinkSticker = exports.buildChannelSticker = exports.buildMusicSticker = exports.buildMusicMessage = exports.isMusicHostAllowed = exports.parseMusicUrlHost = exports.buildMusicAllowlist = exports.isDeferredStickerConstructor = exports.listDeferredStickerConstructors = exports.MAX_MUSIC_ALLOWED_HOSTS = exports.MUSIC_ALLOWLIST_DEFERRED_REASON = exports.STICKER_CONSTRUCTOR_DEFERRED_REASON = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const interop_js_1 = require("./interop.js");
+const message_proto_js_1 = require("./message-proto.js");
 // ---- errors and bounds -------------------------------------------------------
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
@@ -52,7 +56,26 @@ const deferred = (kind) => {
     });
 };
 // ---- input guards ----------------------------------------------------------------
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isRecord = (value) => {
+    // HB-1004 addendum 175: Array.isArray on a revoked
+    // proxy throws — an unreadable value is not a record.
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 137: a throwing input getter takes the
+// structured sticker refusal, never a raw escape.
+const field = (record, key, kind, what) => {
+    try {
+        return record[key];
+    }
+    catch {
+        return fail('sticker-invalid-input', `${what} could not be read (an accessor threw)`, { constructor: kind, what });
+    }
+};
 const reqRecord = (value, kind, what) => {
     if (!isRecord(value)) {
         fail('sticker-invalid-input', `${what} must be an object`, { constructor: kind, what });
@@ -63,8 +86,8 @@ const reqRecord = (value, kind, what) => {
 // trim check alone let them ride into identifiers, locators and
 // text fields verbatim. Identifier/locator fields additionally
 // carry no whitespace; display text keeps its spaces.
-const CONTROL = /[\u0000-\u001f\u007f]/;
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const reqText = (value, kind, what, identifier = false) => {
     // HB-1018 addendum 15: whitespace-only is empty, so a blank
     // input earns invalid-input instead of the deferred verdict.
@@ -102,25 +125,64 @@ const reqCoordinate = (value, kind, what, min, max) => {
         fail('sticker-invalid-input', `${what} must be a finite number in ${min}..${max}`, { constructor: kind, what });
     }
 };
+// HB-858 addendum 10: a key target binds like the other
+// sticker surfaces bind theirs — a recorded chat domain
+// with a digit user part (group ids may carry the
+// creator-timestamp pair; the one named broadcast is
+// `status`), the recorded interop form through its own
+// parse. A ghost chat used to earn the deferred verdict
+// reserved for well-formed targets.
+const isDigitChatAddress = (value) => {
+    const interop = (0, interop_js_1.parseInteropJid)(value);
+    if (interop !== undefined) {
+        return /^\d+$/.test(interop.user);
+    }
+    const parsed = (0, jid_js_1.parseJid)(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch ((0, identity_js_1.classifyAddress)(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'group':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
+};
+const isDigitAuthorAddress = (value) => {
+    if ((0, message_proto_js_1.isDigitUserAddress)(value)) {
+        return true;
+    }
+    const interop = (0, interop_js_1.parseInteropJid)(value);
+    return interop !== undefined && /^\d+$/.test(interop.user);
+};
 const reqMessageKey = (value, kind, what) => {
     const record = reqRecord(value, kind, what);
     // HB-1004 addendum 68: pin every field exactly once —
     // re-reading chat/id/participant for each check let a getter
     // answer a clean identifier first and a control-bearing one
     // (HB-1018 addendum 25) at the next read.
-    const chat = record['chat'];
-    const id = record['id'];
-    const fromMe = record['fromMe'];
-    const participant = record['participant'];
+    const chat = field(record, 'chat', kind, `${what}.chat`);
+    const id = field(record, 'id', kind, `${what}.id`);
+    const fromMe = field(record, 'fromMe', kind, `${what}.fromMe`);
+    const participant = field(record, 'participant', kind, `${what}.participant`);
     const isIdentifier = (field) => typeof field === 'string' && field.length > 0 && !CONTROL_OR_SPACE.test(field);
-    if (!isIdentifier(chat) || !isIdentifier(id)) {
+    if (!isIdentifier(chat) || chat.length > 256 || !isDigitChatAddress(chat)) {
+        fail('sticker-invalid-input', `${what}.chat must name a recorded chat address`, { constructor: kind, what });
+    }
+    if (!isIdentifier(id) || id.length > 1024) {
         fail('sticker-invalid-input', `${what} needs a complete key: non-empty chat and id strings`, { constructor: kind, what });
     }
     if (fromMe !== undefined && typeof fromMe !== 'boolean') {
         fail('sticker-invalid-input', `${what}.fromMe must be a boolean when present`, { constructor: kind, what });
     }
-    if (participant !== undefined && !isIdentifier(participant)) {
-        fail('sticker-invalid-input', `${what}.participant must be a non-empty string when present`, { constructor: kind, what });
+    if (participant !== undefined && (!isIdentifier(participant) || participant.length > 256 || !isDigitAuthorAddress(participant))) {
+        fail('sticker-invalid-input', `${what}.participant must name a user address when present`, { constructor: kind, what });
     }
 };
 // ---- music host allowlist ----------------------------------------------------------
@@ -132,8 +194,11 @@ const reqMessageKey = (value, kind, what) => {
  * instead of being string-matched as a hostname it is not.
  */
 const parseAllowlistHost = (raw) => {
-    if (typeof raw !== 'string' || raw.length === 0) {
-        fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', { host: String(raw) });
+    // HB-982 addendum 74: a hostname is at most 253 characters
+    // — the media layer's parseMediaHost already refuses past
+    // it, but this allowlist parse accepted a 313-char entry.
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253) {
+        fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', { host: (0, errors_js_1.safeStringify)(raw) });
     }
     let parsed;
     try {
@@ -142,7 +207,14 @@ const parseAllowlistHost = (raw) => {
     catch {
         return fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', { host: raw });
     }
-    if (parsed.hostname !== raw.toLowerCase() ||
+    // HB-878 addendum 20: a trailing dot names the same
+    // host — 'example.test.' canonicalises to
+    // 'example.test' on both sides of the comparison, so
+    // the entry and the url host it must match agree.
+    const canonicalHost = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
+    const canonicalRaw = raw.toLowerCase().replace(/\.$/, '');
+    if (canonicalHost !== canonicalRaw ||
+        canonicalHost.length === 0 ||
         parsed.username.length > 0 ||
         parsed.password.length > 0 ||
         parsed.port.length > 0 ||
@@ -151,27 +223,71 @@ const parseAllowlistHost = (raw) => {
         parsed.pathname !== '/') {
         fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames without URL metacharacters', { host: raw });
     }
-    return parsed.hostname;
+    return canonicalHost;
 };
 /** Validate and normalise a caller-supplied allowlist: 1..MAX entries of plain hostnames, deduplicated. */
 const buildMusicAllowlist = (hosts) => {
-    // HB-982 addendum 18: the cap is checked on the pinned length
-    // before any element is read, and the snapshot is taken by
-    // index under that cap — spreading first materialised a
-    // caller-sized array whole (HB-1004 addendum 45's Proxy
-    // concern is met by the index bound: at most the pinned,
-    // in-cap count is ever read, however the iterator answers).
-    const count = Array.isArray(hosts) ? hosts.length : -1;
-    if (count < 1 || count > exports.MAX_MUSIC_ALLOWED_HOSTS) {
-        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count });
+    // HB-1004 addendum 175: Array.isArray on a revoked
+    // proxy throws — the shape check itself is guarded.
+    let hostsIsArray = false;
+    try {
+        hostsIsArray = Array.isArray(hosts);
     }
-    const snapshot = [];
-    for (let index = 0; index < count; index += 1) {
-        snapshot.push(hosts[index]);
+    catch {
+        return fail('music-invalid-allowlist', 'a music allowlist could not be read', { count: -1 });
     }
+    if (!hostsIsArray) {
+        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: -1 });
+    }
+    // HB-1004 addendum 171: the length pin and the walk
+    // below are guarded — a Proxy allowlist whose length
+    // read or iteration throws escaped raw from this
+    // builder (only the isMusicHostAllowed caller caught
+    // it). An unreadable list takes the allowlist verdict.
+    let rawLength;
+    try {
+        rawLength = hosts.length;
+    }
+    catch {
+        return fail('music-invalid-allowlist', 'a music allowlist could not be read', { count: -1 });
+    }
+    if (rawLength > exports.MAX_MUSIC_ALLOWED_HOSTS * 64) {
+        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: rawLength });
+    }
+    // HB-982 addendum 63: normalisation and dedupe run during
+    // the walk and the cap counts unique parsed hostnames —
+    // capping the raw length first refused 65 copies of one
+    // host although the allowlist holds one. A separate
+    // examined budget keeps a lying iterator bounded (HB-982
+    // addendum 18 / HB-1004 addendum 45: the walk, not a
+    // pinned length, is what the cap binds, and the list is
+    // never spread whole).
     const seen = new Set();
-    for (const entry of snapshot) {
-        seen.add(parseAllowlistHost(entry));
+    let examined = 0;
+    try {
+        for (const entry of hosts) {
+            examined++;
+            if (examined > exports.MAX_MUSIC_ALLOWED_HOSTS * 64) {
+                fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: examined });
+            }
+            const host = parseAllowlistHost(entry);
+            if (seen.has(host)) {
+                continue;
+            }
+            if (seen.size >= exports.MAX_MUSIC_ALLOWED_HOSTS) {
+                fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: seen.size + 1 });
+            }
+            seen.add(host);
+        }
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        return fail('music-invalid-allowlist', 'a music allowlist could not be read', { count: -1 });
+    }
+    if (seen.size === 0) {
+        fail('music-invalid-allowlist', `a music allowlist must hold 1..${exports.MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: 0 });
     }
     return [...seen];
 };
@@ -184,7 +300,15 @@ exports.buildMusicAllowlist = buildMusicAllowlist;
  * parse reaches a different host entirely).
  */
 const parseMusicUrlHost = (rawUrl) => {
-    if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
+    // HB-982 addendum 74: the url takes the builder's text cap
+    // here too — this public parse (and the allowlist
+    // predicate over it) accepted a 100.000-char url the
+    // builder path refuses.
+    // HB-878 addendum 20: whitespace/control anywhere in
+    // the raw url is refused before parsing — the URL
+    // parser silently strips tabs/newlines, so a padded
+    // url parsed to a host its raw form never named.
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_STICKER_TEXT_LENGTH || CONTROL_OR_SPACE.test(rawUrl)) {
         fail('music-invalid-url', 'a music url must be a non-empty string', {});
     }
     let parsed;
@@ -213,7 +337,14 @@ const parseMusicUrlHost = (rawUrl) => {
     if (parsed.hostname.length === 0) {
         fail('music-invalid-url', 'a music url must carry a hostname', {});
     }
-    return parsed.hostname;
+    // HB-878 addendum 20: the trailing-dot spelling of a
+    // host is the same host — canonicalise it away so the
+    // allowlist comparison sees one spelling.
+    const canonicalHost = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
+    if (canonicalHost.length === 0) {
+        fail('music-invalid-url', 'a music url must carry a hostname', {});
+    }
+    return canonicalHost;
 };
 exports.parseMusicUrlHost = parseMusicUrlHost;
 /**
@@ -228,7 +359,13 @@ const isMusicHostAllowed = (rawUrl, allowedHosts) => {
     // HB-836: a null allowlist reads as "no allowlist" (fail
     // closed, per the contract above) — it used to throw a raw
     // TypeError reading .length.
-    if (!allowedHosts || allowedHosts.length === 0) {
+    // HB-1004 addendum 116: no length pre-read here — the
+    // pre-check read `length` and buildMusicAllowlist read it
+    // again, so a Proxy whose length changed between the reads
+    // was judged by a count nobody validated. The builder pins
+    // the count once; an empty list fails there and lands in
+    // the same fail-closed verdict.
+    if (!allowedHosts) {
         return false;
     }
     let allowlist;
@@ -257,11 +394,16 @@ const requireMusicHostAllowed = (rawUrl, kind, allowedHosts) => {
 };
 const validateMusicTrack = (value, kind, what, allowedHosts) => {
     const record = reqRecord(value, kind, what);
-    reqText(record['title'], kind, `${what}.title`);
-    optText(record['artist'], kind, `${what}.artist`);
-    reqText(record['url'], kind, `${what}.url`);
-    requireMusicHostAllowed(record['url'], kind, allowedHosts);
-    optNonNegativeInt(record['durationSeconds'], kind, `${what}.durationSeconds`);
+    reqText(field(record, 'title', kind, `${what}.title`), kind, `${what}.title`);
+    optText(field(record, 'artist', kind, `${what}.artist`), kind, `${what}.artist`);
+    // HB-1004 addendum 116: pin the url once — reqText validated
+    // one read and the host check re-read the field, so a
+    // changing getter was validated as one url and judged as
+    // another.
+    const url = field(record, 'url', kind, `${what}.url`);
+    reqText(url, kind, `${what}.url`);
+    requireMusicHostAllowed(url, kind, allowedHosts);
+    optNonNegativeInt(field(record, 'durationSeconds', kind, `${what}.durationSeconds`), kind, `${what}.durationSeconds`);
 };
 // ---- builders: validate, then deferred refusal, per constructor ---------------------
 const buildMusicMessage = (input, options = {}) => {
@@ -269,57 +411,67 @@ const buildMusicMessage = (input, options = {}) => {
     // HB-817: the options argument is validated at the boundary —
     // null used to throw a raw TypeError reading .allowedHosts
     // (the default only covers undefined).
-    if (options === null || typeof options !== 'object') {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
-    validateMusicTrack(input, kind, 'music', options.allowedHosts);
+    validateMusicTrack(input, kind, 'music', field(options, 'allowedHosts', kind, 'options.allowedHosts'));
     return deferred(kind);
 };
 exports.buildMusicMessage = buildMusicMessage;
 const buildMusicSticker = (input, options = {}) => {
     const kind = 'music-sticker';
     // HB-817: same options guard as buildMusicMessage.
-    if (options === null || typeof options !== 'object') {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
     const record = reqRecord(input, kind, 'musicSticker');
-    reqText(record['stickerRef'], kind, 'musicSticker.stickerRef', true);
-    validateMusicTrack(record['music'], kind, 'musicSticker.music', options.allowedHosts);
+    reqText(field(record, 'stickerRef', kind, 'musicSticker.stickerRef'), kind, 'musicSticker.stickerRef', true);
+    validateMusicTrack(field(record, 'music', kind, 'musicSticker.music'), kind, 'musicSticker.music', field(options, 'allowedHosts', kind, 'options.allowedHosts'));
     return deferred(kind);
 };
 exports.buildMusicSticker = buildMusicSticker;
 const buildChannelSticker = (input) => {
     const kind = 'channel-sticker';
     const record = reqRecord(input, kind, 'channelSticker');
-    reqText(record['stickerRef'], kind, 'channelSticker.stickerRef', true);
-    reqText(record['channelId'], kind, 'channelSticker.channelId', true);
+    reqText(field(record, 'stickerRef', kind, 'channelSticker.stickerRef'), kind, 'channelSticker.stickerRef', true);
+    const channelId = reqText(field(record, 'channelId', kind, 'channelSticker.channelId'), kind, 'channelSticker.channelId', true);
+    // HB-858 addendum 10: a channel target is a newsletter
+    // address with a digit user part — a ghost channel id
+    // earned the deferred verdict reserved for well-formed
+    // targets.
+    const parsedChannel = (0, jid_js_1.parseJid)(channelId);
+    if (channelId.length > 256 || parsedChannel === undefined || (0, identity_js_1.classifyAddress)(channelId) !== 'newsletter' || !/^\d+$/.test(parsedChannel.user)) {
+        fail('sticker-invalid-input', 'channelSticker.channelId must name a channel address', { constructor: kind, what: 'channelSticker.channelId' });
+    }
     return deferred(kind);
 };
 exports.buildChannelSticker = buildChannelSticker;
 const buildLinkSticker = (input) => {
     const kind = 'link-sticker';
     const record = reqRecord(input, kind, 'linkSticker');
-    reqText(record['stickerRef'], kind, 'linkSticker.stickerRef', true);
-    reqText(record['url'], kind, 'linkSticker.url');
-    (0, exports.parseMusicUrlHost)(record['url']);
+    reqText(field(record, 'stickerRef', kind, 'linkSticker.stickerRef'), kind, 'linkSticker.stickerRef', true);
+    // HB-1004 addendum 116: same one-read pin as validateMusicTrack.
+    const url = field(record, 'url', kind, 'linkSticker.url');
+    reqText(url, kind, 'linkSticker.url');
+    (0, exports.parseMusicUrlHost)(url);
     return deferred(kind);
 };
 exports.buildLinkSticker = buildLinkSticker;
 const buildLocationSticker = (input) => {
     const kind = 'location-sticker';
     const record = reqRecord(input, kind, 'locationSticker');
-    reqText(record['stickerRef'], kind, 'locationSticker.stickerRef', true);
-    reqCoordinate(record['latitude'], kind, 'locationSticker.latitude', -90, 90);
-    reqCoordinate(record['longitude'], kind, 'locationSticker.longitude', -180, 180);
-    optText(record['name'], kind, 'locationSticker.name');
+    reqText(field(record, 'stickerRef', kind, 'locationSticker.stickerRef'), kind, 'locationSticker.stickerRef', true);
+    reqCoordinate(field(record, 'latitude', kind, 'locationSticker.latitude'), kind, 'locationSticker.latitude', -90, 90);
+    reqCoordinate(field(record, 'longitude', kind, 'locationSticker.longitude'), kind, 'locationSticker.longitude', -180, 180);
+    optText(field(record, 'name', kind, 'locationSticker.name'), kind, 'locationSticker.name');
     return deferred(kind);
 };
 exports.buildLocationSticker = buildLocationSticker;
 const buildMessageSticker = (input) => {
     const kind = 'message-sticker';
     const record = reqRecord(input, kind, 'messageSticker');
-    reqText(record['stickerRef'], kind, 'messageSticker.stickerRef', true);
-    reqMessageKey(record['messageKey'], kind, 'messageSticker.messageKey');
+    reqText(field(record, 'stickerRef', kind, 'messageSticker.stickerRef'), kind, 'messageSticker.stickerRef', true);
+    reqMessageKey(field(record, 'messageKey', kind, 'messageSticker.messageKey'), kind, 'messageSticker.messageKey');
     return deferred(kind);
 };
 exports.buildMessageSticker = buildMessageSticker;

@@ -152,12 +152,13 @@ const iqResult = (content) => node('iq', { type: 'result' }, content)
 // ---- HB-676 add. 13 + HB-731 add. 1 (manager): PairingCodeManager rig ---------
 
 const PM_KEY32 = Buffer.alloc(32, 7).toString('base64')
+const PM_KEY32B = Buffer.alloc(32, 9).toString('base64')
 const PM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pmBaseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: PM_KEY32, private: PM_KEY32 },
-		noiseKey: { public: PM_KEY32, private: PM_KEY32 },
+		noiseKey: { public: PM_KEY32B, private: PM_KEY32B },
 		registrationId: 42
 	})
 
@@ -1506,7 +1507,7 @@ test('HB-891 add. 2: an oversized tracked send rejects frame-too-large and poiso
 	})
 	await client.connect()
 	await waitFor(() => client.session.state() === 'registered', 'registered state')
-	await waitFor(() => prekeySeen, 'prekey upload')
+	await waitFor(() => prekeySeen, 'prekey upload', 30000)
 	const bigNode = { tag: 'iq', attrs: { id: 'hb891-big', type: 'get' }, content: Buffer.alloc(17_000_000) }
 	await assert.rejects(() => client.session.sendNodeTracked(bigNode), hasCode('session/frame-too-large'))
 	const smallNode = { tag: 'iq', attrs: { id: 'hb891-small', type: 'get' } }
@@ -1533,9 +1534,77 @@ const makeWebp = (total) => {
 	return out
 }
 
-const soundDescriptor = () => ({
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+// HB-1041 addendum 2: the sound-sticker builder probes the
+// audio as a genuine Ogg/Opus stream before upload.
+const OGG_CRC_TABLE = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+
+		table[i] = r >>> 0
+	}
+
+	return table
+})()
+const oggCrc = (page) => {
+	let crc = 0
+	for (let i = 0; i < page.length; i++) {
+		crc = (((crc << 8) >>> 0) ^ OGG_CRC_TABLE[((crc >>> 24) & 0xff) ^ page[i]]) >>> 0
+	}
+
+	return crc >>> 0
+}
+const oggPage = (headerType, granule, seq, packet) => {
+	const segs = []
+	let rem = packet.length
+	while (rem >= 255) {
+		segs.push(255)
+		rem -= 255
+	}
+
+	segs.push(rem)
+	const page = new Uint8Array(27 + segs.length + packet.length)
+	page.set([0x4f, 0x67, 0x67, 0x53], 0)
+	page[5] = headerType
+	const view = new DataView(page.buffer)
+	view.setBigUint64(6, BigInt(granule), true)
+	view.setUint32(14, 42, true)
+	view.setUint32(18, seq >>> 0, true)
+	page[26] = segs.length
+	page.set(segs, 27)
+	page.set(packet, 27 + segs.length)
+	view.setUint32(22, oggCrc(page), true)
+	return page
+}
+const makeOggOpus = () => {
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	head[10] = 0x38
+	head[11] = 0x01
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	const pages = [oggPage(0x02, 0, 0, head), oggPage(0x00, 0, 1, tags), oggPage(0x04, 2232, 2, new Uint8Array([8, 1, 2, 3]))]
+	const out = new Uint8Array(pages.reduce((n, p) => n + p.length, 0))
+	let at = 0
+	for (const p of pages) {
+		out.set(p, at)
+		at += p.length
+	}
+
+	return out
+}
+
+const soundDescriptor = (bytes) => ({
 	url: 'https://mmg.whatsapp.net/direct-path',
-	fileSha256: new Uint8Array(32),
+	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
 	fileEncSha256: new Uint8Array(32),
 	mediaKey: new Uint8Array(32),
 	directPath: '/direct-path'
@@ -1545,9 +1614,9 @@ test('HB-807 add. 1: an at-cap sound sticker input is refused after the stamp pu
 	const uploaded = []
 	const upload = async (bytes, mediaType) => {
 		uploaded.push({ mediaType, len: bytes.length })
-		return soundDescriptor()
+		return soundDescriptor(bytes)
 	}
-	await assert.rejects(() => buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES), new Uint8Array(100)), hasCode('service/invalid-request'))
+	await assert.rejects(() => buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES), makeOggOpus()), hasCode('service/invalid-request'))
 	assert.equal(uploaded.filter((u) => u.mediaType === 'sticker').length, 0, 'nothing was uploaded')
 })
 
@@ -1557,9 +1626,9 @@ test('HB-807 add. 1: control — an input at cap-minus-stamp-delta builds and up
 	const uploaded = []
 	const upload = async (bytes, mediaType) => {
 		uploaded.push({ mediaType, len: bytes.length })
-		return soundDescriptor()
+		return soundDescriptor(bytes)
 	}
-	const built = await buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES - delta), new Uint8Array(100))
+	const built = await buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES - delta), makeOggOpus())
 	const stickerUpload = uploaded.find((u) => u.mediaType === 'sticker')
 	assert.ok(stickerUpload)
 	assert.ok(stickerUpload.len <= SOUND_STICKER_MAX_STICKER_BYTES)

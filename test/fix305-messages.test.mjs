@@ -452,8 +452,14 @@ test('HB-736: a distribution processing failure is recorded uncommitted — its 
 		senderKeyDistribution: { groupId: GROUP, distribution: new Uint8Array([9, 9, 9]) }
 	})
 	signal.distributionError = new SignalError('invalid-distribution', 'stub: stale distribution')
+	// HB-1045: each redelivery probes the canonical per-device
+	// slot and the legacy bare-name slot, so the script carries
+	// two consumed-key failures per redelivery.
 	signal.decryptScript = [
 		distributionProto,
+		new SignalError('decrypt-failed', 'stub: key consumed'),
+		new SignalError('decrypt-failed', 'stub: key consumed'),
+		new SignalError('decrypt-failed', 'stub: key consumed'),
 		new SignalError('decrypt-failed', 'stub: key consumed'),
 		new SignalError('decrypt-failed', 'stub: key consumed'),
 		new SignalError('decrypt-failed', 'stub: key consumed')
@@ -499,10 +505,10 @@ test('HB-549 add.5: a group retry gate consults both forms of a member recorded 
 test('HB-549 add.6: a 1:1 decrypt falls back to the pre-link form when the canonical form has no session', async () => {
 	const { signal, port, events, service } = makeStubService()
 	port.identity.link(B_JID, B_LID)
-	signal.decryptFailForPeerIds.add(B_ID)
+	signal.decryptFailForPeerIds.add(`${B_ID}.0`)
 	port.inject(incomingTextNode(B_LID, 'P6-1'))
 	await waitFor(() => events.upserts.length === 1, 'message committed via the alternate-form session')
-	assert.deepEqual(signal.decryptPeerIds, [B_ID, '100000000000002'], 'canonical tried first, raw form second')
+	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`, '100000000000002.0'], 'canonical tried first, raw form second (HB-1045: per-device slots)')
 	assert.equal(events.escalations.length, 0)
 	service.dispose()
 })
@@ -510,10 +516,10 @@ test('HB-549 add.6: a 1:1 decrypt falls back to the pre-link form when the canon
 test('HB-549 add.7: a group decrypt falls back to the pre-link sender form on no-sender-key', async () => {
 	const { signal, port, events, service } = makeStubService()
 	port.identity.link(B_JID, B_LID)
-	signal.decryptGroupFailForSenderIds.add(B_ID)
+	signal.decryptGroupFailForSenderIds.add(`${B_ID}.0`)
 	port.inject(incomingGroupNode(B_LID, 'P7-1'))
 	await waitFor(() => events.upserts.length === 1, 'group message committed via the pre-link sender-key state')
-	assert.deepEqual(signal.decryptGroupSenderIds, [B_ID, '100000000000002'])
+	assert.deepEqual(signal.decryptGroupSenderIds, [`${B_ID}.0`, '100000000000002.0'])
 	assert.equal(events.escalations.length, 0)
 	service.dispose()
 })
@@ -523,7 +529,7 @@ test('HB-549 add.8: a group bundle keyed by the RAW member form is found by the 
 	port.identity.link(B_JID, B_LID)
 	signal.noSessionUntilBundle = true
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_LID], groupPeerBundles: { '100000000000002': { registrationId: 1 } } })
-	assert.deepEqual(signal.bundlePeerIds, [B_ID], 'the raw-keyed bundle was consumed for the canonical peer')
+	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'the raw-keyed bundle was consumed for the canonical peer session slot (HB-1045)')
 	assert.ok(port.messagesTo(B_LID).length >= 1, 'the distribution left')
 	service.dispose()
 })
@@ -647,8 +653,8 @@ test('HB-556 add.2: the multi-form lock WAIT shares one deadline — total wait 
 	}
 	const lidGate = gate()
 	const pnGate = gate()
-	signal.gateByPeer.set('100000000000002', lidGate.promise)
-	signal.gateByPeer.set(B_ID, pnGate.promise)
+	signal.gateByPeer.set('100000000000002.0', lidGate.promise)
+	signal.gateByPeer.set(`${B_ID}.0`, pnGate.promise)
 	const h1 = service.send(B_LID, { text: 'pemegang lid' })
 	const h2 = service.send(B_JID, { text: 'pemegang pn' })
 	// The PN holder's own hold outlives the bound in this scenario
@@ -694,7 +700,7 @@ test('HB-556 add.2: the multi-form lock HOLD is re-armed once every form is held
 	// send completing at ~950 succeeds.
 	let releasePn
 	signal.gateByPeer.set(
-		B_ID,
+		`${B_ID}.0`,
 		new Promise((resolve) => {
 			releasePn = resolve
 		})
@@ -704,7 +710,7 @@ test('HB-556 add.2: the multi-form lock HOLD is re-armed once every form is held
 	port.identity.link(B_JID, B_LID)
 	let releaseB
 	signal.gateByPeer.set(
-		'100000000000002',
+		'100000000000002.0',
 		new Promise((resolve) => {
 			releaseB = resolve
 		})
@@ -728,14 +734,14 @@ test('HB-556 add.3: a send whose entry resolution failed refuses when re-resolut
 	const { signal, port, service } = makeStubService()
 	let releasePn
 	signal.gateByPeer.set(
-		B_ID,
+		`${B_ID}.0`,
 		new Promise((resolve) => {
 			releasePn = resolve
 		})
 	)
 	let releaseLid
 	signal.gateByPeer.set(
-		'100000000000002',
+		'100000000000002.0',
 		new Promise((resolve) => {
 			releaseLid = resolve
 		})

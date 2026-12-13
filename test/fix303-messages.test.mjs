@@ -372,7 +372,8 @@ test('HB-614 add.1: a 1:1 retry bundle is injected even when the id is not in th
 	port.inject(retryReceiptNode({ from: B_JID, id: 'DIST-9' }, true))
 	await waitFor(() => events.retryNotFound.length === 1, 'not-in-store answer')
 	assert.equal(events.retryNotFound[0].reason, 'not-in-store')
-	assert.deepEqual(signal.bundlePeerIds, [B_ID], 'the bundle was parsed and injected BEFORE the store lookup')
+	// HB-1045: the bundle rebuilds the requesting device's session slot (bare form = device 0).
+	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'the bundle was parsed and injected BEFORE the store lookup')
 	service.dispose()
 })
 
@@ -381,7 +382,7 @@ test('HB-614 add.1: the group retry branch parses and injects a carried bundle',
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID] })
 	port.inject(retryReceiptNode({ to: GROUP, participant: B_JID, id: 'G-RETRY-1' }, true))
 	await waitFor(() => signal.bundlePeerIds.length === 1, 'bundle injected by the group branch')
-	assert.deepEqual(signal.bundlePeerIds, [B_ID])
+	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'HB-1045: injected under the requesting device session slot')
 	service.dispose()
 })
 
@@ -425,7 +426,9 @@ test('HB-688: status@broadcast decrypts under the poster, never under a ghost "s
 	}
 
 	await settle()
-	assert.deepEqual(signal.decryptPeerIds, ['628441', '628442', '628443'], 'decryption ran under each poster session')
+	// HB-1045: decryption runs under each poster's per-device session slot (bare form = device 0);
+	// the bare names after them are the legacy-slot probes a failed canonical attempt now makes.
+	assert.deepEqual(signal.decryptPeerIds, ['628441.0', '628442.0', '628443.0', '628441', '628442', '628443'], 'decryption ran under each poster session')
 	assert.deepEqual(signal.resetPeerIds, [], 'no ghost peer was reset')
 	assert.equal(port.retryReceipts().length, 0, 'no retry receipt was addressed to the broadcast')
 	assert.equal(events.escalations.length, 0, 'failures from different posters do not accumulate on one counter')
@@ -571,18 +574,18 @@ test('HB-609 add.3: an empty enc body never counts as a decrypt failure — the 
 	const { b, port, events, service } = rig
 	await steadyState(rig)
 
-	// The handleIncoming guard only checks instanceof Uint8Array,
-	// so an empty body reaches decrypt, where the engine rejects
-	// it as signal/invalid-ciphertext before touching session
-	// state. Pre-fix each strike counted and the third reset the
-	// healthy session.
+	// An empty enc body is no usable enc candidate (HB-609
+	// addendum 46 candidate discipline), so the stanza surfaces
+	// as messages/no-enc-node before any session state is
+	// touched. Pre-fix each strike counted and the third reset
+	// the healthy session.
 	for (const id of ['EMPTY-1', 'EMPTY-2', 'EMPTY-3']) {
 		const stanza = await stanzaFromB(b, buildOutgoing({ text: `empty ${id}` }).protoBytes, id)
 		stanza.content[0].content = new Uint8Array(0)
 		port.inject(stanza)
 	}
 
-	await waitFor(() => events.decryptFailures.filter((e) => e.code === 'signal/invalid-ciphertext').length === 3, 'three validation failures surfaced')
+	await waitFor(() => events.decryptFailures.filter((e) => e.code === 'messages/no-enc-node').length === 3, 'three validation failures surfaced')
 	await settle()
 	assert.equal(events.escalations.length, 0, 'no escalation from empty-body failures')
 	assert.equal(rig.resets(), 0, 'the healthy session was not reset')
@@ -889,7 +892,9 @@ test('HB-704: a genuine no-session SignalError still maps to messages/no-session
 		service.send(B_JID, { text: 'halo' }),
 		(err) => err instanceof KernelError && err.code === 'messages/no-session'
 	)
-	assert.equal(signal.encryptCalls, 1, 'a permanent failure is not retried')
+	// HB-1045: one send attempt probes the canonical per-device slot and the legacy bare-name slot;
+	// the permanent verdict still lands without burning the retry budget.
+	assert.equal(signal.encryptCalls, 2, 'a permanent failure is not retried')
 	service.dispose()
 })
 
@@ -977,26 +982,23 @@ test('HB-676: SendQueue validates the injected clock and wait in its constructor
 	)
 })
 
-test('HB-676: a throwing injected clock rejects the entry instead of dropping it', async () => {
-	let calls = 0
+test('HB-676: a throwing injected clock is isolated, never hangs or drops the entry', async () => {
 	let broken = true
 	const now = () => {
-		calls += 1
-		if (broken && calls >= 3) {
+		if (broken) {
 			throw new Error('host clock boom')
 		}
 
-		return calls * 1000
+		return Date.now()
 	}
 	const queue = new SendQueue(async () => 'ok', { now, sleep: async () => {} })
+	// HB-1004 addendum 109: the clock read is guarded — a
+	// throwing host clock degrades to the wall clock, so
+	// entries send instead of rejecting or hanging.
 	assert.equal(await queue.send(B_JID, { text: 'satu' }), 'ok')
-	await assert.rejects(
-		queue.send(B_JID, { text: 'dua' }),
-		(err) => err instanceof KernelError && err.code === 'runtime/send-queue-wait-failed',
-		'the second entry is rejected, never left hanging'
-	)
+	assert.equal(await queue.send(B_JID, { text: 'dua' }), 'ok', 'the second entry sends on the fallback clock')
 	broken = false
-	assert.equal(await queue.send(B_JID, { text: 'tiga' }), 'ok', 'the queue keeps draining after the failed entry')
+	assert.equal(await queue.send(B_JID, { text: 'tiga' }), 'ok', 'the queue keeps draining')
 	await queue.idle()
 	queue.dispose()
 })
@@ -1123,7 +1125,7 @@ test('HB-697: parse unwraps the ephemeral wrapper (text, view-once image) and re
 	assert.equal(parsedWire.ephemeral, true)
 
 	const media = {
-		url: 'https://cdn.example.test/m/abc',
+		url: 'https://mmg.whatsapp.net/m/abc',
 		mimetype: 'image/jpeg',
 		fileSha256: new Uint8Array(32).fill(0x11),
 		fileEncSha256: new Uint8Array(32).fill(0x22),
@@ -1150,7 +1152,7 @@ test('HB-697: parse unwraps the ephemeral wrapper (text, view-once image) and re
 
 test('HB-653: forwarded context parity — parse recovers it for every shape, relay re-stamps it', () => {
 	const media = {
-		url: 'https://cdn.example.test/m/abc',
+		url: 'https://mmg.whatsapp.net/m/abc',
 		mimetype: 'image/jpeg',
 		fileSha256: new Uint8Array(32).fill(0x11),
 		fileEncSha256: new Uint8Array(32).fill(0x22),
@@ -1271,7 +1273,7 @@ test('HB-616 add.2: builder build() bytes are the bytes send() delivers (Button,
 
 	const carouselSender = makeRecordingSender()
 	const cardBuilder = new ButtonBuilder()
-	cardBuilder.setImage('https://cdn.example.test/i.png')
+	cardBuilder.setImage('https://mmg.whatsapp.net/i.png')
 	cardBuilder.setBody('Kartu satu')
 	cardBuilder.addReply('Buka', 'k1')
 	const carousel = new CarouselBuilder(carouselSender)

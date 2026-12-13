@@ -16,7 +16,10 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.buildProductHeader = exports.buildFooterAudio = exports.sendStickerReaction = exports.buildStickerReaction = exports.sendViewOnceText = exports.buildViewOnceText = exports.sendLocationButtonCard = exports.buildLocationButtonCard = exports.LOCATION_CARD_DEFERRED = exports.unkeepInChat = exports.keepInChat = exports.KeepInChat = exports.validateKeepMessageKey = exports.normalizeAudioWith = exports.AudioNormalizer = exports.validateAudioNormalizeParams = exports.DEFAULT_TRUE_PEAK_DBTP = exports.DEFAULT_TARGET_LUFS = exports.broadcastJidList = exports.BroadcastRelay = exports.validateBroadcastJidList = exports.MAX_BROADCAST_JIDS = void 0;
 const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const content_js_1 = require("./content.js");
 const message_proto_js_1 = require("./message-proto.js");
 const serviceFail = (code, message, context) => {
@@ -26,12 +29,80 @@ const contentFail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 133: read one host-supplied field, converting a
+// throwing getter into the call site's structured refusal instead
+// of letting the raw host throw escape the snapshot.
+const hostRead = (read, fail) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        return fail();
+    }
+};
+/**
+ * The digit chat-address binding the send path applies
+ * (HB-858 addendum 5), mirrored from the encoder's predicate:
+ * a known chat domain with a digit user part (the named
+ * broadcast `status` included, group ids in their dash form).
+ */
+const isDigitChatAddress = (value) => {
+    const parsed = (0, jid_js_1.parseJid)(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch ((0, identity_js_1.classifyAddress)(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'group':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
+};
 const reqJid = (value, what) => {
     // HB-1018 addendum 1: a whitespace-bearing JID is no address.
-    if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
         return serviceFail('invalid-request', `${what} must be a non-empty string`, { what });
     }
+    // HB-858 addendum 5: the shape check alone let ghost
+    // addresses ('abc@evil.example', a 100.015-character JID)
+    // ride verbatim to the sender port and resolve as
+    // success — on the proto-sender surface no downstream
+    // send verdict ever corrects it. The target binds to a
+    // digit chat address within the send path's length cap,
+    // like the sticker surfaces already bind theirs.
+    if (value.length > 256 || !isDigitChatAddress(value)) {
+        return serviceFail('invalid-request', `${what} must name a recorded chat address`, { what });
+    }
     return value;
+};
+/**
+ * HB-676 addendum 94: one sender-port handoff, wrapped like
+ * the sticker surfaces wrap theirs (addendum 86) — a raw
+ * synchronous throw or rejection from a host sender wrapper
+ * used to escape these surfaces with no code. A structured
+ * port failure keeps its own code.
+ */
+const sendViaPort = async (what, send) => {
+    try {
+        return await (0, thenable_js_1.adoptThenable)(send());
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        return serviceFail('sender-failed', `${what} sender port failed`, {
+            reason: safeErrorMessage(error)
+        });
+    }
 };
 // HB-1004 addenda 58/64: read a sender port's send method
 // exactly once and pin it for the whole call — a getter flip
@@ -40,7 +111,9 @@ const reqJid = (value, what) => {
 // undefined for a missing/throwing/non-function method; the
 // caller raises its own structured no-sender refusal.
 const pinSend = (sender) => {
-    if (sender === null || sender === undefined || typeof sender !== 'object') {
+    // HB-975 addendum 28: an array carrying a send property is
+    // not a sender port.
+    if (sender === null || sender === undefined || typeof sender !== 'object' || Array.isArray(sender)) {
         return undefined;
     }
     try {
@@ -49,6 +122,26 @@ const pinSend = (sender) => {
     }
     catch {
         return undefined;
+    }
+};
+// HB-1004 addendum 78: an own 'length' property shadows the
+// typed-array length, so actually-empty audio could claim bytes
+// at the gates below. Read the prototype getter.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const actualByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+// HB-1004 addendum 82: stringifying a foreign error can itself
+// throw (a throwing message getter, a hostile toString) — inside a
+// failure-capture catch that raw throw replaced the recorded
+// failure and aborted the surrounding recovery (later broadcast
+// recipients were never attempted). Render defensively and cap
+// the text like every other caller-supplied string.
+const safeErrorMessage = (error) => {
+    try {
+        const text = error instanceof Error ? error.message : String(error);
+        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+    }
+    catch {
+        return 'unknown error';
     }
 };
 const reqFiniteInRange = (value, what, min, max, code) => {
@@ -71,28 +164,45 @@ const validateBroadcastJidList = (input) => {
     if (!Array.isArray(input) || input.length === 0) {
         return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs');
     }
-    // HB-1004 addendum 34: snapshot the elements once (bounded
-    // by the cap) — a Proxy length answered the cap check with 1
-    // and the iterator with 300.
-    const snapshot = [];
-    for (const entry of input) {
-        snapshot.push(entry);
-        if (snapshot.length > exports.MAX_BROADCAST_JIDS) {
-            return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
-                count: snapshot.length
-            });
-        }
+    if (input.length > exports.MAX_BROADCAST_JIDS * 64) {
+        return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
+            count: input.length
+        });
     }
+    // HB-1004 addendum 34: snapshot the elements once — a Proxy
+    // length answered the cap check with 1 and the iterator
+    // with 300.
+    // HB-982 addendum 60: validation and dedupe run during the
+    // snapshot walk and the cap counts unique validated JIDs —
+    // capping the raw snapshot first refused 256 copies of one
+    // JID plus one distinct tail although the relay set holds
+    // two. A separate examined budget keeps a lying iterator
+    // bounded.
     const seen = new Set();
     const jids = [];
-    for (const entry of snapshot) {
-        if (typeof entry !== 'string' || entry.length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
-            return serviceFail('broadcast-invalid-list', 'every broadcast JID must be a non-empty string');
+    let examined = 0;
+    for (const entry of input) {
+        examined++;
+        if (examined > exports.MAX_BROADCAST_JIDS * 64) {
+            return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
+                count: examined
+            });
+        }
+        // HB-982 addendum 28: the entry STRING is capped too, not
+        // only the list count — a 200.010-character target was
+        // accepted verbatim.
+        if (typeof entry !== 'string' || entry.length === 0 || entry.length > 256 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(entry)) {
+            return serviceFail('broadcast-invalid-list', 'every broadcast JID must be a non-empty string within the length cap');
         }
         if ((0, identity_js_1.classifyAddress)(entry) !== 'broadcast') {
             return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast address', { jid: entry });
         }
         if (!seen.has(entry)) {
+            if (jids.length >= exports.MAX_BROADCAST_JIDS) {
+                return serviceFail('broadcast-invalid-list', `a broadcast relay list is capped at ${exports.MAX_BROADCAST_JIDS} JIDs`, {
+                    count: jids.length + 1
+                });
+            }
             seen.add(entry);
             jids.push(entry);
         }
@@ -107,7 +217,6 @@ class BroadcastRelay {
         this.sender = sender;
     }
     async relay(jidListInput, content, optionsInput) {
-        const jids = (0, exports.validateBroadcastJidList)(jidListInput);
         // The relay options are shape-validated at the boundary
         // (HB-753): a JS host supplying a non-object options value, or
         // a non-boolean legacyInteractive, is refused structurally
@@ -115,10 +224,26 @@ class BroadcastRelay {
         if (optionsInput !== undefined && !isRecord(optionsInput)) {
             return serviceFail('invalid-request', 'broadcast relay options must be an object when supplied');
         }
-        const legacyOption = optionsInput?.['legacyInteractive'];
+        // HB-1004 addendum 126: a throwing options getter is the
+        // structured invalid-request verdict, never a raw escape.
+        let legacyOption;
+        try {
+            legacyOption = optionsInput?.['legacyInteractive'];
+        }
+        catch {
+            return serviceFail('invalid-request', 'broadcast relay options could not be read');
+        }
         if (legacyOption !== undefined && typeof legacyOption !== 'boolean') {
             return serviceFail('invalid-request', 'broadcast relay legacyInteractive must be a boolean when supplied');
         }
+        // HB-975 addendum 28: an array carrying a send()
+        // property is no sender port — the absent-sender
+        // verdict precedes list validation, as the
+        // construction-level fact it is.
+        if (this.sender === undefined || Array.isArray(this.sender)) {
+            return serviceFail('broadcast-no-sender', 'this broadcast relay was created without a sender port; build the content yourself and deliver it per JID');
+        }
+        const jids = (0, exports.validateBroadcastJidList)(jidListInput);
         const legacyInteractive = legacyOption !== false;
         // HB-1004 addendum 4: snapshot the content once — the
         // validation build, every per-JID send and the reported
@@ -132,13 +257,23 @@ class BroadcastRelay {
         // exactly the build the per-JID send path performs, so the
         // returned protoBytes are the bytes that leave.
         const built = (0, content_js_1.buildOutgoing)(content, { legacyInteractive });
-        if (this.sender === undefined) {
+        // HB-975 addendum 28: an array carrying a send()
+        // property is no sender port.
+        if (this.sender === undefined || Array.isArray(this.sender)) {
             return serviceFail('broadcast-no-sender', 'this broadcast relay was created without a sender port; build the content yourself and deliver it per JID');
         }
         const sender = this.sender;
         // HB-1004 addendum 58: pin send once for the whole relay
         // instead of re-reading the getter per recipient.
         const send = pinSend(sender);
+        // HB-1004 addendum 82: the absent-sender refusal belongs
+        // before the loop — inside the per-recipient try it was
+        // caught as that recipient's send failure, so a sender
+        // with no send() resolved with N failures instead of the
+        // structured sender-absent refusal.
+        if (send === undefined) {
+            return serviceFail('broadcast-no-sender', 'this broadcast relay sender port has no send() method');
+        }
         const delivered = [];
         const failures = [];
         for (const jid of jids) {
@@ -166,21 +301,18 @@ class BroadcastRelay {
                 // into the result, so the first sender's mutation
                 // rewrote what later recipients stamped and what
                 // the result reported.
-                if (send === undefined) {
-                    return serviceFail('broadcast-no-sender', 'this broadcast relay sender port has no send() method');
-                }
-                await send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(content), {
+                await (0, thenable_js_1.adoptThenable)(send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(content), {
                     legacyInteractive,
                     mentionFormat: 'keep',
                     ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
-                });
+                }));
                 delivered.push(jid);
             }
             catch (error) {
                 failures.push({
                     jid,
                     code: error instanceof errors_js_1.KernelError ? error.code : 'service/broadcast-send-failed',
-                    message: error instanceof Error ? error.message : String(error)
+                    message: safeErrorMessage(error)
                 });
             }
         }
@@ -216,9 +348,10 @@ const validateAudioNormalizeParams = (input) => {
     // HB-1004 addendum 64: pin each field from one read — the
     // presence check and the range check used to read the same
     // getter twice, so a flip/throw escaped raw.
-    const targetLufs = record['targetLufs'];
-    const truePeakDbtp = record['truePeakDbtp'];
-    const loudnessRangeLu = record['loudnessRangeLu'];
+    const audioFail = () => serviceFail('audio-normalize-invalid-params', 'audio normalisation parameters could not be read (an accessor threw)');
+    const targetLufs = hostRead(() => record['targetLufs'], audioFail);
+    const truePeakDbtp = hostRead(() => record['truePeakDbtp'], audioFail);
+    const loudnessRangeLu = hostRead(() => record['loudnessRangeLu'], audioFail);
     const resolved = {
         targetLufs: targetLufs === undefined ? exports.DEFAULT_TARGET_LUFS : reqFiniteInRange(targetLufs, 'targetLufs', -60, 0, 'audio-normalize-invalid-params'),
         truePeakDbtp: truePeakDbtp === undefined ? exports.DEFAULT_TRUE_PEAK_DBTP : reqFiniteInRange(truePeakDbtp, 'truePeakDbtp', -20, 0, 'audio-normalize-invalid-params')
@@ -230,7 +363,7 @@ const validateAudioNormalizeParams = (input) => {
 };
 exports.validateAudioNormalizeParams = validateAudioNormalizeParams;
 const reqAudioBytes = (value) => {
-    if (!(value instanceof Uint8Array) || value.length === 0) {
+    if (!(value instanceof Uint8Array) || actualByteLength(value) === 0) {
         return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes');
     }
     return value;
@@ -254,17 +387,17 @@ class AudioNormalizer {
             // params object used to ride as live aliases, so a
             // processor mutating either rewrote the caller's
             // input and the params this result reports.
-            raw = await this.processor({
+            raw = await (0, thenable_js_1.adoptThenable)(this.processor({
                 audio: new Uint8Array(audio),
                 params: (0, content_js_1.snapshotPlainValue)(params)
-            });
+            }));
         }
         catch (error) {
             return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
-        if (!(raw instanceof Uint8Array) || raw.length === 0) {
+        if (!(raw instanceof Uint8Array) || actualByteLength(raw) === 0) {
             return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array');
         }
         return { audio: new Uint8Array(raw), params };
@@ -282,6 +415,39 @@ exports.normalizeAudioWith = normalizeAudioWith;
  * and id are required non-empty strings; participant and fromMe are
  * shape-checked when present.
  */
+// HB-953 addendum 2: a keep key names a message in a real
+// chat — the chat must be a known digit chat domain and a
+// participant a digit user address, the same bindings the
+// receive pipeline mints store keys under. A channel, group
+// or status participant, or a foreign-domain chat, used to
+// reach the port verbatim.
+const KEEP_DIGIT_USER_PART = /^\d+$/;
+const KEEP_GROUP_USER_PART = /^\d+(-\d+)?$/;
+const isKeepChatAddress = (jid) => {
+    const parsed = (0, jid_js_1.parseJid)(jid);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch ((0, identity_js_1.classifyAddress)(jid)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+        case 'broadcast':
+            return KEEP_DIGIT_USER_PART.test(parsed.user);
+        case 'group':
+            return KEEP_GROUP_USER_PART.test(parsed.user);
+        default:
+            return false;
+    }
+};
+const isKeepParticipantAddress = (jid) => {
+    const kind = (0, identity_js_1.classifyAddress)(jid);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return false;
+    }
+    const parsed = (0, jid_js_1.parseJid)(jid);
+    return parsed !== undefined && KEEP_DIGIT_USER_PART.test(parsed.user);
+};
 const validateKeepMessageKey = (input) => {
     if (!isRecord(input)) {
         return serviceFail('keep-in-chat-invalid-key', 'a keep operation needs a message key object');
@@ -290,7 +456,7 @@ const validateKeepMessageKey = (input) => {
     const reqKeyString = (value, what) => {
         // HB-1018 addendum 1: a whitespace-bearing key field
         // names no message — refuse it like the empty string.
-        if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+        if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
             return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string`, { what });
         }
         return value;
@@ -298,14 +464,18 @@ const validateKeepMessageKey = (input) => {
     // HB-1004 addendum 28: snapshot each field exactly once —
     // fromMe used to validate as true and land on the port as a
     // string from the same getter.
-    const chat = record['chat'];
-    const id = record['id'];
-    const fromMe = record['fromMe'];
-    const participant = record['participant'];
+    const keepFail = () => serviceFail('keep-in-chat-invalid-key', 'a keep message key could not be read (an accessor threw)');
+    const chat = hostRead(() => record['chat'], keepFail);
+    const id = hostRead(() => record['id'], keepFail);
+    const fromMe = hostRead(() => record['fromMe'], keepFail);
+    const participant = hostRead(() => record['participant'], keepFail);
     const key = {
         chat: reqKeyString(chat, 'key.chat'),
         id: reqKeyString(id, 'key.id')
     };
+    if (!isKeepChatAddress(key.chat)) {
+        return serviceFail('keep-in-chat-invalid-key', 'key.chat must be a known chat address', { what: 'key.chat' });
+    }
     if (fromMe !== undefined) {
         if (typeof fromMe !== 'boolean') {
             return serviceFail('keep-in-chat-invalid-key', 'key.fromMe must be a boolean when present');
@@ -314,6 +484,9 @@ const validateKeepMessageKey = (input) => {
     }
     if (participant !== undefined) {
         key.participant = reqKeyString(participant, 'key.participant');
+        if (!isKeepParticipantAddress(key.participant)) {
+            return serviceFail('keep-in-chat-invalid-key', 'key.participant must be a user address', { what: 'key.participant' });
+        }
     }
     return key;
 };
@@ -334,7 +507,14 @@ class KeepInChat {
     }
     async apply(keyInput, keep) {
         const key = (0, exports.validateKeepMessageKey)(keyInput);
-        if (this.port === undefined) {
+        // HB-975 addendum 28: an array port, or a record without a
+        // callable setKept, is no port — it used to execute (array)
+        // or fail as a misleading port failure (missing method).
+        const port = this.port;
+        const setKept = port !== undefined && isRecord(port)
+            ? hostRead(() => port.setKept, () => serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'))
+            : undefined;
+        if (typeof setKept !== 'function') {
             return serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected');
         }
         try {
@@ -342,11 +522,11 @@ class KeepInChat {
             // 52): the validated key used to ride as a live alias
             // and the same object was returned, so a port
             // mutating it retargeted the reported key.
-            await this.port.setKept({ key: (0, content_js_1.snapshotPlainValue)(key), keep });
+            await (0, thenable_js_1.adoptThenable)(setKept.call(port, { key: (0, content_js_1.snapshotPlainValue)(key), keep }));
         }
         catch (error) {
             return serviceFail('keep-in-chat-port-failed', 'the keep-in-chat port failed', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
         return { key, keep };
@@ -374,40 +554,44 @@ const buildLocationButtonCard = (specInput) => {
         return contentFail('location-card-invalid-spec', 'a location button card needs a specification object');
     }
     const record = specInput;
+    const specFail = () => contentFail('location-card-invalid-spec', 'a location button card specification could not be read (an accessor threw)');
     const location = {
-        latitude: record['latitude'],
-        longitude: record['longitude']
+        latitude: hostRead(() => record['latitude'], specFail),
+        longitude: hostRead(() => record['longitude'], specFail)
     };
-    const name = record['name'];
+    const name = hostRead(() => record['name'], specFail);
     if (name !== undefined) {
         // HB-1018 add. 6: whitespace-only name/buttonId (and the
         // sibling text fields below) passed the length-only
         // guards as ghost card text; whitespace-only is not text.
-        if (typeof name !== 'string' || name.trim().length === 0) {
+        // Addendum 64: a lone surrogate is not text either — the
+        // encoder mangles it to U+FFFD while the built content
+        // record keeps the original.
+        if (typeof name !== 'string' || name.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(name)) {
             return contentFail('location-card-invalid-spec', 'location card name must be a non-empty string when present');
         }
         location.name = name;
     }
-    const address = record['address'];
+    const address = hostRead(() => record['address'], specFail);
     if (address !== undefined) {
-        if (typeof address !== 'string' || address.trim().length === 0) {
+        if (typeof address !== 'string' || address.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(address)) {
             return contentFail('location-card-invalid-spec', 'location card address must be a non-empty string when present');
         }
         location.address = address;
     }
-    const bodyText = record['bodyText'] ?? address ?? name;
-    if (typeof bodyText !== 'string' || bodyText.trim().length === 0) {
+    const bodyText = hostRead(() => record['bodyText'], specFail) ?? address ?? name;
+    if (typeof bodyText !== 'string' || bodyText.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(bodyText)) {
         return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text');
     }
     // HB-1004 addendum 64: one read — presence check plus value
     // read let a getter answer 'open' then throw raw.
-    const rawButtonId = record['buttonId'];
+    const rawButtonId = hostRead(() => record['buttonId'], specFail);
     const buttonId = rawButtonId === undefined ? 'open-location' : rawButtonId;
-    if (typeof buttonId !== 'string' || buttonId.trim().length === 0) {
+    if (typeof buttonId !== 'string' || buttonId.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(buttonId)) {
         return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present');
     }
-    const footerText = record['footerText'];
-    if (footerText !== undefined && (typeof footerText !== 'string' || footerText.trim().length === 0)) {
+    const footerText = hostRead(() => record['footerText'], specFail);
+    if (footerText !== undefined && (typeof footerText !== 'string' || footerText.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(footerText))) {
         return contentFail('location-card-invalid-spec', 'location card footerText must be a non-empty string when present');
     }
     const card = {
@@ -455,10 +639,10 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
     // HB-1004 add. 55: snapshots cross the sender port, never
     // the objects this call returns — a sender mutating what
     // it was handed used to rewrite the returned location/card.
-    const locationResult = await send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.location), {
+    const locationResult = await sendViaPort('location card', () => send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.location), {
         legacyInteractive: true,
         mentionFormat: 'keep'
-    });
+    }));
     // Read the location id exactly once, here (HB-1004 addendum
     // 52): it used to be read twice inside the failure branch, so
     // a getter answering a string then throwing replaced the
@@ -475,7 +659,7 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
         locationId = undefined;
     }
     try {
-        await send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.card), {
+        await sendViaPort('location card', () => send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.card), {
             legacyInteractive: true,
             mentionFormat: 'keep',
             // A copy, not the build's live secret (HB-1004
@@ -483,7 +667,7 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
             // relay): the sender must not rewrite the secret
             // this result reports.
             ...(cardBuild.messageSecret !== undefined ? { messageSecret: new Uint8Array(cardBuild.messageSecret) } : {})
-        });
+        }));
     }
     catch (err) {
         // The location is already in the chat (HB-664): a bare sender
@@ -517,13 +701,13 @@ const VIEW_ONCE_VERSIONS = new Set(['v1', 'v2', 'v2ext']);
 const buildViewOnceText = (textInput, versionInput) => {
     // HB-1018 add. 6: whitespace-only free text is not a
     // message; internal spaces in real text stay legal.
-    if (typeof textInput !== 'string' || textInput.trim().length === 0) {
+    if (typeof textInput !== 'string' || textInput.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(textInput)) {
         return contentFail('view-once-text-invalid-text', 'a view-once text needs a non-empty string');
     }
     const version = versionInput === undefined ? 'v2' : versionInput;
     if (typeof version !== 'string' || !VIEW_ONCE_VERSIONS.has(version)) {
         return contentFail('view-once-text-invalid-version', 'a view-once text version must be one of v1, v2, v2ext', {
-            version: String(version)
+            version: (0, errors_js_1.safeStringify)(version)
         });
     }
     const content = { text: textInput };
@@ -545,7 +729,7 @@ const sendViewOnceText = async (sender, jidInput, text, version) => {
     // A copy across the port boundary (HB-1004 addendum 52): the
     // built protoBytes used to ride as a live alias, so a sender
     // mutating them rewrote the bytes this result reports as sent.
-    await sender(jid, new Uint8Array(built.protoBytes));
+    await sendViaPort('view-once text', () => sender(jid, new Uint8Array(built.protoBytes)));
     return built;
 };
 exports.sendViewOnceText = sendViewOnceText;
@@ -560,25 +744,26 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
     }
     // HB-1018 add. 6: as buildViewOnceText — whitespace-only
     // is not a reaction.
-    if (typeof textInput !== 'string' || textInput.trim().length === 0) {
+    if (typeof textInput !== 'string' || textInput.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(textInput)) {
         return contentFail('sticker-reaction-invalid-text', 'a sticker reaction needs a non-empty reaction text (emoji)');
     }
     // HB-1004 addendum 34: snapshot the key fields exactly once
     // and validate them — the caller's live key used to encode
     // one chat into protoBytes and aim the sender at another.
     const keyRecord = keyInput;
-    const keyChat = keyRecord['chat'];
-    const keyId = keyRecord['id'];
-    const keyFromMe = keyRecord['fromMe'];
-    const keyParticipant = keyRecord['participant'];
+    const keyFail = () => contentFail('sticker-reaction-invalid-key', 'a sticker reaction key could not be read (an accessor threw)');
+    const keyChat = hostRead(() => keyRecord['chat'], keyFail);
+    const keyId = hostRead(() => keyRecord['id'], keyFail);
+    const keyFromMe = hostRead(() => keyRecord['fromMe'], keyFail);
+    const keyParticipant = hostRead(() => keyRecord['participant'], keyFail);
     // HB-1018 addendum 1: whitespace in chat/id is no key.
-    if (typeof keyChat !== 'string' || keyChat.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyChat) || typeof keyId !== 'string' || keyId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyId)) {
+    if (typeof keyChat !== 'string' || keyChat.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyChat) || typeof keyId !== 'string' || keyId.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyId)) {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key needs non-empty chat and id strings');
     }
     if (keyFromMe !== undefined && typeof keyFromMe !== 'boolean') {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key fromMe must be a boolean when present');
     }
-    if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0 || /[\s\u0000-\u001f\u007f]/.test(keyParticipant))) {
+    if (keyParticipant !== undefined && (typeof keyParticipant !== 'string' || keyParticipant.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyParticipant))) {
         return contentFail('sticker-reaction-invalid-key', 'a sticker reaction key participant must be a non-empty string when present');
     }
     const key = {
@@ -592,10 +777,14 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
         text: textInput
     };
     if (senderTimestampMsInput !== undefined) {
-        if (typeof senderTimestampMsInput !== 'number' || !Number.isFinite(senderTimestampMsInput) || senderTimestampMsInput < 0) {
-            return contentFail('sticker-reaction-invalid-timestamp', 'a sticker reaction timestamp must be a finite non-negative number when present');
+        // HB-974 addendum 20: the timestamp takes the
+        // encoder's count domain — a fractional value used
+        // to be floored silently, stamping a time the
+        // caller never supplied.
+        if (typeof senderTimestampMsInput !== 'number' || !Number.isSafeInteger(senderTimestampMsInput) || senderTimestampMsInput < 0) {
+            return contentFail('sticker-reaction-invalid-timestamp', 'a sticker reaction timestamp must be a non-negative safe integer when present');
         }
-        reaction.senderTimestampMs = Math.floor(senderTimestampMsInput);
+        reaction.senderTimestampMs = senderTimestampMsInput;
     }
     const content = { reaction };
     // The shared encoder validates the key fully (chat + id required).
@@ -615,10 +804,38 @@ const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampM
     }
     const jid = reqJid(jidInput, 'jid');
     const built = (0, exports.buildStickerReaction)(key, text, senderTimestampMs);
+    // HB-914 addendum 3: the reaction key must name a message
+    // in the chat this send targets — jid and key.chat were
+    // each validated alone, so a reaction aimed at one chat's
+    // sticker could depart to another chat. Bare/device forms
+    // of one address name the same chat; a linked alternate
+    // form is bound by the messages service's own check when
+    // the sender is that service.
+    // HB-858 addendum 5: the comparison form is canonical —
+    // device-stripped AND leading-zero-normalised. Stripping
+    // the device alone judged '00123@…' and '123@…' different
+    // chats and refused a reaction naming its own chat.
+    const bareOf = (address) => {
+        const parsed = (0, jid_js_1.parseJid)(address);
+        if (parsed === undefined) {
+            return address;
+        }
+        const user = parsed.user
+            .split('-')
+            .map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
+            .join('-');
+        return `${user}@${parsed.server}`;
+    };
+    const builtKey = built.content.reaction.key;
+    if (bareOf(builtKey.chat) !== bareOf(jid)) {
+        return contentFail('sticker-reaction-key-chat-mismatch', 'a sticker reaction key must name a message in the chat it is sent to', {
+            chatId: jid
+        });
+    }
     // HB-1004 add. 55: a snapshot crosses the sender port, so
     // a sender mutating what it was handed cannot rewrite the
     // content this call returns as sent.
-    await send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.content));
+    await sendViaPort('sticker reaction', () => send.call(sender, jid, (0, content_js_1.snapshotPlainValue)(built.content)));
     return built;
 };
 exports.sendStickerReaction = sendStickerReaction;

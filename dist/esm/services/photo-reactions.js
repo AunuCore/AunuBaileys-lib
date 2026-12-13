@@ -24,14 +24,23 @@
 // All state lives in class instances (no module singleton). The
 // upload cache is a BoundedMap with the recorded 6-hour TTL.
 import { createHash } from 'node:crypto';
-import { KernelError } from '../kernel/errors.js';
+import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
+import { parseInteropJid } from './interop.js';
 import { isValidMediaDirectPath } from './media.js';
+import { buildMessageProto, isDigitUserAddress } from './message-proto.js';
+import { isWebPBuffer, webpCanvasSize } from './sticker-exif.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
 /** Recorded cap: at most 30 distinct reactions on one message. */
 export const MAX_PHOTO_REACTIONS = 30;
+/** HB-982 addendum 25: ceiling on sticker list entries examined per call, duplicates included. */
+const MAX_STICKER_REACTION_INPUT = 1024;
 /** Recorded upload reuse window: 6 hours. */
 export const PHOTO_REACTION_CACHE_TTL_MS = 6 * 60 * 60 * 1_000;
 /** Recorded tap freshness window: reactions older than 60 seconds are ignored. */
@@ -39,22 +48,88 @@ export const REACTION_TAP_MAX_AGE_MS = 60_000;
 const MAX_UPLOAD_CACHE_ENTRIES = 500;
 const MAX_COOLDOWN_ENTRIES = 1_000;
 const MAX_DELAY_MS = 60_000;
+// HB-982 addendum 95: one photo sticker carries the same
+// 5 MiB byte ceiling the sticker surfaces enforce — the
+// reaction path uploaded unbounded bytes.
+const MAX_PHOTO_STICKER_BYTES = 5 * 1024 * 1024;
+// HB-831 addendum 2: a tap stamped far in the future is
+// as unusable as a stale one — the age check only ever
+// looked backwards, so a future tap stayed "fresh" until
+// its stamp aged past the window.
+const REACTION_TAP_MAX_FUTURE_SKEW_MS = 60_000;
 // HB-974 addendum 3 + HB-1018 addendum 25: whitespace or C0/DEL
 // control anywhere in an identifier/locator is refused — padded
 // values used to be sent verbatim and cached for the reuse window.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
-const CONTROL = /[\u0000-\u001f\u007f]/;
-// ---- webp inspection ---------------------------------------------------------
-/**
- * Whether the bytes are a webp image at all: the RIFF container with
- * the WEBP form type. A pure format check — never throws.
- */
-export const isWebp = (bytes) => {
-    if (!(bytes instanceof Uint8Array) || bytes.length < 12) {
+// HB-1018 addendum 68: a lone surrogate in a key part is not
+// an identifier either — it keyed the reaction verbatim.
+// HB-858 addendum 4: the set is the full invisible set the
+// sibling sticker surfaces refuse — C1 controls, bidi
+// overrides, and zero-width characters rode a target chat
+// verbatim through the narrower local set.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+// HB-676 addendum 45: an unsubscribe typed () => void may still be
+// async — discarding its promise orphaned the rejection, and a
+// foreign then() may itself return a rejected promise. Settle the
+// result and isolate whatever then() returns (the settleThenable
+// pattern); synchronous failures stay isolated by the callers.
+// HB-1004 addendum 175: reading .then is itself a host
+// read — a throwing then getter (or a revoked proxy)
+// escaped as a raw throw wherever the value was judged a
+// thenable. The read is guarded once, here.
+const tryReadThen = (value) => {
+    try {
+        return { ok: true, then: value.then };
+    }
+    catch {
+        return { ok: false, then: undefined };
+    }
+};
+const isThenableValue = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
         return false;
     }
-    return (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
-        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50);
+    const read = tryReadThen(value);
+    return read.ok && typeof read.then === 'function';
+};
+const isolateUnsubscribeResult = (result) => {
+    try {
+        if (!isThenableValue(result)) {
+            return;
+        }
+        const returned = result.then(undefined, () => { });
+        if (isThenableValue(returned)) {
+            void Promise.resolve(returned).then(undefined, () => { });
+        }
+    }
+    catch {
+        // An unreadable unsubscribe result is isolated like
+        // a failed one.
+    }
+};
+// ---- webp inspection ---------------------------------------------------------
+/**
+ * Whether the bytes are a webp image at all: a sound RIFF/WEBP
+ * container whose canvas the shared container inspection can
+ * determine. A pure format check — never throws.
+ */
+export const isWebp = (bytes) => {
+    // HB-1037 addendum 2: the magic alone used to answer — a
+    // bare 12-byte RIFF/WEBP header with no image chunk was
+    // uploaded and sent as a sticker. The verdict now takes
+    // the same container inspection the sticker surface
+    // applies: the whole-container canvas walk (chunk
+    // overruns, VP8X consistency, RIFF bounds), which a
+    // header-only container cannot pass.
+    // HB-1004 addendum 171: the reads are guarded — a
+    // Proxy-wrapped view whose length trap throws broke
+    // this predicate's never-throws contract.
+    try {
+        return isWebPBuffer(bytes) && webpCanvasSize(bytes) !== undefined;
+    }
+    catch {
+        return false;
+    }
 };
 /**
  * Whether a webp is animated, detected from the file itself: the
@@ -88,12 +163,25 @@ export const isAnimatedWebp = (bytes) => {
     }
     return false;
 };
+// HB-1004 addendum 137: a throwing host getter takes the
+// structured refusal of the site that read it.
+const hostRead = (read, code, message) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        return fail(code, message);
+    }
+};
 const sanitizeCount = (value, fallback) => {
     if (value === undefined) {
         return fallback;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
-        fail('photo-reaction-invalid-options', 'count must be a finite number of at least 1', { count: String(value) });
+        fail('photo-reaction-invalid-options', 'count must be a finite number of at least 1', { count: safeStringify(value) });
     }
     return Math.min(MAX_PHOTO_REACTIONS, Math.floor(value));
 };
@@ -102,12 +190,52 @@ const sanitizeDelay = (value) => {
         return 0;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        fail('photo-reaction-invalid-options', 'delayMs must be a finite non-negative number', { delayMs: String(value) });
+        fail('photo-reaction-invalid-options', 'delayMs must be a finite non-negative number', { delayMs: safeStringify(value) });
     }
     return Math.min(MAX_DELAY_MS, Math.floor(value));
 };
+/**
+ * HB-858 addendum 4: a reaction target is an address in a
+ * recorded chat domain with a digit user part, as on the
+ * sticker send surfaces (HB-858 addendum 3): a user or
+ * channel id is digits, a group id is digits with an
+ * optional creator-timestamp pair, and the one named
+ * broadcast is `status`. The recorded interop form binds
+ * through its own parse.
+ */
+const isDigitChatAddress = (value) => {
+    const interop = parseInteropJid(value);
+    if (interop !== undefined) {
+        return /^\d+$/.test(interop.user);
+    }
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (classifyAddress(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'group':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
+};
 const requireKey = (key) => {
-    if (!key || typeof key !== 'object') {
+    // HB-1004 addendum 175: Array.isArray on a revoked
+    // proxy throws — the shape check itself is guarded.
+    let keyIsArray = false;
+    try {
+        keyIsArray = Array.isArray(key);
+    }
+    catch {
+        fail('photo-reaction-invalid-key', 'the target message key could not be read (an accessor threw)');
+    }
+    if (!key || typeof key !== 'object' || keyIsArray) {
         fail('photo-reaction-invalid-key', 'a sticker reaction needs the target message key object');
     }
     // HB-1004 addendum 1: snapshot the key fields exactly once
@@ -115,21 +243,50 @@ const requireKey = (key) => {
     // object let a mutation during the prepare await retarget
     // the reaction to a chat that was never validated.
     const record = key;
-    const chat = record['chat'];
-    const id = record['id'];
-    const fromMe = record['fromMe'];
-    const participant = record['participant'];
+    const chat = hostRead(() => record['chat'], 'photo-reaction-invalid-key', 'the target message key could not be read (an accessor threw)');
+    const id = hostRead(() => record['id'], 'photo-reaction-invalid-key', 'the target message key could not be read (an accessor threw)');
+    const fromMe = hostRead(() => record['fromMe'], 'photo-reaction-invalid-key', 'the target message key could not be read (an accessor threw)');
+    const participant = hostRead(() => record['participant'], 'photo-reaction-invalid-key', 'the target message key could not be read (an accessor threw)');
     // HB-1018 addendum 17: whitespace-only is empty — a blank
     // chat used to receive the reaction as a false success,
     // and a blank participant names no sender either.
+    // HB-858 addendum 9: a present field of the wrong type
+    // is refused, not silently dropped — a numeric
+    // participant or a string fromMe used to vanish from
+    // the snapshot and the reaction went out keyed
+    // differently than the caller named. The id takes the
+    // full invisible set and the identifier cap its
+    // sibling surfaces apply.
+    if (participant !== undefined && typeof participant !== 'string') {
+        fail('photo-reaction-invalid-key', 'the target message key participant must name a user address');
+    }
+    if (fromMe !== undefined && typeof fromMe !== 'boolean') {
+        fail('photo-reaction-invalid-key', 'the target message key fromMe must be a boolean when present');
+    }
     if (typeof chat !== 'string' ||
         chat.trim().length === 0 ||
         CONTROL.test(chat) ||
         typeof id !== 'string' ||
         id.trim().length === 0 ||
-        CONTROL.test(id) ||
+        id.length > 1024 ||
+        CONTROL_OR_SPACE.test(id) ||
         (typeof participant === 'string' && (participant.trim().length === 0 || CONTROL.test(participant)))) {
         fail('photo-reaction-invalid-key', 'the target message key needs a non-empty chat and id');
+    }
+    // HB-858 addendum 4: bind the target like the sticker
+    // send surfaces bind theirs, BEFORE any sticker is
+    // prepared or uploaded — a ghost chat ('abc'), a
+    // bidi-bearing chat, and a 315-character chat used to
+    // land the upload and only then earn the sender's
+    // address verdict, orphaning the blob. The length cap
+    // matches the send path's own identifier bound; a
+    // participant names a user, so it takes the digit-user
+    // binding.
+    if (chat.length > 256 || CONTROL_OR_SPACE.test(chat) || !isDigitChatAddress(chat)) {
+        fail('photo-reaction-invalid-key', 'the target message key chat must name a recorded chat address');
+    }
+    if (typeof participant === 'string' && (participant.length > 256 || CONTROL_OR_SPACE.test(participant) || !isDigitUserAddress(participant))) {
+        fail('photo-reaction-invalid-key', 'the target message key participant must name a user address');
     }
     return {
         chat: chat,
@@ -169,16 +326,105 @@ const DESCRIPTOR_FIELDS = [
     'forwardedNewsletter',
     'groupStatus'
 ];
+// HB-1004 addendum 176: descriptor values that are
+// objects or arrays (quoted, forwardedNewsletter,
+// mentions) were copied by reference — a consumer
+// mutating the sent sticker's quoted stub rewrote the
+// cached descriptor every later send reused. The snapshot
+// deep-copies them, depth-capped, with byte fields copied
+// by intrinsic length (HB-1004 addendum 175: a byte field
+// whose intrinsic length cannot be read is refused
+// structured, never a raw throw).
+const MAX_DESCRIPTOR_CLONE_DEPTH = 8;
+const MAX_DESCRIPTOR_CLONE_KEYS = 256;
+const MAX_MENTIONS = 256;
+const MAX_MENTIONS_EXAMINED = MAX_MENTIONS * 64;
+const cloneDescriptorValue = (value, depth) => {
+    if (value instanceof Uint8Array) {
+        if (intrinsicByteLength(value) < 0) {
+            fail('photo-reaction-invalid-input', 'the sticker descriptor carried an unreadable byte field');
+        }
+        return copyIntrinsicBytes(value);
+    }
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (depth > MAX_DESCRIPTOR_CLONE_DEPTH) {
+        fail('photo-reaction-invalid-input', 'the sticker descriptor nested too deeply to snapshot');
+    }
+    if (Array.isArray(value)) {
+        const length = value.length;
+        const out = [];
+        const take = Math.min(length, MAX_DESCRIPTOR_CLONE_KEYS);
+        for (let i = 0; i < take; i++) {
+            out.push(cloneDescriptorValue(value[i], depth + 1));
+        }
+        return out;
+    }
+    const out = {};
+    const keys = Object.keys(value);
+    if (keys.length > MAX_DESCRIPTOR_CLONE_KEYS) {
+        fail('photo-reaction-invalid-input', 'the sticker descriptor carried too many fields to snapshot');
+    }
+    for (const key of keys) {
+        out[key] = cloneDescriptorValue(value[key], depth + 1);
+    }
+    return out;
+};
+// HB-795 add. 20: a mentions list naming one peer twice
+// rode the sent sticker twice. Mentions are a set of
+// addresses — dedupe first-wins in the snapshot every
+// send path shares. HB-982 addendum 95: the dedupe runs
+// over the whole examined list before the cap — slicing
+// to 256 first truncated a 300-entry list of 200 unique
+// addresses to a silent partial set, and 300 unique
+// addresses passed as 256 instead of refusing.
+const snapshotMentions = (value) => {
+    if (!Array.isArray(value)) {
+        return cloneDescriptorValue(value, 0);
+    }
+    const seen = new Set();
+    const out = [];
+    let examined = 0;
+    for (const entry of value) {
+        examined += 1;
+        if (examined > MAX_MENTIONS_EXAMINED) {
+            fail('photo-reaction-invalid-input', 'the sticker descriptor mentions list could not be read within its budget');
+        }
+        const cloned = cloneDescriptorValue(entry, 1);
+        if (seen.has(cloned)) {
+            continue;
+        }
+        if (out.length >= MAX_MENTIONS) {
+            fail('photo-reaction-invalid-input', 'the sticker descriptor named more mentions than one sticker may carry');
+        }
+        seen.add(cloned);
+        out.push(cloned);
+    }
+    return out;
+};
 const snapshotDescriptor = (descriptor) => {
     const record = descriptor;
     const copy = {};
     for (const field of DESCRIPTOR_FIELDS) {
-        const value = record[field];
+        const value = hostRead(() => record[field], 'photo-reaction-invalid-input', 'the sticker descriptor could not be read (an accessor threw)');
         if (value === undefined) {
             continue;
         }
-        copy[field] =
-            value instanceof Uint8Array ? new Uint8Array(value) : Array.isArray(value) ? value.slice(0, 256) : value;
+        // HB-1004 addendum 175: every per-field judgement
+        // (instanceof, Array.isArray, length, iteration)
+        // is a host read on a possibly-hostile value — a
+        // throw anywhere in it is the structured refusal,
+        // never the raw host error.
+        try {
+            copy[field] = field === 'mentions' ? snapshotMentions(value) : cloneDescriptorValue(value, 0);
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            fail('photo-reaction-invalid-input', 'the sticker descriptor could not be read (an accessor threw)');
+        }
     }
     return copy;
 };
@@ -188,11 +434,13 @@ const snapshotDescriptor = (descriptor) => {
  * the safe-integer bound) — the descriptor guard mirrors it
  * so nothing the encoder would refuse enters the cache.
  */
-const isCountShape = (value) => value === undefined ||
-    (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER);
-const defaultSleep = (ms) => new Promise((resolve) => {
-    setTimeout(resolve, ms);
-});
+const isCountShape = (value) => value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+// HB-996 addendum 1: the pacing sleep is owned by the
+// instance (see PhotoReactions.sleepInterruptible) — a
+// module-level timer outlived dispose(), holding the
+// caller's promise (and the process) for the rest of the
+// delay while the post-sleep recheck could only refuse
+// after it expired.
 /**
  * Sends sticker/photo reactions onto a message through injected
  * upload/send ports. Distinct stickers are uploaded once and the
@@ -204,15 +452,23 @@ export class PhotoReactions {
     prepareInFlight = new Map();
     options;
     disposed = false;
+    /** HB-996 addendum 1: pacing sleeps in flight, owned by this instance — dispose() clears their timers and settles them at once. The dispose signal races an injected sleep the instance cannot cancel. */
+    pendingSleeps = new Set();
+    resolveDisposedSignal = () => { };
+    disposedSignal = new Promise((resolve) => {
+        this.resolveDisposedSignal = resolve;
+    });
     constructor(options) {
         // HB-1004 addendum 1: snapshot the ports exactly once;
         // retaining the caller's options object let a later
         // mutation swap the upload/send ports mid-flight.
-        const upload = options && typeof options === 'object' ? options.upload : undefined;
-        const send = options && typeof options === 'object' ? options.send : undefined;
-        const convertToSticker = options && typeof options === 'object' ? options.convertToSticker : undefined;
-        const sleepOption = options && typeof options === 'object' ? options.sleep : undefined;
-        const nowOption = options && typeof options === 'object' ? options.now : undefined;
+        // HB-975 addendum 26: an array is not an options record.
+        const optionsRecord = options && typeof options === 'object' && !Array.isArray(options) ? options : undefined;
+        const upload = hostRead(() => (optionsRecord ? optionsRecord.upload : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
+        const send = hostRead(() => (optionsRecord ? optionsRecord.send : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
+        const convertToSticker = hostRead(() => (optionsRecord ? optionsRecord.convertToSticker : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
+        const sleepOption = hostRead(() => (optionsRecord ? optionsRecord.sleep : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
+        const nowOption = hostRead(() => (optionsRecord ? optionsRecord.now : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         if (typeof upload !== 'function' || typeof send !== 'function') {
             fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports');
         }
@@ -257,9 +513,21 @@ export class PhotoReactions {
         // null from a JS caller used to reach the opts.count deref
         // below as a raw TypeError. Normalise it to the same empty
         // options the default stands for.
+        // HB-1004 addendum 175: Array.isArray on a revoked
+        // proxy throws — the shape checks are guarded.
+        let optsIsArray = false;
+        try {
+            optsIsArray = Array.isArray(opts);
+        }
+        catch {
+            fail('photo-reaction-invalid-options', 'sendStickerReaction options could not be read (an accessor threw)');
+        }
+        if (opts !== undefined && opts !== null && (typeof opts !== 'object' || optsIsArray)) {
+            fail('photo-reaction-invalid-options', 'sticker reaction options must be an object when present');
+        }
         const rawOptions = opts ?? {};
-        const countOption = rawOptions.count;
-        const delayOption = rawOptions.delayMs;
+        const countOption = hostRead(() => rawOptions.count, 'photo-reaction-invalid-options', 'sendStickerReaction options could not be read (an accessor threw)');
+        const delayOption = hostRead(() => rawOptions.delayMs, 'photo-reaction-invalid-options', 'sendStickerReaction options could not be read (an accessor threw)');
         const options = {
             ...(countOption !== undefined ? { count: countOption } : {}),
             ...(delayOption !== undefined ? { delayMs: delayOption } : {})
@@ -269,42 +537,92 @@ export class PhotoReactions {
         // (the loop is synchronous, so nothing can mutate it
         // mid-scan) instead of spreading thousands of buffers
         // before the distinct cap is even consulted.
-        const list = Array.isArray(stickers) ? stickers : [stickers];
-        if (list.length === 0) {
+        let stickersIsArray = false;
+        try {
+            stickersIsArray = Array.isArray(stickers);
+        }
+        catch {
+            fail('photo-reaction-invalid-input', 'the sticker list could not be read (an accessor threw)');
+        }
+        const list = stickersIsArray ? stickers : [stickers];
+        // HB-1004 addendum 173: the sticker list is read under
+        // a guard — a Proxy list whose length or iterator
+        // throws used to escape as that raw throw with no
+        // code, and each entry is judged and copied by its
+        // intrinsic length like the sibling sticker surfaces
+        // judge theirs.
+        const listLength = (() => {
+            try {
+                return list.length;
+            }
+            catch {
+                return fail('photo-reaction-invalid-input', 'the sticker list could not be read (an accessor threw)');
+            }
+        })();
+        if (listLength === 0) {
             fail('photo-reaction-invalid-input', 'sendStickerReaction needs at least one sticker buffer');
+        }
+        // HB-982 addendum 25: cap the list itself, duplicates
+        // included — the distinct cap below never fires on a
+        // duplicate flood, so every duplicate used to pay a copy
+        // plus a SHA-256 before the seen check discarded it.
+        if (listLength > MAX_STICKER_REACTION_INPUT) {
+            fail('photo-reaction-too-many-stickers', `at most ${MAX_STICKER_REACTION_INPUT} sticker entries may be examined per call`, { count: listLength, max: MAX_STICKER_REACTION_INPUT });
         }
         // Distinct stickers only, in first-seen order, capped at the
         // recorded 30.
         const distinct = [];
         const seen = new Set();
-        for (const item of list) {
-            if (!(item instanceof Uint8Array) || item.length === 0) {
-                fail('photo-reaction-invalid-input', 'every sticker must be a non-empty Uint8Array');
-            }
-            // HB-1004 addendum 1: copy the bytes the distinct
-            // verdict was computed from. Keeping the caller's
-            // buffer let a mutation during the first prepare
-            // await turn the second sticker into a copy of the
-            // first, sent twice from cache as if distinct.
-            const snapshot = new Uint8Array(item);
-            const hash = createHash('sha256').update(snapshot).digest('hex');
-            if (!seen.has(hash)) {
-                // HB-982 addendum 11: refuse the moment the cap is
-                // crossed, inside the loop — copying and hashing
-                // every distinct sticker first made the cap a
-                // verdict after unbounded work. The recorded cap
-                // is a boundary, not a silent truncation.
-                if (distinct.length >= MAX_PHOTO_REACTIONS) {
-                    fail('photo-reaction-too-many-stickers', `at most ${MAX_PHOTO_REACTIONS} distinct stickers may react to one message`, { count: distinct.length + 1, max: MAX_PHOTO_REACTIONS });
+        let examined = 0;
+        try {
+            for (const item of list) {
+                examined += 1;
+                if (examined > MAX_STICKER_REACTION_INPUT) {
+                    fail('photo-reaction-too-many-stickers', `at most ${MAX_STICKER_REACTION_INPUT} sticker entries may be examined per call`, { count: examined, max: MAX_STICKER_REACTION_INPUT });
                 }
-                seen.add(hash);
-                distinct.push(snapshot);
+                const itemByteLength = item instanceof Uint8Array ? intrinsicByteLength(item) : -1;
+                if (itemByteLength <= 0) {
+                    fail('photo-reaction-invalid-input', 'every sticker must be a non-empty Uint8Array');
+                }
+                // HB-982 addendum 95: the byte ceiling is
+                // judged before the copy and hash the
+                // distinct verdict pays for.
+                if (itemByteLength > MAX_PHOTO_STICKER_BYTES) {
+                    fail('photo-reaction-invalid-input', 'a photo sticker exceeded the sticker byte cap', {
+                        bytes: itemByteLength,
+                        max: MAX_PHOTO_STICKER_BYTES
+                    });
+                }
+                // HB-1004 addendum 1: copy the bytes the distinct
+                // verdict was computed from. Keeping the caller's
+                // buffer let a mutation during the first prepare
+                // await turn the second sticker into a copy of the
+                // first, sent twice from cache as if distinct.
+                const snapshot = copyIntrinsicBytes(item);
+                const hash = createHash('sha256').update(snapshot).digest('hex');
+                if (!seen.has(hash)) {
+                    // HB-982 addendum 11: refuse the moment the cap is
+                    // crossed, inside the loop — copying and hashing
+                    // every distinct sticker first made the cap a
+                    // verdict after unbounded work. The recorded cap
+                    // is a boundary, not a silent truncation.
+                    if (distinct.length >= MAX_PHOTO_REACTIONS) {
+                        fail('photo-reaction-too-many-stickers', `at most ${MAX_PHOTO_REACTIONS} distinct stickers may react to one message`, { count: distinct.length + 1, max: MAX_PHOTO_REACTIONS });
+                    }
+                    seen.add(hash);
+                    distinct.push(snapshot);
+                }
             }
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            fail('photo-reaction-invalid-input', 'the sticker list could not be read (an accessor threw)');
         }
         const capped = distinct;
         const count = sanitizeCount(options.count, capped.length);
         const delayMs = sanitizeDelay(options.delayMs);
-        const sleep = this.options.sleep ?? defaultSleep;
         const prepared = [];
         for (const bytes of capped) {
             prepared.push(await this.prepare(bytes));
@@ -319,13 +637,20 @@ export class PhotoReactions {
                 // HB-676 addendum 7: a sleep port that throws (or
                 // rejects) surfaces as a structured error, wrapped
                 // like the converter/upload port failures (HB-868) —
-                // never the raw host throw.
+                // never the raw host throw. HB-996 addendum 1:
+                // the wait itself is dispose-interruptible, so a
+                // dispose mid-delay settles this call at once
+                // (the recheck below then refuses) instead of
+                // after the timer.
                 try {
-                    await sleep(delayMs);
+                    await this.sleepInterruptible(delayMs);
                 }
                 catch (error) {
+                    if (this.disposed) {
+                        this.assertNotDisposed();
+                    }
                     throw new KernelError('service/photo-reaction-sleep-failed', 'the photo-reaction sleep port failed', {
-                        reason: error instanceof Error ? error.message : String(error)
+                        reason: safeErrorMessage(error)
                     });
                 }
             }
@@ -335,7 +660,23 @@ export class PhotoReactions {
             // stops the next reaction instead of letting it go.
             this.assertNotDisposed();
             const sticker = prepared[index % prepared.length];
-            await this.options.send(target.chat, { sticker });
+            // HB-676 addendum 90: a send-port failure is wrapped
+            // like the upload, converter and sleep ports in this
+            // file (and the sticker sender of addendum 86) — a
+            // raw throw, synchronous or rejected, used to escape
+            // with no code. A structured port failure keeps its
+            // own code.
+            try {
+                await adoptThenable(this.options.send(target.chat, { sticker }));
+            }
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                throw new KernelError('service/photo-reaction-send-failed', 'the photo-reaction send port failed', {
+                    reason: safeErrorMessage(error)
+                });
+            }
             sent += 1;
         }
         return sent;
@@ -345,6 +686,39 @@ export class PhotoReactions {
         this.disposed = true;
         this.uploadCache.clear();
         this.prepareInFlight.clear();
+        // HB-996 addendum 1: pacing sleeps settle now — their
+        // timers are cleared so none outlives the instance,
+        // and the dispose signal releases any injected sleep
+        // the instance cannot cancel.
+        for (const pending of this.pendingSleeps) {
+            clearTimeout(pending.timer);
+            pending.resolve();
+        }
+        this.pendingSleeps.clear();
+        this.resolveDisposedSignal();
+    }
+    /**
+     * HB-996 addendum 1: one pacing wait owned by this
+     * instance. The default wait is an instance timer
+     * dispose() clears; an injected sleep cannot be
+     * cancelled from here, so it races the dispose signal
+     * (its own timer stays the injector's to own) and the
+     * caller settles immediately either way.
+     */
+    sleepInterruptible(ms) {
+        if (this.options.sleep !== undefined) {
+            return Promise.race([adoptThenable(this.options.sleep(ms)), this.disposedSignal]);
+        }
+        return new Promise((resolve) => {
+            const pending = {
+                timer: setTimeout(() => {
+                    this.pendingSleeps.delete(pending);
+                    resolve();
+                }, ms),
+                resolve
+            };
+            this.pendingSleeps.add(pending);
+        });
     }
     /**
      * HB-698 addendum 25: the disposed verdict is re-asserted
@@ -399,11 +773,14 @@ export class PhotoReactions {
             // like buildSticker wraps its upload failure, so callers
             // can branch on the code.
             try {
-                webp = await this.options.convertToSticker(bytes);
+                // HB-1004 addendum 173: ports receive copies —
+                // the converter must not rewrite the snapshot
+                // the cache hash was computed from.
+                webp = await adoptThenable(this.options.convertToSticker(new Uint8Array(bytes)));
             }
             catch (error) {
                 throw new KernelError('service/sticker-conversion-failed', 'the sticker converter port failed', {
-                    reason: error instanceof Error ? error.message : String(error)
+                    reason: safeErrorMessage(error)
                 });
             }
             // HB-698 addendum 25: a dispose during the converter
@@ -412,17 +789,33 @@ export class PhotoReactions {
             if (!isWebp(webp)) {
                 fail('photo-reaction-conversion-failed', 'the converter port did not return webp bytes');
             }
+            // The converted bytes are snapshotted before any
+            // further port sees them (HB-1004 addendum 173).
+            webp = copyIntrinsicBytes(webp);
+            // HB-982 addendum 95: the converter's answer
+            // takes the same byte ceiling as caller bytes.
+            if (webp.length > MAX_PHOTO_STICKER_BYTES) {
+                fail('photo-reaction-conversion-failed', 'the converter port returned webp bytes over the sticker byte cap');
+            }
         }
         // HB-868: same wrap for the upload port — its rejection used
         // to escape raw while a malformed upload RESULT was already
         // guarded just below.
         let uploaded;
         try {
-            uploaded = await this.options.upload(webp);
+            // HB-1004 addendum 173: the upload port receives a
+            // copy, like the sticker surfaces hand theirs — it
+            // used to receive the live buffer the fileSha256
+            // verification below hashes, so a port mutating
+            // the buffer after uploading it made a correct
+            // descriptor fail verification and orphaned the
+            // uploaded blob. Verification hashes the pristine
+            // bytes, byte-equal to the copy at handoff.
+            uploaded = await adoptThenable(this.options.upload(new Uint8Array(webp)));
         }
         catch (error) {
             throw new KernelError('service/sticker-upload-failed', 'the sticker upload port failed', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
         // HB-698 addendum 25: a dispose during the upload await
@@ -466,6 +859,24 @@ export class PhotoReactions {
         }
         if (!(descriptor.fileSha256 instanceof Uint8Array) || descriptor.fileSha256.length !== 32) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no 32-byte fileSha256');
+        }
+        // HB-957 addendum 2: the hash is verified against the
+        // bytes actually uploaded — a port answering another
+        // blob's hash used to be sent as fact and cached for
+        // the full reuse window, so every later reaction
+        // repeated the wrong hash without uploading again.
+        const actualSha256 = createHash('sha256').update(webp).digest();
+        let sha256Matches = actualSha256.length === descriptor.fileSha256.length;
+        if (sha256Matches) {
+            for (let i = 0; i < actualSha256.length; i++) {
+                if (actualSha256[i] !== descriptor.fileSha256[i]) {
+                    sha256Matches = false;
+                    break;
+                }
+            }
+        }
+        if (!sha256Matches) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose fileSha256 does not match the uploaded bytes');
         }
         if (descriptor.fileEncSha256 !== undefined &&
             (!(descriptor.fileEncSha256 instanceof Uint8Array) || descriptor.fileEncSha256.length !== 32)) {
@@ -518,6 +929,49 @@ export class PhotoReactions {
             (!(descriptor.jpegThumbnail instanceof Uint8Array) || descriptor.jpegThumbnail.length === 0)) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a jpegThumbnail that is not non-empty bytes');
         }
+        // HB-957 addendum 3: the descriptor's own claims
+        // about the bytes are cross-checked against the
+        // bytes — a fileLength, canvas, animation flag, or
+        // mimetype naming a different sticker than the one
+        // uploaded was cached and sent as fact for the full
+        // reuse window (the fileSha256 cross-check above
+        // binds only the hash).
+        const canvas = webpCanvasSize(webp);
+        if (canvas === undefined) {
+            fail('photo-reaction-invalid-upload', 'the uploaded bytes carry no readable webp canvas');
+        }
+        const canvasSize = canvas;
+        if (descriptor.fileLength !== undefined && descriptor.fileLength !== webp.length) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose fileLength does not match the uploaded bytes');
+        }
+        if (descriptor.width !== undefined && descriptor.width !== canvasSize.width) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose width does not match the uploaded bytes');
+        }
+        if (descriptor.height !== undefined && descriptor.height !== canvasSize.height) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose height does not match the uploaded bytes');
+        }
+        if (descriptor.isAnimated !== undefined && descriptor.isAnimated !== isAnimatedWebp(webp)) {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose isAnimated does not match the uploaded bytes');
+        }
+        if (descriptor.mimetype.split(';')[0].toLowerCase() !== 'image/webp') {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose mimetype does not name the uploaded webp');
+        }
+        // HB-974 addendum 4: the context fields the snapshot
+        // copies (spoiler, mentions, quoted,
+        // forwardedNewsletter, groupStatus) were never checked
+        // here, so a descriptor the encoder refuses on context
+        // grounds (a true spoiler, an empty mention, a malformed
+        // quoted stub) entered the 6-hour cache and every send
+        // and retry failed at encode time without uploading
+        // again. The encoder is the one authority on those
+        // fields, so the descriptor must survive it before it
+        // may be cached.
+        try {
+            buildMessageProto({ sticker: descriptor });
+        }
+        catch {
+            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input the encoder refuses');
+        }
         // HB-698 addendum 25: never refill a cache dispose cleared.
         this.assertNotDisposed();
         this.uploadCache.set(hash, snapshotDescriptor(uploaded));
@@ -543,23 +997,41 @@ export class ReactionTapWatcher {
         // validating source.onReaction and then re-reading it
         // for the call let a getter flip to a non-function and
         // escape as a raw TypeError.
-        const onReaction = source && typeof source === 'object' ? source.onReaction : undefined;
+        // HB-1004 addendum 175: Array.isArray on a revoked
+        // proxy throws — the shape checks are guarded.
+        let sourceIsArray = false;
+        try {
+            sourceIsArray = Array.isArray(source);
+        }
+        catch {
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher source could not be read (an accessor threw)');
+        }
+        const onReaction = source && typeof source === 'object' && !sourceIsArray
+            ? hostRead(() => source.onReaction, 'reaction-tap-invalid-options', 'ReactionTapWatcher source could not be read (an accessor threw)')
+            : undefined;
         if (typeof onReaction !== 'function' || typeof handler !== 'function') {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler');
         }
         // HB-831: the options argument is validated like the source
         // and handler — null used to throw a raw TypeError reading
         // .now below (the default only covers undefined).
-        if (!options || typeof options !== 'object') {
+        let optionsIsArray = false;
+        try {
+            optionsIsArray = Array.isArray(options);
+        }
+        catch {
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)');
+        }
+        if (!options || typeof options !== 'object' || optionsIsArray) {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher options must be an object when present');
         }
         // HB-1004 addendum 61: snapshot the options exactly once.
         // Retaining the caller's object let a later mutation of
         // allow/cooldownMs rewrite admission after construction,
         // and a flipping allow getter escaped handle() raw.
-        const allow = options.allow;
-        const cooldownMs = options.cooldownMs;
-        const nowOption = options.now;
+        const allow = hostRead(() => options.allow, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)');
+        const cooldownMs = hostRead(() => options.cooldownMs, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)');
+        const nowOption = hostRead(() => options.now, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)');
         if (allow !== undefined && typeof allow !== 'function') {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher allow must be a function when present');
         }
@@ -583,31 +1055,46 @@ export class ReactionTapWatcher {
         }
         catch (error) {
             throw new KernelError('runtime/reaction-tap-subscribe-failed', 'the reaction tap source failed to subscribe', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
         // HB-676 addendum 34: an async source answers with a
         // promise of the unsubscribe. Adopt it: a rejection is
         // counted, never orphaned, and a stop() landing before
         // it resolves still unsubscribes the moment it lands.
+        // HB-1004 addendum 175: the .then read judging the
+        // answer is guarded — a throwing then getter escaped
+        // construction as a raw throw with the handler
+        // already registered. An unreadable answer refuses
+        // construction like a non-function one.
+        const thenRead = subscribed !== null && (typeof subscribed === 'object' || typeof subscribed === 'function')
+            ? tryReadThen(subscribed)
+            : { ok: true, then: undefined };
+        if (!thenRead.ok) {
+            this.stopped = true;
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function');
+        }
         if (typeof subscribed === 'function') {
             this.unsubscribe = subscribed;
         }
-        else if (subscribed !== undefined &&
-            subscribed !== null &&
-            (typeof subscribed === 'object' || typeof subscribed === 'function') &&
-            typeof subscribed.then === 'function') {
+        else if (typeof thenRead.then === 'function') {
             void Promise.resolve(subscribed).then((resolved) => {
                 if (typeof resolved !== 'function') {
-                    if (resolved !== undefined) {
-                        this.handlerErrorCount += 1;
-                    }
+                    // HB-899 addendum 9: an async answer that is
+                    // not an unsubscribe leaves the handler
+                    // registered with no way to release it —
+                    // stop the watcher so the orphaned handler
+                    // stays inert, and count the failure.
+                    this.handlerErrorCount += 1;
+                    this.stopped = true;
                     return;
                 }
                 if (this.stopped) {
                     try {
-                        ;
-                        resolved();
+                        // HB-676 addendum 45: isolate an async
+                        // unsubscribe's rejection too, not only a
+                        // synchronous throw.
+                        isolateUnsubscribeResult(resolved());
                     }
                     catch {
                         // Unsubscribe failures are isolated.
@@ -620,8 +1107,17 @@ export class ReactionTapWatcher {
                 this.handlerErrorCount += 1;
             });
         }
-        else if (subscribed !== undefined) {
-            this.handlerErrorCount += 1;
+        else {
+            // HB-899 addendum 9: a synchronous non-function
+            // answer (42, undefined, null) used to count one
+            // handler error — or pass silently — while the
+            // handler stayed registered and stop() could
+            // never release it. Refuse construction; the
+            // stopped flag keeps the already-registered
+            // handler inert, which is the only rollback a
+            // handle-less subscription allows.
+            this.stopped = true;
+            fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function');
         }
     }
     stop() {
@@ -630,7 +1126,9 @@ export class ReactionTapWatcher {
         }
         this.stopped = true;
         try {
-            this.unsubscribe?.();
+            // HB-676 addendum 45: an async unsubscribe's rejection
+            // must not orphan — settle whatever it returns.
+            isolateUnsubscribeResult(this.unsubscribe?.());
         }
         catch {
             // Unsubscribe failures are isolated.
@@ -656,16 +1154,34 @@ export class ReactionTapWatcher {
         return Number.isFinite(value) ? value : Date.now();
     }
     handle(event, handler) {
-        if (this.stopped || !event || typeof event !== 'object') {
+        if (this.stopped || !event || typeof event !== 'object' || Array.isArray(event)) {
             return;
         }
-        if (event.removed === true) {
+        // HB-1004 addendum 171: the event fields are host
+        // reads — a throwing removed/timestampMs getter
+        // escaped handle() raw into the event source. An
+        // unreadable event is dropped, like a malformed one.
+        let removed;
+        let timestampMs;
+        try {
+            removed = event.removed;
+            timestampMs = event.timestampMs;
+        }
+        catch {
             return;
         }
-        if (typeof event.timestampMs !== 'number' || !Number.isFinite(event.timestampMs)) {
+        if (removed === true) {
             return;
         }
-        if (this.safeNow() - event.timestampMs > REACTION_TAP_MAX_AGE_MS) {
+        if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs)) {
+            return;
+        }
+        // HB-831 addendum 2: freshness is judged both ways
+        // from one clock reading — a tap stamped beyond the
+        // future-skew bound is dropped like a stale one
+        // instead of staying fresh until its stamp aged in.
+        const now = this.safeNow();
+        if (timestampMs - now > REACTION_TAP_MAX_FUTURE_SKEW_MS || now - timestampMs > REACTION_TAP_MAX_AGE_MS) {
             return;
         }
         if (this.allow === undefined || !this.safeAllow(event)) {
@@ -673,9 +1189,14 @@ export class ReactionTapWatcher {
         }
         const cooldownMs = this.cooldownMs;
         if (cooldownMs > 0) {
-            const tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`;
+            let tapKey;
+            try {
+                tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`;
+            }
+            catch {
+                return;
+            }
             const last = this.lastTapAt.get(tapKey);
-            const now = this.safeNow();
             if (last !== undefined && now - last < cooldownMs) {
                 return;
             }
@@ -685,7 +1206,7 @@ export class ReactionTapWatcher {
             // Adopt any thenable through Promise.resolve: a
             // thenable without catch, or a catch returning a
             // rejected promise, must not orphan a rejection.
-            void Promise.resolve(handler(event)).catch(() => {
+            void adoptThenable(handler(event)).then(undefined, () => {
                 this.handlerErrorCount += 1;
             });
         }

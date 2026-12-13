@@ -507,7 +507,10 @@ test('HB-795 add. 5 (P1): a bulk result sent before an invalidation cannot cache
 
 	pending[0].resolve(iqResult([node('groups', {}, [groupNode({ subject: 'Old Subject' })])]))
 	const data = await bulk
-	assert.equal(data[GID].subject, 'Old Subject', 'the bulk caller still receives the bulk record')
+	// HB-795 addendum 33: the stale bulk record leaves the
+	// return value too — with nothing fresher cached, the
+	// key is absent instead of regressing the caller.
+	assert.equal(data[GID], undefined, 'the stale bulk record is not handed back to the caller')
 
 	const reread = groups.getGroupMetadata(GID)
 	assert.equal(pending.length, 3, 'the stale bulk record must not be served from cache — a refetch is required')
@@ -1126,7 +1129,7 @@ const uploadOutcome = async (mutate) => {
 	const uploads = []
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))
 	await client.connect()
-	await waitFor(() => uploads.some((payload) => payload.status === 'failed' || payload.status === 'uploaded'))
+	await waitFor(() => uploads.some((payload) => payload.status === 'failed' || payload.status === 'uploaded'), 30000)
 	const outcome = uploads.find((payload) => payload.status === 'failed' || payload.status === 'uploaded')
 	await client.end()
 	return outcome

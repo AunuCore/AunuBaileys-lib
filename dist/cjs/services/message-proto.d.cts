@@ -1,3 +1,10 @@
+/**
+ * The encoder's user-address binding, exported so the sticker
+ * surfaces judge mentions by exactly the predicate the encoder
+ * applies (HB-974 addendum 27) instead of a looser copy that
+ * only lands its verdict after an upload.
+ */
+export declare const isDigitUserAddress: (value: string) => boolean;
 export interface QuotedRef {
     id: string;
     chat: string;
@@ -522,6 +529,14 @@ export interface MessageBuildOptions {
     aiLabel?: boolean;
     /** Wraps the message in the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
     ephemeral?: boolean;
+    /**
+     * Extra media hosts the caller explicitly allows beside the
+     * recorded download allowlist (HB-878 addendum 10): an
+     * upload descriptor the caller's own host policy accepted
+     * must still encode, so the locator gate honours the same
+     * explicit hosts. Hostnames only; at most 64.
+     */
+    allowedMediaHosts?: readonly string[];
 }
 /**
  * Envelope keys of a decoded message RECORD (the object shape a

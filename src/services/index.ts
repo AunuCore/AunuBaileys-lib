@@ -274,6 +274,7 @@ export {
 	buildBizCompanionNode,
 	generateMessageId,
 	peerIdFromJid,
+	sessionPeerIdFromJid,
 	type DeadLetterEntry,
 	type MessageStore,
 	type MessagesEventMap,
@@ -379,7 +380,7 @@ export {
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow, type ConditionalRevealMessage, type DecodedScheduledMessage, type EncryptWithRevealKeyOptions, type ScheduleMessageInput, type ScheduleWindow, type ScheduledEntry, type ScheduledEnvelope, type ScheduledMeta, type ScheduledTargetKind, type UnscheduleDescriptor } from './scheduled.js'
 export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusEventMap, type ChannelStatusPostInput, type ChannelStatusPostResult, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
-export { parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
+export { oggOpusDurationSamples, parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
 export { buildPdoResendKeys, type PdoResendKey, type PdoResendKeyInput } from './pdo-resend.js'
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest, type HistorySyncOnDemandField, type HistorySyncOnDemandRequestDescriptor, type HistorySyncOnDemandRequestInput, type HistorySyncRecordedField, type HistorySyncRecordedMessageType } from './history-sync.js'

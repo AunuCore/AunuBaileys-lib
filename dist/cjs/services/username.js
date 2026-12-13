@@ -29,6 +29,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.UsernameService = exports.parseUsernameList = exports.buildUsernameQueryNode = exports.isUsernameFormatValid = exports.validateUsernameFormat = exports.USERNAME_MAX_LENGTH = exports.MAX_USERNAME_QUERY_USERS = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const iq_js_1 = require("./iq.js");
 /** Recorded per-query user cap of the tree USync pattern. */
 exports.MAX_USERNAME_QUERY_USERS = 256;
@@ -227,7 +228,7 @@ class UsernameService {
             // Send the prebuilt node through the port so the golden
             // node shape is exactly what leaves; validate the reply
             // with the same guards the IqClient pattern applies.
-            const result = await this.port.query(node);
+            const result = await (0, thenable_js_1.adoptThenable)(this.port.query(node));
             (0, iq_js_1.requireIqResult)(result, 'usync:username');
             const usyncNode = (0, iq_js_1.childOf)(result, 'usync');
             const listNode = (0, iq_js_1.childOf)(usyncNode, 'list');

@@ -52,6 +52,15 @@ class UnconnectedSignalProvider {
     async createGroupSession() {
         return this.fail('createGroupSession');
     }
+    async rotateGroupSession() {
+        return this.fail('rotateGroupSession');
+    }
+    async loadGroupSenderKeyHolders() {
+        return this.fail('loadGroupSenderKeyHolders');
+    }
+    async saveGroupSenderKeyHolders() {
+        return this.fail('saveGroupSenderKeyHolders');
+    }
     async processGroupDistribution() {
         return this.fail('processGroupDistribution');
     }

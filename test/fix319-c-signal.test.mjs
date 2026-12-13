@@ -57,6 +57,7 @@ test('HB-1025 add. 1: skipped messageKeys in one receiving chain are pruned to t
 	const receiving = Object.values(entry._chains).find((chain) => chain.chainType === 2)
 	assert.ok(receiving, 'receiving chain exists')
 	const keyB64 = Buffer.alloc(32).toString('base64')
+	receiving.chainKey.counter = 500
 	for (let counter = 0; counter < 500; counter++) receiving.messageKeys[String(counter)] = keyB64
 	await storeB.saveSession('111.1', JSON.stringify(record))
 	// Any save through the provider prunes.
@@ -79,9 +80,9 @@ test('HB-1018 add. 23: C0/DEL control characters are refused in groupId and reus
 		hasCode('signal/invalid-argument')
 	)
 	// Controls: a normal group id and reusePeerId still work.
-	const session = await provider.createGroupSession('grp-normal@g.us')
+	const session = await provider.createGroupSession('120363000000000001@g.us')
 	assert.ok(session.distributionMessage.length > 0)
-	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 0, reusePeerId: 'peer-normal' })
+	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 0, reusePeerId: '628111' })
 	assert.ok(bundle.signedPreKey.keyId >= 1)
 })
 
@@ -141,7 +142,7 @@ test('HB-982 add. 7: oversized exact-length base64 fields are refused before dec
 	)
 	await assert.rejects(provider.processGroupDistribution('g', '123.1', bigDist), (err) => {
 		assert.equal(err.code, 'signal/invalid-distribution')
-		assert.match(err.message, /exceeds the maximum encoded length/)
+		assert.match(err.message, /exceeds the (maximum encoded length|envelope size cap)/)
 		return true
 	})
 	const bigSig = enc.encode(
@@ -155,7 +156,7 @@ test('HB-982 add. 7: oversized exact-length base64 fields are refused before dec
 	)
 	await assert.rejects(provider.decryptFromGroup('g', '123.1', bigSig), (err) => {
 		assert.equal(err.code, 'signal/invalid-ciphertext')
-		assert.match(err.message, /exceeds the maximum encoded length/)
+		assert.match(err.message, /exceeds the (maximum encoded length|envelope size cap)/)
 		return true
 	})
 	// Control: a correctly-sized signature reaches the no-state check.
@@ -182,8 +183,15 @@ test('HB-1025 add. 2: a session record with thousands of chains is refused at lo
 		key.writeUInt32BE(i + 1, 29)
 		entry._chains[key.toString('base64')] = { chainType: 2, chainKey: { counter: -1 }, messageKeys: {} }
 	}
-	await storeA.saveSession('222.1', JSON.stringify(record))
-	await assert.rejects(a.encryptForPeer('222', enc.encode('again')), hasCode('signal/corrupt-session'))
+	// The save guard (HB-625 addendum 19) refuses this record at save
+	// now, so the load-side refusal is exercised through a load
+	// override on a provider constructed over it (HB-975 addendum 53
+	// pins slots at construction).
+	const mutated = JSON.stringify(record)
+	const wrapped = Object.create(storeA)
+	wrapped.loadSession = async () => mutated
+	const a2 = new EngineSignalProvider(wrapped)
+	await assert.rejects(a2.encryptForPeer('222', enc.encode('again')), hasCode('signal/corrupt-session'))
 })
 
 test('HB-982 add. 16: oversized identifiers are capped before scanning and truncated in errors', async () => {
@@ -240,8 +248,7 @@ test('HB-1004 add. 66: a shadowed byteLength getter does not pass exact-length v
 	await assert.rejects(provider.decryptFromGroup('g', '123.1', envelope), hasCode('signal/corrupt-sender-key-state'))
 	// Control: a genuine 33-byte signing key passes the shape guard
 	// and fails later at signature verification instead.
-	const genuine = new Uint8Array(33)
-	genuine[0] = 0x05
+	const genuine = (await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()).publicKey
 	class GenuineStore extends InMemorySignalStore {
 		async loadSenderKeyState() {
 			return { keyId: 1, iteration: 0, chainKey: new Uint8Array(32), signingPublicKey: genuine, skippedMessageKeys: [] }

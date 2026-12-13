@@ -430,13 +430,19 @@ test('fix: a query with an empty-string id is assigned a generated id and resolv
 
 // ---- payload null guards ------------------------------------------------------------
 
-test('fix: composeClientPayload rejects a null appVersion with a structured error and treats null options as no options', () => {
+test('fix: composeClientPayload rejects a null appVersion and null options with a structured error', () => {
 	const creds = normalizeCredentials(registeredRaw())
 	assert.throws(
 		() => composeClientPayload(creds, { appVersion: null }),
 		(err) => err.name === 'SessionError' && err.code === 'session/bad-client-payload-options'
 	)
-	const payload = composeClientPayload(creds, null)
+	// HB-975 addendum 29: a present null options value is
+	// refused; only an omitted one defaults.
+	assert.throws(
+		() => composeClientPayload(creds, null),
+		(err) => err.name === 'SessionError' && err.code === 'session/bad-client-payload-options'
+	)
+	const payload = composeClientPayload(creds)
 	// HB-715: registered credentials compose a login payload — passive
 	// defaults to true under the corrected composition semantics.
 	assert.equal(payload.passive, true)

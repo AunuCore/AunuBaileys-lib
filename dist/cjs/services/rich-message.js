@@ -24,7 +24,10 @@
 // rich message embedded whole as the edited message (field 14).
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseRichEdit = exports.buildRichEdit = exports.buildRichMessage = exports.compileRichMessage = exports.RICH_EDIT_PROTOCOL_TYPE = exports.MAX_RICH_PRIMITIVES = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const message_proto_js_1 = require("./message-proto.js");
 // ---- errors and bounds ------------------------------------------------------
@@ -288,6 +291,24 @@ const buildRichMessage = (primitives) => {
 };
 exports.buildRichMessage = buildRichMessage;
 // ---- pending edit via protocol message ----------------------------------------------
+/**
+ * HB-953 addendum 3: key facets are addresses — the chat in a
+ * known chat domain, the participant a user address, both
+ * with digit user parts. A ghost domain or the status
+ * broadcast used to be encoded into the edit key verbatim.
+ */
+const isDigitChatKeyAddress = (value) => {
+    const kind = (0, identity_js_1.classifyAddress)(value);
+    const parsed = (0, jid_js_1.parseJid)(value);
+    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
+        parsed !== undefined &&
+        /^\d+$/.test(parsed.user));
+};
+const isDigitUserKeyAddress = (value) => {
+    const kind = (0, identity_js_1.classifyAddress)(value);
+    const parsed = (0, jid_js_1.parseJid)(value);
+    return (kind === 'user-pn' || kind === 'user-lid') && parsed !== undefined && /^\d+$/.test(parsed.user);
+};
 const validateKey = (value) => {
     if (!isRecord(value)) {
         fail('rich-invalid-key', 'a rich edit needs the target message key as an object');
@@ -298,13 +319,16 @@ const validateKey = (value) => {
     // HB-1018 addendum 11: key facets are identifiers — a
     // whitespace-only or whitespace-bearing chat/id/participant
     // is a ghost key, not a target.
+    // HB-1018 addendum 36: C0/DEL/C1/bidi/zero-width are not
+    // \s, yet a key facet carrying one is the same ghost key.
     if (typeof chat !== 'string' ||
         chat.length === 0 ||
-        /\s/.test(chat) ||
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) ||
+        !isDigitChatKeyAddress(chat) ||
         typeof id !== 'string' ||
         id.length === 0 ||
-        /\s/.test(id)) {
-        fail('rich-invalid-key', 'a rich edit key needs non-empty chat and id strings without whitespace');
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
+        fail('rich-invalid-key', 'a rich edit key needs a chat address in a known domain with a digit user part and a non-empty id without whitespace');
     }
     const key = { chat: chat, id: id };
     const fromMe = record['fromMe'];
@@ -316,8 +340,8 @@ const validateKey = (value) => {
     }
     const participant = record['participant'];
     if (participant !== undefined) {
-        if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
-            fail('rich-invalid-key', 'a rich edit key participant must be a non-empty string without whitespace when present');
+        if (typeof participant !== 'string' || participant.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(participant) || !isDigitUserKeyAddress(participant)) {
+            fail('rich-invalid-key', 'a rich edit key participant must be a user address with a digit user part when present');
         }
         key.participant = participant;
     }
@@ -371,10 +395,13 @@ const buildRichEdit = (keyInput, primitives) => {
 exports.buildRichEdit = buildRichEdit;
 /** Inverse of buildRichEdit: rejects anything that is not an edit protocol message carrying an embedded message. */
 const parseRichEdit = (bytes) => {
-    if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    // HB-1004 addendum 92: judge the intrinsic length — an
+    // empty array claiming bytes through a shadowed length
+    // passed this gate and died as a generic protobuf failure.
+    if (!(bytes instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(bytes) === 0) {
         fail('rich-edit-invalid', 'a rich edit must be a non-empty Uint8Array of protocol message bytes');
     }
-    const outer = (0, proto_js_1.readProtoFields)(bytes);
+    const outer = (0, proto_js_1.readProtoFields)((0, safe_render_js_1.copyIntrinsicBytes)(bytes));
     const protocolBytes = outer.find((field) => field.field === 12)?.bytes;
     if (protocolBytes === undefined) {
         fail('rich-edit-invalid', 'the message carries no protocol sub-message');

@@ -401,8 +401,11 @@ test('username: local format guard accepts structural names and rejects the rest
 
 // ---- D-1488-C: USync username query ------------------------------------------------------------------------
 
+// HB-1035 addendum 4: the server address in `to` is the recorded
+// JID-pair form (fa 00 03), not the bare token (03) this vector
+// originally froze.
 const USYNC_USERNAME_GOLDEN =
-	'00f80819110304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103'
+	'00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103'
 
 test('username: query node golden vector matches the recorded usync pattern bytes', () => {
 	const built = buildUsernameQueryNode([PEER], { sid: '0123456789abcdef' })

@@ -155,8 +155,6 @@ export declare class PairingCodeManager {
     private requestCancelled;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     private inFlightRequest;
-    /** HB-924 add. 1: the live credentials a late-save repair already re-persisted, so a stalling store cannot spin a repair chain. */
-    private lastSaveRepair;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     private closed;
     /**
@@ -256,11 +254,14 @@ export declare class PairingCodeManager {
      * HB-924 add. 1 repair: a timed-out save landed late.
      * Re-persist the host's live credentials so the store matches
      * memory again. Skipped when this manager is disposed, when
-     * the host has no credentials, when the late write already
-     * carries the live identity, and when this exact live object
-     * was already the subject of a repair — the last guard keeps
-     * a permanently stalling store from spinning an endless
-     * repair chain.
+     * the host has no credentials, and when the late write
+     * already carries the live content in full. HB-924 addendum
+     * 2: the comparison is full snapshot equality, not identity
+     * alone — a late snapshot differing only in a session-sync
+     * mark still regressed the store. The equality itself bounds
+     * the repair chain (a repair landing identical to live draws
+     * no further repair), so no already-repaired reference guard
+     * stands in front of a second, distinct late landing.
      */
     private repairStoreAfterLateSave;
     /**

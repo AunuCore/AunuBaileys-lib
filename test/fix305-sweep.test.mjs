@@ -609,10 +609,12 @@ test('HB-759 site 2: an InMemorySignalStore onEvict hook that saves the evicted 
 		}
 	})
 	// 33-byte prefixed public key: the store's exact-length save
-	// guard (HB-625 addendum 7) rejects the raw 32-byte form.
+	// guard (HB-625 addendum 7) rejects the raw 32-byte form, and
+	// saves prove pair consistency (HB-625 addendum 19).
+	const genuinePair = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	const makeRecord = (keyId) => ({
 		keyId,
-		keyPair: { publicKey: new Uint8Array(33).fill(5), privateKey: new Uint8Array(32).fill(2) },
+		keyPair: genuinePair,
 		signature: new Uint8Array(64).fill(3)
 	})
 

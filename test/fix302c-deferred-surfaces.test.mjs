@@ -9,6 +9,7 @@
 //  FLAG-3 photo-reactions: distinct stickers past the recorded cap of
 //    30 were silently truncated.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 
 import {
@@ -21,7 +22,10 @@ import {
 
 const isCode = (code) => (err) => err?.code === code
 
-const WEBP = Buffer.from('524946461000000057454250565038580a00000002000000000000000000', 'hex')
+// Structurally valid VP8L container (HB-1037 addenda 2–3);
+// distinctWebp varies a VP8L payload tail byte, keeping the
+// container coherent while changing the sticker identity.
+const WEBP = Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex')
 const distinctWebp = (n) => {
 	const bytes = Buffer.from(WEBP)
 	bytes[bytes.length - 1] = n
@@ -85,7 +89,7 @@ test('FLAG-2: quiz flags reject non-boolean values instead of coercing them to f
 
 test('FLAG-3: more distinct stickers than the recorded cap is a structured refusal, not a silent truncation', async () => {
 	const reactions = new PhotoReactions({
-		upload: async () => ({ url: 'https://media.example/x', mimetype: 'image/webp', fileSha256: new Uint8Array(32), mediaKey: new Uint8Array(32) }),
+		upload: async (bytes) => ({ url: 'https://mmg.whatsapp.net/x', mimetype: 'image/webp', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32) }),
 		send: async () => {},
 		sleep: async () => {}
 	})

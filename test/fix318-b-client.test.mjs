@@ -21,6 +21,7 @@ import test from 'node:test'
 import { createClient } from '../dist/esm/client/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { applyMigration } from '../dist/esm/migration/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
 const waitFor = async (predicate, label, timeoutMs = 5000) => {
@@ -152,7 +153,27 @@ test('HB-1028 control: a short ref chain still cycles and exhausts with 408', as
 // ---- HB-975 addendum 10 ---------------------------------------------------
 
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
-const pair = (fill) => ({ publicKey: bytes(32, fill), privateKey: bytes(32, fill + 1) })
+// HB-625 addendum 19 / HB-795 addendum 30: migration proves
+// pair consistency and identity != noise.
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
+const genuineIdentity = await genuineProvider.identityKeyPair()
+const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const pair = () => ({ publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey })
+const noisePair = () => ({ publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey })
 const pub33 = (fill) => {
 	const key = bytes(33, fill)
 	key[0] = 0x05
@@ -160,10 +181,10 @@ const pub33 = (fill) => {
 }
 
 const baseResult = () => ({
-	creds: { identityKey: pair(1), noiseKey: pair(3), registrationId: 1234 },
-	preKeys: [{ keyId: 2, keyPair: pair(10) }],
-	signedPreKey: { keyId: 7, keyPair: pair(20), signature: bytes(64, 8) },
-	sessions: [{ address: '111.1', serialized: '{"v":1}' }],
+	creds: { identityKey: pair(), noiseKey: noisePair(), registrationId: 1234 },
+	preKeys: [{ keyId: 2, keyPair: { publicKey: genuineBundle.preKeys[0].keyPair.publicKey.slice(1), privateKey: genuineBundle.preKeys[0].keyPair.privateKey } }],
+	signedPreKey: { keyId: 7, keyPair: { publicKey: genuineBundle.signedPreKey.keyPair.publicKey.slice(1), privateKey: genuineBundle.signedPreKey.keyPair.privateKey }, signature: genuineBundle.signedPreKey.signature },
+	sessions: [{ address: '111.1', serialized: SESSION_TEXT }],
 	peerIdentities: [{ identifier: '222.1', identityKey: pub33(9) }],
 	senderKeys: [
 		{
@@ -172,7 +193,8 @@ const baseResult = () => ({
 				keyId: 3,
 				iteration: 3,
 				chainKey: bytes(32, 3),
-				signingPublicKey: pub33(4),
+				signingPublicKey: genuineIdentity.publicKey,
+			signingPrivateKey: genuineIdentity.privateKey,
 				skippedMessageKeys: []
 			}
 		}
@@ -244,13 +266,13 @@ test('HB-975 add. 10: over-length key parts and values are refused before any wr
 		[
 			'session address 1100',
 			(result) => {
-				result.sessions = [{ address: long, serialized: '{"v":1}' }]
+				result.sessions = [{ address: long, serialized: SESSION_TEXT }]
 			}
 		],
 		[
 			'session address with NUL',
 			(result) => {
-				result.sessions = [{ address: '111\0.1', serialized: '{"v":1}' }]
+				result.sessions = [{ address: '111\0.1', serialized: SESSION_TEXT }]
 			}
 		],
 		[
@@ -287,7 +309,7 @@ test('HB-975 add. 10: over-length key parts and values are refused before any wr
 
 test('HB-975 add. 10: collections past the store caps are refused before any write', async () => {
 	const overSessions = baseResult()
-	overSessions.sessions = Array.from({ length: 2001 }, (_, i) => ({ address: `${100000 + i}.1`, serialized: '{"v":1}' }))
+	overSessions.sessions = Array.from({ length: 2001 }, (_, i) => ({ address: `${100000 + i}.1`, serialized: SESSION_TEXT }))
 	await rejectsBadResultBeforeAnyWrite(overSessions, '2001 distinct sessions')
 
 	const overSenderKeys = baseResult()
@@ -297,7 +319,8 @@ test('HB-975 add. 10: collections past the store caps are refused before any wri
 			keyId: 3,
 			iteration: 3,
 			chainKey: bytes(32, 3),
-			signingPublicKey: pub33(4),
+			signingPublicKey: genuineIdentity.publicKey,
+			signingPrivateKey: genuineIdentity.privateKey,
 			skippedMessageKeys: []
 		}
 	}))
@@ -308,7 +331,7 @@ test('HB-975 add. 10: collections past the store caps are refused before any wri
 	const atCap = baseResult()
 	atCap.sessions = Array.from({ length: 2001 }, (_, i) => ({
 		address: `${100000 + Math.min(i, 1999)}.1`,
-		serialized: '{"v":1}'
+		serialized: SESSION_TEXT
 	}))
 	const targets = recordingTargets()
 	const summary = await applyMigration(atCap, targets)

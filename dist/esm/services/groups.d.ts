@@ -11,6 +11,19 @@ import type { DomainService } from './host.js';
  */
 export declare const GROUP_BOT_PRODUCTS: readonly ["1p_Caravan", "1p_CoExV2", "1p_GroupMuse", "1p_MAIBAHubChat", "1p_MetaAI", "1p_MetaAIThread", "1p_Muse", "1p_TEE", "1p_WAForWork", "1p_WAIAS", "3p_Agent"];
 export type GroupBotProduct = (typeof GROUP_BOT_PRODUCTS)[number];
+/**
+ * HB-974 addendum 17: the per-participant outcome status.
+ * An ABSENT error attribute is the recorded success ('200');
+ * a PRESENT one must be a short digit status. attrOf maps
+ * '' to undefined, so an entry carrying error="" used to
+ * read as absent and fabricate a '200' the server never
+ * stated — applied, and emitted as a roster change. Any
+ * other present value (' 403 ', 'bogus!', a 5000-char
+ * string) rode into the outcome verbatim. A present but
+ * malformed error earns no outcome at all (undefined),
+ * like an entry naming no participant.
+ */
+export declare const participantOutcomeStatus: (entry: BinaryNode) => string | undefined;
 export interface GroupParticipant {
     id: string;
     admin?: string;
@@ -73,7 +86,7 @@ export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
  */
 export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
-export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number) => GroupMetadata;
+export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string) => GroupMetadata;
 export interface GroupsServiceOptions {
     /**
      * D-1703-C: bound of the built-in group-metadata cache (LRU).
@@ -128,6 +141,12 @@ export declare class GroupsService implements DomainService {
      * Now dispose() clears the handles and the next start()
      * re-installs them; a start() on a live service is a no-op.
      */
+    /**
+     * HB-1004 addendum 158: subscribe through a pinned,
+     * guarded read of the bus slot — a throwing on getter
+     * or on() call used to escape construction/start raw.
+     */
+    private subscribeBus;
     private subscribeCacheListeners;
     start(): void;
     dispose(): void;

@@ -121,7 +121,8 @@ test('HB-1018: whitespace from/id/participant never commit, decrypt or receipt',
 	h.inject(enc({ from: PEER, id: 'OK1' }))
 	await sleep(50)
 	assert.deepEqual(upserts, [`${PEER}/OK1`], 'only the well-formed control commits')
-	assert.deepEqual(h.calls.decryptPeer, ['628222'])
+	// HB-1045: the decrypt targets the sender's per-device session slot.
+	assert.deepEqual(h.calls.decryptPeer, ['628222.0'])
 	assert.deepEqual(h.calls.decryptGroup, [])
 	assert.deepEqual(h.calls.reset, [])
 	assert.equal(h.sent.filter((node) => node.tag === 'receipt').length, 1, 'only the control is receipted')

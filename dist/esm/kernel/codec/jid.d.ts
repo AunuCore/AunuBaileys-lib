@@ -21,4 +21,6 @@ export declare const parseJid: (value: string) => ParsedJid | undefined;
 export declare const formatJid: (user: string, server: string, device?: number) => string;
 /** True when the value parses as a JID. */
 export declare const isJid: (value: string) => boolean;
+/** The server named by a bare server address ('@s.whatsapp.net' → 's.whatsapp.net'), or undefined when the value is not one. */
+export declare const parseServerAddress: (value: string) => string | undefined;
 //# sourceMappingURL=jid.d.ts.map

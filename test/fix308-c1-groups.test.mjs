@@ -190,6 +190,10 @@ test('HB-871: every mutator emit carries the normalized @g.us id when called wit
 	await groups.toggleEphemeral(BARE, 3600)
 	await groups.joinApprovalMode(BARE, true)
 	await groups.memberAddMode(BARE, 'all_member')
+	// The description emit also carries its fresh descriptionId
+	// (batch 3.0.20 G49); every emit still names the normalized id.
+	assert.equal(typeof events[1].payload.groups[0].descriptionId, 'string')
+	delete events[1].payload.groups[0].descriptionId
 	assert.deepEqual(events, [
 		{ name: 'groups.update', payload: { groups: [{ id: GID, subject: 'New Subject' }] } },
 		{ name: 'groups.update', payload: { groups: [{ id: GID, description: 'New Desc' }] } },

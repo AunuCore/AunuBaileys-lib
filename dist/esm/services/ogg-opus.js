@@ -17,7 +17,8 @@
 // pure local utility the recorded algorithm describes. Frame duration
 // per TOC configuration follows the recorded table (RFC 6716 section
 // 3.1 values as recorded in the diff).
-import { KernelError } from '../kernel/errors.js';
+import { KernelError, safeStringify } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 const fail = (code, message, context) => {
     throw new KernelError(`media/${code}`, message, context);
 };
@@ -76,6 +77,15 @@ const concatBytes = (parts) => {
     }
     return out;
 };
+/** True when the page at `offset` carries the CRC its bytes compute to (the CRC field itself reads as zero). */
+const oggPageCrcMatches = (bytes, offset, pageLength) => {
+    let crc = 0;
+    for (let i = 0; i < pageLength; i++) {
+        const byte = i >= 22 && i < 26 ? 0 : bytes[offset + i];
+        crc = (((crc << 8) >>> 0) ^ OGG_CRC_TABLE[((crc >>> 24) & 0xff) ^ byte]) >>> 0;
+    }
+    return crc === readUint32LE(bytes, offset + 22);
+};
 /**
  * Split an OGG stream into its packets: walk the pages ('OggS'
  * capture pattern, segment table at byte 26 of each page header),
@@ -89,41 +99,292 @@ export const parseOggOpusPackets = (input) => {
     // boundary — null/undefined used to throw a raw TypeError
     // reading .length (mirrors the instanceof guard in
     // repacketizeOggOpusToCode3 below).
-    if (!(input instanceof Uint8Array)) {
+    if (!(input instanceof Uint8Array) || intrinsicByteLength(input) < 0) {
         fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {});
     }
+    // HB-1004 addendum 93: walk one intrinsic copy — a valid
+    // stream claiming a short length through a shadowed
+    // property parsed as zero packets.
+    const bytes = copyIntrinsicBytes(input);
     const packets = [];
     let current = [];
     let offset = 0;
     let serial = 0;
     let preSkip = 0;
-    while (offset + 27 <= input.length) {
-        if (!startsWithAscii(input, offset, 'OggS')) {
+    // HB-801 addendum 3: the walk used to merge every page's
+    // serial into one stream, read a truncated segment table
+    // past the input end (fabricating zero-length ghost
+    // packets), and emit an unterminated tail packet as if it
+    // were whole. Any of those shapes marks the parse
+    // incomplete and stops the walk at the last whole page.
+    let complete = true;
+    let firstPage = true;
+    // HB-801 addendum 4: shape state for the page walk — the
+    // sequence the next page must carry, how many pages were
+    // read, and whether an EOS page already closed the stream.
+    let expectedSequence = 0;
+    let pageCount = 0;
+    let eosSeen = false;
+    let lastPageEos = false;
+    // HB-801 addendum 5: granule state — the last granule a
+    // packet-completing page carried. Granules are signed
+    // 64-bit sample positions; -1 marks a page completing
+    // no packet.
+    let lastGranule = 0n;
+    // HB-982 addendum 96: packet allocation is capped —
+    // zero-length segments close a packet each, so a page
+    // of 255 zero segments minted 255 packet objects from
+    // 282 bytes (~900x amplification). The cap keeps
+    // retained packet objects within a small factor of
+    // the input size; past it the stream is not complete
+    // and the walk stops instead of allocating on.
+    const maxPackets = 4096 + Math.floor(bytes.length / 8);
+    while (offset + 27 <= bytes.length) {
+        if (!startsWithAscii(bytes, offset, 'OggS')) {
+            complete = false;
             break;
         }
-        serial = readUint32LE(input, offset + 14);
-        const segmentCount = input[offset + 26];
+        const pageSerial = readUint32LE(bytes, offset + 14);
+        if (firstPage) {
+            serial = pageSerial;
+            firstPage = false;
+        }
+        else if (pageSerial !== serial) {
+            complete = false;
+            break;
+        }
+        // HB-801 addendum 4: the header shape is judged before
+        // the page's packets are trusted as a complete stream —
+        // version 0, the next sequence in a gapless run from
+        // zero, BOS on the first page and nowhere else, a
+        // continuation flag exactly when the previous page left
+        // a packet unterminated, and no page after an EOS page.
+        // A failing page still parses (the packets are the
+        // caller's to judge), but the stream is not complete.
+        const headerType = bytes[offset + 5];
+        const sequence = readUint32LE(bytes, offset + 18);
+        if (bytes[offset + 4] !== 0 || sequence !== expectedSequence) {
+            complete = false;
+        }
+        expectedSequence = (sequence + 1) >>> 0;
+        const isBos = (headerType & 0x02) !== 0;
+        const isEos = (headerType & 0x04) !== 0;
+        if ((pageCount === 0 ? !isBos : isBos) || ((headerType & 0x01) !== 0) !== (current.length > 0) || eosSeen) {
+            complete = false;
+        }
+        // HB-801 addendum 5: only three header-type bits are
+        // defined (continuation, BOS, EOS) — a reserved bit
+        // set is not a page shape any decoder accepts.
+        if ((headerType & ~0x07) !== 0) {
+            complete = false;
+        }
+        // HB-801 addendum 5: the granule is judged with the
+        // page's completions below (the segment table
+        // decides what this page completes).
+        const granule = new DataView(bytes.buffer, bytes.byteOffset + offset + 6, 8).getBigInt64(0, true);
+        if (granule < -1n || (pageCount === 0 && granule !== 0n)) {
+            complete = false;
+        }
+        if (isEos) {
+            eosSeen = true;
+        }
+        lastPageEos = isEos;
+        pageCount += 1;
+        const segmentCount = bytes[offset + 26];
         const segmentTableStart = offset + 27;
-        let dataOffset = segmentTableStart + segmentCount;
+        if (segmentTableStart + segmentCount > bytes.length) {
+            complete = false;
+            break;
+        }
+        // HB-801 addendum 4: the page CRC is verified over the
+        // whole page once its length is known to fit — a page
+        // whose bytes no longer compute to the stored CRC is
+        // transmission damage, not a complete stream.
+        let pageDataLength = 0;
         for (let s = 0; s < segmentCount; s++) {
-            const segmentLength = input[segmentTableStart + s];
-            current.push(input.subarray(dataOffset, Math.min(dataOffset + segmentLength, input.length)));
+            pageDataLength += bytes[segmentTableStart + s];
+        }
+        const pageLength = 27 + segmentCount + pageDataLength;
+        if (offset + pageLength <= bytes.length && !oggPageCrcMatches(bytes, offset, pageLength)) {
+            complete = false;
+        }
+        // HB-801 addendum 5: the granule is the sample
+        // position of the last packet this page completes.
+        // A page completing no packet carries -1; a page
+        // completing only the header packets carries 0; a
+        // page completing audio advances past the previous
+        // completing page's granule. A decreasing, stuck,
+        // or misplaced granule regrouped into a stream
+        // whose duration no decoder agrees with.
+        let completions = 0;
+        for (let s = 0; s < segmentCount; s++) {
+            if (bytes[segmentTableStart + s] < 255) {
+                completions += 1;
+            }
+        }
+        const completesAudio = packets.length + completions > 2;
+        if (granule === -1n) {
+            if (completions > 0) {
+                complete = false;
+            }
+        }
+        else if (granule >= 0n) {
+            if (completions === 0 && pageCount > 1) {
+                complete = false;
+            }
+            if (granule < lastGranule || (completesAudio && granule <= lastGranule) || (!completesAudio && granule !== 0n)) {
+                complete = false;
+            }
+            if (completions > 0) {
+                lastGranule = granule;
+            }
+        }
+        let dataOffset = segmentTableStart + segmentCount;
+        let pageWhole = true;
+        for (let s = 0; s < segmentCount; s++) {
+            const segmentLength = bytes[segmentTableStart + s];
+            if (dataOffset + segmentLength > bytes.length) {
+                pageWhole = false;
+                break;
+            }
+            current.push(bytes.subarray(dataOffset, dataOffset + segmentLength));
             dataOffset += segmentLength;
             if (segmentLength < 255) {
+                // HB-982 addendum 96: the packet cap is
+                // judged before the allocation it bounds.
+                if (packets.length >= maxPackets) {
+                    complete = false;
+                    pageWhole = false;
+                    break;
+                }
                 packets.push(concatBytes(current));
                 current = [];
             }
         }
+        if (!pageWhole) {
+            complete = false;
+            break;
+        }
         offset = dataOffset;
     }
-    if (current.length > 0) {
-        packets.push(concatBytes(current));
+    if (offset !== bytes.length || current.length > 0) {
+        complete = false;
+    }
+    // HB-801 addendum 4: a stream of pages ends with exactly
+    // one EOS, on its last page — a missing EOS is a stream
+    // that never finished, however whole its packets look.
+    // (An empty input reads no page and keeps its established
+    // complete verdict.)
+    if (pageCount > 0 && !lastPageEos) {
+        complete = false;
     }
     const head = packets[0];
-    if (head !== undefined && head.length >= 12 && startsWithAscii(head, 0, 'OpusHead')) {
-        preSkip = head[10] | (head[11] << 8);
+    if (head !== undefined && startsWithAscii(head, 0, 'OpusHead')) {
+        // HB-801 addendum 4: an OpusHead is at least 19 bytes —
+        // a shorter packet wearing the magic is a truncated
+        // header, and its pre-skip bytes are not a readable
+        // pre-skip either.
+        if (head.length < 19) {
+            complete = false;
+        }
+        else {
+            preSkip = head[10] | (head[11] << 8);
+            // HB-801 addendum 5: the identification header
+            // names its version and channel count — a
+            // version other than 1 or a channel count of
+            // 0 is a header no decoder can open, however
+            // whole its pages look.
+            if (head[8] !== 1 || head[9] === 0) {
+                complete = false;
+            }
+        }
     }
-    return { packets, serial, preSkip };
+    // HB-801 addendum 5: the comment header's own lengths
+    // are judged — a vendor length running past the
+    // packet (or a comment count/length doing the same)
+    // is a truncated header wearing the magic.
+    const tags = packets[1];
+    if (tags !== undefined && startsWithAscii(tags, 0, 'OpusTags')) {
+        if (!opusTagsShapeFits(tags)) {
+            complete = false;
+        }
+    }
+    return { packets, serial, preSkip, complete };
+};
+/** Whether an OpusTags packet's vendor/comment lengths fit inside the packet (HB-801 addendum 5). */
+const opusTagsShapeFits = (tags) => {
+    if (tags.length < 12) {
+        return false;
+    }
+    const vendorLength = readUint32LE(tags, 8);
+    let offset = 12 + vendorLength;
+    if (offset + 4 > tags.length) {
+        return false;
+    }
+    const commentCount = readUint32LE(tags, offset);
+    offset += 4;
+    // The count is peer-shaped: each comment needs at
+    // least its 4-byte length, so a count the remaining
+    // bytes cannot hold fails before the walk.
+    if (commentCount > Math.floor((tags.length - offset) / 4)) {
+        return false;
+    }
+    for (let i = 0; i < commentCount; i++) {
+        const commentLength = readUint32LE(tags, offset);
+        offset += 4 + commentLength;
+        if (offset > tags.length) {
+            return false;
+        }
+    }
+    return true;
+};
+/**
+ * The stream's audio duration in 48 kHz samples, summed
+ * from the audio packets' TOC frame counts (HB-1041
+ * addendum 2) — undefined when the bytes are not a
+ * complete Ogg/Opus stream carrying audio. The sound
+ * sticker surface probes its audio with this instead of
+ * stamping a caller-claimed duration onto unexamined
+ * bytes.
+ */
+export const oggOpusDurationSamples = (input) => {
+    const { packets, complete } = parseOggOpusPackets(input);
+    const head = packets[0];
+    const tags = packets[1];
+    if (!complete ||
+        packets.length < 3 ||
+        head === undefined ||
+        !startsWithAscii(head, 0, 'OpusHead') ||
+        tags === undefined ||
+        !startsWithAscii(tags, 0, 'OpusTags')) {
+        return undefined;
+    }
+    let samples = 0;
+    for (const packet of packets.slice(2)) {
+        if (packet.length < 1) {
+            return undefined;
+        }
+        const toc = packet[0];
+        const code = toc & 0x03;
+        let frames;
+        if (code === 0) {
+            frames = 1;
+        }
+        else if (code === 3) {
+            if (packet.length < 2) {
+                return undefined;
+            }
+            frames = packet[1] & 0x3f;
+            if (frames < 1 || frames > 48) {
+                return undefined;
+            }
+        }
+        else {
+            frames = 2;
+        }
+        samples += frames * opusFrameSamples48k(toc >> 3);
+    }
+    return samples > 0 ? samples : undefined;
 };
 // ---- code-3 packet construction -----------------------------------------------------
 /** Opus frame-length encoding: one byte below 252, else the two-byte form. */
@@ -203,16 +464,28 @@ export const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     // Guard against a non-terminating loop / invalid Opus frame count
     // (recorded bound: the per-packet frame count is at most 48).
     if (!Number.isInteger(framesPerPacket) || framesPerPacket < 1 || framesPerPacket > 48) {
-        fail('invalid-frames-per-packet', `framesPerPacket must be an integer between 1 and 48, got ${String(framesPerPacket)}`, {
+        fail('invalid-frames-per-packet', `framesPerPacket must be an integer between 1 and 48, got ${safeStringify(framesPerPacket)}`, {
             framesPerPacket
         });
     }
-    if (!(input instanceof Uint8Array) || input.length < 4 || !startsWithAscii(input, 0, 'OggS')) {
+    if (!(input instanceof Uint8Array) || intrinsicByteLength(input) < 4 || !startsWithAscii(copyIntrinsicBytes(input), 0, 'OggS')) {
         return input;
     }
-    const { packets, serial, preSkip } = parseOggOpusPackets(input);
+    const { packets, serial, preSkip, complete } = parseOggOpusPackets(input);
     const head = packets[0];
-    if (packets.length < 3 || head === undefined || !startsWithAscii(head, 0, 'OpusHead')) {
+    // HB-801 addendum 3: the second packet was written back as
+    // the tags page on assumption — a stream whose second
+    // packet is audio lost that packet and gained a relabelled
+    // one. Only a complete single-serial stream whose second
+    // packet really is OpusTags is regrouped; anything else
+    // keeps the untouched promise.
+    const tags = packets[1];
+    if (!complete ||
+        packets.length < 3 ||
+        head === undefined ||
+        !startsWithAscii(head, 0, 'OpusHead') ||
+        tags === undefined ||
+        !startsWithAscii(tags, 0, 'OpusTags')) {
         return input;
     }
     const audioPackets = packets.slice(2);
@@ -250,10 +523,20 @@ export const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
         // A code-3 packet holds frames of one configuration only; the
         // encoder may switch configuration between frames, so a group
         // closes at the first frame whose configuration differs.
+        // HB-801 addendum 2: an Opus packet carries at most
+        // 120 ms (5760 samples at 48 kHz) — the group also
+        // closes before a frame that would pass that bound
+        // (3x60 ms grouped into a 180 ms packet, 48x20 ms into
+        // a 960 ms one, both undecodable as one packet).
         const configStereo = frames[index].configStereo;
         const group = [];
-        while (index < frames.length && group.length < framesPerPacket && frames[index].configStereo === configStereo) {
+        let groupSamples = 0;
+        while (index < frames.length &&
+            group.length < framesPerPacket &&
+            frames[index].configStereo === configStereo &&
+            groupSamples + frames[index].samples <= 5760) {
             group.push(frames[index].data);
+            groupSamples += frames[index].samples;
             samplesDone += frames[index].samples;
             index += 1;
         }

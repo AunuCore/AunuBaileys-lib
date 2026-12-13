@@ -10,6 +10,8 @@ export interface ServiceFault {
 }
 export declare class ServiceHost {
     private readonly services;
+    private readonly registeredObjects;
+    private readonly registeredPairs;
     private started;
     private startRun;
     private disposeRun;

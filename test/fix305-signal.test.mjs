@@ -117,8 +117,9 @@ test('HB-625 add.4: InMemorySignalStore.saveSenderKeyState rejects a non-string 
 	await assert.rejects(() => store.saveSenderKeyState('', state), hasCode('signal/invalid-record'))
 	await assert.rejects(() => store.saveSenderKeyState(123, state), hasCode('signal/invalid-record'))
 	await assert.rejects(() => store.saveSenderKeyState(null, state), hasCode('signal/invalid-record'))
-	// Nothing was silently stored under a key no engine path can find.
-	assert.equal(await store.loadSenderKeyState(''), undefined)
+	// Nothing was silently stored under a key no engine path can find;
+	// the empty-key load refuses structured like the save.
+	await assert.rejects(() => store.loadSenderKeyState(''), hasCode('signal/invalid-record'))
 	assert.equal(await store.loadSenderKeyState('123'), undefined)
 	// Control: a real state key saves and loads back.
 	await store.saveSenderKeyState('g1', state)
@@ -334,11 +335,12 @@ test('HB-751: a group envelope at iteration MAX_KEY_ID is rejected at decode', a
 
 // ---------------------------------------------------------------- HB-784
 
-test('HB-784: resetPeer on a null-store provider rejects with a structured SignalError, never a raw TypeError', async () => {
-	const provider = new EngineSignalProvider(null)
-	await assert.rejects(
-		() => provider.resetPeer(A_ID),
-		(err) => !(err instanceof TypeError) && hasCode('signal/reset-unsupported')(err)
+test('HB-784: a null store refuses at construction with a structured SignalError, never a raw TypeError', async () => {
+	// HB-975 addendum 53: required store slots are validated
+	// at construction, so resetPeer never sees a null store.
+	assert.throws(
+		() => new EngineSignalProvider(null),
+		(err) => !(err instanceof TypeError) && hasCode('signal/invalid-argument')(err)
 	)
 	// Control: a provider over a real store resets (an unknown peer
 	// is a no-op removal) instead of rejecting.
@@ -348,16 +350,17 @@ test('HB-784: resetPeer on a null-store provider rejects with a structured Signa
 
 // ---------------------------------------------------------------- HB-702 add.3
 
-test('HB-702 add.3: the three group paths reject a null store with a structured SignalError, never a raw TypeError', async () => {
+test('HB-702 add.3: a null store refuses at construction with a structured SignalError, never a raw TypeError', async () => {
 	const sender = new EngineSignalProvider()
 	const dist = await sender.createGroupSession(GROUP)
 	const envelope = await sender.encryptForGroup(GROUP, enc.encode('group secret'))
 
-	const provider = new EngineSignalProvider(null)
-	const notRawStoreFailed = (err) => !(err instanceof TypeError) && hasCode('signal/store-failed')(err)
-	await assert.rejects(() => provider.processGroupDistribution(GROUP, A_ID, dist.distributionMessage), notRawStoreFailed)
-	await assert.rejects(() => provider.encryptForGroup(GROUP, enc.encode('group secret')), notRawStoreFailed)
-	await assert.rejects(() => provider.decryptFromGroup(GROUP, A_ID, envelope), notRawStoreFailed)
+	// HB-975 addendum 53: construction refuses the null store
+	// before any group path can run.
+	assert.throws(
+		() => new EngineSignalProvider(null),
+		(err) => !(err instanceof TypeError) && hasCode('signal/invalid-argument')(err)
+	)
 
 	// Control: the same calls over a working store succeed end to end.
 	const receiver = new EngineSignalProvider(new InMemorySignalStore())

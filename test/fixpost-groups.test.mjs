@@ -216,7 +216,7 @@ test('HB-607: parseGroupNode normalises a phone_number-only participant to a pho
 		['6283333333333@s.whatsapp.net', '445566@lid', '6281111111111@s.whatsapp.net'],
 		'a bare digit string is not a routable JID; the jid attribute still wins when present'
 	)
-	assert.equal(meta.participants[0].phoneNumber, '6283333333333', 'the raw phone_number stays recorded on the entry')
+	assert.equal(meta.participants[0].phoneNumber, '6283333333333@s.whatsapp.net', 'the bare phone_number is recorded as the canonical PN address')
 })
 
 // ---- newsletter ---------------------------------------------------------------
@@ -348,10 +348,13 @@ test('HB-588 control: chatModify with no recognised key still rejects', async ()
 		() => chats.chatModify('628222@s.whatsapp.net', {}),
 		(err) => err.code === 'service/invalid-request'
 	)
+	// HB-729 addendum 11: delete:false is a recognised
+	// modification that applies nothing (no patch call).
+	await chats.chatModify('628222@s.whatsapp.net', { delete: false })
 	await assert.rejects(
-		() => chats.chatModify('628222@s.whatsapp.net', { delete: false }),
+		() => chats.chatModify('628222@s.whatsapp.net', { bogus: true }),
 		(err) => err.code === 'service/invalid-request',
-		'a delete flag of false applies nothing, so the call still has no recognised modification'
+		'an unrecognised key still has no recognised modification'
 	)
 })
 

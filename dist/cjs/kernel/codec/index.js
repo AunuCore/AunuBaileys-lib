@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TOKEN_LOOKUP = exports.TAG = exports.SINGLE_TOKENS = exports.DOUBLE_TOKENS = exports.serverForDomainType = exports.parseJid = exports.JID_DOMAIN = exports.isJid = exports.formatJid = exports.encodeNode = exports.MAX_TOTAL_NODES = exports.MAX_NODE_DEPTH = exports.MAX_DECOMPRESSED_SIZE = exports.decodeNode = void 0;
+exports.TOKEN_LOOKUP = exports.TAG = exports.SINGLE_TOKENS = exports.DOUBLE_TOKENS = exports.serverForDomainType = exports.parseServerAddress = exports.parseJid = exports.JID_DOMAIN = exports.isJid = exports.formatJid = exports.encodeNode = exports.MAX_TOTAL_NODES = exports.MAX_NODE_DEPTH = exports.MAX_DECOMPRESSED_SIZE = exports.decodeNode = void 0;
 var decode_js_1 = require("./decode.js");
 Object.defineProperty(exports, "decodeNode", { enumerable: true, get: function () { return decode_js_1.decodeNode; } });
 Object.defineProperty(exports, "MAX_DECOMPRESSED_SIZE", { enumerable: true, get: function () { return decode_js_1.MAX_DECOMPRESSED_SIZE; } });
@@ -13,6 +13,7 @@ Object.defineProperty(exports, "formatJid", { enumerable: true, get: function ()
 Object.defineProperty(exports, "isJid", { enumerable: true, get: function () { return jid_js_1.isJid; } });
 Object.defineProperty(exports, "JID_DOMAIN", { enumerable: true, get: function () { return jid_js_1.JID_DOMAIN; } });
 Object.defineProperty(exports, "parseJid", { enumerable: true, get: function () { return jid_js_1.parseJid; } });
+Object.defineProperty(exports, "parseServerAddress", { enumerable: true, get: function () { return jid_js_1.parseServerAddress; } });
 Object.defineProperty(exports, "serverForDomainType", { enumerable: true, get: function () { return jid_js_1.serverForDomainType; } });
 var tokens_js_1 = require("./tokens.js");
 Object.defineProperty(exports, "DOUBLE_TOKENS", { enumerable: true, get: function () { return tokens_js_1.DOUBLE_TOKENS; } });

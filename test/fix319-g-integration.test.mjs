@@ -9,12 +9,13 @@
 // shadowed typed-array length claimed a size the view did not have.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { parseJid } from '../dist/esm/kernel/codec/jid.js'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/creds.js'
 import { applyMigration } from '../dist/esm/migration/convert.js'
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { buildSocialPreview } from '../dist/esm/services/link-preview.js'
 import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 import { buildPdoResendKeys } from '../dist/esm/services/pdo-resend.js'
@@ -56,7 +57,11 @@ const vp8lWebP = (width, height) => {
 	return out
 }
 
-const uploadOk = async () => ({ url: 'https://cdn.example.test/x', fileSha256: new Uint8Array(32).fill(1) })
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+// HB-1018 addendum 86: an upload descriptor the encoder
+// accepts carries a mediaKey (or the plaintext hash pair).
+const uploadOk = async (bytes) => ({ url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(7) })
 
 /** Array whose every element read is counted. */
 const getterArray = (length, valueAt) => {
@@ -191,7 +196,7 @@ test('HB-1018 add. 25: sticker descriptor url and target jid refuse controls', a
 	await assert.rejects(
 		() =>
 			buildSticker(
-				async () => ({ url: `https://cdn.example.test/${CTRL}x`, fileSha256: new Uint8Array(32).fill(1) }),
+				async () => ({ url: `https://mmg.whatsapp.net/${CTRL}x`, fileSha256: new Uint8Array(32).fill(1) }),
 				vp8lWebP(64, 64)
 			),
 		hasCode('service/invalid-request')
@@ -216,7 +221,7 @@ test('HB-982 add. 11: sticker EXIF emojis are capped before any element is read'
 	assert.throws(() => buildStickerExifPayload({ packId: 'p', emojis: huge.array }), hasCode('service/invalid-request'))
 	assert.equal(huge.reads(), 0)
 	assert.throws(
-		() => buildStickerExifPayload({ packId: 'p', emojis: Array.from({ length: 65 }, () => '😀') }),
+		() => buildStickerExifPayload({ packId: 'p', emojis: Array.from({ length: 65 }, (_, i) => String.fromCodePoint(0x1f600 + i)) }),
 		hasCode('service/invalid-request')
 	)
 	assert.ok(buildStickerExifPayload({ packId: 'p', emojis: Array.from({ length: 64 }, () => '😀') }).length > 0)
@@ -241,7 +246,7 @@ test('HB-982 add. 11: plain-sticker mentions are capped at 256 before copying', 
 	assert.equal(uploads, 0)
 
 	const built = await buildSticker(uploadOk, vp8lWebP(64, 64), {
-		mentions: Array.from({ length: 256 }, () => CHAT)
+		mentions: Array.from({ length: 256 }, (_, i) => `628${1000 + i}@s.whatsapp.net`)
 	})
 	assert.equal(built.sticker.mentions.length, 256)
 })
@@ -307,7 +312,7 @@ test('HB-982 add. 18: stub-parameter scan stops at its bound', () => {
 	const huge = getterArray(20000, (index) => (index === 0 ? 'view_once_unavailable' : 'junk'))
 	const verdict = inspectMediaDownload({ messageStubParameters: huge.array })
 	assert.equal(verdict.reason, 'view-once-unavailable')
-	assert.ok(huge.reads() <= 64, `read ${huge.reads()} stub parameters`)
+	assert.ok(huge.reads() <= 65, `read ${huge.reads()} stub parameters`) // HB-982 addendum 59: cap+1 stop probe
 
 	const late = Array.from({ length: 200 }, (_, index) => (index === 100 ? 'view_once_unavailable' : 'junk'))
 	assert.equal(inspectMediaDownload({ messageStubParameters: late }).reason, 'missing-media')
@@ -315,9 +320,9 @@ test('HB-982 add. 18: stub-parameter scan stops at its bound', () => {
 
 test('HB-982 add. 18: placeholder-resend batch is snapshotted under a bound', () => {
 	const downloader = new ViewOnceDownloader(async () => new Uint8Array([1]))
-	const huge = getterArray(20000, () => storedMessage())
+	const huge = getterArray(20000, (index) => storedMessage({ id: `M${index}` }))
 	assert.throws(() => downloader.onPlaceholderResend(huge.array), hasCode('runtime/view-once-invalid-input'))
-	assert.equal(huge.reads(), 0)
+	assert.ok(huge.reads() <= 3001, `placeholder reads ${huge.reads()}`) // HB-1004 addendum 76: bounded pull cap+1
 	assert.equal(downloader.onPlaceholderResend([storedMessage(), storedMessage({ id: 'M2' })]), 2)
 	assert.equal(downloader.onPlaceholderResend(storedMessage({ id: 'M3' })), 1)
 })
@@ -431,10 +436,30 @@ test('HB-982 add. 13: ownJids is capped before spread/scan', () => {
 
 // ---- HB-982 addendum 19 ---------------------------------------------------------
 
-const migrationResult = (patch = {}) => {
-	const pair = () => ({ publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) })
+const migrationPair = async () => {
+	const providerStore = new InMemorySignalStore()
+	const provider = new EngineSignalProvider(providerStore)
+	const identity = await provider.identityKeyPair()
+	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 1 })
+	const peer = new EngineSignalProvider(new InMemorySignalStore())
+	const peerBundle = await peer.ownPreKeyBundle({ oneTimeCount: 1 })
+	await provider.processPeerBundle('628222', {
+		registrationId: await peer.registrationId(),
+		identityKey: (await peer.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: peerBundle.signedPreKey.keyId, publicKey: peerBundle.signedPreKey.keyPair.publicKey, signature: peerBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: peerBundle.preKeys[0].keyId, publicKey: peerBundle.preKeys[0].keyPair.publicKey }
+	})
+	const sessionText = await providerStore.loadSession('628222.1')
 	return {
-		creds: { identityKey: pair(), noiseKey: pair(), registrationId: 1234 },
+		identity: { publicKey: identity.publicKey.slice(1), privateKey: identity.privateKey },
+		noise: { publicKey: bundle.preKeys[0].keyPair.publicKey.slice(1), privateKey: bundle.preKeys[0].keyPair.privateKey },
+		sessionText
+	}
+}
+const migrationPairs = await migrationPair()
+const migrationResult = (patch = {}) => {
+	return {
+		creds: { identityKey: migrationPairs.identity, noiseKey: migrationPairs.noise, registrationId: 1234 },
 		preKeys: [],
 		sessions: [],
 		peerIdentities: [],
@@ -466,7 +491,7 @@ test('HB-982 add. 19: applyMigration coarse-caps collections before reading elem
 
 	// Duplicates past the distinct cap but under the coarse cap
 	// still collapse and apply, exactly as before.
-	const duplicates = Array.from({ length: 3000 }, () => ({ address: '628222.5', serialized: 'session-data' }))
+	const duplicates = Array.from({ length: 3000 }, () => ({ address: '628222.5', serialized: migrationPairs.sessionText }))
 	const summary = await applyMigration(migrationResult({ sessions: duplicates }), migrationTargets())
 	assert.equal(summary.sessions, 1)
 

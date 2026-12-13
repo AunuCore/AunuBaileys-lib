@@ -13,18 +13,47 @@
 // dependency for them. The single-file backend is fully in-tree on
 // node:fs and writes atomically (temp file in the same directory,
 // then rename), as the CredsStore contract requires.
-import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmod, link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { ConfigError, KernelError } from '../kernel/errors.js';
-import { isFarFuturePairingWindowStart, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
-import { assertSenderKeyStateConsistent, intrinsicByteLength } from '../signal/signal-store.js';
+import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { adoptThenable, settleThenable } from '../kernel/thenable.js';
+import { isFarFuturePairingWindowStart, MAX_PAIRING_ATTEMPTS, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
+import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength } from '../signal/signal-store.js';
 // ---- errors, guards ---------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`auth-state/${code}`, message, context);
 };
+/**
+ * HB-676 addendum 91: one wrap for every host-backend call. A
+ * backend answering with a wrong-shaped value already took the
+ * structured corrupt-record verdict, but a backend method that
+ * threw synchronously or rejected with a plain Error escaped
+ * load/save raw — a host branching on structured codes received
+ * an unclassifiable Error indistinguishable from a programming
+ * bug. KernelErrors pass through untouched (the backend's own
+ * structured verdict); anything else becomes
+ * `auth-state/backend-failed` carrying a sanitized reason. The
+ * invoke thunk keeps a synchronous throw inside the wrap, and
+ * adoptThenable keeps the HB-676 addenda 58/65/72 thenable
+ * settlement.
+ */
+const callBackend = async (operation, invoke) => {
+    try {
+        return (await adoptThenable(invoke()));
+    }
+    catch (err) {
+        if (err instanceof KernelError) {
+            throw err;
+        }
+        return fail('backend-failed', `the auth-state backend ${operation} failed: ${safeErrorMessage(err)}`, { operation });
+    }
+};
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+/** HB-974 addenda 7 + 19: epoch-millisecond ceiling (year 2100), mirroring the creds boundary. */
+const MAX_EPOCH_MS = 4_102_444_800_000;
 // HB-1004 addendum 69: Buffer.from(bytes) copies the CLAIMED
 // length of a shadowed view, persisting bytes from outside it;
 // new Uint8Array(bytes) copies the intrinsic view.
@@ -33,7 +62,16 @@ const decodeB64 = (value, what) => {
     if (typeof value !== 'string' || !BASE64_SHAPE.test(value) || value.length % 4 !== 0) {
         fail('corrupt-record', `${what} is not valid base64 in the stored record`, { what });
     }
-    return Buffer.from(value, 'base64');
+    const bytes = Buffer.from(value, 'base64');
+    // HB-636 addendum 22: a stored record this store wrote
+    // carries the canonical encoding — a padding-bits
+    // variant decodes to the same bytes but is not a record
+    // the writer could have produced, and two spellings of
+    // one key must not both load as fact.
+    if (bytes.toString('base64') !== value) {
+        fail('corrupt-record', `${what} is not canonical base64 in the stored record`, { what });
+    }
+    return bytes;
 };
 // HB-1015 addendum 4: the load-side decode mirrors the save-side
 // semantic caps. A stored record this store could never have
@@ -42,10 +80,19 @@ const decodeB64 = (value, what) => {
 // and only fail — or silently reopen a replay hole — downstream.
 const decodeB64Exact = (value, what, exactLength, publicKey = false) => {
     const bytes = decodeB64(value, what);
-    if (bytes.length !== exactLength || (publicKey && bytes[0] !== 0x05)) {
-        fail('corrupt-record', `${what} must be exactly ${exactLength} bytes${publicKey ? ' with the 0x05 public-key prefix' : ''} in the stored record`, { what });
+    if (bytes.length !== exactLength || (publicKey && bytes[0] !== 0x05) || (publicKey && isZeroPoint(bytes))) {
+        fail('corrupt-record', `${what} must be exactly ${exactLength} bytes${publicKey ? ' with the 0x05 public-key prefix and a non-zero curve point' : ''} in the stored record`, { what });
     }
     return bytes;
+};
+/** HB-974 addendum 16: the all-zero curve point (0x05 + 32 zero bytes) is not a public key. */
+const isZeroPoint = (bytes) => {
+    for (let index = 1; index < bytes.length; index += 1) {
+        if (bytes[index] !== 0) {
+            return false;
+        }
+    }
+    return bytes.length > 1;
 };
 const reqStoredId = (value, what, min, max) => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
@@ -65,9 +112,24 @@ const reqStoredString = (value, what) => {
 // record's diagnosis stays with the provider.
 const reqId = (value, what, min = 0, max = Number.MAX_SAFE_INTEGER) => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-        fail('invalid-id', `${what} must be an integer in [${min}, ${max}], got ${String(value)}`, { what });
+        fail('invalid-id', `${what} must be an integer in [${min}, ${max}], got ${safeStringify(value)}`, { what });
     }
     return value;
+};
+/**
+ * HB-1015 addendum 5: a pre-key id recovered from a store key
+ * suffix is an id only when the suffix round-trips canonically
+ * inside the minted range [1, 0x7fffffff]. A foreign suffix of 0,
+ * 2147483648, or 007 used to enumerate as an id the save side
+ * refuses — the oversized signed id won "newest" and wedged
+ * every bundle, and 007 duplicated id 7 in the count.
+ */
+const canonicalPreKeyIdSuffix = (suffix) => {
+    if (!/^\d+$/.test(suffix)) {
+        return undefined;
+    }
+    const id = Number(suffix);
+    return Number.isSafeInteger(id) && id >= 1 && id <= 0x7fffffff && String(id) === suffix ? id : undefined;
 };
 const parseJsonRecord = (text, what) => {
     let parsed;
@@ -87,21 +149,75 @@ const parseJsonRecord = (text, what) => {
 const MAX_VALUE_LENGTH = 8 * 1024 * 1024;
 /** Largest store key (characters); keys embed addresses and state keys, which are short by construction. */
 const MAX_KEY_LENGTH = 1024;
+/**
+ * Largest backend key enumeration one list/clear sweep will walk
+ * (HB-982 addendum 26): every signal collection this adapter keeps
+ * is capped in the low thousands, so a backend answering past this
+ * bound is corrupt or foreign — refuse instead of reading its whole
+ * answer element by element. Mirrors the file backend's entry cap.
+ */
+const MAX_BACKEND_KEY_ENUMERATION = 50_000;
+/**
+ * HB-982 addendum 91: hard bound on rows one SQL list walk will
+ * step over, foreign rows included. The enumeration cap above
+ * counts only rows carrying the requested prefix (foreign rows
+ * in a shared table must not wedge the list), so the walk
+ * itself needs its own termination bound against a client
+ * answering an endless row stream — the prefix filter runs in
+ * the query, so a conforming database never returns foreign
+ * rows for this bound to count.
+ */
+const MAX_SQL_LIST_WALK = MAX_BACKEND_KEY_ENUMERATION * 20;
+/**
+ * HB-982 addendum 94: the Mongo list walk splits the same way
+ * (see MAX_SQL_LIST_WALK) — this bound counts every document
+ * stepped over, foreign documents included, while the
+ * enumeration cap counts only documents carrying the requested
+ * prefix. The prefix filter rides in the query, so a conforming
+ * driver never returns foreign documents for this bound to
+ * count; a legacy adapter ignoring the filter is stepped over,
+ * not wedged on.
+ */
+const MAX_MONGO_LIST_WALK = MAX_BACKEND_KEY_ENUMERATION * 20;
 // HB-625 addendum 13 / HB-1018 addendum 26: whitespace or a C0/DEL
 // control ANYWHERE in a key (padded, internal, embedded) persists a
 // ghost slot no real peer lookup can ever name. The write-side key
 // guard and the backend-return cap check share this alphabet, so a
 // control-bearing key can neither be written nor surface verbatim
 // from a backend list as a peer address.
-const KEY_FORBIDDEN_CHARS = /[\s\u0000-\u001f\u007f]/;
+const KEY_FORBIDDEN_CHARS = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const checkKey = (key) => {
     if (typeof key !== 'string' || key.length === 0 || key.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(key)) {
         fail('invalid-key', 'a store key must be a non-empty string without whitespace or control characters, within the length cap', { length: typeof key === 'string' ? key.length : -1 });
     }
 };
+/**
+ * HB-1015 addendum 9: `list(prefix)` takes the same key-domain
+ * guard as get/set/delete — a non-string prefix was coerced by
+ * startsWith/template interpolation (list(undefined) matched
+ * 'undefinedX') or threw a raw TypeError (Symbol, the redis
+ * replace). An empty prefix stays valid: it lists everything.
+ */
+const checkListPrefix = (prefix) => {
+    if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH) {
+        fail('invalid-key', 'a store list prefix must be a string within the length cap', { length: typeof prefix === 'string' ? prefix.length : -1 });
+    }
+};
+/**
+ * HB-625 addendum 16: remove/load identifiers carry the save-side
+ * guard. Template-coercing a non-string identifier deleted (or
+ * read) the real record named by its string form — removeSession(42)
+ * removed session '42', removePeerIdentity(true) removed pin
+ * 'true', and a Symbol threw a raw TypeError with no code.
+ */
 const checkValue = (value) => {
-    if (typeof value !== 'string' || value.length > MAX_VALUE_LENGTH) {
-        fail('invalid-value', 'a store value must be a string within the length cap', { length: typeof value === 'string' ? value.length : -1 });
+    // HB-1018 addendum 57: a value carrying a lone surrogate is
+    // not text any backend can store faithfully — UTF-8 backends
+    // mangle it to U+FFFD on write, so the record read back is
+    // not the record saved. Refuse it at the write boundary,
+    // like the key guard refuses it in keys.
+    if (typeof value !== 'string' || value.length > MAX_VALUE_LENGTH || hasLoneSurrogate(value)) {
+        fail('invalid-value', 'a store value must be a well-formed string within the length cap', { length: typeof value === 'string' ? value.length : -1 });
     }
 };
 // HB-1015: a backend's RETURN values are untrusted input exactly
@@ -129,6 +245,12 @@ const checkBackendValue = (value, what) => {
             length: value.length
         });
     }
+    // HB-1018 addendum 57: the write-side well-formedness bound
+    // binds the return side too — a stored value carrying a lone
+    // surrogate could never have been written through checkValue.
+    if (hasLoneSurrogate(value)) {
+        fail('corrupt-record', `${what} is not well-formed text`, { what });
+    }
     return value;
 };
 /**
@@ -145,7 +267,45 @@ const snapshotBackendKeys = (value, what) => {
     }
     const keys = [];
     const seen = new Set();
-    for (const entry of value) {
+    let enumerated = 0;
+    // HB-1004 addendum 146: a throwing element/iterator getter
+    // in the backend's answer takes the corrupt-record verdict.
+    // HB-1004 addendum 153: the iterator ACQUISITION takes the
+    // same verdict — only next() was guarded, so a throwing
+    // Symbol.iterator getter (or a step that is not an object)
+    // escaped raw past the verdict the comment promised.
+    let iterator;
+    try {
+        iterator = value[Symbol.iterator]();
+    }
+    catch {
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    for (;;) {
+        let step = { done: true, value: undefined };
+        let entry;
+        try {
+            step = iterator.next();
+            if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+            }
+            if (step.done === true) {
+                break;
+            }
+            entry = step.value;
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+        }
+        // HB-982 addendum 26: bound the walk itself — dedup kept the
+        // result at one key while 20.000 duplicates were all read.
+        enumerated += 1;
+        if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+            fail('corrupt-record', `${what} enumerates more than ${MAX_BACKEND_KEY_ENUMERATION} keys`, { what });
+        }
         if (typeof entry !== 'string') {
             fail('corrupt-record', `${what} must be an array of key strings`, { what });
         }
@@ -196,50 +356,96 @@ export class MemoryAuthKeyValueStore {
         this.entries.delete(key);
     }
     async list(prefix) {
+        checkListPrefix(prefix);
         return [...this.entries.keys()].filter((key) => key.startsWith(prefix));
     }
 }
 // ---- credential / record codecs ----------------------------------------------
+// HB-1004 addendum 153: read one host credentials field,
+// converting a throwing getter into this surface's
+// invalid-credentials verdict (the creds hostRead discipline).
+const credHostRead = (read) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        return fail('invalid-credentials', 'credentials could not be read (an accessor threw)');
+    }
+};
 const credentialsToRawView = (creds) => {
     // HB-1004 add. 22/39: read each pair and field exactly once.
     // Guarding one read of identityKey/noiseKey/
     // pairingEphemeralKeyPair and dereferencing a later read let a
     // getter returning a pair then null throw a raw TypeError past
     // this structured guard.
-    const identityKey = creds && typeof creds === 'object' ? creds.identityKey : undefined;
-    const noiseKey = creds && typeof creds === 'object' ? creds.noiseKey : undefined;
-    if (!identityKey || typeof identityKey !== 'object' || !noiseKey || typeof noiseKey !== 'object') {
+    // HB-1004 addendum 153: the reads themselves are guarded —
+    // a throwing identityKey/ephemeral getter escaped raw.
+    const identityKey = credHostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.identityKey : undefined));
+    const noiseKey = credHostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.noiseKey : undefined));
+    if (!identityKey ||
+        typeof identityKey !== 'object' ||
+        Array.isArray(identityKey) ||
+        !noiseKey ||
+        typeof noiseKey !== 'object' ||
+        Array.isArray(noiseKey)) {
         fail('invalid-credentials', 'cannot save credentials without identityKey and noiseKey pairs');
     }
     const identity = identityKey;
     const noise = noiseKey;
-    const registrationId = creds.registrationId;
-    const me = creds.me;
-    const advSecretKey = creds.advSecretKey;
-    const accountDetails = creds.accountDetails;
-    const pairingCode = creds.pairingCode;
-    const pairingEphemeralKeyPair = creds.pairingEphemeralKeyPair;
-    const pairingCodeRef = creds.pairingCodeRef;
-    const pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt;
-    const ephemeralPublic = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined;
-    const ephemeralPrivate = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined;
+    const identityPublic = credHostRead(() => identity.publicKey);
+    const identityPrivate = credHostRead(() => identity.privateKey);
+    const noisePublic = credHostRead(() => noise.publicKey);
+    const noisePrivate = credHostRead(() => noise.privateKey);
+    const registrationId = credHostRead(() => creds.registrationId);
+    const me = credHostRead(() => creds.me);
+    const advSecretKey = credHostRead(() => creds.advSecretKey);
+    const accountDetails = credHostRead(() => creds.accountDetails);
+    const pairingCode = credHostRead(() => creds.pairingCode);
+    const pairingEphemeralKeyPair = credHostRead(() => creds.pairingEphemeralKeyPair);
+    const pairingCodeRef = credHostRead(() => creds.pairingCodeRef);
+    const pairingCodeGeneratedAt = credHostRead(() => creds.pairingCodeGeneratedAt);
+    // HB-1035 addendum 7: the session-sync marks travel with the
+    // creds — dropping them here defeated the add. 6 dirty-clean
+    // and props-hash echo on every restart for adapter-backed
+    // stores (the dirty mark looked perpetually first-seen).
+    const lastAccountSyncTimestamp = credHostRead(() => creds.lastAccountSyncTimestamp);
+    const lastPropHash = credHostRead(() => creds.lastPropHash);
+    // HB-975 addendum 52: a present non-record ephemeral
+    // (a property-carrying array above all) is refused
+    // before its fields are read — rebuilding a plain
+    // object from an array's fields laundered the shape
+    // snapshotCredentials rejects into a persisted pair,
+    // the same divergence MemoryCredsStore.save carried.
+    if (pairingEphemeralKeyPair !== undefined && !isRecord(pairingEphemeralKeyPair)) {
+        fail('invalid-credentials', 'credentials.pairingEphemeralKeyPair must be a key pair of 32-byte arrays');
+    }
+    const ephemeralPublic = credHostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined));
+    const ephemeralPrivate = credHostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined));
+    // HB-975 addendum 15: presence is `!== undefined`, never
+    // truthiness — falsy-but-present optional fields reach the
+    // normalization boundary and fail there instead of vanishing.
     return {
-        identityKey: { public: identity.publicKey, private: identity.privateKey },
-        noiseKey: { public: noise.publicKey, private: noise.privateKey },
+        identityKey: { public: identityPublic, private: identityPrivate },
+        noiseKey: { public: noisePublic, private: noisePrivate },
         registrationId,
-        ...(me ? { me } : {}),
-        ...(advSecretKey ? { advSecretKey } : {}),
-        ...(accountDetails ? { accountDetails } : {}),
+        ...(me !== undefined ? { me } : {}),
+        ...(advSecretKey !== undefined ? { advSecretKey } : {}),
+        ...(accountDetails !== undefined ? { accountDetails } : {}),
         // The provisional pairing markers travel with the creds (SCAN-S1):
         // dropping them here silently promoted a never-registered
         // placeholder `me` to a registration on the next load, defeating
         // the HB-611 load-side defence for every adapter-backed store.
         ...(pairingCode !== undefined ? { pairingCode } : {}),
-        ...(pairingEphemeralKeyPair
+        ...(pairingEphemeralKeyPair !== undefined
             ? { pairingEphemeralKeyPair: { public: ephemeralPublic, private: ephemeralPrivate } }
             : {}),
         ...(pairingCodeRef !== undefined ? { pairingCodeRef } : {}),
-        ...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {})
+        ...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
+        ...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
+        ...(lastPropHash !== undefined ? { lastPropHash } : {})
     };
 };
 const encodeCredentials = (creds) => {
@@ -274,6 +480,15 @@ const encodeCredentials = (creds) => {
     }
     if (normalized.pairingCodeGeneratedAt !== undefined) {
         record['pairingCodeGeneratedAt'] = normalized.pairingCodeGeneratedAt;
+    }
+    // HB-1035 addendum 7: write the session-sync marks — the
+    // record builder is the third drop site beside the raw view
+    // and the decode.
+    if (normalized.lastAccountSyncTimestamp !== undefined) {
+        record['lastAccountSyncTimestamp'] = normalized.lastAccountSyncTimestamp;
+    }
+    if (normalized.lastPropHash !== undefined) {
+        record['lastPropHash'] = normalized.lastPropHash;
     }
     return JSON.stringify(record);
 };
@@ -316,26 +531,56 @@ const decodeCredentials = (text) => {
     if (record['pairingCodeGeneratedAt'] !== undefined) {
         raw.pairingCodeGeneratedAt = record['pairingCodeGeneratedAt'];
     }
+    // HB-1035 addendum 7: read the session-sync marks back —
+    // normalizeCredentials validates them at the boundary.
+    if (record['lastAccountSyncTimestamp'] !== undefined) {
+        raw.lastAccountSyncTimestamp = record['lastAccountSyncTimestamp'];
+    }
+    if (record['lastPropHash'] !== undefined) {
+        raw.lastPropHash = record['lastPropHash'];
+    }
     // Decode goes through the same normalization boundary as load: bad
     // lengths or a bad registrationId surface as structured errors.
     return normalizeCredentials(raw);
 };
 const encodePair = (pair) => {
+    if (!pair || typeof pair !== 'object' || Array.isArray(pair)) {
+        fail('invalid-record', 'an identity key pair needs byte-array public and private keys');
+    }
     // HB-1004 add. 39: read each key once, so the stored pair is
     // the pair the caller handed in, not a getter's second answer.
-    const publicKey = pair.publicKey;
-    const privateKey = pair.privateKey;
+    // HB-1004 addendum 153: the reads are guarded — a throwing
+    // publicKey getter escaped raw instead of invalid-record.
+    let publicKey;
+    let privateKey;
+    try {
+        publicKey = pair.publicKey;
+        privateKey = pair.privateKey;
+    }
+    catch {
+        fail('invalid-record', 'an identity key pair could not be read (an accessor threw)');
+    }
+    const validPublicKey = reqKeyBytes(publicKey, 'identity public key', 33, true);
+    const validPrivateKey = reqKeyBytes(privateKey, 'identity private key', 32);
+    // HB-625 addendum 15: refuse a mismatched pair before it can
+    // overwrite a healthy identity slot (mirrors the memory store).
+    assertKeyPairConsistent(validPublicKey, validPrivateKey, (reason) => fail('invalid-record', `an identity key pair is inconsistent: ${reason}`), 'identity');
     return JSON.stringify({
-        public: encodeB64(reqKeyBytes(publicKey, 'identity public key', 33, true)),
-        private: encodeB64(reqKeyBytes(privateKey, 'identity private key', 32))
+        public: encodeB64(validPublicKey),
+        private: encodeB64(validPrivateKey)
     });
 };
 const decodePair = (text, what) => {
     const record = parseJsonRecord(text, what);
-    return {
-        publicKey: decodeB64Exact(record['public'], `${what}.public`, 33, true),
-        privateKey: decodeB64Exact(record['private'], `${what}.private`, 32)
-    };
+    const publicKey = decodeB64Exact(record['public'], `${what}.public`, 33, true);
+    const privateKey = decodeB64Exact(record['private'], `${what}.private`, 32);
+    // HB-1015 addendum 20: decode mirrors the save-side
+    // consistency assert — a stored pair whose private key is
+    // not the pair of its public key could never have been
+    // written by this store, and loading it verbatim only
+    // deferred the diagnosis to a misleading provider failure.
+    assertKeyPairConsistent(publicKey, privateKey, (reason) => fail('corrupt-record', `a stored ${what} key pair is inconsistent: ${reason}`), what);
+    return { publicKey, privateKey };
 };
 /**
  * Save-boundary shape guard (HB-625), the same rule `saveIdentity`
@@ -359,7 +604,13 @@ const reqKeyBytes = (value, what, exactLength, publicKey = false, maxLength) => 
     // HB-1004 addendum 69: measure the view intrinsically — a
     // shadowed length claimed 33/32 for a 1-byte array and the
     // out-of-view bytes were persisted as key material.
-    const byteLength = intrinsicByteLength(value);
+    let byteLength = -1;
+    try {
+        byteLength = intrinsicByteLength(value);
+    }
+    catch {
+        fail('invalid-record', `${what} must be a measurable byte array`, { what });
+    }
     if (byteLength === 0) {
         fail('invalid-record', `${what} must not be empty`, { what });
     }
@@ -377,6 +628,11 @@ const reqKeyBytes = (value, what, exactLength, publicKey = false, maxLength) => 
     if (publicKey && value[0] !== 0x05) {
         fail('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what });
     }
+    // HB-974 addendum 16: the all-zero point is refused by
+    // the provider on every load too — refuse it at save.
+    if (publicKey && isZeroPoint(value)) {
+        fail('invalid-record', `${what} must not be the all-zero curve point`, { what });
+    }
     // HB-625 addendum 14: the one variable-length byte field (the
     // distribution snapshot) carries the in-memory store's 4096
     // ceiling here too — the adapter persisted a 100.000-byte
@@ -391,19 +647,42 @@ const encodePreKey = (record, signed) => {
     // Guarding one read of record.keyPair and dereferencing a later
     // read let a getter returning a pair then null throw a raw
     // TypeError past the invalid-record guard.
-    const keyPair = isRecord(record) ? record['keyPair'] : undefined;
+    // HB-1004 addendum 153: every record read is guarded — a
+    // throwing keyPair/publicKey/signature getter escaped raw
+    // instead of the invalid-record verdict.
+    let keyPair;
+    try {
+        keyPair = isRecord(record) ? record['keyPair'] : undefined;
+    }
+    catch {
+        fail('invalid-record', 'a pre-key record could not be read (an accessor threw)');
+    }
     if (!isRecord(keyPair)) {
         fail('invalid-record', 'a pre-key record needs a keyPair object');
     }
     const pair = keyPair;
-    const keyId = record.keyId;
-    const publicKey = pair.publicKey;
-    const privateKey = pair.privateKey;
-    const signature = signed ? record.signature : undefined;
+    let keyId;
+    let publicKey;
+    let privateKey;
+    let signature;
+    try {
+        keyId = record.keyId;
+        publicKey = pair.publicKey;
+        privateKey = pair.privateKey;
+        signature = signed ? record.signature : undefined;
+    }
+    catch {
+        fail('invalid-record', 'a pre-key record could not be read (an accessor threw)');
+    }
+    const validPublicKey = reqKeyBytes(publicKey, 'pre-key public key', 33, true);
+    const validPrivateKey = reqKeyBytes(privateKey, 'pre-key private key', 32);
+    // HB-625 addendum 15: shape is not consistency — a mismatched
+    // pair would poison the slot for every provider load.
+    assertKeyPairConsistent(validPublicKey, validPrivateKey, (reason) => fail('invalid-record', `a pre-key record is inconsistent: ${reason}`), 'pre-key');
     const out = {
         keyId: reqId(keyId, 'pre-key id', 1, 0x7fffffff),
-        public: encodeB64(reqKeyBytes(publicKey, 'pre-key public key', 33, true)),
-        private: encodeB64(reqKeyBytes(privateKey, 'pre-key private key', 32))
+        public: encodeB64(validPublicKey),
+        private: encodeB64(validPrivateKey)
     };
     if (signed) {
         out['signature'] = encodeB64(reqKeyBytes(signature, 'signed pre-key signature', 64));
@@ -413,7 +692,9 @@ const encodePreKey = (record, signed) => {
 const decodePreKey = (text, expectedId, signed) => {
     const record = parseJsonRecord(text, signed ? 'signed pre-key' : 'pre-key');
     const keyId = record['keyId'];
-    if (typeof keyId !== 'number' || keyId !== expectedId) {
+    // HB-1015 addendum 16: equality with the store key is
+    // not enough — the id itself must sit in the save domain.
+    if (typeof keyId !== 'number' || !Number.isSafeInteger(keyId) || keyId < 1 || keyId > 0x7fffffff || keyId !== expectedId) {
         fail('corrupt-record', 'a stored pre-key record carries a keyId that does not match its store key', { expected: expectedId });
     }
     const base = {
@@ -423,13 +704,19 @@ const decodePreKey = (text, expectedId, signed) => {
             privateKey: decodeB64Exact(record['private'], 'pre-key.private', 32)
         }
     };
+    // HB-1015 addendum 20: the same save-side pair-consistency
+    // mirror as decodePair — a mismatched stored pre-key pair
+    // is corrupt at load, not a record the provider must trip
+    // over later.
+    assertKeyPairConsistent(base.keyPair.publicKey, base.keyPair.privateKey, (reason) => fail('corrupt-record', `a stored pre-key record is inconsistent: ${reason}`), 'pre-key');
     if (!signed) {
         return base;
     }
     return { ...base, signature: decodeB64Exact(record['signature'], 'signed-pre-key.signature', 64) };
 };
 const encodeSenderKeyState = (state) => {
-    if (!state || typeof state !== 'object') {
+    // HB-975 addendum 32: an array is not a sender-key state record.
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
         fail('invalid-record', 'a sender-key state must be an object');
     }
     // HB-1004 add. 27/39: snapshot every field exactly once, then
@@ -437,21 +724,61 @@ const encodeSenderKeyState = (state) => {
     // skippedMessageKeys/signingPrivateKey and using a later read
     // let a changing getter throw a raw TypeError or store bytes
     // that were never the ones checked.
-    const skippedMessageKeys = state.skippedMessageKeys;
-    const keyId = state.keyId;
-    const iteration = state.iteration;
-    const chainKey = state.chainKey;
-    const signingPublicKey = state.signingPublicKey;
-    const signingPrivateKey = state.signingPrivateKey;
-    const distributionMessage = state.distributionMessage;
+    // HB-1004 addendum 131: the snapshot reads are guarded — a
+    // throwing state getter escaped raw instead of the
+    // invalid-record verdict.
+    let skippedMessageKeys;
+    let keyId;
+    let iteration;
+    let chainKey;
+    let signingPublicKey;
+    let signingPrivateKey;
+    let distributionMessage;
+    try {
+        skippedMessageKeys = state.skippedMessageKeys;
+        keyId = state.keyId;
+        iteration = state.iteration;
+        chainKey = state.chainKey;
+        signingPublicKey = state.signingPublicKey;
+        signingPrivateKey = state.signingPrivateKey;
+        distributionMessage = state.distributionMessage;
+    }
+    catch {
+        fail('invalid-record', 'a sender-key state could not be read');
+    }
     if (!Array.isArray(skippedMessageKeys)) {
         fail('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
     }
     // HB-625 addendum 8: the skipped-key cap the in-memory store
     // enforces (200) applies here too — the adapter persisted
     // unbounded skipped arrays.
-    if (skippedMessageKeys.length > 200) {
+    let skippedLength = 0;
+    try {
+        skippedLength = skippedMessageKeys.length;
+    }
+    catch {
+        fail('invalid-record', 'a sender-key state skippedMessageKeys could not be read');
+    }
+    if (skippedLength > 200) {
         fail('invalid-record', 'a sender-key state holds at most 200 skipped message keys');
+    }
+    // HB-1004 addendum 76: the length claim above is not the bound —
+    // a Proxy answering length 1 with a 5.000-entry iterator passed
+    // it and persisted a record no load accepts. Materialise at
+    // most cap+1 entries and refuse past the cap.
+    const skippedSnapshot = [];
+    try {
+        for (const entry of skippedMessageKeys) {
+            skippedSnapshot.push(entry);
+            if (skippedSnapshot.length > 200) {
+                fail('invalid-record', 'a sender-key state holds at most 200 skipped message keys');
+            }
+        }
+    }
+    catch (err) {
+        if (err instanceof KernelError)
+            throw err;
+        fail('invalid-record', 'a sender-key state skippedMessageKeys could not be read');
     }
     const validKeyId = reqId(keyId, 'sender-key id', 0, 0xffffffff);
     const validIteration = reqId(iteration, 'sender-key iteration', 0, 0x7fffffff);
@@ -472,13 +799,22 @@ const encodeSenderKeyState = (state) => {
             // (a replay hole, HB-936 addendum 1) are refused at
             // save, mirroring the in-memory store.
             const seen = new Set();
-            return [...skippedMessageKeys].map((entry) => {
+            return skippedSnapshot.map((entry) => {
                 if (!isRecord(entry)) {
                     fail('invalid-record', 'a skipped message key entry must be an object');
                 }
                 const rec = entry;
-                const entryIteration = rec.iteration;
-                const entryMessageKey = rec.messageKey;
+                // HB-1004 addendum 131: a throwing entry getter is
+                // the invalid-record verdict, never raw.
+                let entryIteration;
+                let entryMessageKey;
+                try {
+                    entryIteration = rec.iteration;
+                    entryMessageKey = rec.messageKey;
+                }
+                catch {
+                    fail('invalid-record', 'a skipped message key entry could not be read');
+                }
                 const validIteration = reqId(entryIteration, 'skipped message-key iteration', 0, 0x7fffffff);
                 if (seen.has(validIteration)) {
                     fail('invalid-record', 'skippedMessageKeys holds two entries for one iteration');
@@ -551,13 +887,32 @@ const decodeSenderKeyState = (text) => {
         }
         state.distributionMessage = distribution;
     }
+    // HB-1015 addendum 6: shape is not consistency — the save
+    // path refuses a state whose skipped iteration is not
+    // behind the chain iteration (or whose signing pair
+    // mismatches, or whose distribution snapshot disagrees);
+    // the decode used to hand the same state back verbatim.
+    assertSenderKeyStateConsistent(state, (reason) => fail('corrupt-record', `a stored sender-key state is inconsistent: ${reason}`));
     return state;
 };
 const NAMESPACE_SHAPE = /^[A-Za-z0-9._-]{1,64}$/;
 const resolveNamespace = (options) => {
-    const namespace = options.namespace ?? 'default';
+    // HB-975 addendum 27: only an absent namespace defaults — an
+    // explicit null used to collapse into 'default', silently
+    // merging two accounts' isolation scopes.
+    // HB-1004 addendum 125: read once under a guard — a throwing
+    // namespace getter escaped raw (and the ternary read it
+    // twice). Unreadable is the invalid-namespace verdict.
+    let namespaceRaw;
+    try {
+        namespaceRaw = options.namespace;
+    }
+    catch {
+        throw new ConfigError('invalid-namespace', 'auth-state namespace could not be read');
+    }
+    const namespace = namespaceRaw === undefined ? 'default' : namespaceRaw;
     if (typeof namespace !== 'string' || !NAMESPACE_SHAPE.test(namespace)) {
-        throw new ConfigError('invalid-namespace', 'auth-state namespace must be 1-64 characters of [A-Za-z0-9._-]', { namespace: String(namespace) });
+        throw new ConfigError('invalid-namespace', 'auth-state namespace must be 1-64 characters of [A-Za-z0-9._-]', { namespace: safeStringify(namespace) });
     }
     return namespace;
 };
@@ -567,20 +922,67 @@ const checkStoreShape = (store) => {
     // and re-reading the method on every operation let a getter
     // returning a function then a string throw a raw TypeError
     // past this constructor guard.
-    const get = store && typeof store === 'object' ? store.get : undefined;
-    const set = store && typeof store === 'object' ? store.set : undefined;
-    const del = store && typeof store === 'object' ? store.delete : undefined;
-    const list = store && typeof store === 'object' ? store.list : undefined;
-    const dispose = store && typeof store === 'object' ? store.dispose : undefined;
+    // HB-1004 addendum 125: the method reads are guarded — a
+    // throwing `get` getter escaped raw past this guard.
+    let get;
+    let set;
+    let del;
+    let list;
+    let dispose;
+    try {
+        const usable = store && typeof store === 'object' && !Array.isArray(store);
+        get = usable ? store.get : undefined;
+        set = usable ? store.set : undefined;
+        del = usable ? store.delete : undefined;
+        list = usable ? store.list : undefined;
+        dispose = usable ? store.dispose : undefined;
+    }
+    catch {
+        throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore store methods could not be read');
+    }
     if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof list !== 'function') {
         throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods');
     }
+    // HB-975 addendum 27: a present-but-non-function dispose was
+    // silently treated as absent, so the backend's resources were
+    // never closed while the host believed teardown ran. Only an
+    // absent dispose is optional.
+    if (dispose !== undefined && typeof dispose !== 'function') {
+        throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs dispose to be a function when present', {
+            received: typeof dispose
+        });
+    }
+    // HB-676 addenda 58/65/72: adopt every backend result at
+    // this one boundary — native await assimilation discards
+    // whatever a foreign then() returns, so a backend answering
+    // with a thenable whose then() hands back a rejected
+    // promise orphaned that rejection on every adapter get/set/
+    // delete/list, the clearAll sweep and the enforceCap
+    // deletions alike. A dispose answering asynchronously is
+    // settled the same way instead of orphaning.
+    // HB-676 addendum 91: adoption alone passed a backend's own
+    // synchronous throw and plain-Error rejection through raw;
+    // callBackend wraps both into auth-state/backend-failed at
+    // this same boundary, so no adapter load/save can leak an
+    // unstructured backend failure.
     return {
-        get: get.bind(store),
-        set: set.bind(store),
-        delete: del.bind(store),
-        list: list.bind(store),
-        dispose: typeof dispose === 'function' ? dispose.bind(store) : undefined
+        get: (key) => callBackend('get', () => get.call(store, key)),
+        set: (key, value) => callBackend('set', () => set.call(store, key, value)),
+        delete: (key) => callBackend('delete', () => del.call(store, key)),
+        list: (prefix) => callBackend('list', () => list.call(store, prefix)),
+        dispose: typeof dispose === 'function'
+            ? () => {
+                try {
+                    settleThenable(dispose.call(store));
+                }
+                catch (err) {
+                    if (err instanceof KernelError) {
+                        throw err;
+                    }
+                    fail('backend-failed', `the auth-state backend dispose failed: ${safeErrorMessage(err)}`, { operation: 'dispose' });
+                }
+            }
+            : undefined
     };
 };
 /**
@@ -597,7 +999,8 @@ const checkStoreShape = (store) => {
  * same structured shape the sibling factories use for bad input.
  */
 const checkOptionsShape = (options) => {
-    if (!options || typeof options !== 'object') {
+    // HB-975 addendum 21: an array is not an options record.
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
         throw new ConfigError('invalid-options', 'auth-state options must be an object when supplied', {
             received: options === null ? 'null' : typeof options
         });
@@ -612,7 +1015,7 @@ const sharedChainsFor = (store, namespace) => {
     }
     let shared = byNamespace.get(namespace);
     if (shared === undefined) {
-        shared = { tails: new Map(), epoch: 0 };
+        shared = { tails: new Map(), epoch: 0, clearDepth: 0 };
         byNamespace.set(namespace, shared);
     }
     return shared;
@@ -624,7 +1027,15 @@ const buildAuthState = (store, options, ownsStore) => {
     // storing a later read let a getter swap the hook for a
     // non-function whose throw was swallowed at notify time, so
     // evictions were counted but never delivered.
-    const onEvict = options.onEvict;
+    // HB-1004 addendum 125: a throwing onEvict getter is the
+    // invalid-eviction-hook verdict, never a raw escape.
+    let onEvict;
+    try {
+        onEvict = options.onEvict;
+    }
+    catch {
+        throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read');
+    }
     if (onEvict !== undefined && typeof onEvict !== 'function') {
         throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
     }
@@ -659,8 +1070,21 @@ const buildAuthState = (store, options, ownsStore) => {
     // such a save cannot be a hop of the rescue chain (a rescue
     // writes back exactly a just-notified key), so its evictions
     // are a fresh event the hook must hear. See enforceCap.
-    let lastNotifiedEvictedKeys = new Set();
-    const noteEvictions = (kind, fullKeys) => {
+    // HB-759 addendum 4: key membership alone misjudged one
+    // case — a freed key reused with a FRESH value (the peer
+    // sent again, a new pin/session under the evicted key) is
+    // genuine reuse, not a rescue hop, yet its victim's notice
+    // was suppressed whole. The batch now records a fingerprint
+    // of each evicted record's stored bytes, and a hop counts
+    // as a rescue only when the save writes back the very bytes
+    // that were evicted — the value-identity judgement
+    // BoundedMap addendum 3 already makes. Fingerprints, not
+    // the bytes themselves: an evicted session blob must not be
+    // retained past its eviction.
+    const valueFingerprint = (stored) => createHash('sha256').update(stored).digest('hex');
+    let lastNotifiedEvictedValues = new Map();
+    const isRescueHop = (fullKey, storedValue) => lastNotifiedEvictedValues.has(fullKey) && lastNotifiedEvictedValues.get(fullKey) === valueFingerprint(storedValue);
+    const noteEvictions = (kind, fullKeys, evictedValues) => {
         for (const fullKey of fullKeys) {
             evictionCountsByKind.set(kind, (evictionCountsByKind.get(kind) ?? 0) + 1);
         }
@@ -678,7 +1102,10 @@ const buildAuthState = (store, options, ownsStore) => {
                     // store): assimilate through Promise.resolve — a
                     // thenable without catch, or a catch returning a
                     // rejected promise, escaped as unhandled.
-                    void Promise.resolve(returned).then(() => undefined, () => undefined);
+                    // HB-676 addendum 72: settleThenable also
+                    // settles whatever the hook's then() returns,
+                    // which Promise.resolve assimilation discarded.
+                    settleThenable(returned);
                 }
                 catch {
                     // The count above already recorded the eviction; a
@@ -689,7 +1116,15 @@ const buildAuthState = (store, options, ownsStore) => {
         finally {
             notifyingEvictions = false;
             evictionNoticeSuppressed = true;
-            lastNotifiedEvictedKeys = new Set(fullKeys);
+            // HB-759 addendum 4: fingerprint the evicted bytes
+            // per key. A victim whose bytes could not be read
+            // back gets a fingerprint no save can match, so a
+            // later reuse of that key is judged fresh (the
+            // notice is delivered) rather than rescued.
+            lastNotifiedEvictedValues = new Map(fullKeys.map((fullKey) => {
+                const stored = evictedValues.get(fullKey);
+                return [fullKey, stored === undefined ? '' : valueFingerprint(stored)];
+            }));
         }
     };
     let closed = false;
@@ -699,6 +1134,25 @@ const buildAuthState = (store, options, ownsStore) => {
         }
     };
     const key = (inner) => `${prefix}${inner}`;
+    /**
+     * HB-625 addendum 18: one key-length contract. The backend
+     * caps the FULL key (namespace + inner prefix + entry part)
+     * at MAX_KEY_LENGTH, so the entry part's effective cap is
+     * what remains after this instance's namespace and the
+     * collection prefix — the adapter used to advertise the
+     * bare 1024 part cap (the in-memory store's domain) and
+     * then fail parts of 1009..1024 deep inside the backend
+     * with a generic invalid-key. The part is judged here,
+     * against the effective cap, and the refusal names it.
+     */
+    const entryCapFor = (innerPrefix) => MAX_KEY_LENGTH - key(innerPrefix).length;
+    const reqAdapterEntryId = (value, what, innerPrefix) => {
+        const cap = entryCapFor(innerPrefix);
+        if (typeof value !== 'string' || value.length === 0 || value.length > cap || KEY_FORBIDDEN_CHARS.test(value)) {
+            fail('invalid-id', `${what} must be a non-empty string without whitespace or control characters, within the effective ${cap}-character entry cap for this namespace`, { cap });
+        }
+        return value;
+    };
     const get = async (inner) => {
         assertOpen();
         // HB-1015: validate the backend's answer here, the one
@@ -723,6 +1177,27 @@ const buildAuthState = (store, options, ownsStore) => {
         // corrupt record, never a verbatim peer address.
         const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
         return assertBackendKeyCaps(full.filter((entry) => entry.startsWith(key(innerPrefix))), 'a backend key list');
+    };
+    /**
+     * HB-725 addendum 4: the cap trim's own listing. listInner
+     * refuses the WHOLE list when one of our keys is corrupt
+     * (over-cap or control-bearing), and enforceCap swallowed
+     * that refusal — one corrupt key disabled trimming forever
+     * and the collection grew without bound. The trim instead
+     * works on the cap-valid subset: corrupt keys are excluded
+     * from the victim candidates (the backend's own delete
+     * guard would refuse them anyway) and the valid keys are
+     * trimmed to the cap. The strict listInner verdict still
+     * governs every read path that surfaces keys to callers.
+     */
+    const listInnerForTrim = async (innerPrefix) => {
+        try {
+            return await listInner(innerPrefix);
+        }
+        catch {
+            const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
+            return full.filter((entry) => entry.startsWith(key(innerPrefix)) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry));
+        }
     };
     // Collection caps for the signal collections (HB-613), identical
     // to the in-memory store's budgets in src/signal/memory-store.ts:
@@ -758,6 +1233,12 @@ const buildAuthState = (store, options, ownsStore) => {
     // counts STATE KEYS, not ids; the per-state-key id list stays
     // bounded by the provider, exactly as in the in-memory store.
     const MAX_ADAPTER_RETIRED_SENDER_KEY_STATES = 1_000;
+    // HB-1044 addendum 1: the group holder snapshot collection
+    // takes the same 1,000-group budget (the in-memory store
+    // bounds its holder map by MAX_SENDER_KEY_STATES); the
+    // per-group holder list stays bounded by the provider's
+    // 1,024-member snapshot cap.
+    const MAX_ADAPTER_GROUP_HOLDER_STATES = 1_000;
     // Write-order tracking for eviction (HB-725 addendum 1): a
     // per-collection map from full key to the sequence number of this
     // instance's most recent write of that key. Instance state only —
@@ -794,11 +1275,12 @@ const buildAuthState = (store, options, ownsStore) => {
     // this call, every eviction is surfaced through noteEvictions,
     // and any eviction failure is swallowed here — the collection
     // may stay over its cap until the next save retries the trim.
-    const enforceCap = async (innerPrefix, cap, numericIds, kind, protectedFullKey) => {
+    const enforceCap = async (innerPrefix, cap, numericIds, kind, protectedFullKey, protectedValue, rescueOrigin) => {
         // HB-725 add. 3: victims already deleted when a later delete
         // fails must still be counted and notified; the catch below
         // reports this subset instead of dropping it silently.
         const deletedVictims = [];
+        const deletedVictimValues = new Map();
         let evictionsNoted = false;
         try {
             // HB-725 addendum 1, second half: stamp the just-saved key
@@ -815,7 +1297,39 @@ const buildAuthState = (store, options, ownsStore) => {
             const writeOrder = writeOrderFor(innerPrefix);
             writeSequence += 1;
             writeOrder.set(protectedFullKey, writeSequence);
-            const keys = await listInner(innerPrefix);
+            // HB-725 addendum 4: trim from the cap-valid subset
+            // (see listInnerForTrim) — a corrupt own key must
+            // not disable the trim for every later save.
+            const keys = await listInnerForTrim(innerPrefix);
+            // HB-982 addendum 70: the cap counts only keys whose
+            // suffix is a valid id of this collection — foreign
+            // keys under the prefix (a sibling writer's
+            // `pre-key:foreign1`) inflated the excess and
+            // evicted legitimate records while the foreign keys
+            // themselves survived. A non-id key neither counts
+            // toward the cap nor becomes a victim; the
+            // just-saved key always counts (it is a valid id
+            // by construction).
+            const fullPrefix = key(innerPrefix);
+            const isCollectionKey = (candidate) => {
+                if (candidate === protectedFullKey) {
+                    return true;
+                }
+                const suffix = candidate.slice(fullPrefix.length);
+                if (numericIds) {
+                    // HB-982 addendum 82: the numeric branch must
+                    // judge ids exactly like the read side
+                    // (canonicalPreKeyIdSuffix) — a foreign
+                    // `signed-pre-key:007` or `:0` counted toward
+                    // the cap yet aged as freshest (absent from
+                    // baseline and write order), so it was never
+                    // a victim: the slot was lost permanently and
+                    // legitimate records evicted early.
+                    return canonicalPreKeyIdSuffix(suffix) !== undefined;
+                }
+                return suffix.length > 0 && suffix.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(suffix);
+            };
+            const validKeys = keys.filter(isCollectionKey);
             // Prune the write-order tracking to the keys that actually
             // exist, so it stays bounded by the collection's own size
             // (invariant A) no matter how many distinct keys a
@@ -833,7 +1347,7 @@ const buildAuthState = (store, options, ownsStore) => {
             // (a sibling instance's live write) and ages as fresh.
             let baseline = baselineByCollection.get(innerPrefix);
             if (baseline === undefined) {
-                baseline = new Set(keys);
+                baseline = new Set(validKeys);
                 baselineByCollection.set(innerPrefix, baseline);
             }
             else {
@@ -843,10 +1357,11 @@ const buildAuthState = (store, options, ownsStore) => {
                     }
                 }
             }
-            if (keys.length <= cap) {
+            if (validKeys.length <= cap) {
                 // A save that fits breaks any eviction ping-pong chain
                 // (HB-759): eviction notification suppression lifts.
                 evictionNoticeSuppressed = false;
+                lastNotifiedEvictedValues = new Map();
                 return;
             }
             // HB-759 addendum 1: an over-cap save whose own key was
@@ -856,11 +1371,19 @@ const buildAuthState = (store, options, ownsStore) => {
             // for this save and its evictions are delivered. The
             // chain itself stays suppressed: every rescue hop's
             // protected key IS in the batch that provoked it.
-            if (evictionNoticeSuppressed && !lastNotifiedEvictedKeys.has(protectedFullKey)) {
+            // HB-759 addendum 4: membership is not enough — the
+            // hop must also carry the evicted bytes, or have
+            // been issued by the hook during delivery of the
+            // batch that evicted its key (see
+            // serializeCollection). A freed key reused with a
+            // fresh value by anyone else is genuine reuse, and
+            // its victim is notified like any other eviction.
+            const rescueHop = (rescueOrigin && lastNotifiedEvictedValues.has(protectedFullKey)) || isRescueHop(protectedFullKey, protectedValue);
+            if (evictionNoticeSuppressed && !rescueHop) {
                 evictionNoticeSuppressed = false;
             }
-            const prefixLength = key(innerPrefix).length;
-            const sorted = [...keys].sort((a, b) => {
+            const prefixLength = fullPrefix.length;
+            const sorted = [...validKeys].sort((a, b) => {
                 if (numericIds) {
                     const aNum = Number(a.slice(prefixLength));
                     const bNum = Number(b.slice(prefixLength));
@@ -885,8 +1408,27 @@ const buildAuthState = (store, options, ownsStore) => {
             // instance wrote itself.
             const writeAge = (candidate) => writeOrder.get(candidate) ?? (baseline.has(candidate) ? 0 : writeSequence);
             sorted.sort((a, b) => writeAge(a) - writeAge(b));
-            const excess = keys.length - cap;
+            const excess = validKeys.length - cap;
             const victims = sorted.filter((candidate) => candidate !== protectedFullKey).slice(0, excess);
+            // HB-759 addendum 4: read each victim's stored bytes
+            // before deleting it, so the delivered batch can
+            // fingerprint what was evicted. A victim whose bytes
+            // cannot be read is still deleted; its fingerprint
+            // simply never matches a later save (see
+            // noteEvictions).
+            const victimValues = deletedVictimValues;
+            for (const victim of victims) {
+                try {
+                    const stored = await storeMethods.get(victim);
+                    if (typeof stored === 'string') {
+                        victimValues.set(victim, stored);
+                    }
+                }
+                catch {
+                    // The trim proceeds; only the rescue judgement
+                    // for this key degrades to fresh-reuse.
+                }
+            }
             // Delete every victim BEFORE any hook runs (HB-759): the
             // hook observes the collection already trimmed, and its own
             // writes cannot interleave with this loop's deletions.
@@ -896,7 +1438,7 @@ const buildAuthState = (store, options, ownsStore) => {
                 deletedVictims.push(victim);
             }
             evictionsNoted = true;
-            noteEvictions(kind, victims);
+            noteEvictions(kind, victims, victimValues);
         }
         catch {
             // Eviction is bookkeeping after a successful save (HB-725):
@@ -906,7 +1448,7 @@ const buildAuthState = (store, options, ownsStore) => {
             // (HB-725 add. 3) — a partial failure must not turn a
             // real eviction into a silent one.
             if (!evictionsNoted && deletedVictims.length > 0) {
-                noteEvictions(kind, deletedVictims);
+                noteEvictions(kind, deletedVictims, deletedVictimValues);
             }
         }
     };
@@ -939,8 +1481,39 @@ const buildAuthState = (store, options, ownsStore) => {
     // tasks observe this instance's clear too.
     const serializeCollection = (innerPrefix, task) => {
         const epoch = sharedChains.epoch;
+        // HB-759 addendum 4: a save issued while an eviction
+        // batch is being delivered was issued BY the hook (or
+        // synchronously under it) — capture that origin here,
+        // at issue time, because the task itself runs after
+        // delivery ends. enforceCap judges such a save a
+        // rescue hop when its key is in the delivered batch,
+        // even when the bytes it writes differ from the
+        // evicted record's (a hook re-saving a session it
+        // re-serialised); a save issued any other time is
+        // judged by value identity alone.
+        const rescueOrigin = notifyingEvictions;
         const previous = collectionTails.get(innerPrefix) ?? Promise.resolve();
-        const result = previous.then(() => (epoch === sharedChains.epoch ? task() : undefined));
+        // HB-1014 addendum 4: an epoch-stale task used to resolve
+        // undefined — a queued save reported success while its
+        // record was silently dropped, even when the clearAll
+        // that bumped the epoch then FAILED and the namespace
+        // stayed live. Reject structured instead; the chain tail
+        // below still swallows it so later tasks are unaffected.
+        // HB-1014 addendum 5: the epoch alone left a window —
+        // a save issued AFTER the bump but while the sweep was
+        // still deleting captured the new epoch, chained onto
+        // an already-resolved tail, and landed mid-sweep: the
+        // sweep then deleted a record its save had reported
+        // stored, or a brand-new key survived the logout
+        // entirely. The gate therefore also refuses while any
+        // sweep is running (clearDepth), and clearAll bumps
+        // the epoch once more when its sweep ends, so a task
+        // issued during the sweep but gated only afterwards
+        // is epoch-stale too. A save issued during a clear
+        // fails structured, never resolves-then-vanishes.
+        const result = previous.then(() => epoch === sharedChains.epoch && sharedChains.clearDepth === 0
+            ? task(rescueOrigin)
+            : fail('cleared', 'the auth state was cleared before this queued write could land'));
         collectionTails.set(innerPrefix, result.then(() => undefined, () => undefined));
         return result;
     };
@@ -973,8 +1546,20 @@ const buildAuthState = (store, options, ownsStore) => {
             const record = parseJsonRecord(text, 'pairing window');
             const attempts = record['attempts'];
             const windowStartedAt = record['windowStartedAt'];
-            if (typeof attempts !== 'number' || !Number.isSafeInteger(attempts) || attempts < 0 || typeof windowStartedAt !== 'number' || !Number.isFinite(windowStartedAt) || windowStartedAt < 0) {
-                fail('corrupt-record', 'a stored pairing window needs a non-negative integer attempts count and a finite windowStartedAt');
+            // HB-974 addenda 7 + 19: the stored window takes the
+            // same domains the save boundary enforces — an
+            // attempts count past the written cap and a
+            // fractional or astronomical window start are
+            // corrupt records, not a spent budget.
+            if (typeof attempts !== 'number' ||
+                !Number.isSafeInteger(attempts) ||
+                attempts < 0 ||
+                attempts > MAX_PAIRING_ATTEMPTS ||
+                typeof windowStartedAt !== 'number' ||
+                !Number.isSafeInteger(windowStartedAt) ||
+                windowStartedAt < 0 ||
+                windowStartedAt > MAX_EPOCH_MS) {
+                fail('corrupt-record', 'a stored pairing window needs an attempts count within the written cap and an epoch-millisecond windowStartedAt');
             }
             return { attempts: attempts, windowStartedAt: windowStartedAt };
         },
@@ -985,19 +1570,33 @@ const buildAuthState = (store, options, ownsStore) => {
             // monotonic-guard await (or through a changing getter)
             // stored a window that was never validated — a refunded
             // attempt budget, or a record loadPairingWindow refuses.
-            const attempts = window && typeof window === 'object' ? window.attempts : undefined;
-            const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined;
+            // HB-1004 addendum 153: the snapshot reads are
+            // guarded like the memory store's — a throwing
+            // attempts getter escaped raw instead of the
+            // invalid-pairing-window verdict.
+            let attempts;
+            let windowStartedAt;
+            try {
+                attempts = window && typeof window === 'object' && !Array.isArray(window) ? window.attempts : undefined;
+                windowStartedAt =
+                    window && typeof window === 'object' && !Array.isArray(window) ? window.windowStartedAt : undefined;
+            }
+            catch {
+                fail('invalid-pairing-window', 'a pairing attempt window could not be read (an accessor threw)');
+            }
             if (typeof attempts !== 'number' ||
                 !Number.isSafeInteger(attempts) ||
                 attempts < 0 ||
+                attempts > MAX_PAIRING_ATTEMPTS ||
                 typeof windowStartedAt !== 'number' ||
-                !Number.isFinite(windowStartedAt) ||
+                !Number.isSafeInteger(windowStartedAt) ||
                 windowStartedAt < 0 ||
+                windowStartedAt > MAX_EPOCH_MS ||
                 // HB-907 addendum 1: refuse a far-future start at the
                 // boundary — accepted, it poisoned the monotonic guard
                 // below and every later real save was dropped as stale.
                 isFarFuturePairingWindowStart(windowStartedAt)) {
-                fail('invalid-pairing-window', 'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt that is not far in the future');
+                fail('invalid-pairing-window', 'a pairing attempt window needs an attempts count within the written cap and an epoch-millisecond windowStartedAt that is not far in the future');
             }
             const snapshot = { attempts: attempts, windowStartedAt: windowStartedAt };
             // HB-732 addendum 1: the guard read and the write it
@@ -1035,9 +1634,11 @@ const buildAuthState = (store, options, ownsStore) => {
                             if (typeof currentAttempts === 'number' &&
                                 Number.isSafeInteger(currentAttempts) &&
                                 currentAttempts >= 0 &&
+                                currentAttempts <= MAX_PAIRING_ATTEMPTS &&
                                 typeof startedAt === 'number' &&
-                                Number.isFinite(startedAt) &&
+                                Number.isSafeInteger(startedAt) &&
                                 startedAt >= 0 &&
+                                startedAt <= MAX_EPOCH_MS &&
                                 !isFarFuturePairingWindowStart(startedAt)) {
                                 current = { attempts: currentAttempts, windowStartedAt: startedAt };
                             }
@@ -1066,6 +1667,39 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         }
     };
+    // HB-1015 addendum 20: the signed-pre-key load mirrors the
+    // save-side signature assert — when an identity is stored,
+    // a signed pre-key whose signature does not verify against
+    // it is corrupt at load, exactly as saveSignedPreKey
+    // refuses to write one. With no identity stored there is
+    // nothing to verify against, mirroring the save side.
+    // The mirror is temporal, like the save side: the save
+    // assert verifies against the identity stored AT SAVE
+    // TIME, and a later identity replacement (a reseed) does
+    // not retroactively corrupt the records minted under the
+    // replaced identity — the provider loads those superseded
+    // records precisely to verify them against the old
+    // identity and re-mint them (HB-861). saveSignedPreKey
+    // therefore stamps each record with a fingerprint of the
+    // identity it verified against; a load whose stamp names
+    // a different identity than the stored one returns the
+    // superseded record for the provider to judge, while a
+    // record stamped for the stored identity — or carrying
+    // no stamp, like a foreign-seeded record — must verify
+    // against the stored identity or be refused.
+    const identityFingerprint = (publicKey) => createHash('sha256').update(publicKey).digest('hex');
+    const assertStoredSignedPreKey = async (text, record) => {
+        const identityText = await get('identity');
+        if (identityText !== undefined) {
+            const identityPublicKey = decodePair(identityText, 'identity').publicKey;
+            const stamped = parseJsonRecord(text, 'signed pre-key')['identityFingerprint'];
+            if (typeof stamped === 'string' && stamped !== identityFingerprint(identityPublicKey)) {
+                return record;
+            }
+            assertSignedPreKeySignatureConsistent(record.keyPair.publicKey, record.signature, identityPublicKey, (reason) => fail('corrupt-record', `a stored signed pre-key record is inconsistent: ${reason}`));
+        }
+        return record;
+    };
     const signalStore = {
         async loadIdentity() {
             const text = await get('identity');
@@ -1075,8 +1709,19 @@ const buildAuthState = (store, options, ownsStore) => {
             // HB-1004 add. 39: read each key once; guarding one read
             // and encoding a later read stored a pair whose halves
             // never coexisted in the caller's object.
-            const publicKey = identity && typeof identity === 'object' ? identity.publicKey : undefined;
-            const privateKey = identity && typeof identity === 'object' ? identity.privateKey : undefined;
+            // HB-1004 addendum 153: the reads are guarded — a
+            // throwing publicKey getter escaped raw instead
+            // of the invalid-record verdict.
+            let publicKey;
+            let privateKey;
+            try {
+                publicKey = identity && typeof identity === 'object' && !Array.isArray(identity) ? identity.publicKey : undefined;
+                privateKey =
+                    identity && typeof identity === 'object' && !Array.isArray(identity) ? identity.privateKey : undefined;
+            }
+            catch {
+                fail('invalid-record', 'an identity key pair could not be read (an accessor threw)');
+            }
             if (!(publicKey instanceof Uint8Array) || !(privateKey instanceof Uint8Array)) {
                 fail('invalid-record', 'an identity key pair needs byte-array public and private keys');
             }
@@ -1091,8 +1736,11 @@ const buildAuthState = (store, options, ownsStore) => {
                 return undefined;
             }
             const value = Number(text);
-            if (!Number.isSafeInteger(value) || value < 0 || String(value) !== text) {
-                fail('corrupt-record', 'a stored registration id is not a non-negative integer');
+            // HB-1015 addendum 6: the load mirrors the save
+            // domain (≤ 0x3fff) — a seeded 99999 loaded cleanly
+            // and only failed far downstream.
+            if (!Number.isSafeInteger(value) || value < 0 || value > 0x3fff || String(value) !== text) {
+                fail('corrupt-record', 'a stored registration id is not an integer in the registration domain');
             }
             return value;
         },
@@ -1103,7 +1751,20 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async loadPreKey(keyId) {
-            const id = reqId(keyId, 'pre-key id');
+            // HB-1015 addendum 19: id 0 is the read-side
+            // sentinel for "no one-time pre-key" — the engine
+            // asks for it expecting undefined, so an SPK-only
+            // pkmsg decrypts instead of failing invalid-record.
+            // A stored record AT pre-key:0 stays unreachable
+            // (the sentinel never reads it), exactly as the
+            // addenda 15/16 save-domain mirror requires.
+            if (keyId === 0)
+                return undefined;
+            // HB-1015 addenda 15/16: the load boundary mirrors
+            // the save domain [1, 0x7fffffff] — a stored record
+            // at pre-key:0 (or past 2^31) loaded verbatim and
+            // was published in bundles the save side refuses.
+            const id = reqId(keyId, 'pre-key id', 1, 0x7fffffff);
             const text = await get(`pre-key:${id}`);
             return text === undefined ? undefined : decodePreKey(text, id, false);
         },
@@ -1113,21 +1774,40 @@ const buildAuthState = (store, options, ownsStore) => {
             // serialized task read the caller's record after a queue
             // wait, so a mutation (or changing getter) stored a body
             // whose keyId did not match its store key.
-            const keyId = reqId(record?.keyId, 'pre-key id', 1, 0x7fffffff);
-            const keyPair = record.keyPair;
+            // HB-975 addendum 32: an array is not a pre-key record.
+            if (!record || typeof record !== 'object' || Array.isArray(record)) {
+                fail('invalid-record', 'a pre-key record must be an object');
+            }
+            // HB-1004 addendum 153: the record reads are
+            // guarded — a throwing keyId/keyPair getter
+            // escaped raw instead of invalid-record/invalid-id.
+            let rawKeyId;
+            let keyPair;
+            try {
+                rawKeyId = record?.keyId;
+                keyPair = record.keyPair;
+            }
+            catch {
+                fail('invalid-record', 'a pre-key record could not be read (an accessor threw)');
+            }
+            const keyId = reqId(rawKeyId, 'pre-key id', 1, 0x7fffffff);
             const encoded = encodePreKey({ keyId, keyPair }, false);
             const inner = `pre-key:${keyId}`;
-            await serializeCollection('pre-key:', async () => {
+            await serializeCollection('pre-key:', async (rescueOrigin) => {
                 await set(inner, encoded);
-                await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner));
+                await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner), encoded, rescueOrigin);
             });
         },
         async removePreKey(keyId) {
+            // HB-1015 addendum 19: removing the 0 sentinel is
+            // a no-op — no record lives under it.
+            if (keyId === 0)
+                return;
             // HB-913 add. 1: the removal joins the collection chain,
             // like the save — a bare del raced an in-flight save of
             // the same id and the save landing after it resurrected
             // the record the removal had already reported gone.
-            const id = reqId(keyId, 'pre-key id');
+            const id = reqId(keyId, 'pre-key id', 1, 0x7fffffff);
             await serializeCollection('pre-key:', async () => {
                 await del(`pre-key:${id}`);
             });
@@ -1137,12 +1817,10 @@ const buildAuthState = (store, options, ownsStore) => {
             const ids = [];
             for (const fullKey of keys) {
                 const suffix = fullKey.slice(key('pre-key:').length);
-                // HB-1015: a digit suffix too large for a safe integer
-                // (a foreign or corrupt key in the namespace) used to
-                // surface as Infinity and poison the caller's id
-                // arithmetic; skip it like any non-id suffix.
-                const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN;
-                if (Number.isSafeInteger(id)) {
+                // HB-1015 addendum 5: only a canonical in-range
+                // suffix is an id (see canonicalPreKeyIdSuffix).
+                const id = canonicalPreKeyIdSuffix(suffix);
+                if (id !== undefined) {
                     ids.push(id);
                 }
             }
@@ -1150,9 +1828,9 @@ const buildAuthState = (store, options, ownsStore) => {
         },
         async loadSignedPreKey(keyId) {
             if (keyId !== undefined) {
-                const id = reqId(keyId, 'signed pre-key id');
+                const id = reqId(keyId, 'signed pre-key id', 1, 0x7fffffff);
                 const text = await get(`signed-pre-key:${id}`);
-                return text === undefined ? undefined : decodePreKey(text, id, true);
+                return text === undefined ? undefined : assertStoredSignedPreKey(text, decodePreKey(text, id, true));
             }
             // Signed pre-key ids are minted monotonically, so the highest
             // stored id is the most recently saved one — the key/value
@@ -1161,11 +1839,11 @@ const buildAuthState = (store, options, ownsStore) => {
             let newest;
             for (const fullKey of keys) {
                 const suffix = fullKey.slice(key('signed-pre-key:').length);
-                // HB-1015: same safe-integer suffix discipline as
-                // preKeyIds — an oversized digit suffix is not an id
-                // this store minted and must not win "newest".
-                const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN;
-                if (Number.isSafeInteger(id) && (newest === undefined || id > newest)) {
+                // HB-1015 addendum 5: same canonical suffix
+                // discipline as preKeyIds — a foreign suffix
+                // outside the minted range must not win "newest".
+                const id = canonicalPreKeyIdSuffix(suffix);
+                if (id !== undefined && (newest === undefined || id > newest)) {
                     newest = id;
                 }
             }
@@ -1173,19 +1851,53 @@ const buildAuthState = (store, options, ownsStore) => {
                 return undefined;
             }
             const text = await get(`signed-pre-key:${newest}`);
-            return text === undefined ? undefined : decodePreKey(text, newest, true);
+            return text === undefined ? undefined : assertStoredSignedPreKey(text, decodePreKey(text, newest, true));
         },
         async saveSignedPreKey(record) {
             // HB-1004 add. 2/22: snapshot + encode at the head, like
             // savePreKey above.
-            const keyId = reqId(record?.keyId, 'signed pre-key id', 1, 0x7fffffff);
-            const keyPair = record.keyPair;
-            const signature = record.signature;
+            if (!record || typeof record !== 'object' || Array.isArray(record)) {
+                fail('invalid-record', 'a signed pre-key record must be an object');
+            }
+            // HB-1004 addendum 153: the record reads are
+            // guarded — a throwing keyId/keyPair/signature
+            // getter escaped raw instead of invalid-record.
+            let rawKeyId;
+            let keyPair;
+            let signature;
+            try {
+                rawKeyId = record?.keyId;
+                keyPair = record.keyPair;
+                signature = record.signature;
+            }
+            catch {
+                fail('invalid-record', 'a signed pre-key record could not be read (an accessor threw)');
+            }
+            const keyId = reqId(rawKeyId, 'signed pre-key id', 1, 0x7fffffff);
             const encoded = encodePreKey({ keyId, keyPair, signature }, true);
             const inner = `signed-pre-key:${keyId}`;
-            await serializeCollection('signed-pre-key:', async () => {
-                await set(inner, encoded);
-                await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner));
+            await serializeCollection('signed-pre-key:', async (rescueOrigin) => {
+                // HB-625 addendum 15: verify the signature of the
+                // exact bytes being stored against the stored
+                // identity (when one exists) before the set, so a
+                // garbage signature cannot poison the slot.
+                const identityText = await get('identity');
+                let storedText = encoded;
+                if (identityText !== undefined) {
+                    const stored = parseJsonRecord(encoded, 'signed pre-key');
+                    const identityPublicKey = decodePair(identityText, 'identity').publicKey;
+                    assertSignedPreKeySignatureConsistent(decodeB64Exact(stored['public'], 'signed-pre-key.public', 33, true), decodeB64Exact(stored['signature'], 'signed-pre-key.signature', 64), identityPublicKey, (reason) => fail('invalid-record', `a signed pre-key record is inconsistent: ${reason}`));
+                    // HB-1015 addendum 20: stamp the record with
+                    // the identity it verified against, so the
+                    // load-side mirror can tell a superseded
+                    // record (minted under a replaced identity)
+                    // from a corrupt one (see
+                    // assertStoredSignedPreKey).
+                    stored['identityFingerprint'] = identityFingerprint(identityPublicKey);
+                    storedText = JSON.stringify(stored);
+                }
+                await set(inner, storedText);
+                await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner), storedText, rescueOrigin);
             });
         },
         // HB-864: enumerate the stored signed pre-key ids (same
@@ -1197,22 +1909,53 @@ const buildAuthState = (store, options, ownsStore) => {
             const ids = [];
             for (const fullKey of keys) {
                 const suffix = fullKey.slice(key('signed-pre-key:').length);
-                // HB-1015: a digit suffix too large for a safe integer
-                // (a foreign or corrupt key in the namespace) used to
-                // surface as Infinity and poison the caller's id
-                // arithmetic; skip it like any non-id suffix.
-                const id = /^\d+$/.test(suffix) ? Number(suffix) : Number.NaN;
-                if (Number.isSafeInteger(id)) {
+                // HB-1015 addendum 5: only a canonical in-range
+                // suffix is an id (see canonicalPreKeyIdSuffix).
+                const id = canonicalPreKeyIdSuffix(suffix);
+                if (id !== undefined) {
                     ids.push(id);
                 }
             }
             return ids.sort((a, b) => a - b);
         },
         async loadSession(address) {
-            if (typeof address !== 'string' || address.length === 0) {
-                fail('invalid-id', 'a session address must be a non-empty string');
+            const validAddress = reqAdapterEntryId(address, 'a session address', 'session:');
+            const text = await get(`session:${validAddress}`);
+            // HB-1015 addendum 6: mirror the save domain — a
+            // whitespace-only or over-cap stored session could
+            // never have been written by saveSession; it loaded
+            // verbatim and failed later as a misleading
+            // corrupt-session at encrypt time.
+            if (text !== undefined && (text.length > MAX_VALUE_LENGTH || text.trim().length === 0 || hasLoneSurrogate(text))) {
+                fail('corrupt-record', 'a stored session record is empty or outside the value cap');
             }
-            return get(`session:${address}`);
+            // HB-1015 addendum 20: the load also mirrors the
+            // save-side deep-shape assert — a stored session
+            // whose entries fail assertSerializedSessionConsistent
+            // could never have been written by saveSession, and
+            // returning it verbatim deferred the diagnosis to a
+            // misleading corrupt-session at encrypt time.
+            if (text !== undefined) {
+                let parsedSession;
+                try {
+                    parsedSession = JSON.parse(text);
+                }
+                catch {
+                    fail('corrupt-record', 'a stored session record is not a serialized session object');
+                }
+                const sessions = parsedSession !== null && typeof parsedSession === 'object' && !Array.isArray(parsedSession)
+                    ? parsedSession['_sessions']
+                    : undefined;
+                if (sessions === null ||
+                    typeof sessions !== 'object' ||
+                    Array.isArray(sessions) ||
+                    Object.keys(sessions).length === 0 ||
+                    !Object.values(sessions).every((entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry))) {
+                    fail('corrupt-record', 'a stored session record must hold a non-empty _sessions map of session records');
+                }
+                assertSerializedSessionConsistent(parsedSession, (reason) => fail('corrupt-record', reason));
+            }
+            return text;
         },
         async saveSession(address, serialized) {
             // HB-625 addenda 5/6: an EMPTY or whitespace-only
@@ -1225,58 +1968,116 @@ const buildAuthState = (store, options, ownsStore) => {
             // session under a name no real peer lookup can match.
             // Length caps bind before trim/regex scan caller strings
             // whole (HB-982 addendum 16 class).
+            // HB-625 addendum 18: an over-cap part is refused
+            // here, naming the effective cap, not deep in the
+            // backend as a generic invalid-key.
+            if (typeof address === 'string' && address.length > entryCapFor('session:')) {
+                fail('invalid-id', `a session address must fit the effective ${entryCapFor('session:')}-character entry cap for this namespace`, { cap: entryCapFor('session:') });
+            }
             if (typeof address !== 'string' ||
-                address.length > MAX_KEY_LENGTH ||
+                address.length > entryCapFor('session:') ||
                 address.trim().length === 0 ||
                 KEY_FORBIDDEN_CHARS.test(address) ||
                 typeof serialized !== 'string' ||
                 serialized.length > MAX_VALUE_LENGTH ||
-                serialized.trim().length === 0) {
+                serialized.trim().length === 0 ||
+                hasLoneSurrogate(serialized)) {
                 fail('invalid-record', 'a session save needs a non-empty address and a non-empty serialized string');
             }
-            await serializeCollection('session:', async () => {
+            // HB-625 addendum 17: the same serialized-shape guard
+            // as the in-memory store — a non-JSON or wrong-shaped
+            // string used to overwrite a healthy session here
+            // too and surface only as a later corrupt-session.
+            let parsedSession;
+            try {
+                parsedSession = JSON.parse(serialized);
+            }
+            catch {
+                fail('invalid-record', 'a session record must be a serialized session object');
+            }
+            const sessions = parsedSession !== null && typeof parsedSession === 'object' && !Array.isArray(parsedSession)
+                ? parsedSession['_sessions']
+                : undefined;
+            if (sessions === null ||
+                typeof sessions !== 'object' ||
+                Array.isArray(sessions) ||
+                Object.keys(sessions).length === 0 ||
+                !Object.values(sessions).every((entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry))) {
+                fail('invalid-record', 'a session record must hold a non-empty _sessions map of session records');
+            }
+            // HB-625 addendum 19: the same deep-shape guard as
+            // the in-memory store — a record the provider's
+            // load guard refuses must not overwrite a healthy
+            // session here either.
+            assertSerializedSessionConsistent(parsedSession, (reason) => fail('invalid-record', reason));
+            await serializeCollection('session:', async (rescueOrigin) => {
                 await set(`session:${address}`, serialized);
-                await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`));
+                await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`), serialized, rescueOrigin);
             });
         },
         async removeSession(address) {
+            const validAddress = reqAdapterEntryId(address, 'a session address', 'session:');
             // HB-913: the removal joins the collection chain, like
             // the save — a bare del raced an in-flight save and the
             // save landing after it resurrected the removed session.
             await serializeCollection('session:', async () => {
-                await del(`session:${address}`);
+                await del(`session:${validAddress}`);
             });
         },
         async loadPeerIdentity(identifier) {
-            const text = await get(`peer-identity:${identifier}`);
+            const validIdentifier = reqAdapterEntryId(identifier, 'a peer identifier', 'peer-identity:');
+            const text = await get(`peer-identity:${validIdentifier}`);
             // HB-1015 addendum 4: a stored pin that is not a 33-byte
             // prefixed public key could never have been written by
             // savePeerIdentity — corrupt, not a trust record.
-            return text === undefined ? undefined : decodeB64Exact(text, 'peer identity', 33, true);
+            if (text === undefined) {
+                return undefined;
+            }
+            const pinKey = decodeB64Exact(text, 'peer identity', 33, true);
+            // HB-1046 addendum 1: refresh the pin's write-order
+            // recency on every load hit, mirroring the memory
+            // store's delete+set. The adapter judged victims by
+            // write order alone, so a pin written once at first
+            // contact and only read afterwards aged at the
+            // baseline and was the first victim past the cap —
+            // voiding identity-change protection for the most
+            // active peers on every production backend. The
+            // stamp is per-instance state pruned to the live
+            // key set on every trim, like the write stamps.
+            const fullKey = key(`peer-identity:${validIdentifier}`);
+            writeSequence += 1;
+            writeOrderFor('peer-identity:').set(fullKey, writeSequence);
+            baselineByCollection.get('peer-identity:')?.delete(fullKey);
+            return pinKey;
         },
         async savePeerIdentity(identifier, identityKey) {
             // The zero-length check is HB-717: an empty key encodes to an
             // empty string the load path rejects as corrupt, so the pin
             // would poison every later trust check for that peer.
             // HB-625 addendum 9: whitespace-only identifiers too.
-            if (typeof identifier !== 'string' || identifier.length > MAX_KEY_LENGTH || identifier.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(identifier) || !(identityKey instanceof Uint8Array) || intrinsicByteLength(identityKey) !== 33 || identityKey[0] !== 0x05) {
+            // HB-625 addendum 18: name the effective cap (see saveSession).
+            if (typeof identifier === 'string' && identifier.length > entryCapFor('peer-identity:')) {
+                fail('invalid-id', `a peer identifier must fit the effective ${entryCapFor('peer-identity:')}-character entry cap for this namespace`, { cap: entryCapFor('peer-identity:') });
+            }
+            if (typeof identifier !== 'string' || identifier.length > entryCapFor('peer-identity:') || identifier.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(identifier) || !(identityKey instanceof Uint8Array) || intrinsicByteLength(identityKey) !== 33 || identityKey[0] !== 0x05 || isZeroPoint(identityKey)) {
                 fail('invalid-record', 'a peer identity save needs a non-empty identifier and a 33-byte prefixed public key');
             }
             // HB-1004 add. 2: encode at the head; the caller's byte
             // array could be mutated while this save queued behind
             // a slow one, storing a pin that was never validated.
             const encoded = encodeB64(identityKey);
-            await serializeCollection('peer-identity:', async () => {
+            await serializeCollection('peer-identity:', async (rescueOrigin) => {
                 await set(`peer-identity:${identifier}`, encoded);
-                await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`));
+                await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`), encoded, rescueOrigin);
             });
         },
         async removePeerIdentity(identifier) {
+            const validIdentifier = reqAdapterEntryId(identifier, 'a peer identifier', 'peer-identity:');
             // HB-913: the removal joins the collection chain, like
             // the save — a bare del raced an in-flight pin save and
             // the save landing after it resurrected the removed pin.
             await serializeCollection('peer-identity:', async () => {
-                await del(`peer-identity:${identifier}`);
+                await del(`peer-identity:${validIdentifier}`);
             });
         },
         // HB-890: enumerate the stored session addresses and pinned
@@ -1285,11 +2086,39 @@ const buildAuthState = (store, options, ownsStore) => {
         // do the deleting; these only list).
         async sessionAddresses() {
             const keys = await listInner('session:');
-            return keys.map((fullKey) => fullKey.slice(key('session:').length));
+            // HB-1015 addendum 17: only a suffix the entry-id
+            // guard accepts is an address — a foreign bare
+            // 'session:' key surfaced "" verbatim, and the
+            // reseed sweep consuming this enumeration wedged
+            // on removeSession('') refusing it.
+            const addresses = [];
+            for (const fullKey of keys) {
+                try {
+                    addresses.push(reqAdapterEntryId(fullKey.slice(key('session:').length), 'a session address', 'session:'));
+                }
+                catch {
+                    // A foreign suffix outside the entry-id
+                    // domain names no session this store holds.
+                }
+            }
+            return addresses;
         },
         async peerIdentityIds() {
             const keys = await listInner('peer-identity:');
-            return keys.map((fullKey) => fullKey.slice(key('peer-identity:').length));
+            // HB-1015 addendum 17: same suffix discipline as
+            // sessionAddresses — a foreign bare
+            // 'peer-identity:' key surfaced "" as an id.
+            const identifiers = [];
+            for (const fullKey of keys) {
+                try {
+                    identifiers.push(reqAdapterEntryId(fullKey.slice(key('peer-identity:').length), 'a peer identifier', 'peer-identity:'));
+                }
+                catch {
+                    // A foreign suffix outside the entry-id
+                    // domain names no pin this store holds.
+                }
+            }
+            return identifiers;
         },
         async loadPreKeyHighWater() {
             const text = await get('pre-key-high-water');
@@ -1297,8 +2126,10 @@ const buildAuthState = (store, options, ownsStore) => {
                 return undefined;
             }
             const value = Number(text);
-            if (!Number.isSafeInteger(value) || value < 0 || String(value) !== text) {
-                fail('corrupt-record', 'a stored pre-key high-water mark is not a non-negative integer');
+            // HB-1015 addendum 6: mirror the save domain
+            // (≤ 0x7fffffff) at load.
+            if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fffffff || String(value) !== text) {
+                fail('corrupt-record', 'a stored pre-key high-water mark is not an integer in the pre-key id domain');
             }
             return value;
         },
@@ -1320,7 +2151,9 @@ const buildAuthState = (store, options, ownsStore) => {
                 // the same way), so the new mark is written and a later
                 // load reads it back.
                 const parsed = currentText === undefined ? undefined : Number(currentText);
-                const current = parsed === undefined || !Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== currentText ? undefined : parsed;
+                const current = parsed === undefined || !Number.isSafeInteger(parsed) || parsed < 0 || parsed > 0x7fffffff || String(parsed) !== currentText
+                    ? undefined
+                    : parsed;
                 // Monotonic, matching the in-memory store: a stale writer
                 // never moves the mark backwards.
                 if (current === undefined || value > current) {
@@ -1329,19 +2162,20 @@ const buildAuthState = (store, options, ownsStore) => {
             });
         },
         async loadSenderKeyState(stateKey) {
-            const text = await get(`sender-key:${stateKey}`);
+            const validStateKey = reqAdapterEntryId(stateKey, 'a sender-key state key', 'sender-key:');
+            const text = await get(`sender-key:${validStateKey}`);
             return text === undefined ? undefined : decodeSenderKeyState(text);
         },
         async saveSenderKeyState(stateKey, state) {
             // HB-625 addendum 9: whitespace-only state keys too.
-            if (typeof stateKey !== 'string' || stateKey.length > MAX_KEY_LENGTH || stateKey.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(stateKey)) {
-                fail('invalid-id', 'a sender-key state key must be a non-empty string without whitespace or control characters');
+            if (typeof stateKey !== 'string' || stateKey.length > entryCapFor('sender-key:') || stateKey.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(stateKey)) {
+                fail('invalid-id', `a sender-key state key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('sender-key:')}-character entry cap for this namespace`);
             }
             // HB-1004 add. 2: encode at the head, like savePreKey.
             const encoded = encodeSenderKeyState(state);
-            await serializeCollection('sender-key:', async () => {
+            await serializeCollection('sender-key:', async (rescueOrigin) => {
                 await set(`sender-key:${stateKey}`, encoded);
-                await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`));
+                await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin);
             });
         },
         // HB-695 addendum 2 (adapter facet): the optional durable slot
@@ -1352,7 +2186,8 @@ const buildAuthState = (store, options, ownsStore) => {
         // provider bounds the list per state key before saving; the
         // adapter validates and persists it verbatim.
         async loadRetiredSenderKeyIds(stateKey) {
-            const text = await get(`retired-sender-key-ids:${stateKey}`);
+            const validStateKey = reqAdapterEntryId(stateKey, 'a retired sender-key state key', 'retired-sender-key-ids:');
+            const text = await get(`retired-sender-key-ids:${validStateKey}`);
             if (text === undefined) {
                 return undefined;
             }
@@ -1369,25 +2204,77 @@ const buildAuthState = (store, options, ownsStore) => {
             // HB-1015 addendum 4: the save-side 64-entry cap and u32
             // id range bind the stored list too — a 1.000-entry list
             // was re-parsed whole on every load.
-            if (parsed.length > 64) {
-                fail('corrupt-record', 'a stored retired sender-key id list holds more than 64 entries');
+            // HB-982 addendum 38: the cap counts UNIQUE ids — a
+            // stored list of 65 copies of one id is one retired
+            // id, not a corrupt record.
+            const loadedIds = [];
+            const seenLoaded = new Set();
+            // HB-982 addendum 75: the load walk takes the
+            // save side's examined budget — the unique cap
+            // alone let a stored list of millions of copies
+            // of one id (inside the 8 MiB value cap) be
+            // walked whole on every load.
+            let examinedLoaded = 0;
+            for (const rawId of parsed) {
+                examinedLoaded += 1;
+                if (examinedLoaded > 64 * 64) {
+                    fail('corrupt-record', 'a stored retired sender-key id list examines more entries than the examined budget');
+                }
+                const id = reqStoredId(rawId, 'retired sender-key id', 0, 0xffffffff);
+                if (seenLoaded.has(id)) {
+                    continue;
+                }
+                if (loadedIds.length >= 64) {
+                    fail('corrupt-record', 'a stored retired sender-key id list holds more than 64 entries');
+                }
+                seenLoaded.add(id);
+                loadedIds.push(id);
             }
-            return parsed.map((id) => reqStoredId(id, 'retired sender-key id', 0, 0xffffffff));
+            return loadedIds;
         },
         async saveRetiredSenderKeyIds(stateKey, keyIds) {
             // HB-625 addendum 9: whitespace-only state keys too.
-            if (typeof stateKey !== 'string' || stateKey.length > MAX_KEY_LENGTH || stateKey.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(stateKey)) {
-                fail('invalid-id', 'a retired sender-key state key must be a non-empty string without whitespace or control characters');
+            if (typeof stateKey !== 'string' || stateKey.length > entryCapFor('retired-sender-key-ids:') || stateKey.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(stateKey)) {
+                fail('invalid-id', `a retired sender-key state key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('retired-sender-key-ids:')}-character entry cap for this namespace`);
             }
             if (!Array.isArray(keyIds)) {
                 fail('invalid-record', 'retired sender-key ids must be an array');
             }
             // HB-625 addendum 8: the per-state retired-id cap the
             // in-memory store enforces (64) applies here too.
-            if (keyIds.length > 64) {
-                fail('invalid-record', 'retired sender-key ids hold at most 64 entries');
+            // HB-982 addendum 38: dedupe during the walk and cap
+            // the UNIQUE ids, mirroring the in-memory store — a
+            // duplicate-laden save stored every copy verbatim.
+            const ids = [];
+            const seenIds = new Set();
+            let examinedIds = 0;
+            // HB-1004 addendum 153: the walk is guarded like
+            // the memory store's (addendum 150) — a Proxy
+            // iterator throwing mid-walk escaped raw instead
+            // of the invalid-record verdict.
+            try {
+                for (const rawId of keyIds) {
+                    examinedIds += 1;
+                    if (examinedIds > 64 * 64) {
+                        fail('invalid-record', 'retired sender-key ids hold at most 64 entries');
+                    }
+                    const id = reqId(rawId, 'retired sender-key id', 0, 0xffffffff);
+                    if (seenIds.has(id)) {
+                        continue;
+                    }
+                    if (ids.length >= 64) {
+                        fail('invalid-record', 'retired sender-key ids hold at most 64 entries');
+                    }
+                    seenIds.add(id);
+                    ids.push(id);
+                }
             }
-            const ids = keyIds.map((id) => reqId(id, 'retired sender-key id', 0, 0xffffffff));
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                fail('invalid-record', 'retired sender-key ids could not be read (an accessor threw)');
+            }
             // HB-788: this save used to be a bare set — the sixth
             // signal collection grew without bound (1,001 state keys
             // persisted, zero evictions) while the in-memory store
@@ -1396,9 +2283,131 @@ const buildAuthState = (store, options, ownsStore) => {
             // like every other collection; evictions are reported
             // under the existing 'senderKey' kind, the collection's
             // family in both stores' eviction vocabularies.
-            await serializeCollection('retired-sender-key-ids:', async () => {
-                await set(`retired-sender-key-ids:${stateKey}`, JSON.stringify(ids));
-                await enforceCap('retired-sender-key-ids:', MAX_ADAPTER_RETIRED_SENDER_KEY_STATES, false, 'senderKey', key(`retired-sender-key-ids:${stateKey}`));
+            const encodedIds = JSON.stringify(ids);
+            await serializeCollection('retired-sender-key-ids:', async (rescueOrigin) => {
+                await set(`retired-sender-key-ids:${stateKey}`, encodedIds);
+                await enforceCap('retired-sender-key-ids:', MAX_ADAPTER_RETIRED_SENDER_KEY_STATES, false, 'senderKey', key(`retired-sender-key-ids:${stateKey}`), encodedIds, rescueOrigin);
+            });
+        },
+        // HB-1044 addendum 1 (adapter facet): the optional durable
+        // slot for group sender-key holder snapshots, persisted
+        // under the adapter's own key discipline like the retired
+        // slot above — without it departure detection on this
+        // backend was service-memory only and a restart forgot
+        // every holder, so a member who left while the service
+        // was down kept decrypting under the unrotated chain.
+        async loadGroupSenderKeyHolders(groupId) {
+            const validGroupId = reqAdapterEntryId(groupId, 'a group sender-key holders key', 'group-sender-key-holders:');
+            const text = await get(`group-sender-key-holders:${validGroupId}`);
+            if (text === undefined) {
+                return undefined;
+            }
+            const parsed = parseJsonRecord(text, 'a stored group sender-key holders record');
+            const keyId = reqStoredId(parsed['keyId'], 'group sender-key holders keyId', 0, 0xffffffff);
+            const loadList = (raw, what) => {
+                if (!Array.isArray(raw)) {
+                    fail('corrupt-record', `${what} must be a JSON array of holder ids`);
+                }
+                const loaded = [];
+                const seenLoaded = new Set();
+                let examinedLoaded = 0;
+                for (const rawHolder of raw) {
+                    examinedLoaded += 1;
+                    if (examinedLoaded > 1024 * 64) {
+                        fail('corrupt-record', `${what} examines more entries than the examined budget`);
+                    }
+                    const holder = reqStoredString(rawHolder, 'group sender-key holder');
+                    if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
+                        fail('corrupt-record', 'a stored group sender-key holder is not a valid holder id');
+                    }
+                    if (seenLoaded.has(holder)) {
+                        continue;
+                    }
+                    if (loaded.length >= 1024) {
+                        fail('corrupt-record', `${what} holds more than 1024 entries`);
+                    }
+                    seenLoaded.add(holder);
+                    loaded.push(holder);
+                }
+                return loaded;
+            };
+            const holders = loadList(parsed['holders'], 'a stored group sender-key holders list');
+            const previousRaw = parsed['previousHolders'];
+            return {
+                keyId,
+                holders,
+                ...(previousRaw !== undefined
+                    ? { previousHolders: loadList(previousRaw, 'a stored group sender-key previous holders list') }
+                    : {})
+            };
+        },
+        async saveGroupSenderKeyHolders(groupId, holders) {
+            if (typeof groupId !== 'string' || groupId.length > entryCapFor('group-sender-key-holders:') || groupId.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(groupId)) {
+                fail('invalid-id', `a group sender-key holders key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('group-sender-key-holders:')}-character entry cap for this namespace`);
+            }
+            if (holders === null || typeof holders !== 'object' || Array.isArray(holders)) {
+                fail('invalid-record', 'group sender-key holders must be an object');
+            }
+            let keyIdRaw;
+            let holdersRaw;
+            let previousRaw;
+            try {
+                keyIdRaw = holders.keyId;
+                holdersRaw = holders.holders;
+                previousRaw = holders.previousHolders;
+            }
+            catch {
+                fail('invalid-record', 'group sender-key holders could not be read (an accessor threw)');
+            }
+            const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff);
+            const validateList = (raw, what) => {
+                if (!Array.isArray(raw)) {
+                    fail('invalid-record', `${what} must be an array`);
+                }
+                const copied = [];
+                const seen = new Set();
+                let examined = 0;
+                try {
+                    for (const rawHolder of raw) {
+                        examined += 1;
+                        if (examined > 1024 * 64) {
+                            fail('invalid-record', `${what} hold at most 1024 entries`);
+                        }
+                        if (typeof rawHolder !== 'string') {
+                            fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters');
+                        }
+                        const holder = rawHolder;
+                        if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
+                            fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters');
+                        }
+                        if (seen.has(holder)) {
+                            continue;
+                        }
+                        if (copied.length >= 1024) {
+                            fail('invalid-record', `${what} hold at most 1024 entries`);
+                        }
+                        seen.add(holder);
+                        copied.push(holder);
+                    }
+                }
+                catch (error) {
+                    if (error instanceof KernelError) {
+                        throw error;
+                    }
+                    fail('invalid-record', `${what} could not be read (an accessor threw)`);
+                }
+                return copied;
+            };
+            const encoded = JSON.stringify({
+                keyId,
+                holders: validateList(holdersRaw, 'group sender-key holders'),
+                ...(previousRaw !== undefined
+                    ? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
+                    : {})
+            });
+            await serializeCollection('group-sender-key-holders:', async (rescueOrigin) => {
+                await set(`group-sender-key-holders:${groupId}`, encoded);
+                await enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin);
             });
         }
     };
@@ -1427,57 +2436,115 @@ const buildAuthState = (store, options, ownsStore) => {
             // clear can resurrect a record after it resolves — the
             // same discipline HB-913 gave single-record removals.
             sharedChains.epoch += 1;
-            await Promise.all([...collectionTails.values()]);
-            // HB-1014 addendum 2: a dispose landing while this
-            // clear waited must stop the sweep — assertOpen was
-            // only at the head, so the delete loop ran to
-            // completion on a closed auth state.
-            assertOpen();
-            const listed = await storeMethods.list(prefix);
-            assertOpen();
-            if (!Array.isArray(listed)) {
-                fail('corrupt-record', 'a backend key list must be an array of key strings');
-            }
-            // HB-1015 addendum 3: per-key isolation. One foreign
-            // entry in this namespace (over the key cap, NUL-bearing,
-            // non-string) used to throw out of the first delete and
-            // leave the credentials undeleted — a logout that
-            // silently kept the session. Every deletable key is
-            // attempted; failures are collected and reported only
-            // after the sweep, so the residue is named, never hidden,
-            // and never blocks the rest.
-            const seen = new Set();
-            let firstFailure;
-            let failureCount = 0;
-            const noteFailure = (err) => {
-                failureCount += 1;
-                if (firstFailure === undefined)
-                    firstFailure = err;
-            };
-            for (const entry of listed) {
+            // HB-1014 addendum 5: raise the sweep depth in the
+            // same synchronous step as the epoch bump, so no
+            // save can be issued into the gap between them.
+            // serializeCollection refuses every task gated
+            // while a sweep runs, and the finally below bumps
+            // the epoch once more so a task issued during the
+            // sweep but gated only after it is stale too.
+            sharedChains.clearDepth += 1;
+            try {
+                await Promise.all([...collectionTails.values()]);
+                // HB-1014 addendum 2: a dispose landing while this
+                // clear waited must stop the sweep — assertOpen was
+                // only at the head, so the delete loop ran to
+                // completion on a closed auth state.
                 assertOpen();
-                if (typeof entry !== 'string') {
-                    noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list holds a non-string key'));
-                    continue;
+                const listed = await storeMethods.list(prefix);
+                assertOpen();
+                if (!Array.isArray(listed)) {
+                    fail('corrupt-record', 'a backend key list must be an array of key strings');
                 }
-                if (!entry.startsWith(prefix) || seen.has(entry))
-                    continue;
-                seen.add(entry);
-                if (entry.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(entry)) {
-                    noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list holds a key outside the store key cap', {
-                        length: entry.length
-                    }));
-                    continue;
-                }
+                // HB-1015 addendum 3: per-key isolation. One foreign
+                // entry in this namespace (over the key cap, NUL-bearing,
+                // non-string) used to throw out of the first delete and
+                // leave the credentials undeleted — a logout that
+                // silently kept the session. Every deletable key is
+                // attempted; failures are collected and reported only
+                // after the sweep, so the residue is named, never hidden,
+                // and never blocks the rest.
+                const seen = new Set();
+                let firstFailure;
+                let failureCount = 0;
+                const noteFailure = (err) => {
+                    failureCount += 1;
+                    if (firstFailure === undefined)
+                        firstFailure = err;
+                };
+                let enumerated = 0;
+                // HB-1004 addendum 146: a throwing element getter
+                // mid-sweep is collected as a failure and reported
+                // after the sweep — never a raw escape that hides
+                // which keys were already deleted.
+                // HB-1004 addendum 153: the iterator acquisition
+                // is collected the same way — it threw raw before
+                // the sweep could report anything.
+                let listedIterator;
                 try {
-                    await storeMethods.delete(entry);
+                    listedIterator = listed[Symbol.iterator]();
                 }
-                catch (err) {
-                    noteFailure(err);
+                catch {
+                    noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
+                }
+                for (;;) {
+                    if (listedIterator === undefined) {
+                        break;
+                    }
+                    let step = { done: true, value: undefined };
+                    let entry;
+                    try {
+                        step = listedIterator.next();
+                        if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                            noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
+                            break;
+                        }
+                        if (step.done === true) {
+                            break;
+                        }
+                        entry = step.value;
+                    }
+                    catch {
+                        noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
+                        break;
+                    }
+                    // HB-982 addendum 26: bound the sweep — past the
+                    // enumeration cap the residue is reported as a
+                    // failure (after the deletable keys already seen
+                    // were attempted), never walked whole.
+                    enumerated += 1;
+                    if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+                        noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list enumerates more keys than the enumeration cap'));
+                        break;
+                    }
+                    assertOpen();
+                    if (typeof entry !== 'string') {
+                        noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list holds a non-string key'));
+                        continue;
+                    }
+                    if (!entry.startsWith(prefix) || seen.has(entry))
+                        continue;
+                    seen.add(entry);
+                    if (entry.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(entry)) {
+                        noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list holds a key outside the store key cap', {
+                            length: entry.length
+                        }));
+                        continue;
+                    }
+                    try {
+                        await storeMethods.delete(entry);
+                    }
+                    catch (err) {
+                        noteFailure(err);
+                    }
+                }
+                if (failureCount > 0) {
+                    throw firstFailure;
                 }
             }
-            if (failureCount > 0) {
-                throw firstFailure;
+            finally {
+                sharedChains.clearDepth -= 1;
+                sharedChains.epoch += 1;
             }
         },
         dispose() {
@@ -1530,6 +2597,8 @@ const FILE_LOCK_FUTURE_TOLERANCE_MS = 5_000;
 // (30 s, or ~35 s for a lock stamped a few seconds in the future),
 // so 60 s leaves margin while still bounding a wedged writer.
 const FILE_LOCK_TIMEOUT_MS = 60_000;
+/** HB-974 addendum 13: written ceiling on the file-lock deadline (one hour). */
+const MAX_FILE_LOCK_TIMEOUT_MS = 3_600_000;
 // HB-2026-1112-14 add. 3: a temp file older than this whose writer
 // process is dead is residue of a crashed write and is swept at cold
 // load. A live write holds its temp for milliseconds, so 60 s is far
@@ -1575,9 +2644,35 @@ export class SingleFileKeyValueStore {
             throw new ConfigError('invalid-auth-path', 'useSingleFileAuthState needs a non-empty file path');
         }
         this.path = path;
-        const timeoutMs = options?.fileLockTimeoutMs;
-        this.fileLockTimeoutMs =
-            typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : FILE_LOCK_TIMEOUT_MS;
+        if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+            throw new ConfigError('invalid-options', 'single-file auth-state options must be an object when supplied', {
+                received: options === null ? 'null' : typeof options
+            });
+        }
+        // HB-1004 addendum 125: a throwing timeout getter is the
+        // invalid-file-lock-timeout verdict, never raw.
+        let timeoutMs;
+        try {
+            timeoutMs = options?.fileLockTimeoutMs;
+        }
+        catch {
+            throw new ConfigError('invalid-file-lock-timeout', 'fileLockTimeoutMs could not be read');
+        }
+        // HB-975 addendum 27: only an absent timeout defaults — an
+        // explicit null (or other non-positive value) is a config
+        // mistake, not a request for the default deadline.
+        // HB-974 addendum 13: the lock deadline is a written
+        // domain, not a clamp — a fractional timeout used to
+        // be rounded silently and an astronomical one clamped
+        // to the timer ceiling, so the deadline the host
+        // configured was never the deadline in force.
+        if (timeoutMs !== undefined &&
+            (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_FILE_LOCK_TIMEOUT_MS)) {
+            throw new ConfigError('invalid-file-lock-timeout', `fileLockTimeoutMs must be an integer in 1..${MAX_FILE_LOCK_TIMEOUT_MS} when supplied`, {
+                received: timeoutMs === null ? 'null' : typeof timeoutMs
+            });
+        }
+        this.fileLockTimeoutMs = timeoutMs === undefined ? FILE_LOCK_TIMEOUT_MS : timeoutMs;
     }
     assertOpen() {
         if (this.closed) {
@@ -1726,6 +2821,19 @@ export class SingleFileKeyValueStore {
             };
             for (;;) {
                 const before = await this.statStamp();
+                // HB-1008 addendum 1: refuse an over-cap file from
+                // its stat size BEFORE reading it — the text cap
+                // used to be checked only after readFile had
+                // already pulled the whole (129 MiB) file into
+                // memory. The cap bounds load memory, so the
+                // byte size is the honest pre-read measure; the
+                // post-read text check below still applies.
+                if (before !== undefined && before !== null && before.size > MAX_FILE_TEXT_LENGTH) {
+                    fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
+                        path: this.path,
+                        length: before.size
+                    });
+                }
                 let text;
                 try {
                     text = await readFile(this.path, 'utf8');
@@ -1787,10 +2895,17 @@ export class SingleFileKeyValueStore {
                     // could never write itself — list() returned a
                     // key get()/delete() then refused, wedging
                     // clearAll() before it reached the creds.
+                    // HB-1018 addendum 81: a lone-surrogate
+                    // VALUE is refused on load like the set
+                    // path refuses it (addendum 57) — the
+                    // key side already refused it through
+                    // KEY_FORBIDDEN_CHARS, the value side
+                    // loaded it verbatim from a foreign file.
                     if (entryKey.length === 0 ||
                         entryKey.length > MAX_KEY_LENGTH ||
                         KEY_FORBIDDEN_CHARS.test(entryKey) ||
-                        entryValue.length > MAX_VALUE_LENGTH) {
+                        entryValue.length > MAX_VALUE_LENGTH ||
+                        hasLoneSurrogate(entryValue)) {
                         fail('corrupt-file', 'the single-file auth store carries an entry outside the key/value caps', {
                             path: this.path,
                             keyLength: entryKey.length,
@@ -1874,9 +2989,54 @@ export class SingleFileKeyValueStore {
         for (;;) {
             try {
                 const handle = await open(lockPath, 'wx', 0o600);
-                await handle.close();
-                return async () => {
+                // HB-755 addendum 5: the lock carries an ownership
+                // token (plus its inode identity below). Existence
+                // alone used to be the lock, so a holder whose lock
+                // had been stolen unlinked the STEALER's live lock
+                // on release and reopened the clobber window the
+                // lock exists to close.
+                const token = `${process.pid}:${this.instanceId}:${randomBytes(8).toString('hex')}`;
+                let held;
+                try {
+                    await handle.writeFile(token);
+                    held = await handle.stat();
+                }
+                catch (error) {
+                    await handle.close().catch(() => undefined);
                     await unlink(lockPath).catch(() => undefined);
+                    throw error;
+                }
+                await handle.close();
+                const releasePath = `${lockPath}.release-${this.instanceId}-${randomBytes(6).toString('hex')}`;
+                return async () => {
+                    // Release only what is still ours: if the lock
+                    // file was replaced (stolen, then re-created by
+                    // its new holder), its inode differs and it is
+                    // left untouched.
+                    const current = await stat(lockPath).catch(() => undefined);
+                    if (current === undefined || current.dev !== held.dev || current.ino !== held.ino) {
+                        return;
+                    }
+                    // Move our lock aside atomically and verify the
+                    // moved file before unlinking it: a swap between
+                    // the stat above and the rename would otherwise
+                    // unlink a foreign lock. A moved foreign lock is
+                    // restored by hard link (which refuses to
+                    // overwrite a third holder's lock) instead.
+                    try {
+                        await rename(lockPath, releasePath);
+                    }
+                    catch {
+                        return;
+                    }
+                    const moved = await stat(releasePath).catch(() => undefined);
+                    const movedToken = await readFile(releasePath, 'utf8').catch(() => undefined);
+                    if (moved !== undefined && moved.dev === held.dev && moved.ino === held.ino && movedToken === token) {
+                        await unlink(releasePath).catch(() => undefined);
+                        return;
+                    }
+                    await link(releasePath, lockPath).catch(() => undefined);
+                    await unlink(releasePath).catch(() => undefined);
                 };
             }
             catch (error) {
@@ -1888,9 +3048,31 @@ export class SingleFileKeyValueStore {
             // HB-755 add. 3: steal a lock that is stale by age, or
             // stamped in the future beyond clock tolerance — either
             // way no live holder can be behind it.
+            // HB-755 addendum 5: the steal renames the stale lock to
+            // a unique name instead of unlinking the path — two
+            // stealers unlinking by path could each delete the
+            // other's freshly created lock. Only the stealer whose
+            // rename wins proceeds; the renamed file is verified to
+            // still be the stale lock that was judged (a fresh lock
+            // created after the judged one was released is restored,
+            // never stolen).
             if (info !== undefined &&
                 (Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)) {
-                await unlink(lockPath).catch(() => undefined);
+                const stealPath = `${lockPath}.steal-${this.instanceId}-${randomBytes(6).toString('hex')}`;
+                try {
+                    await rename(lockPath, stealPath);
+                }
+                catch {
+                    continue;
+                }
+                const stolen = await stat(stealPath).catch(() => undefined);
+                if (stolen !== undefined && stolen.dev === info.dev && stolen.ino === info.ino) {
+                    await unlink(stealPath).catch(() => undefined);
+                }
+                else {
+                    await link(stealPath, lockPath).catch(() => undefined);
+                    await unlink(stealPath).catch(() => undefined);
+                }
                 continue;
             }
             // HB-755 add. 3: a lock that is neither stealable nor
@@ -1907,7 +3089,11 @@ export class SingleFileKeyValueStore {
     }
     enqueueWrite(mutate) {
         const run = async () => {
-            await mkdir(dirname(this.path), { recursive: true });
+            // HB-646 addendum 1: the directory holding key
+            // material is created owner-only, like the file —
+            // the default mode left it world-traversable under
+            // a permissive umask.
+            await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
             const release = await this.acquireFileLock();
             try {
                 await this.persistWrite(mutate);
@@ -1925,7 +3111,13 @@ export class SingleFileKeyValueStore {
     }
     async persistWrite(mutate) {
         this.writeCounter += 1;
-        const tempPath = `${this.path}.tmp-${process.pid}-${this.instanceId}-${this.writeCounter}`;
+        // HB-1036 addendum 1: the temp path is allocated per
+        // write pass under a fresh random suffix and opened
+        // 'wx' (see the allocation below) — it is a let, not
+        // a per-write constant, because a reload pass must
+        // never reopen a path an earlier pass (or a planted
+        // symlink) already occupies.
+        let tempPath;
         let next = new Map();
         let tempWritten = false;
         // HB-755 addendum 1: the HB-755 stamp check in loadMap()
@@ -1949,11 +3141,12 @@ export class SingleFileKeyValueStore {
         // the auth state, key material included. A failure after
         // the temp was written used to leave it orphaned on disk —
         // the only unlink lived on the no-op early return. The temp
-        // name is unique per write (pid + instanceId +
-        // writeCounter), so a best-effort unlink on every exit path
-        // can never touch another writer's temp; after a successful
-        // rename the path is already gone and the unlink is a
-        // swallowed ENOENT.
+        // name is unique per write pass (pid + instanceId +
+        // writeCounter + random suffix, HB-1036 addendum 1), so a
+        // best-effort unlink on every exit path can never touch
+        // another writer's temp; after a successful rename the
+        // path is already gone and the unlink is a swallowed
+        // ENOENT.
         // HB-956: the reload loop below is bounded by the same
         // deadline discipline as loadMap's — a writer whose snapshot
         // keeps being invalidated by external renames must fail with
@@ -1965,17 +3158,47 @@ export class SingleFileKeyValueStore {
                 const loadedStamp = this.stampKnown ? this.fileStamp : undefined;
                 const candidate = new Map(current);
                 if (!mutate(candidate)) {
-                    if (tempWritten) {
+                    if (tempWritten && tempPath !== undefined) {
                         // An earlier pass of this write persisted a temp
                         // file the reload made unnecessary (the mutation
                         // is already reflected on disk); remove it
                         // best-effort rather than littering the directory.
                         await unlink(tempPath).catch(() => undefined);
                     }
+                    // HB-646 addendum 1: the no-op path still
+                    // tightens a pre-existing file's mode — a
+                    // delete of an absent key used to return
+                    // before the chmod below, leaving a 0644
+                    // creds file world-readable indefinitely.
+                    try {
+                        await chmod(this.path, 0o600);
+                    }
+                    catch {
+                        // Permission modes are not supported on every platform.
+                    }
                     return;
+                }
+                // HB-1008 addendum 1: the aggregate caps bind at
+                // WRITE time too — they were enforced only on
+                // load, so one lawful set past 50,000 entries (or
+                // past the text cap) persisted a file no later
+                // instance could ever load, locking every
+                // namespace in it. Refuse the mutation before
+                // the rename, leaving the on-disk file loadable.
+                if (candidate.size > MAX_FILE_ENTRIES) {
+                    fail('file-too-large', 'the single-file auth store entry cap would be exceeded by this write', {
+                        path: this.path,
+                        entries: candidate.size
+                    });
                 }
                 next = candidate;
                 const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) });
+                if (payload.length > MAX_FILE_TEXT_LENGTH) {
+                    fail('file-too-large', 'the single-file auth store size cap would be exceeded by this write', {
+                        path: this.path,
+                        length: payload.length
+                    });
+                }
                 // The file holds private key material, so it is created
                 // owner-only (HB-646 / SCAN-S2) instead of inheriting the
                 // process umask, and the rename target is chmodded as well
@@ -1994,7 +3217,39 @@ export class SingleFileKeyValueStore {
                 // itself is durable. The directory sync is best-effort:
                 // platforms that cannot sync a directory handle must not
                 // fail the save.
-                const handle = await open(tempPath, 'w', 0o600);
+                //
+                // HB-1036 addendum 1: the temp is opened 'wx'
+                // (O_EXCL) under a fresh random suffix, never
+                // 'w' at the predictable counter name — 'w'
+                // followed a symlink pre-planted at the next
+                // counter name, writing the whole creds JSON
+                // (private key material included) into the
+                // symlink's victim file and then renaming the
+                // symlink itself into place as the auth file.
+                // An existing path is never written through; a
+                // collision retries under a fresh name, and a
+                // reload pass first removes the temp its
+                // earlier pass wrote so passes never litter.
+                if (tempPath !== undefined) {
+                    await unlink(tempPath).catch(() => undefined);
+                    tempPath = undefined;
+                }
+                let handle;
+                for (let attempt = 0; attempt < 8 && handle === undefined; attempt += 1) {
+                    const candidateTemp = `${this.path}.tmp-${process.pid}-${this.instanceId}-${this.writeCounter}-${randomBytes(6).toString('hex')}`;
+                    try {
+                        handle = await open(candidateTemp, 'wx', 0o600);
+                        tempPath = candidateTemp;
+                    }
+                    catch (error) {
+                        if (error.code !== 'EEXIST') {
+                            throw error;
+                        }
+                    }
+                }
+                if (handle === undefined || tempPath === undefined) {
+                    return fail('write-failed', 'could not allocate a unique temp file for the single-file auth store', { path: this.path });
+                }
                 try {
                     await handle.writeFile(payload, 'utf8');
                     await handle.sync();
@@ -2019,7 +3274,9 @@ export class SingleFileKeyValueStore {
             }
         }
         finally {
-            await unlink(tempPath).catch(() => undefined);
+            if (tempPath !== undefined) {
+                await unlink(tempPath).catch(() => undefined);
+            }
         }
         try {
             await chmod(this.path, 0o600);
@@ -2063,6 +3320,7 @@ export class SingleFileKeyValueStore {
         await this.enqueueWrite((next) => next.delete(key));
     }
     async list(prefix) {
+        checkListPrefix(prefix);
         const map = await this.loadMap();
         return [...map.keys()].filter((entry) => entry.startsWith(prefix));
     }
@@ -2077,7 +3335,14 @@ export const useSingleFileAuthState = (path, options = {}) => {
     // HB-1004 add. 27: read fileLockTimeoutMs once; the ternary
     // read it twice, so a getter answering a short deadline then
     // NaN silently fell back to the 60 s default.
-    const fileLockTimeoutMs = options.fileLockTimeoutMs;
+    // HB-1004 addendum 125: same guarded read at the factory.
+    let fileLockTimeoutMs;
+    try {
+        fileLockTimeoutMs = options.fileLockTimeoutMs;
+    }
+    catch {
+        throw new ConfigError('invalid-file-lock-timeout', 'fileLockTimeoutMs could not be read');
+    }
     return buildAuthState(new SingleFileKeyValueStore(path, fileLockTimeoutMs === undefined ? undefined : { fileLockTimeoutMs }), options, true);
 };
 const TABLE_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -2086,12 +3351,28 @@ const checkSqlClient = (client, factory) => {
     // locals, and return bound snapshots — re-reading them per
     // operation let a changing getter throw a raw TypeError past
     // this constructor guard.
-    const execute = client && typeof client === 'object' ? client.execute : undefined;
-    const query = client && typeof client === 'object' ? client.query : undefined;
+    // HB-1004 addendum 131: the method reads are guarded — a
+    // throwing execute getter escaped raw past this guard.
+    let execute;
+    let query;
+    try {
+        execute = client && typeof client === 'object' && !Array.isArray(client) ? client.execute : undefined;
+        query = client && typeof client === 'object' && !Array.isArray(client) ? client.query : undefined;
+    }
+    catch {
+        throw new ConfigError('invalid-sql-client', `${factory} SqlAuthClient methods could not be read`);
+    }
     if (typeof execute !== 'function' || typeof query !== 'function') {
         throw new ConfigError('invalid-sql-client', `${factory} needs a SqlAuthClient with execute/query methods`);
     }
-    return { execute: execute.bind(client), query: query.bind(client) };
+    // HB-676 addenda 58/65: adopt the client results so a
+    // then() returning a rejected promise cannot orphan.
+    return {
+        // HB-676 addendum 91: wrap the client's own throws
+        // like the adapter boundary (see callBackend).
+        execute: (sql, params) => callBackend('execute', () => execute.call(client, sql, params)),
+        query: (sql, params) => callBackend('query', () => query.call(client, sql, params))
+    };
 };
 export class SqlKeyValueStore {
     client;
@@ -2152,17 +3433,49 @@ export class SqlKeyValueStore {
         if (!Array.isArray(rows)) {
             fail('corrupt-record', 'a SQL auth-state query must answer an array of rows');
         }
-        const row = rows[0];
+        // HB-1015 addendum 7: k is the primary key, so a second
+        // row for one key is a corrupt answer — reading rows[0]
+        // silently picked one of two records.
+        // HB-1004 addendum 146: row field reads are guarded — a
+        // throwing k/v getter is the corrupt-record verdict.
+        let row;
+        let rowCount = 0;
+        try {
+            rowCount = rows.length;
+            row = rows[0];
+        }
+        catch {
+            fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
+        }
+        if (rowCount > 1) {
+            fail('corrupt-record', 'a SQL auth-state query answered more than one row for one key');
+        }
         if (row === undefined) {
             return undefined;
         }
         // HB-1015 addendum 2: the row's own k must be the key that
         // was asked for — a host client answering another key's
         // row handed that record's value to this reader.
-        if (!isRecord(row) || row['k'] !== key) {
+        let rowKey;
+        let rowValue;
+        try {
+            rowKey = isRecord(row) ? row['k'] : undefined;
+            rowValue = isRecord(row) ? row['v'] : undefined;
+        }
+        catch {
+            fail('corrupt-record', 'a stored SQL row could not be read (an accessor threw)');
+        }
+        if (!isRecord(row) || rowKey !== key) {
             fail('corrupt-record', 'a stored SQL row does not carry the requested key');
         }
-        return checkBackendValue(row['v'], 'a stored SQL value');
+        // HB-1015 addendum 13: a row that exists but carries
+        // no value is a corrupt record, not an absent one —
+        // checkBackendValue read undefined as absence and
+        // the load silently missed a stored record.
+        if (rowValue === undefined) {
+            fail('corrupt-record', 'a stored SQL row carries no value');
+        }
+        return checkBackendValue(rowValue, 'a stored SQL value');
     }
     async set(key, value) {
         checkKey(key);
@@ -2181,36 +3494,119 @@ export class SqlKeyValueStore {
         await this.client.execute(`DELETE FROM ${this.table} WHERE k = ${this.placeholder(1)}`, [key]);
     }
     async list(prefix) {
+        checkListPrefix(prefix);
         await this.ensureTable();
-        // Auth-state cardinality is the signal store's own budget
-        // (thousands, not millions), so a full key scan filtered here is
-        // proportionate and keeps the SQL identical across dialects.
-        const rows = await this.client.query(`SELECT k AS k, v AS v FROM ${this.table}`, []);
+        // HB-982 addendum 36: select the KEY column only — list
+        // runs after every collection save (enforceCap), and
+        // selecting v materialised every stored value (megabytes
+        // of key material) just to discard it.
+        // HB-982 addendum 91: the prefix filter runs IN the
+        // query — selecting the whole table and filtering
+        // here meant a shared table's foreign rows were all
+        // materialised and counted against the enumeration
+        // cap, so 50,001 foreign rows wedged list() for a
+        // namespace holding one key. LIKE wildcards in the
+        // prefix are escaped so a prefix naming '%' or '_'
+        // matches literally; the ESCAPE literal is spelled
+        // per dialect (a MySQL string literal needs the
+        // backslash doubled). LIKE case folding differs by
+        // dialect and collation, so the exact startsWith
+        // filter below stays authoritative — the query
+        // narrows, the code decides.
+        const likePattern = `${prefix.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`;
+        const escapeClause = this.dialect === 'mysql' ? "ESCAPE '\\\\'" : "ESCAPE '\\'";
+        const rows = await this.client.query(`SELECT k AS k FROM ${this.table} WHERE k LIKE ${this.placeholder(1)} ${escapeClause}`, [likePattern]);
         // HB-1015: validate each row's shape (see get) — a null
         // row used to throw a raw TypeError out of the map.
         if (!Array.isArray(rows)) {
             fail('corrupt-record', 'a SQL auth-state query must answer an array of rows');
         }
         const keys = [];
-        for (const row of rows) {
-            const rowKey = isRecord(row) ? row['k'] : undefined;
+        let enumerated = 0;
+        let walked = 0;
+        // HB-1004 addendum 153: the iterator acquisition
+        // takes the corrupt-record verdict next() already had.
+        let rowIterator;
+        try {
+            rowIterator = rows[Symbol.iterator]();
+        }
+        catch {
+            return fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
+        }
+        for (;;) {
+            let step = { done: true, value: undefined };
+            let row;
+            try {
+                step = rowIterator.next();
+                if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                    fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
+                }
+                if (step.done === true) {
+                    break;
+                }
+                row = step.value;
+            }
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
+            }
+            // HB-982 addendum 26: bound the row walk (see
+            // snapshotBackendKeys). HB-982 addendum 91: the
+            // walk bound counts every row stepped over (it
+            // terminates a non-conforming endless answer),
+            // while the enumeration cap below counts only
+            // rows carrying the prefix — foreign rows a
+            // client returns despite the query filter are
+            // stepped over, never counted against the cap
+            // that wedged list() on shared tables.
+            walked += 1;
+            if (walked > MAX_SQL_LIST_WALK) {
+                fail('corrupt-record', `a SQL auth-state key list walks more than ${MAX_SQL_LIST_WALK} rows`);
+            }
+            let rowKey;
+            try {
+                rowKey = isRecord(row) ? row['k'] : undefined;
+            }
+            catch {
+                fail('corrupt-record', 'a SQL auth-state row could not be read (an accessor threw)');
+            }
             if (typeof rowKey !== 'string') {
                 fail('corrupt-record', 'a SQL auth-state row must carry a string k');
+            }
+            if (!rowKey.startsWith(prefix)) {
+                continue;
+            }
+            enumerated += 1;
+            if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+                fail('corrupt-record', `a SQL auth-state key list enumerates more than ${MAX_BACKEND_KEY_ENUMERATION} keys`);
             }
             keys.push(rowKey);
         }
         // HB-1015 addendum 3: cap-check the keys that are ours
         // (see listInner) — a foreign over-cap row must not refuse
-        // the list, an own one is a corrupt record.
-        return checkBackendKeys(keys.filter((entry) => entry.startsWith(prefix)), 'a SQL auth-state key list');
+        // the list, an own one is a corrupt record. Only
+        // prefix-carrying rows were collected above.
+        return checkBackendKeys(keys, 'a SQL auth-state key list');
     }
 }
 const makeSqlAuthState = (client, dialect, options) => {
     // HB-808: options.table is dereferenced here, before
     // buildAuthState's own guard can run.
     checkOptionsShape(options);
-    const table = options.table;
-    return buildAuthState(new SqlKeyValueStore(client, dialect, table ?? 'auth_state'), options, true);
+    // HB-1004 addendum 125: a throwing table getter is a
+    // structured config refusal, never a raw escape.
+    let table;
+    try {
+        table = options.table;
+    }
+    catch {
+        throw new ConfigError('invalid-table', 'sql auth-state table could not be read');
+    }
+    // HB-975 addendum 27: only an absent table defaults — an
+    // explicit null reaches the store constructor's refusal.
+    return buildAuthState(new SqlKeyValueStore(client, dialect, table === undefined ? 'auth_state' : table), options, true);
 };
 export const useSqliteAuthState = (client, options = {}) => makeSqlAuthState(client, 'sqlite', options);
 export const useMysqlAuthState = (client, options = {}) => makeSqlAuthState(client, 'mysql', options);
@@ -2225,16 +3621,35 @@ export class MongoKeyValueStore {
         // locals, and keep bound snapshots — re-reading per
         // operation let a changing getter throw a raw TypeError
         // past this constructor guard.
-        const findOne = collection && typeof collection === 'object' ? collection.findOne : undefined;
-        const updateOne = collection && typeof collection === 'object' ? collection.updateOne : undefined;
-        const deleteOne = collection && typeof collection === 'object' ? collection.deleteOne : undefined;
-        const find = collection && typeof collection === 'object' ? collection.find : undefined;
+        // HB-1004 addendum 131: the method reads are guarded — a
+        // throwing findOne getter escaped raw past this guard.
+        let findOne;
+        let updateOne;
+        let deleteOne;
+        let find;
+        try {
+            findOne = collection && typeof collection === 'object' && !Array.isArray(collection) ? collection.findOne : undefined;
+            updateOne = collection && typeof collection === 'object' && !Array.isArray(collection) ? collection.updateOne : undefined;
+            deleteOne = collection && typeof collection === 'object' && !Array.isArray(collection) ? collection.deleteOne : undefined;
+            find = collection && typeof collection === 'object' && !Array.isArray(collection) ? collection.find : undefined;
+        }
+        catch {
+            throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState MongoAuthCollection methods could not be read');
+        }
         if (typeof findOne !== 'function' || typeof updateOne !== 'function' || typeof deleteOne !== 'function' || typeof find !== 'function') {
             throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState needs a MongoAuthCollection with findOne/updateOne/deleteOne/find methods');
         }
-        this.findOne = findOne.bind(collection);
-        this.updateOne = updateOne.bind(collection);
-        this.deleteOne = deleteOne.bind(collection);
+        // HB-676 addenda 58/65: adopt the collection results
+        // so a then() returning a rejected promise cannot orphan.
+        // HB-676 addendum 91: callBackend also wraps a method's
+        // own synchronous throw / plain rejection into
+        // auth-state/backend-failed, so direct users of this
+        // backend get the structured verdict too. `find` stays
+        // bound raw — it answers a cursor synchronously — and
+        // its call site in list() wraps the throw there.
+        this.findOne = (filter) => callBackend('findOne', () => findOne.call(collection, filter));
+        this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options));
+        this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter));
         this.find = find.bind(collection);
     }
     async get(key) {
@@ -2245,45 +3660,191 @@ export class MongoKeyValueStore {
         }
         // HB-1015 addendum 2: the document's own _id must be the
         // key that was asked for (see the SQL backend).
-        if (!isRecord(doc) || doc['_id'] !== key) {
+        // HB-1004 addendum 146: document field reads are
+        // guarded — a throwing _id/value getter is the
+        // corrupt-record verdict.
+        let docId;
+        let docValue;
+        try {
+            docId = isRecord(doc) ? doc['_id'] : undefined;
+            docValue = isRecord(doc) ? doc['value'] : undefined;
+        }
+        catch {
+            fail('corrupt-record', 'a stored document could not be read (an accessor threw)');
+        }
+        if (!isRecord(doc) || docId !== key) {
             fail('corrupt-record', 'a stored document does not carry the requested key');
+        }
+        // HB-1015 addendum 13: a document that exists but
+        // carries no value is corrupt, not absent (see the
+        // SQL backend).
+        if (docValue === undefined) {
+            fail('corrupt-record', 'a stored document carries no value');
         }
         // HB-1015: a document whose value is not a string used to
         // leak verbatim typed as a stored string.
-        return checkBackendValue(doc['value'], 'a stored document value');
+        return checkBackendValue(docValue, 'a stored document value');
     }
     async set(key, value) {
         checkKey(key);
         checkValue(value);
-        await this.updateOne({ _id: key }, { $set: { value } }, { upsert: true });
+        const ack = await this.updateOne({ _id: key }, { $set: { value } }, { upsert: true });
+        // HB-1015 addendum 7: a definitive no-write ack used to
+        // be discarded — set() resolved while no record landed.
+        // Only the definitive shapes refuse: an unacknowledged
+        // write, a null ack, or an acknowledged write that
+        // matched and upserted nothing. A void/undefined ack
+        // (the interface's Promise<unknown>) stays accepted.
+        if (ack === null) {
+            fail('write-failed', 'a document auth-state write answered no acknowledgement');
+        }
+        if (isRecord(ack)) {
+            let acknowledged;
+            let matched;
+            let upserted;
+            try {
+                acknowledged = ack['acknowledged'];
+                matched = ack['matchedCount'];
+                upserted = ack['upsertedCount'];
+            }
+            catch {
+                fail('write-failed', 'a document auth-state write acknowledgement could not be read (an accessor threw)');
+            }
+            if (acknowledged === false || (matched === 0 && upserted === 0)) {
+                fail('write-failed', 'a document auth-state write matched and upserted no document');
+            }
+        }
     }
     async delete(key) {
         checkKey(key);
-        await this.deleteOne({ _id: key });
+        const ack = await this.deleteOne({ _id: key });
+        // HB-1015 addendum 8: a definitive no-delete ack used
+        // to be discarded — delete() resolved while the
+        // record stayed stored. Only the definitive shapes
+        // refuse, mirroring set(): a null ack, or an
+        // unacknowledged delete. A deletedCount of 0 is the
+        // legitimate absent-key answer, and a void/undefined
+        // ack stays accepted.
+        if (ack === null) {
+            fail('write-failed', 'a document auth-state delete answered no acknowledgement');
+        }
+        if (isRecord(ack)) {
+            let acknowledged;
+            try {
+                acknowledged = ack['acknowledged'];
+            }
+            catch {
+                fail('write-failed', 'a document auth-state delete acknowledgement could not be read (an accessor threw)');
+            }
+            if (acknowledged === false) {
+                fail('write-failed', 'a document auth-state delete was not acknowledged');
+            }
+        }
     }
     async list(prefix) {
+        checkListPrefix(prefix);
         // HB-1015 addendum 1: a null cursor (or one without
         // toArray) from the host collection used to throw a raw
         // TypeError instead of the structured corrupt-record.
-        const cursor = this.find({});
+        // HB-982 addendum 36: ask the driver for this prefix's
+        // ids only — find({}) with no projection materialised
+        // every document's value on every list (which runs
+        // after every collection save). The prefix is
+        // regex-escaped; the startsWith filter below still
+        // binds whatever an adapter returns.
+        const filter = prefix.length > 0 ? { _id: { $regex: `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` } } : {};
+        // HB-676 addendum 91: find answers synchronously, so
+        // its own throw escaped raw past the cursor guard
+        // below — wrap it into the structured verdict.
+        let cursor;
+        try {
+            cursor = this.find(filter, { projection: { _id: 1 } });
+        }
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            fail('backend-failed', `the auth-state backend find failed: ${safeErrorMessage(err)}`, { operation: 'find' });
+        }
         // HB-1004 addendum 62: pin toArray exactly once — validating
         // one read and calling a second let a flipping getter throw
         // a raw TypeError past this structured guard.
-        const toArray = isRecord(cursor) ? cursor['toArray'] : undefined;
+        let toArray;
+        try {
+            toArray = isRecord(cursor) ? cursor['toArray'] : undefined;
+        }
+        catch {
+            fail('corrupt-record', 'a document auth-state cursor could not be read (an accessor threw)');
+        }
         if (typeof toArray !== 'function') {
             fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
         }
-        const docs = await toArray.call(cursor);
+        const docs = await callBackend('find', () => toArray.call(cursor));
         // HB-1015: a null document (or non-string _id) used to
         // throw a raw TypeError out of the map.
         if (!Array.isArray(docs)) {
             fail('corrupt-record', 'a document auth-state query must answer an array of documents');
         }
         const keys = [];
-        for (const doc of docs) {
-            const docId = isRecord(doc) ? doc['_id'] : undefined;
+        let enumerated = 0;
+        let walked = 0;
+        // HB-1004 addendum 153: the iterator acquisition
+        // takes the corrupt-record verdict next() already had.
+        let docIterator;
+        try {
+            docIterator = docs[Symbol.iterator]();
+        }
+        catch {
+            return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+        }
+        for (;;) {
+            let step = { done: true, value: undefined };
+            let doc;
+            try {
+                step = docIterator.next();
+                if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                    fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                }
+                if (step.done === true) {
+                    break;
+                }
+                doc = step.value;
+            }
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+            }
+            // HB-982 addendum 26: bound the document walk (see
+            // snapshotBackendKeys). HB-982 addendum 94: the
+            // walk bound counts every document stepped over
+            // (it terminates a non-conforming endless answer),
+            // while the enumeration cap below counts only
+            // documents carrying the prefix — foreign documents
+            // a legacy adapter returns despite the query filter
+            // are stepped over, never counted against the cap
+            // that wedged list() on shared collections.
+            walked += 1;
+            if (walked > MAX_MONGO_LIST_WALK) {
+                fail('corrupt-record', `a document auth-state key list walks more than ${MAX_MONGO_LIST_WALK} documents`);
+            }
+            let docId;
+            try {
+                docId = isRecord(doc) ? doc['_id'] : undefined;
+            }
+            catch {
+                fail('corrupt-record', 'a document auth-state entry could not be read (an accessor threw)');
+            }
             if (typeof docId !== 'string') {
                 fail('corrupt-record', 'a document auth-state entry must carry a string _id');
+            }
+            if (!docId.startsWith(prefix)) {
+                continue;
+            }
+            enumerated += 1;
+            if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+                fail('corrupt-record', `a document auth-state key list enumerates more than ${MAX_BACKEND_KEY_ENUMERATION} keys`);
             }
             keys.push(docId);
         }
@@ -2295,7 +3856,7 @@ export class MongoKeyValueStore {
 export const useMongoAuthState = (collection, options = {}) => {
     return buildAuthState(new MongoKeyValueStore(collection), options, true);
 };
-const REDIS_PREFIX_SHAPE = /^[^\s*?[\]\\\u0000-\u001f\u007f]{1,64}$/;
+const REDIS_PREFIX_SHAPE = /^[^\s*?[\]\\\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]{1,64}$/;
 export class RedisKeyValueStore {
     getCommand;
     setCommand;
@@ -2305,20 +3866,38 @@ export class RedisKeyValueStore {
     constructor(client, keyPrefix = 'auth:') {
         // HB-1004 add. 39: read each method once, validate the
         // locals, and keep bound snapshots (see MongoKeyValueStore).
-        const get = client && typeof client === 'object' ? client.get : undefined;
-        const set = client && typeof client === 'object' ? client.set : undefined;
-        const del = client && typeof client === 'object' ? client.del : undefined;
-        const keys = client && typeof client === 'object' ? client.keys : undefined;
+        // HB-1004 addendum 131: the method reads are guarded — a
+        // throwing get getter escaped raw past this guard.
+        let get;
+        let set;
+        let del;
+        let keys;
+        try {
+            get = client && typeof client === 'object' && !Array.isArray(client) ? client.get : undefined;
+            set = client && typeof client === 'object' && !Array.isArray(client) ? client.set : undefined;
+            del = client && typeof client === 'object' && !Array.isArray(client) ? client.del : undefined;
+            keys = client && typeof client === 'object' && !Array.isArray(client) ? client.keys : undefined;
+        }
+        catch {
+            throw new ConfigError('invalid-redis-client', 'useRedisAuthState RedisAuthClient methods could not be read');
+        }
         if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof keys !== 'function') {
             throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs a RedisAuthClient with get/set/del/keys methods');
         }
-        if (typeof keyPrefix !== 'string' || !REDIS_PREFIX_SHAPE.test(keyPrefix)) {
-            throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix must be 1-64 characters without whitespace or glob characters', { keyPrefix: String(keyPrefix) });
+        // HB-1018 addendum 40: a lone surrogate cannot ride in
+        // the negated shape class without also refusing valid
+        // pairs, so it is refused beside the shape test.
+        if (typeof keyPrefix !== 'string' || !REDIS_PREFIX_SHAPE.test(keyPrefix) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyPrefix)) {
+            throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix must be 1-64 characters without whitespace or glob characters', { keyPrefix: safeStringify(keyPrefix) });
         }
-        this.getCommand = get.bind(client);
-        this.setCommand = set.bind(client);
-        this.delCommand = del.bind(client);
-        this.keysCommand = keys.bind(client);
+        // HB-676 addenda 58/65: adopt the command results so a
+        // then() returning a rejected promise cannot orphan.
+        // HB-676 addendum 91: wrap the client's own throws
+        // like the adapter boundary (see callBackend).
+        this.getCommand = (key) => callBackend('get', () => get.call(client, key));
+        this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value));
+        this.delCommand = (key) => callBackend('del', () => del.call(client, key));
+        this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern));
         this.keyPrefix = keyPrefix;
     }
     async get(key) {
@@ -2334,13 +3913,29 @@ export class RedisKeyValueStore {
     async set(key, value) {
         checkKey(key);
         checkValue(value);
-        await this.setCommand(`${this.keyPrefix}${key}`, value);
+        const ack = await this.setCommand(`${this.keyPrefix}${key}`, value);
+        // HB-1015 addendum 7: a null SET reply is the
+        // definitive no-write answer — set() used to resolve
+        // while nothing was stored. A void/undefined ack
+        // stays accepted, like the document backend.
+        if (ack === null) {
+            fail('write-failed', 'a redis auth-state write answered no acknowledgement');
+        }
     }
     async delete(key) {
         checkKey(key);
-        await this.delCommand(`${this.keyPrefix}${key}`);
+        const ack = await this.delCommand(`${this.keyPrefix}${key}`);
+        // HB-1015 addendum 8: DEL answers the count of keys
+        // removed — a null or otherwise non-numeric answer
+        // used to be discarded while the key stayed stored.
+        // A count of 0 is the legitimate absent-key answer,
+        // and a void/undefined ack stays accepted, like set().
+        if (ack !== undefined && (typeof ack !== 'number' || !Number.isFinite(ack) || ack < 0)) {
+            fail('write-failed', 'a redis auth-state delete answered no usable acknowledgement');
+        }
     }
     async list(prefix) {
+        checkListPrefix(prefix);
         // HB-995: the prefix is a literal key prefix (the
         // AuthKeyValueStore contract), not a glob pattern. Escape
         // glob metacharacters before handing it to KEYS, and filter
@@ -2362,7 +3957,16 @@ export const useRedisAuthState = (client, options = {}) => {
     // HB-808: options.keyPrefix is dereferenced here, before
     // buildAuthState's own guard can run.
     checkOptionsShape(options);
-    const keyPrefix = options.keyPrefix;
-    return buildAuthState(new RedisKeyValueStore(client, keyPrefix ?? 'auth:'), options, true);
+    // HB-1004 addendum 125: a throwing keyPrefix getter is the
+    // invalid-redis-prefix verdict, never a raw escape.
+    let keyPrefix;
+    try {
+        keyPrefix = options.keyPrefix;
+    }
+    catch {
+        throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix could not be read');
+    }
+    // HB-975 addendum 27: only an absent prefix defaults.
+    return buildAuthState(new RedisKeyValueStore(client, keyPrefix === undefined ? 'auth:' : keyPrefix), options, true);
 };
 //# sourceMappingURL=auth-state.js.map

@@ -208,10 +208,11 @@ const makeClient = (rig, extra = {}) => {
 // ---- pairing-code manager rig --------------------------------------------------
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+const KEY32B = Buffer.alloc(32, 9).toString('base64')
 const baseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		noiseKey: { public: KEY32B, private: KEY32B },
 		registrationId: 42
 	})
 const helloResponse = () => ({

@@ -1,7 +1,7 @@
 import { type IdentityMap } from '../identity/identity.js';
 import { type Credentials, type CredsStore } from '../kernel/session/creds.js';
 import type { PreKeyRecord, SignedPreKeyRecord } from '../signal/provider.js';
-import type { SenderKeyState, SignalStore } from '../signal/signal-store.js';
+import { type SenderKeyState, type SignalStore } from '../signal/signal-store.js';
 export type MigrationComponentStatus = 'moved' | 'rejected' | 'lost-accepted';
 export interface MigrationComponentReport {
     component: string;

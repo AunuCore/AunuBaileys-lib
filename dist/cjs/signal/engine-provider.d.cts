@@ -1,5 +1,5 @@
 import { SignalError } from '../kernel/errors.js';
-import type { CiphertextKind, OwnPreKeyBundle, PeerPreKeyBundle, PreKeyRecord, SignalProvider, SignedPreKeyRecord } from './provider.js';
+import type { CiphertextKind, GroupSenderKeyHolders, OwnPreKeyBundle, PeerPreKeyBundle, PreKeyRecord, SignalProvider, SignedPreKeyRecord } from './provider.js';
 import type { SignalStore, StoredIdentityKeyPair } from './signal-store.js';
 export interface EngineSignalProviderOptions {
     /** Bound per serialised operation and for identity bootstrap, in ms. Default: 30000. */
@@ -89,6 +89,18 @@ export declare class EngineSignalProvider implements SignalProvider {
     private readonly retiredSenderKeyIds;
     /** State keys whose retired list has been hydrated from the store's durable slot. */
     private readonly retiredHydrated;
+    /**
+     * Recorded holders of our own group sender-key chains
+     * (HB-1044 addendum 1), cached per group and persisted
+     * through the store's optional holders slot whenever the
+     * store offers one, so departure detection survives a
+     * provider restart over the same store; with a store that
+     * omits the slot the snapshot is in-memory only. Bounded
+     * to the sender-key state budget overall.
+     */
+    private readonly groupSenderKeyHolders;
+    /** Groups whose holder snapshot has been hydrated from the store's durable slot. */
+    private readonly groupHoldersHydrated;
     /**
      * Highest one-time pre-key id this provider has minted or observed
      * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -221,6 +233,22 @@ export declare class EngineSignalProvider implements SignalProvider {
      * caller can fall back to probing.
      */
     private loadValidatedSignedPreKeyIds;
+    /**
+     * The next signed pre-key id verified empty above a floor
+     * (HB-966 addenda 2–3): enumerate when the store offers it,
+     * then probe occupancy as the fallback and the belt. A mint
+     * may only land on an id a probe actually found empty —
+     * when the probe budget runs out first, the caller fails
+     * structured instead of minting over the live record the
+     * exhausted probe was still looking at (addendum 3: the
+     * rotation loop exited on its cap with the candidate still
+     * occupied and minted over it, stranding every in-flight
+     * pkmsg built from that record's published bundle). Every
+     * "next id" mint (rotation, the bootstrap heal, the reseed
+     * mints) funnels through here, so a stale current read can
+     * never name a live id as the mint target again.
+     */
+    private nextVerifiedEmptySignedPreKeyId;
     private saveValidatedPreKeyHighWater;
     /**
      * Queue `operation` after every previously queued operation for
@@ -317,6 +345,26 @@ export declare class EngineSignalProvider implements SignalProvider {
      * host seam as `signal/store-failed` and the sweep continues:
      * the reseed itself has already landed by this point.
      */
+    /**
+     * HB-967 addendum 4: installing an identity into an EMPTY slot
+     * (seed fill-empty, bootstrap generation) used to skip the
+     * reseed sweep entirely — a store left by a partial restore
+     * kept sessions, peer pins and signed pre-keys bound to the
+     * identity that used to occupy the slot, and the old signed
+     * pre-key stayed wedged behind the never-re-mint rule. The
+     * witness for foreign state is the newest signed pre-key: a
+     * signature that does not verify under the installed identity
+     * proves the store's identity-bound state belongs to another
+     * identity (a freshly generated identity makes ANY surviving
+     * state foreign by construction). The sweep drops the
+     * sessions/pins first and re-mints each foreign signed
+     * pre-key at its own id under the installed identity, so a
+     * failed sweep leaves the witness foreign and a retry runs
+     * the whole sweep again; a store whose signed pre-key
+     * verifies under the installed identity is that identity's
+     * own partial restore and keeps its sessions.
+     */
+    private sweepStateBoundToForeignIdentity;
     private invalidateIdentityBoundState;
     /**
      * Free the bootstrap memo only when it is still the attempt
@@ -423,10 +471,11 @@ export declare class EngineSignalProvider implements SignalProvider {
      * pre-checks read): `_sessions` keyed by base64 base key, each
      * entry carrying its `registrationId` and an `indexInfo` whose
      * `closed` is -1 for the open session and whose `used` stamp
-     * orders the archived ones. The open session wins; otherwise
-     * the most recently used one speaks for the peer. Any shape
-     * surprise answers undefined — the callers treat "unknown"
-     * as "no evidence", never as a mismatch.
+     * orders the archived ones. Exactly one shape-valid open
+     * session speaks for the peer (HB-905 addendum 2); any other
+     * shape — no open entry, several, or a malformed one —
+     * answers undefined — the callers treat "unknown" as "no
+     * evidence", never as a mismatch.
      */
     peerSessionInfo(peerId: string): Promise<{
         registrationId: number;
@@ -441,6 +490,41 @@ export declare class EngineSignalProvider implements SignalProvider {
     private encryptForPeerLocked;
     decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>;
     private decryptFromPeerLocked;
+    /**
+     * HB-660 addendum 8: capture the raw stored session record
+     * before an operation that advances the ratchet (encrypt,
+     * bundle init), so a failure AFTER the engine persisted
+     * its advance can be rolled back. `captured` separates
+     * "no record stored" from "the capture read failed": on a
+     * failed capture the operation proceeds unprotected, but
+     * the engine's own load reads the same store first and
+     * surfaces the store failure before any ratchet moves.
+     */
+    private captureSessionRollback;
+    /**
+     * HB-660 addendum 8: undo a ratchet advance a failed
+     * operation persisted. The encrypt path advances and
+     * stores the sending chain inside the engine call, and
+     * only then commits the staged peer pin — when that
+     * commit failed, the operation reported encrypt-failed
+     * while the counter burn stayed durable, so every retry
+     * burned one more counter and past 2000 burns the peer
+     * refused every later message as too far in the future,
+     * locking the session until the peer re-initiated.
+     * Restoring the pre-operation record makes a failed
+     * operation leave the ratchet exactly where it found
+     * it. The restore compares first: an operation that
+     * failed before storing (a corrupt record, a trust
+     * refusal) leaves the record byte-identical and pays no
+     * write. A record the failed operation created where
+     * none existed is removed when the store offers
+     * removeSession; without it the record stays (the
+     * encrypt-side rollback still prevents any counter
+     * burn) and the gap is surfaced on the host seam. One
+     * retry, then the failure is noted, never thrown — the
+     * operation's own verdict is what the caller gets.
+     */
+    private rollbackSession;
     /**
      * Best-effort read of the raw stored session record; undefined
      * when absent or unreadable. A failed read is retried once and
@@ -479,6 +563,45 @@ export declare class EngineSignalProvider implements SignalProvider {
         keyId: number;
     }>;
     private createGroupSessionLocked;
+    rotateGroupSession(groupId: string): Promise<{
+        distributionMessage: Uint8Array;
+        keyId: number;
+    }>;
+    private rotateGroupSessionLocked;
+    /** Mint a fresh own sender-key state (iteration 0) and persist it; shared by create and rotation (HB-1044). */
+    private mintOwnSenderKeyState;
+    /**
+     * Load the recorded holders of our own sender-key chain for
+     * a group (HB-1044 addendum 1): the snapshot the messaging
+     * layer compares against a send's member list to detect a
+     * departed holder and rotate. Hydrated from the store's
+     * durable slot on first use per group, so the detection
+     * survives a provider restart; a store without the slot
+     * answers from this instance's cache only.
+     */
+    loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
+    private loadGroupSenderKeyHoldersLocked;
+    /**
+     * Replace the recorded holders of our own sender-key chain
+     * for a group (HB-1044 addendum 1): cached for this
+     * instance and persisted through the store's durable slot
+     * when it offers one, so the next restart compares
+     * departures against the same baseline.
+     */
+    saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
+    /** Mark a group's holder snapshot hydrated, keeping the memo bounded (the HB-695 addendum 6 discipline). */
+    private markGroupHoldersHydrated;
+    /** Cache a holder snapshot, evicting the oldest groups past the sender-key state budget from cache and memo together. */
+    private cacheGroupHolders;
+    /**
+     * Shape-validate a holder snapshot at the provider boundary:
+     * caller input fails as invalid-argument, a stored record
+     * as corrupt-sender-key-state. Holder ids are the messaging
+     * layer's session peer ids — short, whitespace-free strings
+     * — deduplicated under the per-group cap with a separate
+     * examined budget (the HB-982 addendum 38 discipline).
+     */
+    private validateGroupHolders;
     /**
      * Load a sender-key state with the HB-702 wrapping: the group
      * paths below reach the store without an `ensureIdentity()`

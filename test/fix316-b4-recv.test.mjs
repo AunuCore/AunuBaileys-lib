@@ -305,7 +305,7 @@ test('HB-1018 add. 10: whitespace media-retry rmr attrs are dropped from the upd
 test('HB-1018 add. 10: readMessages refuses whitespace chat and ids', () => {
 	const store = {
 		get: (chatId, id) => ({ id, chatId, from: PEER, fromMe: false, content: { text: 'x' }, timestamp: 1 }),
-		getInbound: () => undefined,
+		getInbound: (chatId, id) => ({ id, chatId, from: PEER, fromMe: false, content: { text: 'x' }, timestamp: 1 }),
 		upsert: () => {}
 	}
 	const h = makeHarness({ store })
@@ -341,12 +341,17 @@ test('HB-1018 add. 10: whitespace encrypted-edit target id never reaches the sto
 			editProto.fill(0x20, at, at + needle.length)
 		}
 		const lookups = []
+		// HB-910 addendum 3: a peer editor's original is looked
+		// up through getInbound — record both lookup surfaces.
 		const store = {
 			get: (chatId, id) => {
 				lookups.push(id)
 				return undefined
 			},
-			getInbound: () => undefined,
+			getInbound: (chatId, id) => {
+				lookups.push(id)
+				return undefined
+			},
 			upsert: () => {}
 		}
 		const h = makeHarness({ store }, { decryptFromPeer: async () => editProto })

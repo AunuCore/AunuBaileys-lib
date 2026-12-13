@@ -26,6 +26,7 @@
 // Fully offline and deterministic; fixtures are built locally.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -55,7 +56,31 @@ const concat = (parts) => {
 	return out
 }
 
-/** One Ogg page carrying exactly one packet (fixture builder; CRC left zero — the parser does not verify it). */
+const FIXTURE_CRC_TABLE = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+
+		table[i] = r >>> 0
+	}
+
+	return table
+})()
+
+const stampFixtureCrc = (page) => {
+	let crc = 0
+	for (let i = 0; i < page.length; i++) {
+		crc = (((crc << 8) >>> 0) ^ FIXTURE_CRC_TABLE[((crc >>> 24) & 0xff) ^ page[i]]) >>> 0
+	}
+
+	new DataView(page.buffer, page.byteOffset).setUint32(22, crc >>> 0, true)
+	return page
+}
+
+/** One Ogg page carrying exactly one packet (fixture builder; CRC stamped — the parser verifies it since HB-801 addendum 4). */
 const fixturePage = (headerType, granule, serial, sequence, packet) => {
 	const segments = []
 	let remaining = packet.length
@@ -74,7 +99,7 @@ const fixturePage = (headerType, granule, serial, sequence, packet) => {
 	page[26] = segments.length
 	page.set(segments, 27)
 	page.set(packet, 27 + segments.length)
-	return page
+	return stampFixtureCrc(page)
 }
 
 /** Walk a stream page by page, returning each page's header facts. */
@@ -163,7 +188,7 @@ const rawPage = (headerType, granule, serial, sequence, segments, data) => {
 	page[26] = segments.length
 	page.set(segments, 27)
 	page.set(data, 27 + segments.length)
-	return page
+	return stampFixtureCrc(page)
 }
 
 /** Carry one packet across pages of at most 255 full segments (a real stream's shape for an oversize packet). */
@@ -254,7 +279,7 @@ test('HB-837: parseOggOpusPackets refuses a non-bytes input structurally', () =>
 	assert.throws(() => parseOggOpusPackets(null), hasCode('media/invalid-input'))
 	assert.throws(() => parseOggOpusPackets(undefined), hasCode('media/invalid-input'))
 	// Control: an empty byte string parses to no packets.
-	assert.deepEqual(parseOggOpusPackets(new Uint8Array(0)), { packets: [], serial: 0, preSkip: 0 })
+	assert.deepEqual(parseOggOpusPackets(new Uint8Array(0)), { packets: [], serial: 0, preSkip: 0, complete: true })
 })
 
 // ---- WebP fixture helpers ---------------------------------------------------------------
@@ -327,8 +352,8 @@ test('HB-807: buildSticker refuses a sticker the EXIF stamp pushes past the cap'
 	const upload = async (bytes, mediaType) => {
 		uploads.push({ bytes, mediaType })
 		return {
-			url: 'https://cdn.example.test/m/abc',
-			fileSha256: new Uint8Array(32).fill(1),
+			url: 'https://mmg.whatsapp.net/m/abc',
+			fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
 			fileEncSha256: new Uint8Array(32).fill(2),
 			mediaKey: new Uint8Array(32).fill(3),
 			directPath: '/m/abc',
@@ -362,7 +387,7 @@ test('HB-836: isMusicHostAllowed reads a null allowlist as no allowlist (fail cl
 	assert.equal(isMusicHostAllowed('https://example.test/song', undefined), false)
 	// Controls: a real allowlist still matches exactly / by subdomain only.
 	assert.equal(isMusicHostAllowed('https://example.test/song', ['example.test']), true)
-	assert.equal(isMusicHostAllowed('https://cdn.example.test/song', ['example.test']), true)
+	assert.equal(isMusicHostAllowed('https://sub.example.test/song', ['example.test']), true)
 	assert.equal(isMusicHostAllowed('https://evil-example.test/song', ['example.test']), false)
 	// Facet: through the builder, a null allowlist is the structured
 	// not-allowed refusal, not a crash.

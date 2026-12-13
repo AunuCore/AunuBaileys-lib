@@ -78,7 +78,7 @@ test('HB-698 add. 17: async readMessages sends nothing after dispose', async () 
 			release = r
 		})
 		const record = { id: 'R1', chatId: PEER, from: PEER, fromMe: false, content: { text: 'x' }, timestamp: 1 }
-		const store = { get: () => gate.then(() => record), getInbound: () => undefined, upsert: () => {} }
+		const store = { get: () => gate.then(() => record), getInbound: () => gate.then(() => record), upsert: () => {} }
 		const h = makeHarness({ store })
 		const pending = h.svc.readMessages(PEER, ['R1'])
 		await sleep(10)
@@ -161,7 +161,7 @@ test('HB-1004 add. 51: throwing then getter on the receipt port return is contai
 		}
 	})
 	const record = { id: 'R5', chatId: PEER, from: PEER, fromMe: false, content: { text: 'x' }, timestamp: 1 }
-	const store = { get: () => record, getInbound: () => undefined, upsert: () => {} }
+	const store = { get: () => record, getInbound: () => record, upsert: () => {} }
 	const h = makeHarness({ store }, () => evil)
 	assert.equal(h.svc.readMessages(PEER, ['R5']), 0)
 	assert.deepEqual(h.events, ['messages.receipt-failed:R5'])

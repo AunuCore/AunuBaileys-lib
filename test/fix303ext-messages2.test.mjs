@@ -421,7 +421,7 @@ test('HB-700 control: genuine decrypt failures under new ids still escalate and 
 	}
 
 	await waitFor(() => events.escalations.length === 1, 'genuine failures still escalate')
-	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the session is recovered after genuine failures')
+	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the session is recovered after genuine failures (HB-1045: the failing device slot is reset)')
 	assert.equal(port.receipts().filter((node) => node.attrs?.type === 'retry').length, 1, 'one retry receipt for the crossing message')
 	service.dispose()
 })

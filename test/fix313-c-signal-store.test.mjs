@@ -46,6 +46,25 @@ import { fileURLToPath } from 'node:url'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+
+// HB-625 addendum 19: saves prove the record shape, so valid
+// saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 import { MemoryAuthKeyValueStore, SingleFileKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
 
 const enc = new TextEncoder()
@@ -115,18 +134,18 @@ const freshSeed = async (registrationId) => {
 
 test('HB-625 add. 5: the in-memory store rejects an empty serialized session and keeps the working one', async () => {
 	const store = new InMemorySignalStore()
-	await store.saveSession('bob.1', '{"session":1}')
+	await store.saveSession('bob.1', SESSION_TEXT)
 	await assert.rejects(() => store.saveSession('bob.1', ''), hasCode('signal/invalid-record'))
-	assert.equal(await store.loadSession('bob.1'), '{"session":1}', 'the working session was not overwritten by the empty string')
+	assert.equal(await store.loadSession('bob.1'), SESSION_TEXT, 'the working session was not overwritten by the empty string')
 	// Control: the non-string case (addendum 1) still rejects the same way.
 	await assert.rejects(() => store.saveSession('bob.1', 42), hasCode('signal/invalid-record'))
 })
 
 test('HB-625 add. 5: the auth-state adapter rejects an empty serialized session and keeps the working one', async () => {
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
-	await auth.signalStore.saveSession('bob.1', '{"session":1}')
+	await auth.signalStore.saveSession('bob.1', SESSION_TEXT)
 	await assert.rejects(() => auth.signalStore.saveSession('bob.1', ''), hasCode('auth-state/invalid-record'))
-	assert.equal(await auth.signalStore.loadSession('bob.1'), '{"session":1}', 'the working session was not overwritten by the empty string')
+	assert.equal(await auth.signalStore.loadSession('bob.1'), SESSION_TEXT, 'the working session was not overwritten by the empty string')
 	await assert.rejects(() => auth.signalStore.saveSession('bob.1', 42), hasCode('auth-state/invalid-record'))
 })
 
@@ -154,12 +173,12 @@ test('HB-725 add. 2: a trim in instance A does not evict the record instance B j
 	const b = makeAuthStateFromStore(backend)
 	const pad = (n) => `s${String(n).padStart(4, '0')}`
 	for (let i = 0; i < 2000; i += 1) {
-		await a.signalStore.saveSession(pad(i), 'blob')
+		await a.signalStore.saveSession(pad(i), SESSION_TEXT)
 	}
 
-	await b.signalStore.saveSession('a0000', 'blob')
+	await b.signalStore.saveSession('a0000', SESSION_TEXT)
 	assert.ok(await b.signalStore.loadSession('a0000'), "B's record is present right after its save")
-	await a.signalStore.saveSession('z9999', 'blob')
+	await a.signalStore.saveSession('z9999', SESSION_TEXT)
 	assert.ok(await b.signalStore.loadSession('a0000'), "B's just-saved record survives A's cross-instance trim")
 	assert.ok(await a.signalStore.loadSession('z9999'), "A's own just-saved record survives")
 	assert.equal(a.evictionCounts().session, 1, 'A trimmed exactly one of its own oldest records')
@@ -316,6 +335,28 @@ const convertWithCreds = async (t, mutateCreds, extraFiles = {}) => {
 		await fs.rm(dir, { recursive: true, force: true })
 	})
 	const creds = JSON.parse(await fs.readFile(FIXTURE_CREDS, 'utf8'))
+	// HB-625 addendum 19: migration pre-validates pair
+	// consistency, so the fixture carries genuine pairs.
+	const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
+	const genuineIdentity = await genuineProvider.identityKeyPair()
+	const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+	const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	creds.signedIdentityKey = {
+		public: { type: 'Buffer', data: [...genuineIdentity.publicKey.slice(1)] },
+		private: { type: 'Buffer', data: [...genuineIdentity.privateKey] }
+	}
+	creds.noiseKey = {
+		public: { type: 'Buffer', data: [...genuineNoise.publicKey.slice(1)] },
+		private: { type: 'Buffer', data: [...genuineNoise.privateKey] }
+	}
+	creds.signedPreKey = {
+		keyId: genuineBundle.signedPreKey.keyId,
+		keyPair: {
+			public: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.publicKey.slice(1)] },
+			private: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.privateKey] }
+		},
+		signature: { type: 'Buffer', data: [...genuineBundle.signedPreKey.signature] }
+	}
 	mutateCreds(creds)
 	await fs.writeFile(path.join(dir, 'creds.json'), JSON.stringify(creds))
 	for (const [name, content] of Object.entries(extraFiles)) {
@@ -336,7 +377,15 @@ test('HB-966: a migration with zero surviving pre-key files still seeds the high
 })
 
 test('HB-966: the seed is the higher of the stored ids and the counter floor', async (t) => {
-	const preKeyFile = await fs.readFile(new URL('./fixtures/migration/legacy-auth/pre-key-2.json', import.meta.url), 'utf8')
+	// HB-625 addendum 19: migrated pre-keys are consistency-
+	// checked, so the surviving file carries a genuine pair.
+	const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
+	const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+	const genuinePreKey = genuineBundle.preKeys[0]
+	const preKeyFile = JSON.stringify({
+		public: Buffer.from(genuinePreKey.keyPair.publicKey.slice(1)).toString('base64'),
+		private: Buffer.from(genuinePreKey.keyPair.privateKey).toString('base64')
+	})
 	const counterWins = await convertWithCreds(
 		t,
 		(creds) => {
@@ -443,6 +492,30 @@ test('HB-975: a well-formed converter result still applies cleanly (control)', a
 		entry.state.signingPublicKey = signing.publicKey
 		entry.state.signingPrivateKey = signing.privateKey
 	}
+	// Migration pre-validation proves pair consistency; swap
+	// the fixture's synthetic pairs for genuine ones in the
+	// converter's raw 32-byte form.
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const noise = await donor.identityKeyPair()
+	base.creds.noiseKey = { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey }
+	const genuinePreKeys = await donor.generatePreKeys(1, base.preKeys.length)
+	base.preKeys.forEach((entry, index) => {
+		entry.keyPair = { publicKey: genuinePreKeys[index].keyPair.publicKey.slice(1), privateKey: genuinePreKeys[index].keyPair.privateKey }
+	})
+	const seeded = new InMemorySignalStore()
+	const identityPublic = new Uint8Array(33)
+	identityPublic[0] = 0x05
+	identityPublic.set(base.creds.identityKey.publicKey, 1)
+	await seeded.saveIdentity({ publicKey: identityPublic, privateKey: base.creds.identityKey.privateKey })
+	const genuineSigned = await new EngineSignalProvider(seeded).generateSignedPreKey(base.signedPreKey.keyId)
+	base.signedPreKey = {
+		keyId: genuineSigned.keyId,
+		keyPair: { publicKey: genuineSigned.keyPair.publicKey.slice(1), privateKey: genuineSigned.keyPair.privateKey },
+		signature: genuineSigned.signature
+	}
+	for (const entry of base.sessions) {
+		entry.serialized = SESSION_TEXT
+	}
 	const signalStore = new InMemorySignalStore()
 	const summary = await applyMigration(base, { credsStore: new MemoryCredsStore(), signalStore })
 	assert.ok(await signalStore.loadIdentity(), 'the identity landed')
@@ -461,17 +534,26 @@ test('HB-976: bootstrap heals a stored signed pre-key signed by a different iden
 	const store = new InMemorySignalStore()
 	await store.saveIdentity(identityB)
 	await store.saveRegistrationId(4242)
-	await store.saveSignedPreKey({
+	// HB-625 addendum 19: the save boundary refuses a signed
+	// pre-key whose signature does not verify against the
+	// stored identity, so the foreign record lands at load.
+	const foreignRecord = {
 		keyId: foreign.keyId,
 		keyPair: { publicKey: foreign.keyPair.publicKey, privateKey: foreign.keyPair.privateKey },
 		signature: foreign.signature
-	})
+	}
+	const wrapped = Object.create(store)
+	wrapped.loadSignedPreKey = async (keyId) => {
+		const stored = await store.loadSignedPreKey(keyId)
+		if (stored !== undefined) return stored
+		return keyId === undefined || keyId === foreignRecord.keyId ? foreignRecord : undefined
+	}
 
 	// Pre-fix bootstrap only checked the record existed, so the
 	// provider booted silently and every bundle failed with
 	// signal/corrupt-signed-pre-key (and the rotate recovery was
 	// blocked by the same assertion).
-	const provider = new EngineSignalProvider(store)
+	const provider = new EngineSignalProvider(wrapped)
 	await provider.identityKeyPair()
 	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 0 })
 	assert.equal(bundle.signedPreKey.keyId, foreign.keyId + 1, 'a fresh signed pre-key was minted under the stored identity at the next id')

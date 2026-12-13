@@ -24,8 +24,9 @@
 // but no second reply goes out. Malformed offers (no call-id, no
 // caller) are ignored — there is nothing addressable to reject.
 import { KernelError } from '../kernel/errors.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
-import { assertIqOk, attrOf, childOf, childrenOf } from './iq.js';
+import { assertIqOk, attrOf, childOf, childrenOf, isCleanIdentifier } from './iq.js';
 /**
  * The recorded status normalisation for one transition child:
  * 'offer' and 'offer_notice' are offers; a 'terminate' carrying
@@ -131,20 +132,23 @@ export const buildCallAckNode = (node) => {
     const stanza = node;
     const from = attrOf(stanza, 'from');
     const id = attrOf(stanza, 'id');
-    if (!from || !id) {
+    // HB-1018 addendum 30: a whitespace/C0/DEL-bearing identifier
+    // names no stanza — the length-only guard acked id ' ' to ' '
+    // and echoed control-bearing fields verbatim.
+    if (!isCleanIdentifier(from) || !isCleanIdentifier(id)) {
         return undefined;
     }
     const attrs = { class: 'call', id, to: from };
     const type = attrOf(stanza, 'type');
-    if (type) {
+    if (isCleanIdentifier(type)) {
         attrs['type'] = type;
     }
     const participant = attrOf(stanza, 'participant');
-    if (participant) {
+    if (isCleanIdentifier(participant)) {
         attrs['participant'] = participant;
     }
     const recipient = attrOf(stanza, 'recipient');
-    if (recipient) {
+    if (isCleanIdentifier(recipient)) {
         attrs['recipient'] = recipient;
     }
     return { tag: 'ack', attrs };
@@ -309,7 +313,7 @@ export class CallsService {
         };
     }
     async rejectCall(fromJid, callId) {
-        const result = await this.port.query(this.buildRejectNode(fromJid, callId));
+        const result = await adoptThenable(this.port.query(this.buildRejectNode(fromJid, callId)));
         // The outgoing reject is a <call> stanza, but its response is
         // held to the same shape standard as the sibling services: a
         // missing response or a non-iq node is a structured failure,
@@ -334,7 +338,7 @@ export class CallsService {
             throw new KernelError('service/invalid-request', 'createCallLink options must be an object when supplied', {});
         }
         const node = buildCallLinkNode(kind, options.eventStartTime);
-        const result = await this.port.query(node, options.timeoutMs);
+        const result = await adoptThenable(this.port.query(node, options.timeoutMs));
         if (!result || typeof result !== 'object') {
             throw new KernelError('service/invalid-response', 'call link creation received no usable response', {});
         }

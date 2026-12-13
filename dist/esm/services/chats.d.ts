@@ -16,6 +16,7 @@ export interface ChatModification {
         messageId: string;
         fromMe?: boolean;
         starred: boolean;
+        participant?: string;
     };
 }
 export declare class ChatsService implements DomainService {
@@ -44,7 +45,7 @@ export declare class ChatsService implements DomainService {
     markChatRead(jid: string, read?: boolean): Promise<void>;
     deleteChat(jid: string): Promise<void>;
     clearChat(jid: string): Promise<void>;
-    starMessage(jid: string, messageId: string, starred: boolean, fromMe?: boolean): Promise<void>;
+    starMessage(jid: string, messageId: string, starred: boolean, fromMe?: boolean, participant?: string): Promise<void>;
     /**
      * Favorites: one patch against the 'favorites' index of the
      * 'regular_low' collection (apiVersion 5). The action is

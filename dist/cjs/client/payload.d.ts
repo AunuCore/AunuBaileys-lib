@@ -70,9 +70,10 @@ export declare const snapshotClientPayloadOptions: (options: ClientPayloadOption
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same
  * payload. `registration` is required when the credentials carry no
- * registered identity yet: without the signed pre-key material there
- * is no valid registration payload, and composing one anyway is the
- * HB-715 failure mode.
+ * registered identity yet — including a provisional pairing-code
+ * identity, whose `me` the server has never acknowledged (HB-1040):
+ * without the signed pre-key material there is no valid registration
+ * payload, and composing one anyway is the HB-715 failure mode.
  */
 export declare const composeClientPayload: (creds: Credentials, options?: ClientPayloadOptions, registration?: RegistrationMaterial) => ClientPayloadData;
 //# sourceMappingURL=payload.d.ts.map

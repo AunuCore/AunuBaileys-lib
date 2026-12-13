@@ -93,8 +93,14 @@ export interface SessionPort {
     sendNodeTracked?(node: BinaryNode): Promise<void>;
     /** Send an iq-style stanza and await the response stanza with the matching id. */
     query(node: BinaryNode, timeoutMs?: number): Promise<BinaryNode>;
-    /** Route incoming stanzas by tag; returns an unsubscribe function. */
-    onNode(tag: string, handler: (node: BinaryNode) => void): () => void;
+    /**
+     * Route incoming stanzas by tag; returns an unsubscribe function.
+     * For ackable tags (message/notification/receipt) a handler may
+     * return a promise: the core ack waits for it to settle (bounded),
+     * and a promise resolving to ACK_DECLINED declines the ack so the
+     * server redelivers the stanza (HB-1035 addenda 2 + 8).
+     */
+    onNode(tag: string, handler: (node: BinaryNode) => unknown): () => void;
     /** Current pairing state. */
     state(): PairingState;
     readonly signal: SignalProvider;
@@ -147,6 +153,8 @@ export interface ClientOptions {
     sendTimeoutMs?: number;
     /** Keepalive interval: the client sends an iq ping (xmlns 'w:p') this often once the session is open, and closes the connection as lost when nothing arrives for the interval plus 5s (HB-1023); the same value is handed to the default transport factory for its WebSocket ping frames. Sanitized to a positive finite value; 0/non-finite select the default — there is no off switch, the server drops idle sessions without the ping. Default 25000. */
     keepAliveIntervalMs?: number;
+    /** Fire the recorded post-login init queries (props, blocklist, privacy) when a session registers (HB-1035 addendum 6). Default true; a host that fires them itself through the services may disable the core copies. */
+    fireInitQueries?: boolean;
     /**
      * Deadline for an incomplete inbound frame (HB-527 add.1): a
      * partial frame that never completes is dropped and the session
@@ -248,6 +256,14 @@ export interface Client {
     /** end() plus bus disposal. */
     dispose(): Promise<void>;
 }
+/**
+ * HB-1035 addendum 8: a stanza handler's promise may resolve to
+ * this value to decline the core ack for that stanza — the stanza
+ * was not committed (queue overflow, disposed service), so the
+ * server must redeliver it instead of treating it as received.
+ * Any other resolution (including undefined) keeps the ack.
+ */
+export declare const ACK_DECLINED: unique symbol;
 /** Create a client facade. See ClientOptions for the wiring knobs. */
 export declare const createClient: (options: ClientOptions) => Client;
 //# sourceMappingURL=client.d.ts.map

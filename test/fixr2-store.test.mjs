@@ -23,20 +23,35 @@ import { fileURLToPath } from 'node:url'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { assertSerializedSessionConsistent } from '../dist/esm/signal/signal-store.js'
 import { SingleFileKeyValueStore, makeAuthStateFromStore, MemoryAuthKeyValueStore } from '../dist/esm/store/index.js'
 
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/migration/legacy-auth/', import.meta.url))
 
 const legacyCreds = JSON.parse(await fs.readFile(path.join(FIXTURE_DIR, 'creds.json'), 'utf8'))
-const minimalCreds = () =>
-	JSON.stringify({
-		noiseKey: legacyCreds.noiseKey,
-		signedIdentityKey: legacyCreds.signedIdentityKey,
-		signedPreKey: legacyCreds.signedPreKey,
+const minimalCreds = async () => {
+	// Genuine pairs: migration pre-validation proves consistency.
+	const generator = new EngineSignalProvider(new InMemorySignalStore())
+	const identity = await generator.identityKeyPair()
+	const noise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	const signed = await generator.generateSignedPreKey(1)
+	const asLegacyPair = (publicKey, privateKey) => ({
+		public: Buffer.from(publicKey.slice(1)).toString('base64'),
+		private: Buffer.from(privateKey).toString('base64')
+	})
+	return JSON.stringify({
+		noiseKey: asLegacyPair(noise.publicKey, noise.privateKey),
+		signedIdentityKey: asLegacyPair(identity.publicKey, identity.privateKey),
+		signedPreKey: {
+			keyPair: asLegacyPair(signed.keyPair.publicKey, signed.keyPair.privateKey),
+			keyId: signed.keyId,
+			signature: Buffer.from(signed.signature).toString('base64')
+		},
 		registrationId: 1234,
 		me: legacyCreds.me,
 		registered: true
 	})
+}
 
 const makeTempSource = async (files) => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fixr2-store-'))
@@ -53,11 +68,32 @@ const prefixedPub = (fill) => {
 	out.fill(fill, 1)
 	return out
 }
-const spkRecord = (keyId, fill) => ({
-	keyId,
-	keyPair: { publicKey: prefixedPub(fill), privateKey: bytes(32, fill) },
-	signature: bytes(64, fill)
-})
+// HB-625 addendum 19: save boundaries prove pair consistency,
+// so the records below carry genuine signed-pre-key material
+// (three donor pairs cycle by fill; the proof is memoised).
+const spkDonor = new EngineSignalProvider(new InMemorySignalStore())
+const spkGenuine = []
+for (let i = 0; i < 3; i += 1) {
+	spkGenuine.push(await spkDonor.generateSignedPreKey(i + 1))
+}
+const spkRecord = (keyId, fill) => {
+	const genuine = spkGenuine[Math.abs(fill) % spkGenuine.length]
+	return { keyId, keyPair: genuine.keyPair, signature: genuine.signature }
+}
+const genuinePreKey = (await spkDonor.generatePreKeys(7, 1))[0]
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
 const sameBytes = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 
 const rejectsWithCode = async (promise, code) => {
@@ -123,6 +159,53 @@ test('HB-608: applyMigration stores the signed pre-key as 33 bytes with the 0x05
 	for (const entry of result.senderKeys) {
 		entry.state.signingPublicKey = signing.publicKey
 		entry.state.signingPrivateKey = signing.privateKey
+	}
+
+	// Migration pre-validation proves pair consistency; swap
+	// the fixture's synthetic pairs for genuine ones in the
+	// converter's raw 32-byte form.
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const noise = await donor.identityKeyPair()
+	result.creds.noiseKey = { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey }
+	const genuinePreKeys = await donor.generatePreKeys(1, result.preKeys.length)
+	result.preKeys.forEach((entry, index) => {
+		entry.keyPair = { publicKey: genuinePreKeys[index].keyPair.publicKey.slice(1), privateKey: genuinePreKeys[index].keyPair.privateKey }
+	})
+	const seeded = new InMemorySignalStore()
+	const identityPublic = new Uint8Array(33)
+	identityPublic[0] = 0x05
+	identityPublic.set(result.creds.identityKey.publicKey, 1)
+	await seeded.saveIdentity({ publicKey: identityPublic, privateKey: result.creds.identityKey.privateKey })
+	const genuineSigned = await new EngineSignalProvider(seeded).generateSignedPreKey(result.signedPreKey.keyId)
+	result.signedPreKey = {
+		keyId: genuineSigned.keyId,
+		keyPair: { publicKey: genuineSigned.keyPair.publicKey.slice(1), privateKey: genuineSigned.keyPair.privateKey },
+		signature: genuineSigned.signature
+	}
+	for (const entry of result.sessions) {
+		let consistent = true
+		try {
+			assertSerializedSessionConsistent(JSON.parse(entry.serialized), (reason) => {
+				throw new Error(reason)
+			})
+		} catch {
+			consistent = false
+		}
+		if (!consistent) {
+			const sa = new InMemorySignalStore()
+			const sb = new InMemorySignalStore()
+			const a = new EngineSignalProvider(sa)
+			const b = new EngineSignalProvider(sb)
+			const raw = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+			await a.processPeerBundle('628222', {
+				registrationId: await b.registrationId(),
+				identityKey: (await b.identityKeyPair()).publicKey,
+				signedPreKey: { keyId: raw.signedPreKey.keyId, publicKey: raw.signedPreKey.keyPair.publicKey, signature: raw.signedPreKey.signature },
+				oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
+			})
+			await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+			entry.serialized = await sa.loadSession('628222.1')
+		}
 	}
 
 	const store = new InMemorySignalStore()
@@ -205,15 +288,15 @@ test('HB-613: adapter caps sessions at 2000, evicting the lexicographically firs
 	const auth = makeAuthStateFromStore(kv)
 	// Zero-padded so lexicographic order (the adapter's eviction
 	// order for address-keyed collections) matches numeric order.
-	const address = (i) => `peer${String(i).padStart(4, '0')}@s.whatsapp.net`
+	const address = (i) => `${100000 + i}.1`
 	for (let i = 1; i <= 2001; i += 1) {
-		await auth.signalStore.saveSession(address(i), `session-blob-${i}`)
+		await auth.signalStore.saveSession(address(i), SESSION_TEXT)
 	}
 
 	const keys = await kv.list('default:session:')
 	assert.equal(keys.length, 2000)
 	assert.equal(await auth.signalStore.loadSession(address(1)), undefined, 'the first session was evicted')
-	assert.equal(await auth.signalStore.loadSession(address(2001)), 'session-blob-2001')
+	assert.equal(await auth.signalStore.loadSession(address(2001)), SESSION_TEXT)
 })
 
 test('HB-613: adapter caps sender-key states at 1000, evicting the first state key', async () => {
@@ -247,10 +330,10 @@ const b64Of = (arr) => Buffer.from(arr).toString('base64')
 const genuineSenderState = async () => {
 	const donorStore = new InMemorySignalStore()
 	const donor = new EngineSignalProvider(donorStore)
-	await donor.createGroupSession('group@g.us')
-	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m1'))
-	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m2'))
-	const state = await donorStore.loadSenderKeyState('own:group@g.us')
+	await donor.createGroupSession('120363001@g.us')
+	await donor.encryptForGroup('120363001@g.us', new TextEncoder().encode('m1'))
+	await donor.encryptForGroup('120363001@g.us', new TextEncoder().encode('m2'))
+	const state = await donorStore.loadSenderKeyState('own:120363001@g.us')
 	return { ...state, skippedMessageKeys: [{ iteration: 1, messageKey: bytes(32, 8) }] }
 }
 const validSenderState = () => ({
@@ -280,10 +363,10 @@ for (const [label, makeStore, code] of [
 		// P3: sender-key state without skippedMessageKeys.
 		const noSkipped = validSenderState()
 		delete noSkipped.skippedMessageKeys
-		await rejectsWithCode(store.saveSenderKeyState('group@g.us', noSkipped), code)
+		await rejectsWithCode(store.saveSenderKeyState('120363001@g.us', noSkipped), code)
 		// P4: sender-key chainKey as a base64 STRING — rejected, not UTF-8 re-encoded.
 		const stringChain = { ...validSenderState(), chainKey: b64Of(bytes(32, 5)) }
-		await rejectsWithCode(store.saveSenderKeyState('group@g.us', stringChain), code)
+		await rejectsWithCode(store.saveSenderKeyState('120363001@g.us', stringChain), code)
 		// P5: pre-key publicKey as a base64 string, and as a plain array.
 		await rejectsWithCode(
 			store.savePreKey({ keyId: 2, keyPair: { publicKey: b64Of(prefixedPub(2)), privateKey: bytes(32, 2) } }),
@@ -294,20 +377,20 @@ for (const [label, makeStore, code] of [
 		// Nothing malformed was persisted under any of those attempts.
 		assert.equal(await store.loadPreKey(1), undefined)
 		assert.equal(await store.loadPreKey(2), undefined)
-		assert.equal(await store.loadSenderKeyState('group@g.us'), undefined)
+		assert.equal(await store.loadSenderKeyState('120363001@g.us'), undefined)
 	})
 
 	test(`HB-625 (${label}) control: valid records roundtrip byte-identical`, async () => {
 		const store = makeStore()
-		const preKey = { keyId: 7, keyPair: { publicKey: prefixedPub(11), privateKey: bytes(32, 12) } }
+		const preKey = genuinePreKey
 		await store.savePreKey(preKey)
 		const loadedPreKey = await store.loadPreKey(7)
 		assert.ok(sameBytes(loadedPreKey.keyPair.publicKey, preKey.keyPair.publicKey))
 		assert.ok(sameBytes(loadedPreKey.keyPair.privateKey, preKey.keyPair.privateKey))
 
 		const state = await genuineSenderState()
-		await store.saveSenderKeyState('group@g.us', state)
-		const loaded = await store.loadSenderKeyState('group@g.us')
+		await store.saveSenderKeyState('120363001@g.us', state)
+		const loaded = await store.loadSenderKeyState('120363001@g.us')
 		assert.ok(sameBytes(loaded.chainKey, state.chainKey))
 		assert.ok(sameBytes(loaded.signingPublicKey, state.signingPublicKey))
 		assert.ok(sameBytes(loaded.signingPrivateKey, state.signingPrivateKey))
@@ -369,10 +452,10 @@ test('HB-626: a failed persist on delete keeps the entry in cache and on disk', 
 
 test('HB-636: a session record with a non-object _sessions field is rejected at migration and never reaches the store', async () => {
 	const dir = await makeTempSource({
-		'creds.json': minimalCreds(),
+		'creds.json': await minimalCreds(),
 		'session-628333@s_whatsapp_net.json': JSON.stringify({ _sessions: 'nope', record: {} }),
 		'session-628444@s_whatsapp_net.json': JSON.stringify([1, 2, 3]),
-		'session-628555@s_whatsapp_net.json': JSON.stringify({ version: 'v1', _sessions: {} })
+		'session-628555@s_whatsapp_net.json': SESSION_TEXT
 	})
 	try {
 		const result = await convertLegacyAuthState(dir)
@@ -385,7 +468,7 @@ test('HB-636: a session record with a non-object _sessions field is rejected at 
 
 		assert.equal(result.sessions.length, 1, 'only the well-formed record migrates')
 		assert.equal(result.sessions[0].address, '628555.1')
-		assert.equal(result.sessions[0].serialized, JSON.stringify({ version: 'v1', _sessions: {} }), 'the well-formed record crosses verbatim')
+		assert.equal(result.sessions[0].serialized, SESSION_TEXT, 'the well-formed record crosses verbatim')
 
 		const store = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })

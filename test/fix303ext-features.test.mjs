@@ -148,7 +148,7 @@ test('O-1690-A: when every recorded id fails, the fetch rejects after trying all
 
 const MEDIA_KEY = new Uint8Array(32).fill(0x42)
 const stickerEnvelope = (envelopeKey) => ({
-	[envelopeKey]: { message: { stickerMessage: { mediaKey: MEDIA_KEY, directPath: '/m/sticker', url: 'https://cdn.example.test/m/sticker' } } }
+	[envelopeKey]: { message: { stickerMessage: { mediaKey: MEDIA_KEY, directPath: '/m/sticker', url: 'https://mmg.whatsapp.net/m/sticker' } } }
 })
 
 test('F1: a lottie sticker envelope unwraps to a ready sticker download', () => {
@@ -172,7 +172,7 @@ test('F1: a lottie sticker carrying its media fields directly classifies as a st
 
 test('F1: a spoiler envelope unwraps and marks the inspection as spoiler', () => {
 	const inspection = inspectMediaDownload({
-		spoilerMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://cdn.example.test/m/img' } } }
+		spoilerMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img' } } }
 	})
 	assert.equal(inspection.status, 'ready')
 	assert.equal(inspection.mediaType, 'image')
@@ -182,7 +182,7 @@ test('F1: a spoiler envelope unwraps and marks the inspection as spoiler', () =>
 
 test('F1: a group-mentioned envelope unwraps to its inner media', () => {
 	const inspection = inspectMediaDownload({
-		groupMentionedMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://cdn.example.test/m/img' } } }
+		groupMentionedMessage: { message: { imageMessage: { mediaKey: MEDIA_KEY, directPath: '/m/img', url: 'https://mmg.whatsapp.net/m/img' } } }
 	})
 	assert.equal(inspection.status, 'ready')
 	assert.equal(inspection.mediaType, 'image')
@@ -195,10 +195,10 @@ test('F1: unwrapMessageRecord descends through the new envelopes, including nest
 	assert.deepEqual(single.record, { extendedTextMessage: { text: 'halo' } })
 
 	const nested = unwrapMessageRecord({
-		spoilerMessage: { message: { lottieStickerMessage: { message: { stickerMessage: { url: 'https://cdn.example.test/s' } } } } }
+		spoilerMessage: { message: { lottieStickerMessage: { message: { stickerMessage: { url: 'https://mmg.whatsapp.net/s' } } } } }
 	})
 	assert.deepEqual(nested.envelopes, ['spoilerMessage', 'lottieStickerMessage'])
-	assert.deepEqual(nested.record, { stickerMessage: { url: 'https://cdn.example.test/s' } })
+	assert.deepEqual(nested.record, { stickerMessage: { url: 'https://mmg.whatsapp.net/s' } })
 })
 
 // ---- D-0671-D1: fetchInsights ---------------------------------------------------

@@ -100,42 +100,50 @@ test('HB-625 add. 10: save boundaries refuse out-of-range ids and bad public-key
 
 test('HB-636 add. 16: an empty session record is corrupt-session, not a generic encrypt failure', async () => {
 	const store = new InMemorySignalStore()
-	const provider = new EngineSignalProvider(store)
+	// HB-625 addendum 19: saveSession refuses the empty record,
+	// so the corrupt load shape is injected at the store port.
+	let injected
+	const injectedStore = new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'loadSession') return async () => injected
+			const value = target[prop]
+			return typeof value === 'function' ? value.bind(target) : value
+		}
+	})
+	const provider = new EngineSignalProvider(injectedStore)
 	await provider.identityKeyPair()
 	// C2: no record at all keeps the generic encrypt failure.
 	await assert.rejects(provider.encryptForPeer('peer', new Uint8Array([1])), hasCode('signal/encrypt-failed'))
-	await store.saveSession('peer.1', JSON.stringify({ _sessions: {} }))
+	injected = JSON.stringify({ _sessions: {} })
 	// T2: the empty record is named corrupt at load.
 	await assert.rejects(provider.encryptForPeer('peer', new Uint8Array([1])), hasCode('signal/corrupt-session'))
 })
 
 test('HB-905 add. 1: peerSessionInfo answers undefined for out-of-shape registrationId/baseKey', async () => {
 	const store = new InMemorySignalStore()
-	const provider = new EngineSignalProvider(store)
+	// HB-625 addendum 19: saveSession refuses these deep
+	// shapes, so each record is injected at the store port.
+	let injected
+	const injectedStore = new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'loadSession') return async () => injected
+			const value = target[prop]
+			return typeof value === 'function' ? value.bind(target) : value
+		}
+	})
+	const provider = new EngineSignalProvider(injectedStore)
 	// T3: registrationId out of range and an empty baseKey.
-	await store.saveSession(
-		'peer.1',
-		JSON.stringify({ _sessions: { '': { registrationId: 999999999, indexInfo: { closed: -1, used: 5 } } } })
-	)
+	injected = JSON.stringify({ _sessions: { '': { registrationId: 999999999, indexInfo: { closed: -1, used: 5 } } } })
 	assert.equal(await provider.peerSessionInfo('peer'), undefined)
 	// A baseKey that is not a prefixed public key, in-range id.
 	const badKey = Buffer.from(pub(0x06)).toString('base64')
-	await store.saveSession(
-		'peer.1',
-		JSON.stringify({ _sessions: { [badKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5 } } } })
-	)
+	injected = JSON.stringify({ _sessions: { [badKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5, baseKey: badKey } } } })
 	assert.equal(await provider.peerSessionInfo('peer'), undefined)
 	// C3: wrong-typed registrationId stays undefined, and a
 	// well-shaped entry still speaks for the peer.
-	await store.saveSession(
-		'peer.1',
-		JSON.stringify({ _sessions: { AAAA: { registrationId: 'x', indexInfo: { closed: -1 } } } })
-	)
+	injected = JSON.stringify({ _sessions: { AAAA: { registrationId: 'x', indexInfo: { closed: -1 } } } })
 	assert.equal(await provider.peerSessionInfo('peer'), undefined)
 	const goodKey = Buffer.from(pub()).toString('base64')
-	await store.saveSession(
-		'peer.1',
-		JSON.stringify({ _sessions: { [goodKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5 } } } })
-	)
+	injected = JSON.stringify({ _sessions: { [goodKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5, baseKey: goodKey } } } })
 	assert.deepEqual(await provider.peerSessionInfo('peer'), { registrationId: 42, baseKey: goodKey })
 })

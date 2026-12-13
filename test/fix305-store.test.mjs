@@ -42,6 +42,7 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 
 import { convertLegacyAuthState } from '../dist/esm/migration/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { BoundedMap, MemoryAuthKeyValueStore, SingleFileKeyValueStore, makeAuthStateFromStore, useSingleFileAuthState } from '../dist/esm/store/index.js'
 
 const execFileAsync = promisify(execFile)
@@ -49,6 +50,23 @@ const FIXTURE_DIR = new URL('./fixtures/migration/legacy-auth/', import.meta.url
 const GROUP = '120363012345678901@g.us'
 const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
+// HB-625 addendum 19: adapter saves prove the record shape, so
+// session saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
 const bufJson = (byteArray) => ({ type: 'Buffer', data: b64(byteArray) })
 
 const tempDir = async (t) => {
@@ -191,6 +209,7 @@ test('HB-759: a BoundedMap onEvict hook that writes the evicted entry back canno
 
 test('HB-759: an adapter onEvict hook that saves the evicted session back cannot loop forever', async () => {
 	const backend = new MemoryAuthKeyValueStore()
+	const sessionText = await genuineSessionText()
 	let hookCalls = 0
 	let rescue
 	const auth = makeAuthStateFromStore(backend, {
@@ -200,7 +219,7 @@ test('HB-759: an adapter onEvict hook that saves the evicted session back cannot
 			// ('session:<address>'); strip it to save the same record
 			// back — the exact round-trip the ledger probe used.
 			const address = eviction.key.slice('session:'.length)
-			rescue = auth.signalStore.saveSession(address, 'blob')
+			rescue = auth.signalStore.saveSession(address, sessionText)
 		}
 	})
 	// Seed the session collection exactly to its 2000 cap directly
@@ -212,7 +231,7 @@ test('HB-759: an adapter onEvict hook that saves the evicted session back cannot
 
 	// Pre-fix this save never settled: hook -> save -> evict -> hook
 	// ping-ponged on microtasks forever, starving even timers.
-	await auth.signalStore.saveSession('zz-new', 'blob')
+	await auth.signalStore.saveSession('zz-new', sessionText)
 	await rescue
 	assert.equal(hookCalls, 1, 'the hook\u2019s own re-entrant eviction is not re-notified')
 	assert.ok(await auth.signalStore.loadSession('zz-new'), 'the just-saved session survives')
@@ -388,7 +407,8 @@ test('HB-725 add.1: concurrent saves at the session cap cannot evict each other\
 	// addresses at a full cap. Pre-fix both resolved successfully yet
 	// 'a-new' was gone afterwards (the other call's trim deleted it)
 	// and evictionCounts reported 4 evictions for 3 deletions.
-	await Promise.all([auth.signalStore.saveSession('a-new', 'blob'), auth.signalStore.saveSession('z-new', 'blob')])
+	const sessionText = await genuineSessionText()
+	await Promise.all([auth.signalStore.saveSession('a-new', sessionText), auth.signalStore.saveSession('z-new', sessionText)])
 	assert.ok(await auth.signalStore.loadSession('a-new'), 'the first concurrent save\u2019s record survives')
 	assert.ok(await auth.signalStore.loadSession('z-new'), 'the second concurrent save\u2019s record survives')
 	assert.equal(await auth.signalStore.loadSession(pad(0)), undefined, 'the two oldest sessions are the victims')

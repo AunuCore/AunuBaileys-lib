@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto'
 
 import { resolveOutboundAddress, classifyAddress, type IdentityMap, type OutboundAddressDecision } from '../identity/identity.js'
-import { ConfigError, KernelError } from '../kernel/errors.js'
+import { ConfigError, KernelError, safeStringify } from '../kernel/errors.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import {
@@ -58,8 +58,16 @@ const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(
 	Object.getPrototypeOf(Uint8Array.prototype) as object,
 	'length'
 )?.get
-const trueByteLength = (value: Uint8Array): number =>
-	typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+const trueByteLength = (value: Uint8Array): number => {
+	// HB-1004 addendum 144: the intrinsic getter throws on a
+	// Proxy-wrapped view; report -1 so the secret/snapshot
+	// gates refuse it structurally.
+	try {
+		return typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+	} catch {
+		return -1
+	}
+}
 
 interface SnapshotBudget {
 	nodes: number
@@ -88,8 +96,17 @@ export const snapshotPlainValue = (
 ): unknown => {
 	chargeSnapshot(budget, 1, typeof value === 'string' ? value.length : 0)
 	if (value instanceof Uint8Array) {
-		chargeSnapshot(budget, 0, trueByteLength(value))
-		return new Uint8Array(value)
+		const byteLength = trueByteLength(value)
+		if (byteLength < 0) {
+			throw new KernelError('content/invalid-shape', 'content carries an unmeasurable byte field', {})
+		}
+
+		chargeSnapshot(budget, 0, byteLength)
+		try {
+			return new Uint8Array(value)
+		} catch {
+			throw new KernelError('content/invalid-shape', 'content byte field could not be copied', {})
+		}
 	}
 
 	if (value === null || typeof value !== 'object') {
@@ -108,8 +125,18 @@ export const snapshotPlainValue = (
 	if (Array.isArray(value)) {
 		const copy: unknown[] = []
 		seen.set(value, copy)
-		for (const entry of value as unknown[]) {
-			copy.push(snapshotPlainValue(entry, seen, depth + 1, budget))
+		// HB-1004 addendum 148: a throwing element/iterator
+		// getter takes the snapshot's structured refusal.
+		try {
+			for (const entry of value as unknown[]) {
+				copy.push(snapshotPlainValue(entry, seen, depth + 1, budget))
+			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {})
 		}
 
 		return copy
@@ -120,9 +147,59 @@ export const snapshotPlainValue = (
 	// Keys first, then one value read per key with the budget
 	// checked between reads: Object.entries would read every
 	// getter before the first charge could refuse.
-	for (const key of Object.keys(value as Record<string, unknown>)) {
+	// HB-982 addendum 77: Object.keys itself materialises every
+	// key and reads every property descriptor before the first
+	// charge can refuse — a 300,000-key proxy paid 300,000
+	// descriptor reads up front. Reflect.ownKeys lists the keys
+	// without descriptor reads, so the key count is judged
+	// against the remaining node budget (and refused) before
+	// any descriptor or value is touched; enumerability is then
+	// judged per key inside the charged walk, exactly the
+	// Object.keys set.
+	let rawKeys: (string | symbol)[]
+	try {
+		rawKeys = Reflect.ownKeys(value)
+	} catch {
+		throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {})
+	}
+
+	const stringKeys = rawKeys.filter((key): key is string => typeof key === 'string')
+	if (budget.nodes + stringKeys.length > MAX_SNAPSHOT_NODES) {
+		throw new KernelError('content/invalid-shape', 'content exceeds the snapshot size bound', {
+			snapshotBound: 'nodes'
+		})
+	}
+
+	for (const key of stringKeys) {
 		chargeSnapshot(budget, 0, key.length)
-		copy[key] = snapshotPlainValue((value as Record<string, unknown>)[key], seen, depth + 1, budget)
+		let descriptor: PropertyDescriptor | undefined
+		try {
+			descriptor = Object.getOwnPropertyDescriptor(value, key)
+		} catch {
+			throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {})
+		}
+
+		if (descriptor === undefined || descriptor.enumerable !== true) {
+			continue
+		}
+
+		let fieldValue: unknown
+		try {
+			fieldValue = (value as Record<string, unknown>)[key]
+		} catch {
+			throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {})
+		}
+
+		// HB-507 addendum 3: defineProperty, not assignment —
+		// an own '__proto__' key assigned with copy[key] =
+		// set the copy's prototype instead of landing as an
+		// own property, silently dropping the key.
+		Object.defineProperty(copy, key, {
+			value: snapshotPlainValue(fieldValue, seen, depth + 1, budget),
+			enumerable: true,
+			writable: true,
+			configurable: true
+		})
 	}
 
 	return copy
@@ -172,6 +249,16 @@ export const kindStampsMessageSecret = (kind: string, secureMetaServiceLabel?: b
 export interface BuildOutgoingResult {
 	protoBytes: Uint8Array
 	requiresBiz: boolean
+	/**
+	 * The content the proto bytes were actually built from, after the
+	 * send-path shims (HB-743 addendum 1): a legacy buttons/list value
+	 * converts to the interactive card inside this builder, so any
+	 * sibling the caller derives from the content — the <biz>
+	 * companion above all — must read this shape, never the
+	 * pre-conversion input, or the stanza describes a card its proto
+	 * does not carry.
+	 */
+	effectiveContent: ContentInput
 	/** Present exactly when a secret was stamped into the proto. */
 	messageSecret?: Uint8Array
 }
@@ -201,9 +288,9 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	// The `= {}` default only covers undefined: a null (or otherwise
 	// non-object) options value from a JS host would dereference
 	// into a raw TypeError below (sweep fix, rich).
-	if (!options || typeof options !== 'object') {
+	if (!options || typeof options !== 'object' || Array.isArray(options)) {
 		throw new KernelError('content/invalid-options', 'buildOutgoing options must be an object when supplied', {
-			received: options === null ? 'null' : typeof options
+			received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
 		})
 	}
 
@@ -212,15 +299,28 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	// answer the requiresBiz read with true and the secret-stamp
 	// read with false, and a non-boolean legacyInteractive was
 	// silently read as "keep legacy" here while send() converted.
-	const legacyInteractive: unknown = options.legacyInteractive
-	const mentionReconciler = options.mentionReconciler
-	const chatJid = options.chatJid
-	const mentionFormat = options.mentionFormat
-	const secureMetaServiceLabel: unknown = options.secureMetaServiceLabel
-	const suppliedSecret = options.messageSecret
-	const viewOnce = options.viewOnce
-	const aiLabel: unknown = options.aiLabel
-	const ephemeral: unknown = options.ephemeral
+	let legacyInteractive: unknown
+	let mentionReconciler: BuildOutgoingOptions['mentionReconciler']
+	let chatJid: BuildOutgoingOptions['chatJid']
+	let mentionFormat: BuildOutgoingOptions['mentionFormat']
+	let secureMetaServiceLabel: unknown
+	let suppliedSecret: BuildOutgoingOptions['messageSecret']
+	let viewOnce: BuildOutgoingOptions['viewOnce']
+	let aiLabel: unknown
+	let ephemeral: unknown
+	try {
+		legacyInteractive = options.legacyInteractive
+		mentionReconciler = options.mentionReconciler
+		chatJid = options.chatJid
+		mentionFormat = options.mentionFormat
+		secureMetaServiceLabel = options.secureMetaServiceLabel
+		suppliedSecret = options.messageSecret
+		viewOnce = options.viewOnce
+		aiLabel = options.aiLabel
+		ephemeral = options.ephemeral
+	} catch {
+		throw new KernelError('content/invalid-options', 'buildOutgoing options could not be read (an accessor threw)', {})
+	}
 	for (const [name, value] of [
 		['legacyInteractive', legacyInteractive],
 		['secureMetaServiceLabel', secureMetaServiceLabel],
@@ -247,7 +347,16 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	if (mentionReconciler !== undefined) {
 		try {
 			effective = mentionReconciler.reconcile(effective, chatJid, mentionFormat ?? 'pn')
-		} catch {
+		} catch (error) {
+			// HB-960 addendum 4: the structured invalid-format
+			// verdict is a caller error, not a reconciler fault —
+			// swallowing it shipped mentions in a form the caller
+			// never asked for. It propagates; host faults below
+			// stay fail-open.
+			if (error instanceof KernelError && error.code === 'content/invalid-mention-format') {
+				throw error
+			}
+
 			// Fail-open: a reconciler fault must never fail a send — the
 			// message leaves with its mentions as the caller supplied them.
 		}
@@ -268,7 +377,7 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 		...(aiLabel !== undefined ? { aiLabel: aiLabel as boolean } : {}),
 		...(ephemeral !== undefined ? { ephemeral: ephemeral as boolean } : {})
 	})
-	const result: BuildOutgoingResult = { protoBytes, requiresBiz }
+	const result: BuildOutgoingResult = { protoBytes, requiresBiz, effectiveContent: effective }
 	if (secret !== undefined) {
 		// HB-1004 add. 55: a copy, not the caller's live array —
 		// mutating the supplied secret after the build used to
@@ -288,25 +397,38 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
  */
 export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutgoingOptions = {}): BuildOutgoingResult => {
 	// Same options guard as buildOutgoing (sweep fix, rich).
-	if (!options || typeof options !== 'object') {
+	if (!options || typeof options !== 'object' || Array.isArray(options)) {
 		throw new KernelError('content/invalid-options', 'relayOutgoing options must be an object when supplied', {
-			received: options === null ? 'null' : typeof options
+			received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
 		})
 	}
 
 	const parsed = parseMessageProto(existingProtoBytes)
 	const merged: BuildOutgoingOptions = {}
-	const secret = options.messageSecret ?? parsed.messageSecret
+	let secret: BuildOutgoingOptions['messageSecret']
+	let viewOnceOpt: BuildOutgoingOptions['viewOnce']
+	let aiLabelOpt: BuildOutgoingOptions['aiLabel']
+	let ephemeralOpt: BuildOutgoingOptions['ephemeral']
+	let secureMetaOpt: BuildOutgoingOptions['secureMetaServiceLabel']
+	try {
+		secret = options.messageSecret ?? parsed.messageSecret
+		viewOnceOpt = options.viewOnce ?? parsed.viewOnce
+		aiLabelOpt = options.aiLabel ?? parsed.aiLabel
+		ephemeralOpt = options.ephemeral ?? parsed.ephemeral
+		secureMetaOpt = options.secureMetaServiceLabel
+	} catch {
+		throw new KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {})
+	}
 	if (secret !== undefined) {
 		merged.messageSecret = secret
 	}
 
-	const viewOnce = options.viewOnce ?? parsed.viewOnce
+	const viewOnce = viewOnceOpt
 	if (viewOnce !== undefined) {
 		merged.viewOnce = viewOnce
 	}
 
-	const aiLabel = options.aiLabel ?? parsed.aiLabel
+	const aiLabel = aiLabelOpt
 	if (aiLabel !== undefined) {
 		merged.aiLabel = aiLabel
 	}
@@ -315,12 +437,12 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 	// (HB-697 addendum 1): a relayed disappearing-chat message keeps
 	// its wrapper instead of throwing in the parser or silently
 	// losing the disappearing semantics on the rebuild.
-	const ephemeral = options.ephemeral ?? parsed.ephemeral
+	const ephemeral = ephemeralOpt
 	if (ephemeral !== undefined) {
 		merged.ephemeral = ephemeral
 	}
 
-	const secureMetaServiceLabel = options.secureMetaServiceLabel
+	const secureMetaServiceLabel = secureMetaOpt
 	if (secureMetaServiceLabel !== undefined) {
 		merged.secureMetaServiceLabel = secureMetaServiceLabel
 	} else if (parsed.secureMetaServiceLabel === true) {
@@ -334,7 +456,11 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 	// Relay preserves the shape it was given: a relayed legacy buttons/list
 	// message stays legacy (conversion is a send-path decision for freshly
 	// built content), unless the caller explicitly asks to convert it.
-	merged.legacyInteractive = options.legacyInteractive ?? true
+	try {
+		merged.legacyInteractive = options.legacyInteractive ?? true
+	} catch {
+		throw new KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {})
+	}
 
 	// The forwarding context rides the rebuild through the one
 	// generate path that stamps it (HB-653 / SCAN-M1): parse now
@@ -375,7 +501,16 @@ export const withMediaSpoiler = (content: ContentInput): ContentInput => {
 		throw new KernelError('content/not-media', `the spoiler flag applies to media content only, not "${kind}"`, { kind })
 	}
 
-	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	// HB-1004 addendum 152: the inner read is guarded — a
+	// throwing slot getter escaped raw instead of a structured
+	// content verdict.
+	let inner: Record<string, unknown>
+	try {
+		inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	} catch {
+		throw new KernelError('content/invalid-content', `the spoiler flag needs a readable "${kind}" media value`, { kind })
+	}
+
 	return { [kind]: { ...inner, spoiler: true } } as ContentInput
 }
 
@@ -386,17 +521,30 @@ export const mediaSpoilerOf = (content: ContentInput): boolean => {
 		return false
 	}
 
-	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
 	// HB-929: a null/undefined/non-record inner media value derefed
 	// into a raw TypeError. An unreadable shape carries no spoiler
 	// mark, so it answers false — the same tolerance
 	// withMediaSpoiler shows the same shape (it spreads it into an
 	// empty record instead of throwing).
+	// HB-1004 addendum 152: the inner and flag reads are
+	// guarded too — a throwing spoiler getter escaped raw
+	// from this predicate; an unreadable mark is no mark.
+	let inner: unknown
+	try {
+		inner = (content as Record<string, unknown>)[kind]
+	} catch {
+		return false
+	}
+
 	if (!isRecord(inner)) {
 		return false
 	}
 
-	return inner['spoiler'] === true
+	try {
+		return inner['spoiler'] === true
+	} catch {
+		return false
+	}
 }
 
 /**
@@ -411,7 +559,16 @@ export const mediaSpoilerOf = (content: ContentInput): boolean => {
  */
 export const withGroupStatus = (content: ContentInput): ContentInput => {
 	const kind = contentKindOf(content)
-	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	// HB-1004 addendum 152: the inner read is guarded, as on
+	// the spoiler surface above — a throwing slot getter is
+	// this structured verdict, never a raw escape.
+	let inner: unknown
+	try {
+		inner = (content as Record<string, unknown>)[kind]
+	} catch {
+		throw new KernelError('content/invalid-group-status', `the group status flag needs a readable "${kind}" content value`, { kind })
+	}
+
 	if (!isRecord(inner)) {
 		throw new KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind })
 	}
@@ -422,12 +579,24 @@ export const withGroupStatus = (content: ContentInput): ContentInput => {
 /** True when a content value carries the group status mark (D-2387-A). */
 export const groupStatusOf = (content: ContentInput): boolean => {
 	const kind = contentKindOf(content)
-	const inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
+	// HB-1004 addendum 152: guarded reads, as on the spoiler
+	// predicate — an unreadable mark is no mark.
+	let inner: unknown
+	try {
+		inner = (content as Record<string, unknown>)[kind]
+	} catch {
+		return false
+	}
+
 	if (!isRecord(inner)) {
 		return false
 	}
 
-	return inner['groupStatus'] === true
+	try {
+		return inner['groupStatus'] === true
+	} catch {
+		return false
+	}
 }
 
 export interface AddressAssertOptions {
@@ -451,22 +620,39 @@ export const assertAddressable = (
 	options: AddressAssertOptions = {}
 ): OutboundAddressDecision => {
 	// Same options guard as buildOutgoing (sweep fix, rich).
-	if (!options || typeof options !== 'object') {
+	if (!options || typeof options !== 'object' || Array.isArray(options)) {
 		throw new KernelError('content/invalid-options', 'assertAddressable options must be an object when supplied', {
-			received: options === null ? 'null' : typeof options
+			received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
 		})
 	}
 
-	let alternate = options.alternateAddress
-	if (alternate === undefined && options.identity !== undefined && typeof address === 'string') {
-		alternate = options.identity.pnFor(address)
+	let alternate: string | undefined
+	let allowLidWhenPnUnknown: boolean | undefined
+	try {
+		alternate = options.alternateAddress
+		const identity = options.identity
+		if (identity !== undefined) {
+			reqIdentity(identity)
+		}
+
+		if (alternate === undefined && identity !== undefined && typeof address === 'string') {
+			alternate = identity.pnFor(address)
+		}
+
+		allowLidWhenPnUnknown = options.allowLidWhenPnUnknown
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		throw new KernelError('content/invalid-options', 'assertAddressable options could not be read (an accessor threw)', {})
 	}
 
 	const decision = resolveOutboundAddress({
 		contentKind,
 		address,
 		...(alternate !== undefined ? { alternateAddress: alternate } : {}),
-		...(options.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: options.allowLidWhenPnUnknown } : {})
+		...(allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown } : {})
 	})
 	if (decision.held === true) {
 		throw new KernelError(
@@ -527,6 +713,7 @@ const stripMentionDevice = (jid: string): string => {
 
 /** Text fields per kind whose @digits are aligned with the mention list; kinds absent here carry mentions only. */
 const MENTION_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+	text: ['text'],
 	extendedText: ['text'],
 	image: ['caption'],
 	video: ['caption'],
@@ -554,12 +741,16 @@ interface ReconcileOutcome {
 
 const reqIdentity = (identity: IdentityMap): IdentityMap => {
 	const candidate = identity as unknown as { pnFor?: unknown; lidFor?: unknown }
-	if (
-		typeof identity !== 'object' ||
-		identity === null ||
-		typeof candidate.pnFor !== 'function' ||
-		typeof candidate.lidFor !== 'function'
-	) {
+	let pnFor: unknown
+	let lidFor: unknown
+	try {
+		pnFor = typeof identity === 'object' && identity !== null ? candidate.pnFor : undefined
+		lidFor = typeof identity === 'object' && identity !== null ? candidate.lidFor : undefined
+	} catch {
+		throw new KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor')
+	}
+
+	if (typeof identity !== 'object' || identity === null || Array.isArray(identity) || typeof pnFor !== 'function' || typeof lidFor !== 'function') {
 		throw new KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor')
 	}
 
@@ -568,12 +759,52 @@ const reqIdentity = (identity: IdentityMap): IdentityMap => {
 
 const reqMentionFormat = (format: MentionFormat): MentionFormat => {
 	if (format !== 'pn' && format !== 'lid' && format !== 'keep') {
-		throw new KernelError('content/invalid-mention-format', `mention format must be "pn", "lid" or "keep", got ${String(format)}`, {
-			format: String(format)
+		throw new KernelError('content/invalid-mention-format', `mention format must be "pn", "lid" or "keep", got ${safeStringify(format)}`, {
+			format: safeStringify(format)
 		})
 	}
 
 	return format
+}
+
+/**
+ * HB-1004 addendum 119: an identity map's answer is host data —
+ * validate it before it becomes a mention. A pnFor returning 42
+ * (or any non-JID, or a JID of the wrong form) used to flow into
+ * the reconciled content verbatim ({ text: "hi @42", mentions:
+ * [42] }), defeating the fail-open contract. Garbage reads as
+ * "no known alternate form": the person keeps the supplied form
+ * and the outcome stays incomplete, exactly like an honest
+ * undefined. A map call that throws fails open the same way.
+ */
+const identityForm = (lookup: () => unknown, servers: readonly string[]): string | undefined => {
+	let value: unknown
+	try {
+		value = lookup()
+	} catch {
+		return undefined
+	}
+
+	if (typeof value !== 'string') {
+		return undefined
+	}
+
+	const parsed = parseJid(value)
+	// HB-1027 addendum 3: the server check alone let a
+	// bidi/control-bearing user part through verbatim into
+	// the reconciled text and mentions — a user address
+	// carries a decimal user part in canonical spelling
+	// (the IdentityMap link rule), and anything else reads
+	// as no known alternate form.
+	if (
+		parsed === undefined ||
+		!servers.includes(parsed.server) ||
+		!/^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user)
+	) {
+		return undefined
+	}
+
+	return `${parsed.user}@${parsed.server}`
 }
 
 const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: MentionFormat, depth = 0): ReconcileOutcome => {
@@ -588,25 +819,33 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 		}
 
 		const forward = (content as Record<string, unknown>)['forward']
-		if (!isRecord(forward) || !isRecord(forward['content'])) {
+		const forwardContent = isRecord(forward) ? forward['content'] : undefined
+		if (!isRecord(forward) || !isRecord(forwardContent)) {
 			return { content, incomplete: false }
 		}
 
-		const inner = reconcileOnce(forward['content'] as ContentInput, identity, format, depth + 1)
-		if (inner.content === forward['content']) {
+		const inner = reconcileOnce(forwardContent as ContentInput, identity, format, depth + 1)
+		if (inner.content === forwardContent) {
 			return { content, incomplete: inner.incomplete }
 		}
 
+		const forwardScore = forward['score']
 		const rebuilt: ContentInput = {
 			forward: {
 				content: inner.content,
-				...(typeof forward['score'] === 'number' ? { score: forward['score'] as number } : {})
+				...(typeof forwardScore === 'number' ? { score: forwardScore } : {})
 			}
 		}
 		return { content: rebuilt, incomplete: inner.incomplete }
 	}
 
-	const inner = (content as Record<string, unknown>)[kind]
+	// The plain-text shape carries its mentions beside the text
+	// on the content record itself ({ text, mentions }); every
+	// other kind nests them in its inner record. Reconcile the
+	// text shape against the record so a host's flat text
+	// mentions are validated and rewritten like any other kind
+	// (HB-1004 addendum 119).
+	const inner = kind === 'text' ? (content as Record<string, unknown>) : (content as Record<string, unknown>)[kind]
 	if (!isRecord(inner)) {
 		return { content, incomplete: false }
 	}
@@ -619,20 +858,50 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 	// 256 cap refused it. Past the cap the refusal is the
 	// encoder's own structured error; buildOutgoing stays
 	// fail-open and the encoder then refuses the same list.
+	// HB-982 addendum 60: the cap counts unique string entries —
+	// capping the raw snapshot first refused 257 copies of one
+	// mention although the reconciled set holds one. A separate
+	// examined budget keeps a lying iterator bounded; a
+	// non-string entry still marks the list unclean below.
 	let mentionsSnapshot: unknown[] | undefined
 	if (Array.isArray(mentionsRaw)) {
-		mentionsSnapshot = []
-		const count = Math.min(mentionsRaw.length, MAX_RECONCILE_MENTIONS + 1)
-		for (let index = 0; index < count; index += 1) {
-			mentionsSnapshot.push((mentionsRaw as unknown[])[index])
-		}
-
-		if (mentionsSnapshot.length > MAX_RECONCILE_MENTIONS) {
+		if (mentionsRaw.length > MAX_RECONCILE_MENTIONS * 64) {
 			throw new KernelError(
 				'content/invalid-mentions',
 				`mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`,
-				{ what: 'mentions', count: mentionsSnapshot.length }
+				{ what: 'mentions', count: mentionsRaw.length }
 			)
+		}
+
+		mentionsSnapshot = []
+		const seenMentions = new Set<string>()
+		let examinedMentions = 0
+		for (const entry of mentionsRaw as unknown[]) {
+			examinedMentions++
+			if (examinedMentions > MAX_RECONCILE_MENTIONS * 64) {
+				throw new KernelError(
+					'content/invalid-mentions',
+					`mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`,
+					{ what: 'mentions', count: examinedMentions }
+				)
+			}
+
+			if (typeof entry === 'string') {
+				if (seenMentions.has(entry)) {
+					continue
+				}
+
+				seenMentions.add(entry)
+			}
+
+			mentionsSnapshot.push(entry)
+			if (mentionsSnapshot.length > MAX_RECONCILE_MENTIONS) {
+				throw new KernelError(
+					'content/invalid-mentions',
+					`mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`,
+					{ what: 'mentions', count: mentionsSnapshot.length }
+				)
+			}
 		}
 	}
 
@@ -644,20 +913,46 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 			? []
 			: mentionsSnapshot.filter((entry): entry is string => typeof entry === 'string')
 	const textFields = MENTION_TEXT_FIELDS[kind] ?? []
+	// HB-1004 addendum 100: pin each text field exactly once —
+	// the scan, the spread and the rewrite used to read a
+	// getter-backed text three times, so mentions were computed
+	// from one reading and the shipped text was another (a
+	// ghost mention naming nobody in the final text).
+	const pinnedTexts = new Map<string, string>()
+	// HB-982 addendum 54: @digits found in the text are collected
+	// deduplicated under an examined budget — the raw hit list
+	// (and the per-digit identity lookups behind it) grew with
+	// the text, and the mentions result was never re-capped:
+	// 1.000 distinct @digits produced 1.000 mentions. Digits past
+	// the budget stay unreconciled, like unknown digits beside
+	// an explicit list.
 	const foundDigits: string[] = []
+	const seenDigits = new Set<string>()
 	for (const field of textFields) {
 		const text = inner[field]
 		if (typeof text === 'string') {
+			pinnedTexts.set(field, text)
 			for (const hit of text.matchAll(MENTION_TEXT_PATTERN)) {
 				const digits = hit[1]
-				if (digits !== undefined) {
+				if (digits !== undefined && !seenDigits.has(digits)) {
+					seenDigits.add(digits)
 					foundDigits.push(digits)
+					if (foundDigits.length >= MAX_RECONCILE_MENTIONS * 16) {
+						break
+					}
 				}
 			}
 		}
+		if (foundDigits.length >= MAX_RECONCILE_MENTIONS * 16) {
+			break
+		}
 	}
 
-	if (explicit.length === 0 && foundDigits.length === 0) {
+	// The plain-text shape carries no mention list of its own:
+	// @digits in flat text never materialize one (the wire
+	// shape stays a bare conversation). Only a host-supplied
+	// flat list is reconciled (HB-1004 addendum 119).
+	if (explicit.length === 0 && (foundDigits.length === 0 || kind === 'text')) {
 		return { content, incomplete: false }
 	}
 
@@ -695,13 +990,13 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 
 		if (parsed.server === 'lid' || parsed.server === 'hosted.lid') {
 			person.lid = jid
-			const pn = identity.pnFor(jid)
+			const pn = identityForm(() => identity.pnFor(jid), ['s.whatsapp.net', 'hosted'])
 			if (pn !== undefined) {
 				person.pn = pn
 			}
 		} else if (parsed.server === 's.whatsapp.net' || parsed.server === 'hosted') {
 			person.pn = jid
-			const lid = identity.lidFor(jid)
+			const lid = identityForm(() => identity.lidFor(jid), ['lid', 'hosted.lid'])
 			if (lid !== undefined) {
 				person.lid = lid
 			}
@@ -727,23 +1022,37 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 	}
 
 	const extras: MentionPerson[] = []
-	for (const digits of new Set(foundDigits)) {
+	// HB-982 addendum 54: extras share the explicit list's cap —
+	// the total mention persons never pass MAX_RECONCILE_MENTIONS,
+	// refused with the explicit list's own verdict at cap+1.
+	const addExtraPerson = (key: string): MentionPerson => {
+		if (!personByKey.has(key) && persons.length >= MAX_RECONCILE_MENTIONS) {
+			throw new KernelError(
+				'content/invalid-mentions',
+				`mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`,
+				{ what: 'mentions', count: persons.length + 1 }
+			)
+		}
+
+		return addPerson(key)
+	}
+	for (const digits of foundDigits) {
 		if (explicitUsers.has(digits)) {
 			continue
 		}
 
 		const lidGuess = `${digits}@lid`
 		const pnGuess = `${digits}@s.whatsapp.net`
-		const knownPn = identity.pnFor(lidGuess)
-		const knownLid = identity.lidFor(pnGuess)
+		const knownPn = identityForm(() => identity.pnFor(lidGuess), ['s.whatsapp.net', 'hosted'])
+		const knownLid = identityForm(() => identity.lidFor(pnGuess), ['lid', 'hosted.lid'])
 		if (knownPn !== undefined) {
-			const person = addPerson(lidGuess)
+			const person = addExtraPerson(lidGuess)
 			person.lid = lidGuess
 			person.pn = knownPn
 			noteIncomplete(person)
 			extras.push(person)
 		} else if (knownLid !== undefined) {
-			const person = addPerson(pnGuess)
+			const person = addExtraPerson(pnGuess)
 			person.pn = pnGuess
 			person.lid = knownLid
 			noteIncomplete(person)
@@ -753,7 +1062,7 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 			// length. With an explicit list, an unknown @digits person is
 			// left alone — the caller did not list them.
 			const guess = guessJidFromDigits(digits)
-			const person = addPerson(guess)
+			const person = addExtraPerson(guess)
 			if (guess.endsWith('@lid')) {
 				person.lid = guess
 			} else {
@@ -784,10 +1093,14 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 	let changed = false
 	const newInner: Record<string, unknown> = { ...inner }
 	for (const field of textFields) {
-		const text = inner[field]
-		if (typeof text !== 'string') {
+		const text = pinnedTexts.get(field)
+		if (text === undefined) {
 			continue
 		}
+
+		// The pinned reading is the shipped text even when no
+		// rewrite applies: the spread above re-read the getter.
+		newInner[field] = text
 
 		const rewritten = text.replace(MENTION_TEXT_PATTERN, (whole, digits: string) => {
 			const mapped = digitMap.get(digits)
@@ -822,8 +1135,14 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 			}
 		}
 
+		// HB-982 addendum 60: the snapshot above already
+		// dedupes, so comparing against it hides a raw list
+		// of 257 copies of one mention — the deduped result
+		// must be compared against the RAW list, or the
+		// duplicates ship unchanged.
 		const originalList = (mentionsSnapshot as string[] | undefined) ?? []
-		if (deduped.length !== originalList.length || deduped.some((value, index) => value !== originalList[index])) {
+		const rawLength = Array.isArray(mentionsRaw) ? mentionsRaw.length : originalList.length
+		if (deduped.length !== rawLength || deduped.some((value, index) => value !== originalList[index])) {
 			newInner['mentions'] = deduped
 			changed = true
 		}
@@ -836,7 +1155,7 @@ const reconcileOnce = (content: ContentInput, identity: IdentityMap, format: Men
 	// The kind key was validated by contentKindOf above, and the rebuilt
 	// inner record is re-validated by the encoder; the computed key needs
 	// the double cast because no static union member matches it.
-	return { content: { [kind]: newInner } as unknown as ContentInput, incomplete }
+	return { content: (kind === 'text' ? newInner : { [kind]: newInner }) as unknown as ContentInput, incomplete }
 }
 
 /**
@@ -896,15 +1215,22 @@ export class MentionReconciler {
 	private disposedFlag = false
 
 	constructor(options: MentionReconcilerOptions) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler needs an options object with an identity map')
 		}
 
 		// Snapshot each option once: a getter-backed options object
 		// must not validate one refresh callback and store another.
-		const identity = options.identity
-		const refreshGroupParticipants = options.refreshGroupParticipants
-		const now = options.now
+		let identity: MentionReconcilerOptions['identity']
+		let refreshGroupParticipants: MentionReconcilerOptions['refreshGroupParticipants']
+		let now: MentionReconcilerOptions['now']
+		try {
+			identity = options.identity
+			refreshGroupParticipants = options.refreshGroupParticipants
+			now = options.now
+		} catch {
+			throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler options could not be read (an accessor threw)')
+		}
 		this.identity = reqIdentity(identity)
 		if (refreshGroupParticipants !== undefined && typeof refreshGroupParticipants !== 'function') {
 			throw new ConfigError(

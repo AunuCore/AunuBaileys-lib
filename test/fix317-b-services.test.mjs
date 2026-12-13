@@ -259,7 +259,9 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	assert.equal(port.sent.length, 0)
 	assert.equal(bus.events.length, 0)
 
-	// blank subject emits nothing; blank invite code counts as absent (revoked)
+	// blank subject emits nothing; a present-but-blank invite code
+	// states no revocation either (HB-914 addendum 5 supersedes
+	// the blank-counts-as-absent reading for invite codes)
 	await fire({
 		tag: 'notification',
 		attrs: { from: '123@g.us', id: 'n1', type: 'w:gp2', participant: JID },
@@ -268,7 +270,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 			{ tag: 'invite', attrs: { code: ' ' } }
 		]
 	})
-	assert.deepEqual(bus.events, [['groups.update', { groups: [{ id: '123@g.us', inviteCode: null, author: JID }] }]])
+	assert.deepEqual(bus.events, [])
 
 	// blank collection name + blank blocklist jid: no callback, no emit
 	await fire({
@@ -285,7 +287,9 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 		content: [{ tag: 'collection', attrs: { name: ' ' } }]
 	})
 	assert.deepEqual(dirty, [])
-	assert.equal(bus.events.length, 1)
+	// HB-914 addendum 5: the blank-code facet above emitted
+	// nothing, so the accumulated count is still zero.
+	assert.equal(bus.events.length, 0)
 
 	// blank device jid: no callback
 	await fire({
@@ -303,7 +307,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 			{ tag: 'reaction', attrs: { message_id: ' ' }, content: [{ tag: 'reaction', attrs: { code: ' ' } }] }
 		]
 	})
-	assert.equal(bus.events.length, 1)
+	assert.equal(bus.events.length, 0)
 
 	// controls: real subject/invite/collection/device/reaction still flow,
 	// and every handled stanza above was acked to its real sender

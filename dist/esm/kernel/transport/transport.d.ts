@@ -49,6 +49,7 @@ export declare const backoffDelay: (attempt: number, options?: BackoffOptions) =
 export declare class ReconnectTimer {
     private readonly callback;
     private timer;
+    private pendingDelay;
     private attempt;
     private stopped;
     private readonly options;

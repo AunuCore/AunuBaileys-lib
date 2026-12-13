@@ -1,9 +1,9 @@
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/node.js';
 import { KernelError } from '../kernel/errors.js';
-/** The server JID most iq namespaces are addressed to (wire fact; inbound from decodes as '@s.whatsapp.net' — see isServerJid, HB-1029). */
-export declare const SERVER_JID = "s.whatsapp.net";
-/** True for the bare server JID in either spelling ('@s.whatsapp.net' as decoded inbound, 's.whatsapp.net' as some callers/fixtures write it) — HB-1029. */
+/** The server JID most iq namespaces are addressed to (wire fact: the recorded flow addresses server iqs to the JID-pair form '@s.whatsapp.net' — an empty user on the server domain — and inbound results decode `from` the same way. HB-1035 addendum 4: the bare spelling 's.whatsapp.net' encoded as a plain token instead of a JID pair, and the w:p ping addressed that way went unanswered in two field captures while JID-pair-addressed housekeeping resolved). */
+export declare const SERVER_JID = "@s.whatsapp.net";
+/** True for the server JID in either spelling ('@s.whatsapp.net' canonical, 's.whatsapp.net' as some callers/fixtures still write it) — HB-1029. */
 export declare const isServerJid: (value: unknown) => boolean;
 /** The group server JID used by group-level iq addressing (wire fact). */
 export declare const GROUP_SERVER_JID = "@g.us";

@@ -46,20 +46,33 @@ export interface OutboundAddressDecision {
  */
 export declare const resolveOutboundAddress: (input: OutboundAddressInput) => OutboundAddressDecision;
 export declare class IdentityMap {
-    private readonly byPn;
-    private readonly byLid;
     /**
-     * Pairs established by a verified link (host/migration/direct
-     * `link()`), keyed as `${pn}\n${lid}`. An unverified
-     * participant_alt claim must never displace one of these
-     * (HB-649 / SCAN-I1). Bounded like the maps it guards; if an entry
-     * is evicted the pair merely degrades to unverified, never to a
-     * wrong mapping.
+     * HB-1039: ONE bounded primary map (PN -> pair) is the source of
+     * truth; the LID -> PN index is a plain derived Map validated
+     * against the primary on every read. The previous shape kept two
+     * independently-evicting BoundedMaps plus a verified-pairs set
+     * nothing consulted: a refused claim refreshed only the PN side,
+     * so eviction dropped the LID side of a verified pair while the
+     * PN side survived, and an unverified claim naming the orphaned
+     * LID then displaced the verified mapping. With a single primary
+     * there is no one-sided eviction to exploit — a pair is present
+     * whole or absent whole, and the index can never assert a pair
+     * the primary no longer holds.
      */
-    private readonly verifiedPairs;
+    private readonly pairs;
+    private readonly byLid;
+    private readonly maxEntries;
     constructor(maxEntries?: number);
     private stripDevice;
-    private pairKey;
+    /**
+     * The PN currently mapped to `lid`, or undefined. The index entry
+     * is trusted only while the primary still holds the same pair —
+     * a stale index entry (its pair evicted without a delivered
+     * notice) is dropped instead of asserting a dead mapping.
+     */
+    private pnMappedTo;
+    /** Drop index entries whose pair the primary no longer holds, keeping the index bounded by the primary (invariant A). */
+    private pruneIndex;
     /**
      * Establish a VERIFIED LID<->PN mapping: the host, a migration, or
      * another trusted source asserts this pair. A verified link

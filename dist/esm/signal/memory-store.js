@@ -3,8 +3,11 @@
 // Every collection is bounded (design invariant A): when a cap is hit
 // the oldest entry is evicted. Key material is copied on the way in
 // and out so callers can never mutate stored bytes by aliasing.
+import { createHash } from 'node:crypto';
 import { ConfigError, SignalError } from '../kernel/errors.js';
-import { assertSenderKeyStateConsistent, intrinsicByteLength } from './signal-store.js';
+import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { settleThenable } from '../kernel/thenable.js';
+import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength } from './signal-store.js';
 const MAX_PRE_KEYS = 10_000;
 const MAX_SIGNED_PRE_KEYS = 1_000;
 // Session-map budget: spec/resource-budget.md Bagian 4 sets 2.000
@@ -17,6 +20,10 @@ const MAX_SENDER_KEY_STATES = 1_000;
 // not be storable here in the first place.
 const MAX_SKIPPED_MESSAGE_KEYS = 200;
 const MAX_RETIRED_SENDER_KEY_IDS = 64;
+// HB-1044 addendum 1: per-group holder snapshot cap, mirroring
+// the messaging layer's distribution-record member bound — a
+// snapshot past it is a record the provider would refuse.
+const MAX_GROUP_HOLDERS = 1_024;
 // HB-625 addendum 11: per-entry size caps mirroring the auth-state
 // adapter (key <= 1024 chars, value <= 8 MiB). The collections were
 // count-capped, but one oversized entry could overwrite a healthy
@@ -27,6 +34,24 @@ const MAX_ENTRY_KEY_LENGTH = 1024;
 const MAX_SESSION_VALUE_LENGTH = 8 * 1024 * 1024;
 const MAX_DISTRIBUTION_MESSAGE_LENGTH = 4096;
 const copy = (bytes) => new Uint8Array(bytes);
+// HB-1004 addenda 135/142: read one host-supplied record field,
+// converting a throwing getter into the structured invalid-record
+// refusal instead of letting the raw host throw escape the copy.
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof SignalError) {
+            throw error;
+        }
+        throw new SignalError('invalid-record', 'a signal record could not be read (an accessor threw)');
+    }
+};
+// HB-676 addendum 76: the local one-level settle this file used
+// to carry (addendum 43) settled only what then() returned once,
+// so a two-level thenable orphaned its level-2 rejection. The
+// kernel settleThenable settles recursively; use it directly.
 /**
  * Save-boundary shape guard (HB-625): every key-material field must
  * be a Uint8Array. Anything else — a missing field, a base64 string,
@@ -84,7 +109,7 @@ const reqBytes = (value, what, exactLength, maxLength) => {
 // control ANYWHERE in the key (padded, internal, embedded) keys a
 // ghost slot no real peer lookup can ever name — refuse it like the
 // whitespace-only shape, in both stores.
-const ENTRY_KEY_FORBIDDEN = /[\s\u0000-\u001f\u007f]/;
+const ENTRY_KEY_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const reqEntryKey = (value, what) => {
     // HB-982 addendum 16: the length cap binds before trim/regex
     // scan the whole caller string.
@@ -116,7 +141,17 @@ const reqEntryKey = (value, what) => {
 // load with no in-API recovery.
 const reqId = (value, what, min = 0, max = Number.MAX_SAFE_INTEGER) => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-        throw new SignalError('invalid-record', `${what} must be an integer in [${min}, ${max}], got ${String(value)}`);
+        // HB-1004 addendum 85: echoing the rejected value must
+        // not itself throw (a toString-throwing id escaped as
+        // that raw throw instead of this structured refusal).
+        let echoed;
+        try {
+            echoed = String(value);
+        }
+        catch {
+            echoed = `<${value === null ? 'null' : typeof value}>`;
+        }
+        throw new SignalError('invalid-record', `${what} must be an integer in [${min}, ${max}], got ${echoed}`);
     }
     return value;
 };
@@ -132,6 +167,20 @@ const reqPublicKey = (value, what) => {
     if (bytes[0] !== 0x05) {
         throw new SignalError('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what });
     }
+    // HB-974 addendum 16: the all-zero point is not a curve
+    // public key — the provider refuses it at load, so the
+    // save boundary refuses it first instead of storing a
+    // record no load can ever use.
+    let allZero = true;
+    for (let index = 1; index < 33; index += 1) {
+        if (bytes[index] !== 0) {
+            allZero = false;
+            break;
+        }
+    }
+    if (allZero) {
+        throw new SignalError('invalid-record', `${what} must not be the all-zero curve point`, { what });
+    }
     return bytes;
 };
 const copyPreKey = (record) => {
@@ -139,30 +188,36 @@ const copyPreKey = (record) => {
     // local. Re-reading `record.keyPair` for the guard, the public
     // key and the private key let a changing getter store a
     // mismatched pair (public from one pair, private from another).
-    const keyId = record && typeof record === 'object' ? record.keyId : undefined;
-    const keyPair = record && typeof record === 'object' ? record.keyPair : undefined;
-    if (!keyPair || typeof keyPair !== 'object') {
+    const keyId = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.keyId : undefined));
+    const keyPair = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.keyPair : undefined));
+    if (!keyPair || typeof keyPair !== 'object' || Array.isArray(keyPair)) {
         throw new SignalError('invalid-record', 'a pre-key record needs a keyPair object');
     }
-    const publicKey = keyPair.publicKey;
-    const privateKey = keyPair.privateKey;
-    return {
+    const publicKey = hostRead(() => keyPair.publicKey);
+    const privateKey = hostRead(() => keyPair.privateKey);
+    const copied = {
         keyId: reqId(keyId, 'pre-key id', 1, 0x7fffffff),
         keyPair: {
             publicKey: copy(reqPublicKey(publicKey, 'pre-key public key')),
             privateKey: copy(reqBytes(privateKey, 'pre-key private key', 32))
         }
     };
+    // HB-625 addendum 15: shape is not consistency — a mismatched
+    // pair would poison the slot for every provider load.
+    assertKeyPairConsistent(copied.keyPair.publicKey, copied.keyPair.privateKey, (reason) => {
+        throw new SignalError('invalid-record', `a pre-key record is inconsistent: ${reason}`);
+    }, 'pre-key');
+    return copied;
 };
 const copySignedPreKey = (record) => {
-    const signature = record && typeof record === 'object' ? record.signature : undefined;
+    const signature = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.signature : undefined));
     return {
         ...copyPreKey(record),
         signature: copy(reqBytes(signature, 'signed pre-key signature', 64))
     };
 };
 const copySenderKeyState = (state) => {
-    if (!state || typeof state !== 'object') {
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
         throw new SignalError('invalid-record', 'a sender-key state must be an object');
     }
     // HB-1004 addenda 19/39: every field is read exactly once into
@@ -172,25 +227,42 @@ const copySenderKeyState = (state) => {
     // TypeError; checking `signingPrivateKey !== undefined` and
     // then re-reading it stored bytes that were never the ones
     // checked (the same for distributionMessage).
-    const keyId = state.keyId;
-    const iteration = state.iteration;
-    const chainKey = state.chainKey;
-    const signingPublicKey = state.signingPublicKey;
-    const signingPrivateKey = state.signingPrivateKey;
-    const distributionMessage = state.distributionMessage;
-    const skippedRaw = state.skippedMessageKeys;
+    const keyId = hostRead(() => state.keyId);
+    const iteration = hostRead(() => state.iteration);
+    const chainKey = hostRead(() => state.chainKey);
+    const signingPublicKey = hostRead(() => state.signingPublicKey);
+    const signingPrivateKey = hostRead(() => state.signingPrivateKey);
+    const distributionMessage = hostRead(() => state.distributionMessage);
+    const skippedRaw = hostRead(() => state.skippedMessageKeys);
     if (!Array.isArray(skippedRaw)) {
         throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
     }
     // HB-982 addendum 12: the cap binds BEFORE the snapshot spread
     // materialises the whole caller array — a 20.000-entry list was
     // read element by element only to be refused whole.
-    if (skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
+    if (hostRead(() => skippedRaw.length) > MAX_SKIPPED_MESSAGE_KEYS) {
         throw new SignalError('invalid-record', `a sender-key state holds at most ${MAX_SKIPPED_MESSAGE_KEYS} skipped message keys`);
     }
-    // Snapshot the entries once: the copy below must describe the
-    // same list the cap just measured.
-    const skippedEntries = [...skippedRaw];
+    // HB-1004 addendum 76: the length claim is not the bound — a
+    // Proxy answering length 1 with a 5.000-entry iterator passed
+    // it and stored a state no load accepts. Pull at most cap+1
+    // entries; the snapshot below describes the same bounded list
+    // the cap measured.
+    const skippedEntries = [];
+    try {
+        for (const entry of skippedRaw) {
+            skippedEntries.push(entry);
+            if (skippedEntries.length > MAX_SKIPPED_MESSAGE_KEYS) {
+                throw new SignalError('invalid-record', `a sender-key state holds at most ${MAX_SKIPPED_MESSAGE_KEYS} skipped message keys`);
+            }
+        }
+    }
+    catch (error) {
+        if (error instanceof SignalError) {
+            throw error;
+        }
+        throw new SignalError('invalid-record', 'a sender-key state skippedMessageKeys list could not be read (an accessor threw)');
+    }
     const out = {
         keyId: reqId(keyId, 'sender-key id', 0, 0xffffffff),
         iteration: reqId(iteration, 'sender-key iteration', 0, 0x7fffffff),
@@ -203,11 +275,11 @@ const copySenderKeyState = (state) => {
             // persisting a state no load will accept.
             const seen = new Set();
             return skippedEntries.map((entry) => {
-                if (!entry || typeof entry !== 'object') {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
                     throw new SignalError('invalid-record', 'a skipped message key entry must be an object');
                 }
-                const entryIteration = entry.iteration;
-                const entryMessageKey = entry.messageKey;
+                const entryIteration = hostRead(() => entry.iteration);
+                const entryMessageKey = hostRead(() => entry.messageKey);
                 const validIteration = reqId(entryIteration, 'skipped message-key iteration', 0, 0x7fffffff);
                 if (seen.has(validIteration)) {
                     throw new SignalError('invalid-record', 'skippedMessageKeys holds two entries for one iteration');
@@ -253,11 +325,47 @@ const setBounded = (map, cap, key, value) => {
         if (oldest.done)
             break;
         const evictedKey = oldest.value;
+        const evictedValue = map.get(evictedKey);
         map.delete(evictedKey);
-        evicted.push(evictedKey);
+        evicted.push({ key: evictedKey, value: evictedValue });
     }
     return evicted;
 };
+/**
+ * HB-759 addendum 4: a content fingerprint of one stored
+ * value, for the rescue-hop judgement in noteEvictions. The
+ * hook receives kind+key only, never the evicted value, so a
+ * rescue re-save arrives as a fresh object carrying the same
+ * content — identity must be judged by content, not by
+ * Object.is (which is all BoundedMap needs, since its hook
+ * receives the value). The digest is stored, never the value:
+ * an evicted session blob or key pair must not be retained
+ * past its eviction. Values here are this store's own
+ * validated copies, so the walk reads plain fields only.
+ */
+const serializeForFingerprint = (value) => {
+    if (value instanceof Uint8Array) {
+        return `b:${Buffer.from(new Uint8Array(value)).toString('base64')}`;
+    }
+    if (typeof value === 'string') {
+        return `s:${value}`;
+    }
+    if (typeof value === 'number') {
+        return `n:${value}`;
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map((entry) => serializeForFingerprint(entry)).join(',')}]`;
+    }
+    if (value !== null && typeof value === 'object') {
+        const record = value;
+        const fields = Object.keys(record)
+            .sort()
+            .map((field) => `${field}=${serializeForFingerprint(record[field])}`);
+        return `{${fields.join(',')}}`;
+    }
+    return 'u:';
+};
+const valueFingerprint = (value) => createHash('sha256').update(serializeForFingerprint(value)).digest('hex');
 export class InMemorySignalStore {
     onEvict;
     evictionCountsByKind = new Map();
@@ -270,11 +378,12 @@ export class InMemorySignalStore {
     peerIdentities = new Map();
     senderKeyStates = new Map();
     retiredSenderKeyIds = new Map();
+    groupSenderKeyHolders = new Map();
     constructor(options = {}) {
         // HB-774: the default parameter only covers `undefined`; a
         // null (or otherwise non-object) options value would deref
         // into a raw TypeError below, before the onEvict guard runs.
-        if (options === null || typeof options !== 'object') {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             throw new ConfigError('invalid-options', 'InMemorySignalStore options must be an object', {
                 received: options === null ? 'null' : typeof options
             });
@@ -282,7 +391,15 @@ export class InMemorySignalStore {
         // HB-1004 addendum 15: read the hook exactly once — the
         // guard and the assignment must describe the same value, or
         // a changing getter silently drops the eviction hook.
-        const onEvict = options.onEvict;
+        // HB-1004 addendum 128: a throwing onEvict getter is the
+        // invalid-eviction-hook verdict, never a raw escape.
+        let onEvict;
+        try {
+            onEvict = options.onEvict;
+        }
+        catch {
+            throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict could not be read');
+        }
         if (onEvict !== undefined && typeof onEvict !== 'function') {
             throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict must be a function', {
                 received: typeof onEvict
@@ -314,20 +431,31 @@ export class InMemorySignalStore {
     // cap, or a save whose key was not in the last delivered batch
     // (not a rescue hop) arrives.
     evictionNoticeSuppressed = false;
-    lastNotifiedEvictedKeys = new Set();
-    noteEvictions(kind, insertedKey, evicted) {
+    // HB-759 addendum 4: the last delivered batch by key AND
+    // value fingerprint (see valueFingerprint). Key membership
+    // alone judged a freed key reused with a fresh value as a
+    // rescue hop and suppressed its victim's notice whole.
+    lastNotifiedEvictedValues = new Map();
+    isRescueHop(kind, insertedKey, insertedValue) {
+        const batchKey = `${kind}:${String(insertedKey)}`;
+        return this.lastNotifiedEvictedValues.has(batchKey) && this.lastNotifiedEvictedValues.get(batchKey) === valueFingerprint(insertedValue);
+    }
+    noteEvictions(kind, insertedKey, insertedValue, evicted) {
         if (evicted.length > 0) {
             this.evictionCountsByKind.set(kind, (this.evictionCountsByKind.get(kind) ?? 0) + evicted.length);
         }
         if (evicted.length === 0) {
             // A save that fits breaks any rescue chain.
             this.evictionNoticeSuppressed = false;
+            this.lastNotifiedEvictedValues = new Map();
             return;
         }
-        if (this.evictionNoticeSuppressed && !this.lastNotifiedEvictedKeys.has(`${kind}:${String(insertedKey)}`)) {
-            // Not a rescue hop: a rescue writes back exactly a
-            // just-notified key, so this eviction is a fresh event
-            // the hook must hear.
+        if (this.evictionNoticeSuppressed && !this.isRescueHop(kind, insertedKey, insertedValue)) {
+            // Not a rescue hop: a rescue writes back the very
+            // value just evicted (HB-759 addendum 4), so any
+            // other save — a fresh key, or a freed key reused
+            // with a fresh value — is a fresh event the hook
+            // must hear.
             this.evictionNoticeSuppressed = false;
         }
         // Re-entrancy guard (HB-759 site 2): while a notification is
@@ -340,7 +468,7 @@ export class InMemorySignalStore {
         }
         this.notifyingEvictions = true;
         try {
-            for (const key of evicted) {
+            for (const { key } of evicted) {
                 try {
                     // HB-676 add. 22: an async hook's rejection must be
                     // swallowed like its sync throw, not left unhandled.
@@ -350,7 +478,17 @@ export class InMemorySignalStore {
                     // .catch — a thenable without catch, or a catch
                     // that itself returns a rejected promise, escaped
                     // the isolation as an unhandled rejection.
-                    void Promise.resolve(returned).then(() => undefined, () => undefined);
+                    // HB-676 addendum 43: settleThenable also settles
+                    // whatever the thenable's then() returns.
+                    // HB-676 addendum 88: settle directly, with no
+                    // pre-read of `then` at this call site — the
+                    // pre-read consumed a flipping getter's one
+                    // rejecting answer and the helper's own read
+                    // then saw a non-thenable, so the rejection
+                    // was never settled. The helper's single
+                    // read is the only read, and plain results
+                    // settle trivially inside it.
+                    settleThenable(returned);
                 }
                 catch {
                     // The count above already recorded the eviction; a
@@ -361,7 +499,7 @@ export class InMemorySignalStore {
         finally {
             this.notifyingEvictions = false;
             this.evictionNoticeSuppressed = true;
-            this.lastNotifiedEvictedKeys = new Set(evicted.map((key) => `${kind}:${String(key)}`));
+            this.lastNotifiedEvictedValues = new Map(evicted.map((entry) => [`${kind}:${String(entry.key)}`, valueFingerprint(entry.value)]));
         }
     }
     async loadIdentity() {
@@ -374,15 +512,23 @@ export class InMemorySignalStore {
         // on a string silently yields a zero-length array, so an
         // unguarded copy would overwrite a valid stored identity with
         // empty bytes instead of failing.
-        if (!identity || typeof identity !== 'object') {
+        if (!identity || typeof identity !== 'object' || Array.isArray(identity)) {
             throw new SignalError('invalid-record', 'an identity key pair must be an object');
         }
-        const publicKey = identity.publicKey;
-        const privateKey = identity.privateKey;
-        this.identity = {
+        // HB-1004 addendum 122: a throwing key getter is the
+        // invalid-record verdict, never a raw escape.
+        const publicKey = hostRead(() => identity.publicKey);
+        const privateKey = hostRead(() => identity.privateKey);
+        const copied = {
             publicKey: copy(reqPublicKey(publicKey, 'identity public key')),
             privateKey: copy(reqBytes(privateKey, 'identity private key', 32))
         };
+        // HB-625 addendum 15: refuse a mismatched pair before it
+        // can overwrite a healthy identity slot.
+        assertKeyPairConsistent(copied.publicKey, copied.privateKey, (reason) => {
+            throw new SignalError('invalid-record', `an identity key pair is inconsistent: ${reason}`);
+        }, 'identity');
+        this.identity = copied;
     }
     async loadRegistrationId() {
         return this.registration;
@@ -391,24 +537,47 @@ export class InMemorySignalStore {
         this.registration = reqRegistrationId(registrationId);
     }
     async loadPreKey(keyId) {
-        const record = this.preKeys.get(keyId);
+        // HB-1015 addendum 19: id 0 is the read-side sentinel
+        // for "no one-time pre-key" (a pkmsg built when the
+        // server had none to offer), not a bogus id — the
+        // engine asks for it expecting undefined. Mirroring
+        // the save domain here made every SPK-only pkmsg
+        // undecryptable with the bundled store. Every other
+        // out-of-domain id keeps the addendum-11 refusal.
+        if (keyId === 0)
+            return undefined;
+        // HB-1015 addendum 11: the load boundary mirrors the
+        // save domain — a bogus id answered a silent
+        // undefined instead of the structured refusal the
+        // adapter gives for the same input.
+        const id = reqId(keyId, 'pre-key id', 1, 0x7fffffff);
+        const record = this.preKeys.get(id);
         return record ? copyPreKey(record) : undefined;
     }
     async savePreKey(record) {
         // Validate/copy first: a malformed record must fail with the
         // structured error before anything dereferences its fields.
         const copied = copyPreKey(record);
-        this.noteEvictions('preKey', copied.keyId, setBounded(this.preKeys, MAX_PRE_KEYS, copied.keyId, copied));
+        this.noteEvictions('preKey', copied.keyId, copied, setBounded(this.preKeys, MAX_PRE_KEYS, copied.keyId, copied));
     }
     async removePreKey(keyId) {
-        this.preKeys.delete(keyId);
+        // HB-1015 addendum 19: removing the 0 sentinel is a
+        // no-op — there is no record under it to remove, and
+        // the engine's SPK-only path must not fail on it.
+        if (keyId === 0)
+            return;
+        // HB-1015 addendum 14: mirror the save domain on
+        // removal too — a bogus id resolved silently while
+        // the record it meant to remove stayed.
+        this.preKeys.delete(reqId(keyId, 'pre-key id', 1, 0x7fffffff));
     }
     async preKeyIds() {
         return [...this.preKeys.keys()];
     }
     async loadSignedPreKey(keyId) {
         if (keyId !== undefined) {
-            const record = this.signedPreKeys.get(keyId);
+            // HB-1015 addendum 14: mirror the save domain.
+            const record = this.signedPreKeys.get(reqId(keyId, 'signed pre-key id', 1, 0x7fffffff));
             return record ? copySignedPreKey(record) : undefined;
         }
         // "Current" is the record with the highest keyId, per the
@@ -425,7 +594,12 @@ export class InMemorySignalStore {
     }
     async saveSignedPreKey(record) {
         const copied = copySignedPreKey(record);
-        this.noteEvictions('signedPreKey', copied.keyId, setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied));
+        // HB-625 addendum 15: a garbage signature must not poison
+        // the slot when an identity is already stored to check it.
+        assertSignedPreKeySignatureConsistent(copied.keyPair.publicKey, copied.signature, this.identity?.publicKey, (reason) => {
+            throw new SignalError('invalid-record', `a signed pre-key record is inconsistent: ${reason}`);
+        });
+        this.noteEvictions('signedPreKey', copied.keyId, copied, setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied));
     }
     /** HB-864: enumerate the stored signed pre-key ids instead of probing. */
     async signedPreKeyIds() {
@@ -454,13 +628,16 @@ export class InMemorySignalStore {
         }
     }
     async loadSession(address) {
-        return this.sessions.get(address);
+        // HB-1015 addendum 11: mirror the save-boundary key
+        // guard (reqEntryKey) on load/remove.
+        return this.sessions.get(reqEntryKey(address, 'a session address'));
     }
     async removeSession(address) {
-        this.sessions.delete(address);
+        this.sessions.delete(reqEntryKey(address, 'a session address'));
     }
     async removePeerIdentity(identifier) {
-        this.peerIdentities.delete(identifier);
+        // HB-1015 addendum 14: mirror the save-boundary key guard.
+        this.peerIdentities.delete(reqEntryKey(identifier, 'a peer identifier'));
     }
     async saveSession(address, serialized) {
         // HB-625 addendum 2: an empty address would key the session
@@ -478,17 +655,68 @@ export class InMemorySignalStore {
         // throws), overwriting a working session — reject it too.
         // HB-982 addendum 16: the value ceiling binds before trim
         // scans a multi-megabyte caller string whole.
-        if (typeof serialized !== 'string' || serialized.length > MAX_SESSION_VALUE_LENGTH || serialized.trim().length === 0) {
+        // HB-1018 addendum 60: a serialized record carrying a
+        // lone surrogate cannot round-trip UTF-8 — it overwrote
+        // a healthy session with text no backend can store
+        // faithfully. Refuse it at the save boundary.
+        if (typeof serialized !== 'string' || serialized.length > MAX_SESSION_VALUE_LENGTH || serialized.trim().length === 0 || hasLoneSurrogate(serialized)) {
             if (typeof serialized === 'string' && serialized.length > MAX_SESSION_VALUE_LENGTH) {
                 throw new SignalError('invalid-record', `a session record must be at most ${MAX_SESSION_VALUE_LENGTH} characters`);
             }
             throw new SignalError('invalid-record', 'a session record must be a non-empty serialized string');
         }
-        this.noteEvictions('session', validAddress, setBounded(this.sessions, MAX_SESSIONS, validAddress, serialized));
+        // HB-625 addendum 17: a non-JSON or wrong-shaped string
+        // passed the checks above, overwrote a healthy session,
+        // and only failed later as a misleading corrupt-session
+        // at encrypt time. The serialized form is a JSON object
+        // holding a non-empty `_sessions` map of session
+        // records; anything else is refused at this boundary,
+        // before the slot is touched.
+        let parsedSession;
+        try {
+            parsedSession = JSON.parse(serialized);
+        }
+        catch {
+            throw new SignalError('invalid-record', 'a session record must be a serialized session object');
+        }
+        const sessions = parsedSession !== null && typeof parsedSession === 'object' && !Array.isArray(parsedSession)
+            ? parsedSession['_sessions']
+            : undefined;
+        if (sessions === null ||
+            typeof sessions !== 'object' ||
+            Array.isArray(sessions) ||
+            Object.keys(sessions).length === 0 ||
+            !Object.values(sessions).every((entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry))) {
+            throw new SignalError('invalid-record', 'a session record must hold a non-empty _sessions map of session records');
+        }
+        // HB-625 addendum 19: the envelope above is not the
+        // record — a deep shape the load guard refuses
+        // (entry without indexInfo, >128 entries, closed 0,
+        // fractional counter, inconsistent ephemeral pair)
+        // still overwrote a healthy session here. Run the
+        // load guard's own checks before the slot is touched.
+        assertSerializedSessionConsistent(parsedSession, (reason) => {
+            throw new SignalError('invalid-record', reason);
+        });
+        this.noteEvictions('session', validAddress, serialized, setBounded(this.sessions, MAX_SESSIONS, validAddress, serialized));
     }
     async loadPeerIdentity(identifier) {
-        const key = this.peerIdentities.get(identifier);
-        return key ? copy(key) : undefined;
+        const validIdentifier = reqEntryKey(identifier, 'a peer identifier');
+        const key = this.peerIdentities.get(validIdentifier);
+        if (key === undefined)
+            return undefined;
+        // HB-1046: a pin is saved once at first contact and only
+        // read afterwards, so insertion-order eviction dropped
+        // the pins of the most active peers first — and once a
+        // pin was gone, a different identity bundle for that
+        // established peer was accepted as first contact. Refresh
+        // recency on every hit (the same delete+set setBounded
+        // performs on save) so eviction tracks last use, not
+        // first contact. Sessions and sender-key states need no
+        // such refresh: their saves ride every operation.
+        this.peerIdentities.delete(validIdentifier);
+        this.peerIdentities.set(validIdentifier, key);
+        return copy(key);
     }
     async savePeerIdentity(identifier, identityKey) {
         // HB-625 addendum 2: an empty identifier would pin the key
@@ -499,10 +727,12 @@ export class InMemorySignalStore {
         // HB-625 addendum 1: same zero-length trap as saveIdentity —
         // a string key would be stored as a 0-byte pin and every trust
         // check for that peer would then fail without naming the cause.
-        this.noteEvictions('peerIdentity', validIdentifier, setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, validIdentifier, copy(reqPublicKey(identityKey, 'peer identity key'))));
+        const copiedPin = copy(reqPublicKey(identityKey, 'peer identity key'));
+        this.noteEvictions('peerIdentity', validIdentifier, copiedPin, setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, validIdentifier, copiedPin));
     }
     async loadSenderKeyState(stateKey) {
-        const state = this.senderKeyStates.get(stateKey);
+        // HB-1015 addendum 14: mirror the save-boundary key guard.
+        const state = this.senderKeyStates.get(reqEntryKey(stateKey, 'a sender-key state key'));
         return state ? copySenderKeyState(state) : undefined;
     }
     async saveSenderKeyState(stateKey, state) {
@@ -515,10 +745,11 @@ export class InMemorySignalStore {
         // `auth-state/invalid-id`), so reject it here like every
         // other malformed save parameter.
         const validStateKey = reqEntryKey(stateKey, 'a sender-key state key');
-        this.noteEvictions('senderKey', validStateKey, setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copySenderKeyState(state)));
+        const copiedState = copySenderKeyState(state);
+        this.noteEvictions('senderKey', validStateKey, copiedState, setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState));
     }
     async loadRetiredSenderKeyIds(stateKey) {
-        const ids = this.retiredSenderKeyIds.get(stateKey);
+        const ids = this.retiredSenderKeyIds.get(reqEntryKey(stateKey, 'a retired sender-key state key'));
         return ids ? [...ids] : undefined;
     }
     async saveRetiredSenderKeyIds(stateKey, keyIds) {
@@ -530,18 +761,111 @@ export class InMemorySignalStore {
         }
         // HB-625 addendum 7: cap the list at the provider's bound —
         // an unbounded array used to overwrite a healthy slot whole.
-        // HB-982 addendum 12: cap before the snapshot spread, like
-        // the skipped-key list above.
-        if (keyIds.length > MAX_RETIRED_SENDER_KEY_IDS) {
-            throw new SignalError('invalid-record', `retired sender-key ids hold at most ${MAX_RETIRED_SENDER_KEY_IDS} entries`);
+        // HB-982 addendum 38: dedupe during the walk and cap the
+        // UNIQUE ids — 64 copies of one id were stored verbatim,
+        // and a 65th copy of the same id was refused although the
+        // stored set never grows. A separate examined budget
+        // keeps a lying iterator bounded (HB-1004 addendum 76: a
+        // Proxy length claim under the cap with a longer iterator
+        // stored thousands of retired ids past it).
+        const copied = [];
+        const seen = new Set();
+        let examined = 0;
+        // HB-1004 addendum 150: iterating a Proxy-array whose
+        // element read throws escaped raw — unreadable is
+        // this site's invalid-record verdict.
+        try {
+            for (const entry of keyIds) {
+                examined += 1;
+                if (examined > MAX_RETIRED_SENDER_KEY_IDS * 64) {
+                    throw new SignalError('invalid-record', `retired sender-key ids hold at most ${MAX_RETIRED_SENDER_KEY_IDS} entries`);
+                }
+                const id = reqId(entry, 'retired sender-key id', 0, 0xffffffff);
+                if (seen.has(id)) {
+                    continue;
+                }
+                if (copied.length >= MAX_RETIRED_SENDER_KEY_IDS) {
+                    throw new SignalError('invalid-record', `retired sender-key ids hold at most ${MAX_RETIRED_SENDER_KEY_IDS} entries`);
+                }
+                seen.add(id);
+                copied.push(id);
+            }
         }
-        const snapshot = [...keyIds];
-        const copied = snapshot.map((id) => reqId(id, 'retired sender-key id', 0, 0xffffffff));
+        catch (err) {
+            if (err instanceof SignalError)
+                throw err;
+            throw new SignalError('invalid-record', 'retired sender-key ids could not be read');
+        }
         // HB-788 add. 1: the eviction hook rides along, exactly as
         // saveSenderKeyState above — a retired-id eviction used to
         // be silent here (no count, no hook) while the auth-state
         // adapter counts the same collection's evictions.
-        this.noteEvictions('senderKey', validStateKey, setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied));
+        this.noteEvictions('senderKey', validStateKey, copied, setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied));
+    }
+    async loadGroupSenderKeyHolders(groupId) {
+        const holders = this.groupSenderKeyHolders.get(reqEntryKey(groupId, 'a group sender-key holders key'));
+        if (!holders) {
+            return undefined;
+        }
+        return {
+            keyId: holders.keyId,
+            holders: [...holders.holders],
+            ...(holders.previousHolders !== undefined ? { previousHolders: [...holders.previousHolders] } : {})
+        };
+    }
+    async saveGroupSenderKeyHolders(groupId, holders) {
+        const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key');
+        if (holders === null || typeof holders !== 'object' || Array.isArray(holders)) {
+            throw new SignalError('invalid-record', 'group sender-key holders must be an object');
+        }
+        // One-read snapshot (HB-1004 addendum 43): the validated
+        // copy below is built from these exact field values.
+        const keyIdRaw = hostRead(() => holders.keyId);
+        const holdersRaw = hostRead(() => holders.holders);
+        const previousRaw = hostRead(() => holders.previousHolders);
+        const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff);
+        // Dedupe during the walk and cap the UNIQUE holders (the
+        // HB-982 addendum 38 discipline), with a separate examined
+        // budget for a lying iterator.
+        const validateList = (raw, what) => {
+            if (!Array.isArray(raw)) {
+                throw new SignalError('invalid-record', `${what} must be an array`);
+            }
+            const copied = [];
+            const seen = new Set();
+            let examined = 0;
+            try {
+                for (const entry of raw) {
+                    examined += 1;
+                    if (examined > MAX_GROUP_HOLDERS * 64) {
+                        throw new SignalError('invalid-record', `${what} hold at most ${MAX_GROUP_HOLDERS} entries`);
+                    }
+                    const holder = reqEntryKey(entry, 'a group sender-key holder');
+                    if (seen.has(holder)) {
+                        continue;
+                    }
+                    if (copied.length >= MAX_GROUP_HOLDERS) {
+                        throw new SignalError('invalid-record', `${what} hold at most ${MAX_GROUP_HOLDERS} entries`);
+                    }
+                    seen.add(holder);
+                    copied.push(holder);
+                }
+            }
+            catch (err) {
+                if (err instanceof SignalError)
+                    throw err;
+                throw new SignalError('invalid-record', `${what} could not be read`);
+            }
+            return copied;
+        };
+        const copied = {
+            keyId,
+            holders: validateList(holdersRaw, 'group sender-key holders'),
+            ...(previousRaw !== undefined
+                ? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
+                : {})
+        };
+        this.noteEvictions('senderKey', validGroupId, copied, setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied));
     }
 }
 //# sourceMappingURL=memory-store.js.map

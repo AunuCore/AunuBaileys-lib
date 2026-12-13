@@ -726,11 +726,8 @@ test('HB-973 add. 1 control: send() accepts a stickerAudio whose keyless half is
 
 // ---- HB-974: PhotoReactions validates the upload descriptor before caching --------------
 
-const webpBytes = () => {
-	const bytes = new Uint8Array(20)
-	bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0)
-	return bytes
-}
+// HB-1037 addendum 2 fixture amendment: a real VP8L container.
+const webpBytes = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 
 const REACTION_KEY = { chat: '123@s.whatsapp.net', id: 'MSG1' }
 
@@ -753,7 +750,7 @@ test('HB-974: an upload answer without fileSha256 is refused at prepare time and
 
 test('HB-974: an upload answer with a non-byte mediaKey is refused before caching', async () => {
 	const reactions = new PhotoReactions({
-		upload: async () => ({ url: 'https://mmg.whatsapp.net/s', mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(3), mediaKey: 'not-bytes' }),
+		upload: async (bytes) => ({ url: 'https://mmg.whatsapp.net/s', mimetype: 'image/webp', fileSha256: sha256(bytes), mediaKey: 'not-bytes' }),
 		send: async () => {},
 		sleep: async () => {}
 	})
@@ -766,12 +763,12 @@ test('HB-974 control: a complete upload descriptor is cached and reused across s
 	let uploadCalls = 0
 	let sent = 0
 	const reactions = new PhotoReactions({
-		upload: async () => {
+		upload: async (bytes) => {
 			uploadCalls += 1
 			return {
 				url: 'https://mmg.whatsapp.net/s',
 				mimetype: 'image/webp',
-				fileSha256: new Uint8Array(32).fill(3),
+				fileSha256: sha256(bytes),
 				fileEncSha256: new Uint8Array(32).fill(4),
 				mediaKey: KEY
 			}

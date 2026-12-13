@@ -45,6 +45,23 @@ import { parseMessageProto } from '../dist/esm/services/message-proto.js'
 import { MessagesService } from '../dist/esm/services/messages.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
+// HB-625 addendum 19: saves prove record shape and pair
+// consistency, so fillers carry genuine material.
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const genuinePreKeyPair = (await sessionB.generatePreKeys(1000, 1))[0].keyPair
+
 const A_JID = '628111@s.whatsapp.net'
 const B_JID = '628222@s.whatsapp.net'
 const A_ID = '628111'
@@ -167,6 +184,11 @@ const pairedServices = async () => {
 	return { a, b, portA, busA, serviceA, portB, busB, serviceB, upsertsB }
 }
 
+// HB-1045: sessions live in per-device slots — the manual
+// decrypt must address the sender's device slot, exactly as
+// the service's receive path derives it from the stanza JID.
+const A_SESSION_ID = '628111.0'
+
 const decryptParsed = async (provider, senderId, node) => {
 	const encNode = node.content.find((child) => child.tag === 'enc')
 	const plaintext = await provider.decryptFromPeer(senderId, encNode.attrs.type, encNode.content)
@@ -199,7 +221,7 @@ test('HB-533 addendum: a 1:1 retry re-send preserves viewOnce v2 + message secre
 		await waitFor(() => portA.messagesTo(B_JID).length === 2, 'retry receipt is answered with a re-send')
 		const resent = portA.messagesTo(B_JID)[1]
 		assert.equal(resent.attrs.id, 'VO-1', 'the re-send keeps the original message id')
-		const parsed = await decryptParsed(b, A_ID, resent)
+		const parsed = await decryptParsed(b, A_SESSION_ID, resent)
 		assert.equal(parsed.viewOnce, 'v2', 'the re-sent stanza must still carry the v2 view-once wrapper')
 		assert.deepEqual(parsed.messageSecret, secret, 'the re-sent stanza must carry the same message secret')
 		assert.equal(parsed.aiLabel, true, 'the re-sent stanza must still carry the AI label')
@@ -258,7 +280,7 @@ test('HB-533 addendum: a retry re-send of a plain message invents no envelope', 
 
 		portA.inject({ tag: 'receipt', attrs: { from: B_JID, id: 'PLAIN-1', type: 'retry' } })
 		await waitFor(() => portA.messagesTo(B_JID).length === 2, 'retry receipt is answered with a re-send')
-		const parsed = await decryptParsed(b, A_ID, portA.messagesTo(B_JID)[1])
+		const parsed = await decryptParsed(b, A_SESSION_ID, portA.messagesTo(B_JID)[1])
 		assert.equal(parsed.viewOnce, undefined, 'a plain message must not gain a view-once wrapper on re-send')
 		assert.equal(parsed.messageSecret, undefined, 'a plain message must not gain a message secret on re-send')
 		assert.equal(parsed.aiLabel, undefined, 'a plain message must not gain an AI label on re-send')
@@ -278,7 +300,7 @@ test('HB-533 addendum: a view-once image retry re-send preserves wrapper, inner 
 		const mediaKey = new Uint8Array(randomBytes(32))
 		await serviceA.send(
 			B_JID,
-			{ image: { url: 'https://example.invalid/x.jpg', mimetype: 'image/jpeg', fileSha256, mediaKey, viewOnce: true } },
+			{ image: { url: 'https://mmg.whatsapp.net/x.jpg', mimetype: 'image/jpeg', fileSha256, mediaKey, viewOnce: true } },
 			{ messageId: 'VO-IMG-1', viewOnce: 'v2', messageSecret: secret, aiLabel: true }
 		)
 		const first = portA.messagesTo(B_JID)[0]
@@ -287,7 +309,7 @@ test('HB-533 addendum: a view-once image retry re-send preserves wrapper, inner 
 
 		portA.inject({ tag: 'receipt', attrs: { from: B_JID, id: 'VO-IMG-1', type: 'retry' } })
 		await waitFor(() => portA.messagesTo(B_JID).length === 2, 'retry receipt is answered with a re-send')
-		const parsed = await decryptParsed(b, A_ID, portA.messagesTo(B_JID)[1])
+		const parsed = await decryptParsed(b, A_SESSION_ID, portA.messagesTo(B_JID)[1])
 		assert.equal(parsed.viewOnce, 'v2', 'the re-sent image must still carry the v2 view-once wrapper')
 		assert.equal(parsed.content.image?.viewOnce, true, 'the inner image view-once flag must survive the re-send')
 		assert.deepEqual(parsed.messageSecret, secret, 'the re-sent image must carry the same message secret')
@@ -303,16 +325,16 @@ test('signal store: capacity evictions are reported through onEvict with kind + 
 	const evicted = []
 	const store = new InMemorySignalStore({ onEvict: (eviction) => evicted.push(eviction) })
 	for (let i = 0; i < 2_000; i += 1) {
-		await store.saveSession(`peer${i}.1`, 'serialized')
+		await store.saveSession(`${100000 + i}.1`, SESSION_TEXT)
 	}
 	assert.deepEqual(evicted, [], 'no eviction may fire before the 2.000-session budget is exceeded')
-	await store.saveSession('peer2000.1', 'serialized')
+	await store.saveSession('102000.1', SESSION_TEXT)
 	assert.deepEqual(
 		evicted,
-		[{ kind: 'session', key: 'peer0.1' }],
+		[{ kind: 'session', key: '100000.1' }],
 		'the oldest session eviction must be reported with its kind and key'
 	)
-	assert.equal(await store.loadSession('peer0.1'), undefined, 'the evicted session must be gone')
+	assert.equal(await store.loadSession('100000.1'), undefined, 'the evicted session must be gone')
 	assert.equal(store.evictionCounts().session, 1, 'the session eviction must be counted')
 
 	// Pre-key eviction reports the numeric key id, with no key material
@@ -320,13 +342,10 @@ test('signal store: capacity evictions are reported through onEvict with kind + 
 	// 33-byte prefixed public key / 32-byte private key: the store's
 	// exact-length save guard (HB-625 addendum 7) rejects any other
 	// length, so one shared 32-byte buffer no longer saves at all.
-	const publicKeyBytes = randomBytes(33)
-	publicKeyBytes[0] = 0x05 // HB-625 add. 10: prefixed public key
-	const privateKeyBytes = randomBytes(32)
 	for (let keyId = 1; keyId <= 10_000; keyId += 1) {
-		await store.savePreKey({ keyId, keyPair: { publicKey: publicKeyBytes, privateKey: privateKeyBytes } })
+		await store.savePreKey({ keyId, keyPair: genuinePreKeyPair })
 	}
-	await store.savePreKey({ keyId: 10_001, keyPair: { publicKey: publicKeyBytes, privateKey: privateKeyBytes } })
+	await store.savePreKey({ keyId: 10_001, keyPair: genuinePreKeyPair })
 	assert.deepEqual(
 		evicted.filter((entry) => entry.kind === 'preKey'),
 		[{ kind: 'preKey', key: 1 }],
@@ -344,9 +363,9 @@ test('signal store: a throwing eviction hook cannot break the save', async () =>
 		}
 	})
 	for (let i = 0; i < 2_001; i += 1) {
-		await store.saveSession(`peer${i}.1`, 'serialized')
+		await store.saveSession(`${100000 + i}.1`, SESSION_TEXT)
 	}
-	assert.equal(await store.loadSession('peer2000.1'), 'serialized', 'the newest session must survive a throwing hook')
+	assert.equal(await store.loadSession('102000.1'), SESSION_TEXT, 'the newest session must survive a throwing hook')
 	assert.equal(store.evictionCounts().session, 1, 'the eviction must still be counted when the hook throws')
 })
 
@@ -366,7 +385,7 @@ test('signal store: an evicted session fails the next encrypt, and a fresh peer 
 	// Fill the session budget: the live session is the oldest entry, so
 	// the 2.001st save evicts exactly it.
 	for (let i = 0; i < 2_000; i += 1) {
-		await storeA.saveSession(`peer${i}.1`, 'serialized')
+		await storeA.saveSession(`${100000 + i}.1`, SESSION_TEXT)
 	}
 	assert.deepEqual(
 		evicted,
@@ -417,7 +436,7 @@ test('HB-533 addendum: a retry re-send of a secure-meta-labelled message rebuild
 		await waitFor(() => portA.messagesTo(B_JID).length === 2, 'retry receipt is answered with a re-send')
 		const resent = portA.messagesTo(B_JID)[1]
 		assert.ok(hasBizNode(resent), 'the retry re-send must rebuild the <biz> companion node')
-		const parsed = await decryptParsed(b, A_ID, resent)
+		const parsed = await decryptParsed(b, A_SESSION_ID, resent)
 		assert.deepEqual(parsed.content, { text: 'layanan' })
 		assert.deepEqual(
 			parsed.messageSecret,

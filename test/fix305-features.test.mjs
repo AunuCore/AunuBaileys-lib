@@ -380,11 +380,11 @@ test('D-1703-A: a channel stanza without a plaintext child keeps the HB-691 stru
 
 test('D-1703-B: a newsletter upload uses the recorded newsletter path and thumb flag', async () => {
 	const port = new FakePort()
-	port.responder = () => iqResult([node('media_conn', { auth: 'auth-token', ttl: '3600' }, [node('host', { hostname: 'media.example.test' })])])
+	port.responder = () => iqResult([node('media_conn', { auth: 'auth-token', ttl: '3600' }, [node('host', { hostname: 'mmg.whatsapp.net' })])])
 	const urls = []
 	const fakeFetch = async (url, init) => {
 		urls.push(url)
-		const body = new TextEncoder().encode(JSON.stringify({ direct_path: '/newsletter/newsletter-image/abc', url: 'https://media.example.test/newsletter/newsletter-image/abc' }))
+		const body = new TextEncoder().encode(JSON.stringify({ direct_path: '/newsletter/newsletter-image/abc', url: 'https://mmg.whatsapp.net/newsletter/newsletter-image/abc' }))
 		return {
 			ok: true,
 			status: 200,
@@ -394,19 +394,19 @@ test('D-1703-B: a newsletter upload uses the recorded newsletter path and thumb 
 
 	const media = new MediaService(port, undefined, { fetch: fakeFetch })
 	await media.uploadMedia(new TextEncoder().encode('image bytes'), { mediaType: 'image', newsletter: true })
-	assert.ok(urls[0].startsWith('https://media.example.test/newsletter/newsletter-image/'), urls[0])
+	assert.ok(urls[0].startsWith('https://mmg.whatsapp.net/newsletter/newsletter-image/'), urls[0])
 	assert.ok(urls[0].includes('server_thumb_gen=1'), urls[0])
 	// D-1768-A supersedes the old sticker gap: a newsletter sticker
 	// upload now resolves through the derived newsletter image path
 	// (stickers upload as images, exactly as in the /mms/ table).
 	await media.uploadMedia(new TextEncoder().encode('sticker bytes'), { mediaType: 'sticker', newsletter: true })
-	assert.ok(urls[1].startsWith('https://media.example.test/newsletter/newsletter-image/'), urls[1])
+	assert.ok(urls[1].startsWith('https://mmg.whatsapp.net/newsletter/newsletter-image/'), urls[1])
 	assert.ok(urls[1].includes('server_thumb_gen=1'), urls[1])
 	// HB-965: a newsletter gif now resolves through the derived
 	// newsletter video path (a gif uploads as a video in the /mms/
 	// table, so the newsletter derivation mirrors it).
 	await media.uploadMedia(new TextEncoder().encode('gif bytes'), { mediaType: 'gif', newsletter: true })
-	assert.ok(urls[2].startsWith('https://media.example.test/newsletter/newsletter-video/'), urls[2])
+	assert.ok(urls[2].startsWith('https://mmg.whatsapp.net/newsletter/newsletter-video/'), urls[2])
 	// A kind with no recorded newsletter path still refuses.
 	await assert.rejects(
 		() => media.uploadMedia(new TextEncoder().encode('x'), { mediaType: 'wallpaper', newsletter: true }),

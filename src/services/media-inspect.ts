@@ -116,9 +116,12 @@ const isRecord = (value: unknown): value is RecordLike =>
 // Addendum 25: a C0/DEL-bearing mimetype names no type either —
 // controls are not whitespace, so the trim check alone let them
 // ride into the verdict verbatim.
-const CONTROL = /[\u0000-\u001f\u007f]/
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 const nonEmptyString = (value: unknown): string | undefined =>
-	typeof value === 'string' && value.trim().length > 0 && !CONTROL.test(value) ? value : undefined
+	// HB-982 addendum 42: an overlong mimetype names no type
+	// either — a 1.000.000-char mimetype rode into the verdict
+	// verbatim.
+	typeof value === 'string' && value.length <= 256 && value.trim().length > 0 && !CONTROL.test(value) ? value : undefined
 
 // HB-1004 addendum 68: an own 'length'/'byteLength' property
 // shadows the typed-array accessors, so a 1-byte key could claim
@@ -129,22 +132,42 @@ const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(
 	Object.getPrototypeOf(Uint8Array.prototype) as object,
 	'length'
 )?.get
-const trueByteLength = (value: Uint8Array): number =>
-	typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+const trueByteLength = (value: Uint8Array): number => {
+	// HB-1004 addendum 144: the intrinsic getter throws on a
+	// Proxy-wrapped view; report -1 so the key/hash gates
+	// classify it as missing instead of degrading the whole
+	// inspection to a generic absent verdict.
+	try {
+		return typedArrayLengthGetter === undefined ? value.length : (typedArrayLengthGetter.call(value) as number)
+	} catch {
+		return -1
+	}
+}
 
 const finiteNumber = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
 
 /** Stub parameters scanned for an unavailable reason (HB-982 addendum 18): the recorded stubs name their reason in the first entries, so the scan stops at this bound instead of spreading a peer-sized array whole. */
 const MAX_STUB_PARAMETERS_SCANNED = 64
+/** HB-982 addendum 57: raw stub entries examined per node — the scanned cap counts string parameters actually tested, so non-string entries ahead of a real stub no longer spend it; this separate budget keeps the scan bounded. */
+const MAX_STUB_PARAMETERS_EXAMINED = 8192
 
 /** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
 const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefined => {
 	const raw = node['messageStubParameters']
 	const params: unknown[] = []
 	if (Array.isArray(raw)) {
-		const count = Math.min(raw.length, MAX_STUB_PARAMETERS_SCANNED)
-		for (let index = 0; index < count; index += 1) {
-			params.push(raw[index])
+		// HB-982 addendum 57: collect up to the scanned cap of
+		// STRING parameters — taking the first 64 raw entries let
+		// 64 non-strings shadow the stub reason behind them.
+		let examined = 0
+		for (const entry of raw as unknown[]) {
+			examined += 1
+			if (examined > MAX_STUB_PARAMETERS_EXAMINED || params.length >= MAX_STUB_PARAMETERS_SCANNED) {
+				break
+			}
+			if (typeof entry === 'string') {
+				params.push(entry)
+			}
 		}
 	} else if (typeof raw === 'string') {
 		params.push(raw)
@@ -152,6 +175,12 @@ const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefine
 
 	for (const param of params) {
 		if (typeof param !== 'string') {
+			continue
+		}
+
+		// HB-982 addendum 57: a stub reason is a short phrase; an
+		// overlong parameter is not pattern-scanned whole.
+		if (param.length > 1024) {
 			continue
 		}
 
@@ -173,18 +202,29 @@ const spoilerOf = (node: RecordLike): boolean => {
 	return isRecord(context) && context['isSpoiler'] === true
 }
 
-const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike } | undefined => {
+type ExtractedMedia = { media: InspectedMedia; hasKey: boolean; hasLocation: boolean }
+const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike; extracted?: ExtractedMedia } | undefined => {
+	// HB-984 addendum 2: candidates are collected in the
+	// established order and the first COMPLETE one wins — a
+	// first record missing its key or location used to shadow
+	// a complete sibling and report the message unavailable.
+	// Completeness is the stickerAudio/product discipline
+	// below: a usable key (or the plaintext hash pair) plus a
+	// location. When no candidate is complete, the first one
+	// is reported so the unavailable verdict names the same
+	// record it always did.
+	const candidates: Array<{ mediaType: MediaType; record: RecordLike }> = []
 	// Instant media keys (D-1506-B, recorded classification): an
 	// instant image classifies as image; an instant video classifies
 	// as gif when its gifPlayback flag is set, as video otherwise.
 	const instantImage = node['instantImageMessage']
 	if (isRecord(instantImage)) {
-		return { mediaType: 'image', record: instantImage }
+		candidates.push({ mediaType: 'image', record: instantImage })
 	}
 
 	const instantVideo = node['instantVideoMessage']
 	if (isRecord(instantVideo)) {
-		return { mediaType: instantVideo['gifPlayback'] === true ? 'gif' : 'video', record: instantVideo }
+		candidates.push({ mediaType: instantVideo['gifPlayback'] === true ? 'gif' : 'video', record: instantVideo })
 	}
 
 	// Sticker envelopes carrying their media fields directly instead
@@ -195,15 +235,33 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 	for (const key of ['lottieStickerMessage', 'audioStickerMessage'] as const) {
 		const value = node[key]
 		if (isRecord(value) && (value['mediaKey'] !== undefined || value['url'] !== undefined || value['directPath'] !== undefined)) {
-			return { mediaType: 'sticker', record: value }
+			candidates.push({ mediaType: 'sticker', record: value })
 		}
 	}
 
 	for (const [key, mediaType] of MEDIA_KEYS) {
 		const value = node[key]
 		if (isRecord(value)) {
-			return { mediaType, record: value }
+			candidates.push({ mediaType, record: value })
 		}
+	}
+
+	// HB-1004 addendum 17: the completeness extraction is the
+	// ONE read of the record's fields — returning it with the
+	// candidate keeps the caller from re-reading flipping
+	// getters and judging a different record than the one
+	// that proved complete.
+	let first: { mediaType: MediaType; record: RecordLike; extracted: ExtractedMedia } | undefined
+	for (const candidate of candidates) {
+		const extracted = extractMedia(candidate.record, candidate.mediaType)
+		first ??= { ...candidate, extracted }
+		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+			return { ...candidate, extracted }
+		}
+	}
+
+	if (first !== undefined) {
+		return first
 	}
 
 	// Sound stickers (HB-984): the parsed shape nests the two media
@@ -224,9 +282,14 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 				continue
 			}
 
-			const { media, hasKey, hasLocation } = extractMedia(half)
-			if ((hasKey || isPlaintextMedia(media)) && hasLocation) {
-				return { mediaType, record: half }
+			// HB-1004 addendum 166: the completeness extraction
+			// rides with the candidate exactly as on the main
+			// path above — returning only the record let the
+			// caller re-extract and judge a second, possibly
+			// flipped, read of the half that just proved complete.
+			const extracted = extractMedia(half, mediaType)
+			if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+				return { mediaType, record: half, extracted }
 			}
 		}
 	}
@@ -245,9 +308,12 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 	const productImage = isRecord(product) ? product['image'] : undefined
 	if (isRecord(productImage)) {
 		const image = productImage
-		const { media, hasKey, hasLocation } = extractMedia(image)
-		if ((hasKey || isPlaintextMedia(media)) && hasLocation) {
-			return { mediaType: 'product', record: image }
+		// HB-1004 addendum 166: same single-read discipline as
+		// the stickerAudio branch — the extraction that proved
+		// completeness is the one the caller judges.
+		const extracted = extractMedia(image, 'product')
+		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation) {
+			return { mediaType: 'product', record: image, extracted }
 		}
 	}
 
@@ -264,6 +330,97 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 export const getMediaType = (input: unknown): MediaType | undefined => {
 	const visited = new Set<object>()
 	let current: unknown = input
+	// HB-1004 addendum 124: the walk never throws — a throwing
+	// getter anywhere in the graph (an imageMessage accessor
+	// above all) degrades to "unclassifiable", not a raw escape.
+	try {
+		return getMediaTypeWalk(visited, current)
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * One descent step's candidates in the established order
+ * (wrapper fields, then `content`, then `message`), each slot
+ * snapshotted exactly once (HB-1004 addendum 26).
+ */
+const descentCandidates = (node: RecordLike): Array<{ next: RecordLike; wrapper?: string }> => {
+	const candidates: Array<{ next: RecordLike; wrapper?: string }> = []
+	for (const key of WRAPPER_KEYS) {
+		const value = node[key]
+		if (isRecord(value)) {
+			const inner = value['message']
+			candidates.push({ next: isRecord(inner) ? inner : value, wrapper: key })
+		}
+	}
+
+	const content = node['content']
+	if (isRecord(content)) {
+		candidates.push({ next: content })
+	}
+
+	const message = node['message']
+	if (isRecord(message)) {
+		candidates.push({ next: message })
+	}
+
+	return candidates
+}
+
+/**
+ * HB-633 addendum 8: whether descending into this node can
+ * reach any verdict-bearing content (media, a location, or a
+ * stub reason) within the remaining unwrap budget. An empty
+ * first wrapper (`ephemeralMessage: {}`) used to win the
+ * descent and shadow a complete media behind a later wrapper.
+ */
+// HB-633 addendum 10: the budget is the descents the
+// caller still has, not a fresh allowance — the probe
+// used to re-grant MAX_UNWRAP_DEPTH+1 at every level, so
+// a verdict 17 descents down read as reachable and the
+// walk then died wrapper-too-deep on the productive
+// branch instead of taking a reachable one. The memo is
+// per-budget: a node revisited with no more budget than
+// its last visit cannot newly reach a verdict, and a
+// node reached with budget already spent is not a
+// verdict however it looks.
+const leadsToVerdict = (node: RecordLike, budget: number, memo: Map<object, number>): boolean => {
+	if (budget < 0) {
+		return false
+	}
+
+	const seenBudget = memo.get(node)
+	if (seenBudget !== undefined && seenBudget >= budget) {
+		return false
+	}
+
+	memo.set(node, budget)
+	if (findMedia(node) !== undefined || findLocation(node) !== undefined || stubReason(node) !== undefined) {
+		return true
+	}
+
+	if (budget === 0) {
+		return false
+	}
+
+	return descentCandidates(node).some((candidate) => leadsToVerdict(candidate.next, budget - 1, memo))
+}
+
+/** The descent candidate to follow: the first productive one within the remaining descents, else the first (so depth/cycle verdicts land as before). */
+const pickDescent = (node: RecordLike, remainingDescents: number): { next: RecordLike; wrapper?: string } | undefined => {
+	const candidates = descentCandidates(node)
+	for (const candidate of candidates) {
+		if (leadsToVerdict(candidate.next, remainingDescents - 1, new Map<object, number>([[node, remainingDescents]]))) {
+			return candidate
+		}
+	}
+
+	return candidates[0]
+}
+
+const getMediaTypeWalk = (visited: Set<object>, start: unknown): MediaType | undefined => {
+	let current: unknown = start
 	for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
 		if (!isRecord(current) || visited.has(current)) {
 			return undefined
@@ -275,33 +432,12 @@ export const getMediaType = (input: unknown): MediaType | undefined => {
 			return found.mediaType
 		}
 
-		// HB-1004 addendum 26: snapshot each descent slot
-		// exactly once — checking isRecord(value['message'])
-		// and then re-reading it let a getter answer the
-		// inner message first and a non-record second.
-		let next: unknown
-		for (const key of WRAPPER_KEYS) {
-			const value = current[key]
-			if (isRecord(value)) {
-				const inner = value['message']
-				next = isRecord(inner) ? inner : value
-				break
-			}
+		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - depth)
+		if (descent === undefined) {
+			return undefined
 		}
 
-		if (next === undefined) {
-			const content = current['content']
-			const message = current['message']
-			if (isRecord(content)) {
-				next = content
-			} else if (isRecord(message)) {
-				next = message
-			} else {
-				return undefined
-			}
-		}
-
-		current = next
+		current = descent.next
 	}
 
 	return undefined
@@ -314,9 +450,25 @@ const findLocation = (node: RecordLike): InspectedLocation | undefined => {
 			continue
 		}
 
-		const latitude = finiteNumber(value['degreesLatitude'] ?? value['latitude'])
-		const longitude = finiteNumber(value['degreesLongitude'] ?? value['longitude'])
-		if (latitude !== undefined && longitude !== undefined) {
+		// HB-609 addendum 59: judge each spelling on its own —
+		// `a ?? b` fell through only on null/undefined, so a
+		// corrupt degreesLatitude ('bad') shadowed a valid
+		// latitude fallback and a sound location reported
+		// missing-media.
+		const latitude = finiteNumber(value['degreesLatitude']) ?? finiteNumber(value['latitude'])
+		const longitude = finiteNumber(value['degreesLongitude']) ?? finiteNumber(value['longitude'])
+		// HB-633 addendum 6: coordinates are bound to their
+		// domains (the encoder refuses out-of-range values) —
+		// an impossible latitude/longitude used to report
+		// ready, and shadow a valid live location behind it.
+		if (
+			latitude !== undefined &&
+			longitude !== undefined &&
+			latitude >= -90 &&
+			latitude <= 90 &&
+			longitude >= -180 &&
+			longitude <= 180
+		) {
 			return { degreesLatitude: latitude, degreesLongitude: longitude }
 		}
 	}
@@ -324,7 +476,38 @@ const findLocation = (node: RecordLike): InspectedLocation | undefined => {
 	return undefined
 }
 
-const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: boolean; hasLocation: boolean } => {
+// HB-633 addendum 7: a mimetype names a type domain, and the
+// verdict's mediaType is the domain it must agree with — an
+// image carrying text/html (or a sticker carrying a traversal
+// string) used to report ready with that mimetype verbatim.
+// The base type (before any parameter list, lowercased) must
+// be a well-formed type/subtype token pair inside the media
+// type's domain; a document names no single domain, so any
+// well-formed pair stands. A mimetype outside its domain is
+// dropped from the verdict, like the wrong-length hashes.
+const MIMETYPE_BASE_SHAPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/
+const MIMETYPE_DOMAINS: Readonly<Record<string, string>> = {
+	image: 'image/',
+	video: 'video/',
+	audio: 'audio/',
+	sticker: 'image/',
+	gif: 'video/',
+	ptt: 'audio/',
+	product: 'image/',
+	'thumbnail-image': 'image/',
+	'thumbnail-video': 'video/'
+}
+const mimetypeFitsMediaType = (mimetype: string, mediaType: MediaType): boolean => {
+	const base = (mimetype.split(';')[0] as string).trim().toLowerCase()
+	if (!MIMETYPE_BASE_SHAPE.test(base)) {
+		return false
+	}
+
+	const domain = MIMETYPE_DOMAINS[mediaType]
+	return domain === undefined || base.startsWith(domain)
+}
+
+const extractMedia = (record: RecordLike, mediaType: MediaType): { media: InspectedMedia; hasKey: boolean; hasLocation: boolean } => {
 	const media: InspectedMedia = {}
 	// HB-1004 addenda 8 + 17: snapshot every field exactly
 	// once and copy byte fields into the result. Re-reading a
@@ -368,13 +551,32 @@ const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: bool
 		media.directPath = directPath
 	}
 
-	const url = isValidMediaDownloadUrl(urlInput) ? urlInput : undefined
+	let url = isValidMediaDownloadUrl(urlInput) ? urlInput : undefined
+	// HB-878 addendum 11: the two locators name ONE blob — a
+	// url whose pathname disagrees with the directPath used
+	// to report ready beside it, so a host handing both to
+	// the downloader (or a proto) carried two different
+	// blobs' addresses. The directPath is the locator the
+	// downloader prefers, so the disagreeing url is dropped.
+	if (url !== undefined && directPath !== undefined) {
+		let pathname: string | undefined
+		try {
+			pathname = new URL(url).pathname
+		} catch {
+			pathname = undefined
+		}
+
+		if (pathname !== directPath) {
+			url = undefined
+		}
+	}
+
 	if (url !== undefined) {
 		media.url = url
 	}
 
 	const mimetype = nonEmptyString(mimetypeInput)
-	if (mimetype !== undefined) {
+	if (mimetype !== undefined && mimetypeFitsMediaType(mimetype, mediaType)) {
 		media.mimetype = mimetype
 	}
 
@@ -391,9 +593,15 @@ const extractMedia = (record: RecordLike): { media: InspectedMedia; hasKey: bool
 		media.fileEncSha256 = new Uint8Array(fileEncSha256Input)
 	}
 
+	// HB-974 addendum 18: a file length is a byte count —
+	// a fractional value used to be truncated silently
+	// (1.9 reported as 1) and an astronomical one (1e21)
+	// reported verbatim under a ready verdict. Outside
+	// the safe-integer domain the length is omitted, like
+	// a wrong-length hash.
 	const fileLength = finiteNumber(fileLengthInput)
-	if (fileLength !== undefined && fileLength >= 0) {
-		media.fileLength = Math.trunc(fileLength)
+	if (fileLength !== undefined && Number.isSafeInteger(fileLength) && fileLength >= 0) {
+		media.fileLength = fileLength
 	}
 
 	return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined }
@@ -422,6 +630,11 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 	const wrappers: string[] = []
 	let viewOnce = false
 	let spoiler = false
+	// HB-982 addendum 43: EVERY descent counts toward the depth
+	// cap — the wrapper-only count let a 200.000-deep
+	// content/message chain walk whole (the visited set only
+	// stops cycles). getMediaType already counts all descents.
+	let descents = 0
 	const visited = new Set<object>()
 	let current: unknown = input
 
@@ -434,10 +647,16 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 		return result
 	}
 
-	for (;;) {
-		if (!isRecord(current)) {
-			return unavailable('message-absent')
-		}
+	// HB-1004 addendum 124: the inspection never throws (its
+	// documented contract) — a throwing getter anywhere in the
+	// walk (a viewOnce accessor above all) degrades to the
+	// unavailable verdict with whatever wrappers/flags were
+	// already established, never a raw escape.
+	try {
+		for (;;) {
+			if (!isRecord(current)) {
+				return unavailable('message-absent')
+			}
 
 		if (visited.has(current)) {
 			return unavailable('wrapper-cycle')
@@ -474,7 +693,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 				spoiler = true
 			}
 
-			const { media, hasKey, hasLocation } = extractMedia(found.record)
+			const { media, hasKey, hasLocation } = found.extracted ?? extractMedia(found.record, found.mediaType)
 			// The plaintext exception (HB-633 addendum 4): a blob
 			// whose hashes prove it was stored unencrypted downloads
 			// fine with NO media key (MediaService.downloadMedia),
@@ -501,29 +720,16 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 		// entry, or a bare `message` envelope, in that order.
 		// HB-1004 addendum 26: snapshot each descent slot
 		// exactly once, as in getMediaType above.
-		let next: unknown
-		let wrapper: string | undefined
-		for (const key of WRAPPER_KEYS) {
-			const value = current[key]
-			if (isRecord(value)) {
-				wrapper = key
-				const inner = value['message']
-				next = isRecord(inner) ? inner : value
-				break
-			}
+		// HB-633 addendum 8: an empty first wrapper no longer
+		// shadows a later wrapper carrying complete media —
+		// the first candidate that can reach a verdict wins.
+		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - descents)
+		if (descent === undefined) {
+			break
 		}
 
-		if (wrapper === undefined) {
-			const content = current['content']
-			const message = current['message']
-			if (isRecord(content)) {
-				next = content
-			} else if (isRecord(message)) {
-				next = message
-			} else {
-				break
-			}
-		}
+		const next: unknown = descent.next
+		const wrapper = descent.wrapper
 
 		if (wrapper !== undefined) {
 			if (wrappers.length >= MAX_UNWRAP_DEPTH) {
@@ -540,7 +746,15 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 			}
 		}
 
-		current = next
+			descents += 1
+			if (descents > MAX_UNWRAP_DEPTH) {
+				return unavailable('wrapper-too-deep')
+			}
+
+			current = next
+		}
+	} catch {
+		return unavailable('message-absent')
 	}
 
 	return unavailable(viewOnce ? 'view-once-unavailable' : 'missing-media')

@@ -48,7 +48,10 @@ test('HB-1004 add. 53: each onData handler receives its own bytes copy', async (
 
 test('HB-1004 add. 53: each onError handler and the rejection get their own Error copy', async () => {
 	const cleanSeen = []
-	const clean = new WsTransport({ url: '::bad' })
+	// The constructor now refuses unparseable urls outright
+	// (transport/bad-options); a parseable dead-end url still
+	// fails at connect, which is what this test exercises.
+	const clean = new WsTransport({ url: 'ws://127.0.0.1:1/' })
 	clean.onError((error) => cleanSeen.push(error.code))
 	clean.onError((error) => cleanSeen.push(error.code))
 	await assert.rejects(clean.connect(), (error) => error.code === 'transport/connect-failed')
@@ -56,7 +59,7 @@ test('HB-1004 add. 53: each onError handler and the rejection get their own Erro
 	clean.dispose()
 
 	const seen = []
-	const transport = new WsTransport({ url: '::bad' })
+	const transport = new WsTransport({ url: 'ws://127.0.0.1:1/' })
 	transport.onError((error) => {
 		error.code = 'HACKED'
 	})

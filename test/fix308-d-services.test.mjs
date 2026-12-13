@@ -22,6 +22,7 @@
 // Fully offline, against fake SessionPorts / plain port objects.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -155,19 +156,17 @@ test('HB-765 add. 1 control: a valid jid sends the reaction addressed to it', as
 
 // ---- HB-884: closed by Batch C1's HB-869 fix — regression pin ------------------------
 
-const webpBytes = () => {
-	const bytes = new Uint8Array(20)
-	bytes.set([0x52, 0x49, 0x46, 0x46], 0) // RIFF
-	bytes.set([0x57, 0x45, 0x42, 0x50], 8) // WEBP
-	return bytes
-}
+// HB-1037 addendum 2 fixture amendment: a real VP8L container
+// (a bare RIFF/WEBP header is no longer a webp sticker).
+const webpBytes = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 
 test('HB-884: sendStickerReaction with a bare sticker buffer and null opts resolves like omitted opts', async () => {
 	const sent = []
 	const reactions = new PhotoReactions({
-		// HB-974: a healthy upload answer carries the full descriptor
-		// (url + fileSha256); a bare-url answer is refused at prepare().
-		upload: async () => ({ url: 'https://example.invalid/sticker.webp', mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(7) }),
+		// HB-974 + HB-1018 addendum 86: a healthy upload answer
+		// carries the full descriptor (url + fileSha256 +
+		// mediaKey); a bare-url answer is refused at prepare().
+		upload: async (bytes) => ({ url: 'https://mmg.whatsapp.net/sticker.webp', mimetype: 'image/webp', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(7) }),
 		send: async (chatId, content) => {
 			sent.push({ chatId, content })
 		}

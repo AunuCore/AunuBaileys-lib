@@ -9,7 +9,9 @@
 // serialized string produced by the engine — the store never needs to
 // understand their contents.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.assertSenderKeyStateConsistent = exports.intrinsicByteLength = void 0;
+exports.assertSerializedSessionConsistent = exports.assertSignedPreKeySignatureConsistent = exports.assertKeyPairConsistent = exports.isKeyPairConsistent = exports.assertSenderKeyStateConsistent = exports.intrinsicByteLength = void 0;
+const node_crypto_1 = require("node:crypto");
+const errors_js_1 = require("../kernel/errors.js");
 const engine_api_js_1 = require("./engine-api.js");
 // HB-1004 addenda 66/69: an own-property `length`/`byteLength`
 // shadow on a host-supplied Uint8Array lies about the view size —
@@ -17,8 +19,20 @@ const engine_api_js_1 = require("./engine-api.js");
 // Buffer.from then copied bytes from outside the view. The
 // intrinsic TypedArray getter reads the real view length.
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
-/** The view's real byte length, immune to own-property shadowing. */
-const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+/**
+ * The view's real byte length, immune to own-property shadowing.
+ * HB-1004 addendum 146: the intrinsic getter throws a raw
+ * TypeError on a Proxy-wrapped view (incompatible receiver);
+ * that is malformed key material, refused structurally.
+ */
+const intrinsicByteLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        throw new errors_js_1.SignalError('invalid-record', 'key material could not be measured (not a genuine byte view)');
+    }
+};
 exports.intrinsicByteLength = intrinsicByteLength;
 /**
  * Save-boundary consistency guard for sender-key states (HB-625
@@ -73,7 +87,19 @@ const assertSenderKeyStateConsistent = (state, fail) => {
                 fail('distributionMessage is not a valid distribution envelope');
             }
             const bytes = new Uint8Array(Buffer.from(value, 'base64'));
-            if (bytes.byteLength !== exactLength || (publicKey && bytes[0] !== 0x05)) {
+            // HB-636 addendum 28: canonical encoding at the
+            // save boundary too — a padding-bit variant of
+            // the chain key decoded to the same bytes and
+            // was stored, giving one snapshot two spellings.
+            if (Buffer.from(bytes).toString('base64') !== value) {
+                fail('distributionMessage is not a valid distribution envelope');
+            }
+            // HB-974 addendum 16: the all-zero point is not a
+            // signing public key, here as at every other
+            // public-key boundary.
+            if (bytes.byteLength !== exactLength ||
+                (publicKey && bytes[0] !== 0x05) ||
+                (publicKey && bytes.subarray(1).every((byte) => byte === 0))) {
                 fail('distributionMessage is not a valid distribution envelope');
             }
             return bytes;
@@ -118,4 +144,285 @@ const assertSenderKeyStateConsistent = (state, fail) => {
     }
 };
 exports.assertSenderKeyStateConsistent = assertSenderKeyStateConsistent;
+/**
+ * Save-boundary pair-consistency guard for identity/pre-key
+ * records (HB-625 addendum 15), shared by both bundled
+ * SignalStore implementations like the sender-key guard above.
+ * Shape guards alone let a host save public A with private B:
+ * the slot overwrote a healthy record and the provider then
+ * refused it on every load (`signal/corrupt-identity`) with no
+ * in-API recovery. Prove the pair by signing a fixed probe and
+ * verifying it under the public key (the HB-936 probe shape).
+ * Callers shape-validate first; this guard assumes well-formed
+ * bytes and reports through the caller's structured error.
+ */
+// The probe proof is a pure function of the two byte strings,
+// and it is the most expensive guard in the store layer (a
+// sign + verify pair per record). Records cross the boundary
+// repeatedly — mint saves each key once, every load re-proves
+// it — so verdicts are memoised by content hash in a bounded
+// map: a repeated proof of the same bytes is a hash lookup,
+// never a second pair of curve operations. The cache holds
+// verdicts only, keyed by SHA-256 of the pair, so no key
+// material is retained beyond the hash.
+const PAIR_VERDICT_CACHE_MAX = 8192;
+const pairVerdictCache = new Map();
+const isKeyPairConsistent = (publicKey, privateKey) => {
+    const cacheKey = (0, node_crypto_1.createHash)('sha256').update(publicKey).update(privateKey).digest('hex');
+    const cached = pairVerdictCache.get(cacheKey);
+    if (cached !== undefined) {
+        return cached;
+    }
+    let pairWhole = false;
+    try {
+        const probe = new TextEncoder().encode('stored key pair consistency probe');
+        const signature = engine_api_js_1.engine.curve.calculateSignature(Buffer.from(privateKey), Buffer.from(probe));
+        pairWhole = engine_api_js_1.engine.curve.verifySignature(Buffer.from(publicKey), Buffer.from(probe), Buffer.from(signature));
+    }
+    catch {
+        pairWhole = false;
+    }
+    if (pairVerdictCache.size >= PAIR_VERDICT_CACHE_MAX) {
+        const oldest = pairVerdictCache.keys().next().value;
+        if (oldest !== undefined) {
+            pairVerdictCache.delete(oldest);
+        }
+    }
+    pairVerdictCache.set(cacheKey, pairWhole);
+    return pairWhole;
+};
+exports.isKeyPairConsistent = isKeyPairConsistent;
+const assertKeyPairConsistent = (publicKey, privateKey, fail, what) => {
+    if (!(0, exports.isKeyPairConsistent)(publicKey, privateKey)) {
+        fail(`${what} private key is not the pair of its public key`);
+    }
+};
+exports.assertKeyPairConsistent = assertKeyPairConsistent;
+/**
+ * Save-boundary signature guard for signed pre-keys (HB-625
+ * addendum 15): when the store already holds an identity, a
+ * signed pre-key whose signature does not verify against that
+ * identity is refused at save instead of poisoning the slot
+ * the provider refuses on every load. With no identity stored
+ * yet there is nothing to verify against, so the signature is
+ * left to the provider's load guard.
+ */
+const assertSignedPreKeySignatureConsistent = (publicKey, signature, identityPublicKey, fail) => {
+    if (identityPublicKey === undefined) {
+        return;
+    }
+    let valid = false;
+    try {
+        valid = engine_api_js_1.engine.curve.verifySignature(Buffer.from(identityPublicKey), Buffer.from(publicKey), Buffer.from(signature));
+    }
+    catch {
+        valid = false;
+    }
+    if (!valid) {
+        fail('signed pre-key signature does not verify against the stored identity key');
+    }
+};
+exports.assertSignedPreKeySignatureConsistent = assertSignedPreKeySignatureConsistent;
+/**
+ * Save-boundary deep-shape guard for serialised 1:1 session
+ * records (HB-625 addendum 19), shared by both bundled
+ * SignalStore implementations. The addendum 17 guard checked
+ * only the coarse envelope (a JSON object holding a non-empty
+ * `_sessions` map of objects), so a record whose inner shape
+ * the provider's load guard refuses as `signal/corrupt-session`
+ * — an entry with no indexInfo, more than 128 entries, a
+ * `closed: 0` stamp, a fractional chain counter, a baseKey
+ * that does not match its map key, an inconsistent ephemeral
+ * pair — was accepted at save and overwrote a healthy session,
+ * surfacing only later as a corrupt-session (or no-session)
+ * failure at encrypt time. This guard deserialises the parsed
+ * record and mirrors the load guard's checks exactly, so a
+ * record accepted here is a record a load will accept. The
+ * caller parses the JSON text and shape-checks the envelope
+ * first; verdicts report through the caller's own structured
+ * error via `fail`.
+ */
+const assertSerializedSessionConsistent = (parsed, fail) => {
+    const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+    const rec = (value, reason) => {
+        if (!isRecord(value))
+            fail(reason);
+        return value;
+    };
+    const measure = (value) => {
+        if (!(value instanceof Uint8Array))
+            return -1;
+        try {
+            return (0, exports.intrinsicByteLength)(value);
+        }
+        catch {
+            return -1;
+        }
+    };
+    const isPublicKey = (value) => {
+        if (measure(value) !== 33 || value[0] !== 0x05)
+            return false;
+        const bytes = value;
+        for (let index = 1; index < 33; index += 1) {
+            if (bytes[index] !== 0)
+                return true;
+        }
+        return false;
+    };
+    const isIntegerInRange = (value, min, max) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+    const isWireCounter = (value) => typeof value === 'number' && Number.isInteger(value) && value >= -1 && value <= 0xffffffff;
+    const envelope = rec(parsed, 'a session record must be a serialized session object');
+    const envelopeSessions = rec(envelope['_sessions'], 'a session record must hold a non-empty _sessions map of session records');
+    if (Object.keys(envelopeSessions).length === 0 || Object.keys(envelopeSessions).length > 128) {
+        fail('a session record must hold between 1 and 128 session entries');
+    }
+    let record;
+    try {
+        record = engine_api_js_1.engine.SessionRecord.deserialize(parsed);
+    }
+    catch {
+        fail('a session record is not a usable session record');
+    }
+    if (!record || typeof record !== 'object' || typeof record.serialize !== 'function') {
+        fail('a session record is not a usable session record');
+    }
+    const sessions = rec(record.sessions, 'a session record session map is missing');
+    if (Object.keys(sessions).length === 0 || Object.keys(sessions).length > 128) {
+        fail('a session record must hold between 1 and 128 session entries');
+    }
+    let openEntries = 0;
+    for (const [mapKey, entryRaw] of Object.entries(sessions)) {
+        const entry = rec(entryRaw, 'a session entry is not an object');
+        if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, 0x3fff)) {
+            fail('a session entry registrationId is out of range');
+        }
+        const indexInfo = rec(entry['indexInfo'], 'a session entry indexInfo is missing');
+        if (!isPublicKey(indexInfo['baseKey']))
+            fail('a session entry baseKey is not a 33-byte prefixed public key');
+        const baseKey = indexInfo['baseKey'];
+        if (Buffer.from(baseKey).toString('base64') !== mapKey) {
+            fail('a session entry baseKey does not match its session map key');
+        }
+        const closed = indexInfo['closed'];
+        if (typeof closed !== 'number' || !Number.isInteger(closed) || (closed !== -1 && closed <= 0)) {
+            fail('a session entry closed flag is not a valid timestamp or -1');
+        }
+        if (!isPublicKey(indexInfo['remoteIdentityKey'])) {
+            fail('a session entry remoteIdentityKey is not a 33-byte prefixed public key');
+        }
+        const ratchet = rec(entry['currentRatchet'], 'a session entry currentRatchet is missing');
+        if (measure(ratchet['rootKey']) !== 32) {
+            fail('a session entry rootKey is not 32 bytes');
+        }
+        const ephemeral = rec(ratchet['ephemeralKeyPair'], 'a session entry ephemeralKeyPair is missing');
+        if (!isPublicKey(ephemeral['pubKey']))
+            fail('a session entry ephemeral pubKey is not a 33-byte prefixed public key');
+        if (measure(ephemeral['privKey']) !== 32) {
+            fail('a session entry ephemeral privKey is not 32 bytes');
+        }
+        if (!(0, exports.isKeyPairConsistent)(ephemeral['pubKey'], ephemeral['privKey'])) {
+            fail('a session entry ephemeral privKey is not the pair of its pubKey');
+        }
+        if (!isWireCounter(ratchet['previousCounter']))
+            fail('a session entry previousCounter is out of range');
+        const pendingPreKey = entry['pendingPreKey'];
+        if (pendingPreKey !== undefined) {
+            const pending = rec(pendingPreKey, 'a session entry pendingPreKey is not an object');
+            if (!isPublicKey(pending['baseKey'])) {
+                fail('a session entry pendingPreKey baseKey is not a 33-byte prefixed public key');
+            }
+            if (!Buffer.from(pending['baseKey']).equals(Buffer.from(baseKey))) {
+                fail('a session entry pendingPreKey baseKey does not match the entry baseKey');
+            }
+            if (!isIntegerInRange(pending['signedKeyId'], 1, 0x7fffffff)) {
+                fail('a session entry pendingPreKey signedKeyId is out of range');
+            }
+            if (pending['preKeyId'] !== undefined && !isIntegerInRange(pending['preKeyId'], 1, 0x7fffffff)) {
+                fail('a session entry pendingPreKey preKeyId is out of range');
+            }
+        }
+        const chains = rec(entry['_chains'], 'a session entry chain map is missing');
+        if (Object.keys(chains).length > 256) {
+            fail('a session entry holds too many chains');
+        }
+        if (closed === -1 && Object.keys(chains).length === 0) {
+            fail('an open session entry holds no chains');
+        }
+        const ownPubKey = ephemeral['pubKey'];
+        const lastRemote = ratchet['lastRemoteEphemeralKey'];
+        let hasSendingChain = false;
+        let hasAnySendingChain = false;
+        let sendingChainKeyedByEphemeral = false;
+        for (const [chainKeyText, chainRaw] of Object.entries(chains)) {
+            const chain = rec(chainRaw, 'a chain entry is not an object');
+            const chainType = chain['chainType'];
+            if (chainType !== 1 && chainType !== 2)
+                fail('a chain type is not 1 (sending) or 2 (receiving)');
+            const chainKeyBytes = Buffer.from(chainKeyText, 'base64');
+            if (!isPublicKey(chainKeyBytes))
+                fail('a chain key is not a 33-byte prefixed public key');
+            if (chainKeyBytes.toString('base64') !== chainKeyText) {
+                fail('a chain key is not the canonical base64 encoding of its public key');
+            }
+            if (chainKeyBytes.equals(Buffer.from(ownPubKey)) && chainType !== 1) {
+                fail('the chain keyed by our ephemeral key is not marked as a sending chain');
+            }
+            if (measure(lastRemote) === 33 && chainKeyBytes.equals(Buffer.from(lastRemote)) && chainType !== 2) {
+                fail('the chain keyed by the last remote ephemeral key is not marked as a receiving chain');
+            }
+            const chainKey = rec(chain['chainKey'], 'a chain key record is missing');
+            if (!isWireCounter(chainKey['counter']))
+                fail('a chain counter is out of range');
+            const keyMaterial = chainKey['key'];
+            if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
+                if (measure(keyMaterial) !== 32) {
+                    fail('a chain key is not 32 bytes');
+                }
+            }
+            if (chainType === 1) {
+                hasAnySendingChain = true;
+                if (chainKeyBytes.equals(Buffer.from(ownPubKey))) {
+                    sendingChainKeyedByEphemeral = true;
+                }
+            }
+            if (chainType === 1 &&
+                chainKeyBytes.equals(Buffer.from(ownPubKey)) &&
+                measure(keyMaterial) === 32) {
+                hasSendingChain = true;
+            }
+            const messageKeys = rec(chain['messageKeys'], 'a chain message key map is missing');
+            if (Object.keys(messageKeys).length > 2_000) {
+                fail('a chain holds too many skipped message keys');
+            }
+            const chainCounter = chainKey['counter'];
+            for (const [slot, messageKey] of Object.entries(messageKeys)) {
+                if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) > chainCounter) {
+                    fail('a stored message key slot is not a canonical counter within the chain');
+                }
+                if (measure(messageKey) !== 32) {
+                    fail('a stored message key is not 32 bytes');
+                }
+            }
+        }
+        if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
+            fail('a session entry sending chain is not keyed by its ephemeral key');
+        }
+        if (closed === -1) {
+            openEntries += 1;
+            if (!hasSendingChain) {
+                fail('an open session entry holds no sending chain with key material');
+            }
+        }
+    }
+    // HB-636 addendum 24: zero open entries is the legitimate
+    // archived state (every entry closed at an integer stamp,
+    // validated per entry above) — decrypt still speaks for
+    // it, and the encrypt pre-check names it no-session
+    // before this guard. More than one open entry stays
+    // corrupt: the engine encrypts through exactly one.
+    if (openEntries > 1) {
+        fail('a session record must hold at most one open entry');
+    }
+};
+exports.assertSerializedSessionConsistent = assertSerializedSessionConsistent;
 //# sourceMappingURL=signal-store.js.map

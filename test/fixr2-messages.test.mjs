@@ -587,13 +587,17 @@ test('HB-614 P2: no session and no bundle — observable unresolvable event, no 
 	await service.send(B_JID, { text: 'pesan dua' }, { messageId: 'M2' })
 	assert.equal(await tryDecryptOnB(b, port.messagesWithId('M2')[0]), 'DECRYPTED')
 
+	// HB-1045: the session lives in the per-device slot — model
+	// total session loss by resetting every candidate.
+	await a.resetPeer(`${B_ID}.0`)
 	await a.resetPeer(B_ID)
 	port.inject({ tag: 'receipt', attrs: { from: B_JID, id: 'M2', type: 'retry' } })
 	await waitFor(() => events.retryUnresolvable.length === 1, 'unresolvable event')
 	await settle()
 	assert.deepEqual(
 		{ chatId: events.retryUnresolvable[0].chatId, messageId: events.retryUnresolvable[0].messageId, peerId: events.retryUnresolvable[0].peerId },
-		{ chatId: B_JID, messageId: 'M2', peerId: B_ID }
+		// HB-1045: the event names the per-device session slot.
+		{ chatId: B_JID, messageId: 'M2', peerId: `${B_ID}.0` }
 	)
 	assert.equal(service.deadLetters().length, 0, 'no dead-letter was recorded for the unresolvable resend')
 	assert.equal(port.messagesWithId('M2').length, 1, 'no resend stanza left')

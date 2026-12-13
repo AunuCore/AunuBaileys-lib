@@ -29,7 +29,7 @@ export { BIZ_REQUIRED_KINDS, assertAddressable, buildOutgoing, groupStatusOf, me
 export { SOUND_STICKER_MAX_AUDIO_BYTES, SOUND_STICKER_MAX_STICKER_BYTES, buildSoundSticker, computeSoundSha256, sendSoundSticker, stampSoundSha256IntoWebP } from './sound-sticker.js';
 export { buildExifChunkData, buildStickerExifPayload, isWebPBuffer, readSoundSha256FromWebP, readStickerExifFromWebP, readWebpChunks, readWebpExifData, webpCanvasSize, webpIsAnimated, writeStickerExifToWebP, writeWebpExif } from './sticker-exif.js';
 export { STICKER_MAX_BYTES, buildSticker, inspectStickerWebp, sendSticker } from './sticker.js';
-export { MemoryMessageStore, MessagesService, buildBizCompanionNode, generateMessageId, peerIdFromJid } from './messages.js';
+export { MemoryMessageStore, MessagesService, buildBizCompanionNode, generateMessageId, peerIdFromJid, sessionPeerIdFromJid } from './messages.js';
 export { PollManager, sha256HexOf } from './poll.js';
 export { getMediaType, inspectMediaDownload } from './media-inspect.js';
 export { decryptMessageEdit, deriveMessageEditKey, isEncryptedMessageEdit } from './message-edit.js';
@@ -39,7 +39,7 @@ export { MAX_RICH_PRIMITIVES, RICH_EDIT_PROTOCOL_TYPE, buildRichEdit, buildRichM
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow } from './scheduled.js';
 export { buildChannelStatusAckNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeNewsletterStatusSender, parseChannelStatusNode, parseNewsletterStatusAck } from './newsletter-status.js';
-export { parseOggOpusPackets, repacketizeOggOpusToCode3 } from './ogg-opus.js';
+export { oggOpusDurationSamples, parseOggOpusPackets, repacketizeOggOpusToCode3 } from './ogg-opus.js';
 export { buildPdoResendKeys } from './pdo-resend.js';
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors } from './modern-constructors.js';
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest } from './history-sync.js';

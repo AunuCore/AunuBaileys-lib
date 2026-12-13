@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import {
 	MemoryAuthKeyValueStore,
 	MongoKeyValueStore,
@@ -44,15 +45,19 @@ test('HB-1014 add. 1: clearAll covers in-flight bare-slot saves', async () => {
 		list: (p) => inner.list(p)
 	}
 	const auth = makeAuthStateFromStore(gated)
+	// HB-625 addendum 19 / HB-795 addendum 30: saves prove pair
+	// consistency and identity != noise.
+	const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	const creds = {
-		identityKey: { publicKey: b(32, 2), privateKey: b(32, 3) },
-		noiseKey: { publicKey: b(32, 4), privateKey: b(32, 5) },
+		identityKey: { publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey },
+		noiseKey: { publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey },
 		registrationId: 7,
 		me: { id: '6281@s.whatsapp.net' }
 	}
 	const saves = [
 		auth.credsStore.save(creds),
-		auth.signalStore.saveIdentity({ publicKey: b(33, 5), privateKey: b(32, 7) }),
+		auth.signalStore.saveIdentity(genuineIdentity),
 		auth.signalStore.saveRegistrationId(7),
 		auth.signalStore.savePreKeyHighWater(42)
 	]
@@ -104,8 +109,8 @@ test('HB-625 add. 8: adapter enforces exact key lengths and array caps', async (
 		),
 		hasCode('auth-state/invalid-record')
 	)
-	// Valid shapes still accepted.
-	await s.saveIdentity({ publicKey: b(33, 5), privateKey: b(32) })
+	// Valid shapes still accepted (genuine pair: HB-625 addendum 19).
+	await s.saveIdentity(await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair())
 	await s.savePeerIdentity('peer', b(33, 5))
 	await s.saveRetiredSenderKeyIds('g1', [1, 2, 3])
 	assert.deepEqual(await s.loadRetiredSenderKeyIds('g1'), [1, 2, 3])

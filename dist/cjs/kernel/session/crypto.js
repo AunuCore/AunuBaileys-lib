@@ -9,6 +9,29 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.xeddsaSign = exports.xeddsaVerify = exports.counterIv = exports.hkdfSha256 = exports.sha256 = exports.aesGcmDecrypt = exports.aesGcmEncrypt = exports.ed25519Verify = exports.ed25519Sign = exports.x25519SharedSecret = exports.generateEd25519KeyPair = exports.generateX25519KeyPair = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../errors.js");
+// HB-1004 addendum 150: byte lengths at this boundary are
+// measured through the intrinsic TypedArray getter, never the
+// shadowable `length` property — a 5-byte view carrying an own
+// `length: 32` passed the guards below and key agreement ran
+// over bytes outside the view, and a Proxy-wrapped view threw
+// a raw TypeError out of the guard itself. An unmeasurable
+// view measures -1 and every exact-length guard refuses it.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+// HB-1004 addendum 156: slicing a host view goes through
+// the intrinsic TypedArray method captured here — an
+// own-property `subarray` shadow on a genuine ciphertext
+// view threw a raw TypeError before the try that turns
+// every other decrypt failure into gcm-auth-failed.
+const typedArraySubarray = Uint8Array.prototype.subarray;
+const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
 const jwkFromRaw = (crv, pub, priv) => {
     const jwk = {
         kty: 'OKP',
@@ -49,8 +72,9 @@ const publicKeyObject = (crv, pub) => {
 };
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 const x25519SharedSecret = (own, peerPublic) => {
-    if (peerPublic.length !== 32) {
-        throw new errors_js_1.SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerPublic.length}`);
+    const peerLength = intrinsicLength(peerPublic);
+    if (peerLength !== 32) {
+        throw new errors_js_1.SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerLength}`);
     }
     try {
         return (0, node_crypto_1.diffieHellman)({
@@ -75,7 +99,7 @@ const ed25519Sign = (pair, data) => {
 };
 exports.ed25519Sign = ed25519Sign;
 const ed25519Verify = (pub, data, signature) => {
-    if (pub.length !== 32 || signature.length !== 64) {
+    if (intrinsicLength(pub) !== 32 || intrinsicLength(signature) !== 64) {
         return false;
     }
     try {
@@ -88,11 +112,13 @@ const ed25519Verify = (pub, data, signature) => {
 exports.ed25519Verify = ed25519Verify;
 const GCM_TAG_LENGTH = 16;
 const requireCipherParams = (key, iv) => {
-    if (key.length !== 32) {
-        throw new errors_js_1.SessionError('bad-cipher-key', `AES-256-GCM key must be 32 bytes, got ${key.length}`);
+    const keyLength = intrinsicLength(key);
+    if (keyLength !== 32) {
+        throw new errors_js_1.SessionError('bad-cipher-key', `AES-256-GCM key must be 32 bytes, got ${keyLength}`);
     }
-    if (iv.length !== 12) {
-        throw new errors_js_1.SessionError('bad-cipher-iv', `AES-GCM IV must be 12 bytes, got ${iv.length}`);
+    const ivLength = intrinsicLength(iv);
+    if (ivLength !== 12) {
+        throw new errors_js_1.SessionError('bad-cipher-iv', `AES-GCM IV must be 12 bytes, got ${ivLength}`);
     }
 };
 /** AES-256-GCM encrypt; output is ciphertext with the 16-byte tag appended. */
@@ -117,11 +143,12 @@ exports.aesGcmEncrypt = aesGcmEncrypt;
 /** AES-256-GCM decrypt of ciphertext with appended tag. Throws SessionError on authentication failure. */
 const aesGcmDecrypt = (key, iv, ciphertext, aad) => {
     requireCipherParams(key, iv);
-    if (ciphertext.length < GCM_TAG_LENGTH) {
+    const ciphertextLength = intrinsicLength(ciphertext);
+    if (ciphertextLength < GCM_TAG_LENGTH) {
         throw new errors_js_1.SessionError('gcm-too-short', 'AES-GCM ciphertext is shorter than its authentication tag');
     }
-    const body = ciphertext.subarray(0, ciphertext.length - GCM_TAG_LENGTH);
-    const tag = ciphertext.subarray(ciphertext.length - GCM_TAG_LENGTH);
+    const body = intrinsicSubarray(ciphertext, 0, ciphertextLength - GCM_TAG_LENGTH);
+    const tag = intrinsicSubarray(ciphertext, ciphertextLength - GCM_TAG_LENGTH);
     try {
         const decipher = (0, node_crypto_1.createDecipheriv)('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_LENGTH });
         decipher.setAuthTag(Buffer.from(tag));
@@ -136,7 +163,16 @@ const aesGcmDecrypt = (key, iv, ciphertext, aad) => {
 };
 exports.aesGcmDecrypt = aesGcmDecrypt;
 const sha256 = (data) => {
-    return (0, node_crypto_1.createHash)('sha256').update(data).digest();
+    // HB-1004 addendum 150: a Proxy-wrapped view reached
+    // node:crypto unguarded and surfaced its raw
+    // ERR_INVALID_ARG_TYPE — unusable input is a session
+    // failure here, like every other primitive in this file.
+    try {
+        return (0, node_crypto_1.createHash)('sha256').update(data).digest();
+    }
+    catch {
+        throw new errors_js_1.SessionError('sha256-failed', 'SHA-256 hashing failed — the input is not a usable byte view');
+    }
 };
 exports.sha256 = sha256;
 /** HKDF-SHA256 with the given salt and info; returns `length` bytes. */
@@ -288,7 +324,7 @@ const sha512 = (data) => (0, node_crypto_1.createHash)('sha512').update(data).di
  * top bit carries the Edwards sign bit.
  */
 const xeddsaVerify = (publicKey, message, signature) => {
-    if (publicKey.length !== 32 || signature.length !== 64) {
+    if (intrinsicLength(publicKey) !== 32 || intrinsicLength(signature) !== 64) {
         return false;
     }
     const u = bytesToBigIntLE(publicKey) & ((1n << 255n) - 1n);

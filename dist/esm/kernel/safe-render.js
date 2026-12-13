@@ -1,0 +1,94 @@
+// Defensive reads of host-supplied values (HB-1004 addenda
+// 88-109): a shadowed length claim, or an error code/context
+// getter that throws, used to defeat validation or escape as a
+// raw throw replacing the structured error being built. The
+// string-rendering helpers live in errors.ts (safeStringify /
+// safeErrorMessage); this module holds the byte-length and
+// error-field reads. Every helper here answers without throwing.
+// HB-1018 addenda 56-76: a lone surrogate is not text any peer can
+// have sent — UTF-8 decoding never produces one — so a string
+// carrying one is host corruption or a manufactured truncation.
+// It must neither ride into wire fields (the encoder would mangle
+// it to U+FFFD silently) nor echo verbatim into errors and events.
+// The lib target predates String.prototype.isWellFormed, so the
+// shape is matched directly: a high surrogate not followed by a
+// low one, or a low surrogate not preceded by a high one.
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const LONE_SURROGATE_GLOBAL = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+/** True when the string carries a lone surrogate and so is not well-formed text. */
+export const hasLoneSurrogate = (value) => LONE_SURROGATE.test(value);
+/** The string with every lone surrogate replaced by U+FFFD, for surfaces that echo untrusted text. */
+export const toWellFormedText = (value) => value.replace(LONE_SURROGATE_GLOBAL, '\uFFFD');
+/**
+ * Truncate to at most `cap` code units without manufacturing a
+ * lone surrogate: a slice landing between the halves of a pair
+ * drops the dangling high surrogate instead of echoing half a
+ * character (HB-1018 addendum 73).
+ */
+export const sliceWellFormed = (value, cap) => {
+    if (value.length <= cap) {
+        return value;
+    }
+    const sliced = value.slice(0, cap);
+    const last = sliced.charCodeAt(sliced.length - 1);
+    return last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+};
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+/**
+ * True byte length through the intrinsic TypedArray getter: an
+ * own-property `length`/`byteLength` can shadow the accessor and
+ * claim any size for a shorter view, so exact-length validation
+ * must measure the view itself, never the claim.
+ */
+export const intrinsicByteLength = (bytes) => {
+    // HB-1004 addendum 146: the intrinsic getter throws on a
+    // Proxy-wrapped view (incompatible receiver). This module's
+    // helpers answer without throwing, so an unmeasurable view
+    // reports -1 — a length no exact-length gate accepts.
+    try {
+        return typedArrayByteLengthGetter ? typedArrayByteLengthGetter.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+/** A copy of the view's intrinsic bytes, ignoring any shadowed length claim. */
+export const copyIntrinsicBytes = (bytes) => {
+    try {
+        return new Uint8Array(bytes.subarray(0, intrinsicByteLength(bytes)));
+    }
+    catch {
+        return new Uint8Array(0);
+    }
+};
+/**
+ * An error's stable code read defensively: a throwing code
+ * getter (or a non-string code) yields undefined instead of
+ * escaping as a raw throw inside a classifier or event emit.
+ */
+export const safeErrorCode = (error) => {
+    try {
+        if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
+            return undefined;
+        }
+        const code = error.code;
+        return typeof code === 'string' && code.length > 0 ? code : undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+/** An error's context record read defensively: a throwing context getter yields an empty record. */
+export const safeErrorContext = (error) => {
+    try {
+        if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
+            return {};
+        }
+        const context = error.context;
+        return context !== null && typeof context === 'object' ? { ...context } : {};
+    }
+    catch {
+        return {};
+    }
+};
+//# sourceMappingURL=safe-render.js.map

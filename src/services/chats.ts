@@ -14,9 +14,14 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
+import { classifyAddress } from '../identity/identity.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
+import { copyIntrinsicBytes } from '../kernel/safe-render.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD, boolAction, type AppStatePatchSpec } from './appstate.js'
+import { parseInteropJid } from './interop.js'
 import { buildMessageProto, type ChatThemeInput, type ChatThemeWallpaperInput, type ContentInput } from './message-proto.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
@@ -30,10 +35,124 @@ export interface ChatModification {
 	markRead?: boolean
 	delete?: boolean
 	clear?: boolean
-	star?: { messageId: string; fromMe?: boolean; starred: boolean }
+	star?: { messageId: string; fromMe?: boolean; starred: boolean; participant?: string }
 }
 
 const textEncoder = new TextEncoder()
+
+/**
+ * HB-795 addendum 29: one chat identity, several spellings
+ * (device suffix, leading zeros) — the favorites dedupe keyed on
+ * the verbatim string patched and emitted the same chat twice.
+ * The canonical spelling drops the device and the leading zeros
+ * (per hyphen segment for group ids).
+ *
+ * HB-858 addendum 2: the spelling helper forwarded anything the
+ * identifier guard let through — 'abc', '123@evil.example' and
+ * the bare server address '@g.us' all indexed a ghost patch and
+ * emitted as a success. The chat id is now bound at this one
+ * choke point to a recorded chat domain (the messages layer's
+ * chat-address binding: user, group, channel, broadcast and
+ * interop forms) with a canonical decimal userpart: each
+ * segment canonicalises (leading zeros dropped) and must then
+ * fit the canonical segment shape, at most 32 digits. A bare
+ * digit string keys as its phone-number chat, like the
+ * presence target binding. Anything else names no chat and
+ * refuses before any patch is built.
+ */
+const CANONICAL_CHAT_SEGMENT = /^(?:0|[1-9][0-9]{0,31})$/
+
+const canonicalChatSegment = (segment: string): string | undefined => {
+	if (!/^\d+$/.test(segment)) {
+		return undefined
+	}
+
+	const canonical = segment.replace(/^0+(?=\d)/, '')
+	return CANONICAL_CHAT_SEGMENT.test(canonical) ? canonical : undefined
+}
+
+const canonicalChatId = (value: string): string => {
+	const refuse = (): never => {
+		throw new KernelError('service/invalid-request', 'a chat id must be a recorded chat address with a canonical decimal userpart', {})
+	}
+
+	// The recorded interop string form carries its integrator
+	// prefix ahead of the user part; classifyAddress folds it
+	// into 'other', so it binds through its own parse.
+	const interop = parseInteropJid(value)
+	if (interop !== undefined) {
+		const user = canonicalChatSegment(interop.user)
+		return user === undefined ? refuse() : `${interop.integrator}-${user}@${interop.server}`
+	}
+
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		// A bare digit string is the phone-number chat.
+		const bare = canonicalChatSegment(value)
+		return bare === undefined ? refuse() : `${bare}@s.whatsapp.net`
+	}
+
+	const segments = parsed.user.split('-')
+	switch (classifyAddress(value)) {
+		case 'user-pn':
+		case 'user-lid':
+		case 'newsletter': {
+			const user = segments.length === 1 ? canonicalChatSegment(segments[0] as string) : undefined
+			return user === undefined ? refuse() : `${user}@${parsed.server}`
+		}
+		case 'group': {
+			if (segments.length > 2) {
+				return refuse()
+			}
+
+			const canonical = segments.map(canonicalChatSegment)
+			return canonical.some((segment) => segment === undefined) ? refuse() : `${canonical.join('-')}@g.us`
+		}
+		case 'broadcast': {
+			// The one named broadcast is `status`; a broadcast
+			// list id is decimal.
+			if (parsed.user === 'status') {
+				return 'status@broadcast'
+			}
+
+			const user = segments.length === 1 ? canonicalChatSegment(segments[0] as string) : undefined
+			return user === undefined ? refuse() : `${user}@broadcast`
+		}
+		default:
+			return refuse()
+	}
+}
+
+/**
+ * HB-1047: the star index names a message key (chat, id,
+ * fromMe, participant) — for a group message the
+ * participant is its sender, and the slot used to be
+ * hard-coded '0', so a group star patched a key that does
+ * not exist and never landed on other devices. The
+ * participant binds like every outbound user slot: a bare
+ * digit string keys as its phone-number address, a device
+ * suffix and leading zeros drop, and a non-user or
+ * non-digit address names no sender.
+ */
+const canonicalStarParticipant = (value: string): string => {
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		const bare = canonicalChatSegment(value)
+		if (bare !== undefined) {
+			return `${bare}@s.whatsapp.net`
+		}
+
+		throw new KernelError('service/invalid-request', 'chatModify star.participant must be a user jid', {})
+	}
+
+	const kind = classifyAddress(value)
+	const user = canonicalChatSegment(parsed.user)
+	if ((kind !== 'user-pn' && kind !== 'user-lid') || user === undefined) {
+		throw new KernelError('service/invalid-request', 'chatModify star.participant must be a user jid', {})
+	}
+
+	return `${user}@${parsed.server}`
+}
 
 /**
  * HB-729 add. 1 / HB-754: a present modification key must carry a real
@@ -67,6 +186,9 @@ const requireBoolean = (value: unknown, field: string): boolean => {
 /** One favorites patch carries at most this many chat entries. */
 const MAX_FAVORITES_PER_PATCH = 256
 
+/** Total favorites bound per call (HB-982 addendum 66): sixteen patches at most, so one call's wire work stays bounded however the per-patch batching slices it. */
+const MAX_FAVORITES_TOTAL = MAX_FAVORITES_PER_PATCH * 16
+
 /** Longest relative mute muteChatFor accepts (366 days, a local bound on caller arithmetic). */
 const MAX_MUTE_DURATION_SECONDS = 31_622_400
 
@@ -85,10 +207,20 @@ const copyChatThemeInput = (input: ChatThemeInput): ChatThemeInput => {
 	}
 
 	const record = input as Record<string, unknown>
-	const settingTimestampMs = record['settingTimestampMs']
-	const clearTheme = record['clearTheme']
-	const colorSchemeId = record['colorSchemeId']
-	const wallpaperRaw = record['wallpaper']
+	// HB-1004 addendum 123: a throwing theme getter is the
+	// structured invalid-request verdict, never a raw escape.
+	let settingTimestampMs: unknown
+	let clearTheme: unknown
+	let colorSchemeId: unknown
+	let wallpaperRaw: unknown
+	try {
+		settingTimestampMs = record['settingTimestampMs']
+		clearTheme = record['clearTheme']
+		colorSchemeId = record['colorSchemeId']
+		wallpaperRaw = record['wallpaper']
+	} catch {
+		throw new KernelError('service/invalid-request', 'chat theme input could not be read', {})
+	}
 	const snapshot: Record<string, unknown> = {}
 	if (settingTimestampMs !== undefined) {
 		snapshot['settingTimestampMs'] = settingTimestampMs
@@ -126,16 +258,34 @@ const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallp
 		'dimLevel',
 		'directPath'
 	]) {
-		const value = record[field]
+		// HB-1004 addendum 123: same guarded read per wallpaper field.
+		let value: unknown
+		try {
+			value = record[field]
+		} catch {
+			throw new KernelError('service/invalid-request', 'chat theme wallpaper could not be read', {})
+		}
+
 		if (value !== undefined) {
 			snapshot[field] = value
 		}
 	}
 
 	for (const field of ['mediaKey', 'fileEncSha256', 'fileSha256']) {
-		const value = record[field]
+		let value: unknown
+		try {
+			value = record[field]
+		} catch {
+			throw new KernelError('service/invalid-request', 'chat theme wallpaper could not be read', {})
+		}
 		if (value !== undefined) {
-			snapshot[field] = value instanceof Uint8Array ? new Uint8Array(value) : value
+			// HB-1004 addendum 151: new Uint8Array(value) on
+			// a Proxy-wrapped view threw a raw TypeError out
+			// of the snapshot, outside the per-field guard.
+			// The intrinsic copy measures the view itself
+			// (an unmeasurable view copies as empty, which
+			// the shared builder then refuses structurally).
+			snapshot[field] = value instanceof Uint8Array ? copyIntrinsicBytes(value) : value
 		}
 	}
 
@@ -151,6 +301,50 @@ export class ChatsService implements DomainService {
 		private readonly bus?: TypedBus<ServiceEventMap>,
 		patcher?: AppStatePatcher
 	) {
+		// HB-975 addendum 25: the constructor validated nothing —
+		// an array port/bus/patcher constructed cleanly and the
+		// first patch applied, then the emit died raw.
+		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+			throw new KernelError('service/invalid-request', 'ChatsService requires a session port', {})
+		}
+
+		// HB-1004 addendum 158: the slot reads are pinned
+		// under a guard — a throwing emit/applyPatch
+		// getter used to escape construction raw.
+		if (bus !== undefined) {
+			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
+			}
+
+			let emitSlot: unknown
+			try {
+				emitSlot = (bus as { emit?: unknown }).emit
+			} catch {
+				throw new KernelError('service/invalid-request', 'ChatsService bus.emit could not be read', {})
+			}
+
+			if (typeof emitSlot !== 'function') {
+				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
+			}
+		}
+
+		if (patcher !== undefined) {
+			if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
+				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+
+			let applyPatchSlot: unknown
+			try {
+				applyPatchSlot = (patcher as { applyPatch?: unknown }).applyPatch
+			} catch {
+				throw new KernelError('service/invalid-request', 'ChatsService patcher.applyPatch could not be read', {})
+			}
+
+			if (typeof applyPatchSlot !== 'function') {
+				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+		}
+
 		this.patcher = patcher ?? new AppStatePatcher(port)
 	}
 
@@ -158,7 +352,7 @@ export class ChatsService implements DomainService {
 	dispose(): void {}
 
 	private async apply(spec: AppStatePatchSpec): Promise<void> {
-		await this.patcher.applyPatch(spec)
+		await adoptThenable(this.patcher.applyPatch(spec))
 	}
 
 	/** Apply one chat modification: every key present is applied, in the order below. */
@@ -176,8 +370,35 @@ export class ChatsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'chatModify requires a non-empty chat JID', {})
 		}
 
-		if (!mod || typeof mod !== 'object') {
+		// HB-795 addendum 32: every patch index and emit
+		// below carries the canonical spelling — a
+		// device-suffixed or leading-zero jid used to
+		// index a ghost patch no canonical lookup could
+		// match (the favorites path canonicalised already).
+		// HB-858 addendum 2: the canonicalisation is also
+		// the domain binding — a ghost id refuses here,
+		// before any patch is built.
+		const chatId = canonicalChatId(jid)
+
+		if (!mod || typeof mod !== 'object' || Array.isArray(mod)) {
 			throw new KernelError('service/invalid-request', 'chatModify requires a modification object', {})
+		}
+
+		// HB-729 addendum 11: an unrecognised key (a typo'd
+		// 'archve') used to be ignored while the recognised
+		// keys applied and the call resolved as a full
+		// success. Refuse unknown keys up front, before any
+		// patch is applied.
+		let modKeys: string[]
+		try {
+			modKeys = Object.keys(mod)
+		} catch {
+			throw new KernelError('service/invalid-request', 'chatModify modification could not be read', {})
+		}
+		for (const key of modKeys) {
+			if (key !== 'archive' && key !== 'pin' && key !== 'mute' && key !== 'markRead' && key !== 'delete' && key !== 'clear' && key !== 'star') {
+				throw new KernelError('service/invalid-request', `chatModify received an unrecognised modification key: ${key}`, { key })
+			}
 		}
 
 		// A modification object may carry several keys at once; each one
@@ -197,13 +418,26 @@ export class ChatsService implements DomainService {
 		// after validation, so a getter flipping between the reads
 		// sent the opposite action (mute validated, unmute sent)
 		// or a patch indexed by an empty message id.
-		const archiveRaw = mod.archive
-		const pinRaw = mod.pin
-		const muteRaw = mod.mute
-		const markReadRaw = mod.markRead
-		const deleteRaw = mod.delete
-		const clearRaw = mod.clear
-		const starRaw = mod.star
+		// HB-1004 addendum 123: a throwing mod getter is the
+		// structured invalid-request verdict, never a raw escape.
+		let archiveRaw: boolean | undefined
+		let pinRaw: boolean | undefined
+		let muteRaw: number | null | undefined
+		let markReadRaw: boolean | undefined
+		let deleteRaw: boolean | undefined
+		let clearRaw: boolean | undefined
+		let starRaw: ChatModification['star']
+		try {
+			archiveRaw = mod.archive
+			pinRaw = mod.pin
+			muteRaw = mod.mute
+			markReadRaw = mod.markRead
+			deleteRaw = mod.delete
+			clearRaw = mod.clear
+			starRaw = mod.star
+		} catch {
+			throw new KernelError('service/invalid-request', 'chatModify modification could not be read', {})
+		}
 		const archive = archiveRaw !== undefined ? requireBoolean(archiveRaw, 'archive') : undefined
 		const pin = pinRaw !== undefined ? requireBoolean(pinRaw, 'pin') : undefined
 		if (muteRaw !== undefined) {
@@ -228,7 +462,7 @@ export class ChatsService implements DomainService {
 		const markRead = markReadRaw !== undefined ? requireBoolean(markReadRaw, 'markRead') : undefined
 		const deleteValue = deleteRaw !== undefined ? requireBoolean(deleteRaw, 'delete') : undefined
 		const clearValue = clearRaw !== undefined ? requireBoolean(clearRaw, 'clear') : undefined
-		let star: { messageId: string; starred: boolean; fromMe: boolean } | undefined
+		let star: { messageId: string; starred: boolean; fromMe: boolean; participant?: string } | undefined
 		if (starRaw !== undefined) {
 			// HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
 			// validated at the boundary — a malformed payload used to
@@ -237,19 +471,78 @@ export class ChatsService implements DomainService {
 			// as an unstar, and a wrong-typed truthy `fromMe` claimed
 			// the message was sent by the account owner.
 			const rawStar = starRaw
-			if (typeof rawStar !== 'object' || rawStar === null) {
+			if (typeof rawStar !== 'object' || rawStar === null || Array.isArray(rawStar)) {
 				throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {})
 			}
 
-			const messageId = rawStar.messageId
-			const starredRaw = rawStar.starred
-			const fromMeRaw = rawStar.fromMe
+			// HB-729 addendum 13: an unrecognised key inside
+			// the star payload (a typo'd 'fromme') used to be
+			// ignored while the recognised fields patched
+			// the fromMe '0' key and the call resolved as a
+			// success — the addendum 11/12 typo class one
+			// level deeper. Refuse unknown star keys up
+			// front, before any patch is applied.
+			let starKeys: string[]
+			try {
+				starKeys = Object.keys(rawStar)
+			} catch {
+				throw new KernelError('service/invalid-request', 'chatModify star could not be read', {})
+			}
+			for (const key of starKeys) {
+				if (key !== 'messageId' && key !== 'starred' && key !== 'fromMe' && key !== 'participant') {
+					throw new KernelError('service/invalid-request', `chatModify star received an unrecognised key: ${key}`, { key })
+				}
+			}
+
+			// HB-1004 addendum 123: same guarded read for the star
+			// payload fields.
+			let messageId: string
+			let starredRaw: boolean
+			let fromMeRaw: boolean | undefined
+			let participantRaw: string | undefined
+			try {
+				messageId = rawStar.messageId
+				starredRaw = rawStar.starred
+				fromMeRaw = rawStar.fromMe
+				participantRaw = rawStar.participant
+			} catch {
+				throw new KernelError('service/invalid-request', 'chatModify star could not be read', {})
+			}
 			reqNonBlankId(messageId, 'chatModify star.messageId must be a non-empty string')
+
+			// HB-1047: the participant slot names the message
+			// key's sender. A group star without it would
+			// patch the '0' key that does not exist, so it
+			// refuses here; a direct, channel or interop chat
+			// has no participant in its key, so naming one
+			// there refuses instead of patching a ghost key.
+			// A broadcast message key does carry its poster,
+			// so the participant stays optional there.
+			const chatKind = classifyAddress(chatId)
+			let participant: string | undefined
+			if (participantRaw !== undefined) {
+				if (chatKind !== 'group' && chatKind !== 'broadcast') {
+					throw new KernelError(
+						'service/invalid-request',
+						'chatModify star.participant names no sender outside a group or broadcast chat',
+						{}
+					)
+				}
+
+				participant = canonicalStarParticipant(reqNonBlankId(participantRaw, 'chatModify star.participant must be a non-empty string'))
+			} else if (chatKind === 'group') {
+				throw new KernelError(
+					'service/invalid-request',
+					'chatModify star on a group chat requires the message participant',
+					{}
+				)
+			}
 
 			star = {
 				messageId,
 				starred: requireBoolean(starredRaw, 'star.starred'),
-				fromMe: fromMeRaw !== undefined ? requireBoolean(fromMeRaw, 'star.fromMe') : false
+				fromMe: fromMeRaw !== undefined ? requireBoolean(fromMeRaw, 'star.fromMe') : false,
+				...(participant !== undefined ? { participant } : {})
 			}
 		}
 
@@ -257,26 +550,26 @@ export class ChatsService implements DomainService {
 		if (archive !== undefined) {
 			await this.apply({
 				collection: 'regular_low',
-				index: ['archive', jid],
+				index: ['archive', chatId],
 				apiVersion: 3,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.archive,
 				actionInner: boolAction(archive)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid, archived: archive }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId, archived: archive }] })
 			applied = true
 		}
 
 		if (pin !== undefined) {
 			await this.apply({
 				collection: 'regular_low',
-				index: ['pin_v1', jid],
+				index: ['pin_v1', chatId],
 				apiVersion: 5,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.pin,
 				actionInner: boolAction(pin)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid, pinned: pin }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId, pinned: pin }] })
 			applied = true
 		}
 
@@ -289,67 +582,77 @@ export class ChatsService implements DomainService {
 
 			await this.apply({
 				collection: 'regular_high',
-				index: ['mute', jid],
+				index: ['mute', chatId],
 				apiVersion: 2,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.mute,
 				actionInner: writer.finish()
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid, muteEnd: mute ?? null }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
 			applied = true
 		}
 
 		if (markRead !== undefined) {
 			await this.apply({
 				collection: 'regular_low',
-				index: ['markChatAsRead', jid],
+				index: ['markChatAsRead', chatId],
 				apiVersion: 3,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.markRead,
 				actionInner: boolAction(markRead)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid, markRead }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId, markRead }] })
 			applied = true
 		}
 
-		if (deleteValue) {
-			await this.apply({
-				collection: 'regular_high',
-				index: ['deleteChat', jid, '1'],
-				apiVersion: 6,
-				operation: 'SET',
-				actionField: SYNC_ACTION_FIELD.deleteChat,
-				actionInner: new Uint8Array(0)
-			})
-			// The deleteChat patch is the recorded wire path for a chat
-			// leaving the list: announce it as a deletion, not an update.
-			this.bus?.emit('chats.delete', { ids: [jid] })
+		// HB-729 addendum 11: delete:false / clear:false are
+		// recognised modifications that apply nothing — they
+		// used to fall into the 'no recognised modification'
+		// refusal below, unlike archive:false.
+		if (deleteValue !== undefined) {
+			if (deleteValue) {
+				await this.apply({
+					collection: 'regular_high',
+					index: ['deleteChat', chatId, '1'],
+					apiVersion: 6,
+					operation: 'SET',
+					actionField: SYNC_ACTION_FIELD.deleteChat,
+					actionInner: new Uint8Array(0)
+				})
+				// The deleteChat patch is the recorded wire path for a chat
+				// leaving the list: announce it as a deletion, not an update.
+				this.bus?.emit('chats.delete', { ids: [chatId] })
+			}
+			applied = true
+		}
+
+		if (clearValue !== undefined && !clearValue) {
 			applied = true
 		}
 
 		if (clearValue) {
 			await this.apply({
 				collection: 'regular_high',
-				index: ['clearChat', jid, '1', '0'],
+				index: ['clearChat', chatId, '1', '0'],
 				apiVersion: 6,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.clearChat,
 				actionInner: new Uint8Array(0)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid, cleared: true }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId, cleared: true }] })
 			applied = true
 		}
 
 		if (star !== undefined) {
 			await this.apply({
 				collection: 'regular_low',
-				index: ['star', jid, star.messageId, star.fromMe ? '1' : '0', '0'],
+				index: ['star', chatId, star.messageId, star.fromMe ? '1' : '0', star.participant ?? '0'],
 				apiVersion: 2,
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.star,
 				actionInner: boolAction(star.starred)
 			})
-			this.bus?.emit('chats.update', { chats: [{ id: jid }] })
+			this.bus?.emit('chats.update', { chats: [{ id: chatId }] })
 			applied = true
 		}
 
@@ -413,8 +716,8 @@ export class ChatsService implements DomainService {
 		return this.chatModify(jid, { clear: true })
 	}
 
-	async starMessage(jid: string, messageId: string, starred: boolean, fromMe = false): Promise<void> {
-		return this.chatModify(jid, { star: { messageId, starred, fromMe } })
+	async starMessage(jid: string, messageId: string, starred: boolean, fromMe = false, participant?: string): Promise<void> {
+		return this.chatModify(jid, { star: { messageId, starred, fromMe, ...(participant !== undefined ? { participant } : {}) } })
 	}
 
 	/**
@@ -433,35 +736,89 @@ export class ChatsService implements DomainService {
 	}
 
 	private async favoritesPatch(jids: string[], operation: 'SET' | 'REMOVE'): Promise<void> {
+		// HB-982 addendum 66: a total cap binds the whole call —
+		// the per-patch batching below had no total bound, so a
+		// 25.600-entry list departed as 100 patches in one call.
+		// An absurd claimed length is refused before any
+		// snapshot read, and the snapshot walk enforces the
+		// total on unique validated ids under a separate
+		// examined budget (a lying iterator cannot outrun the
+		// length claim either way).
+		if (Array.isArray(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
+			throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
+				count: jids.length,
+				max: MAX_FAVORITES_TOTAL
+			})
+		}
+
 		// HB-1004 (+ add. 30): snapshot the caller's array once, at
 		// the head — batches used to be sliced from the live array
 		// after each await, so a mid-flight mutation sent
 		// unvalidated ids or dropped validated ones, and an element
 		// getter could flip between validation and the patch.
-		const jidList = Array.isArray(jids) ? [...jids] : jids
-		if (!Array.isArray(jidList) || jidList.length === 0) {
+		if (!Array.isArray(jids)) {
 			throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {})
 		}
 
-		// HB-857: every element is validated before any patch is
-		// built — an empty-string id used to pass the proto
-		// writer's string gate, so an empty-id favorite patch was
-		// sent, resolved, and emitted as a chats.update.
-		for (const jid of jidList) {
+		const jidList: string[] = []
+		const seenFavorites = new Set<string>()
+		let examinedFavorites = 0
+		for (const jid of jids as unknown[]) {
+			examinedFavorites++
+			if (examinedFavorites > MAX_FAVORITES_TOTAL * 16) {
+				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${examinedFavorites}`, {
+					count: examinedFavorites,
+					max: MAX_FAVORITES_TOTAL
+				})
+			}
+
+			// HB-857: every element is validated before any patch is
+			// built — an empty-string id used to pass the proto
+			// writer's string gate, so an empty-id favorite patch was
+			// sent, resolved, and emitted as a chats.update.
 			// HB-858 add. 1: same whitespace facet as chatModify.
 			// HB-1018 add. 14: whitespace anywhere neither.
 			if (!isCleanIdentifier(jid)) {
 				throw new KernelError('service/invalid-request', 'favorites chat ids must be non-empty strings', {})
 			}
+
+			// HB-795 addendum 29: dedupe, the patch and the
+			// emit all carry the canonical spelling.
+			// HB-858 addendum 2: the same choke point binds
+			// the domain — a ghost favorite id refuses
+			// before any patch is built.
+			const chatId = canonicalChatId(jid)
+			if (seenFavorites.has(chatId)) {
+				continue
+			}
+
+			if (jidList.length >= MAX_FAVORITES_TOTAL) {
+				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jidList.length + 1}`, {
+					count: jidList.length + 1,
+					max: MAX_FAVORITES_TOTAL
+				})
+			}
+
+			seenFavorites.add(chatId)
+			jidList.push(chatId)
 		}
+
+		if (jidList.length === 0) {
+			throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {})
+		}
+
+		// HB-795 add. 12: a chat id listed twice was patched
+		// and emitted twice. Dedupe first-wins after
+		// validation, before batching.
+		const uniqueJidList = [...new Set(jidList)]
 
 		// One patch carries at most 256 entries: send a larger set as
 		// successive patches and emit one update per batch that actually
 		// reached the server, so the event never claims chats the wire
 		// never saw. A later batch that fails rejects with the earlier
 		// batches already emitted — partial success stays observable.
-		for (let offset = 0; offset < jidList.length; offset += MAX_FAVORITES_PER_PATCH) {
-			const batch = jidList.slice(offset, offset + MAX_FAVORITES_PER_PATCH)
+		for (let offset = 0; offset < uniqueJidList.length; offset += MAX_FAVORITES_PER_PATCH) {
+			const batch = uniqueJidList.slice(offset, offset + MAX_FAVORITES_PER_PATCH)
 			const writer = new ProtoWriter()
 			for (const jid of batch) {
 				const favorite = new ProtoWriter().stringField(1, jid).finish()
@@ -489,6 +846,13 @@ export class ChatsService implements DomainService {
 	 * the builder's structured error, not at send time.
 	 */
 	buildDirectChatThemeContent(input: ChatThemeInput): ContentInput {
+		// HB-975 addendum 30: an array is not a theme record —
+		// the snapshot copy used to launder it into an object the
+		// builder accepted.
+		if (Array.isArray(input)) {
+			throw new KernelError('service/invalid-request', 'buildDirectChatThemeContent requires a theme object', {})
+		}
+
 		// HB-1004 add. 49: validate and return the snapshot, never
 		// the caller's live object (see copyChatThemeInput).
 		const content: ContentInput = { chatTheme: copyChatThemeInput(input) }

@@ -520,17 +520,16 @@ test('HB-853 add. 4: an off-allowlist url alone fails as no-locator, not as a po
 
 // ---- HB-974 add. 1 + HB-998: PhotoReactions --------------------------------------------
 
-const webpBytes = () => {
-	const bytes = new Uint8Array(20)
-	bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0)
-	return bytes
-}
+// HB-1037 addendum 2 fixture amendment: a real VP8L container.
+const webpBytes = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 
 const REACTION_KEY = { chat: '123@s.whatsapp.net', id: 'MSG1' }
 const completeDescriptor = (extra = {}) => ({
 	url: 'https://mmg.whatsapp.net/s',
 	mimetype: 'image/webp',
-	fileSha256: new Uint8Array(32).fill(3),
+	// HB-957 addendum 2 fixture amendment: the hash of the
+	// bytes the port receives (webpBytes() is deterministic).
+	fileSha256: sha256(webpBytes()),
 	fileEncSha256: new Uint8Array(32).fill(4),
 	mediaKey: KEY,
 	mediaKeyTimestamp: 1_700_000_000,
@@ -673,6 +672,55 @@ const makeWebp = (total) => {
 	return out
 }
 
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	return new Uint8Array([
+		...page(0x02, 0, 0, head),
+		...page(0x00, 0, 1, tags),
+		...page(0x00, 960, 2, new Uint8Array([8, 1, 2, 3])),
+		...page(0x04, 1920, 3, new Uint8Array([8, 2, 3, 4]))
+	])
+})()
+
 test('HB-676 add. 20: a synchronously throwing second upload does not orphan the first upload promise', async () => {
 	const unhandled = []
 	const onUnhandled = (reason) => unhandled.push(reason)
@@ -691,7 +739,7 @@ test('HB-676 add. 20: a synchronously throwing second upload does not orphan the
 		}
 
 		await assert.rejects(
-			() => buildSoundSticker(upload, makeWebp(200), new Uint8Array(100)),
+			() => buildSoundSticker(upload, makeWebp(200), oggAudio),
 			hasCode('service/sound-sticker-upload-failed')
 		)
 		assert.equal(calls, 2)
@@ -712,7 +760,7 @@ test('HB-676 add. 20 control: both uploads rejecting asynchronously still fails 
 		}
 
 		await assert.rejects(
-			() => buildSoundSticker(upload, makeWebp(200), new Uint8Array(100)),
+			() => buildSoundSticker(upload, makeWebp(200), oggAudio),
 			hasCode('service/sound-sticker-upload-failed')
 		)
 		await sleep(30)

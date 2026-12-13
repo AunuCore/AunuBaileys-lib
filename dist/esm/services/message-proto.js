@@ -8,11 +8,64 @@
 // structured KernelError whose code starts with 'content/'. Nothing is
 // silently coerced, truncated or stubbed.
 import { createHash } from 'node:crypto';
-import { KernelError } from '../kernel/errors.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { KernelError, safeStringify } from '../kernel/errors.js';
+import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { parseInteropJid } from './interop.js';
+import { isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js';
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
 // ---- errors and input guards ----------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
+};
+/**
+ * Address bindings for encoded key material (HB-953 addendum 1):
+ * a mention, a quoted sender and a message-key participant name a
+ * user, so only a digit user address encodes; a quoted/key chat
+ * names a chat, so only a known chat domain with a digit user
+ * part encodes (the named broadcast `status` included). A ghost
+ * domain encoded verbatim made the built proto address chats and
+ * authors that do not exist.
+ */
+const USER_SERVERS = new Set(['s.whatsapp.net', 'hosted', 'lid', 'hosted.lid']);
+/**
+ * The encoder's user-address binding, exported so the sticker
+ * surfaces judge mentions by exactly the predicate the encoder
+ * applies (HB-974 addendum 27) instead of a looser copy that
+ * only lands its verdict after an upload.
+ */
+export const isDigitUserAddress = (value) => {
+    const parsed = parseJid(value);
+    return parsed !== undefined && USER_SERVERS.has(parsed.server) && /^\d+$/.test(parsed.user);
+};
+const isInteropChatAddress = (value) => {
+    const parsed = parseInteropJid(value);
+    return parsed !== undefined && /^\d+$/.test(parsed.user);
+};
+/** An author address: a digit user, or the recorded interop form an interop author carries. */
+const isDigitAuthorAddress = (value) => isDigitUserAddress(value) || isInteropChatAddress(value);
+const isDigitChatAddress = (value) => {
+    if (isInteropChatAddress(value)) {
+        return true;
+    }
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (parsed.server) {
+        case 's.whatsapp.net':
+        case 'hosted':
+        case 'lid':
+        case 'hosted.lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'g.us':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
 };
 /**
  * Safety cap on content nesting (forward chains, quoted stubs, view-once
@@ -58,15 +111,32 @@ const checkDepth = (depth) => {
         fail('depth-exceeded', `content nesting exceeds the ${MAX_CONTENT_DEPTH}-level safety cap`);
     }
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 175: Array.isArray throws on a revoked
+// proxy, so the record shape itself is judged under a guard
+// — an unreadable value is simply not a record, and the
+// caller answers its structured verdict instead of leaking
+// the raw TypeError.
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('invalid-shape', `${what} must be an object`, { what });
     }
     return value;
 };
+// HB-1018 addenda 64/71: a lone surrogate in any content string
+// was encoded as U+FFFD by the UTF-8 writer while the caller's
+// record kept the mangled original — the sent text and the
+// stored text silently diverged. Well-formedness binds at this
+// one encoder boundary every content string shares.
 const reqString = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
+    if (typeof value !== 'string' || value.length === 0 || hasLoneSurrogate(value)) {
         fail('invalid-string', `${what} must be a non-empty string`, { what });
     }
     return value;
@@ -75,7 +145,7 @@ const optString = (value, what) => {
     if (value === undefined) {
         return undefined;
     }
-    if (typeof value !== 'string') {
+    if (typeof value !== 'string' || hasLoneSurrogate(value)) {
         fail('invalid-string', `${what} must be a string when present`, { what });
     }
     return value;
@@ -86,9 +156,23 @@ const optString = (value, what) => {
 // prefix. Measure through the prototype getter and return a
 // copy, so no shadow rides into the encoder.
 const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
-const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+const trueByteLength = (value) => {
+    // HB-1004 addendum 159: the intrinsic getter throws on a
+    // Proxy-wrapped view; report -1 like the media copies so
+    // the byte gates refuse it with the structured
+    // invalid-bytes verdict instead of a raw TypeError.
+    try {
+        return typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+    }
+    catch {
+        return -1;
+    }
+};
 const reqBytes = (value, what, exactLength) => {
-    if (!(value instanceof Uint8Array) || trueByteLength(value) === 0) {
+    // HB-1004 addendum 159: -1 (unmeasurable) refuses here
+    // too — a bare === 0 check would wave a Proxy-wrapped
+    // view past every non-exact-length gate.
+    if (!(value instanceof Uint8Array) || trueByteLength(value) <= 0) {
         fail('invalid-bytes', `${what} must be a non-empty Uint8Array`, { what });
     }
     if (exactLength !== undefined && trueByteLength(value) !== exactLength) {
@@ -105,6 +189,21 @@ const optBytes = (value, what, exactLength) => {
     }
     return reqBytes(value, what, exactLength);
 };
+// HB-982 addendum 81: a jpeg thumbnail is a preview of a few
+// kilobytes; 256 KiB leaves generous headroom while bounding
+// the one media byte field that used to encode without any
+// cap (a 2 MiB thumbnail rode into the proto whole).
+const MAX_JPEG_THUMBNAIL_BYTES = 256 * 1024;
+const optThumbnailBytes = (value, what) => {
+    const thumbnail = optBytes(value, what);
+    if (thumbnail !== undefined && trueByteLength(thumbnail) > MAX_JPEG_THUMBNAIL_BYTES) {
+        fail('invalid-bytes', `${what} must be at most ${MAX_JPEG_THUMBNAIL_BYTES} bytes`, {
+            what,
+            length: trueByteLength(thumbnail)
+        });
+    }
+    return thumbnail;
+};
 const optCount = (value, what) => {
     if (value === undefined) {
         return undefined;
@@ -114,10 +213,53 @@ const optCount = (value, what) => {
     // session-class varint error or stamped the rounded value;
     // refuse it here, at the one content boundary every count
     // and proto timestamp shares.
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
-        fail('invalid-number', `${what} must be a finite non-negative safe integer when present`, { what });
+    // HB-974 addendum 20: a fractional count was truncated
+    // silently (a selectableCount of 1.9 encoded as 1, a
+    // startTime of 1000.9 as 1000) — the value stamped was
+    // never the value supplied. The count domain is the
+    // safe integers; a fraction refuses here.
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        fail('invalid-number', `${what} must be a non-negative safe integer when present`, { what });
     }
-    return Math.trunc(value);
+    return value;
+};
+// HB-1022 addendum 1: the media schema's count fields are
+// uint32 on the wire — a value past that bound encoded
+// whole and a conformant parser truncated it mod 2^32, so
+// the stamped value was never the supplied one. Media
+// counts take the uint32 ceiling, and a dimension that is
+// present names at least one pixel.
+const MAX_UINT32 = 0xff_ff_ff_ff;
+const optUint32 = (value, what) => {
+    const result = optCount(value, what);
+    if (result !== undefined && result > MAX_UINT32) {
+        fail('invalid-number', `${what} must fit in an unsigned 32-bit integer`, { what });
+    }
+    return result;
+};
+const optDimension = (value, what) => {
+    const result = optUint32(value, what);
+    if (result !== undefined && result < 1) {
+        fail('invalid-number', `${what} must be at least 1 when present`, { what });
+    }
+    return result;
+};
+// HB-982 addendum 97: a voice waveform is a short amplitude
+// strip (tens of bytes in practice); 1 KiB leaves generous
+// headroom while bounding the one audio byte field that
+// used to encode without any cap — a 1 MiB waveform rode
+// into the proto whole and past 10 MiB leaked a
+// session-class field-length error.
+const MAX_WAVEFORM_BYTES = 1024;
+const optWaveformBytes = (value, what) => {
+    const waveform = optBytes(value, what);
+    if (waveform !== undefined && trueByteLength(waveform) > MAX_WAVEFORM_BYTES) {
+        fail('invalid-bytes', `${what} must be at most ${MAX_WAVEFORM_BYTES} bytes`, {
+            what,
+            length: trueByteLength(waveform)
+        });
+    }
+    return waveform;
 };
 const reqCount = (value, what) => {
     const result = optCount(value, what);
@@ -166,9 +308,14 @@ const optMentions = (value) => {
     // a non-string) at the spread, and the second value is the
     // one that got encoded.
     const snapshot = [];
+    // HB-795 add. 10/27: the same mention listed twice encoded
+    // twice (a repeated mentionedJid field). Mentions are a
+    // set of addresses — the first copy wins and a duplicate
+    // does not spend the mentions cap either.
+    const seenMentions = new Set();
     for (const entry of value) {
         if (typeof entry !== 'string') {
-            fail('invalid-mentions', 'every mention must be a string', { entry: String(entry) });
+            fail('invalid-mentions', 'every mention must be a string', { entry: safeStringify(entry) });
         }
         // HB-953: an empty string is a string, so it used to pass
         // this guard and be encoded verbatim as an empty
@@ -178,9 +325,19 @@ const optMentions = (value) => {
         // ghost in whitespace form (' ', ' @lid') passed the
         // length-only check; a mention is an address, and an
         // address never carries whitespace.
-        if (entry.length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
+        if (entry.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(entry)) {
             fail('invalid-mentions', 'every mention must be a non-empty JID string without whitespace');
         }
+        // HB-953 addendum 1: a mention names a user — a group,
+        // channel or foreign-domain value encoded verbatim as
+        // a mentionedJid nobody can resolve.
+        if (!isDigitUserAddress(entry)) {
+            fail('invalid-mentions', 'every mention must be a user JID');
+        }
+        if (seenMentions.has(entry)) {
+            continue;
+        }
+        seenMentions.add(entry);
         snapshot.push(entry);
         checkCollectionCap(snapshot.length, MAX_MENTIONS, 'invalid-mentions', 'mentions');
     }
@@ -389,15 +546,15 @@ const floatField = (field, value) => {
     return fixed32Field(field, view.getUint32(0, true));
 };
 const fFixed32 = (fields, field) => {
-    const bytes = fBytes(fields, field);
-    if (bytes === undefined || bytes.length !== 4) {
+    const bytes = fFixedBytes(fields, field, 5);
+    if (bytes === undefined) {
         return undefined;
     }
     return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
 };
 const fFloat = (fields, field) => {
-    const bytes = fBytes(fields, field);
-    if (bytes === undefined || bytes.length !== 4) {
+    const bytes = fFixedBytes(fields, field, 5);
+    if (bytes === undefined) {
         return undefined;
     }
     return new DataView(bytes.buffer, bytes.byteOffset, 4).getFloat32(0, true);
@@ -599,23 +756,58 @@ const parseChatThemeSetting = (bytes) => {
     }
     return parsed;
 };
-const fBytes = (fields, field) => fields.find((entry) => entry.field === field)?.bytes;
-const fAllBytes = (fields, field) => fields.filter((entry) => entry.field === field && entry.bytes !== undefined).map((entry) => entry.bytes);
+// HB-609 addendum 64: a singular protobuf field is
+// last-wins, and only an entry carrying the field's own
+// wire type is that field at all — the first-match find
+// let an earlier duplicate win over the value a conformant
+// parser reads, and a wrong-wire entry shadowed the valid
+// one behind it. Every singular read below takes the LAST
+// entry of the right wire type.
+const lastFieldOfWire = (fields, field, wire) => {
+    for (let i = fields.length - 1; i >= 0; i--) {
+        const entry = fields[i];
+        if (entry.field === field && entry.wire === wire) {
+            return entry;
+        }
+    }
+    return undefined;
+};
+const fBytes = (fields, field) => lastFieldOfWire(fields, field, 2)?.bytes;
+const fFixedBytes = (fields, field, wire) => {
+    const bytes = lastFieldOfWire(fields, field, wire)?.bytes;
+    return bytes !== undefined && bytes.length === (wire === 1 ? 8 : 4) ? bytes : undefined;
+};
+const fAllBytes = (fields, field) => fields.filter((entry) => entry.field === field && entry.wire === 2 && entry.bytes !== undefined).map((entry) => entry.bytes);
 const fString = (fields, field) => {
     const bytes = fBytes(fields, field);
     return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
 };
 const fNum = (fields, field) => {
-    const entry = fields.find((candidate) => candidate.field === field);
-    return entry?.varint === undefined ? undefined : Number(entry.varint);
+    const entry = lastFieldOfWire(fields, field, 0);
+    // HB-1022 addendum 1: a varint past the safe-integer
+    // bound converts to a rounded neighbour, never the
+    // value the peer sent — outside the exactly
+    // representable domain the field reads as absent,
+    // like a wrong-length fixed field does.
+    return entry?.varint === undefined || entry.varint > BigInt(Number.MAX_SAFE_INTEGER) ? undefined : Number(entry.varint);
+};
+/** A media dimension off the wire: a uint32 of at least 1 (HB-1022 addendum 1). */
+const fDimension = (fields, field) => {
+    const value = fNum(fields, field);
+    return value !== undefined && value >= 1 && value <= MAX_UINT32 ? value : undefined;
+};
+/** A uint32 count off the wire (HB-1022 addendum 1). */
+const fUint32 = (fields, field) => {
+    const value = fNum(fields, field);
+    return value !== undefined && value <= MAX_UINT32 ? value : undefined;
 };
 const fBool = (fields, field) => {
     const value = fNum(fields, field);
     return value === undefined ? undefined : value !== 0;
 };
 const fDouble = (fields, field) => {
-    const bytes = fBytes(fields, field);
-    if (bytes === undefined || bytes.length !== 8) {
+    const bytes = fFixedBytes(fields, field, 1);
+    if (bytes === undefined) {
         return undefined;
     }
     return new DataView(bytes.buffer, bytes.byteOffset, 8).getFloat64(0, true);
@@ -632,14 +824,21 @@ const validateQuoted = (value) => {
     // addresses and ids, neither of which carries whitespace.
     if (typeof id !== 'string' ||
         id.length === 0 ||
-        /[\s\u0000-\u001f\u007f]/.test(id) ||
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) ||
         typeof chat !== 'string' ||
         chat.length === 0 ||
-        /[\s\u0000-\u001f\u007f]/.test(chat) ||
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) ||
         typeof sender !== 'string' ||
         sender.length === 0 ||
-        /[\s\u0000-\u001f\u007f]/.test(sender)) {
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(sender)) {
         fail('invalid-quote-key', 'a quoted reference needs a complete key: non-empty id, chat and sender strings without whitespace');
+    }
+    // HB-953 addendum 1: the key parts are addresses, not just
+    // strings — a foreign-domain chat or a non-user sender
+    // encoded a quote reference to a conversation that does
+    // not exist.
+    if (!isDigitChatAddress(chat) || !isDigitAuthorAddress(sender)) {
+        fail('invalid-quote-key', 'a quoted reference needs a known chat address and a user sender address');
     }
     const ref = { id: id, chat: chat, sender: sender };
     if (quoted['stub'] !== undefined) {
@@ -765,7 +964,7 @@ const parseContextInfo = (bytes, depth = 0) => {
     // the parse side it is dropped, never committed as a fact.
     const mentions = fAllBytes(fields, 15)
         .map((entry) => new TextDecoder().decode(entry))
-        .filter((mention) => mention.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(mention))
+        .filter((mention) => mention.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mention))
         .slice(0, MAX_MENTIONS);
     if (mentions.length > 0) {
         patch.mentions = mentions;
@@ -781,7 +980,7 @@ const parseContextInfo = (bytes, depth = 0) => {
         // whitespace/control characters is a ghost reference
         // the encoder refuses (validateQuoted); drop it at
         // parse instead of committing it as a fact.
-        const ghostKey = [quoted.id, quoted.chat, quoted.sender].some((part) => part.length === 0 || /[\s\u0000-\u001f\u007f]/.test(part));
+        const ghostKey = [quoted.id, quoted.chat, quoted.sender].some((part) => part.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(part));
         if (!ghostKey) {
             const stubBytes = fBytes(fields, 3);
             if (stubBytes !== undefined && stubBytes.length > 0) {
@@ -977,8 +1176,14 @@ const buildMessageKey = (value, what) => {
     // HB-1018 add. 5: as in validateQuoted, whitespace in a key
     // part is a ghost address/id, not a key — the length-only
     // guard encoded it verbatim.
-    if (typeof chat !== 'string' || chat.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chat) || typeof id !== 'string' || id.length === 0 || /[\s\u0000-\u001f\u007f]/.test(id)) {
+    if (typeof chat !== 'string' || chat.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) || typeof id !== 'string' || id.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
         fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings without whitespace`, { what });
+    }
+    // HB-953 addendum 1: the key's chat is a chat address — a
+    // foreign-domain value encoded a reaction/edit/delete key
+    // no peer could ever match to a real message.
+    if (!isDigitChatAddress(chat)) {
+        fail('invalid-message-key', `${what} needs a known chat address`, { what });
     }
     const writer = new ProtoWriter().stringField(1, chat);
     if (key['fromMe'] !== undefined) {
@@ -987,60 +1192,227 @@ const buildMessageKey = (value, what) => {
     writer.stringField(3, id);
     const participant = optString(key['participant'], `${what}.participant`);
     if (participant !== undefined) {
-        if (participant.length === 0 || /[\s\u0000-\u001f\u007f]/.test(participant)) {
+        if (participant.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(participant)) {
             fail('invalid-message-key', `${what}.participant must be a non-empty address string without whitespace`, { what });
+        }
+        // HB-953 addendum 1: a key participant is the message
+        // author — a user address, never a channel or group.
+        if (!isDigitAuthorAddress(participant)) {
+            fail('invalid-message-key', `${what}.participant must be a user address`, { what });
         }
         writer.stringField(4, participant);
     }
     return writer.finish();
 };
+/**
+ * Cap on parsed message-key identifiers (HB-982 addendum
+ * 84), mirroring the receive boundary's identifier cap: a
+ * key id past it names no bound target, so the parse
+ * answers the empty id every key gate already treats as
+ * unknown — instead of emitting a 200.000-character id
+ * verbatim to the service bus, retaining it in the
+ * committed record, and handing it to host store lookups.
+ * The chat and participant identifiers take the same cap:
+ * an overlong one is no address a gate could bind.
+ */
+const MAX_MESSAGE_KEY_IDENTIFIER_LENGTH = 1024;
 const parseMessageKey = (bytes) => {
     const fields = readProtoFields(bytes);
+    const rawChat = fString(fields, 1) ?? '';
+    const rawId = fString(fields, 3) ?? '';
     const key = {
-        chat: fString(fields, 1) ?? '',
-        id: fString(fields, 3) ?? ''
+        chat: rawChat.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ? rawChat : '',
+        id: rawId.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ? rawId : ''
     };
     const fromMe = fBool(fields, 2);
     if (fromMe !== undefined) {
         key.fromMe = fromMe;
     }
     const participant = fString(fields, 4);
-    if (participant !== undefined) {
+    if (participant !== undefined && participant.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH) {
         key.participant = participant;
     }
     return key;
 };
 // ---- media field writers ------------------------------------------------------
-const writeMediaCore = (writer, media, fields) => {
+// HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
+// /\s/ guard alone let them ride verbatim into locators.
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/** HB-878 addendum 10: an https url on a caller-allowed host is a downloadable locator for this build. */
+const isCallerAllowedMediaUrl = (url, allowedMediaHosts) => {
+    if (allowedMediaHosts === undefined || allowedMediaHosts.size === 0) {
+        return false;
+    }
+    // HB-982 addendum 89: the caller-allowed branch takes the
+    // same locator cap as the allowlist predicate — a
+    // 100.029-char url on a listed host encoded whole while
+    // the allowlist path refused past 8192.
+    // HB-878 addendum 18: and the same port/userinfo/control
+    // discipline — only the host membership differs between
+    // the two branches, never the locator shape.
+    if (url.length === 0 || url.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(url)) {
+        return false;
+    }
+    try {
+        const parsed = new URL(url);
+        return (parsed.protocol === 'https:' &&
+            parsed.port.length === 0 &&
+            parsed.username.length === 0 &&
+            parsed.password.length === 0 &&
+            allowedMediaHosts.has(parsed.hostname.toLowerCase()));
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1018 addendum 87: a mimetype names a type domain —
+// the inspector drops one outside its media type's domain
+// (HB-633 addendum 7), but the encoder wrote any string
+// verbatim, so an image carrying text/html was published
+// and then read back with no mimetype at all. The base
+// type must be a well-formed token pair inside the kind's
+// domain (a document names no single domain); parameters
+// stay token=value pairs.
+const MIMETYPE_BASE_SHAPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+const MIMETYPE_PARAMETER_SHAPE = /^[a-z0-9!#$&^_.+-]+=[a-z0-9!#$&^_.+-]+$/i;
+const MIMETYPE_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/;
+const MEDIA_MIMETYPE_DOMAINS = {
+    image: 'image/',
+    video: 'video/',
+    audio: 'audio/',
+    sticker: 'image/'
+};
+const reqMediaMimetype = (value, kind) => {
+    const mimetype = reqString(value, 'media.mimetype');
+    const segments = mimetype.split(';');
+    const base = segments[0].trim().toLowerCase();
+    const domain = MEDIA_MIMETYPE_DOMAINS[kind];
+    if (mimetype.length > 256 ||
+        mimetype !== mimetype.trim() ||
+        MIMETYPE_CONTROL.test(mimetype) ||
+        !MIMETYPE_BASE_SHAPE.test(base) ||
+        (domain !== undefined && !base.startsWith(domain)) ||
+        segments.slice(1).some((segment) => !MIMETYPE_PARAMETER_SHAPE.test(segment.trim()))) {
+        fail('invalid-mimetype', `media.mimetype must name a ${kind} media type`, { what: 'media.mimetype' });
+    }
+    return mimetype;
+};
+// HB-1018 addendum 87: a document fileName is a name a
+// host may store by — a separator or traversal segment in
+// it escapes the store directory, and an unbounded one
+// rides whole. One plain file name: no separator, no
+// control, at most 255 characters.
+const MAX_MEDIA_FILE_NAME_LENGTH = 255;
+const reqMediaFileName = (value, what) => {
+    const fileName = reqString(value, what);
+    if (fileName.length > MAX_MEDIA_FILE_NAME_LENGTH ||
+        fileName === '.' ||
+        fileName === '..' ||
+        fileName.includes('/') ||
+        fileName.includes('\\') ||
+        MIMETYPE_CONTROL.test(fileName)) {
+        fail('invalid-file-name', `${what} must be a plain file name without separators`, { what });
+    }
+    return fileName;
+};
+const writeMediaCore = (writer, media, fields, allowedMediaHosts, kind = 'document') => {
     const url = reqString(media.url, 'media.url');
-    const mimetype = reqString(media.mimetype, 'media.mimetype');
+    // HB-1018 addendum 85: the encoder is the public content
+    // boundary, so a locator the downloader itself refuses
+    // (an http or off-allowlist url) must refuse here too —
+    // it used to encode into a proto whose own parse the
+    // inspector then judged missing-media-location, and an
+    // undownloadable message was sent silently. HB-878
+    // addendum 10: hosts the caller explicitly allowed ride
+    // beside the recorded allowlist.
+    if (!isValidMediaDownloadUrl(url) && !isCallerAllowedMediaUrl(url, allowedMediaHosts)) {
+        fail('invalid-locator', 'media.url must be a downloadable media url', { what: 'media.url' });
+    }
+    const mimetype = reqMediaMimetype(media.mimetype, kind);
     const fileSha256 = reqBytes(media.fileSha256, 'media.fileSha256', 32);
+    const caption = optString(media.caption, 'media.caption');
+    const fileLength = optCount(media.fileLength, 'media.fileLength');
+    const mediaKey = optBytes(media.mediaKey, 'media.mediaKey', 32);
+    const fileEncSha256 = optBytes(media.fileEncSha256, 'media.fileEncSha256', 32);
+    const directPath = optString(media.directPath, 'media.directPath');
+    const mediaKeyTimestamp = optCount(media.mediaKeyTimestamp, 'media.mediaKeyTimestamp');
+    const jpegThumbnail = optThumbnailBytes(media.jpegThumbnail, 'media.jpegThumbnail');
+    // HB-729 addendum 14: a supplied media field this shape
+    // carries no slot for used to be validated and then
+    // silently dropped — an audio caption vanished while
+    // the mention layer reconciled mentions against a
+    // caption that was never sent. A field with no slot is
+    // refused by name instead of dropped.
+    const requireSlot = (present, slot, what) => {
+        if (present && slot === undefined) {
+            fail('invalid-media-field', `${what} is not carried by this media shape`, { what });
+        }
+    };
+    requireSlot(caption !== undefined, fields.caption, 'media.caption');
+    requireSlot(fileLength !== undefined, fields.fileLength, 'media.fileLength');
+    requireSlot(mediaKey !== undefined, fields.mediaKey, 'media.mediaKey');
+    requireSlot(fileEncSha256 !== undefined, fields.fileEncSha256, 'media.fileEncSha256');
+    requireSlot(directPath !== undefined, fields.directPath, 'media.directPath');
+    requireSlot(mediaKeyTimestamp !== undefined, fields.mediaKeyTimestamp, 'media.mediaKeyTimestamp');
+    requireSlot(jpegThumbnail !== undefined, fields.jpegThumbnail, 'media.jpegThumbnail');
+    // HB-1018 addendum 86: the proto must be downloadable
+    // by the same rule the inspector and downloader apply
+    // — a 32-byte media key, or the plaintext hash pair
+    // (fileEncSha256 equalling fileSha256, HB-724). Media
+    // with neither encoded into a message nobody could
+    // fetch, including an enc hash standing alone.
+    const plaintextPair = fileEncSha256 !== undefined && fileEncSha256.every((byte, index) => byte === fileSha256[index]);
+    if (mediaKey === undefined && !plaintextPair) {
+        fail('invalid-media-key', 'media requires a media key or the plaintext hash pair', { what: 'media.mediaKey' });
+    }
     writer.stringField(fields.url, url);
     writer.stringField(fields.mimetype, mimetype);
-    if (fields.caption !== undefined && media.caption !== undefined) {
-        writer.stringField(fields.caption, media.caption);
+    if (fields.caption !== undefined && caption !== undefined) {
+        writer.stringField(fields.caption, caption);
     }
     writer.bytesField(fields.fileSha256, fileSha256);
-    const fileLength = optCount(media.fileLength, 'media.fileLength');
     if (fields.fileLength !== undefined && fileLength !== undefined) {
         writer.varintField(fields.fileLength, BigInt(fileLength));
     }
-    const mediaKey = optBytes(media.mediaKey, 'media.mediaKey', 32);
     if (fields.mediaKey !== undefined && mediaKey !== undefined) {
         writer.bytesField(fields.mediaKey, mediaKey);
     }
-    const fileEncSha256 = optBytes(media.fileEncSha256, 'media.fileEncSha256', 32);
     if (fields.fileEncSha256 !== undefined && fileEncSha256 !== undefined) {
         writer.bytesField(fields.fileEncSha256, fileEncSha256);
     }
-    if (fields.directPath !== undefined && media.directPath !== undefined) {
-        writer.stringField(fields.directPath, media.directPath);
+    // HB-1018 addendum 85: same locator domain for the
+    // directPath — a relative or parent-segment path encoded
+    // verbatim into a proto no downloader would fetch.
+    if (directPath !== undefined && !isValidMediaDirectPath(directPath)) {
+        fail('invalid-locator', 'media.directPath must be a downloadable media direct path', { what: 'media.directPath' });
     }
-    const mediaKeyTimestamp = optCount(media.mediaKeyTimestamp, 'media.mediaKeyTimestamp');
+    // HB-878 addendum 19: the two locators name ONE blob —
+    // the upload boundary refuses a disagreeing pair
+    // (addendum 9) and the inspect boundary drops one
+    // (addendum 11), but this encoder wrote both verbatim,
+    // so the proto steered url-first consumers to a
+    // different blob than the directPath-first downloader
+    // fetches. The pair must agree on the pathname (the
+    // query string is the url's own), judged only where
+    // the directPath is actually encoded.
+    if (directPath !== undefined && fields.directPath !== undefined) {
+        let pathname;
+        try {
+            pathname = new URL(url).pathname;
+        }
+        catch {
+            pathname = undefined;
+        }
+        if (pathname !== directPath) {
+            fail('invalid-locator', 'media.url and media.directPath must name the same blob', { what: 'media.directPath' });
+        }
+    }
+    if (fields.directPath !== undefined && directPath !== undefined) {
+        writer.stringField(fields.directPath, directPath);
+    }
     if (fields.mediaKeyTimestamp !== undefined && mediaKeyTimestamp !== undefined) {
         writer.varintField(fields.mediaKeyTimestamp, BigInt(mediaKeyTimestamp));
     }
-    const jpegThumbnail = optBytes(media.jpegThumbnail, 'media.jpegThumbnail');
     if (fields.jpegThumbnail !== undefined && jpegThumbnail !== undefined) {
         writer.bytesField(fields.jpegThumbnail, jpegThumbnail);
     }
@@ -1097,14 +1469,14 @@ const readMediaCore = (fields, map) => {
 };
 // ---- per-shape encoders ---------------------------------------------------------
 const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
-const encodeShape = (content, forwardPatch, depth = 0) => {
+const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
     checkDepth(depth);
     const kind = contentKindOf(content);
     const writer = new ProtoWriter();
     switch (kind) {
         case 'text': {
             const text = content.text;
-            if (typeof text !== 'string' || text.length === 0) {
+            if (typeof text !== 'string' || text.length === 0 || hasLoneSurrogate(text)) {
                 fail('invalid-text', 'text content must be a non-empty string');
             }
             if (forwardPatch !== undefined) {
@@ -1127,6 +1499,24 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             const inner = new ProtoWriter().stringField(1, reqString(record['text'], 'extendedText.text'));
             const matchedText = optString(record['matchedText'], 'extendedText.matchedText');
             if (matchedText !== undefined) {
+                // HB-878 addendum 20: matchedText is the
+                // previewed URL a peer renders — a URL
+                // carrying userinfo published the caller's
+                // credentials to every recipient. A
+                // matchedText that parses as an http(s)
+                // URL must carry none.
+                let matchedUrl;
+                try {
+                    matchedUrl = new URL(matchedText);
+                }
+                catch {
+                    matchedUrl = undefined;
+                }
+                if (matchedUrl !== undefined &&
+                    (matchedUrl.protocol === 'http:' || matchedUrl.protocol === 'https:') &&
+                    (matchedUrl.username.length > 0 || matchedUrl.password.length > 0)) {
+                    fail('invalid-url', 'extendedText.matchedText must not carry URL userinfo', { what: 'extendedText.matchedText' });
+                }
                 inner.stringField(2, matchedText);
             }
             const description = optString(record['description'], 'extendedText.description');
@@ -1137,7 +1527,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (title !== undefined) {
                 inner.stringField(6, title);
             }
-            const jpegThumbnail = optBytes(record['jpegThumbnail'], 'extendedText.jpegThumbnail');
+            const jpegThumbnail = optThumbnailBytes(record['jpegThumbnail'], 'extendedText.jpegThumbnail');
             if (jpegThumbnail !== undefined) {
                 inner.bytesField(16, jpegThumbnail);
             }
@@ -1149,12 +1539,12 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             const input = content.image;
             reqRecord(input, 'image');
             const inner = new ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 });
-            const height = optCount(input.height, 'image.height');
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image');
+            const height = optDimension(input.height, 'image.height');
             if (height !== undefined) {
                 inner.varintField(6, height);
             }
-            const width = optCount(input.width, 'image.width');
+            const width = optDimension(input.width, 'image.width');
             if (width !== undefined) {
                 inner.varintField(7, width);
             }
@@ -1169,19 +1559,19 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             const input = content.video;
             reqRecord(input, 'video');
             const inner = new ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 });
-            const seconds = optCount(input.seconds, 'video.seconds');
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, allowedMediaHosts, 'video');
+            const seconds = optUint32(input.seconds, 'video.seconds');
             if (seconds !== undefined) {
                 inner.varintField(5, seconds);
             }
             if (optBool(input.gifPlayback, 'video.gifPlayback') === true) {
                 inner.boolField(8, true);
             }
-            const height = optCount(input.height, 'video.height');
+            const height = optDimension(input.height, 'video.height');
             if (height !== undefined) {
                 inner.varintField(9, height);
             }
-            const width = optCount(input.width, 'video.width');
+            const width = optDimension(input.width, 'video.width');
             if (width !== undefined) {
                 inner.varintField(10, width);
             }
@@ -1189,15 +1579,19 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (optBool(input.viewOnce, 'video.viewOnce') === true) {
                 inner.boolField(20, true);
             }
-            writer.bytesField(input.ptv === true ? 66 : 9, inner.finish());
+            // HB-729 addendum 14: ptv was read raw — a truthy
+            // non-boolean encoded as a plain video with no
+            // verdict. It takes the same boolean gate as
+            // every other flag.
+            writer.bytesField(optBool(input.ptv, 'video.ptv') === true ? 66 : 9, inner.finish());
             return writer.finish();
         }
         case 'audio': {
             const input = content.audio;
             reqRecord(input, 'audio');
             const inner = new ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 });
-            const seconds = optCount(input.seconds, 'audio.seconds');
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio');
+            const seconds = optUint32(input.seconds, 'audio.seconds');
             if (seconds !== undefined) {
                 inner.varintField(5, seconds);
             }
@@ -1205,7 +1599,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 inner.boolField(6, input.ptt);
             }
             withContext(inner, 17, input, forwardPatch, depth);
-            const waveform = optBytes(input.waveform, 'audio.waveform');
+            const waveform = optWaveformBytes(input.waveform, 'audio.waveform');
             if (waveform !== undefined) {
                 inner.bytesField(19, waveform);
             }
@@ -1216,12 +1610,12 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             const input = content.sticker;
             reqRecord(input, 'sticker');
             const inner = new ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 });
-            const height = optCount(input.height, 'sticker.height');
+            writeMediaCore(inner, input, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker');
+            const height = optDimension(input.height, 'sticker.height');
             if (height !== undefined) {
                 inner.varintField(6, height);
             }
-            const width = optCount(input.width, 'sticker.width');
+            const width = optDimension(input.width, 'sticker.width');
             if (width !== undefined) {
                 inner.varintField(7, width);
             }
@@ -1245,14 +1639,14 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
         case 'document': {
             const input = content.document;
             const record = reqRecord(input, 'document');
-            const fileName = reqString(record['fileName'], 'document.fileName');
+            const fileName = reqMediaFileName(record['fileName'], 'document.fileName');
             const inner = new ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 });
+            writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 4, fileLength: 5, mediaKey: 7, fileEncSha256: 9, directPath: 10, mediaKeyTimestamp: 11, jpegThumbnail: 16, caption: 20 }, allowedMediaHosts, 'document');
             const title = optString(record['title'], 'document.title');
             if (title !== undefined) {
                 inner.stringField(3, title);
             }
-            const pageCount = optCount(input.pageCount, 'document.pageCount');
+            const pageCount = optUint32(input.pageCount, 'document.pageCount');
             if (pageCount !== undefined) {
                 inner.varintField(6, pageCount);
             }
@@ -1274,13 +1668,28 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (description !== undefined) {
                 inner.stringField(4, description);
             }
-            if (record['location'] !== undefined) {
-                const location = reqRecord(record['location'], 'event.location');
+            // HB-1004 addendum 110: pin location and its name once —
+            // optString validated one read and the encoder re-read
+            // the field, so a changing getter could validate as a
+            // string and encode as something else.
+            const locationRaw = record['location'];
+            if (locationRaw !== undefined) {
+                const location = reqRecord(locationRaw, 'event.location');
+                const locationName = optString(location['name'], 'event.location.name');
+                // HB-974 addendum 9: an event location takes
+                // the plain location's coordinate domain —
+                // finite-only checks encoded a latitude of
+                // 999 verbatim, a place that does not exist.
+                const latitude = reqFinite(location['latitude'], 'event.location.latitude');
+                const longitude = reqFinite(location['longitude'], 'event.location.longitude');
+                if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+                    fail('invalid-location', 'event.location coordinates are out of range', { latitude, longitude });
+                }
                 const locationBytes = joinBytes([
-                    fixed64Field(1, reqFinite(location['latitude'], 'event.location.latitude')),
-                    fixed64Field(2, reqFinite(location['longitude'], 'event.location.longitude')),
-                    ...(optString(location['name'], 'event.location.name') !== undefined
-                        ? [new ProtoWriter().stringField(3, location['name']).finish()]
+                    fixed64Field(1, latitude),
+                    fixed64Field(2, longitude),
+                    ...(locationName !== undefined
+                        ? [new ProtoWriter().stringField(3, locationName).finish()]
                         : [])
                 ]);
                 inner.bytesField(5, locationBytes);
@@ -1289,9 +1698,16 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (joinLink !== undefined) {
                 inner.stringField(6, joinLink);
             }
-            inner.varintField(7, BigInt(reqCount(record['startTime'], 'event.startTime')));
+            const startTime = reqCount(record['startTime'], 'event.startTime');
+            inner.varintField(7, BigInt(startTime));
             const endTime = optCount(record['endTime'], 'event.endTime');
             if (endTime !== undefined) {
+                // HB-974 addendum 9: an end before its start
+                // is not an event window — it encoded
+                // verbatim and parsed back as fact.
+                if (endTime < startTime) {
+                    fail('invalid-event', 'event.endTime must not precede event.startTime', { startTime, endTime });
+                }
                 inner.varintField(8, BigInt(endTime));
             }
             if (optBool(record['extraGuestsAllowed'], 'event.extraGuestsAllowed') === true) {
@@ -1314,10 +1730,20 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 });
             }
             const options = [];
+            // HB-795 add. 10/27: a duplicated option name encoded
+            // twice and its option hash collided with itself on
+            // the vote side, making the two options
+            // indistinguishable. Refuse the duplicate instead of
+            // silently merging two stated options into one.
+            const seenOptions = new Set();
             for (const entry of optionsRaw) {
-                if (typeof entry !== 'string' || entry.length === 0) {
+                if (typeof entry !== 'string' || entry.length === 0 || hasLoneSurrogate(entry)) {
                     fail('invalid-poll-options', 'every poll option must be a non-empty string');
                 }
+                if (seenOptions.has(entry)) {
+                    fail('invalid-poll-options', 'pollCreation.options must not repeat an option name', { option: entry });
+                }
+                seenOptions.add(entry);
                 options.push(entry);
             }
             const inner = new ProtoWriter();
@@ -1391,13 +1817,23 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 fail('invalid-poll-result', 'pollResult.votes must be an array');
             }
             const inner = new ProtoWriter().stringField(1, reqString(record['name'], 'pollResult.name'));
+            // HB-795 add. 16: two vote rows for one option name
+            // encoded as two results for the same option. The
+            // first row for an option wins; a duplicate does
+            // not spend the votes cap either.
+            const seenVoteOptions = new Set();
             let voteCount = 0;
             for (const entry of votesRaw) {
+                const vote = reqRecord(entry, 'pollResult.votes[]');
+                const optionName = reqString(vote['optionName'], 'pollResult.votes[].optionName');
+                if (seenVoteOptions.has(optionName)) {
+                    continue;
+                }
+                seenVoteOptions.add(optionName);
                 voteCount++;
                 checkCollectionCap(voteCount, MAX_POLL_RESULT_VOTES, 'invalid-poll-result', 'pollResult.votes');
-                const vote = reqRecord(entry, 'pollResult.votes[]');
                 const voteWriter = new ProtoWriter()
-                    .stringField(1, reqString(vote['optionName'], 'pollResult.votes[].optionName'))
+                    .stringField(1, optionName)
                     .varintField(2, BigInt(reqCount(vote['count'], 'pollResult.votes[].count')));
                 inner.bytesField(2, voteWriter.finish());
             }
@@ -1416,7 +1852,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (callType !== undefined) {
                 if (callType !== 'voice' && callType !== 'video') {
                     fail('invalid-scheduled-call', 'scheduledCallCreation.callType must be "voice" or "video" when present', {
-                        callType: String(callType)
+                        callType: safeStringify(callType)
                     });
                 }
                 inner.varintField(2, callType === 'video' ? 2 : 1);
@@ -1436,7 +1872,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (editType !== undefined) {
                 if (editType !== 'cancel') {
                     fail('invalid-scheduled-call', 'scheduledCallEdit.editType must be "cancel" when present (the only edit the schema names)', {
-                        editType: String(editType)
+                        editType: safeStringify(editType)
                     });
                 }
                 inner.varintField(2, 1);
@@ -1457,18 +1893,38 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 let images = 0;
                 let videos = 0;
                 let itemCount = 0;
+                // HB-795 add. 23: the same item listed twice
+                // inflated the expected counts the album header
+                // announces. Identical items count once (first
+                // wins); the cap counts unique items. An item
+                // that cannot be keyed structurally is never
+                // merged with another.
+                const seenAlbumItems = new Set();
                 for (const item of albumItems) {
+                    const itemKind = contentKindOf(item);
+                    if (itemKind !== 'image' && itemKind !== 'video') {
+                        fail('invalid-album', `album items must be image or video content, got "${itemKind}"`);
+                    }
+                    let itemKey;
+                    try {
+                        itemKey = JSON.stringify(item, (_key, val) => (val instanceof Uint8Array ? [...val] : val));
+                    }
+                    catch {
+                        itemKey = undefined;
+                    }
+                    if (itemKey !== undefined) {
+                        if (seenAlbumItems.has(itemKey)) {
+                            continue;
+                        }
+                        seenAlbumItems.add(itemKey);
+                    }
                     itemCount++;
                     checkCollectionCap(itemCount, MAX_ALBUM_ITEMS, 'invalid-album', 'album.items');
-                    const itemKind = contentKindOf(item);
                     if (itemKind === 'image') {
                         images += 1;
                     }
-                    else if (itemKind === 'video') {
-                        videos += 1;
-                    }
                     else {
-                        fail('invalid-album', `album items must be image or video content, got "${itemKind}"`);
+                        videos += 1;
                     }
                 }
                 imageCount = images;
@@ -1496,13 +1952,23 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 fail('invalid-contacts', 'contacts.list must be a non-empty array of contact cards');
             }
             const cards = [];
+            // HB-795 add. 16: the same card listed twice rode
+            // the message twice. A card is its (displayName,
+            // vcard) pair — keyed as a JSON tuple because both
+            // parts may carry any separator character; the
+            // first copy wins.
+            const seenCards = new Set();
             for (const entry of listRaw) {
-                checkCollectionCap(cards.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
                 const card = reqRecord(entry, 'contacts.list[]');
-                cards.push({
-                    displayName: reqString(card['displayName'], 'contacts.list[].displayName'),
-                    vcard: reqString(card['vcard'], 'contacts.list[].vcard')
-                });
+                const displayName = reqString(card['displayName'], 'contacts.list[].displayName');
+                const vcard = reqString(card['vcard'], 'contacts.list[].vcard');
+                const cardKey = JSON.stringify([displayName, vcard]);
+                if (seenCards.has(cardKey)) {
+                    continue;
+                }
+                seenCards.add(cardKey);
+                checkCollectionCap(cards.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
+                cards.push({ displayName, vcard });
             }
             if (cards.length === 1) {
                 const card = cards[0];
@@ -1657,7 +2123,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (record['image'] !== undefined) {
                 const image = reqRecord(record['image'], 'product.image');
                 const imageWriter = new ProtoWriter();
-                writeMediaCore(imageWriter, image, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 });
+                writeMediaCore(imageWriter, image, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image');
                 snapshot.bytesField(1, imageWriter.finish());
             }
             snapshot.stringField(2, reqString(record['productId'], 'product.productId'));
@@ -1768,7 +2234,7 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             }
             const score = optCount(record['score'], 'forward.score');
             const patch = { isForwarded: true, ...(score !== undefined ? { forwardingScore: score } : {}) };
-            return encodeShape(record['content'], patch, depth + 1);
+            return encodeShape(record['content'], patch, depth + 1, allowedMediaHosts);
         }
         case 'delete': {
             const input = content.delete;
@@ -1826,16 +2292,48 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 fail('invalid-sound-sticker', 'stickerAudio.soundSha256 must be 64 hex characters');
             }
             const inner = new ProtoWriter();
-            writeMediaCore(inner, sticker, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 });
-            inner.boolField(13, true);
+            writeMediaCore(inner, sticker, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker');
+            // HB-1041 addendum 1: the sticker half is a
+            // sticker message — its canvas and animation
+            // facts encode exactly as the plain sticker
+            // shape encodes them. The width/height were
+            // never written and isAnimated was stamped
+            // true unconditionally, so a static sound
+            // sticker published as animated and
+            // dimensionless whatever its bytes said.
+            const stickerHeight = optDimension(sticker['height'], 'stickerAudio.sticker.height');
+            if (stickerHeight !== undefined) {
+                inner.varintField(6, stickerHeight);
+            }
+            const stickerWidth = optDimension(sticker['width'], 'stickerAudio.sticker.width');
+            if (stickerWidth !== undefined) {
+                inner.varintField(7, stickerWidth);
+            }
+            if (optBool(sticker['isAnimated'], 'stickerAudio.sticker.isAnimated') === true) {
+                inner.boolField(13, true);
+            }
+            if (optBool(sticker['isAvatar'], 'stickerAudio.sticker.isAvatar') === true) {
+                inner.boolField(19, true);
+            }
+            if (optBool(sticker['isLottie'], 'stickerAudio.sticker.isLottie') === true) {
+                inner.boolField(21, true);
+            }
+            const stickerEmojis = optString(sticker['emojis'], 'stickerAudio.sticker.emojis');
+            if (stickerEmojis !== undefined) {
+                inner.stringField(25, stickerEmojis);
+            }
             const audioWriter = new ProtoWriter();
-            writeMediaCore(audioWriter, audio, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 });
-            const seconds = optCount(audio['seconds'], 'stickerAudio.audio.seconds');
+            writeMediaCore(audioWriter, audio, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio');
+            const seconds = optUint32(audio['seconds'], 'stickerAudio.audio.seconds');
             if (seconds !== undefined) {
                 audioWriter.varintField(5, seconds);
             }
             if (optBool(audio['ptt'], 'stickerAudio.audio.ptt') === true) {
                 audioWriter.boolField(6, true);
+            }
+            const stickerAudioWaveform = optWaveformBytes(audio['waveform'], 'stickerAudio.audio.waveform');
+            if (stickerAudioWaveform !== undefined) {
+                audioWriter.bytesField(19, stickerAudioWaveform);
             }
             withContext(inner, 17, input, forwardPatch, depth);
             inner.bytesField(26, audioWriter.finish());
@@ -1853,11 +2351,15 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 .stringField(1, reqString(record['stickerPackId'], 'stickerPack.stickerPackId'))
                 .stringField(2, reqString(record['name'], 'stickerPack.name'))
                 .stringField(3, reqString(record['publisher'], 'stickerPack.publisher'));
+            // HB-795 add. 23: a sticker listed twice (or one
+            // emoji listed twice on a sticker) encoded twice.
+            // Stickers dedupe by fileName when stated, else by
+            // their encoded bytes; emojis dedupe per sticker.
+            // First copy wins, caps count unique entries.
+            const seenStickers = new Set();
             let stickerCount = 0;
             let emojiTotal = 0;
             for (const entry of stickersRaw) {
-                stickerCount++;
-                checkCollectionCap(stickerCount, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
                 const sticker = reqRecord(entry, 'stickerPack.stickers[]');
                 const stickerWriter = new ProtoWriter();
                 const fileName = optString(sticker['fileName'], 'stickerPack.stickers[].fileName');
@@ -1872,19 +2374,32 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                     if (!Array.isArray(emojisRaw)) {
                         fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis must be an array of strings');
                     }
+                    const seenEmojis = new Set();
                     let emojiCount = 0;
                     for (const emoji of emojisRaw) {
+                        if (typeof emoji !== 'string' || hasLoneSurrogate(emoji)) {
+                            fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis entries must be strings');
+                        }
+                        if (seenEmojis.has(emoji)) {
+                            continue;
+                        }
+                        seenEmojis.add(emoji);
                         emojiCount++;
                         emojiTotal++;
                         checkCollectionCap(emojiCount, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis');
                         checkCollectionCap(emojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total');
-                        if (typeof emoji !== 'string') {
-                            fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis entries must be strings');
-                        }
                         stickerWriter.stringField(3, emoji);
                     }
                 }
-                inner.bytesField(4, stickerWriter.finish());
+                const stickerBytes = stickerWriter.finish();
+                const stickerKey = fileName !== undefined ? `name:${fileName}` : `bytes:${[...stickerBytes].join(',')}`;
+                if (seenStickers.has(stickerKey)) {
+                    continue;
+                }
+                seenStickers.add(stickerKey);
+                stickerCount++;
+                checkCollectionCap(stickerCount, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
+                inner.bytesField(4, stickerBytes);
             }
             const fileLength = optCount(record['fileLength'], 'stickerPack.fileLength');
             if (fileLength !== undefined) {
@@ -1924,14 +2439,24 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 inner.stringField(7, footerText);
             }
             withContext(inner, 8, input, forwardPatch, depth);
+            // HB-795 add. 16: two buttons sharing one buttonId
+            // made a tap on either report the same id. The
+            // first button for an id wins; a duplicate does
+            // not spend the buttons cap either.
+            const seenButtonIds = new Set();
             let buttonCount = 0;
             for (const entry of buttonsRaw) {
+                const button = reqRecord(entry, 'buttons.buttons[]');
+                const buttonId = reqString(button['buttonId'], 'buttons.buttons[].buttonId');
+                if (seenButtonIds.has(buttonId)) {
+                    continue;
+                }
+                seenButtonIds.add(buttonId);
                 buttonCount++;
                 checkCollectionCap(buttonCount, MAX_BUTTONS, 'invalid-interactive', 'buttons.buttons');
-                const button = reqRecord(entry, 'buttons.buttons[]');
                 const textWriter = new ProtoWriter().stringField(1, reqString(button['displayText'], 'buttons.buttons[].displayText'));
                 const buttonWriter = new ProtoWriter()
-                    .stringField(1, reqString(button['buttonId'], 'buttons.buttons[].buttonId'))
+                    .stringField(1, buttonId)
                     .bytesField(2, textWriter.finish())
                     .varintField(3, 1);
                 inner.bytesField(9, buttonWriter.finish());
@@ -1955,11 +2480,19 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
             if (description !== undefined) {
                 inner.stringField(2, description);
             }
+            // HB-795 add. 16: a rowId repeated (in one section
+            // or across sections) made a tap report an id two
+            // rows claim, and a section listed twice rendered
+            // twice. Row ids dedupe across the whole list
+            // (the tap namespace), sections dedupe by their
+            // stated content; first copy wins and caps count
+            // unique entries. A section whose rows all dedupe
+            // away is not emitted empty.
+            const seenRowIds = new Set();
+            const seenSections = new Set();
             let sectionCount = 0;
             let rowTotal = 0;
             for (const entry of sectionsRaw) {
-                sectionCount++;
-                checkCollectionCap(sectionCount, MAX_LIST_SECTIONS, 'invalid-interactive', 'list.sections');
                 const section = reqRecord(entry, 'list.sections[]');
                 const rowsRaw = section['rows'];
                 if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
@@ -1970,22 +2503,43 @@ const encodeShape = (content, forwardPatch, depth = 0) => {
                 if (sectionTitle !== undefined) {
                     sectionWriter.stringField(1, sectionTitle);
                 }
+                const rowKeys = [];
                 let rowCount = 0;
                 for (const rowEntry of rowsRaw) {
+                    const row = reqRecord(rowEntry, 'list.sections[].rows[]');
+                    const rowId = reqString(row['rowId'], 'list.sections[].rows[].rowId');
+                    const rowTitle = reqString(row['title'], 'list.sections[].rows[].title');
+                    const rowDescription = optString(row['description'], 'list.sections[].rows[].description');
+                    if (seenRowIds.has(rowId)) {
+                        continue;
+                    }
+                    seenRowIds.add(rowId);
                     rowCount++;
                     rowTotal++;
                     checkCollectionCap(rowCount, MAX_LIST_ROWS_PER_SECTION, 'invalid-interactive', 'list.sections[].rows');
                     checkCollectionCap(rowTotal, MAX_LIST_ROWS_TOTAL, 'invalid-interactive', 'list rows total');
-                    const row = reqRecord(rowEntry, 'list.sections[].rows[]');
-                    const rowWriter = new ProtoWriter().stringField(1, reqString(row['title'], 'list.sections[].rows[].title'));
-                    const rowDescription = optString(row['description'], 'list.sections[].rows[].description');
+                    rowKeys.push(JSON.stringify([rowId, rowTitle, rowDescription ?? '']));
+                    const rowWriter = new ProtoWriter().stringField(1, rowTitle);
                     if (rowDescription !== undefined) {
                         rowWriter.stringField(2, rowDescription);
                     }
-                    rowWriter.stringField(3, reqString(row['rowId'], 'list.sections[].rows[].rowId'));
+                    rowWriter.stringField(3, rowId);
                     sectionWriter.bytesField(2, rowWriter.finish());
                 }
+                if (rowCount === 0) {
+                    continue;
+                }
+                const sectionKey = JSON.stringify([sectionTitle ?? '', rowKeys]);
+                if (seenSections.has(sectionKey)) {
+                    continue;
+                }
+                seenSections.add(sectionKey);
+                sectionCount++;
+                checkCollectionCap(sectionCount, MAX_LIST_SECTIONS, 'invalid-interactive', 'list.sections');
                 inner.bytesField(5, sectionWriter.finish());
+            }
+            if (sectionCount === 0) {
+                fail('invalid-interactive', 'list.sections must carry at least one row');
             }
             const footerText = optString(record['footerText'], 'list.footerText');
             if (footerText !== undefined) {
@@ -2051,14 +2605,29 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     if (cardsRaw !== undefined && (!Array.isArray(cardsRaw) || cardsRaw.length === 0)) {
         fail('invalid-interactive', 'interactive.cards must be a non-empty array when present');
     }
-    if (record['bodyText'] !== undefined && typeof record['bodyText'] !== 'string') {
+    // HB-1004 addendum 110: pin bodyText/headerTitle exactly once —
+    // the check, the hasBody/hasHeader verdict and the encode used
+    // to read each field up to five times, so a changing getter
+    // could validate as one string and encode (or throw) as
+    // another. A getter that throws on the pinned read is a
+    // structured verdict, never a raw escape.
+    let bodyTextRaw;
+    let headerTitleRaw;
+    try {
+        bodyTextRaw = record['bodyText'];
+        headerTitleRaw = record['headerTitle'];
+    }
+    catch {
+        fail('invalid-interactive', 'interactive bodyText/headerTitle could not be read');
+    }
+    if (bodyTextRaw !== undefined && (typeof bodyTextRaw !== 'string' || hasLoneSurrogate(bodyTextRaw))) {
         fail('invalid-interactive', 'interactive.bodyText must be a string when present');
     }
-    if (record['headerTitle'] !== undefined && typeof record['headerTitle'] !== 'string') {
+    if (headerTitleRaw !== undefined && (typeof headerTitleRaw !== 'string' || hasLoneSurrogate(headerTitleRaw))) {
         fail('invalid-interactive', 'interactive.headerTitle must be a string when present');
     }
-    const hasBody = typeof record['bodyText'] === 'string' && record['bodyText'].length > 0;
-    const hasHeader = typeof record['headerTitle'] === 'string' && record['headerTitle'].length > 0;
+    const hasBody = typeof bodyTextRaw === 'string' && bodyTextRaw.length > 0;
+    const hasHeader = typeof headerTitleRaw === 'string' && headerTitleRaw.length > 0;
     const hasButtons = Array.isArray(buttonsRaw) && buttonsRaw.length > 0;
     const hasCards = Array.isArray(cardsRaw) && cardsRaw.length > 0;
     if (!hasBody && !hasHeader && !hasButtons && !hasCards) {
@@ -2068,7 +2637,7 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     if (hasHeader || record['headerSubtitle'] !== undefined) {
         const header = new ProtoWriter();
         if (hasHeader) {
-            header.stringField(1, record['headerTitle']);
+            header.stringField(1, headerTitleRaw);
         }
         const subtitle = optString(record['headerSubtitle'], 'interactive.headerSubtitle');
         if (subtitle !== undefined) {
@@ -2077,7 +2646,7 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
         inner.bytesField(1, header.finish());
     }
     if (hasBody) {
-        inner.bytesField(2, new ProtoWriter().stringField(1, record['bodyText']).finish());
+        inner.bytesField(2, new ProtoWriter().stringField(1, bodyTextRaw).finish());
     }
     const footerText = optString(record['footerText'], 'interactive.footerText');
     if (footerText !== undefined) {
@@ -2086,14 +2655,38 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     if (hasButtons || record['messageParamsJson'] !== undefined) {
         const flow = new ProtoWriter();
         if (hasButtons) {
+            // HB-795 add. 10: two buttons carrying the same id
+            // (the id inside paramsJson, e.g. a cta button)
+            // made a tap report an id two buttons claim. The
+            // first button for an id wins; a button whose
+            // params carry no readable id keys on its whole
+            // (name, paramsJson) pair. Caps count unique
+            // buttons.
+            const seenButtonKeys = new Set();
             let buttonCount = 0;
             for (const entry of buttonsRaw) {
+                const button = reqRecord(entry, 'interactive.buttons[]');
+                const name = reqString(button['name'], 'interactive.buttons[].name');
+                const paramsJson = reqString(button['paramsJson'], 'interactive.buttons[].paramsJson');
+                let buttonKey = JSON.stringify([name, paramsJson]);
+                try {
+                    const params = JSON.parse(paramsJson);
+                    if (params !== null && typeof params === 'object' && typeof params['id'] === 'string') {
+                        buttonKey = JSON.stringify([name, params['id']]);
+                    }
+                }
+                catch {
+                    // Unparseable params keep the pair key above.
+                }
+                if (seenButtonKeys.has(buttonKey)) {
+                    continue;
+                }
+                seenButtonKeys.add(buttonKey);
                 buttonCount++;
                 checkCollectionCap(buttonCount, MAX_INTERACTIVE_BUTTONS, 'invalid-interactive', 'interactive.buttons');
-                const button = reqRecord(entry, 'interactive.buttons[]');
                 const buttonWriter = new ProtoWriter()
-                    .stringField(1, reqString(button['name'], 'interactive.buttons[].name'))
-                    .stringField(2, reqString(button['paramsJson'], 'interactive.buttons[].paramsJson'));
+                    .stringField(1, name)
+                    .stringField(2, paramsJson);
                 flow.bytesField(1, buttonWriter.finish());
             }
         }
@@ -2109,11 +2702,22 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
             fail('invalid-interactive', 'carousel cards cannot nest a further carousel');
         }
         const carousel = new ProtoWriter();
+        // HB-795 add. 23: the same card listed twice rendered
+        // twice in the carousel. Cards dedupe by their
+        // encoded bytes — structural identity, no field
+        // guessing; first copy wins.
+        const seenCards = new Set();
         let cardCount = 0;
         for (const card of cardsRaw) {
+            const cardBytes = encodeInteractive(card, undefined, false, depth + 1);
+            const cardKey = [...cardBytes].join(',');
+            if (seenCards.has(cardKey)) {
+                continue;
+            }
+            seenCards.add(cardKey);
             cardCount++;
             checkCollectionCap(cardCount, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
-            carousel.bytesField(1, encodeInteractive(card, undefined, false, depth + 1));
+            carousel.bytesField(1, cardBytes);
         }
         carousel.varintField(2, 1);
         carousel.varintField(3, 1);
@@ -2189,13 +2793,29 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
     // The `= {}` default only covers undefined: a null (or otherwise
     // non-object) options value from a JS host would dereference
     // into a raw TypeError below (sweep fix, message/rich).
-    if (!options || typeof options !== 'object') {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
         fail('invalid-options', 'buildMessageProto options must be an object when supplied', {
-            received: options === null ? 'null' : typeof options
+            received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
         });
     }
     checkDepth(depth);
-    let bytes = encodeShape(content, undefined, depth);
+    // HB-878 addendum 10: snapshot the caller's extra media
+    // hosts once — hostname-shaped strings only, capped.
+    let allowedMediaHosts;
+    if (options.allowedMediaHosts !== undefined) {
+        if (!Array.isArray(options.allowedMediaHosts) || options.allowedMediaHosts.length > 64) {
+            fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+        }
+        const hosts = new Set();
+        for (const host of options.allowedMediaHosts) {
+            if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host) || host.length > 253) {
+                fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+            }
+            hosts.add(host.toLowerCase());
+        }
+        allowedMediaHosts = hosts;
+    }
+    let bytes = encodeShape(content, undefined, depth, allowedMediaHosts);
     // The validated copy is the one stamped (HB-1004 addendum 71):
     // validating the caller's array and then encoding it let a
     // shadowed length write the stamp's length prefix.
@@ -2218,7 +2838,14 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
         bytes = joinBytes([bytes, new ProtoWriter().bytesField(35, contextInfo.finish()).finish()]);
     }
     if (options.viewOnce !== undefined) {
+        // HB-676 addendum 97: the version enum is validated
+        // at this boundary — an unknown version indexed the
+        // field map to undefined and leaked the writer's
+        // session-class field-number error.
         const field = VIEW_ONCE_FIELD[options.viewOnce];
+        if (field === undefined) {
+            fail('invalid-options', 'buildMessageProto viewOnce must be a recorded view-once version', { what: 'viewOnce' });
+        }
         const wrapped = new ProtoWriter().bytesField(1, bytes).finish();
         bytes = new ProtoWriter().bytesField(field, wrapped).finish();
     }
@@ -2338,11 +2965,11 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 })
         };
-        const height = fNum(inner, 6);
+        const height = fDimension(inner, 6);
         if (height !== undefined) {
             parsed.height = height;
         }
-        const width = fNum(inner, 7);
+        const width = fDimension(inner, 7);
         if (width !== undefined) {
             parsed.width = width;
         }
@@ -2427,7 +3054,7 @@ const parseCore = (fields, depth = 0) => {
         if (title !== undefined) {
             parsed.title = title;
         }
-        const pageCount = fNum(inner, 6);
+        const pageCount = fUint32(inner, 6);
         if (pageCount !== undefined) {
             parsed.pageCount = pageCount;
         }
@@ -2441,7 +3068,7 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
         };
-        const seconds = fNum(inner, 5);
+        const seconds = fUint32(inner, 5);
         if (seconds !== undefined) {
             parsed.seconds = seconds;
         }
@@ -2450,7 +3077,11 @@ const parseCore = (fields, depth = 0) => {
             parsed.ptt = ptt;
         }
         const waveform = fBytes(inner, 19);
-        if (waveform !== undefined) {
+        // HB-982 addendum 97: the encoder's waveform cap
+        // binds on parse too — an oversize peer waveform is
+        // omitted rather than relayed into a proto the
+        // encoder would refuse.
+        if (waveform !== undefined && waveform.length <= MAX_WAVEFORM_BYTES) {
             parsed.waveform = waveform;
         }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
@@ -2463,18 +3094,18 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 })
         };
-        const seconds = fNum(inner, 5);
+        const seconds = fUint32(inner, 5);
         if (seconds !== undefined) {
             parsed.seconds = seconds;
         }
         if (fBool(inner, 8) === true) {
             parsed.gifPlayback = true;
         }
-        const height = fNum(inner, 9);
+        const height = fDimension(inner, 9);
         if (height !== undefined) {
             parsed.height = height;
         }
-        const width = fNum(inner, 10);
+        const width = fDimension(inner, 10);
         if (width !== undefined) {
             parsed.width = width;
         }
@@ -2647,16 +3278,45 @@ const parseCore = (fields, depth = 0) => {
             const stickerParsed = {
                 ...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
             };
+            // HB-1041 addendum 1: the sticker facts the
+            // encoder now writes are read back, so a relay
+            // keeps the canvas and animation the sender
+            // stamped.
+            const stickerHeight = fDimension(inner, 6);
+            if (stickerHeight !== undefined) {
+                stickerParsed.height = stickerHeight;
+            }
+            const stickerWidth = fDimension(inner, 7);
+            if (stickerWidth !== undefined) {
+                stickerParsed.width = stickerWidth;
+            }
+            if (fBool(inner, 13) === true) {
+                stickerParsed.isAnimated = true;
+            }
+            if (fBool(inner, 19) === true) {
+                stickerParsed.isAvatar = true;
+            }
+            if (fBool(inner, 21) === true) {
+                stickerParsed.isLottie = true;
+            }
+            const stickerEmojis = fString(inner, 25);
+            if (stickerEmojis !== undefined) {
+                stickerParsed.emojis = stickerEmojis;
+            }
             const audioInner = readProtoFields(audioBytes);
             const audioParsed = {
                 ...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 })
             };
-            const seconds = fNum(audioInner, 5);
+            const seconds = fUint32(audioInner, 5);
             if (seconds !== undefined) {
                 audioParsed.seconds = seconds;
             }
             if (fBool(audioInner, 6) === true) {
                 audioParsed.ptt = true;
+            }
+            const stickerAudioWaveform = fBytes(audioInner, 19);
+            if (stickerAudioWaveform !== undefined && stickerAudioWaveform.length <= MAX_WAVEFORM_BYTES) {
+                audioParsed.waveform = stickerAudioWaveform;
             }
             const parsed = { sticker: stickerParsed, audio: audioParsed };
             applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
@@ -2666,11 +3326,11 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 5, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 })
         };
-        const height = fNum(inner, 6);
+        const height = fDimension(inner, 6);
         if (height !== undefined) {
             parsed.height = height;
         }
-        const width = fNum(inner, 7);
+        const width = fDimension(inner, 7);
         if (width !== undefined) {
             parsed.width = width;
         }
@@ -3063,7 +3723,11 @@ const parseCore = (fields, depth = 0) => {
             parsed.description = description;
         }
         const endTime = fNum(inner, 8);
-        if (endTime !== undefined) {
+        // HB-974 addendum 9: an end before its start is not
+        // an event window — on the parse side it is omitted,
+        // never committed as a fact the encoder would refuse
+        // to relay.
+        if (endTime !== undefined && endTime >= parsed.startTime) {
             parsed.endTime = endTime;
         }
         const joinLink = fString(inner, 6);
@@ -3087,7 +3751,19 @@ const parseCore = (fields, depth = 0) => {
             if (locationName !== undefined) {
                 location.name = locationName;
             }
-            parsed.location = location;
+            // HB-974 addendum 9: coordinates outside the
+            // location domain name no place — the location
+            // is omitted on the parse side, like a ghost
+            // mention, instead of relaying a fact the
+            // encoder refuses.
+            if (Number.isFinite(location.latitude) &&
+                Number.isFinite(location.longitude) &&
+                location.latitude >= -90 &&
+                location.latitude <= 90 &&
+                location.longitude >= -180 &&
+                location.longitude <= 180) {
+                parsed.location = location;
+            }
         }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 1), depth));
         result.content = { event: parsed };
@@ -3295,10 +3971,19 @@ const parseCore = (fields, depth = 0) => {
 const SECRET_STAMPING_KINDS = new Set(['interactive', 'a2ui', 'buttons', 'list', 'richTagCard']);
 export const parseMessageProto = (bytes, depth = 0) => {
     checkDepth(depth);
-    if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    // HB-1004 addendum 159: <= 0, not === 0 — an unmeasurable
+    // (Proxy-wrapped) view reports -1 and must take the same
+    // structured refusal as an empty one.
+    if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) <= 0) {
         fail('empty-message', 'message proto bytes must be a non-empty Uint8Array');
     }
-    const fields = readProtoFields(bytes);
+    // HB-1004 addendum 145: judge the bytes by their true
+    // length — a length-shadowed view claiming 0 hid real
+    // proto bytes from the field reader. Snapshot through
+    // the intrinsic subarray so every downstream read sees
+    // the same true bytes.
+    const snapshot = new Uint8Array(bytes);
+    const fields = readProtoFields(snapshot);
     // Ephemeral wrapper (HB-697): a disappearing-message chat wraps
     // every message in field 40, whose field 1 carries the wrapped
     // message (the FutureProofMessage shape). Unwrap it exactly like

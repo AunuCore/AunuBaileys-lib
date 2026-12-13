@@ -57,10 +57,13 @@ class FakePort {
 	}
 }
 
-test('HB-977: viewStatus sends the recorded status receipt with no addressing_mode', () => {
+test('HB-977: viewStatus sends the recorded status receipt with no addressing_mode', async () => {
 	const port = new FakePort()
 	const interactor = makeUserStatusInteractor(port)
-	const node = interactor.viewStatus({ id: 'STATUS1', author: '628111@s.whatsapp.net', timestampSeconds: 1700000000 })
+	// HB-676 addendum 95 (G46): viewStatus is async — it
+	// resolves the node once the sendNode handoff is known
+	// good instead of discarding the handoff result.
+	const node = await interactor.viewStatus({ id: 'STATUS1', author: '628111@s.whatsapp.net', timestampSeconds: 1700000000 })
 	assert.deepEqual(node, {
 		tag: 'receipt',
 		attrs: { id: 'STATUS1', to: 'status@broadcast', participant: '628111@s.whatsapp.net', type: 'read', t: '1700000000', class: 'status' }

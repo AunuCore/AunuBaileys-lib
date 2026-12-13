@@ -7,9 +7,13 @@
 // devicePairingData = 19, pull = 33, lidDbMigrated = 41.
 //
 // Two composition modes, mirroring the reference client semantics:
-//   - Registered identity (creds.me present): a LOGIN payload —
-//     passive/pull default true, username and device come from the
-//     identity id, lidDbMigrated is sent false, no pairing data.
+//   - Registered identity (creds.me present and no provisional
+//     pairing marker beside it): a LOGIN payload — passive/pull
+//     default true, username and device come from the identity
+//     id, lidDbMigrated is sent false, no pairing data. A `me`
+//     carrying a provisional pairing marker is a placeholder the
+//     server has never acknowledged, so it composes as
+//     unregistered (HB-1040).
 //   - Unregistered identity: a REGISTRATION payload — passive/pull
 //     default false and devicePairingData is composed from the
 //     credentials plus the current signed pre-key, which the caller
@@ -26,8 +30,22 @@
 // injects the freshly resolved latest version as appVersion before
 // composing, and an explicit host pin always wins.
 import { createHash } from 'node:crypto';
-import { SessionError } from '../kernel/errors.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { safeStringify, SessionError } from '../kernel/errors.js';
+import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { hasProvisionalPairingMarkers } from '../kernel/session/pairing-code.js';
 import { BUNDLED_WA_VERSION } from './wa-version.js';
+// HB-1004 addendum 134: read one host-supplied credentials field,
+// converting a throwing getter into the structured bad-credentials
+// refusal instead of letting the raw host throw escape.
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch {
+        throw new SessionError('bad-credentials', 'credentials could not be read (an accessor threw)');
+    }
+};
 /** userAgent.platform default: the web client platform code on the wire. */
 const DEFAULT_PLATFORM = 14;
 /** userAgent.releaseChannel default: the release channel code on the wire. */
@@ -44,17 +62,35 @@ const KEY_TYPE_BYTE = 5;
 const DEFAULT_DEVICE_PROPS_PLATFORM_TYPE = 1;
 /** deviceProps.version: the companion device-props version on the wire. */
 const DEVICE_PROPS_VERSION = { primary: 10, secondary: 15, tertiary: 7 };
+/** HB-1004 addendum 127: one payload-options field read, converting a throwing getter into the structured payload-options refusal. */
+const optRead = (read) => {
+    try {
+        return read();
+    }
+    catch {
+        throw new SessionError('bad-client-payload-options', 'client payload options could not be read (an accessor threw)');
+    }
+};
 /** HB-1004 add. 5/35: copy payload options (appVersion included) out of caller reach, reading each field once. */
 export const snapshotClientPayloadOptions = (options) => {
+    // HB-975 addendum 29: only an omitted options value defaults —
+    // a present null/array/non-object silently became the default
+    // payload identity.
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+        throw new SessionError('bad-client-payload-options', 'client payload options must be an object when supplied');
+    }
     const raw = options ?? {};
-    const appVersionRaw = raw.appVersion;
+    const appVersionRaw = optRead(() => raw.appVersion);
+    if (appVersionRaw !== undefined && (typeof appVersionRaw !== 'object' || appVersionRaw === null || Array.isArray(appVersionRaw))) {
+        throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts');
+    }
     let appVersion = appVersionRaw;
     if (appVersionRaw && typeof appVersionRaw === 'object') {
-        const primary = appVersionRaw.primary;
-        const secondary = appVersionRaw.secondary;
-        const tertiary = appVersionRaw.tertiary;
-        const quaternary = appVersionRaw.quaternary;
-        const quinary = appVersionRaw.quinary;
+        const primary = optRead(() => appVersionRaw.primary);
+        const secondary = optRead(() => appVersionRaw.secondary);
+        const tertiary = optRead(() => appVersionRaw.tertiary);
+        const quaternary = optRead(() => appVersionRaw.quaternary);
+        const quinary = optRead(() => appVersionRaw.quinary);
         appVersion = {
             primary,
             secondary,
@@ -63,25 +99,25 @@ export const snapshotClientPayloadOptions = (options) => {
             ...(quinary !== undefined ? { quinary } : {})
         };
     }
-    const passive = raw.passive;
-    const platform = raw.platform;
-    const mcc = raw.mcc;
-    const mnc = raw.mnc;
-    const osVersion = raw.osVersion;
-    const manufacturer = raw.manufacturer;
-    const device = raw.device;
-    const osBuildNumber = raw.osBuildNumber;
-    const phoneId = raw.phoneId;
-    const releaseChannel = raw.releaseChannel;
-    const localeLanguageIso6391 = raw.localeLanguageIso6391;
-    const countryCode = raw.countryCode;
-    const webSubPlatform = raw.webSubPlatform;
-    const connectType = raw.connectType;
-    const connectReason = raw.connectReason;
-    const pushName = raw.pushName;
-    const devicePropsOs = raw.devicePropsOs;
-    const devicePropsPlatformType = raw.devicePropsPlatformType;
-    const requireFullSync = raw.requireFullSync;
+    const passive = optRead(() => raw.passive);
+    const platform = optRead(() => raw.platform);
+    const mcc = optRead(() => raw.mcc);
+    const mnc = optRead(() => raw.mnc);
+    const osVersion = optRead(() => raw.osVersion);
+    const manufacturer = optRead(() => raw.manufacturer);
+    const device = optRead(() => raw.device);
+    const osBuildNumber = optRead(() => raw.osBuildNumber);
+    const phoneId = optRead(() => raw.phoneId);
+    const releaseChannel = optRead(() => raw.releaseChannel);
+    const localeLanguageIso6391 = optRead(() => raw.localeLanguageIso6391);
+    const countryCode = optRead(() => raw.countryCode);
+    const webSubPlatform = optRead(() => raw.webSubPlatform);
+    const connectType = optRead(() => raw.connectType);
+    const connectReason = optRead(() => raw.connectReason);
+    const pushName = optRead(() => raw.pushName);
+    const devicePropsOs = optRead(() => raw.devicePropsOs);
+    const devicePropsPlatformType = optRead(() => raw.devicePropsPlatformType);
+    const requireFullSync = optRead(() => raw.requireFullSync);
     return {
         ...(appVersion !== undefined ? { appVersion } : {}),
         ...(passive !== undefined ? { passive } : {}),
@@ -107,17 +143,20 @@ export const snapshotClientPayloadOptions = (options) => {
 };
 const requireVersionPart = (value, label) => {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-        throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${String(value)}`);
+        throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${safeStringify(value)}`);
     }
     return value;
 };
 const requireNonNegativeInt = (value, label) => {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-        throw new SessionError('bad-client-payload-options', `${label} must be an integer in [0, 4294967295], got ${String(value)}`);
+        throw new SessionError('bad-client-payload-options', `${label} must be an integer in [0, 4294967295], got ${safeStringify(value)}`);
     }
     return value;
 };
-const requireStringField = (value, label) => {
+/** Local bound on one handshake string field; pushName (a display name) gets the wider bound below. */
+const MAX_PAYLOAD_STRING_LENGTH = 256;
+const MAX_PUSH_NAME_LENGTH = 1024;
+const requireStringField = (value, label, maxLength = MAX_PAYLOAD_STRING_LENGTH) => {
     if (typeof value !== 'string') {
         throw new SessionError('bad-client-payload-options', `${label} must be a string, got ${typeof value}`);
     }
@@ -128,6 +167,22 @@ const requireStringField = (value, label) => {
     // the option to get the default; a blank one is refused.
     if (value.trim().length === 0) {
         throw new SessionError('bad-client-payload-options', `${label} must be a non-empty string`);
+    }
+    // HB-1018 addendum 34/42: control, C1, bidi and zero-width
+    // characters are not handshake field content either — a
+    // newline/NUL/DEL (or an invisible override) rode verbatim
+    // into the payload. Interior spaces stay legitimate display
+    // text (pushName), so only the invisible class is refused.
+    if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+        throw new SessionError('bad-client-payload-options', `${label} must not carry control or invisible characters`);
+    }
+    // HB-982 addendum 34: the field is length-capped too — a
+    // 100,000-character mcc/device/pushName rode into the
+    // handshake payload verbatim.
+    if (value.length > maxLength) {
+        throw new SessionError('bad-client-payload-options', `${label} must fit the ${maxLength}-character cap`, {
+            length: value.length
+        });
     }
     return value;
 };
@@ -141,15 +196,28 @@ const requireStringField = (value, label) => {
  * server rejected opaquely mid-handshake; refuse it here with a
  * structured error instead.
  */
+// HB-1004 addendum 72: measure key material through the intrinsic
+// TypedArray getter — an own-property `length` shadow claiming 32
+// for a 1-byte view passed the exact-length gate, and Buffer.from
+// then copied bytes from outside the view.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
 const requireKeyBytes = (value, label, lengths) => {
-    if (!(value instanceof Uint8Array) || !lengths.includes(value.length)) {
-        throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${value.length} bytes` : typeof value}`);
+    if (!(value instanceof Uint8Array) || !lengths.includes(intrinsicByteLength(value))) {
+        throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${intrinsicByteLength(value)} bytes` : typeof value}`);
+    }
+    // HB-945 addendum 1: a 33-byte public key is the prefixed
+    // form only when byte 0 is the 0x05 type byte — any other
+    // leading byte composed into the payload as a key no peer
+    // can parse.
+    if (intrinsicByteLength(value) === 33 && value[0] !== 0x05) {
+        throw new SessionError('bad-credentials', `${label} must be a 32-byte key or a 33-byte key carrying the 0x05 type prefix`);
     }
     // HB-1004 add. 53: copy the key material into the payload — the
     // caller's array handed over live let a post-compose mutation
     // rewrite eIdent/eSkeyVal/eSkeySig before the handshake read
     // them.
-    return Buffer.from(value);
+    return Buffer.from(value.subarray(0, intrinsicByteLength(value)));
 };
 /**
  * The numeric user part of an identity id: the substring before the first
@@ -162,8 +230,16 @@ const numericUsername = (id) => {
     if (!/^\d+$/.test(local)) {
         return undefined;
     }
+    // HB-974 addendum 24: a digit user that does not fit a
+    // safe integer cannot ride the payload as a username —
+    // omitting the field for a registered identity is the
+    // HB-715 silent-failure shape, so refuse the compose
+    // instead of returning undefined here.
     const value = Number(local);
-    return Number.isSafeInteger(value) ? value : undefined;
+    if (!Number.isSafeInteger(value)) {
+        throw new SessionError('bad-credentials', 'credentials.me.id user part must fit a safe integer to compose a login payload');
+    }
+    return value;
 };
 /** The device part of an identity id ("user:device@domain"), when present and numeric. */
 const numericDevice = (id) => {
@@ -171,13 +247,20 @@ const numericDevice = (id) => {
     if (!match) {
         return undefined;
     }
+    // HB-974 addendum 24: the widest wire device field is
+    // a uint16 — formatJid refuses a device above 65535,
+    // and composing one into the payload produced a login
+    // the wire form cannot represent.
     const value = Number(match[1]);
-    return Number.isSafeInteger(value) ? value : undefined;
+    if (!Number.isSafeInteger(value) || value > 0xffff) {
+        throw new SessionError('bad-credentials', 'credentials.me.id device part must be within the uint16 wire range 0..65535');
+    }
+    return value;
 };
 /** Big-endian fixed-width encoding of a non-negative id, as carried in the registration fields. */
 const encodeBigEndian = (value, width, label) => {
     if (!Number.isInteger(value) || value < 0 || value >= 2 ** (8 * width)) {
-        throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${String(value)}`);
+        throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${safeStringify(value)}`);
     }
     const out = new Uint8Array(width);
     let remaining = value;
@@ -196,7 +279,7 @@ const resolveAppVersion = (options) => {
             tertiary: BUNDLED_WA_VERSION[2] ?? 0
         };
     }
-    if (typeof appVersion !== 'object' || appVersion === null) {
+    if (typeof appVersion !== 'object' || appVersion === null || Array.isArray(appVersion)) {
         throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts');
     }
     const primary = appVersion.primary;
@@ -250,13 +333,14 @@ const composeDeviceProps = (opts) => {
  * Compose the ClientPayload for the handshake from credentials plus
  * caller options. Pure: no I/O, no hidden state, same inputs → same
  * payload. `registration` is required when the credentials carry no
- * registered identity yet: without the signed pre-key material there
- * is no valid registration payload, and composing one anyway is the
- * HB-715 failure mode.
+ * registered identity yet — including a provisional pairing-code
+ * identity, whose `me` the server has never acknowledged (HB-1040):
+ * without the signed pre-key material there is no valid registration
+ * payload, and composing one anyway is the HB-715 failure mode.
  */
 export const composeClientPayload = (creds, options = {}, registration) => {
-    // A null options object from an untyped caller counts as no options;
-    // dereferencing it would leak a raw TypeError across the boundary.
+    // A present-but-invalid options object is refused structurally
+    // by the snapshot (HB-975 addendum 29).
     const opts = snapshotClientPayloadOptions(options);
     // The credentials claim to be normalized, but a hand-assembled
     // object from a JS host may not be: validate the shape this
@@ -264,26 +348,53 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // (normalizeLoadedCreds) — so malformed input fails with a
     // structured SessionError here instead of a raw TypeError from a
     // dereference or a silently coerced field on the wire.
-    if (!creds || typeof creds !== 'object') {
+    if (!creds || typeof creds !== 'object' || Array.isArray(creds)) {
         throw new SessionError('bad-credentials', 'cannot compose a client payload without credentials');
     }
-    const meRaw = creds.me;
+    const meRaw = hostRead(() => creds.me);
     let me;
     if (meRaw !== undefined && meRaw !== null) {
-        if (typeof meRaw !== 'object') {
+        if (typeof meRaw !== 'object' || Array.isArray(meRaw)) {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a string');
         }
-        const meId = meRaw.id;
-        const meName = meRaw.name;
+        const meId = hostRead(() => meRaw.id);
+        const meName = hostRead(() => meRaw.name);
         // HB-1018 add. 12: same identity rule as the creds boundary
         // (normalizeCredentials) — whitespace is not an identity.
         // A blank me.id used to compose a payload with the username
         // silently missing instead of failing here.
-        if (typeof meId !== 'string' || meId.trim().length === 0 || /\s/.test(meId)) {
-            throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
+        // HB-1018 addendum 32: the domain binds at this boundary
+        // too — a hand-assembled credentials object naming a
+        // group or foreign-domain id composed a login payload
+        // harvesting a username from the ghost domain.
+        const parsedMeId = typeof meId === 'string' ? parseJid(meId) : undefined;
+        if (typeof meId !== 'string' ||
+            meId.trim().length === 0 ||
+            /\s/.test(meId) ||
+            parsedMeId === undefined ||
+            !/^\d+$/.test(parsedMeId.user) ||
+            // HB-974 addendum 24: the numeric domain binds at
+            // this boundary like the creds boundary — a
+            // device above the uint16 wire range or a user
+            // that does not fit a safe integer is refused,
+            // never composed with the username omitted.
+            (parsedMeId.device !== undefined && parsedMeId.device > 0xffff) ||
+            !Number.isSafeInteger(Number(parsedMeId.user)) ||
+            (parsedMeId.server !== 's.whatsapp.net' &&
+                parsedMeId.server !== 'hosted' &&
+                parsedMeId.server !== 'lid' &&
+                parsedMeId.server !== 'hosted.lid')) {
+            throw new SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part');
         }
         if (meName !== undefined && typeof meName !== 'string') {
             throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`);
+        }
+        // HB-1018 addendum 65: a lone-surrogate name rode
+        // verbatim into pushName. The creds boundary refuses
+        // it, so a hand-assembled credentials object carrying
+        // one is refused here too, not composed.
+        if (typeof meName === 'string' && hasLoneSurrogate(meName)) {
+            throw new SessionError('bad-credentials', 'credentials.me.name must be well-formed text');
         }
         // A blank stored name counts as no name (the creds boundary
         // accepts it, so refusing here would wedge every connect on
@@ -292,6 +403,18 @@ export const composeClientPayload = (creds, options = {}, registration) => {
         // by requireStringField below instead.
         me = { id: meId, ...(meName !== undefined && meName.trim().length > 0 ? { name: meName } : {}) };
     }
+    // HB-1040: a provisional pairing-code identity is a placeholder
+    // the server has never acknowledged, so credentials carrying
+    // any provisional marker compose as UNREGISTERED even though
+    // `me` is present. Reading it as a login made an in-process
+    // reconnect during a pending pairing-code pairing handshake
+    // with a login payload the server cannot pair against (the
+    // load-time cleanup only drops the provisional `me` when
+    // creds are re-read from the store, never mid-process). The
+    // marker read goes through hostRead like every other
+    // host-supplied field here, so a throwing accessor fails
+    // structured instead of escaping raw.
+    const registeredMe = me !== undefined && !hostRead(() => hasProvisionalPairingMarkers(creds)) ? me : undefined;
     const passive = opts.passive;
     if (passive !== undefined && typeof passive !== 'boolean') {
         throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof passive}`);
@@ -316,7 +439,7 @@ export const composeClientPayload = (creds, options = {}, registration) => {
         userAgent.phoneId = requireStringField(opts.phoneId, 'phoneId');
     }
     const payload = {
-        passive: passive ?? me !== undefined,
+        passive: passive ?? registeredMe !== undefined,
         userAgent,
         webInfo: {
             webSubPlatform: opts.webSubPlatform !== undefined ? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform') : DEFAULT_WEB_SUB_PLATFORM
@@ -324,18 +447,18 @@ export const composeClientPayload = (creds, options = {}, registration) => {
         connectType: opts.connectType !== undefined ? requireNonNegativeInt(opts.connectType, 'connectType') : DEFAULT_CONNECT_TYPE,
         connectReason: opts.connectReason !== undefined ? requireNonNegativeInt(opts.connectReason, 'connectReason') : DEFAULT_CONNECT_REASON
     };
-    if (me) {
-        const username = numericUsername(me.id);
+    if (registeredMe) {
+        const username = numericUsername(registeredMe.id);
         if (username !== undefined) {
             payload.username = username;
         }
-        const device = numericDevice(me.id);
+        const device = numericDevice(registeredMe.id);
         if (device !== undefined) {
             payload.device = device;
         }
-        const pushName = opts.pushName ?? me.name;
+        const pushName = opts.pushName ?? registeredMe.name;
         if (pushName !== undefined) {
-            payload.pushName = requireStringField(pushName, 'pushName');
+            payload.pushName = requireStringField(pushName, 'pushName', MAX_PUSH_NAME_LENGTH);
         }
         payload.pull = true;
         payload.lidDbMigrated = false;
@@ -344,18 +467,18 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // Registration mode: the pairing material is mandatory. Composing
     // without it would emit a payload the server cannot pair against —
     // the exact silent failure HB-715 documented — so fail loudly.
-    const signedPreKeyRaw = registration && typeof registration === 'object' ? registration.signedPreKey : undefined;
-    if (!registration || typeof registration !== 'object' || !signedPreKeyRaw || typeof signedPreKeyRaw !== 'object') {
+    const signedPreKeyRaw = hostRead(() => (registration && typeof registration === 'object' && !Array.isArray(registration) ? registration.signedPreKey : undefined));
+    if (!registration || typeof registration !== 'object' || Array.isArray(registration) || !signedPreKeyRaw || typeof signedPreKeyRaw !== 'object' || Array.isArray(signedPreKeyRaw)) {
         throw new SessionError('bad-credentials', 'an unregistered payload requires the signed pre-key registration material (composeClientPayload third argument)');
     }
-    const signedPreKey = {
+    const signedPreKey = hostRead(() => ({
         keyId: signedPreKeyRaw.keyId,
         publicKey: signedPreKeyRaw.publicKey,
         signature: signedPreKeyRaw.signature
-    };
-    const registrationId = creds.registrationId;
-    const identityKeyRaw = creds.identityKey;
-    const identityPublicKey = identityKeyRaw && typeof identityKeyRaw === 'object' ? identityKeyRaw.publicKey : undefined;
+    }));
+    const registrationId = hostRead(() => creds.registrationId);
+    const identityKeyRaw = hostRead(() => creds.identityKey);
+    const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !Array.isArray(identityKeyRaw) ? identityKeyRaw.publicKey : undefined));
     const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`;
     payload.pull = false;
     payload.devicePairingData = {

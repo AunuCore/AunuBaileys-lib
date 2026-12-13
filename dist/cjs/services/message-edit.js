@@ -29,6 +29,7 @@ exports.decryptMessageEdit = exports.deriveMessageEditKey = exports.isEncryptedM
 const node_crypto_1 = require("node:crypto");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const message_proto_js_1 = require("./message-proto.js");
 const GCM_TAG_LENGTH = 16;
 const GCM_IV_LENGTH = 12;
@@ -66,12 +67,16 @@ const extractNode = (message) => {
     return undefined;
 };
 const requireSecret = (secret) => {
-    if (!(secret instanceof Uint8Array) || secret.length !== MESSAGE_SECRET_LENGTH) {
+    // HB-1004 addendum 91: judge the intrinsic length — a
+    // 16-byte secret claiming 32 through a shadowed length
+    // derived a key from the wrong material instead of
+    // refusing as message-edit-secret-invalid.
+    if (!(secret instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(secret) !== MESSAGE_SECRET_LENGTH) {
         throw new errors_js_1.KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
-            length: secret instanceof Uint8Array ? secret.length : -1
+            length: secret instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(secret) : -1
         });
     }
-    return secret;
+    return (0, safe_render_js_1.copyIntrinsicBytes)(secret);
 };
 /** Normalise a JID for key derivation: it must parse as a JID, and any device suffix is stripped. */
 const requireNormalisedJid = (value, role) => {
@@ -134,16 +139,21 @@ const decryptMessageEdit = (input) => {
             secretEncType: typeof node['secretEncType']
         });
     }
-    const payload = node['encPayload'];
-    if (!(payload instanceof Uint8Array) || payload.length === 0) {
+    const payloadRaw = node['encPayload'];
+    if (!(payloadRaw instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(payloadRaw) === 0) {
         throw new errors_js_1.KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload');
     }
-    const iv = node['encIv'];
-    if (!(iv instanceof Uint8Array) || iv.length !== GCM_IV_LENGTH) {
+    // HB-1004 addendum 91: copy the intrinsic bytes once — the
+    // gates and the tag slicing below must describe the same
+    // payload a shadowed length claim cannot mis-slice.
+    const payload = (0, safe_render_js_1.copyIntrinsicBytes)(payloadRaw);
+    const ivRaw = node['encIv'];
+    if (!(ivRaw instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(ivRaw) !== GCM_IV_LENGTH) {
         throw new errors_js_1.KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
-            length: iv instanceof Uint8Array ? iv.length : -1
+            length: ivRaw instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(ivRaw) : -1
         });
     }
+    const iv = (0, safe_render_js_1.copyIntrinsicBytes)(ivRaw);
     const originalMsgId = requireOriginalMsgId(node);
     const key = (0, exports.deriveMessageEditKey)(secret, originalMsgId, input.senderJid, input.editorJid);
     if (payload.length <= GCM_TAG_LENGTH) {

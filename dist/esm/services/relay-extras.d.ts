@@ -115,11 +115,6 @@ export declare class AudioNormalizer {
 }
 /** Convenience matching the recorded surface name: normalise audio through an injected processor. */
 export declare const normalizeAudioWith: (processor: AudioNormalizeProcessor, audio: unknown, params?: AudioNormalizeParams) => Promise<AudioNormalizeResult>;
-/**
- * Validates a message key at the boundary for keep operations: chat
- * and id are required non-empty strings; participant and fromMe are
- * shape-checked when present.
- */
 export declare const validateKeepMessageKey: (input: unknown) => MessageKeyInput;
 /**
  * Keep-in-chat port (local v3 contract): apply or remove the kept

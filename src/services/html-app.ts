@@ -96,6 +96,19 @@ export interface HtmlAppValidation {
 	deferredReason: string
 }
 
+// HB-1004 addendum 84: an own 'byteLength' property shadows the
+// typed-array accessor, so a 2 MiB source claiming 10 bytes
+// passed the ceiling gate and an empty source claiming 10
+// passed the empty gate. Read the prototype getter (the
+// media.ts trueByteLength pattern).
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+const trueByteLength = (value: Uint8Array): number =>
+	typedArrayByteLength ? typedArrayByteLength.call(value) : value.byteLength
+
 const htmlByteLength = (html: unknown): number => {
 	if (typeof html === 'string') {
 		if (html.length === 0) {
@@ -106,11 +119,12 @@ const htmlByteLength = (html: unknown): number => {
 	}
 
 	if (html instanceof Uint8Array) {
-		if (html.byteLength === 0) {
+		const length = trueByteLength(html)
+		if (length === 0) {
 			fail('invalid-input', 'an HTML app source must not be empty', {})
 		}
 
-		return html.byteLength
+		return length
 	}
 
 	return fail('invalid-input', 'an HTML app source must be a string or bytes', {})
@@ -168,12 +182,17 @@ export const validateHtmlApp = (input: unknown): HtmlAppValidation => {
 		deferredGuards: ['visibility', 'storage'],
 		deferredReason: HTML_APP_GUARD_DEFERRED_REASON
 	}
-	if (record['visibility'] !== undefined) {
-		if (!(VISIBILITIES as readonly string[]).includes(record['visibility'] as string)) {
+	// HB-1004 addendum 84: pin visibility once — reading the
+	// getter three times let a flipping getter answer a
+	// recorded value to the closed-set check and a bogus one
+	// to the result.
+	const visibility = record['visibility']
+	if (visibility !== undefined) {
+		if (!(VISIBILITIES as readonly string[]).includes(visibility as string)) {
 			fail('invalid-input', `visibility must be one of: ${VISIBILITIES.join(', ')}`, { what: 'visibility' })
 		}
 
-		result.visibility = record['visibility'] as HtmlAppVisibility
+		result.visibility = visibility as HtmlAppVisibility
 	}
 
 	if (record['storage'] !== undefined) {

@@ -106,7 +106,7 @@ test('HB-873: a reseed at the top of the signed pre-key id space stores no out-o
 
 	const seed = await freshSeed()
 	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/invalid-argument'))
-	assert.equal(await store.loadSignedPreKey(2_147_483_648), undefined, 'no record was stored under 2^31')
+	await assert.rejects(() => store.loadSignedPreKey(2_147_483_648), hasCode('signal/invalid-record'), 'no record is reachable under 2^31')
 
 	// The failed reseed rolled back (HB-863): the original identity
 	// is still current and its top-of-space record still serves.
@@ -356,10 +356,11 @@ test('HB-695 add.5: a retired-id list evicted from the provider map is re-read f
 	// the provider evict in different orders (hydration order vs
 	// rotation order), so the flood below must sequence hydrations
 	// and rotations differently to desync them.
-	const GZ = 'gz@g.us'
-	const GK = 'gk@g.us'
-	const GX = 'gx@g.us'
-	const others = Array.from({ length: 998 }, (_, i) => `go${i}@g.us`)
+	// HB-849: group userparts are canonical digits.
+	const GZ = '120363000000000001@g.us'
+	const GK = '120363000000000002@g.us'
+	const GX = '120363000000000003@g.us'
+	const others = Array.from({ length: 998 }, (_, i) => `120363000000001${String(i).padStart(3, '0')}@g.us`)
 	const dist = async (senderIndex, group) => (await senders[senderIndex].createGroupSession(group)).distributionMessage
 
 	// Hydration order: Z, K, O1..O998 (a first distribution per

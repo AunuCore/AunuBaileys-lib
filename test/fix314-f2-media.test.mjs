@@ -133,11 +133,9 @@ const plainRequest = (plain, extra = {}) => {
 	return { url: 'https://mmg.whatsapp.net/v/x', mediaType: 'image', fileSha256: hash, fileEncSha256: new Uint8Array(hash), ...extra }
 }
 
-const webpBytes = (fill = 0) => {
-	const bytes = new Uint8Array(20).fill(fill)
-	bytes.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0)
-	return bytes
-}
+// HB-1037 addendum 2 fixture amendment: real VP8L containers,
+// distinct per fill value.
+const webpBytes = (fill = 0) => vp8lWebP(10 + fill, 12)
 
 const chunkBytes = (fourCC, data) => {
 	const out = new Uint8Array(8 + data.length + (data.length % 2))
@@ -164,10 +162,12 @@ const vp8lWebP = (width, height) => {
 	return out
 }
 
-const descriptor = (extra = {}) => ({
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+const descriptor = (bytes, extra = {}) => ({
 	url: 'https://mmg.whatsapp.net/s',
 	mimetype: 'image/webp',
-	fileSha256: new Uint8Array(32).fill(3),
+	fileSha256: sha256(bytes),
 	fileEncSha256: new Uint8Array(32).fill(4),
 	mediaKey: new Uint8Array(KEY),
 	mediaKeyTimestamp: 1_700_000_000,
@@ -200,9 +200,9 @@ test('HB-1004 add. 1: mutating the reaction key during prepare does not retarget
 	const sentTo = []
 	const key = { chat: '111@s.whatsapp.net', id: 'MSG1' }
 	const reactions = new PhotoReactions({
-		upload: async () => {
+		upload: async (bytes) => {
 			key.chat = '999@s.whatsapp.net'
-			return descriptor()
+			return descriptor(bytes)
 		},
 		send: async (chat) => {
 			sentTo.push(chat)
@@ -222,7 +222,7 @@ test('HB-1004 add. 1: mutating the second distinct sticker during the first prep
 		upload: async (bytes) => {
 			uploaded.push(new Uint8Array(bytes))
 			second.set(first)
-			return descriptor({ url: `https://mmg.whatsapp.net/u${uploaded.length}` })
+			return descriptor(bytes, { url: `https://mmg.whatsapp.net/u${uploaded.length}` })
 		},
 		send: async () => {},
 		sleep: async () => {}
@@ -288,6 +288,55 @@ test('HB-988 add. 3: deleting from the exported BIZ_REQUIRED_KINDS does not swit
 	}
 })
 
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	return new Uint8Array([
+		...page(0x02, 0, 0, head),
+		...page(0x00, 0, 1, tags),
+		...page(0x00, 960, 2, new Uint8Array([8, 1, 2, 3])),
+		...page(0x04, 1920, 3, new Uint8Array([8, 2, 3, 4]))
+	])
+})()
+
 // ---- HB-1004 add. 8 --------------------------------------------------------------
 
 test('HB-1004 add. 8: mutating sticker bytes during upload does not change the uploaded bytes', async () => {
@@ -297,7 +346,7 @@ test('HB-1004 add. 8: mutating sticker bytes during upload does not change the u
 	const built = await buildSticker(async (bytes) => {
 		uploaded = new Uint8Array(bytes)
 		source.fill(0xff)
-		return descriptor()
+		return descriptor(bytes)
 	}, source)
 	assert.deepEqual(uploaded, original)
 	assert.deepEqual(built.bytes, original)
@@ -306,7 +355,7 @@ test('HB-1004 add. 8: mutating sticker bytes during upload does not change the u
 })
 
 test('HB-1004 add. 8: mutating audio during upload does not break the stamped sound hash', async () => {
-	const audio = new Uint8Array([10, 20, 30, 40])
+	const audio = new Uint8Array(oggAudio)
 	let uploadedAudio
 	const built = await buildSoundSticker(
 		async (bytes, mediaType) => {
@@ -315,7 +364,7 @@ test('HB-1004 add. 8: mutating audio during upload does not break the stamped so
 			}
 
 			audio.fill(0xff)
-			return descriptor()
+			return descriptor(bytes)
 		},
 		vp8lWebP(64, 64),
 		audio
@@ -480,15 +529,15 @@ test('HB-1004 add. 21: a recentMessages getter flipping to a plain object is ref
 })
 
 test('HB-1004 add. 21: a sticker descriptor url getter flipping to a number uses the validated snapshot', async () => {
-	const built = await buildSticker(async () => flip(descriptor(), 'url', 'https://mmg.whatsapp.net/s', 42, 1), vp8lWebP(64, 64))
+	const built = await buildSticker(async (bytes) => flip(descriptor(bytes), 'url', 'https://mmg.whatsapp.net/s', 42, 1), vp8lWebP(64, 64))
 	assert.equal(built.sticker.url, 'https://mmg.whatsapp.net/s')
 })
 
 test('HB-1004 add. 21: a sound descriptor mediaKey getter flipping to a string uses the validated snapshot', async () => {
 	const built = await buildSoundSticker(
-		async () => flip(descriptor(), 'mediaKey', new Uint8Array(KEY), 'bogus-key', 1),
+		async (bytes) => flip(descriptor(bytes), 'mediaKey', new Uint8Array(KEY), 'bogus-key', 1),
 		vp8lWebP(64, 64),
-		new Uint8Array([1, 2, 3])
+		oggAudio
 	)
 	assert.deepEqual(built.sticker.mediaKey, KEY)
 	assert.deepEqual(built.audio.mediaKey, KEY)
@@ -584,7 +633,7 @@ test('HB-1004 add. 31: a mentions getter flipping to a number uses the validated
 			return reads <= 1 ? '628111@s.whatsapp.net' : 42
 		}
 	})
-	const built = await buildSticker(async () => descriptor(), vp8lWebP(64, 64), { mentions })
+	const built = await buildSticker(async (bytes) => descriptor(bytes), vp8lWebP(64, 64), { mentions })
 	assert.deepEqual(built.sticker.mentions, ['628111@s.whatsapp.net'])
 })
 
@@ -834,10 +883,11 @@ test('HB-1004 add. 45: a Proxy length flipping past the music allowlist cap is r
 			return Reflect.get(target, prop, receiver)
 		}
 	})
-	// The snapshot is what gets judged: the lying length can
-	// shrink the snapshot, but the returned allowlist can
-	// never exceed the cap (pre-fix it returned 100 entries).
-	assert.ok(buildMusicAllowlist(proxy).length <= 64)
+	// HB-982 addendum 63: the walk is what the cap binds —
+	// 100 distinct hosts refuse however the length lies
+	// (pre-fix the pinned length returned 100 entries).
+	assert.throws(() => buildMusicAllowlist(proxy), (err) => err.code === 'content/music-invalid-allowlist')
+	assert.deepEqual(buildMusicAllowlist(Array.from({ length: 100 }, () => 'a.example.test')), ['a.example.test'], 'duplicates count once')
 	assert.deepEqual(buildMusicAllowlist(['a.example.test', 'b.example.test']), ['a.example.test', 'b.example.test'], 'control')
 })
 

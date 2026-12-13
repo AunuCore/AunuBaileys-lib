@@ -18,22 +18,64 @@ const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 137: a throwing options getter takes the
+// structured refusal, never a raw escape.
+const hostRead = (read, key) => {
+    try {
+        return read();
+    }
+    catch {
+        return fail('invalid-external-ad-reply', `externalAdReply.${key} could not be read (an accessor threw)`, { field: key });
+    }
+};
 const optText = (record, key) => {
-    const value = record[key];
+    const value = hostRead(() => record[key], key);
     if (value === undefined) {
         return undefined;
     }
     // HB-1018 addendum 16: whitespace-only is empty, and a url
     // field carrying whitespace anywhere is no locator.
+    // HB-1018 addendum 28: C0/DEL control bytes are not \s, yet
+    // a locator carrying one is no locator either.
+    // HB-1018 addendum 41: display text refuses the
+    // control/C1/bidi/zero-width class too, and locators
+    // refuse it alongside whitespace.
+    // HB-982 addendum 47: display text and locators are
+    // length-capped — a 100.000-char title rode into the built
+    // content whole.
+    const isLocator = key === 'thumbnailUrl' || key === 'sourceUrl';
     if (typeof value !== 'string' ||
+        value.length > (isLocator ? 8192 : 65_536) ||
         value.trim().length === 0 ||
-        ((key === 'thumbnailUrl' || key === 'sourceUrl') && /\s/.test(value))) {
-        fail('invalid-external-ad-reply', `externalAdReply.${key} must be a non-empty string when present`, { field: key });
+        /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) ||
+        (isLocator && /\s/.test(value))) {
+        fail('invalid-external-ad-reply', `externalAdReply.${key} must be a non-empty string within the length cap when present`, { field: key });
+    }
+    // HB-878 addendum 13: a locator is a URL, not any non-blank
+    // string — a javascript:/data:/file: sourceUrl rode into the
+    // built card verbatim, and userinfo or a non-default port
+    // smuggled a credential-bearing or off-port destination past
+    // every check. Only an http(s) URL with no userinfo and the
+    // scheme's default port is a locator this builder accepts.
+    if (isLocator) {
+        let parsed;
+        try {
+            parsed = new URL(value);
+        }
+        catch {
+            return fail('invalid-external-ad-reply', `externalAdReply.${key} must be a valid http(s) URL`, { field: key });
+        }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+            parsed.username !== '' ||
+            parsed.password !== '' ||
+            parsed.port !== '') {
+            fail('invalid-external-ad-reply', `externalAdReply.${key} must be a valid http(s) URL without userinfo or a non-default port`, { field: key });
+        }
     }
     return value;
 };
 const optBool = (record, key) => {
-    const value = record[key];
+    const value = hostRead(() => record[key], key);
     if (value === undefined) {
         return undefined;
     }
@@ -71,7 +113,7 @@ export const buildExternalAdReplyContext = (options) => {
     if (sourceUrl !== undefined) {
         adReply.sourceUrl = sourceUrl;
     }
-    const mediaType = record['mediaType'];
+    const mediaType = hostRead(() => record['mediaType'], 'mediaType');
     if (mediaType !== undefined) {
         if (typeof mediaType !== 'number' || !Number.isSafeInteger(mediaType) || mediaType < 0) {
             fail('invalid-external-ad-reply', 'externalAdReply.mediaType must be a non-negative integer when present', { field: 'mediaType' });

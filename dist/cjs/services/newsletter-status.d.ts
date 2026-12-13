@@ -102,6 +102,7 @@ export declare class ChannelStatusReceiver implements DomainService {
     private readonly bus?;
     readonly name = "newsletter-status";
     private unsubscribe;
+    private subscribed;
     constructor(port: SessionPort, bus?: TypedBus<ChannelStatusEventMap> | undefined);
     start(): void;
     dispose(): void;
@@ -145,14 +146,14 @@ export interface NewsletterStatusAck {
  */
 export declare const parseNewsletterStatusAck: (node: unknown) => NewsletterStatusAck;
 export interface NewsletterStatusSender {
-    /** Build the local status node and hand it to the port. Returns the node that was sent. */
-    sendStatus(input: NewsletterStatusInput): BinaryNode;
+    /** Build the local status node and hand it to the port. Resolves the node once the handoff is known good. */
+    sendStatus(input: NewsletterStatusInput): Promise<BinaryNode>;
     /** Build a status reaction node, send it through the port query path (the recorded reaction pattern), validate the reply and parse its ack. */
     reactToStatus(input: NewsletterStatusReactionInput): Promise<NewsletterStatusAck>;
-    /** Build the local revoke node and hand it to the port. Returns the node that was sent. */
-    revokeStatus(input: NewsletterStatusRevokeInput): BinaryNode;
-    /** Build the recorded channel-status publish stanza (D-1704-C addendum 1) and hand it to the port. Returns the node that was sent. */
-    publishChannelStatus(input: ChannelStatusPublishInput): BinaryNode;
+    /** Build the local revoke node and hand it to the port. Resolves the node once the handoff is known good. */
+    revokeStatus(input: NewsletterStatusRevokeInput): Promise<BinaryNode>;
+    /** Build the recorded channel-status publish stanza (D-1704-C addendum 1) and hand it to the port. Resolves the node once the handoff is known good. */
+    publishChannelStatus(input: ChannelStatusPublishInput): Promise<BinaryNode>;
 }
 export declare const makeNewsletterStatusSender: (port: SessionPort) => NewsletterStatusSender;
 //# sourceMappingURL=newsletter-status.d.ts.map

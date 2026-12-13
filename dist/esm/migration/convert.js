@@ -19,11 +19,12 @@
 // - Components the v3 schema cannot hold are reported as
 //   'lost-accepted' with a reason, following the loss matrix in
 //   spec/migration-map.md Bagian 7.
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
 import { normalizeCredentials, normalizeKeyMaterial, snapshotCredentials } from '../kernel/session/creds.js';
+import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, isKeyPairConsistent } from '../signal/signal-store.js';
 // Collection budgets mirror the v3 store caps (invariant A): a source
 // directory larger than the target store is rejected per component
 // past the cap instead of being silently truncated by eviction.
@@ -33,6 +34,8 @@ const MAX_SENDER_KEY_FILES = 1_000;
 const MAX_PEER_IDENTITIES = 10_000;
 const MAX_APP_STATE_KEYS = 256;
 const MAX_APP_STATE_VERSIONS = 256;
+/** HB-974 addendum 13: written ceiling on one app-state collection version counter. */
+const MAX_APP_STATE_VERSION = 2_147_483_647;
 const MAX_LID_MAPPINGS = 10_000;
 // Numeric ranges of the v3 provider contract, enforced at this
 // boundary so a converted entry never lands under a key the provider
@@ -44,7 +47,26 @@ const MAX_SENDER_KEY_ID = 0xffffffff;
 const MAX_SENDER_ITERATION = 0x7fffffff;
 const MAX_SKIPPED_MESSAGE_KEYS = 200;
 const PEER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+// HB-975 addendum 12: the destination store's key alphabet — a key
+// part carrying whitespace, control, bidi/zero-width or lone-surrogate
+// characters is refused by the store, so pre-validation must refuse
+// it too, before the first write.
+const STORE_KEY_FORBIDDEN_CHARS = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const MAX_ENTITY_FILE_BYTES = 1024 * 1024;
+// HB-982 addendum 45: the directory enumeration itself is capped —
+// readdir + sort + the per-file loop walked a 20.000-entry source
+// whole even though every collection budget below is far smaller.
+// The ceiling sits above the sum of the legitimate collection
+// budgets (pre-keys 10.000 + LID mappings 10.000 + sessions/sender
+// keys 1.000 each + app-state 512 + creds), so a genuine
+// predecessor directory never reaches it.
+const MAX_DIRECTORY_ENTRIES = 25_000;
+// HB-982 addendum 52: migrated records are re-serialised verbatim,
+// but a record nested thousands of levels deep (still far under the
+// 1 MiB file cap) made JSON.stringify throw a raw RangeError that
+// aborted the whole conversion. Genuine records nest a handful of
+// levels; anything past this depth is rejected per file instead.
+const MAX_RECORD_DEPTH = 64;
 const MAX_APP_STATE_KEY_DATA_BYTES = 4096;
 const MAX_REPORT_ENTRIES = 2_000;
 // HB-975 addendum 10: the adapter-backed signal store caps its
@@ -221,11 +243,41 @@ const createReportSink = () => {
 const readJsonFile = async (dir, name) => {
     let text;
     try {
-        const stat = await fs.stat(path.join(dir, name));
-        if (stat.size > MAX_ENTITY_FILE_BYTES) {
-            return { ok: false, reason: `file is ${stat.size} bytes, above the ${MAX_ENTITY_FILE_BYTES}-byte conversion cap` };
+        // HB-982 addendum 37: only a regular file may be read. The
+        // size cap alone trusted stat.size — a FIFO reports size 0
+        // and then hung the conversion forever on read, and a
+        // symlink to a device or growing file defeats the cap the
+        // same way. Open non-blocking, prove the opened file is
+        // regular, and read through a capped loop so growth
+        // between the stat and the read cannot pass the cap either.
+        const handle = await fs.open(path.join(dir, name), fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+        try {
+            const stat = await handle.stat();
+            if (!stat.isFile()) {
+                return { ok: false, reason: 'file is not a regular file' };
+            }
+            if (stat.size > MAX_ENTITY_FILE_BYTES) {
+                return { ok: false, reason: `file is ${stat.size} bytes, above the ${MAX_ENTITY_FILE_BYTES}-byte conversion cap` };
+            }
+            const chunks = [];
+            let total = 0;
+            for (;;) {
+                const chunk = Buffer.alloc(64 * 1024);
+                const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+                if (bytesRead === 0) {
+                    break;
+                }
+                total += bytesRead;
+                if (total > MAX_ENTITY_FILE_BYTES) {
+                    return { ok: false, reason: `file exceeds the ${MAX_ENTITY_FILE_BYTES}-byte conversion cap` };
+                }
+                chunks.push(chunk.subarray(0, bytesRead));
+            }
+            text = Buffer.concat(chunks).toString('utf8');
         }
-        text = await fs.readFile(path.join(dir, name), 'utf8');
+        finally {
+            await handle.close();
+        }
     }
     catch (err) {
         return { ok: false, reason: `file could not be read: ${err instanceof Error ? err.message : String(err)}` };
@@ -235,6 +287,38 @@ const readJsonFile = async (dir, name) => {
     }
     catch {
         return { ok: false, reason: 'file is not valid JSON' };
+    }
+};
+/**
+ * Serialise one migrated record verbatim (HB-982 addendum 52), or
+ * undefined when the record nests past MAX_RECORD_DEPTH. The depth
+ * walk is iterative — a recursive guard would overflow on exactly
+ * the input it exists to refuse — and the stringify itself is still
+ * guarded, so no raw RangeError can escape into the conversion.
+ */
+const serializeRecord = (value) => {
+    const stack = [{ node: value, depth: 0 }];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (current.depth > MAX_RECORD_DEPTH) {
+            return undefined;
+        }
+        if (Array.isArray(current.node)) {
+            for (const entry of current.node) {
+                stack.push({ node: entry, depth: current.depth + 1 });
+            }
+        }
+        else if (isRecord(current.node)) {
+            for (const entry of Object.values(current.node)) {
+                stack.push({ node: entry, depth: current.depth + 1 });
+            }
+        }
+    }
+    try {
+        return JSON.stringify(value);
+    }
+    catch {
+        return undefined;
     }
 };
 /** Build a RawKeyPair for the normalization boundary, or fail the whole conversion naming the field. */
@@ -295,11 +379,43 @@ const convertCreds = async (dir, report) => {
     let accountMoved = false;
     const accountRaw = raw['account'];
     if (isRecord(accountRaw)) {
-        rawCreds.accountDetails = Buffer.from(JSON.stringify(accountRaw), 'utf8');
-        accountMoved = true;
+        // HB-982 addendum 52: a deeply nested account object used
+        // to abort the whole conversion with a raw RangeError
+        // from JSON.stringify; it is rejected per component now.
+        const accountSerialized = serializeRecord(accountRaw);
+        if (accountSerialized === undefined) {
+            report.add('creds/account-details', 'rejected', 'legacy "account" field nests deeper than the conversion depth cap');
+        }
+        else {
+            rawCreds.accountDetails = Buffer.from(accountSerialized, 'utf8');
+            accountMoved = true;
+        }
     }
     else if (accountRaw !== undefined) {
         report.add('creds/account-details', 'rejected', 'legacy "account" field is not an object; its bytes cannot be preserved exactly');
+    }
+    // HB-1035 addendum 6: the session-sync marks cross too, so a
+    // migrated registered session can answer its first dirty
+    // mark with the recorded clean instead of only storing it.
+    // Malformed marks are dropped with a report line, never a
+    // conversion failure — the next dirty mark re-seeds them.
+    const syncTimestampRaw = raw['lastAccountSyncTimestamp'];
+    if (syncTimestampRaw !== undefined) {
+        if (typeof syncTimestampRaw === 'number' && Number.isSafeInteger(syncTimestampRaw) && syncTimestampRaw >= 0) {
+            rawCreds.lastAccountSyncTimestamp = syncTimestampRaw;
+        }
+        else {
+            report.add('creds/account-sync-timestamp', 'rejected', 'legacy "lastAccountSyncTimestamp" is not a non-negative safe integer; the mark re-seeds on the next dirty stanza');
+        }
+    }
+    const propHashRaw = raw['lastPropHash'];
+    if (propHashRaw !== undefined) {
+        if (typeof propHashRaw === 'string' && propHashRaw.trim().length > 0 && propHashRaw.length <= 256 && !/[\s\u0000-\u001f\u007f-\u009f]/.test(propHashRaw)) {
+            rawCreds.lastPropHash = propHashRaw;
+        }
+        else {
+            report.add('creds/prop-hash', 'rejected', 'legacy "lastPropHash" is not a clean bounded string; the next props reply re-seeds it');
+        }
     }
     let creds;
     try {
@@ -319,6 +435,12 @@ const convertCreds = async (dir, report) => {
     }
     if (advRaw !== undefined) {
         report.add('creds/adv-secret-key', 'moved', 'ADV secret crossed through the v3 normalization boundary');
+    }
+    if (rawCreds.lastAccountSyncTimestamp !== undefined) {
+        report.add('creds/account-sync-timestamp', 'moved', 'account-sync mark carried over; the first dirty stanza can be answered with the recorded clean');
+    }
+    if (rawCreds.lastPropHash !== undefined) {
+        report.add('creds/prop-hash', 'moved', 'props hash carried over for the next props query');
     }
     if (accountMoved) {
         report.add('creds/account-details', 'moved', 'account detail object preserved byte-exact as the opaque v3 account-details blob');
@@ -390,7 +512,12 @@ const convertCreds = async (dir, report) => {
                     identifier = normalizePeerIdentityIdentifier(identifierRaw['name'], identifierRaw['deviceId']);
                 }
                 const keyBytes = checkedKeyBytes(entry['identityKey'] ?? entry['identifierKey'], 33, 'signalIdentity');
-                if (identifier === undefined || !keyBytes) {
+                // HB-975 addendum 14: a 33-byte key without the 0x05
+                // type prefix is not a stored identity key — the
+                // destination refuses it, so reject the entry here
+                // instead of reporting it moved and letting
+                // applyMigration refuse the whole result.
+                if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05) {
                     rejected += 1;
                     continue;
                 }
@@ -452,27 +579,51 @@ const convertCreds = async (dir, report) => {
  * id to that form before querying the store, so a bare `name` key
  * would never be found.
  */
-const sessionAddressFromIdentifier = (identifier) => {
-    const decoded = identifier.replace(/_/g, '.');
-    const atIndex = decoded.indexOf('@');
-    const userPart = atIndex >= 0 ? decoded.slice(0, atIndex) : decoded;
-    const name = userPart.split(/[:.-]/)[0];
-    if (!name || name.length === 0) {
+// The device separator may be ':', '.', or the '-' the legacy
+// file-name encoding writes for ':' (session-628222-5@... is
+// peer 628222 device 5); the lazy name keeps a hyphenated name
+// without a trailing digit run whole.
+const PEER_ADDRESS_PART_PATTERN = /^([A-Za-z0-9_-]{1,64}?)(?:[:.-](\d+))?$/;
+/**
+ * Parse one legacy peer identifier user part into the provider
+ * `name.device` form (HB-975 addendum 16). The provider pattern is
+ * exact: a peer name, optionally one numeric device segment. A
+ * non-numeric trailing segment, an empty middle segment, or extra
+ * segments the old split-and-ignore parse silently dropped render
+ * an address no provider lookup uses (or a different peer's), so
+ * they do not map. A server suffix, when present, must name a user
+ * address domain.
+ */
+const peerAddressFromUserPart = (userPart) => {
+    const match = PEER_ADDRESS_PART_PATTERN.exec(userPart);
+    if (!match) {
         return undefined;
     }
-    const deviceMatch = /[:.-](\d+)$/.exec(userPart);
+    const name = match[1];
     let device = 1;
-    if (deviceMatch) {
+    if (match[2] !== undefined) {
         // The device is range-sanitised at this boundary: an
         // out-of-range device would render an address the provider
         // rejects, leaving the session under an unreachable key.
-        const parsed = deviceFromDigits(deviceMatch[1]);
+        const parsed = deviceFromDigits(match[2]);
         if (parsed === undefined) {
             return undefined;
         }
         device = parsed;
     }
     return `${name}.${device}`;
+};
+const sessionAddressFromIdentifier = (identifier) => {
+    const decoded = identifier.replace(/_/g, '.');
+    const atIndex = decoded.indexOf('@');
+    if (atIndex >= 0) {
+        const suffix = decoded.slice(atIndex + 1);
+        if (suffix !== 's.whatsapp.net' && suffix !== 'lid') {
+            return undefined;
+        }
+    }
+    const userPart = atIndex >= 0 ? decoded.slice(0, atIndex) : decoded;
+    return peerAddressFromUserPart(userPart);
 };
 const convertPreKeyFile = async (dir, name, idText, result, report, seen) => {
     // The id must be a plain decimal in the filename: a loose parse
@@ -548,8 +699,15 @@ const convertSessionFile = async (dir, name, identifier, result, report, seen) =
     }
     // Session records are opaque serialized data to the v3 store: the
     // parsed record is re-serialized verbatim as the stored string.
+    // HB-982 addendum 52: a record nested past the depth cap is
+    // rejected per file instead of aborting the conversion.
+    const serializedSession = serializeRecord(read.value);
+    if (serializedSession === undefined) {
+        report.add(`session/${address}`, 'rejected', 'session record nests deeper than the conversion depth cap', name);
+        return;
+    }
     seen.sessionAddresses.add(address);
-    result.sessions.push({ address, serialized: JSON.stringify(read.value) });
+    result.sessions.push({ address, serialized: serializedSession });
     report.add(`session/${address}`, 'moved', 'peer session record carried over verbatim as serialized store data', name);
 };
 /**
@@ -636,6 +794,12 @@ const senderKeyStateFromRecord = (value) => {
     const signingPairCandidate = isRecord(signingRaw['keyPair']) ? signingRaw['keyPair'] : signingRaw;
     const signingPublicRaw = signingPairCandidate['public'] ?? signingPairCandidate['pubKey'];
     let signingPublicKey = checkedKeyBytes(signingPublicRaw, 33, 'senderSigningKey.public');
+    if (signingPublicKey && signingPublicKey[0] !== 0x05) {
+        // HB-975 addendum 14: a 33-byte signing key without the
+        // 0x05 type prefix is refused by every destination load;
+        // the entry does not map.
+        return undefined;
+    }
     if (!signingPublicKey) {
         // HB-680 addendum 1: the predecessor also stores the signing
         // public key in its raw 32-byte form and normalises it to
@@ -659,12 +823,26 @@ const senderKeyStateFromRecord = (value) => {
         signingPublicKey,
         skippedMessageKeys: []
     };
-    const signingPrivate = checkedKeyBytes(signingPairCandidate['private'] ?? signingPairCandidate['privKey'], 32, 'senderSigningKey.private');
-    if (signingPrivate) {
+    // HB-975 addendum 16: a signing private key that is present
+    // but unusable must reject the entry — silently dropping it
+    // reported a moved state whose own-chain sends could never
+    // sign. Only an absent private key maps to a receive-only state.
+    const signingPrivateRaw = signingPairCandidate['private'] !== undefined ? signingPairCandidate['private'] : signingPairCandidate['privKey'];
+    if (signingPrivateRaw !== undefined) {
+        const signingPrivate = checkedKeyBytes(signingPrivateRaw, 32, 'senderSigningKey.private');
+        if (!signingPrivate) {
+            return undefined;
+        }
         state.signingPrivateKey = signingPrivate;
     }
     const messageKeysRaw = chosenState['senderMessageKeys'];
     if (Array.isArray(messageKeysRaw)) {
+        // HB-975 addendum 13: two skipped entries for one iteration
+        // are a replay hole the destination refuses — keep the
+        // first and drop the duplicate here, per entry, instead
+        // of reporting the state moved and letting applyMigration
+        // refuse the whole migration over one repeated iteration.
+        const seenSkippedIterations = new Set();
         for (const entry of messageKeysRaw) {
             if (!isRecord(entry)) {
                 continue;
@@ -681,7 +859,9 @@ const senderKeyStateFromRecord = (value) => {
                 Number.isInteger(entryIteration) &&
                 entryIteration >= 0 &&
                 entryIteration < iterationRaw &&
-                messageKey) {
+                messageKey &&
+                !seenSkippedIterations.has(entryIteration)) {
+                seenSkippedIterations.add(entryIteration);
                 state.skippedMessageKeys.push({ iteration: entryIteration, messageKey });
             }
         }
@@ -707,6 +887,34 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
     }
     const groupId = rest.slice(0, separator);
     const sender = rest.slice(separator + 2);
+    // HB-975 addendum 16: the group id and sender name become the
+    // provider's sender-key state key verbatim. Mirror the
+    // provider's group-id shape (non-empty, bounded, no forbidden
+    // characters, a JID-shaped id must be a group address) and the
+    // peer-address pattern for the sender, so a state never lands
+    // under a key the provider cannot construct — or that the
+    // store refuses after earlier migration writes landed.
+    if (groupId.length === 0 ||
+        groupId.length > 256 ||
+        STORE_KEY_FORBIDDEN_CHARS.test(groupId) ||
+        (groupId.includes('@') && !/^[^@]+@g\.us$/.test(groupId))) {
+        report.add(`sender-key/${rest}`, 'rejected', 'sender-key file name does not carry a usable group id', name);
+        return;
+    }
+    const senderAtIndex = sender.indexOf('@');
+    if (senderAtIndex >= 0) {
+        const senderSuffix = sender.slice(senderAtIndex + 1);
+        if (senderSuffix !== 's.whatsapp.net' && senderSuffix !== 'lid') {
+            report.add(`sender-key/${groupId}`, 'rejected', 'sender-key sender does not name a user address', name);
+            return;
+        }
+    }
+    const senderUserPart = senderAtIndex >= 0 ? sender.slice(0, senderAtIndex) : sender;
+    const senderAddress = peerAddressFromUserPart(senderUserPart.replace(/_/g, '.'));
+    if (senderAddress === undefined) {
+        report.add(`sender-key/${groupId}`, 'rejected', 'sender-key sender does not decode to a peer address with a device in the provider range (0-255)', name);
+        return;
+    }
     const read = await readJsonFile(dir, name);
     if (!read.ok) {
         report.add(`sender-key/${groupId}`, 'rejected', read.reason, name);
@@ -717,24 +925,10 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
         report.add(`sender-key/${groupId}`, 'rejected', 'sender-key record shape does not map onto the v3 sender-key state; the group key will be redistributed naturally on the next group message', name);
         return;
     }
-    const senderUser = sender.split('@')[0] ?? sender;
-    const senderName = senderUser.split(':')[0]?.split('.')[0] ?? senderUser;
-    const deviceMatch = /[:.](\d+)$/.exec(senderUser);
-    let device = 1;
-    if (deviceMatch) {
-        // Range-sanitised like every other device at this boundary: an
-        // out-of-range device would build a state key the provider
-        // (device 0-255) never constructs.
-        const parsed = deviceFromDigits(deviceMatch[1]);
-        if (parsed === undefined) {
-            report.add(`sender-key/${groupId}`, 'rejected', 'sender device is outside the provider range (0-255); the state would land under a key the provider never queries', name);
-            return;
-        }
-        device = parsed;
-    }
+    const senderName = senderAddress.slice(0, senderAddress.lastIndexOf('.'));
     // The peer form always carries the device explicitly (`name.device`,
     // defaulting to device 1), matching the key the provider queries.
-    const stateKey = meUser !== undefined && senderName === meUser ? `own:${groupId}` : `peer:${groupId}:${senderName}.${device}`;
+    const stateKey = meUser !== undefined && senderName === meUser ? `own:${groupId}` : `peer:${groupId}:${senderAddress}`;
     if (seen.senderKeyStates.has(stateKey)) {
         report.add(`sender-key/${groupId}`, 'rejected', `another sender-key file already produced the store key "${stateKey}"; the first state is kept and this file does not overwrite it`, name);
         return;
@@ -816,8 +1010,28 @@ const convertAppStateVersionFile = async (dir, name, collection, result, report)
         return;
     }
     const versionRaw = read.value['version'];
-    const version = typeof versionRaw === 'number' && Number.isInteger(versionRaw) && versionRaw >= 0 ? versionRaw : undefined;
-    result.appStateSyncVersions.push({ collection, ...(version !== undefined ? { version } : {}), serialized: JSON.stringify(read.value) });
+    // HB-974 addendum 13: the collection version is a
+    // counter in a written domain — a value past the
+    // safe-integer bound (9007199254740993) used to move
+    // float-rounded to 9007199254740992 in both the version
+    // field and the serialized record, a version the source
+    // never stated. A present-but-out-of-domain version
+    // rejects the record; an absent one keeps the old
+    // version-less carry-over.
+    const version = typeof versionRaw === 'number' && Number.isSafeInteger(versionRaw) && versionRaw >= 0 && versionRaw <= MAX_APP_STATE_VERSION
+        ? versionRaw
+        : undefined;
+    if (versionRaw !== undefined && version === undefined) {
+        report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version is outside the safe-integer version domain', name);
+        return;
+    }
+    // HB-982 addendum 52: same depth guard as the session record.
+    const serializedVersion = serializeRecord(read.value);
+    if (serializedVersion === undefined) {
+        report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version record nests deeper than the conversion depth cap', name);
+        return;
+    }
+    result.appStateSyncVersions.push({ collection, ...(version !== undefined ? { version } : {}), serialized: serializedVersion });
     report.add(`app-state-sync-version/${collection}`, 'moved', 'app-state collection version carried over as conversion data (the v3 store contract has no slot for it yet)', name);
 };
 /** True when a rendered PN/LID pair has the address shapes the identity map requires (numeric users, PN server first, LID server second). */
@@ -915,9 +1129,31 @@ export const convertLegacyAuthState = async (sourceDir) => {
     };
     let names;
     try {
-        names = (await fs.readdir(sourceDir)).sort();
+        // HB-982 addendum 45: enumerate through a capped walk —
+        // readdir materialised and sorted every entry of an
+        // arbitrarily large source directory before any budget
+        // could refuse it. Past the enumeration cap the source
+        // is refused whole (structured), never silently
+        // truncated to an arbitrary subset of its entities.
+        names = [];
+        const directory = await fs.opendir(sourceDir);
+        try {
+            for await (const entry of directory) {
+                names.push(entry.name);
+                if (names.length > MAX_DIRECTORY_ENTRIES) {
+                    throw migrationError('source-too-large', `legacy auth-state source directory holds more than ${MAX_DIRECTORY_ENTRIES} entries`, { sourceDir });
+                }
+            }
+        }
+        finally {
+            await directory.close().catch(() => { });
+        }
+        names.sort();
     }
     catch (err) {
+        if (err instanceof KernelError) {
+            throw err;
+        }
         throw migrationError('source-not-found', `legacy auth-state source directory cannot be listed: ${err instanceof Error ? err.message : String(err)}`);
     }
     const seen = createDestinationKeys();
@@ -970,27 +1206,42 @@ export const applyMigration = async (result, targets) => {
     // targets.credsStore/signalStore/identityMap (or their methods)
     // at each use let a malformed or changing-getter target throw
     // a raw TypeError after partial writes had landed.
-    const credsStoreRaw = targets && typeof targets === 'object' ? targets.credsStore : undefined;
-    const signalStoreRaw = targets && typeof targets === 'object' ? targets.signalStore : undefined;
-    const identityMapRaw = targets && typeof targets === 'object' ? targets.identityMap : undefined;
     const badTargets = () => {
         throw migrationError('bad-targets', 'applyMigration needs a conversion result plus credsStore and signalStore targets with their save methods');
     };
-    if (!result || typeof result !== 'object' || !credsStoreRaw || typeof credsStoreRaw !== 'object' || !signalStoreRaw || typeof signalStoreRaw !== 'object') {
+    // HB-1004 addendum 162: the snapshot reads are guarded — a
+    // throwing targets getter escaped as a raw host Error instead
+    // of migration/bad-targets, breaking the structured-failure
+    // promise the snapshot exists to keep.
+    const readTarget = (read) => {
+        try {
+            return read();
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            return badTargets();
+        }
+    };
+    const credsStoreRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.credsStore : undefined));
+    const signalStoreRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.signalStore : undefined));
+    const identityMapRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.identityMap : undefined));
+    if (!result || typeof result !== 'object' || Array.isArray(result) || !credsStoreRaw || typeof credsStoreRaw !== 'object' || Array.isArray(credsStoreRaw) || !signalStoreRaw || typeof signalStoreRaw !== 'object' || Array.isArray(signalStoreRaw)) {
         badTargets();
     }
     const credsStore = credsStoreRaw;
     const signalStore = signalStoreRaw;
-    const saveCreds = credsStore.save;
-    const saveIdentity = signalStore.saveIdentity;
-    const saveRegistrationId = signalStore.saveRegistrationId;
-    const savePreKey = signalStore.savePreKey;
-    const saveSignedPreKey = signalStore.saveSignedPreKey;
-    const saveSession = signalStore.saveSession;
-    const savePeerIdentity = signalStore.savePeerIdentity;
-    const saveSenderKeyState = signalStore.saveSenderKeyState;
-    const savePreKeyHighWater = signalStore.savePreKeyHighWater;
-    const linkIdentity = identityMapRaw && typeof identityMapRaw === 'object' ? identityMapRaw.link : undefined;
+    const saveCreds = readTarget(() => credsStore.save);
+    const saveIdentity = readTarget(() => signalStore.saveIdentity);
+    const saveRegistrationId = readTarget(() => signalStore.saveRegistrationId);
+    const savePreKey = readTarget(() => signalStore.savePreKey);
+    const saveSignedPreKey = readTarget(() => signalStore.saveSignedPreKey);
+    const saveSession = readTarget(() => signalStore.saveSession);
+    const savePeerIdentity = readTarget(() => signalStore.savePeerIdentity);
+    const saveSenderKeyState = readTarget(() => signalStore.saveSenderKeyState);
+    const savePreKeyHighWater = readTarget(() => signalStore.savePreKeyHighWater);
+    const linkIdentity = readTarget(() => identityMapRaw && typeof identityMapRaw === 'object' && !Array.isArray(identityMapRaw) ? identityMapRaw.link : undefined);
     if (typeof saveCreds !== 'function' ||
         typeof saveIdentity !== 'function' ||
         typeof saveRegistrationId !== 'function' ||
@@ -1013,36 +1264,68 @@ export const applyMigration = async (result, targets) => {
     // structured migration error before anything is written and a
     // caller mutating the result mid-apply cannot change what
     // lands or what the summary reports.
-    const credsRaw = result.creds;
-    const preKeysRaw = result.preKeys;
-    const signedPreKeyRaw = result.signedPreKey;
-    const sessionsRaw = result.sessions;
-    const peerIdentitiesRaw = result.peerIdentities;
-    const senderKeysRaw = result.senderKeys;
-    const lidMappingsRaw = result.lidMappings;
-    const appStateSyncKeysRaw = result.appStateSyncKeys;
-    const appStateSyncVersionsRaw = result.appStateSyncVersions;
-    const nextPreKeyIdRaw = result.nextPreKeyId;
     const badResult = (message, field) => {
         throw migrationError('bad-result', message, field === undefined ? undefined : { field });
+    };
+    // HB-1004 addendum 162: every host-object read below (result
+    // fields, collection lengths/elements, entry fields, key-pair
+    // members) goes through readResult — a throwing getter or
+    // Proxy trap escaped raw instead of migration/bad-result.
+    const readResult = (read, field) => {
+        try {
+            return read();
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            return badResult('applyMigration result could not be read (an accessor threw)', field);
+        }
+    };
+    const credsRaw = readResult(() => result.creds);
+    const preKeysRaw = readResult(() => result.preKeys);
+    const signedPreKeyRaw = readResult(() => result.signedPreKey);
+    const sessionsRaw = readResult(() => result.sessions);
+    const peerIdentitiesRaw = readResult(() => result.peerIdentities);
+    const senderKeysRaw = readResult(() => result.senderKeys);
+    const lidMappingsRaw = readResult(() => result.lidMappings);
+    const appStateSyncKeysRaw = readResult(() => result.appStateSyncKeys);
+    const appStateSyncVersionsRaw = readResult(() => result.appStateSyncVersions);
+    const nextPreKeyIdRaw = readResult(() => result.nextPreKeyId);
+    // HB-1004 addendum 162: byte fields are measured and copied
+    // intrinsically — `value.length` and `new Uint8Array(value)`
+    // throw a raw TypeError on a Proxy-wrapped view (incompatible
+    // receiver), and a shadowed length lies about the view size.
+    const migrationByteLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
+    const migrationSubarray = Uint8Array.prototype.subarray;
+    const intrinsicLength = (value) => {
+        if (!(value instanceof Uint8Array)) {
+            return undefined;
+        }
+        try {
+            return migrationByteLengthGetter === undefined ? value.byteLength : migrationByteLengthGetter.call(value);
+        }
+        catch {
+            return undefined;
+        }
     };
     const isKeyPairShape = (value) => {
         if (!isRecord(value)) {
             return false;
         }
-        const publicKey = value['publicKey'];
-        const privateKey = value['privateKey'];
-        return (publicKey instanceof Uint8Array &&
-            publicKey.length === 32 &&
-            privateKey instanceof Uint8Array &&
-            privateKey.length === 32);
+        const publicKey = readResult(() => value['publicKey']);
+        const privateKey = readResult(() => value['privateKey']);
+        return intrinsicLength(publicKey) === 32 && intrinsicLength(privateKey) === 32;
     };
+    const identityKeyRaw = isRecord(credsRaw) ? readResult(() => credsRaw['identityKey']) : undefined;
+    const noiseKeyRaw = isRecord(credsRaw) ? readResult(() => credsRaw['noiseKey']) : undefined;
+    const registrationIdRaw = isRecord(credsRaw) ? readResult(() => credsRaw['registrationId']) : undefined;
     if (!isRecord(credsRaw) ||
-        !isKeyPairShape(credsRaw['identityKey']) ||
-        !isKeyPairShape(credsRaw['noiseKey']) ||
-        typeof credsRaw['registrationId'] !== 'number' ||
-        !Number.isInteger(credsRaw['registrationId']) ||
-        credsRaw['registrationId'] < 0) {
+        !isKeyPairShape(identityKeyRaw) ||
+        !isKeyPairShape(noiseKeyRaw) ||
+        typeof registrationIdRaw !== 'number' ||
+        !Number.isInteger(registrationIdRaw) ||
+        registrationIdRaw < 0) {
         badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
     const creds = (() => {
@@ -1062,7 +1345,9 @@ export const applyMigration = async (result, targets) => {
         creds.noiseKey.publicKey.length !== 32 ||
         creds.noiseKey.privateKey.length !== 32 ||
         !Number.isInteger(creds.registrationId) ||
-        creds.registrationId < 0) {
+        creds.registrationId < 0 ||
+        !isKeyPairConsistent(creds.identityKey.publicKey, creds.identityKey.privateKey) ||
+        !isKeyPairConsistent(creds.noiseKey.publicKey, creds.noiseKey.privateKey)) {
         badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
     // HB-982 addendum 19: each collection's raw length is checked
@@ -1078,13 +1363,13 @@ export const applyMigration = async (result, targets) => {
             badResult(`applyMigration needs result.${field} to be an array`, field);
         }
         const entries = value;
-        const count = entries.length;
+        const count = readResult(() => entries.length, field);
         if (count > distinctCap * 4) {
             badResult(`applyMigration needs result.${field} to hold at most ${distinctCap} distinct entries`, field);
         }
         const snapshot = [];
         for (let index = 0; index < count; index += 1) {
-            snapshot.push(entries[index]);
+            snapshot.push(readResult(() => entries[index], field));
         }
         return snapshot;
     };
@@ -1105,13 +1390,24 @@ export const applyMigration = async (result, targets) => {
     // only moved the store's refusal to after the first writes,
     // breaking the fail-before-any-write promise of this block.
     const isIdInRange = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PRE_KEY_ID;
-    const copyBytes = (value) => value instanceof Uint8Array && value.length > 0 ? new Uint8Array(value) : undefined;
+    const copyBytes = (value) => {
+        const byteLength = intrinsicLength(value);
+        if (byteLength === undefined || byteLength === 0) {
+            return undefined;
+        }
+        try {
+            return new Uint8Array(migrationSubarray.call(value, 0, byteLength));
+        }
+        catch {
+            return undefined;
+        }
+    };
     const snapshotPair = (value) => {
         if (!isRecord(value)) {
             return undefined;
         }
-        const publicKey = copyBytes(value['publicKey']);
-        const privateKey = copyBytes(value['privateKey']);
+        const publicKey = copyBytes(readResult(() => value['publicKey']));
+        const privateKey = copyBytes(readResult(() => value['privateKey']));
         return publicKey && privateKey ? { publicKey, privateKey } : undefined;
     };
     // HB-975 add. 1: validate and snapshot every collection entry,
@@ -1119,8 +1415,8 @@ export const applyMigration = async (result, targets) => {
     // deref into a raw TypeError after creds/identity had landed.
     const preKeys = [];
     for (const entry of preKeyEntries) {
-        const keyId = isRecord(entry) ? entry['keyId'] : undefined;
-        const keyPair = isRecord(entry) ? snapshotPair(entry['keyPair']) : undefined;
+        const keyId = isRecord(entry) ? readResult(() => entry['keyId'], 'preKeys') : undefined;
+        const keyPair = isRecord(entry) ? snapshotPair(readResult(() => entry['keyPair'], 'preKeys')) : undefined;
         if (!isIdInRange(keyId) ||
             !keyPair ||
             (keyPair.publicKey.length !== 32 && keyPair.publicKey.length !== 33) ||
@@ -1128,13 +1424,21 @@ export const applyMigration = async (result, targets) => {
             keyPair.privateKey.length !== 32) {
             badResult('applyMigration needs every result.preKeys entry to carry an in-range keyId and a key pair', 'preKeys');
         }
+        // HB-975 addendum 12: the stores prove pair
+        // consistency at save (HB-625 addendum 19), so an
+        // inconsistent pair must refuse here — before any
+        // write — not mid-apply.
+        const pair = keyPair;
+        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey)) {
+            badResult('applyMigration needs every result.preKeys entry to carry a consistent key pair', 'preKeys');
+        }
         preKeys.push({ keyId: keyId, keyPair: keyPair });
     }
     let signedPreKey;
     if (signedPreKeyRaw !== undefined) {
-        const keyId = isRecord(signedPreKeyRaw) ? signedPreKeyRaw['keyId'] : undefined;
-        const keyPair = isRecord(signedPreKeyRaw) ? snapshotPair(signedPreKeyRaw['keyPair']) : undefined;
-        const signature = isRecord(signedPreKeyRaw) ? copyBytes(signedPreKeyRaw['signature']) : undefined;
+        const keyId = isRecord(signedPreKeyRaw) ? readResult(() => signedPreKeyRaw['keyId'], 'signedPreKey') : undefined;
+        const keyPair = isRecord(signedPreKeyRaw) ? snapshotPair(readResult(() => signedPreKeyRaw['keyPair'], 'signedPreKey')) : undefined;
+        const signature = isRecord(signedPreKeyRaw) ? copyBytes(readResult(() => signedPreKeyRaw['signature'], 'signedPreKey')) : undefined;
         // HB-975 add. 1: match the provider's stored-record rules
         // (private 32, signature 64, keyId inside the provider
         // range) so a poisoned record is refused here instead of
@@ -1148,6 +1452,10 @@ export const applyMigration = async (result, targets) => {
             signature.length !== 64) {
             badResult('applyMigration needs result.signedPreKey to carry a keyPair, an in-range integer keyId and a 64-byte signature when present', 'signedPreKey');
         }
+        const pair = keyPair;
+        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey)) {
+            badResult('applyMigration needs result.signedPreKey to carry a consistent key pair', 'signedPreKey');
+        }
         signedPreKey = {
             keyId: keyId,
             keyPair: keyPair,
@@ -1158,11 +1466,11 @@ export const applyMigration = async (result, targets) => {
     // adapter's full-key cap (namespace + collection prefix + part,
     // no NUL) under every allowed namespace, or the adapter refuses
     // it with auth-state/invalid-key after earlier writes landed.
-    const fitsStoreKey = (collectionPrefix, part) => part.length + collectionPrefix.length + MAX_STORE_NAMESPACE_PREFIX <= MAX_STORE_KEY_LENGTH && !part.includes('\0');
+    const fitsStoreKey = (collectionPrefix, part) => part.length + collectionPrefix.length + MAX_STORE_NAMESPACE_PREFIX <= MAX_STORE_KEY_LENGTH && !STORE_KEY_FORBIDDEN_CHARS.test(part);
     const sessions = [];
     for (const entry of sessionEntries) {
-        const address = isRecord(entry) ? entry['address'] : undefined;
-        const serialized = isRecord(entry) ? entry['serialized'] : undefined;
+        const address = isRecord(entry) ? readResult(() => entry['address'], 'sessions') : undefined;
+        const serialized = isRecord(entry) ? readResult(() => entry['serialized'], 'sessions') : undefined;
         // HB-975 addendum 5: pre-validation matches the store —
         // whitespace-only entries are refused before any write.
         // Addendum 10: the same for the adapter key/value length caps.
@@ -1174,12 +1482,22 @@ export const applyMigration = async (result, targets) => {
             serialized.length > MAX_STORE_VALUE_LENGTH) {
             badResult('applyMigration needs every result.sessions entry to carry a non-empty address and serialized string', 'sessions');
         }
+        // HB-975 addendum 12: the save-side deep-shape guard
+        // (HB-625 addendum 19) binds here too, before writes.
+        try {
+            assertSerializedSessionConsistent(JSON.parse(serialized), (reason) => {
+                throw new Error(reason);
+            });
+        }
+        catch {
+            badResult('applyMigration needs every result.sessions entry to carry a consistent serialized session', 'sessions');
+        }
         sessions.push({ address: address, serialized: serialized });
     }
     const peerIdentities = [];
     for (const entry of peerIdentityEntries) {
-        const identifier = isRecord(entry) ? entry['identifier'] : undefined;
-        const identityKey = isRecord(entry) ? copyBytes(entry['identityKey']) : undefined;
+        const identifier = isRecord(entry) ? readResult(() => entry['identifier'], 'peerIdentities') : undefined;
+        const identityKey = isRecord(entry) ? copyBytes(readResult(() => entry['identityKey'], 'peerIdentities')) : undefined;
         if (typeof identifier !== 'string' ||
             identifier.trim().length === 0 ||
             !fitsStoreKey('peer-identity:', identifier) ||
@@ -1192,19 +1510,19 @@ export const applyMigration = async (result, targets) => {
     }
     const senderKeys = [];
     for (const entry of senderKeyEntries) {
-        const stateKey = isRecord(entry) ? entry['stateKey'] : undefined;
-        const stateRaw = isRecord(entry) ? entry['state'] : undefined;
+        const stateKey = isRecord(entry) ? readResult(() => entry['stateKey'], 'senderKeys') : undefined;
+        const stateRaw = isRecord(entry) ? readResult(() => entry['state'], 'senderKeys') : undefined;
         if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !fitsStoreKey('sender-key:', stateKey) || !isRecord(stateRaw)) {
             badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys');
         }
         const state = stateRaw;
-        const stateKeyId = state['keyId'];
-        const iteration = state['iteration'];
-        const chainKey = copyBytes(state['chainKey']);
-        const signingPublicKey = copyBytes(state['signingPublicKey']);
-        const signingPrivateKeyRaw = state['signingPrivateKey'];
-        const distributionMessageRaw = state['distributionMessage'];
-        const skippedRaw = state['skippedMessageKeys'];
+        const stateKeyId = readResult(() => state['keyId'], 'senderKeys');
+        const iteration = readResult(() => state['iteration'], 'senderKeys');
+        const chainKey = copyBytes(readResult(() => state['chainKey'], 'senderKeys'));
+        const signingPublicKey = copyBytes(readResult(() => state['signingPublicKey'], 'senderKeys'));
+        const signingPrivateKeyRaw = readResult(() => state['signingPrivateKey'], 'senderKeys');
+        const distributionMessageRaw = readResult(() => state['distributionMessage'], 'senderKeys');
+        const skippedRaw = readResult(() => state['skippedMessageKeys'], 'senderKeys');
         if (typeof stateKeyId !== 'number' ||
             !Number.isSafeInteger(stateKeyId) ||
             stateKeyId < 0 ||
@@ -1221,14 +1539,31 @@ export const applyMigration = async (result, targets) => {
             !Array.isArray(skippedRaw)) {
             badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys');
         }
-        if (skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
+        if (readResult(() => skippedRaw.length, 'senderKeys') > MAX_SKIPPED_MESSAGE_KEYS) {
             badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys');
+        }
+        // HB-1004 addendum 94: the length claim is not the bound
+        // — a Proxy answering length 1 with a 500-entry iterator
+        // passed the check above, materialised whole, and only
+        // failed at the store after creds had landed. Pull at
+        // most cap+1 entries during pre-validation.
+        const skippedEntries = [];
+        const skippedIterator = readResult(() => skippedRaw[Symbol.iterator](), 'senderKeys');
+        for (;;) {
+            const step = readResult(() => skippedIterator.next(), 'senderKeys');
+            if (readResult(() => step.done, 'senderKeys')) {
+                break;
+            }
+            skippedEntries.push(readResult(() => step.value, 'senderKeys'));
+            if (skippedEntries.length > MAX_SKIPPED_MESSAGE_KEYS) {
+                badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys');
+            }
         }
         const skippedMessageKeys = [];
         const seenSkippedIterations = new Set();
-        for (const skipped of [...skippedRaw]) {
-            const skippedIteration = isRecord(skipped) ? skipped['iteration'] : undefined;
-            const messageKey = isRecord(skipped) ? copyBytes(skipped['messageKey']) : undefined;
+        for (const skipped of skippedEntries) {
+            const skippedIteration = isRecord(skipped) ? readResult(() => skipped['iteration'], 'senderKeys') : undefined;
+            const messageKey = isRecord(skipped) ? copyBytes(readResult(() => skipped['messageKey'], 'senderKeys')) : undefined;
             if (typeof skippedIteration !== 'number' ||
                 !Number.isSafeInteger(skippedIteration) ||
                 skippedIteration < 0 ||
@@ -1243,32 +1578,36 @@ export const applyMigration = async (result, targets) => {
         }
         const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw);
         const distributionMessage = distributionMessageRaw === undefined ? undefined : copyBytes(distributionMessageRaw);
-        // HB-975 addendum 10: the state is stored as one encoded
-        // value, so an unbounded distribution message crossed the
-        // adapter value cap (base64 expands it by a third) only
-        // after earlier writes; bound it so the encoding fits.
+        // HB-975 addendum 12: the store caps a distribution snapshot
+        // at 4096 bytes and refuses inconsistent states (a skipped
+        // key at or ahead of the chain iteration, a garbage or
+        // foreign distribution snapshot, a signing pair mismatch).
+        // Mirror both here so the refusal lands before the first
+        // write, not after creds and identity already landed.
         if ((signingPrivateKeyRaw !== undefined && (!signingPrivateKey || signingPrivateKey.length !== 32)) ||
             (distributionMessageRaw !== undefined &&
-                (!distributionMessage || distributionMessage.length > (MAX_STORE_VALUE_LENGTH / 4) * 3 - 1024))) {
+                (!distributionMessage || distributionMessage.length === 0 || distributionMessage.length > 4096))) {
             badResult('applyMigration needs sender-key signingPrivateKey/distributionMessage to be byte arrays when present', 'senderKeys');
         }
+        const validatedState = {
+            keyId: stateKeyId,
+            iteration: iteration,
+            chainKey: chainKey,
+            signingPublicKey: signingPublicKey,
+            skippedMessageKeys,
+            ...(signingPrivateKey ? { signingPrivateKey } : {}),
+            ...(distributionMessage ? { distributionMessage } : {})
+        };
+        assertSenderKeyStateConsistent(validatedState, (reason) => badResult(`applyMigration needs every sender-key state to be consistent: ${reason}`, 'senderKeys'));
         senderKeys.push({
             stateKey: stateKey,
-            state: {
-                keyId: stateKeyId,
-                iteration: iteration,
-                chainKey: chainKey,
-                signingPublicKey: signingPublicKey,
-                skippedMessageKeys,
-                ...(signingPrivateKey ? { signingPrivateKey } : {}),
-                ...(distributionMessage ? { distributionMessage } : {})
-            }
+            state: validatedState
         });
     }
     const lidMappings = [];
     for (const entry of lidMappingEntries) {
-        const pnJid = isRecord(entry) ? entry['pnJid'] : undefined;
-        const lidJid = isRecord(entry) ? entry['lidJid'] : undefined;
+        const pnJid = isRecord(entry) ? readResult(() => entry['pnJid'], 'lidMappings') : undefined;
+        const lidJid = isRecord(entry) ? readResult(() => entry['lidJid'], 'lidMappings') : undefined;
         // HB-975 addendum 10: mirror the identity map's link()
         // shape (PN form first, LID form second, 1-32 digit users)
         // here — link runs last, so its refusal used to land after

@@ -59,6 +59,7 @@ const isInvalidRequest = hasCode('service/invalid-request')
 const fakePort = () => ({
 	onNode: () => () => {},
 	sendNode: () => {},
+	creds: () => ({ me: { id: '628111@s.whatsapp.net' } }),
 	query: async () => {
 		throw new Error('no responder configured')
 	}

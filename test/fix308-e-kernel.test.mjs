@@ -149,12 +149,13 @@ test('HB-676 add. 9 control: a healthy clock stamps its own reading', () => {
 // ---- HB-676 addendum 10 -------------------------------------------------------------
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+const KEY32B = Buffer.alloc(32, 9).toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		noiseKey: { public: KEY32B, private: KEY32B },
 		registrationId: 42
 	})
 

@@ -35,18 +35,42 @@ import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { buildOutgoing } from '../dist/esm/services/content.js'
 import { MessagesService } from '../dist/esm/services/messages.js'
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 // ---- HB-975 add. 7: applyMigration pre-validation ---------------------------
 
-const pair32 = () => ({ publicKey: new Uint8Array(32).fill(7), privateKey: new Uint8Array(32).fill(9) })
+// HB-625 addendum 19 / HB-795 addendum 30: migration proves
+// pair consistency and identity != noise.
+const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const pair32 = () => ({ publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey })
+const noisePair32 = () => ({ publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey })
 const pair33 = (prefix = 0x05) => {
-	const publicKey = new Uint8Array(33).fill(7)
+	// Genuine pair in 33-byte form: the pre-validation proves
+	// pair consistency (HB-975 addendum 12), and a wrong
+	// prefix still trips the shape gate first.
+	const publicKey = genuineIdentity.publicKey.slice()
 	publicKey[0] = prefix
-	return { publicKey, privateKey: new Uint8Array(32).fill(9) }
+	return { publicKey, privateKey: genuineIdentity.privateKey }
 }
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 const baseResult = () => ({
-	creds: { identityKey: pair32(), noiseKey: pair32(), registrationId: 1234 },
+	creds: { identityKey: pair32(), noiseKey: noisePair32(), registrationId: 1234 },
 	preKeys: [],
 	sessions: [],
 	peerIdentities: [],
@@ -128,9 +152,16 @@ test('HB-975 add. 7: a normal result (incl. 33B 0x05 public, sender at range edg
 	const credsStore = new MemoryCredsStore()
 	const signalStore = new InMemorySignalStore()
 	const result = baseResult()
-	result.preKeys = [{ keyId: 4, keyPair: pair33() }]
-	result.signedPreKey = { keyId: 2, keyPair: pair32(), signature: new Uint8Array(64).fill(1) }
-	result.sessions = [{ address: '111.1', serialized: '{"x":1}' }]
+	// Genuine bundle material: the save boundary verifies the
+	// signed pre-key signature against the stored identity
+	// (HB-625 addendum 15), so the fixture signs for real.
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const donorIdentity = await donor.identityKeyPair()
+	const donorBundle = await donor.ownPreKeyBundle({ oneTimeCount: 1 })
+	result.creds.identityKey = { publicKey: donorIdentity.publicKey.slice(1), privateKey: donorIdentity.privateKey }
+	result.preKeys = [{ keyId: donorBundle.preKeys[0].keyId, keyPair: donorBundle.preKeys[0].keyPair }]
+	result.signedPreKey = { keyId: donorBundle.signedPreKey.keyId, keyPair: donorBundle.signedPreKey.keyPair, signature: donorBundle.signedPreKey.signature }
+	result.sessions = [{ address: '111.1', serialized: SESSION_TEXT }]
 	result.senderKeys = [{
 		stateKey: 'g:111.1',
 		state: senderState({
@@ -270,7 +301,7 @@ for (const bad of [42, ' ', '', '628111 @s.whatsapp.net', null]) {
 		try {
 			assert.equal(h.inject(encNode('M1')), undefined, 'handler must not throw')
 			await settle()
-			assert.deepEqual(h.decryptCalls, ['628111:msg'], 'decrypt under the real sender peer, never a ghost')
+			assert.deepEqual(h.decryptCalls, ['628111.0:msg'], 'decrypt under the real sender peer, never a ghost')
 			assert.ok(h.events.some((event) => event.startsWith('messages.upsert')), `upsert expected, got ${h.events}`)
 			assert.ok(h.sent.some((node) => node.tag === 'receipt'), 'delivery receipt expected (fromSelf must not collapse)')
 		} finally {
@@ -300,10 +331,13 @@ test('HB-1027: pnFor=\' \' with decrypt failing 3x still receipts, escalates and
 			assert.equal(h.inject(encNode(id)), undefined)
 			await settle()
 		}
-		assert.deepEqual(h.decryptCalls, ['628111:msg', '628111:msg', '628111:msg'])
+		// HB-1045: each decrypt tries the per-device slot, then
+		// the legacy bare-name candidate — both are the real
+		// peer, never the ghost.
+		assert.deepEqual(h.decryptCalls, ['628111.0:msg', '628111:msg', '628111.0:msg', '628111:msg', '628111.0:msg', '628111:msg'])
 		assert.equal(h.events.filter((event) => event.startsWith('messages.decrypt-failure:')).length, 3)
 		assert.ok(h.events.some((event) => event.startsWith('messages.decrypt-failure-escalation')), `escalation expected, got ${h.events}`)
-		assert.ok(h.resets.includes('628111'), `session reset for the real peer expected, got ${h.resets}`)
+		assert.ok(h.resets.includes('628111.0'), `session reset for the real peer expected, got ${h.resets}`)
 		assert.ok(h.sent.some((node) => node.tag === 'receipt' && node.attrs?.type === 'retry'), 'retry receipt must leave (no echo treatment for a real peer)')
 	} finally {
 		h.svc.dispose()
@@ -317,7 +351,7 @@ test('HB-1027: lidFor=42 does not pollute dedup — redelivery is recognised, de
 		await settle()
 		assert.equal(h.inject(encNode('D1')), undefined)
 		await settle()
-		assert.deepEqual(h.decryptCalls, ['628111:msg'])
+		assert.deepEqual(h.decryptCalls, ['628111.0:msg'])
 		assert.equal(h.events.filter((event) => event.startsWith('messages.upsert')).length, 1)
 	} finally {
 		h.svc.dispose()
@@ -330,7 +364,7 @@ test('HB-790 add. 5: valid me still distributes group sender key to the peer onl
 	const h = makeService({ meId: SELF })
 	try {
 		const stored = await h.svc.send(GROUP, { text: 'halo' }, { groupMembers: [SELF, PEER] })
-		assert.deepEqual(h.encryptPeer, ['628222'])
+		assert.deepEqual(h.encryptPeer, ['628222.0'])
 		assert.equal(stored.from, SELF)
 	} finally {
 		h.svc.dispose()
@@ -359,7 +393,7 @@ for (const bad of [42, ' ', null]) {
 		try {
 			const stored = await h.svc.send(PEER, { text: 'halo' })
 			assert.equal(stored.from, '')
-			assert.deepEqual(h.encryptPeer, ['628222'])
+			assert.deepEqual(h.encryptPeer, ['628222.0'])
 		} finally {
 			h.svc.dispose()
 		}

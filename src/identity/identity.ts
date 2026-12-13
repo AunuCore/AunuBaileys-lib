@@ -7,7 +7,7 @@
 // phone-number form. The rule is data in this module, not folklore.
 
 import { parseJid } from '../kernel/codec/jid.js'
-import { ConfigError, KernelError } from '../kernel/errors.js'
+import { ConfigError, KernelError, safeStringify } from '../kernel/errors.js'
 import { BoundedMap } from '../store/bounded-map.js'
 
 export type AddressKind = 'user-pn' | 'user-lid' | 'group' | 'broadcast' | 'newsletter' | 'other'
@@ -102,25 +102,41 @@ export const resolveOutboundAddress = (input: OutboundAddressInput): OutboundAdd
 	// address must all describe the same values — re-reading a
 	// changing getter retargeted the send to a different peer or
 	// let a PN-only kind slip through to the LID form unheld.
-	const address: unknown = input && typeof input === 'object' ? input.address : undefined
-	const contentKind: unknown = input && typeof input === 'object' ? input.contentKind : undefined
-	const alternateAddress: unknown = input && typeof input === 'object' ? input.alternateAddress : undefined
-	const allowLidWhenPnUnknown: unknown =
-		input && typeof input === 'object' ? input.allowLidWhenPnUnknown : undefined
+	// HB-1004 addendum 160: the snapshot reads are guarded — a
+	// throwing getter escaped as a raw host Error past the
+	// structured verdict this function's contract promises.
+	let address: unknown
+	let contentKind: unknown
+	let alternateAddress: unknown
+	let allowLidWhenPnUnknown: unknown
+	try {
+		address = input && typeof input === 'object' ? input.address : undefined
+		contentKind = input && typeof input === 'object' ? input.contentKind : undefined
+		alternateAddress = input && typeof input === 'object' ? input.alternateAddress : undefined
+		allowLidWhenPnUnknown = input && typeof input === 'object' ? input.allowLidWhenPnUnknown : undefined
+	} catch {
+		throw new KernelError(
+			'identity/invalid-outbound-input',
+			'outbound address input could not be read (an accessor threw)'
+		)
+	}
 	// HB-1018 addendum 8: whitespace is not an address, a kind, or an
 	// alternate — a whitespace-only address resolved to itself, an
 	// empty contentKind passed, and a padded ' interactive' bypassed
 	// the PN-only set check below. Any whitespace anywhere in these
 	// fields is refused, so the set check only ever sees exact kinds.
+	// HB-1018 addendum 43: C1/bidi/zero-width characters are
+	// not \s either — 'interactive\u200b' slipped the PN-only
+	// set check and a ghost alternate was rewritten to verbatim.
 	if (
 		typeof address !== 'string' ||
 		address.trim().length === 0 ||
-		/\s/.test(address) ||
+		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(address) ||
 		typeof contentKind !== 'string' ||
 		contentKind.trim().length === 0 ||
-		/\s/.test(contentKind) ||
+		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(contentKind) ||
 		(alternateAddress !== undefined &&
-			(typeof alternateAddress !== 'string' || alternateAddress.trim().length === 0 || /\s/.test(alternateAddress)))
+			(typeof alternateAddress !== 'string' || alternateAddress.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(alternateAddress)))
 	) {
 		throw new KernelError(
 			'identity/invalid-outbound-input',
@@ -158,35 +174,55 @@ export const resolveOutboundAddress = (input: OutboundAddressInput): OutboundAdd
  * an embedded device string that does not parse) is not a user id
  * this map may key on.
  */
-const USER_PART_PATTERN = /^[0-9]{1,32}$/
+// HB-1027 addendum 2: the canonical spelling carries no
+// leading zero — '00123' keyed a ghost mapping the canonical
+// '123' lookup could never find, and the ghost form rode
+// participant_alt claims into lid-mapping emissions.
+const USER_PART_PATTERN = /^(?:0|[1-9][0-9]{0,31})$/
+
 
 export class IdentityMap {
-	private readonly byPn: BoundedMap<string, string>
-	private readonly byLid: BoundedMap<string, string>
 	/**
-	 * Pairs established by a verified link (host/migration/direct
-	 * `link()`), keyed as `${pn}\n${lid}`. An unverified
-	 * participant_alt claim must never displace one of these
-	 * (HB-649 / SCAN-I1). Bounded like the maps it guards; if an entry
-	 * is evicted the pair merely degrades to unverified, never to a
-	 * wrong mapping.
+	 * HB-1039: ONE bounded primary map (PN -> pair) is the source of
+	 * truth; the LID -> PN index is a plain derived Map validated
+	 * against the primary on every read. The previous shape kept two
+	 * independently-evicting BoundedMaps plus a verified-pairs set
+	 * nothing consulted: a refused claim refreshed only the PN side,
+	 * so eviction dropped the LID side of a verified pair while the
+	 * PN side survived, and an unverified claim naming the orphaned
+	 * LID then displaced the verified mapping. With a single primary
+	 * there is no one-sided eviction to exploit — a pair is present
+	 * whole or absent whole, and the index can never assert a pair
+	 * the primary no longer holds.
 	 */
-	private readonly verifiedPairs: BoundedMap<string, true>
+	private readonly pairs: BoundedMap<string, { lid: string; verified: boolean }>
+	private readonly byLid = new Map<string, string>()
+	private readonly maxEntries: number
 
 	constructor(maxEntries = 100_000) {
 		// Sanitised here so a bad bound surfaces as a structured config
 		// error instead of the store layer's raw throw. The default is the
 		// identity-cache budget in spec/resource-budget.md Bagian 4.
+		// HB-1004 addendum 160: render the refused bound through
+		// safeStringify — String(maxEntries) let a throwing
+		// toString/Symbol.toPrimitive escape raw instead of the
+		// structured config verdict.
 		if (!Number.isInteger(maxEntries) || maxEntries < 1) {
 			throw new ConfigError(
 				'invalid-max-entries',
-				`IdentityMap maxEntries must be a positive integer, got ${String(maxEntries)}`
+				`IdentityMap maxEntries must be a positive integer, got ${safeStringify(maxEntries)}`
 			)
 		}
 
-		this.byPn = new BoundedMap({ maxEntries })
-		this.byLid = new BoundedMap({ maxEntries })
-		this.verifiedPairs = new BoundedMap({ maxEntries })
+		this.maxEntries = maxEntries
+		this.pairs = new BoundedMap({
+			maxEntries,
+			onEvict: (pn, pair) => {
+				if (this.byLid.get(pair.lid) === pn) {
+					this.byLid.delete(pair.lid)
+				}
+			}
+		})
 	}
 
 	private stripDevice(jid: string): string {
@@ -198,8 +234,37 @@ export class IdentityMap {
 		return `${parsed.user}@${parsed.server}`
 	}
 
-	private pairKey(pn: string, lid: string): string {
-		return `${pn}\n${lid}`
+	/**
+	 * The PN currently mapped to `lid`, or undefined. The index entry
+	 * is trusted only while the primary still holds the same pair —
+	 * a stale index entry (its pair evicted without a delivered
+	 * notice) is dropped instead of asserting a dead mapping.
+	 */
+	private pnMappedTo(lid: string): string | undefined {
+		const pn = this.byLid.get(lid)
+		if (pn === undefined) {
+			return undefined
+		}
+
+		if (this.pairs.get(pn)?.lid !== lid) {
+			this.byLid.delete(lid)
+			return undefined
+		}
+
+		return pn
+	}
+
+	/** Drop index entries whose pair the primary no longer holds, keeping the index bounded by the primary (invariant A). */
+	private pruneIndex(): void {
+		if (this.byLid.size <= this.maxEntries) {
+			return
+		}
+
+		for (const [lid, pn] of this.byLid) {
+			if (this.pairs.get(pn)?.lid !== lid) {
+				this.byLid.delete(lid)
+			}
+		}
 	}
 
 	/**
@@ -248,13 +313,17 @@ export class IdentityMap {
 
 		const pn = this.stripDevice(pnJid)
 		const lid = this.stripDevice(lidJid)
-		const existingLid = this.byPn.get(pn)
-		const existingPn = this.byLid.get(lid)
+		const existingPair = this.pairs.get(pn)
+		const existingPn = this.pnMappedTo(lid)
 		if (!verified) {
 			// An unverified claim that conflicts with ANY established
 			// mapping for either side is refused wholesale; a claim
 			// that merely repeats the current pair is a no-op.
-			if (existingLid !== undefined && existingLid !== lid) {
+			// HB-1039: both sides are judged against the single
+			// primary, so a pair that survived eviction on either
+			// side still blocks the claim — there is no orphaned
+			// half-mapping for the claim to slip through.
+			if (existingPair !== undefined && existingPair.lid !== lid) {
 				return false
 			}
 
@@ -262,77 +331,59 @@ export class IdentityMap {
 				return false
 			}
 
-			if (existingLid === lid && existingPn === pn) {
+			if (existingPair?.lid === lid) {
+				// The claim repeats the pair in effect: a no-op that
+				// must not downgrade a verified pair to unverified.
+				this.byLid.set(lid, pn)
 				return true
 			}
 		}
 
-		// Re-linking either side must not leave a stale reverse entry
+		// Re-linking either side must not leave a stale index entry
 		// pointing at the peer this side no longer maps to.
-		const previousLid = this.byPn.get(pn)
-		if (previousLid !== undefined && previousLid !== lid) {
-			this.byLid.delete(previousLid)
-			this.verifiedPairs.delete(this.pairKey(pn, previousLid))
+		if (existingPair !== undefined && existingPair.lid !== lid && this.byLid.get(existingPair.lid) === pn) {
+			this.byLid.delete(existingPair.lid)
 		}
 
-		const previousPn = this.byLid.get(lid)
-		if (previousPn !== undefined && previousPn !== pn) {
-			this.byPn.delete(previousPn)
-			this.verifiedPairs.delete(this.pairKey(previousPn, lid))
+		if (existingPn !== undefined && existingPn !== pn) {
+			this.pairs.delete(existingPn)
 		}
 
-		this.byPn.set(pn, lid)
+		this.pairs.set(pn, { lid, verified })
 		this.byLid.set(lid, pn)
-		if (verified) {
-			this.verifiedPairs.set(this.pairKey(pn, lid), true)
-		} else {
-			this.verifiedPairs.delete(this.pairKey(pn, lid))
-		}
-
+		this.pruneIndex()
 		return true
 	}
 
 	lidFor(pnJid: string): string | undefined {
 		const pn = this.stripDevice(pnJid)
-		const lid = this.byPn.get(pn)
-		if (lid === undefined) {
+		const pair = this.pairs.get(pn)
+		if (pair === undefined) {
 			return undefined
 		}
 
-		// The two directions evict independently; a forward entry whose
-		// reverse entry is gone (or re-pointed) is not a usable mapping.
-		if (this.byLid.get(lid) !== pn) {
-			this.byPn.delete(pn)
-			this.verifiedPairs.delete(this.pairKey(pn, lid))
+		// The primary is the source of truth, but a pair whose index
+		// entry was re-pointed at another PN is not usable either —
+		// the two directions must agree before either answers.
+		if (this.byLid.get(pair.lid) !== pn) {
+			this.pairs.delete(pn)
 			return undefined
 		}
 
-		return lid
+		return pair.lid
 	}
 
 	pnFor(lidJid: string): string | undefined {
 		const lid = this.stripDevice(lidJid)
-		const pn = this.byLid.get(lid)
-		if (pn === undefined) {
-			return undefined
-		}
-
-		if (this.byPn.get(pn) !== lid) {
-			this.byLid.delete(lid)
-			this.verifiedPairs.delete(this.pairKey(pn, lid))
-			return undefined
-		}
-
-		return pn
+		return this.pnMappedTo(lid)
 	}
 
 	get size(): number {
-		return this.byPn.size
+		return this.pairs.size
 	}
 
 	clear(): void {
-		this.byPn.clear()
+		this.pairs.clear()
 		this.byLid.clear()
-		this.verifiedPairs.clear()
 	}
 }

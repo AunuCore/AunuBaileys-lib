@@ -1,6 +1,6 @@
 import type { SessionPort } from '../client/client.js';
 import type { BinaryNode } from '../kernel/codec/index.js';
-import type { ContentInput } from './message-proto.js';
+import { type ContentInput } from './message-proto.js';
 export interface StatusViewInput {
     /** Id of the status post being viewed. */
     id: string;
@@ -45,8 +45,8 @@ export interface StatusReactionPlan {
  */
 export declare const buildStatusReactionPlan: (input: StatusReactionInput) => StatusReactionPlan;
 export interface UserStatusInteractor {
-    /** Build the recorded view receipt and hand it to the port. Returns the node that was sent. */
-    viewStatus(input: StatusViewInput): BinaryNode;
+    /** Build the recorded view receipt and hand it to the port. Resolves the node once the handoff is known good. */
+    viewStatus(input: StatusViewInput): Promise<BinaryNode>;
     /** Build the recorded reaction addressing plan for the host's broadcast-capable send path. */
     reactToStatus(input: StatusReactionInput): StatusReactionPlan;
 }

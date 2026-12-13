@@ -294,7 +294,9 @@ test('fix: building a patch node twice without sending consumes no version (HB-5
 	const second = patcher.buildPatchNode(spec)
 	assert.equal(patchFromQuery(first).collection.attrs.version, '0')
 	assert.equal(patchFromQuery(second).collection.attrs.version, '0')
-	assert.equal(patcher.collectionState('regular_low').version, 0)
+	// HB-593 addendum 4: a preview consumes no collection
+	// slot at all — no state is stored for it.
+	assert.equal(patcher.collectionState('regular_low'), undefined)
 })
 
 test('fix: sequential successful patches advance the base version 0 then 1 (HB-519)', async () => {
@@ -514,7 +516,7 @@ test('media: upload then download round-trips through a fake fetch; a corrupted 
 			// JSON.parses it, so the fake must carry the JSON bytes
 			// through arrayBuffer like a real Response.
 			const body = new TextEncoder().encode(
-				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' })
+				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc' })
 			)
 			return {
 				ok: true,

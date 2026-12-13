@@ -26,6 +26,40 @@ export interface KeyPairBytes {
 	privateKey: Buffer
 }
 
+// HB-1004 addendum 150: byte lengths at this boundary are
+// measured through the intrinsic TypedArray getter, never the
+// shadowable `length` property — a 5-byte view carrying an own
+// `length: 32` passed the guards below and key agreement ran
+// over bytes outside the view, and a Proxy-wrapped view threw
+// a raw TypeError out of the guard itself. An unmeasurable
+// view measures -1 and every exact-length guard refuses it.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+const intrinsicLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		return -1
+	}
+}
+
+// HB-1004 addendum 156: slicing a host view goes through
+// the intrinsic TypedArray method captured here — an
+// own-property `subarray` shadow on a genuine ciphertext
+// view threw a raw TypeError before the try that turns
+// every other decrypt failure into gcm-auth-failed.
+const typedArraySubarray = Uint8Array.prototype.subarray as (
+	this: Uint8Array,
+	begin?: number,
+	end?: number
+) => Uint8Array
+
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
+	typedArraySubarray.call(bytes, begin, end)
+
 const jwkFromRaw = (crv: 'X25519' | 'Ed25519', pub: Buffer, priv?: Buffer) => {
 	const jwk: Record<string, string> = {
 		kty: 'OKP',
@@ -72,8 +106,9 @@ const publicKeyObject = (crv: 'X25519' | 'Ed25519', pub: Buffer): KeyObject => {
 
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 export const x25519SharedSecret = (own: KeyPairBytes, peerPublic: Uint8Array): Buffer => {
-	if (peerPublic.length !== 32) {
-		throw new SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerPublic.length}`)
+	const peerLength = intrinsicLength(peerPublic)
+	if (peerLength !== 32) {
+		throw new SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerLength}`)
 	}
 
 	try {
@@ -97,7 +132,7 @@ export const ed25519Sign = (pair: KeyPairBytes, data: Uint8Array): Buffer => {
 }
 
 export const ed25519Verify = (pub: Uint8Array, data: Uint8Array, signature: Uint8Array): boolean => {
-	if (pub.length !== 32 || signature.length !== 64) {
+	if (intrinsicLength(pub) !== 32 || intrinsicLength(signature) !== 64) {
 		return false
 	}
 
@@ -111,12 +146,14 @@ export const ed25519Verify = (pub: Uint8Array, data: Uint8Array, signature: Uint
 const GCM_TAG_LENGTH = 16
 
 const requireCipherParams = (key: Uint8Array, iv: Uint8Array): void => {
-	if (key.length !== 32) {
-		throw new SessionError('bad-cipher-key', `AES-256-GCM key must be 32 bytes, got ${key.length}`)
+	const keyLength = intrinsicLength(key)
+	if (keyLength !== 32) {
+		throw new SessionError('bad-cipher-key', `AES-256-GCM key must be 32 bytes, got ${keyLength}`)
 	}
 
-	if (iv.length !== 12) {
-		throw new SessionError('bad-cipher-iv', `AES-GCM IV must be 12 bytes, got ${iv.length}`)
+	const ivLength = intrinsicLength(iv)
+	if (ivLength !== 12) {
+		throw new SessionError('bad-cipher-iv', `AES-GCM IV must be 12 bytes, got ${ivLength}`)
 	}
 }
 
@@ -143,12 +180,13 @@ export const aesGcmEncrypt = (key: Uint8Array, iv: Uint8Array, plaintext: Uint8A
 /** AES-256-GCM decrypt of ciphertext with appended tag. Throws SessionError on authentication failure. */
 export const aesGcmDecrypt = (key: Uint8Array, iv: Uint8Array, ciphertext: Uint8Array, aad?: Uint8Array): Buffer => {
 	requireCipherParams(key, iv)
-	if (ciphertext.length < GCM_TAG_LENGTH) {
+	const ciphertextLength = intrinsicLength(ciphertext)
+	if (ciphertextLength < GCM_TAG_LENGTH) {
 		throw new SessionError('gcm-too-short', 'AES-GCM ciphertext is shorter than its authentication tag')
 	}
 
-	const body = ciphertext.subarray(0, ciphertext.length - GCM_TAG_LENGTH)
-	const tag = ciphertext.subarray(ciphertext.length - GCM_TAG_LENGTH)
+	const body = intrinsicSubarray(ciphertext, 0, ciphertextLength - GCM_TAG_LENGTH)
+	const tag = intrinsicSubarray(ciphertext, ciphertextLength - GCM_TAG_LENGTH)
 	try {
 		const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_LENGTH })
 		decipher.setAuthTag(Buffer.from(tag))
@@ -163,7 +201,15 @@ export const aesGcmDecrypt = (key: Uint8Array, iv: Uint8Array, ciphertext: Uint8
 }
 
 export const sha256 = (data: Uint8Array): Buffer => {
-	return createHash('sha256').update(data).digest()
+	// HB-1004 addendum 150: a Proxy-wrapped view reached
+	// node:crypto unguarded and surfaced its raw
+	// ERR_INVALID_ARG_TYPE — unusable input is a session
+	// failure here, like every other primitive in this file.
+	try {
+		return createHash('sha256').update(data).digest()
+	} catch {
+		throw new SessionError('sha256-failed', 'SHA-256 hashing failed — the input is not a usable byte view')
+	}
 }
 
 /** HKDF-SHA256 with the given salt and info; returns `length` bytes. */
@@ -347,7 +393,7 @@ const sha512 = (data: Uint8Array): Buffer => createHash('sha512').update(data).d
  * top bit carries the Edwards sign bit.
  */
 export const xeddsaVerify = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean => {
-	if (publicKey.length !== 32 || signature.length !== 64) {
+	if (intrinsicLength(publicKey) !== 32 || intrinsicLength(signature) !== 64) {
 		return false
 	}
 

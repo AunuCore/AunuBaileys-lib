@@ -22,6 +22,7 @@ import {
 	generateX25519KeyPair,
 } from '../dist/esm/kernel/session/index.js'
 import { decodeNode, encodeNode } from '../dist/esm/kernel/codec/index.js'
+import { SignalError } from '../dist/esm/kernel/errors.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const FAR_FUTURE = 4_102_444_800
@@ -256,16 +257,20 @@ const validSeed = async () => {
 	return { identity, registrationId }
 }
 
-test('HB-702 add.4: seedIdentity with a null store rejects with SignalError signal/store-failed', async () => {
-	const seed = await validSeed()
-	const provider = new EngineSignalProvider(null)
-	await assert.rejects(() => provider.seedIdentity(seed), isSignalStoreFailed)
+test('HB-702 add.4: a null store refuses at construction with SignalError signal/invalid-argument', async () => {
+	// HB-975 addendum 53: required store slots are validated
+	// at construction, so a non-store never reaches seedIdentity.
+	assert.throws(
+		() => new EngineSignalProvider(null),
+		(err) => err instanceof SignalError && err.code === 'signal/invalid-argument'
+	)
 })
 
-test('HB-702 add.4: seedIdentity with a non-object store rejects with SignalError signal/store-failed', async () => {
-	const seed = await validSeed()
-	const provider = new EngineSignalProvider('not-a-store')
-	await assert.rejects(() => provider.seedIdentity(seed), isSignalStoreFailed)
+test('HB-702 add.4: a non-object store refuses at construction with SignalError signal/invalid-argument', async () => {
+	assert.throws(
+		() => new EngineSignalProvider('not-a-store'),
+		(err) => err instanceof SignalError && err.code === 'signal/invalid-argument'
+	)
 })
 
 test('HB-702 add.4: seedIdentity with a throwing store rejects with SignalError signal/store-failed', async () => {

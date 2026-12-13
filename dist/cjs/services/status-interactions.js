@@ -35,11 +35,27 @@ exports.makeUserStatusInteractor = exports.buildStatusReactionPlan = exports.bui
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
+const thenable_js_1 = require("../kernel/thenable.js");
+const message_proto_js_1 = require("./message-proto.js");
 const status_store_js_1 = require("./status-store.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`status-interactions/${code}`, message, context);
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 143: read one host-supplied field, converting a
+// throwing getter into the structured invalid-input refusal.
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        return fail('invalid-input', 'status interaction input could not be read (an accessor threw)');
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('invalid-input', `${what} must be an object`, { what });
@@ -63,14 +79,26 @@ const isSameUser = (a, b) => {
     const parsedB = (0, jid_js_1.parseJid)(b);
     return parsedA !== undefined && parsedB !== undefined && parsedA.user === parsedB.user && parsedA.server === parsedB.server;
 };
+/** HB-982 addendum 47: longest status-interaction identifier/reaction accepted — 100.000-char values rode into the plan whole. */
+const MAX_STATUS_INTERACTION_STRING_LENGTH = 1024;
 const reqString = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0) {
-        fail('invalid-input', `${what} must be a non-empty string`, { what });
+    // HB-1018 addendum 41: blank or control-bearing ids and
+    // reactions name no status interaction.
+    if (typeof value !== 'string' || value.length > MAX_STATUS_INTERACTION_STRING_LENGTH || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+        fail('invalid-input', `${what} must be a non-empty string within the length cap`, { what });
     }
     return value;
 };
 /** The addressing domain of a user address: 'lid' or 'pn'; anything else is not a user address. */
 const domainOf = (address, what) => {
+    // HB-858 addendum 8: the domain classification alone
+    // called 'abc@s.whatsapp.net' a phone-number user, so a
+    // ghost author rode into the view receipt's participant
+    // and the reaction audience. The digit binding every
+    // sibling send surface applies joins the domain check.
+    if (!(0, message_proto_js_1.isDigitUserAddress)(address)) {
+        return fail('invalid-address', `${what} must be a user address (phone-number or LID form) with a digit user part, got "${address}"`, { address });
+    }
     const kind = (0, identity_js_1.classifyAddress)(address);
     if (kind === 'user-lid') {
         return 'lid';
@@ -80,6 +108,16 @@ const domainOf = (address, what) => {
     }
     return fail('invalid-address', `${what} must be a user address (phone-number or LID form), got "${address}"`, { address });
 };
+/** HB-676 addendum 95: render a foreign handoff failure defensively, capped like the sibling surfaces render theirs. */
+const safeErrorMessage = (error) => {
+    try {
+        const text = error instanceof Error ? error.message : String(error);
+        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+    }
+    catch {
+        return 'unknown error';
+    }
+};
 /**
  * Build the recorded status view receipt: a `read` receipt in the
  * `status` class addressed to the broadcast status chat, carrying
@@ -88,10 +126,10 @@ const domainOf = (address, what) => {
  */
 const buildStatusViewReceiptNode = (input) => {
     const record = reqRecord(input, 'status view input');
-    const id = reqString(record['id'], 'status view id');
-    const author = reqString(record['author'], 'status view author');
+    const id = reqString(hostRead(() => record['id']), 'status view id');
+    const author = reqString(hostRead(() => record['author']), 'status view author');
     domainOf(author, 'status view author');
-    const own = record['own'];
+    const own = hostRead(() => record['own']);
     if (own !== undefined) {
         reqString(own, 'status view own');
         if (isSameUser(own, author)) {
@@ -99,7 +137,7 @@ const buildStatusViewReceiptNode = (input) => {
         }
     }
     let timestampSeconds = Math.floor(Date.now() / 1000);
-    const rawTimestamp = record['timestampSeconds'];
+    const rawTimestamp = hostRead(() => record['timestampSeconds']);
     if (rawTimestamp !== undefined) {
         if (typeof rawTimestamp !== 'number' || !Number.isSafeInteger(rawTimestamp) || rawTimestamp < 0) {
             fail('invalid-input', 'status view timestampSeconds must be a non-negative integer number of seconds');
@@ -128,9 +166,9 @@ exports.buildStatusViewReceiptNode = buildStatusViewReceiptNode;
  */
 const buildStatusReactionPlan = (input) => {
     const record = reqRecord(input, 'status reaction input');
-    const id = reqString(record['id'], 'status reaction id');
-    const author = reqString(record['author'], 'status reaction author');
-    const own = reqString(record['own'], 'status reaction own');
+    const id = reqString(hostRead(() => record['id']), 'status reaction id');
+    const author = reqString(hostRead(() => record['author']), 'status reaction author');
+    const own = reqString(hostRead(() => record['own']), 'status reaction own');
     if (isSameUser(own, author)) {
         fail('own-status', 'a reaction on one\'s own status is skipped: the owner is never shown as a liker of their own post');
     }
@@ -142,9 +180,13 @@ const buildStatusReactionPlan = (input) => {
             own
         });
     }
-    const reaction = record['reaction'];
-    if (reaction !== undefined && typeof reaction !== 'string') {
-        fail('invalid-input', 'status reaction reaction must be a string when present');
+    const reaction = hostRead(() => record['reaction']);
+    // HB-1018 addendum 74: a lone surrogate is not a reaction
+    // text — it rode into the plan verbatim.
+    // HB-982 addendum 47: the reaction text is length-capped
+    // like the identifiers above.
+    if (reaction !== undefined && (typeof reaction !== 'string' || reaction.length > MAX_STATUS_INTERACTION_STRING_LENGTH || (0, safe_render_js_1.hasLoneSurrogate)(reaction))) {
+        fail('invalid-input', 'status reaction reaction must be a string within the length cap when present');
     }
     return {
         content: {
@@ -166,13 +208,42 @@ exports.buildStatusReactionPlan = buildStatusReactionPlan;
  * header for why the send is the host's).
  */
 const makeUserStatusInteractor = (port) => {
-    if (!port || typeof port !== 'object' || typeof port.sendNode !== 'function') {
+    // HB-676 addendum 95: sendNode is read exactly once and
+    // pinned — the construction check used to validate one
+    // read while every view re-read the property, so a
+    // flipping getter split the verdict from the handoff.
+    let sendNode;
+    try {
+        sendNode = port && typeof port === 'object' && !Array.isArray(port) ? port.sendNode : undefined;
+    }
+    catch {
+        sendNode = undefined;
+    }
+    if (typeof sendNode !== 'function') {
         fail('invalid-port', 'makeUserStatusInteractor requires a session port with sendNode');
     }
+    const pinnedSendNode = sendNode;
     return {
-        viewStatus(input) {
+        async viewStatus(input) {
             const node = (0, exports.buildStatusViewReceiptNode)(input);
-            port.sendNode(node);
+            // HB-676 addendum 95: sendNode is typed void, so an
+            // async host implementation is type-legal —
+            // discarding its result orphaned the rejection
+            // while the view reported success, and a
+            // synchronous throw escaped raw. The handoff is
+            // adopted and awaited, and a non-structured
+            // failure takes this surface's send-failed verdict.
+            try {
+                await (0, thenable_js_1.adoptThenable)(pinnedSendNode.call(port, node));
+            }
+            catch (error) {
+                if (error instanceof errors_js_1.KernelError) {
+                    throw error;
+                }
+                return fail('send-failed', 'the status view handoff to the session port failed', {
+                    reason: safeErrorMessage(error)
+                });
+            }
             return node;
         },
         reactToStatus(input) {

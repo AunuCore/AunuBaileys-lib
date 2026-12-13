@@ -256,7 +256,7 @@ test('HB-530 addendum control: a prompt body still round-trips after the timeout
 			// JSON.parses it, so the fake must carry the JSON bytes
 			// through arrayBuffer like a real Response.
 			const body = new TextEncoder().encode(
-				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://media.example.test/mms/image/abc' })
+				JSON.stringify({ direct_path: '/mms/image/abc', url: 'https://mmg.whatsapp.net/mms/image/abc' })
 			)
 			return {
 				ok: true,
@@ -314,15 +314,19 @@ test('massive-services: downloadMedia with an unknown media type rejects before 
 test('massive-services: the poll voter list evicts the oldest voter at the 10_000 cap', async () => {
 	const stubMessages = { onContent: undefined, send: async () => ({ id: 'POLL-1' }) }
 	const manager = new PollManager(stubMessages)
-	const poll = await manager.createPoll('628222@s.whatsapp.net', 'q?', ['a', 'b'])
+	const created = await manager.createPoll('628222@s.whatsapp.net', 'q?', ['a', 'b'])
 	for (let i = 0; i < 10050; i++) {
-		manager.ingestDecodedVote({ pollId: poll.id, voter: `v${i}@s.whatsapp.net`, selectedHashes: [poll.optionHashes[0]] })
+		manager.ingestDecodedVote({ pollId: created.id, voter: `628${i}@s.whatsapp.net`, selectedHashes: [created.optionHashes[0]] })
 	}
 
+	// HB-1004 addendum 172 (G46): createPoll returns a copy,
+	// like getPoll always did — the live voter state is read
+	// back through getPoll, not through the creation snapshot.
+	const poll = manager.getPoll(created.id)
 	assert.equal(poll.voters.length, 10000, 'the voter list must not grow past MAX_VOTERS_PER_POLL')
 	assert.equal(poll.votes.size, 10000)
-	assert.equal(poll.votes.get('v0@s.whatsapp.net'), undefined, 'the oldest voter is evicted with their vote')
-	assert.ok(poll.votes.get('v10049@s.whatsapp.net') !== undefined, 'the newest voter is kept')
+	assert.equal(poll.votes.get('6280@s.whatsapp.net'), undefined, 'the oldest voter is evicted with their vote')
+	assert.ok(poll.votes.get('62810049@s.whatsapp.net') !== undefined, 'the newest voter is kept')
 	const results = manager.getResults(poll.id)
 	assert.equal(results.totalVoters, 10000)
 	assert.equal(results.counts.a, 10000)

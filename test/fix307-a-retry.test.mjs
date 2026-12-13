@@ -285,10 +285,10 @@ test('HB-614 add. 7: bundle injections behind successful re-sends are refunded �
 	for (let i = 0; i < 6; i++) {
 		const sent = await service.send(B_JID, { text: `tersimpan ${i}` })
 		port.inject(retryReceiptNode({ id: sent.id }, true))
-		await waitFor(() => bundleCountFor(signal, '628222') === i + 1, `injection ${i + 1} happened`)
+		await waitFor(() => bundleCountFor(signal, '628222.0') === i + 1, `injection ${i + 1} happened`)
 	}
 
-	assert.equal(bundleCountFor(signal, '628222'), 6, 'all six recoveries injected — past the cap of 5 — because each success returned its unit')
+	assert.equal(bundleCountFor(signal, '628222.0'), 6, 'all six recoveries injected — past the cap of 5 — because each success returned its unit')
 	assert.equal(events.budgetExhausted.length, 0, 'exhaustion is never announced for successful recoveries')
 	service.dispose()
 })
@@ -300,7 +300,7 @@ test('HB-614 add. 7: exhausting the budget on unanswerable receipts is announced
 	}
 
 	await waitFor(() => events.retryNotFound.length === 7, 'all seven receipts answered')
-	assert.equal(bundleCountFor(signal, '628222'), 5, 'injections stop at the budget of 5')
+	assert.equal(bundleCountFor(signal, '628222.0'), 5, 'injections stop at the budget of 5')
 	assert.equal(events.budgetExhausted.length, 1, 'the exhaustion is announced once, not once per refused receipt')
 	assert.equal(events.budgetExhausted[0].peerId, '628222')
 	service.dispose()
@@ -313,7 +313,7 @@ test('HB-614 add. 8: a group receipt the membership gate rejects spends no injec
 	port.inject(retryReceiptNode({ to: GROUP, participant: B_JID, id: 'G-STRANGER' }, true))
 	await waitFor(() => events.retryNotFound.length === 1, 'the gate answer is emitted')
 	assert.equal(events.retryNotFound[0].reason, 'distribution-record-missing')
-	assert.equal(bundleCountFor(signal, '628222'), 0, 'the gate runs before injection — a rejected receipt injects nothing')
+	assert.equal(bundleCountFor(signal, '628222.0'), 0, 'the gate runs before injection — a rejected receipt injects nothing')
 	service.dispose()
 })
 
@@ -323,13 +323,13 @@ test('HB-614 add. 8: an answerable receipt injects even when junk receipts drain
 		port.inject(retryReceiptNode({ id: `JUNK-${i}` }, true))
 	}
 
-	await waitFor(() => bundleCountFor(signal, '628222') === 5, 'the junk receipts drained the budget')
+	await waitFor(() => bundleCountFor(signal, '628222.0') === 5, 'the junk receipts drained the budget')
 
 	const sent = await service.send(B_JID, { text: 'penting' })
 	const framesBefore = port.messagesTo(B_JID).length
 	port.inject(retryReceiptNode({ id: sent.id }, true))
 	await waitFor(() => port.messagesTo(B_JID).length === framesBefore + 1, 'the stored message is re-sent')
-	assert.equal(bundleCountFor(signal, '628222'), 6, 'the legitimate recovery injected its bundle despite the spent budget')
+	assert.equal(bundleCountFor(signal, '628222.0'), 6, 'the legitimate recovery injected its bundle despite the spent budget')
 	service.dispose()
 })
 
@@ -339,13 +339,13 @@ test('HB-614 add. 8 (group): a recorded member injects even when the budget is s
 		port.inject(retryReceiptNode({ id: `JUNK-${i}` }, true))
 	}
 
-	await waitFor(() => bundleCountFor(signal, '628222') === 5, 'the budget is drained')
+	await waitFor(() => bundleCountFor(signal, '628222.0') === 5, 'the budget is drained')
 
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID] })
 	const framesBefore = port.messagesTo(B_JID).length
 	port.inject(retryReceiptNode({ to: GROUP, participant: B_JID, id: 'G-BUNDLE' }, true))
 	await waitFor(() => port.messagesTo(B_JID).length === framesBefore + 1, 'the distribution is re-sent')
-	assert.equal(bundleCountFor(signal, '628222'), 6, 'the member recovery injected despite the spent budget')
+	assert.equal(bundleCountFor(signal, '628222.0'), 6, 'the member recovery injected despite the spent budget')
 	service.dispose()
 })
 

@@ -120,7 +120,11 @@ test('HB-577: a store that hangs mid-chain times out the queued operation and it
 			return super.preKeyIds()
 		}
 	}
-	const provider = new EngineSignalProvider(new HangAfterBootstrapStore(), { operationTimeoutMs: 120 })
+	// The bootstrap mint is proof-bound (HB-625 addendum 19)
+	// and legitimately exceeds the old 120ms budget; 1500ms
+	// clears the bootstrap while the hang still times out
+	// inside settleWithin's 3s.
+	const provider = new EngineSignalProvider(new HangAfterBootstrapStore(), { operationTimeoutMs: 1500 })
 	await provider.identityKeyPair()
 	const first = await settleWithin(provider.ownPreKeyBundle({ oneTimeCount: 1 }), 3_000)
 	assert.equal(first.state, 'rejected')

@@ -42,6 +42,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createConnectVersionResolver = exports.fetchLatestWaVersion = exports.fetchLatestBaileysVersion = exports.fetchLatestWaWebVersion = exports.WA_VERSION_SOURCE_URL = exports.WA_WEB_SW_URL = exports.BUNDLED_WA_VERSION = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const version_store_js_1 = require("../services/version-store.js");
 /**
  * The bundled floor version: the newest wire version verified when
@@ -67,6 +68,14 @@ const WA_WEB_SW_HEADERS = {
 };
 /** HB-1012: largest version-source body read into memory; anything bigger is a compromised or wrong endpoint, not a version line. */
 const MAX_VERSION_BODY_BYTES = 4 * 1024 * 1024;
+// HB-1012 addendum 5: judge chunk sizes by the intrinsic byte
+// length, never value.length — a genuine Uint8Array can carry an
+// own-property `length` shadow (defineProperty succeeds on typed
+// arrays), and the cap used to total the shadowed 0 while
+// TextDecoder decoded the real bytes, so an over-cap body was
+// accepted whole. The intrinsic getter cannot be shadowed.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
 /**
  * HB-1012 addendum 1: race one body-phase promise against the fetch
  * timeout. The AbortSignal only reaches fetchImpl; a body that stalls
@@ -80,7 +89,9 @@ const raceBodyBound = async (pending, timeoutMs) => {
     let timer;
     try {
         return await Promise.race([
-            pending,
+            // HB-676 addendum 54: adopt the body-phase result so
+            // a then() returning a rejected promise cannot orphan.
+            (0, thenable_js_1.adoptThenable)(pending),
             new Promise((resolve) => {
                 timer = setTimeout(() => resolve(undefined), timeoutMs);
             })
@@ -94,7 +105,7 @@ const raceBodyBound = async (pending, timeoutMs) => {
 };
 const discardBody = async (response, timeoutMs) => {
     try {
-        await raceBodyBound(Promise.resolve(response.body?.cancel?.()), timeoutMs);
+        await raceBodyBound((0, thenable_js_1.adoptThenable)(response.body?.cancel?.()), timeoutMs);
     }
     catch {
         // Best-effort: the fallback answer stands either way.
@@ -112,20 +123,48 @@ const readBodyCapped = async (response, timeoutMs) => {
             const decoder = new TextDecoder();
             let total = 0;
             let text = '';
+            // HB-764 addendum 2: the byte cap alone never trips
+            // on zero-byte chunks, and a reader resolving them
+            // as microtasks starved the macrotask timer bound
+            // forever. Bound the iterations too: a run of empty
+            // chunks past a small allowance (and, as a backstop,
+            // more chunks than the byte cap could ever need)
+            // reads as unreadable, the byte cap's own verdict.
+            let chunks = 0;
+            let emptyChunks = 0;
             try {
                 for (;;) {
-                    const chunk = await reader.read();
-                    if (chunk.done) {
+                    chunks += 1;
+                    if (chunks > MAX_VERSION_BODY_BYTES + 1024 || emptyChunks > 1024) {
+                        try {
+                            await (0, thenable_js_1.adoptThenable)(reader.cancel?.());
+                        }
+                        catch {
+                            // Best-effort cancel; the cap verdict stands.
+                        }
+                        return undefined;
+                    }
+                    const chunk = await (0, thenable_js_1.adoptThenable)(reader.read());
+                    // HB-729 addendum 9: only a literal true ends
+                    // the body — a truthy non-boolean done (the
+                    // string 'false') truncated the read at the
+                    // first chunk and the version fell back.
+                    if (chunk.done === true) {
                         break;
                     }
                     const value = chunk.value;
                     if (!(value instanceof Uint8Array)) {
                         return undefined;
                     }
-                    total += value.length;
+                    // HB-1012 addendum 5: both the empty-chunk
+                    // run and the byte total judge the intrinsic
+                    // length the decoder will actually consume.
+                    const chunkBytes = intrinsicByteLength(value);
+                    emptyChunks = chunkBytes === 0 ? emptyChunks + 1 : 0;
+                    total += chunkBytes;
                     if (total > MAX_VERSION_BODY_BYTES) {
                         try {
-                            await reader.cancel?.();
+                            await (0, thenable_js_1.adoptThenable)(reader.cancel?.());
                         }
                         catch {
                             // Best-effort cancel; the cap verdict stands.
@@ -148,9 +187,9 @@ const readBodyCapped = async (response, timeoutMs) => {
         const bodyText = await raceBodyBound(readAll(), timeoutMs);
         if (bodyText === undefined) {
             try {
-                void Promise.resolve(reader.cancel?.()).catch(() => {
-                    // Best-effort cancel of a stalled reader.
-                });
+                // HB-676 addendum 54: settle whatever then()
+                // returns as well as the cancel result itself.
+                (0, thenable_js_1.settleThenable)(reader.cancel?.());
             }
             catch {
                 // A throwing cancel must not break the fallback.
@@ -159,10 +198,212 @@ const readBodyCapped = async (response, timeoutMs) => {
         return bodyText;
     }
     const text = await raceBodyBound(response.text(), timeoutMs);
-    return typeof text === 'string' && text.length <= MAX_VERSION_BODY_BYTES ? text : undefined;
+    if (typeof text !== 'string') {
+        return undefined;
+    }
+    // HB-1012 addendum 2: the cap is a BYTE cap — a body of
+    // multi-byte characters used to pass on its character
+    // count while carrying twice the capped bytes. UTF-8
+    // byte length never undercuts the code-unit count, so the
+    // cheap length check runs first and only a body under it
+    // is encoded for the exact measure.
+    if (text.length > MAX_VERSION_BODY_BYTES) {
+        return undefined;
+    }
+    return new TextEncoder().encode(text).length <= MAX_VERSION_BODY_BYTES ? text : undefined;
 };
-const WA_WEB_REVISION_PATTERN = /\\?"client_revision\\?":\s*(\d+)/;
-const PIN_VERSION_LINE_PATTERN = /const version = \[(\d+),\s*(\d+),\s*(\d+)\]/;
+// HB-1012 addendum 4: the digit run must not be the integer
+// part of a decimal (123.9 read as revision 123) — a following
+// digit or '.' disqualifies the match.
+const WA_WEB_REVISION_PATTERN = /\\?"client_revision\\?":\s*(\d+)(?![\d.])/g;
+const PIN_VERSION_LINE_PATTERN = /const version = \[(\d+),\s*(\d+),\s*(\d+)\]/g;
+/**
+ * HB-609 addendum 62: blank out everything in the pin source that
+ * is not code — line and block comments (tracked across lines),
+ * string and template literals, and regex literals — preserving
+ * length and newlines. The per-line comment screen of addendum
+ * 51 could not see a pin inside a multi-line block comment whose
+ * line carries no marker, nor one inside a string literal; both
+ * won the max scan and the monotonic version memory then locked
+ * a never-issued version in for the life of the process. The pin
+ * scan runs over this masked text, so only a pin written as code
+ * can match. A small state machine suffices: the source is a
+ * plain defaults module, and anything it misjudges only ever
+ * masks more text, never invents a pin.
+ */
+const maskNonCode = (body) => {
+    const out = [];
+    const mask = (char) => {
+        out.push(char === '\n' ? '\n' : ' ');
+    };
+    let mode = 'code';
+    let escaped = false;
+    // Brace depth of each open template interpolation, innermost last.
+    const templateDepths = [];
+    // The last significant code character and identifier word, so a
+    // '/' can be told apart as regex opener versus division.
+    let prevSignificant = '';
+    let prevWord = '';
+    let word = '';
+    const finishWord = () => {
+        if (word !== '') {
+            prevWord = word;
+            word = '';
+        }
+    };
+    const regexAllowed = () => {
+        finishWord();
+        if (prevSignificant === '') {
+            return true;
+        }
+        if ('(=;:,[!&|?{}+-*%^~<>'.includes(prevSignificant)) {
+            return true;
+        }
+        return ['return', 'typeof', 'case', 'in', 'of', 'new', 'delete', 'void', 'instanceof', 'do', 'else', 'yield', 'await'].includes(prevWord);
+    };
+    for (let index = 0; index < body.length; index += 1) {
+        const char = body[index];
+        const next = body[index + 1] ?? '';
+        if (mode === 'lineComment') {
+            mask(char);
+            if (char === '\n') {
+                mode = 'code';
+            }
+            continue;
+        }
+        if (mode === 'blockComment') {
+            mask(char);
+            if (char === '*' && next === '/') {
+                mask(next);
+                index += 1;
+                mode = 'code';
+            }
+            continue;
+        }
+        if (mode === 'single' || mode === 'double') {
+            mask(char);
+            if (escaped) {
+                escaped = false;
+            }
+            else if (char === '\\') {
+                escaped = true;
+            }
+            else if (char === (mode === 'single' ? "'" : '"')) {
+                mode = 'code';
+                prevSignificant = '"';
+                prevWord = '';
+            }
+            else if (char === '\n') {
+                mode = 'code';
+            }
+            continue;
+        }
+        if (mode === 'template') {
+            mask(char);
+            if (escaped) {
+                escaped = false;
+            }
+            else if (char === '\\') {
+                escaped = true;
+            }
+            else if (char === '`') {
+                mode = 'code';
+                prevSignificant = '"';
+                prevWord = '';
+            }
+            else if (char === '$' && next === '{') {
+                mask(next);
+                index += 1;
+                templateDepths.push(0);
+                mode = 'code';
+            }
+            continue;
+        }
+        if (mode === 'regex' || mode === 'regexClass') {
+            mask(char);
+            if (escaped) {
+                escaped = false;
+            }
+            else if (char === '\\') {
+                escaped = true;
+            }
+            else if (char === '\n') {
+                mode = 'code';
+            }
+            else if (mode === 'regex' && char === '[') {
+                mode = 'regexClass';
+            }
+            else if (mode === 'regexClass' && char === ']') {
+                mode = 'regex';
+            }
+            else if (mode === 'regex' && char === '/') {
+                mode = 'code';
+                prevSignificant = '"';
+                prevWord = '';
+            }
+            continue;
+        }
+        // Code mode.
+        if (char === '/' && next === '/') {
+            mask(char);
+            mask(next);
+            index += 1;
+            mode = 'lineComment';
+            continue;
+        }
+        if (char === '/' && next === '*') {
+            mask(char);
+            mask(next);
+            index += 1;
+            mode = 'blockComment';
+            continue;
+        }
+        if (char === "'" || char === '"' || char === '`') {
+            mask(char);
+            mode = char === "'" ? 'single' : char === '"' ? 'double' : 'template';
+            escaped = false;
+            continue;
+        }
+        if (char === '/' && regexAllowed()) {
+            mask(char);
+            mode = 'regex';
+            escaped = false;
+            continue;
+        }
+        if (char === '{' && templateDepths.length > 0) {
+            templateDepths[templateDepths.length - 1] = templateDepths[templateDepths.length - 1] + 1;
+        }
+        if (char === '}' && templateDepths.length > 0) {
+            if (templateDepths[templateDepths.length - 1] === 0) {
+                templateDepths.pop();
+                mask(char);
+                mode = 'template';
+                continue;
+            }
+            templateDepths[templateDepths.length - 1] = templateDepths[templateDepths.length - 1] - 1;
+        }
+        out.push(char);
+        if (/[A-Za-z0-9_$]/.test(char)) {
+            word += char;
+        }
+        else {
+            finishWord();
+        }
+        if (char.trim() !== '') {
+            prevSignificant = char;
+        }
+    }
+    return out.join('');
+};
+/**
+ * HB-1012 addendum 2: a candidate may only be reported as the
+ * latest when it does not sit below the bundled floor — a
+ * zero or stale revision read from a live source used to be
+ * labelled isLatest and handed to callers of the public
+ * fetchLatest* exports below the floor this build already
+ * knows the server accepts.
+ */
+const isLatestCandidate = (version) => (0, version_store_js_1.compareVersions)(version, [...exports.BUNDLED_WA_VERSION]) >= 0;
 const fallbackLatest = () => ({ version: [...exports.BUNDLED_WA_VERSION], isLatest: false });
 /**
  * Sanity gate for one wire version component, matching the sw.js
@@ -171,21 +412,42 @@ const fallbackLatest = () => ({ version: [...exports.BUNDLED_WA_VERSION], isLate
  * pin) parses to an imprecise float and must be rejected, never
  * trusted as a version.
  */
-const isSaneVersionComponent = (value) => Number.isSafeInteger(value) && value >= 0;
+// HB-1012 addendum 3: the handshake payload caps every
+// component at uint32, so a component past 0xffffffff can
+// never be sent — yet it was accepted as "latest" here and
+// then won the monotonic version memory forever, wedging
+// every later connect on a payload the client itself
+// refuses to build. The candidate gate takes the same cap.
+const isSaneVersionComponent = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff;
 /** True when a candidate version is an array whose every component passes the sanity gate. */
 const isSaneVersion = (value) => Array.isArray(value) &&
     value.length >= 1 &&
     value.length <= 8 &&
     value.every((part) => typeof part === 'number' && isSaneVersionComponent(part));
 const resolveFetchOptions = (options) => {
+    // HB-975 addendum 29: only an omitted options value defaults —
+    // a present null/array/non-object silently fetched with the
+    // default implementation and timeout.
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+        throw new errors_js_1.SessionError('bad-version-options', 'version fetch options must be an object when supplied');
+    }
     const opts = options ?? {};
-    const fetchImplOption = opts.fetchImpl;
-    const timeoutMsOption = opts.timeoutMs;
+    // HB-1004 addendum 127: a throwing options getter is the
+    // structured bad-version-options verdict, never raw.
+    let fetchImplOption;
+    let timeoutMsOption;
+    try {
+        fetchImplOption = opts.fetchImpl;
+        timeoutMsOption = opts.timeoutMs;
+    }
+    catch {
+        throw new errors_js_1.SessionError('bad-version-options', 'version fetch options could not be read');
+    }
     if (fetchImplOption !== undefined && typeof fetchImplOption !== 'function') {
         throw new errors_js_1.SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`);
     }
     if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
-        throw new errors_js_1.SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${String(timeoutMsOption)}`);
+        throw new errors_js_1.SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${(0, errors_js_1.safeStringify)(timeoutMsOption)}`);
     }
     return {
         fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init)),
@@ -201,31 +463,55 @@ const resolveFetchOptions = (options) => {
  */
 const fetchLatestWaWebVersion = async (options = {}) => {
     const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
+    // HB-1012 addendum 4: one deadline covers the fetch AND
+    // the body phase — each phase used to race its own full
+    // timeoutMs, so a slow-headers-then-stalled-body fetch
+    // took ~2x the per-fetch budget.
+    const deadline = Date.now() + timeoutMs;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
     try {
         // HB-1004 add. 53: a fresh headers object per fetch — the
         // module-level record handed live to fetchImpl let one
         // fetch mutate/delete entries for every later fetch in the
         // process.
-        const response = await raceBodyBound(fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } }), timeoutMs);
-        if (!response || !response.ok) {
+        const response = await raceBodyBound(fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } }), remainingMs());
+        // HB-729 addendum 9: only a literal true is a
+        // successful response — a truthy non-boolean ok
+        // (the string 'false' on a 500) was trusted and
+        // its body read as the latest version.
+        if (!response || response.ok !== true) {
             if (response) {
-                await discardBody(response, timeoutMs);
+                await discardBody(response, remainingMs());
             }
             return fallbackLatest();
         }
-        const body = await readBodyCapped(response, timeoutMs);
+        const body = await readBodyCapped(response, remainingMs());
         if (body === undefined) {
             return fallbackLatest();
         }
-        const match = WA_WEB_REVISION_PATTERN.exec(body);
-        if (!match?.[1]) {
+        // HB-1012 addendum 2: scan every occurrence and keep
+        // the largest usable revision — the first match used
+        // to shadow a valid revision behind an unsafe digit
+        // run or a stale small one, and a zero revision was
+        // reported as the latest below the bundled floor.
+        let best;
+        for (const match of body.matchAll(WA_WEB_REVISION_PATTERN)) {
+            const revision = Number(match[1]);
+            // HB-1012 addendum 3: a revision past uint32 is
+            // not a usable candidate — the payload builder
+            // refuses it, so reporting it as latest only
+            // poisons the monotonic memory downstream.
+            if (!isSaneVersionComponent(revision) || revision <= 0) {
+                continue;
+            }
+            if (best === undefined || revision > best) {
+                best = revision;
+            }
+        }
+        if (best === undefined || !isLatestCandidate([2, 3000, best])) {
             return fallbackLatest();
         }
-        const revision = Number(match[1]);
-        if (!Number.isSafeInteger(revision) || revision < 0) {
-            return fallbackLatest();
-        }
-        return { version: [2, 3000, revision], isLatest: true };
+        return { version: [2, 3000, best], isLatest: true };
     }
     catch {
         return fallbackLatest();
@@ -240,27 +526,63 @@ exports.fetchLatestWaWebVersion = fetchLatestWaWebVersion;
  */
 const fetchLatestBaileysVersion = async (options = {}) => {
     const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
+    // HB-1012 addendum 4: one shared fetch+body deadline (see
+    // fetchLatestWaWebVersion).
+    const deadline = Date.now() + timeoutMs;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
     try {
-        const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), timeoutMs);
-        if (!response || !response.ok) {
+        const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), remainingMs());
+        // HB-729 addendum 9: literal true only, as on the
+        // sw.js path above.
+        if (!response || response.ok !== true) {
             if (response) {
-                await discardBody(response, timeoutMs);
+                await discardBody(response, remainingMs());
             }
             return fallbackLatest();
         }
-        const body = await readBodyCapped(response, timeoutMs);
+        const body = await readBodyCapped(response, remainingMs());
         if (body === undefined) {
             return fallbackLatest();
         }
-        const match = PIN_VERSION_LINE_PATTERN.exec(body);
-        if (!match) {
+        // HB-1012 addendum 2: same scan as the sw.js path —
+        // every pin line is considered and a candidate needs
+        // positive components (a [0, 0, 0] pin used to pass as
+        // isLatest). A stale-but-positive pin stays a fresh
+        // read here: cross-validation and the resolver's
+        // monotonic floor govern what a stale pin may win.
+        let best;
+        // HB-609 addenda 51/62: a pin inside a comment or a string
+        // literal is an example, not the pin — a commented or
+        // quoted line carrying a larger example version used to
+        // win the max scan over the real pin below it. The scan
+        // runs over the masked source (comments and literals
+        // blanked, block comments tracked across lines), so only
+        // a pin written as code can match.
+        for (const match of maskNonCode(body).matchAll(PIN_VERSION_LINE_PATTERN)) {
+            const version = [Number(match[1]), Number(match[2]), Number(match[3])];
+            if (!version.every((part) => isSaneVersionComponent(part) && part > 0)) {
+                continue;
+            }
+            // HB-1012 addendum 6: shape gate — a wire version is
+            // [2, 3000, revision] by construction on the sw.js
+            // path, and the pin must carry the same shape. A pin
+            // like [3, 3000, 1] passed the component gate, won
+            // the cross-validation maximum over the live sw.js
+            // revision, and the monotonic version memory then
+            // wedged that never-issued version for the life of
+            // the process. A candidate outside the known shape
+            // is not a version at all.
+            if (version[0] !== 2 || version[1] !== 3000) {
+                continue;
+            }
+            if (best === undefined || (0, version_store_js_1.compareVersions)(version, best) > 0) {
+                best = version;
+            }
+        }
+        if (best === undefined) {
             return fallbackLatest();
         }
-        const version = [Number(match[1]), Number(match[2]), Number(match[3])];
-        if (!version.every(isSaneVersionComponent)) {
-            return fallbackLatest();
-        }
-        return { version, isLatest: true };
+        return { version: best, isLatest: true };
     }
     catch {
         return fallbackLatest();
@@ -278,6 +600,11 @@ exports.fetchLatestBaileysVersion = fetchLatestBaileysVersion;
  * returned with isLatest false. Never throws.
  */
 const fetchLatestWaVersion = async (options = {}) => {
+    // HB-1004 addendum 127: the options verdict is a caller
+    // error, not a fetch failure — resolve (and refuse) before
+    // the never-throws fetch boundary below, whose fallback
+    // would otherwise swallow the structured bad-options error.
+    resolveFetchOptions(options);
     try {
         const [fromWeb, fromPin] = await Promise.all([(0, exports.fetchLatestWaWebVersion)(options), (0, exports.fetchLatestBaileysVersion)(options)]);
         // A candidate whose components fail the sanity gate is not a
@@ -302,6 +629,9 @@ exports.fetchLatestWaVersion = fetchLatestWaVersion;
  * least the bundled version, even fully offline on first run.
  */
 const createConnectVersionResolver = (options = {}) => {
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+        throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options must be an object when supplied');
+    }
     const opts = options ?? {};
     const storageOption = opts.storage;
     const fetchLatestOption = opts.fetchLatest;

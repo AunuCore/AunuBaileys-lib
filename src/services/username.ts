@@ -30,6 +30,7 @@ import { randomBytes } from 'node:crypto'
 import type { SessionPort } from '../client/client.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { KernelError } from '../kernel/errors.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import type { DomainService } from './host.js'
 import { SERVER_JID, attrOf, childOf, childrenNamed, requireIqResult, textOf } from './iq.js'
 
@@ -285,7 +286,7 @@ export class UsernameService implements DomainService {
 			// Send the prebuilt node through the port so the golden
 			// node shape is exactly what leaves; validate the reply
 			// with the same guards the IqClient pattern applies.
-			const result = await this.port.query(node)
+			const result = await adoptThenable(this.port.query(node))
 			requireIqResult(result, 'usync:username')
 			const usyncNode = childOf(result, 'usync')
 			const listNode = childOf(usyncNode, 'list')

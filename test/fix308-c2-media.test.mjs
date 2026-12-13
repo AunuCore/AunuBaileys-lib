@@ -112,6 +112,31 @@ const concat = (parts) => {
 	return out
 }
 
+const FIXTURE_CRC_TABLE = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+
+		table[i] = r >>> 0
+	}
+
+	return table
+})()
+
+const stampFixtureCrc = (page) => {
+	let crc = 0
+	for (let i = 0; i < page.length; i++) {
+		crc = (((crc << 8) >>> 0) ^ FIXTURE_CRC_TABLE[((crc >>> 24) & 0xff) ^ page[i]]) >>> 0
+	}
+
+	new DataView(page.buffer, page.byteOffset).setUint32(22, crc >>> 0, true)
+	return page
+}
+
+// CRC stamped: the parser verifies it since HB-801 addendum 4.
 const fixturePage = (headerType, granule, serial, sequence, packet) => {
 	const segments = []
 	let remaining = packet.length
@@ -130,7 +155,7 @@ const fixturePage = (headerType, granule, serial, sequence, packet) => {
 	page[26] = segments.length
 	page.set(segments, 27)
 	page.set(packet, 27 + segments.length)
-	return page
+	return stampFixtureCrc(page)
 }
 
 const OPUS_HEAD = (() => {

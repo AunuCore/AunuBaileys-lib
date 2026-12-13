@@ -432,7 +432,8 @@ test('HB-630 add. 1: alternating-form failures of one linked peer share one coun
 	port.inject(msgNode(B_LID, 'A-3'))
 	await waitFor(() => events.escalation.length === 1, 'the shared counter reaches the threshold')
 	await settle(200)
-	assert.deepEqual(signal.resetPeerIds, ['628222'])
+	// HB-1045: the escalation resets the per-device session slot.
+	assert.deepEqual(signal.resetPeerIds, ['628222.0'])
 	service.dispose()
 })
 
@@ -749,7 +750,8 @@ test('HB-1011 add. 1: a malformed peerSessionInfo answer never resets the sessio
 		attrs: { from: B_JID, id: 'MAL-2', type: 'retry' },
 		content: [{ tag: 'registration', attrs: {}, content: registration }]
 	})
-	await waitFor(() => signal.resetPeerIds.length === 1, 'the genuine mismatch resets')
+	// HB-1045: one reset event deletes both session candidates.
+	await waitFor(() => signal.resetPeerIds.length === 2, 'the genuine mismatch resets')
 	service.dispose()
 })
 

@@ -283,7 +283,9 @@ test('HB-848 control: a string description is set with its body, and the emit ca
 	assert.equal(typeof descriptionNode.attrs.id, 'string', 'a set carries a fresh description id')
 	assert.equal(descriptionNode.attrs.delete, undefined)
 	assert.equal(textOf(childOf(descriptionNode, 'body')), 'hello')
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GID, description: 'hello' }] } }])
+	// The emit carries the same fresh description id the wire
+	// stanza carried (descriptionId emit, batch 3.0.20 G49).
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GID, description: 'hello', descriptionId: descriptionNode.attrs.id }] } }])
 	groups.dispose()
 })
 

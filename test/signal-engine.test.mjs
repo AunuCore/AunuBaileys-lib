@@ -228,7 +228,7 @@ test('group negatives: decrypt before distribution, encrypt before create, garba
 		(err) => isSignalError(err) && err.code === 'signal/no-sender-key'
 	)
 	await assert.rejects(
-		() => b.encryptForGroup('grup-lain@g.us', enc.encode('x')),
+		() => b.encryptForGroup('120363002@g.us', enc.encode('x')),
 		(err) => isSignalError(err) && err.code === 'signal/no-sender-key'
 	)
 	await assert.rejects(

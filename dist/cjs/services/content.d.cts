@@ -47,6 +47,16 @@ export declare const kindStampsMessageSecret: (kind: string, secureMetaServiceLa
 export interface BuildOutgoingResult {
     protoBytes: Uint8Array;
     requiresBiz: boolean;
+    /**
+     * The content the proto bytes were actually built from, after the
+     * send-path shims (HB-743 addendum 1): a legacy buttons/list value
+     * converts to the interactive card inside this builder, so any
+     * sibling the caller derives from the content — the <biz>
+     * companion above all — must read this shape, never the
+     * pre-conversion input, or the stanza describes a card its proto
+     * does not carry.
+     */
+    effectiveContent: ContentInput;
     /** Present exactly when a secret was stamped into the proto. */
     messageSecret?: Uint8Array;
 }

@@ -17,6 +17,7 @@
 // Fully offline: fake ports only.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -25,7 +26,7 @@ import { KernelError } from '../dist/esm/kernel/errors.js'
 import { MentionReconciler, buildOutgoing } from '../dist/esm/services/content.js'
 import { ButtonBuilder } from '../dist/esm/services/message-builder.js'
 import { BOT_CAPABILITY_TYPES, buildMessageProto, parseMessageProto } from '../dist/esm/services/message-proto.js'
-import { MessagesService } from '../dist/esm/services/messages.js'
+import { MemoryMessageStore, MessagesService } from '../dist/esm/services/messages.js'
 import {
 	NATIVE_FLOW_BUTTON_LIMITS,
 	NATIVE_FLOW_BUTTON_NAMES,
@@ -348,7 +349,7 @@ test('HB-1004 add. 4: content mutated during the encrypt await does not change t
 
 test('HB-1004 add. 4: a groupMembers mutation during distribution cannot supply an outsider', async () => {
 	const { port, service, signal } = makeService()
-	signal.distributionPeers = ['628333', '628999']
+	signal.distributionPeers = ['628333.0', '628999.0']
 	let release
 	signal.createGate = new Promise((resolve) => {
 		release = resolve
@@ -359,7 +360,7 @@ test('HB-1004 add. 4: a groupMembers mutation during distribution cannot supply 
 	members.push(OUTSIDER)
 	release()
 	await sending
-	assert.deepEqual(signal.distributionCalls, ['628333'])
+	assert.deepEqual(signal.distributionCalls, ['628333.0'])
 	assert.ok(port.messages().every((node) => node.attrs.to !== OUTSIDER))
 	service.dispose()
 })
@@ -433,7 +434,7 @@ test('HB-1004 add. 11: opts mutated while parked on the lock do not falsify the 
 
 test('HB-1004 add. 13: getter opts are snapshot once — id, viewOnce and groupMembers validate the value that leaves', async () => {
 	const { port, service, signal } = makeService()
-	signal.distributionPeers = ['628333', '628999']
+	signal.distributionPeers = ['628333.0', '628999.0']
 	const idNext = getterSeq(['GOOD-ID', ''])
 	const stored = await service.send(B_JID, { text: 'halo' }, {
 		get messageId() {
@@ -456,7 +457,7 @@ test('HB-1004 add. 13: getter opts are snapshot once — id, viewOnce and groupM
 			return membersNext()
 		}
 	})
-	assert.deepEqual(signal.distributionCalls, ['628333'])
+	assert.deepEqual(signal.distributionCalls, ['628333.0'])
 	service.dispose()
 })
 
@@ -496,7 +497,7 @@ test('HB-1011: malformed encrypt results never ship, commit or record distributi
 
 	signal.encryptResult = undefined
 	signal.groupResult = undefined
-	signal.distributionPeers = ['628333']
+	signal.distributionPeers = ['628333.0']
 	// Group ciphertext undefined: distribution lands, group frame must not.
 	signal.groupResult = null
 	await assert.rejects(
@@ -509,7 +510,7 @@ test('HB-1011: malformed encrypt results never ship, commit or record distributi
 	// Distribution ciphertext malformed: member not recorded
 	// delivered, so a fixed provider re-distributes next send.
 	const second = makeService()
-	second.signal.distributionPeers = ['628333']
+	second.signal.distributionPeers = ['628333.0']
 	second.signal.distributionEncryptResult = { kind: 'evil', body: new Uint8Array([1]) }
 	await assert.rejects(
 		() => second.service.send(GROUP, { text: 'grup' }, { groupMembers: [C_JID] }),
@@ -551,10 +552,17 @@ test('HB-676 add. 29: readMessages async port rejection surfaces on receipt-fail
 	const onRejection = (err) => rejections.push(err)
 	process.on('unhandledRejection', onRejection)
 	try {
-		const { port, service, bus } = makePlainService()
+		const port = new FakePort(new StubSignal())
+		port.sendNodeTracked = undefined
+		const bus = new TypedBus()
+		const store = new MemoryMessageStore()
+		const service = new MessagesService(port, bus, { sleep: instantSleep, store })
+		service.start()
 		const failures = []
 		bus.on('messages.receipt-failed', (entry) => failures.push(entry))
-		await service.send(B_JID, { text: 'halo' }, { messageId: 'READ-1' })
+		// HB-696 addendum 3: read receipts answer for inbound
+		// records only, so seed one inbound record directly.
+		await store.upsert(B_JID, { id: 'READ-1', chatId: B_JID, from: B_JID, fromMe: false, content: { text: 'halo' }, timestamp: 1700000000000 })
 		port.sendNodeImpl = async () => {
 			throw new Error('receipt socket closed')
 		}
@@ -607,7 +615,7 @@ test('HB-1004 add. 28: getter sites — secureMeta label, scheduled chatId/album
 	registry.dispose()
 
 	const image = {
-		url: 'https://mmg.example.test/x',
+		url: 'https://mmg.whatsapp.net/x',
 		mimetype: 'image/jpeg',
 		mediaKey: new Uint8Array(32).fill(1),
 		fileSha256: new Uint8Array(32).fill(2),
@@ -818,14 +826,14 @@ test('HB-1004 add. 41: rich-menu/quiz/tracker/newsletter/photo/mentions snapshot
 	assert.equal(portSeen.length, 1)
 
 	// Photo reactions: key getter + options alias.
-	const webp = new Uint8Array(16)
-	webp.set([0x52, 0x49, 0x46, 0x46, 8, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+	// HB-1037 addendum 2 fixture amendment: a real VP8L container.
+	const webp = new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 	const sentChats = []
 	const photoOptions = {
-		upload: async () => ({
-			url: 'https://media.example/x',
+		upload: async (bytes) => ({
+			url: 'https://mmg.whatsapp.net/x',
 			mimetype: 'image/webp',
-			fileSha256: new Uint8Array(32),
+			fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
 			mediaKey: new Uint8Array(32)
 		}),
 		send: async (chat) => {

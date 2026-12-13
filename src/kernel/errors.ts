@@ -5,17 +5,66 @@
 // for wire, network, or session failures are forbidden by AGENTS.md:
 // callers must be able to branch on `code` instead of parsing messages.
 
+import { hasLoneSurrogate, sliceWellFormed, toWellFormedText } from './safe-render.js'
+
+/**
+ * HB-1018 addenda 60/66/69/72/73: untrusted text echoed into an
+ * error — a peer id, a state key, a path, a rejected option —
+ * used to ride verbatim into the message and the structured
+ * context, lone surrogates included, so every log line and host
+ * surface printing the error carried text that is not
+ * well-formed and cannot round-trip UTF-8. Sanitize at this one
+ * boundary: the message, and every string nested in the
+ * context, has its lone surrogates replaced. A context with no
+ * lone surrogate keeps its original identity.
+ */
+const sanitizeContextValue = (value: unknown, depth: number): unknown => {
+	if (typeof value === 'string') {
+		return hasLoneSurrogate(value) ? toWellFormedText(value) : value
+	}
+
+	if (depth <= 0 || value === null || typeof value !== 'object' || value instanceof Uint8Array) {
+		return value
+	}
+
+	if (Array.isArray(value)) {
+		let changed = false
+		const copy = value.map((entry) => {
+			const next = sanitizeContextValue(entry, depth - 1)
+			if (next !== entry) {
+				changed = true
+			}
+
+			return next
+		})
+		return changed ? copy : value
+	}
+
+	let changed = false
+	const copy: Record<string, unknown> = {}
+	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+		const next = sanitizeContextValue(entry, depth - 1)
+		if (next !== entry) {
+			changed = true
+		}
+
+		copy[key] = next
+	}
+
+	return changed ? copy : value
+}
+
 /** Base class for all library errors. */
 export class KernelError extends Error {
 	readonly code: string
 	readonly context?: Readonly<Record<string, unknown>>
 
 	constructor(code: string, message: string, context?: Record<string, unknown>) {
-		super(message)
+		super(typeof message === 'string' ? toWellFormedText(message) : message)
 		this.name = new.target.name
 		this.code = code
 		if (context) {
-			this.context = context
+			this.context = sanitizeContextValue(context, 4) as Record<string, unknown>
 		}
 	}
 }
@@ -45,6 +94,44 @@ export class SessionError extends KernelError {
 export class SignalError extends KernelError {
 	constructor(code: string, message: string, context?: Record<string, unknown>) {
 		super(`signal/${code}`, message, context)
+	}
+}
+
+/**
+ * HB-1004 addendum 111/113/115/117/121: render an untrusted value
+ * for an error message without ever throwing — a value whose
+ * toString/valueOf (or a Symbol.toPrimitive) throws used to escape
+ * as that raw throw, replacing the structured error the caller was
+ * owed. The fallback names only the value's type, never its text.
+ */
+export const safeStringify = (value: unknown): string => {
+	try {
+		// HB-1018 addendum 73: the rendered echo is well-formed
+		// text — a lone surrogate in the source value (or one
+		// manufactured by a caller's truncation) must not ride
+		// into the error built from this string.
+		return toWellFormedText(String(value))
+	} catch {
+		return `<${value === null ? 'null' : typeof value}>`
+	}
+}
+
+/**
+ * HB-1004 addendum 111/113/115/121: render a foreign error's
+ * message defensively — a throwing message getter or a hostile
+ * toString inside a failure-conversion path used to replace the
+ * structured error being built. Capped like every other
+ * caller-supplied string.
+ */
+export const safeErrorMessage = (error: unknown): string => {
+	try {
+		const text: unknown = error instanceof Error ? error.message : String(error)
+		// HB-1018 addendum 73: cap without splitting a surrogate
+		// pair, and never echo a lone surrogate the source
+		// message already carried.
+		return typeof text === 'string' ? sliceWellFormed(toWellFormedText(text), 512) : 'unknown error'
+	} catch {
+		return 'unknown error'
 	}
 }
 

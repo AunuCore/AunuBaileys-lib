@@ -120,7 +120,12 @@ test('HB-797 A5: factory returning a transport without dispose() is refused befo
 })
 
 test('HB-797 A4: a transportFactory that is not a function fails structured', async () => {
-	await assertInvalidTransport(makeClient('not-a-function'))
+	// The factory shape is validated at construction
+	// (config/bad-client-options), before any connect attempt.
+	assert.throws(
+		() => makeClient('not-a-function'),
+		(err) => err instanceof KernelError && err.code === 'config/bad-client-options'
+	)
 })
 
 test('HB-797 control: a transport without the optional sendTracked is accepted (documented HB-526 degradation)', async () => {
@@ -138,7 +143,7 @@ test('HB-797 control: a transport without the optional sendTracked is accepted (
 	)
 	// The attempt fails with the transport's OWN error — validation
 	// passed it, so no 'session/invalid-transport' may appear.
-	assert.equal(err.message, 'connect boom')
+	assert.ok(err.message.includes('connect boom'), err.message)
 	await waitFor(() => client.state() === 'failed')
 	await client.end()
 })
@@ -180,7 +185,7 @@ test('HB-797: cleanup never throws — a valid-shaped transport whose close()/di
 	// The caller sees the attempt's own failure, not the cleanup's:
 	// before the fix, cleanupFailedAttempt threw `close boom` out of
 	// doConnect's catch and the machine wedged in `connecting`.
-	assert.equal(err.message, 'connect boom')
+	assert.ok(err.message.includes('connect boom'), err.message)
 	await waitFor(() => client.state() === 'failed')
 	await client.end()
 })

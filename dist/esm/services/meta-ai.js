@@ -18,6 +18,7 @@
 // Every malformed input is a structured KernelError with a stable
 // 'meta-ai/...' code — never a raw throw.
 import { KernelError } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { aesGcmDecrypt, aesGcmEncrypt, hkdfSha256 } from '../kernel/session/crypto.js';
 import { parseMessageProto } from './message-proto.js';
 /** HKDF info string for the bot message key schedule (wire fact; byte-identical). */
@@ -31,17 +32,25 @@ const MAX_CANDIDATES = 8;
 const MAX_RESPONSE_PARTS = 64;
 const MAX_RESPONSE_DEPTH = 8;
 const MAX_RESPONSE_TEXT = 100_000;
+/** HB-982 addendum 35: per-part caps — one part may not carry more text than the whole joined response, and a link is a URL, not a payload. */
+const MAX_RESPONSE_PART_TEXT = 100_000;
+const MAX_RESPONSE_URL_LENGTH = 8192;
+/** HB-982 addendum 35: total walk budget — breadth is capped, not only depth and part count. */
+const MAX_RESPONSE_VISITED = 4096;
 const utf8 = (value) => Buffer.from(value, 'utf8');
 const fail = (code, message, context) => {
     throw new KernelError(`meta-ai/${code}`, message, context);
 };
 const requireSecret = (secret) => {
-    if (!(secret instanceof Uint8Array) || secret.length !== SECRET_LENGTH) {
+    // HB-1004 addendum 91: judge the intrinsic length — a
+    // 16-byte secret claiming 32 through a shadowed length
+    // derived a bot key from the wrong material.
+    if (!(secret instanceof Uint8Array) || intrinsicByteLength(secret) !== SECRET_LENGTH) {
         fail('invalid-secret', `a bot message secret must be a ${SECRET_LENGTH}-byte Uint8Array`, {
-            length: secret instanceof Uint8Array ? secret.length : -1
+            length: secret instanceof Uint8Array ? intrinsicByteLength(secret) : -1
         });
     }
-    return secret;
+    return copyIntrinsicBytes(secret);
 };
 const sanitiseCandidates = (candidates) => {
     if (candidates === undefined) {
@@ -71,12 +80,12 @@ export const deriveBotMessageKey = (secret, messageId) => {
 /** Decrypt one framed msmsg body, trying the candidate (message id, target JID) combinations in order. */
 export const decryptMsmsgBotMessage = (input) => {
     const secret = requireSecret(input.secret);
-    if (!(input.encrypted instanceof Uint8Array) || input.encrypted.length < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1) {
+    if (!(input.encrypted instanceof Uint8Array) || intrinsicByteLength(input.encrypted) < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1) {
         fail('payload-too-short', 'an msmsg body must carry a 12-byte IV, at least one ciphertext byte, and the 16-byte GCM tag', {
-            length: input.encrypted instanceof Uint8Array ? input.encrypted.length : -1
+            length: input.encrypted instanceof Uint8Array ? intrinsicByteLength(input.encrypted) : -1
         });
     }
-    const encrypted = input.encrypted;
+    const encrypted = copyIntrinsicBytes(input.encrypted);
     const iv = encrypted.subarray(0, GCM_IV_LENGTH);
     const body = encrypted.subarray(GCM_IV_LENGTH);
     const messageIds = sanitiseCandidates(input.messageIdCandidates);
@@ -105,22 +114,47 @@ export const decryptMsmsgBotMessage = (input) => {
 };
 /** The reverse direction over the same primitives: frame a bot plaintext as an msmsg body. */
 export const encryptMsmsgBotMessage = (input) => {
-    const secret = requireSecret(input.secret);
-    if (!(input.iv instanceof Uint8Array) || input.iv.length !== GCM_IV_LENGTH) {
+    // HB-1004 addendum 87: snapshot every field exactly once
+    // and copy the byte fields before use. The IV was read
+    // four times (check, length, encrypt, frame prefix), so
+    // a getter flipping between reads framed a prefix that
+    // was not the IV the body was encrypted under — the
+    // result could not decrypt even by its own inverse; a
+    // targetJid flipping to a non-string escaped as a raw
+    // TypeError, breaking this module's structured-error
+    // promise.
+    if (!input || typeof input !== 'object') {
+        fail('invalid-input', 'an msmsg encrypt input must be an object');
+    }
+    const secretRaw = input.secret;
+    const ivRaw = input.iv;
+    const plaintextRaw = input.plaintext;
+    const messageId = input.messageId;
+    const targetJid = input.targetJid;
+    const secret = new Uint8Array(requireSecret(secretRaw));
+    if (!(ivRaw instanceof Uint8Array) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
         fail('invalid-iv', `an msmsg IV must be ${GCM_IV_LENGTH} bytes`, {
-            length: input.iv instanceof Uint8Array ? input.iv.length : -1
+            length: ivRaw instanceof Uint8Array ? intrinsicByteLength(ivRaw) : -1
         });
     }
-    if (!(input.plaintext instanceof Uint8Array) || input.plaintext.length === 0) {
+    if (!(plaintextRaw instanceof Uint8Array) || intrinsicByteLength(plaintextRaw) === 0) {
         fail('invalid-plaintext', 'an msmsg plaintext must be a non-empty Uint8Array');
     }
-    const key = deriveBotMessageKey(secret, input.messageId);
-    const body = aesGcmEncrypt(key, input.iv, input.plaintext, input.targetJid === undefined ? undefined : utf8(input.targetJid));
-    return Buffer.concat([Buffer.from(input.iv), body]);
+    if (messageId !== undefined && typeof messageId !== 'string') {
+        fail('invalid-message-id', 'an msmsg messageId must be a string when present', { received: typeof messageId });
+    }
+    if (targetJid !== undefined && typeof targetJid !== 'string') {
+        fail('invalid-target-jid', 'an msmsg targetJid must be a string when present', { received: typeof targetJid });
+    }
+    const iv = copyIntrinsicBytes(ivRaw);
+    const plaintext = copyIntrinsicBytes(plaintextRaw);
+    const key = deriveBotMessageKey(secret, messageId);
+    const body = aesGcmEncrypt(key, iv, plaintext, targetJid === undefined ? undefined : utf8(targetJid));
+    return Buffer.concat([Buffer.from(iv), body]);
 };
 /** Decode a decrypted msmsg body as an ordinary message proto. */
 export const decodeDecryptedMsmsgMessage = (plaintext) => {
-    if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
+    if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) === 0) {
         fail('invalid-plaintext', 'a decrypted msmsg body must be a non-empty Uint8Array');
     }
     try {
@@ -146,17 +180,28 @@ export const parseUnifiedResponseData = (data) => {
     const urls = [];
     const pushText = (text) => {
         if (text.length > 0 && parts.length < MAX_RESPONSE_PARTS) {
-            parts.push({ type: 'text', text });
+            // HB-982 addendum 35: cap the part itself — the
+            // joined-text slice at the end left a 5,000,000-
+            // character part riding in the result whole.
+            parts.push({ type: 'text', text: text.slice(0, MAX_RESPONSE_PART_TEXT) });
         }
     };
     const pushUrl = (url) => {
-        if ((url.startsWith('https://') || url.startsWith('http://')) && parts.length < MAX_RESPONSE_PARTS) {
+        if (url.length <= MAX_RESPONSE_URL_LENGTH &&
+            (url.startsWith('https://') || url.startsWith('http://')) &&
+            parts.length < MAX_RESPONSE_PARTS) {
             parts.push({ type: 'link', url });
             urls.push(url);
         }
     };
+    let visited = 0;
     const walk = (value, depth) => {
-        if (depth > MAX_RESPONSE_DEPTH || parts.length >= MAX_RESPONSE_PARTS) {
+        // HB-982 addendum 35: breadth is budgeted too — a
+        // 200,000-key record was walked whole (Object.entries
+        // materialised every key) even after the part cap was
+        // reached, because only the walk entry checked it.
+        visited += 1;
+        if (depth > MAX_RESPONSE_DEPTH || parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
             return;
         }
         if (typeof value === 'string') {
@@ -165,6 +210,9 @@ export const parseUnifiedResponseData = (data) => {
         }
         if (Array.isArray(value)) {
             for (const item of value) {
+                if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
+                    break;
+                }
                 walk(item, depth + 1);
             }
             return;
@@ -189,12 +237,21 @@ export const parseUnifiedResponseData = (data) => {
         }
         // Recurse into every remaining field: the response envelope's
         // nesting names vary, and the depth/part caps above keep the
-        // walk bounded regardless of shape.
-        for (const [key, field] of Object.entries(value)) {
+        // walk bounded regardless of shape. Keys are enumerated
+        // lazily (for-in, not Object.entries) and the loop stops
+        // the moment a cap is reached, so a wide record costs the
+        // budget, not its full breadth.
+        for (const key in value) {
+            if (!Object.prototype.hasOwnProperty.call(value, key)) {
+                continue;
+            }
+            if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
+                break;
+            }
             if (key === 'text' || key === 'caption' || key === 'body' || key === 'url' || key === 'link' || key === 'type') {
                 continue;
             }
-            walk(field, depth + 1);
+            walk(value[key], depth + 1);
         }
     };
     walk(data, 0);

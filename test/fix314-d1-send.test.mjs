@@ -139,7 +139,7 @@ const makeService = () => {
 
 const keylessImage = () => ({
 	image: {
-		url: 'https://mmg.example.test/mms/image/x',
+		url: 'https://mmg.whatsapp.net/mms/image/x',
 		mimetype: 'image/jpeg',
 		fileSha256: new Uint8Array(32).fill(5),
 		fileEncSha256: new Uint8Array(32).fill(6)
@@ -202,14 +202,16 @@ test('HB-973 add. 3: channel status posting refuses keyless non-plaintext media 
 			throw new Error('query is not used by these tests')
 		}
 	}
-	const service = new ChannelStatusService(port, async () => ({ viewerRole: 'OWNER' }))
+	const service = new ChannelStatusService(port, async () => ({ id: NEWSLETTER, viewerRole: 'OWNER' }))
 	await assert.rejects(
 		() => service.postStatus({ jid: NEWSLETTER, content: keylessImage(), type: 'image' }),
 		hasCode('messages/invalid-input')
 	)
 	const sender = makeNewsletterStatusSender(port)
-	assert.throws(() => sender.sendStatus({ jid: NEWSLETTER, content: keylessImage() }), hasCode('messages/invalid-input'))
-	assert.throws(
+	// HB-676 addendum 83: the factory sends are async (the sendNode
+	// handoff is awaited), so the media-gate refusal rejects.
+	await assert.rejects(() => sender.sendStatus({ jid: NEWSLETTER, content: keylessImage() }), hasCode('messages/invalid-input'))
+	await assert.rejects(
 		() => sender.publishChannelStatus({ jid: NEWSLETTER, id: 'S1', content: keylessImage(), type: 'image' }),
 		hasCode('messages/invalid-input')
 	)
@@ -224,7 +226,7 @@ test('HB-973 add. 3 control: channel status posting accepts keyed media', async 
 			throw new Error('query is not used by these tests')
 		}
 	}
-	const service = new ChannelStatusService(port, async () => ({ viewerRole: 'ADMIN' }))
+	const service = new ChannelStatusService(port, async () => ({ id: NEWSLETTER, viewerRole: 'ADMIN' }))
 	await service.postStatus({ jid: NEWSLETTER, content: keyedImage(), type: 'image' })
 	const sender = makeNewsletterStatusSender(port)
 	sender.sendStatus({ jid: NEWSLETTER, content: keyedImage() })
@@ -237,7 +239,7 @@ test('HB-973 add. 3 control: channel status posting accepts keyed media', async 
 test('HB-973 add. 4: send() refuses keyless non-plaintext media inside a forward, however deeply nested', async () => {
 	const { port, service } = makeService()
 	const keylessHalf = {
-		url: 'https://mmg.example.test/mms/image/s',
+		url: 'https://mmg.whatsapp.net/mms/image/s',
 		mimetype: 'image/webp',
 		fileSha256: new Uint8Array(32).fill(5),
 		fileEncSha256: new Uint8Array(32).fill(6)
@@ -411,7 +413,7 @@ test('HB-632 add. 3: onPlaceholderResend skips null entries and still remembers 
 		from: B_JID,
 		fromMe: false,
 		timestamp: 1700000000,
-		content: { image: { mediaKey: KEY, url: 'https://mmg.example.test/dl/x', viewOnce: true } }
+		content: { image: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/dl/x', viewOnce: true } }
 	}
 	assert.equal(downloader.onPlaceholderResend([null, good]), 1)
 	assert.ok(downloader.recentMessages.get('c1', 'm1') !== undefined)

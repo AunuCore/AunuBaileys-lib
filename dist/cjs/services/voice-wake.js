@@ -167,7 +167,16 @@ const bindVoiceRecognition = (port, options) => {
     const store = storeInput;
     const onWake = onWakeInput;
     const onInvalid = onInvalidInput;
-    let active = true;
+    // HB-899 addendum 5: the handler starts INERT and only goes
+    // live once the port's return has been validated as an
+    // unsubscribe function. Registering it live meant a port
+    // pushing synchronously inside subscribe() fired onWake
+    // before the binding existed — and when the return turned
+    // out not to be a function, the retained handler had
+    // already run. An inert handler a broken port retains can
+    // never fire.
+    let active = false;
+    let disposed = false;
     const unsubscribe = port.subscribe((transcript) => {
         if (!active) {
             return;
@@ -187,20 +196,38 @@ const bindVoiceRecognition = (port, options) => {
         }
     });
     if (typeof unsubscribe !== 'function') {
-        active = false;
         fail('invalid-port', 'a recognition port subscribe() must return an unsubscribe function', { scope });
     }
+    active = true;
     return {
         scope,
         get active() {
             return active;
         },
         dispose() {
-            if (!active) {
+            if (disposed) {
                 return;
             }
+            // HB-899 addendum 5: the binding is marked disposed
+            // only after the unsubscribe actually succeeds. A
+            // throwing unsubscribe used to escape raw after
+            // active was already cleared, so a second dispose
+            // no-op'ed and the subscription leaked forever
+            // (invariant A). Now the throw surfaces as the
+            // structured dispose failure and dispose() can be
+            // retried until the port releases the handler.
+            try {
+                ;
+                unsubscribe();
+            }
+            catch (error) {
+                fail('dispose-failed', 'the recognition port unsubscribe failed; dispose() can be retried', {
+                    scope,
+                    cause: error instanceof errors_js_1.KernelError ? error.code : 'unknown'
+                });
+            }
+            disposed = true;
             active = false;
-            unsubscribe();
         }
     };
 };

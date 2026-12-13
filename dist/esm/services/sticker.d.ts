@@ -41,6 +41,14 @@ export interface StickerUploadedMedia {
 export interface StickerUploadOptions {
     /** Upload through the recorded newsletter media paths (channel targets). */
     newsletter?: boolean;
+    /**
+     * Extra upload hosts the descriptor url may name, beyond
+     * the media host allowlist (HB-878 addendum 10): a host
+     * whose upload lands on its own hosts names them here
+     * explicitly; when present, the descriptor url's host
+     * must be allowlisted or listed.
+     */
+    allowedUploadHosts?: string[];
 }
 /**
  * Upload port: uploads raw bytes under a media type ('sticker' for

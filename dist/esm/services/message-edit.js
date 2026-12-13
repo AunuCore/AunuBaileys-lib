@@ -26,6 +26,7 @@
 import { createDecipheriv, createHmac } from 'node:crypto';
 import { formatJid, parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { parseMessageProto } from './message-proto.js';
 const GCM_TAG_LENGTH = 16;
 const GCM_IV_LENGTH = 12;
@@ -63,12 +64,16 @@ const extractNode = (message) => {
     return undefined;
 };
 const requireSecret = (secret) => {
-    if (!(secret instanceof Uint8Array) || secret.length !== MESSAGE_SECRET_LENGTH) {
+    // HB-1004 addendum 91: judge the intrinsic length — a
+    // 16-byte secret claiming 32 through a shadowed length
+    // derived a key from the wrong material instead of
+    // refusing as message-edit-secret-invalid.
+    if (!(secret instanceof Uint8Array) || intrinsicByteLength(secret) !== MESSAGE_SECRET_LENGTH) {
         throw new KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
-            length: secret instanceof Uint8Array ? secret.length : -1
+            length: secret instanceof Uint8Array ? intrinsicByteLength(secret) : -1
         });
     }
-    return secret;
+    return copyIntrinsicBytes(secret);
 };
 /** Normalise a JID for key derivation: it must parse as a JID, and any device suffix is stripped. */
 const requireNormalisedJid = (value, role) => {
@@ -129,16 +134,21 @@ export const decryptMessageEdit = (input) => {
             secretEncType: typeof node['secretEncType']
         });
     }
-    const payload = node['encPayload'];
-    if (!(payload instanceof Uint8Array) || payload.length === 0) {
+    const payloadRaw = node['encPayload'];
+    if (!(payloadRaw instanceof Uint8Array) || intrinsicByteLength(payloadRaw) === 0) {
         throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload');
     }
-    const iv = node['encIv'];
-    if (!(iv instanceof Uint8Array) || iv.length !== GCM_IV_LENGTH) {
+    // HB-1004 addendum 91: copy the intrinsic bytes once — the
+    // gates and the tag slicing below must describe the same
+    // payload a shadowed length claim cannot mis-slice.
+    const payload = copyIntrinsicBytes(payloadRaw);
+    const ivRaw = node['encIv'];
+    if (!(ivRaw instanceof Uint8Array) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
         throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
-            length: iv instanceof Uint8Array ? iv.length : -1
+            length: ivRaw instanceof Uint8Array ? intrinsicByteLength(ivRaw) : -1
         });
     }
+    const iv = copyIntrinsicBytes(ivRaw);
     const originalMsgId = requireOriginalMsgId(node);
     const key = deriveMessageEditKey(secret, originalMsgId, input.senderJid, input.editorJid);
     if (payload.length <= GCM_TAG_LENGTH) {

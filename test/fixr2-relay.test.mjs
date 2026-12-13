@@ -140,7 +140,7 @@ test('HB-615: the default cap is 500 waiting entries', async () => {
 
 test('HB-615: maxQueueSize is sanitised at the boundary', async () => {
 	const port = async () => 'ok'
-	for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5', 100_001]) {
+	for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '5', 100_001, 2.7]) {
 		assert.throws(
 			() => new SendQueue(port, { maxQueueSize: bad }),
 			(err) => err instanceof KernelError && err.code === 'runtime/send-queue-invalid-options',
@@ -148,7 +148,9 @@ test('HB-615: maxQueueSize is sanitised at the boundary', async () => {
 		)
 	}
 
-	// A fractional size floors: cap 2 admits 1 in flight + 2 waiting.
+	// HB-974 addendum 10: a fractional size is refused above,
+	// never floored into a cap the host did not configure.
+	// Cap 2 admits 1 in flight + 2 waiting.
 	let release
 	const gate = new Promise((resolve) => {
 		release = resolve
@@ -158,12 +160,12 @@ test('HB-615: maxQueueSize is sanitised at the boundary', async () => {
 			await gate
 			return 'sent'
 		},
-		{ maxQueueSize: 2.7 }
+		{ maxQueueSize: 2 }
 	)
 	const promises = [queue.send(CHAT, { text: 'a' }), queue.send(CHAT, { text: 'b' }), queue.send(CHAT, { text: 'c' })]
 	promises.forEach((p) => p.catch(() => {}))
 	await new Promise((resolve) => setTimeout(resolve, 20))
-	assert.equal(queue.pending, 2, 'maxQueueSize 2.7 floors to a cap of 2')
+	assert.equal(queue.pending, 2, 'maxQueueSize 2 caps waiting at 2')
 	await assert.rejects(queue.send(CHAT, { text: 'd' }), (err) => err.code === 'runtime/send-queue-full')
 	release()
 	await Promise.allSettled(promises)

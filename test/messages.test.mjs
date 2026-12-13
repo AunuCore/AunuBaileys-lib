@@ -621,8 +621,13 @@ test('fix: a retry receipt from a member re-sends the distribution to that membe
 	await waitFor(() => portA.messages().filter((node) => node.attrs.to === B_JID).length === 2, 're-sent distribution')
 	assert.equal(portA.messages().filter((node) => node.attrs.to === GROUP).length, 1)
 
-	// B missed the first distribution but, fed the re-sent one, can now
-	// decrypt the group message.
+	// B missed the first distribution. HB-1044: the re-sent
+	// distribution carries the chain at its running iteration, so
+	// the group message sent before it stays closed to B (the
+	// iteration-0 snapshot used to open it — and every other
+	// pre-join message — to anyone handed a distribution late).
+	// Recovery is the NEXT group message, decrypted under the
+	// re-sent chain.
 	const portB = new FakePort(b, B_JID)
 	const busB = new TypedBus()
 	const upsertsB = []
@@ -634,8 +639,13 @@ test('fix: a retry receipt from a member re-sends the distribution to that membe
 	portB.inject(stampFrom(resentDist))
 	await waitFor(() => upsertsB.length === 1, 'B upserts re-sent distribution')
 	portB.inject(stampFrom(groupStanza))
+	await new Promise((resolve) => setTimeout(resolve, 30))
+	assert.equal(upsertsB.length, 1, 'the pre-distribution group message stays closed to B')
+	await serviceA.send(GROUP, { text: 'sesudah retry' }, { groupMembers: [B_JID] })
+	const nextGroup = portA.messages().filter((node) => node.attrs.to === GROUP).at(-1)
+	portB.inject(stampFrom(nextGroup))
 	await waitFor(() => upsertsB.length === 2, 'B upserts group message after retry receipt')
-	assert.equal(upsertsB[1].content.text, 'untuk B saja')
+	assert.equal(upsertsB[1].content.text, 'sesudah retry')
 	assert.equal(portB.receipts().length, 2)
 	serviceA.dispose()
 	serviceB.dispose()

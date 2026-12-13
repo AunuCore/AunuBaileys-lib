@@ -17,10 +17,19 @@ import {
 	normalizeKeyMaterial
 } from '../dist/esm/kernel/session/index.js'
 import { WsTransport } from '../dist/esm/kernel/transport/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { decodeNode, encodeNode } from '../dist/esm/kernel/codec/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+// HB-625 addendum 19 / HB-795 addendum 30: normalize proves
+// pair consistency and identity != noise.
+const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const ID_PUB = Buffer.from(genuineIdentity.publicKey.slice(1)).toString('base64')
+const ID_PRIV = Buffer.from(genuineIdentity.privateKey).toString('base64')
+const NOISE_PUB = Buffer.from(genuineNoise.publicKey.slice(1)).toString('base64')
+const NOISE_PRIV = Buffer.from(genuineNoise.privateKey).toString('base64')
 
 test('key material normalization accepts Buffer, Uint8Array and base64', () => {
 	const raw = Buffer.alloc(32, 3)
@@ -46,8 +55,8 @@ test('key material normalization rejects bad shapes with structured errors', () 
 
 test('credentials normalize through the single boundary and snapshot-isolate', async () => {
 	const raw = {
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		identityKey: { public: ID_PUB, private: ID_PRIV },
+		noiseKey: { public: NOISE_PUB, private: NOISE_PRIV },
 		registrationId: 42,
 		me: { id: '12345@s.whatsapp.net' }
 	}
@@ -61,7 +70,7 @@ test('credentials normalize through the single boundary and snapshot-isolate', a
 	assert.deepEqual(loaded, creds)
 	loaded.identityKey.publicKey.fill(0) // mutating the loaded copy must not corrupt the store
 	const reloaded = await store.load()
-	assert.equal(reloaded.identityKey.publicKey[0], 7)
+	assert.equal(reloaded.identityKey.publicKey[0], genuineIdentity.publicKey[1])
 })
 
 test('credentials reject an out-of-range registration id', () => {

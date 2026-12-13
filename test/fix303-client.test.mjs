@@ -408,6 +408,34 @@ test('HB-705: rotating while closed reports failed and the next replenishment pu
 	}
 })
 
+// ---- HB-705 faset 1: rotation upload throws while open ------------------------
+
+test('HB-705 faset 1: a rotation whose upload throws is marked unpublished and retried on reconnect', async () => {
+	const rig = preKeyRig('50', 'error')
+	const { client, holder } = makeClient(rig, { initialCreds: registeredRaw(), reconnect: { enabled: false } })
+	const events = []
+	client.events.on('prekeys.upload', (payload) => events.push(payload))
+	try {
+		await client.connect()
+		assert.equal(client.session.state(), 'registered')
+		await waitFor(() => events.some((payload) => payload.status === 'sufficient'))
+		assert.equal(rig.uploads.length, 0)
+
+		await client.rotateSignedPreKey()
+		assert.deepEqual(events[events.length - 1], { status: 'failed', code: 'iq/error' })
+		assert.equal(rig.uploads.length, 1, 'the rotation upload was attempted and refused')
+
+		events.length = 0
+		holder.transport.drop()
+		await flush()
+		await client.connect()
+		await waitFor(() => rig.uploads.length >= 2)
+		assert.equal(rig.uploads.length, 2, 'the unpublished rotation must be retried on reconnect, not swallowed by sufficient')
+	} finally {
+		await client.end()
+	}
+})
+
 // ---- HB-685: never-settling creds store --------------------------------------
 
 test('HB-685: connect() rejects with creds-load-timeout when CredsStore.load() never settles', async () => {
@@ -762,12 +790,13 @@ test('HB-650: a response with the same id but the other query type does not sett
 // ---- pairing-code manager harness (HB-677, HB-677 add.1, HB-648) ---------------
 
 const PCM_KEY32 = Buffer.alloc(32, 7).toString('base64')
+const PCM_KEY32B = Buffer.alloc(32, 9).toString('base64')
 const PCM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcmBaseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: PCM_KEY32, private: PCM_KEY32 },
-		noiseKey: { public: PCM_KEY32, private: PCM_KEY32 },
+		noiseKey: { public: PCM_KEY32B, private: PCM_KEY32B },
 		registrationId: 42
 	})
 

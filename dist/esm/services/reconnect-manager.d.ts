@@ -7,6 +7,8 @@ export declare const RECONNECT_VERSION_TIMEOUT_MS = 10000;
 export declare const RECONNECT_CONNECT_TIMEOUT_MS = 30000;
 /** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
 export declare const RECONNECT_END_TIMEOUT_MS = 5000;
+/** Default grace past the requested delay before an injected sleep counts as never-settling (HB-798 addendum 2): the wait bound is the delay plus this grace. */
+export declare const RECONNECT_SLEEP_TIMEOUT_MS = 5000;
 /** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
 export declare const RECONNECT_ANTI_BAN_THRESHOLD = 3;
 /** Default window dangerous closes are counted over (HB-992). */
@@ -78,6 +80,8 @@ export interface ReconnectManagerOptions {
     connectTimeoutMs?: number;
     /** Bound on one socket end() call in ms (sanitised). Ending is best-effort: an end() that never settles is given up on at the bound, so dispose() always returns (HB-798). Default 5000. */
     endTimeoutMs?: number;
+    /** Grace in ms (sanitised) past the requested delay before an injected sleep counts as never-settling: the wait bound is the delay plus this grace, and a sleep still pending at the bound breaks its contract and gives up (HB-798 addendum 2). Default 5000. */
+    sleepTimeoutMs?: number;
     /** Injectable wait; tests pass an instant or scripted one. Defaults to a real timer owned by the instance. */
     sleep?: (ms: number) => Promise<void>;
     /** Anti-ban waiting policy (HB-992). Absent means the defaults; `false` disables waiting. */

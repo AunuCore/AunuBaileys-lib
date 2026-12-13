@@ -266,7 +266,7 @@ test('HB-609 add.1: a bundle that cannot be built aborts recovery — no reset, 
 	await waitFor(() => events.resetFailed.length === 1, 'session-reset-failed for the aborted attempt')
 	await settle()
 	assert.equal(events.resetFailed[0].code, 'messages/recovery-bundle-unavailable')
-	assert.equal(events.resetFailed[0].peerId, B_ID)
+	assert.equal(events.resetFailed[0].peerId, `${B_ID}.0`, 'HB-1045: the event names the failing device session slot')
 	assert.equal(rig.resets(), 0, 'the peer session was NOT destroyed for a bundle we could not build')
 	assert.equal(port.retryReceipts().length, 0, 'no bare retry receipt went out')
 	assert.equal(events.decryptFailures.length, 3)

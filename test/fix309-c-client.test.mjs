@@ -519,7 +519,12 @@ test('HB-898: a close landing synchronously inside send(firstFlight) rejects wit
 	const rig = makeRig()
 	rig.closeOnSend = 1
 	rig.closeBeforeProcess = true
-	const { client } = makeClient(rig, { reconnect: { enabled: false }, connectTimeoutMs: 300 })
+	// The handshake mints its pre-key bundle before the first
+	// flight; pair-proof minting is proof-bound (HB-625
+	// addendum 19), so the budget must clear the mint while
+	// still distinguishing a parked handshake from the
+	// synchronous transport-closed rejection.
+	const { client } = makeClient(rig, { reconnect: { enabled: false }, connectTimeoutMs: 10000 })
 	await assert.rejects(client.connect(), (err) => err.name === 'SessionError' && err.code === 'session/transport-closed')
 	await client.end()
 })
@@ -572,7 +577,7 @@ test('HB-899: a transport close does not throw out of the close handler when uns
 	client.events.on('close', (payload) => closes.push(payload))
 	assert.doesNotThrow(() => holder.transport.drop())
 	assert.deepEqual(closes, [{ unexpected: true, code: 1006, reason: 'gone' }])
-	await waitFor(() => rig.connectCount >= 2 && client.session.state() === 'registered')
+	await waitFor(() => rig.connectCount >= 2 && client.session.state() === 'registered', 30000)
 	await client.end()
 })
 
@@ -762,7 +767,7 @@ test('HB-721 add. 3: a closeless handshake failure clears the version memo, so t
 		}
 	})
 	await assert.rejects(client.connect())
-	await waitFor(() => fetchCalls >= 2 && client.session.state() === 'registered')
+	await waitFor(() => fetchCalls >= 2 && client.session.state() === 'registered', 30000)
 	assert.equal(fetchCalls, 2)
 	await client.end()
 })

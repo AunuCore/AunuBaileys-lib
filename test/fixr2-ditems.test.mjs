@@ -314,7 +314,7 @@ test('D-1505-A: other notices and malformed fanout notices are ignored; dispose 
 // ---- D-1506-A: media spoiler flag ----------------------------------------------
 
 const imageContent = () => ({
-	image: { url: 'https://media.example.test/x', mimetype: 'image/jpeg', fileSha256: SHA, mediaKey: KEY, directPath: '/x' }
+	image: { url: 'https://mmg.whatsapp.net/x', mimetype: 'image/jpeg', fileSha256: SHA, mediaKey: KEY, directPath: '/x' }
 })
 
 test('D-1506-A: withMediaSpoiler marks media content and only media content', () => {

@@ -25,7 +25,7 @@ const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
 const secret = new Uint8Array(32).fill(0x42)
 const media = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	mimetype: 'image/jpeg',
 	fileSha256: sha,
 	fileEncSha256: enc,
@@ -366,7 +366,7 @@ test('fix: a media key that is not exactly 32 bytes is rejected at the encode bo
 		.bytesField(
 			3,
 			new ProtoWriter()
-				.stringField(1, 'https://cdn.example.test/m/abc')
+				.stringField(1, 'https://mmg.whatsapp.net/m/abc')
 				.stringField(2, 'image/jpeg')
 				.bytesField(4, new Uint8Array(32).fill(0x11))
 				.bytesField(8, shortKey)

@@ -42,6 +42,14 @@ export interface SoundStickerUploadedMedia {
 export interface SoundStickerUploadOptions {
     /** Upload through the recorded newsletter media paths (channel targets). */
     newsletter?: boolean;
+    /**
+     * Extra upload hosts the descriptor urls may name, beyond
+     * the media host allowlist (HB-878 addendum 10): a host
+     * whose upload lands on its own hosts names them here
+     * explicitly; when present, each descriptor url's host
+     * must be allowlisted or listed.
+     */
+    allowedUploadHosts?: string[];
 }
 /**
  * Upload port: uploads raw bytes under a media type ('sticker' for

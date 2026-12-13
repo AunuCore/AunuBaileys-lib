@@ -22,8 +22,32 @@ const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', imp
 const GROUP = '120363012345678901@g.us'
 
 /** A bare conversion dir still needs a valid creds.json: a missing one is fatal to the whole conversion. */
+const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
+const genuineIdentity = await genuineProvider.identityKeyPair()
+const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const writeFixtureCreds = async (dir) => {
-	await fs.writeFile(path.join(dir, 'creds.json'), await fs.readFile(FIXTURE_CREDS, 'utf8'))
+	const creds = JSON.parse(await fs.readFile(FIXTURE_CREDS, 'utf8'))
+	// HB-625 addendum 19 / HB-1004 addendum 150: migration
+	// pre-validates pair consistency, so the fixture carries
+	// genuine pairs minted by a live provider.
+	creds.signedIdentityKey = {
+		public: { type: 'Buffer', data: [...genuineIdentity.publicKey.slice(1)] },
+		private: { type: 'Buffer', data: [...genuineIdentity.privateKey] }
+	}
+	creds.noiseKey = {
+		public: { type: 'Buffer', data: [...genuineNoise.publicKey.slice(1)] },
+		private: { type: 'Buffer', data: [...genuineNoise.privateKey] }
+	}
+	creds.signedPreKey = {
+		keyId: genuineBundle.signedPreKey.keyId,
+		keyPair: {
+			public: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.publicKey.slice(1)] },
+			private: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.privateKey] }
+		},
+		signature: { type: 'Buffer', data: [...genuineBundle.signedPreKey.signature] }
+	}
+	await fs.writeFile(path.join(dir, 'creds.json'), JSON.stringify(creds))
 }
 const enc = new TextEncoder()
 const dec = new TextDecoder()

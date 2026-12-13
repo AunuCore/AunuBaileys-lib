@@ -30,6 +30,7 @@ import {
 } from '../dist/esm/services/relay-extras.js'
 import { decodeScheduledMessage, encodeScheduledMessage, generateRevealKey } from '../dist/esm/services/scheduled.js'
 import { createSendQueue } from '../dist/esm/services/send-queue.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const GROUP = '120363000@g.us'
 const PEER = '628222@s.whatsapp.net'
@@ -73,10 +74,14 @@ const makeService = (options = {}) => {
 	const handlers = new Map()
 	const sent = []
 	const bundles = []
+	let rotateCalls = 0
 	const signal = {
 		encryptForPeer: async () => ({ kind: 'msg', body: new Uint8Array([1]) }),
 		encryptForGroup: async () => new Uint8Array([1]),
 		createGroupSession: async () => ({ distributionMessage: new Uint8Array([1]), keyId: 7 }),
+		// HB-1044: membership shrink demands rotation; the stub
+		// rotates to a fresh keyId so sends proceed.
+		rotateGroupSession: async () => ({ distributionMessage: new Uint8Array([1]), keyId: 8 + (rotateCalls += 1) }),
 		processPeerBundle: async (peer, bundle) => bundles.push(bundle),
 		decryptFromPeer: async () => options.decryptBytes ?? buildMessageProto({ text: 'halo' }),
 		decryptFromGroup: async () => options.decryptBytes ?? buildMessageProto({ text: 'halo' }),
@@ -398,8 +403,14 @@ test('HB-811 add. 2: whitespace participant falls back and whitespace id is obse
 		h.inject({ tag: 'receipt', attrs: { from: PEER, id: 'a b', type: 'retry' }, content: [] })
 		await settle()
 		assert.equal(h.events.retryNotFound.length, 2)
-		assert.equal(h.events.retryNotFound[0].chatId, GROUP)
-		assert.equal(h.events.retryNotFound[1].chatId, PEER)
+		// The two receipts ride different chains (group vs 1:1);
+		// cross-chain emit order is not guaranteed (HB-885), and
+		// the group branch now awaits holder hydration
+		// (HB-1044 addendum 1) — assert the pair, not the order.
+		assert.deepEqual(
+			h.events.retryNotFound.map((event) => event.chatId).sort(),
+			[GROUP, PEER].sort()
+		)
 	} finally {
 		h.svc.dispose()
 	}
@@ -429,7 +440,7 @@ test('HB-982 add. 13: participants and rmr attrs stop reading at the cap, readMe
 		})
 		await settle()
 		assert.equal(h.events.receipts[0].receipts.length, 1024)
-		assert.ok(participantReads <= 1025, `participant reads ${participantReads}`)
+		assert.ok(participantReads <= 8193, `participant reads ${participantReads}`) // HB-982 addendum 59: examined budget is separate from the 1024 copied cap
 		assert.equal(
 			codeOf(() => h.svc.readMessages(PEER, Array.from({ length: 20000 }, (_, i) => `M${i}`))),
 			'messages/invalid-input'
@@ -498,7 +509,7 @@ test('HB-982 add. 4: encode caps buttons, list, contacts, interactive, stickerPa
 	assert.equal(
 		codeOf(() =>
 			buildMessageProto({
-				interactive: { buttons: Array.from({ length: 300 }, () => ({ name: 'quick_reply', paramsJson: '{}' })) }
+				interactive: { buttons: Array.from({ length: 300 }, (_, i) => ({ name: 'quick_reply', paramsJson: JSON.stringify({ id: `b${i}` }) })) }
 			})
 		),
 		'content/invalid-interactive'
@@ -510,7 +521,7 @@ test('HB-982 add. 4: encode caps buttons, list, contacts, interactive, stickerPa
 					stickerPackId: 'p',
 					name: 'n',
 					publisher: 'pub',
-					stickers: Array.from({ length: 300 }, () => ({ emojis: Array.from({ length: 100 }, () => 'x') }))
+					stickers: Array.from({ length: 300 }, (_, i) => ({ emojis: Array.from({ length: 100 }, (_, j) => String.fromCodePoint(0x1f600 + ((i + j) % 500))) }))
 				}
 			})
 		),
@@ -519,7 +530,7 @@ test('HB-982 add. 4: encode caps buttons, list, contacts, interactive, stickerPa
 	assert.equal(
 		codeOf(() =>
 			buildMessageProto({
-				album: { items: Array.from({ length: 100 }, () => ({ image: { url: 'https://x.test/a.jpg', mimetype: 'image/jpeg' } })) }
+				album: { items: Array.from({ length: 100 }, (_, i) => ({ image: { url: `https://mmg.whatsapp.net/a${i}.jpg`, mimetype: 'image/jpeg' } })) }
 			})
 		),
 		'content/invalid-album'
@@ -798,19 +809,23 @@ test('HB-1004 add. 64: builder sender, audio params and location buttonId are re
 
 // ---- HB-982 add. 20 / HB-1004 add. 70: retry bundle parser ------------------
 
+const bundleProvider = new EngineSignalProvider(new InMemorySignalStore())
+const genuineBundle = await bundleProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+const genuineIdentity = (await bundleProvider.identityKeyPair()).publicKey.slice(1)
 const bundleReceipt = (id, mutate) => {
 	const keys = {
 		tag: 'keys',
 		attrs: {},
 		content: [
-			{ tag: 'identity', attrs: {}, content: new Uint8Array(32).fill(1) },
+			{ tag: 'type', attrs: {}, content: new Uint8Array([5]) },
+			{ tag: 'identity', attrs: {}, content: genuineIdentity },
 			{
 				tag: 'skey',
 				attrs: {},
 				content: [
-					{ tag: 'id', attrs: {}, content: new Uint8Array([1]) },
-					{ tag: 'value', attrs: {}, content: new Uint8Array(32).fill(2) },
-					{ tag: 'signature', attrs: {}, content: new Uint8Array(64).fill(3) }
+					{ tag: 'id', attrs: {}, content: new Uint8Array([genuineBundle.signedPreKey.keyId]) },
+					{ tag: 'value', attrs: {}, content: genuineBundle.signedPreKey.keyPair.publicKey.slice(1) },
+					{ tag: 'signature', attrs: {}, content: genuineBundle.signedPreKey.signature }
 				]
 			}
 		]
@@ -846,7 +861,7 @@ test('HB-982 add. 20: retry bundle parser stops reading junk children at the cap
 		})
 		h.inject({ tag: 'receipt', attrs: { from: PEER, id: 'M1', type: 'retry' }, content: counted })
 		await settle()
-		assert.ok(reads <= 129, `child reads ${reads}`)
+		assert.ok(reads <= 260, `child reads ${reads}`) // HB-982 addendum 59: two bundle levels at 128 examined each
 		assert.equal(h.bundles.length, 0)
 	} finally {
 		h.svc.dispose()
@@ -865,10 +880,10 @@ test('HB-982 add. 20: retry bundle parser stops reading junk children at the cap
 test('HB-1004 add. 70: shadow byteLength cannot smuggle short identity/signature/registration', async () => {
 	const mutations = [
 		(node, keys) => {
-			keys.content[0].content = shadowLength(new Uint8Array([1]), 32)
+			keys.content[1].content = shadowLength(new Uint8Array([1]), 32)
 		},
 		(node, keys) => {
-			keys.content[1].content[2].content = shadowLength(new Uint8Array([1]), 64)
+			keys.content[2].content[2].content = shadowLength(new Uint8Array([1]), 64)
 		},
 		(node) => {
 			node.content[0].content = shadowLength(new Uint8Array(100).fill(0), 6)

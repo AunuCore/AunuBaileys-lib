@@ -193,9 +193,14 @@ test('T4 dispose unregisters the handlers and a double start registers only once
 	assert.equal(events.length, 1, 'no event after dispose')
 })
 
-test('control: sendPresenceUpdate available still emits the unchanged self-echo', async (t) => {
+test('control: sendPresenceUpdate available still emits the self-echo', async (t) => {
 	const { service, events } = await makeService(t)
 	await service.sendPresenceUpdate('available')
 	await waitFor(() => events.length >= 1, 'self-echo presence.update')
-	assert.deepEqual(events, [{ id: ME_JID, presences: {} }])
+	// HB-795 addendum 38 (G49): the self-echo now carries
+	// its state under the canonical id, like the inbound shape.
+	assert.equal(events.length, 1)
+	assert.equal(events[0].id, ME_JID)
+	assert.equal(events[0].presences[ME_JID].lastKnownPresence, 'available')
+	assert.equal(typeof events[0].presences[ME_JID].lastSeen, 'number')
 })

@@ -29,7 +29,7 @@ export declare class PollManager {
     private readonly messages;
     private readonly polls;
     constructor(messages: MessagesService);
-    /** Create a poll through MessagesService.send and record it locally. Returns the stored poll. */
+    /** Create a poll through MessagesService.send and record it locally. Returns a copy of the stored poll. */
     createPoll(chatId: string, name: string, options: string[], opts?: {
         selectableCount?: number;
         messageSecret?: Uint8Array;

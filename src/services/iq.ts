@@ -12,15 +12,18 @@
 //   an empty result dressed up as success.
 
 import type { SessionPort } from '../client/client.js'
+import { classifyAddress } from '../identity/identity.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
+import { adoptThenable } from '../kernel/thenable.js'
 
-/** The server JID most iq namespaces are addressed to (wire fact; inbound from decodes as '@s.whatsapp.net' — see isServerJid, HB-1029). */
-export const SERVER_JID = 's.whatsapp.net'
+/** The server JID most iq namespaces are addressed to (wire fact: the recorded flow addresses server iqs to the JID-pair form '@s.whatsapp.net' — an empty user on the server domain — and inbound results decode `from` the same way. HB-1035 addendum 4: the bare spelling 's.whatsapp.net' encoded as a plain token instead of a JID pair, and the w:p ping addressed that way went unanswered in two field captures while JID-pair-addressed housekeeping resolved). */
+export const SERVER_JID = '@s.whatsapp.net'
 
-/** True for the bare server JID in either spelling ('@s.whatsapp.net' as decoded inbound, 's.whatsapp.net' as some callers/fixtures write it) — HB-1029. */
+/** True for the server JID in either spelling ('@s.whatsapp.net' canonical, 's.whatsapp.net' as some callers/fixtures still write it) — HB-1029. */
 export const isServerJid = (value: unknown): boolean =>
-	value === SERVER_JID || value === '@s.whatsapp.net'
+	value === SERVER_JID || value === 's.whatsapp.net'
 
 /** The group server JID used by group-level iq addressing (wire fact). */
 export const GROUP_SERVER_JID = '@g.us'
@@ -37,7 +40,7 @@ export const GROUP_SERVER_JID = '@g.us'
 // byte anywhere. Display text keeps its trim-empty guard elsewhere.
 export const MAX_IDENTIFIER_LENGTH = 256
 
-const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f]/
+const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 
 export const isCleanIdentifier = (value: unknown): value is string =>
 	typeof value === 'string' &&
@@ -62,19 +65,73 @@ export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag:
 		return
 	}
 
-	const content = node.content
+	// HB-1004 addenda 136/143: a throwing content/tag/iterator
+	// getter on a wire-shaped node reads as "no (further)
+	// children" — the guarded-access contract of this section —
+	// instead of escaping raw into the parser above.
+	let content: unknown
+	try {
+		content = node.content
+	} catch {
+		return
+	}
+
 	if (!Array.isArray(content)) {
 		return
 	}
 
-	for (const entry of content) {
-		if (typeof entry !== 'object' || entry === null) {
+	let iterator: Iterator<unknown>
+	try {
+		iterator = content[Symbol.iterator]()
+	} catch {
+		return
+	}
+
+	for (;;) {
+		// HB-1004 addendum 158: the step's own done/value reads
+		// sat outside the guard, so a host-assembled iterator
+		// answering null — or a step whose done/value getter
+		// throws — escaped raw past the "no (further)
+		// children" contract above. The reads share the
+		// next() guard, and a non-object step ends the walk.
+		let step: unknown
+		try {
+			step = iterator.next()
+		} catch {
+			return
+		}
+
+		if (typeof step !== 'object' || step === null) {
+			return
+		}
+
+		let entry: unknown
+		try {
+			if ((step as IteratorResult<unknown>).done) {
+				return
+			}
+
+			entry = (step as IteratorResult<unknown>).value
+		} catch {
+			return
+		}
+		// HB-975 addendum 40: an array carrying node
+		// properties is no child node — it decrypted and
+		// committed as an <enc> entry.
+		if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
 			continue
 		}
 
-		const tag: unknown = entry.tag
+		const child = entry as BinaryNode
+		let tag: unknown
+		try {
+			tag = child.tag
+		} catch {
+			continue
+		}
+
 		if (typeof tag === 'string') {
-			yield { tag, node: entry }
+			yield { tag, node: child }
 		}
 	}
 }
@@ -134,7 +191,14 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
 
 	// HB-1004 addendum 60: snapshot content once — re-reading it per
 	// branch let a flipping getter change the answer's type mid-check.
-	const content = node.content
+	// HB-1004 addendum 143: a throwing content getter reads as no
+	// text payload, like an absent one.
+	let content: unknown
+	try {
+		content = node.content
+	} catch {
+		return undefined
+	}
 	if (typeof content === 'string') {
 		return content
 	}
@@ -162,27 +226,64 @@ export const participantIdOf = (node: BinaryNode | undefined): string | undefine
 	// verbatim under the trim-only guard. A jid/lid must be a clean
 	// identifier; a bare phone number may still carry formatting
 	// spaces (digits are extracted) but never control bytes.
+	// HB-682 addendum 2: a participant identity is bound to
+	// the user domains — a channel/group/broadcast address in
+	// a participant slot names no participant, yet it used to
+	// be emitted and entered rosters as a ghost member. A
+	// wrong-domain value falls through to the next identity
+	// source instead of being returned.
+	// HB-849 addendum 6: the userpart's canonical spelling was
+	// never checked — a leading-zero participant
+	// ('00628111@s.whatsapp.net', '00123@lid') entered rosters
+	// verbatim as a ghost member no canonical lookup could
+	// match, and a device suffix split one member into two
+	// roster entries. A participant is a decimal userpart in
+	// canonical spelling, device-stripped; a non-canonical
+	// value falls through to the next identity source.
+	const canonicalUserAddress = (value: string): string | undefined => {
+		const kind = classifyAddress(value)
+		if (kind !== 'user-pn' && kind !== 'user-lid') {
+			return undefined
+		}
+
+		const parsed = parseJid(value)
+		if (parsed === undefined || !/^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user)) {
+			return undefined
+		}
+
+		return `${parsed.user}@${parsed.server}`
+	}
 	const jid = attrOf(node, 'jid')
 	if (isCleanIdentifier(jid)) {
-		return jid
+		const canonical = canonicalUserAddress(jid)
+		if (canonical !== undefined) {
+			return canonical
+		}
 	}
 
 	const phoneNumber = attrOf(node, 'phone_number')
-	if (phoneNumber && phoneNumber.length <= MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f]/.test(phoneNumber)) {
+	if (phoneNumber && phoneNumber.length <= MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(phoneNumber)) {
 		if (phoneNumber.includes('@')) {
 			if (isCleanIdentifier(phoneNumber)) {
-				return phoneNumber
+				const canonical = canonicalUserAddress(phoneNumber)
+				if (canonical !== undefined) {
+					return canonical
+				}
 			}
 		} else {
 			const digits = phoneNumber.replace(/\D/g, '')
-			if (digits.length > 0) {
+			if (/^(?:0|[1-9][0-9]{0,31})$/.test(digits)) {
 				return `${digits}@s.whatsapp.net`
 			}
 		}
 	}
 
 	const lid = attrOf(node, 'lid')
-	return isCleanIdentifier(lid) ? lid : undefined
+	if (isCleanIdentifier(lid) && classifyAddress(lid) === 'user-lid') {
+		return canonicalUserAddress(lid)
+	}
+
+	return undefined
 }
 
 /** Text payload of the first child with the given tag. */
@@ -192,7 +293,16 @@ export const childText = (node: BinaryNode | undefined, tag: string): string | u
 
 /** A string attribute, or undefined when absent/not a string. */
 export const attrOf = (node: BinaryNode | undefined, name: string): string | undefined => {
-	const value = node?.attrs?.[name]
+	// HB-1004 addenda 136/143: a throwing attrs getter reads as
+	// an absent attribute — parsers above already refuse or omit
+	// on absence, structurally.
+	let value: unknown
+	try {
+		value = node?.attrs?.[name]
+	} catch {
+		return undefined
+	}
+
 	return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
@@ -292,7 +402,7 @@ export class IqClient {
 		// a raw TypeError (mirrors the HB-776/HB-785 service guards).
 		// Every service that builds its client here (newsletter,
 		// mex-transport, privacy, business, …) inherits the guard.
-		if (typeof port !== 'object' || port === null) {
+		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
 			throw new KernelError('service/invalid-request', 'IqClient requires a session port', {})
 		}
 	}
@@ -316,7 +426,7 @@ export class IqClient {
 			},
 			...(content.length > 0 ? { content } : {})
 		}
-		const result = await this.port.query(node, request.timeoutMs)
+		const result = await adoptThenable(this.port.query(node, request.timeoutMs))
 		return requireIqResult(result, `${request.xmlns}:${request.type}`)
 	}
 
@@ -342,7 +452,7 @@ export class IqClient {
 			})
 		}
 
-		const result = await this.port.query({
+		const result = await adoptThenable(this.port.query({
 			tag: 'iq',
 			attrs: { type: 'get', to: SERVER_JID, xmlns: 'w:mex' },
 			content: [
@@ -352,7 +462,7 @@ export class IqClient {
 					content: new TextEncoder().encode(body)
 				}
 			]
-		})
+		}))
 		requireIqResult(result, 'w:mex')
 		const resultChild = childOf(result, 'result')
 		const raw = textOf(resultChild)

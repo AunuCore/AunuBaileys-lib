@@ -24,6 +24,23 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+
+// HB-625 addendum 19: adapter saves prove the record shape.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
 import { makeAuthStateFromStore, MemoryAuthKeyValueStore } from '../dist/esm/store/index.js'
 
 const enc = new TextEncoder()
@@ -52,9 +69,10 @@ test('HB-759 add.1: the adapter onEvict hook keeps hearing batches during a prol
 	// and every eviction batch must reach the hook. Pre-fix the
 	// sticky suppression delivered only the first batch (the
 	// counts proved the evictions kept happening).
-	await auth.signalStore.saveSession('zz-a', 'blob')
-	await auth.signalStore.saveSession('zz-b', 'blob')
-	await auth.signalStore.saveSession('zz-c', 'blob')
+	const sessionText = await genuineSessionText()
+	await auth.signalStore.saveSession('zz-a', sessionText)
+	await auth.signalStore.saveSession('zz-b', sessionText)
+	await auth.signalStore.saveSession('zz-c', sessionText)
 	assert.equal(auth.evictionCounts().session, 3, 'all three evictions are counted')
 	assert.equal(hookCalls, 3, 'all three eviction batches were delivered to the hook')
 })
@@ -111,7 +129,7 @@ test('HB-864/HB-890 (adapter): the auth-state signal store enumerates signed pre
 	await provider.generateSignedPreKey(7)
 	assert.deepEqual(await auth.signalStore.signedPreKeyIds(), [1, 7])
 
-	await auth.signalStore.saveSession('628111.1', 'blob')
+	await auth.signalStore.saveSession('628111.1', await genuineSessionText())
 	// HB-625 add. 8: peer identity keys are 33-byte prefixed keys.
 	await auth.signalStore.savePeerIdentity('628111.1', new Uint8Array(33).fill(5))
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['628111.1'])

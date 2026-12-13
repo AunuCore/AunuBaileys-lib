@@ -7,7 +7,8 @@
 // the shared handshake cipher key, and one handshake counter — exactly
 // the moving parts the XX pattern defines, nothing more.
 
-import { SessionError } from '../errors.js'
+import { safeStringify, SessionError } from '../errors.js'
+import { settleThenable } from '../thenable.js'
 import {
 	aesGcmDecrypt,
 	aesGcmEncrypt,
@@ -31,6 +32,57 @@ import {
 	type CertChain,
 	type ClientPayloadData
 } from './proto.js'
+
+// HB-1004 addendum 83: an own 'length'/'byteLength' property
+// shadows the typed-array accessors, so a 5-byte key claiming 32
+// passed the cipher gate and a 4-byte payload claiming 0 reached
+// a raw RangeError in framing. Read the prototype getter.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+// HB-1004 addendum 149: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view (incompatible receiver).
+// An unmeasurable view reports -1 — a length no exact-length
+// gate accepts — so every caller refuses it with its own
+// structured error instead of leaking the raw throw.
+const intrinsicByteLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		return -1
+	}
+}
+
+// HB-1004 addendum 156: slicing a host view goes through the
+// intrinsic TypedArray method captured here, never through
+// the view's own `subarray` member — an own-property shadow
+// on a genuine view passed the intrinsic length gates and
+// then threw a raw TypeError out of framing and the
+// transport cipher constructor.
+const typedArraySubarray = Uint8Array.prototype.subarray as (
+	this: Uint8Array,
+	begin?: number,
+	end?: number
+) => Uint8Array
+
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
+	typedArraySubarray.call(bytes, begin, end)
+
+// HB-1004 addendum 141: read one host-supplied value, converting a
+// throwing getter into the structured refusal for that boundary.
+const hostRead = <T>(read: () => T, code: string, message: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof SessionError) {
+			throw error
+		}
+
+		throw new SessionError(code, message)
+	}
+}
 
 /** Protocol name of the handshake suite, NUL-padded to the 32-byte hash width. Wire fact. */
 const PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8')
@@ -126,28 +178,35 @@ export const buildStreamIntro = (routingInfo?: Uint8Array): Uint8Array => {
 		throw new SessionError('bad-routing-info', 'routing info must be a Uint8Array of wire bytes')
 	}
 
-	if (!routingInfo || routingInfo.length === 0) {
+	const routingLength = routingInfo === undefined ? 0 : intrinsicByteLength(routingInfo)
+	// HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
+	// routing blob is malformed input, not an absent one.
+	if (routingLength < 0) {
+		throw new SessionError('bad-routing-info', 'routing info could not be measured (not a genuine byte view)')
+	}
+
+	if (!routingInfo || routingLength === 0) {
 		return Uint8Array.from(STREAM_HEADER_BYTES)
 	}
 
 	// The routed intro declares the routing length in 3 bytes; a longer
 	// blob would have its length silently truncated by the shifts below
 	// while the full blob is still written, corrupting the stream head.
-	if (routingInfo.length > MAX_WIRE_LENGTH) {
-		throw new SessionError('bad-routing-info', `routing info of ${routingInfo.length} bytes exceeds the 24-bit stream intro length`)
+	if (routingLength > MAX_WIRE_LENGTH) {
+		throw new SessionError('bad-routing-info', `routing info of ${routingLength} bytes exceeds the 24-bit stream intro length`)
 	}
 
-	const intro = new Uint8Array(2 + 1 + 1 + 3 + routingInfo.length + STREAM_HEADER_BYTES.length)
+	const intro = new Uint8Array(2 + 1 + 1 + 3 + routingLength + STREAM_HEADER_BYTES.length)
 	let offset = 0
 	intro[offset++] = 0x45 // 'E'
 	intro[offset++] = 0x44 // 'D'
 	intro[offset++] = 0
 	intro[offset++] = 1
-	intro[offset++] = (routingInfo.length >> 16) & 0xff
-	intro[offset++] = (routingInfo.length >> 8) & 0xff
-	intro[offset++] = routingInfo.length & 0xff
-	intro.set(routingInfo, offset)
-	offset += routingInfo.length
+	intro[offset++] = (routingLength >> 16) & 0xff
+	intro[offset++] = (routingLength >> 8) & 0xff
+	intro[offset++] = routingLength & 0xff
+	intro.set(intrinsicSubarray(routingInfo, 0, routingLength), offset)
+	offset += routingLength
 	intro.set(STREAM_HEADER_BYTES, offset)
 	return intro
 }
@@ -158,15 +217,23 @@ export const frameMessage = (payload: Uint8Array): Uint8Array => {
 		throw new SessionError('bad-frame', 'a frame payload must be a Uint8Array of wire bytes')
 	}
 
-	if (payload.length > MAX_WIRE_LENGTH) {
-		throw new SessionError('frame-too-large', `frame payload of ${payload.length} bytes exceeds the 24-bit wire length`)
+	const payloadLength = intrinsicByteLength(payload)
+	// HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
+	// payload must fail structured, never reach the framing
+	// copy below as a raw TypeError.
+	if (payloadLength < 0) {
+		throw new SessionError('bad-frame', 'a frame payload could not be measured (not a genuine byte view)')
 	}
 
-	const framed = new Uint8Array(3 + payload.length)
-	framed[0] = (payload.length >> 16) & 0xff
-	framed[1] = (payload.length >> 8) & 0xff
-	framed[2] = payload.length & 0xff
-	framed.set(payload, 3)
+	if (payloadLength > MAX_WIRE_LENGTH) {
+		throw new SessionError('frame-too-large', `frame payload of ${payloadLength} bytes exceeds the 24-bit wire length`)
+	}
+
+	const framed = new Uint8Array(3 + payloadLength)
+	framed[0] = (payloadLength >> 16) & 0xff
+	framed[1] = (payloadLength >> 8) & 0xff
+	framed[2] = payloadLength & 0xff
+	framed.set(intrinsicSubarray(payload, 0, payloadLength), 3)
 	return framed
 }
 
@@ -204,14 +271,17 @@ export class FrameReassembler {
 	private disposed = false
 
 	constructor(options: FrameReassemblerOptions = {}) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			// The `= {}` default only covers undefined; a null options
 			// object from a JS host is a structured failure (S-1850).
 			throw new SessionError('bad-frame-options', 'FrameReassembler options must be an object')
 		}
 
-		const partialFrameTimeoutMs = options.partialFrameTimeoutMs
-		const onPartialFrameTimeout = options.onPartialFrameTimeout
+		// HB-1004 addendum 149: a throwing options getter is a
+		// malformed options record, refused structured like
+		// every other host boundary in this module.
+		const partialFrameTimeoutMs = hostRead(() => options.partialFrameTimeoutMs, 'bad-frame-options', 'FrameReassembler options could not be read (an accessor threw)')
+		const onPartialFrameTimeout = hostRead(() => options.onPartialFrameTimeout, 'bad-frame-options', 'FrameReassembler options could not be read (an accessor threw)')
 		if (onPartialFrameTimeout !== undefined && typeof onPartialFrameTimeout !== 'function') {
 			throw new SessionError('bad-frame-options', 'onPartialFrameTimeout must be a function when supplied')
 		}
@@ -246,9 +316,21 @@ export class FrameReassembler {
 			})
 		}
 
-		if (chunk.length > 0) {
+		// HB-1004 addendum 90: count the intrinsic length — a
+		// shadowed claim of 0 dropped a real chunk silently, and
+		// an inflated claim corrupted the buffered count into a
+		// raw RangeError on the next push.
+		const chunkLength = intrinsicByteLength(chunk)
+		// HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
+		// chunk must fail structured — silently treating it as
+		// zero bytes would drop wire data without a trace.
+		if (chunkLength < 0) {
+			throw new SessionError('bad-frame', 'a frame chunk could not be measured (not a genuine byte view)')
+		}
+
+		if (chunkLength > 0) {
 			this.absorb(chunk)
-			this.buffered += chunk.length
+			this.buffered += chunkLength
 		}
 
 		const frames: Uint8Array[] = []
@@ -378,7 +460,9 @@ export class FrameReassembler {
 						// An async callback is legal for a void type; its
 						// rejection must not orphan from the timer
 						// (HB-676 add. 25).
-						void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+						// HB-676 addendum 68: settle whatever then()
+						// returns as well as the callback result.
+						settleThenable(result)
 					}
 				}
 			} catch {
@@ -393,7 +477,10 @@ export class FrameReassembler {
 
 	/** Append one arrival, preserving byte order across the segment list and the scratch tail. */
 	private absorb(chunk: Uint8Array): void {
-		if (chunk.length >= REASSEMBLER_DIRECT_SEGMENT_BYTES) {
+		// HB-1004 addendum 90: every length decision below uses
+		// the intrinsic view length, never a shadowable claim.
+		const chunkLength = intrinsicByteLength(chunk)
+		if (chunkLength >= REASSEMBLER_DIRECT_SEGMENT_BYTES) {
 			// A large arrival is kept whole; pending scratch bytes came
 			// first, so the scratch is sealed into the list ahead of it.
 			// HB-1004 addendum 65: copy it — holding the caller's chunk
@@ -404,12 +491,12 @@ export class FrameReassembler {
 			return
 		}
 
-		if (this.scratchLength + chunk.length > this.scratch.length) {
-			this.growScratch(this.scratchLength - this.scratchStart + chunk.length)
+		if (this.scratchLength + chunkLength > this.scratch.length) {
+			this.growScratch(this.scratchLength - this.scratchStart + chunkLength)
 		}
 
-		this.scratch.set(chunk, this.scratchLength)
-		this.scratchLength += chunk.length
+		this.scratch.set(intrinsicSubarray(chunk, 0, chunkLength), this.scratchLength)
+		this.scratchLength += chunkLength
 	}
 
 	/** Move the scratch's live bytes into the segment list (ownership transfer, no copy). */
@@ -516,7 +603,7 @@ const MAX_FRAME_COUNTER = 0xffffffff
 
 const requireCounterStart = (value: number, direction: string): number => {
 	if (!Number.isInteger(value) || value < 0 || value > MAX_FRAME_COUNTER) {
-		throw new SessionError('bad-counter', `transport ${direction} counter must start as an integer in [0, 4294967295], got ${String(value)}`)
+		throw new SessionError('bad-counter', `transport ${direction} counter must start as an integer in [0, 4294967295], got ${safeStringify(value)}`)
 	}
 
 	return value
@@ -534,23 +621,28 @@ export class TransportCipher {
 		recvKey: Buffer,
 		initialCounters: { send?: number; receive?: number } = {}
 	) {
-		if (!(sendKey instanceof Uint8Array) || sendKey.length !== 32 || !(recvKey instanceof Uint8Array) || recvKey.length !== 32) {
+		if (
+			!(sendKey instanceof Uint8Array) ||
+			intrinsicByteLength(sendKey) !== 32 ||
+			!(recvKey instanceof Uint8Array) ||
+			intrinsicByteLength(recvKey) !== 32
+		) {
 			throw new SessionError('bad-counter', 'transport cipher keys must be 32-byte arrays')
 		}
 
-		this.sendKey = Buffer.from(sendKey)
-		this.recvKey = Buffer.from(recvKey)
+		this.sendKey = Buffer.from(intrinsicSubarray(sendKey, 0, intrinsicByteLength(sendKey)))
+		this.recvKey = Buffer.from(intrinsicSubarray(recvKey, 0, intrinsicByteLength(recvKey)))
 		// The `= {}` default only covers undefined: a null (or
 		// otherwise non-object) counters value from a JS host would
 		// dereference into a raw TypeError here (sweep fix, session).
-		if (!initialCounters || typeof initialCounters !== 'object') {
+		if (!initialCounters || typeof initialCounters !== 'object' || Array.isArray(initialCounters)) {
 			throw new SessionError('bad-counter', 'transport initial counters must be an object when supplied', {
-				received: initialCounters === null ? 'null' : typeof initialCounters
+				received: initialCounters === null ? 'null' : Array.isArray(initialCounters) ? 'array' : typeof initialCounters
 			})
 		}
 
-		const sendStart = initialCounters.send
-		const receiveStart = initialCounters.receive
+		const sendStart = hostRead(() => initialCounters.send, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
+		const receiveStart = hostRead(() => initialCounters.receive, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
 		this.sendCounter = requireCounterStart(sendStart ?? 0, 'send')
 		this.recvCounter = requireCounterStart(receiveStart ?? 0, 'receive')
 	}
@@ -566,7 +658,7 @@ export class TransportCipher {
 		// advance it after a successful encrypt — a failed encrypt
 		// used to consume a nonce, so the next valid frame failed
 		// authentication at the peer.
-		if (!(plaintext instanceof Uint8Array)) {
+		if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) < 0) {
 			throw new SessionError('bad-frame', 'transport plaintext must be a Uint8Array of wire bytes')
 		}
 
@@ -576,7 +668,7 @@ export class TransportCipher {
 	}
 
 	decrypt(ciphertext: Uint8Array): Buffer {
-		if (!(ciphertext instanceof Uint8Array)) {
+		if (!(ciphertext instanceof Uint8Array) || intrinsicByteLength(ciphertext) < 0) {
 			throw new SessionError('bad-frame', 'transport ciphertext must be a Uint8Array of wire bytes')
 		}
 
@@ -663,23 +755,34 @@ export const verifyCertChain = (
 	// The chain normally arrives via decodeCertChain, which guarantees
 	// the shape; a direct caller handing in anything else must get the
 	// structured certificate error, not a raw TypeError from a deref.
+	// HB-1004 addendum 141: snapshot the chain fields once under a
+	// guard — a throwing leaf/intermediate getter escaped raw
+	// instead of taking the structured certificate refusal.
+	const certFail = 'certificate chain could not be read (an accessor threw)'
+	const leaf = hostRead(() => (chain && typeof chain === 'object' && !Array.isArray(chain) ? chain.leaf : undefined), 'bad-certificate', certFail)
+	const intermediate = hostRead(() => (chain && typeof chain === 'object' && !Array.isArray(chain) ? chain.intermediate : undefined), 'bad-certificate', certFail)
+	const leafDetailsRaw = hostRead(() => (leaf && typeof leaf === 'object' && !Array.isArray(leaf) ? leaf.details : undefined), 'bad-certificate', certFail)
+	const leafSignatureRaw = hostRead(() => (leaf && typeof leaf === 'object' && !Array.isArray(leaf) ? leaf.signature : undefined), 'bad-certificate', certFail)
+	const intermediateDetailsRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !Array.isArray(intermediate) ? intermediate.details : undefined), 'bad-certificate', certFail)
+	const intermediateSignatureRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !Array.isArray(intermediate) ? intermediate.signature : undefined), 'bad-certificate', certFail)
 	if (
 		!chain ||
 		typeof chain !== 'object' ||
-		!(chain.leaf?.details instanceof Uint8Array) ||
-		!(chain.leaf?.signature instanceof Uint8Array) ||
-		!(chain.intermediate?.details instanceof Uint8Array) ||
-		!(chain.intermediate?.signature instanceof Uint8Array) ||
+		Array.isArray(chain) ||
+		!(leafDetailsRaw instanceof Uint8Array) ||
+		!(leafSignatureRaw instanceof Uint8Array) ||
+		!(intermediateDetailsRaw instanceof Uint8Array) ||
+		!(intermediateSignatureRaw instanceof Uint8Array) ||
 		!(rootPublicKey instanceof Uint8Array)
 	) {
 		throw new SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures')
 	}
 
 	const now = Number.isFinite(nowSeconds) ? Math.floor(nowSeconds) : Math.floor(Date.now() / 1000)
-	const leafDetailsBytes = Buffer.from(chain.leaf.details)
-	const leafSignature = Buffer.from(chain.leaf.signature)
-	const intermediateDetailsBytes = Buffer.from(chain.intermediate.details)
-	const intermediateSignature = Buffer.from(chain.intermediate.signature)
+	const leafDetailsBytes = Buffer.from(leafDetailsRaw)
+	const leafSignature = Buffer.from(leafSignatureRaw)
+	const intermediateDetailsBytes = Buffer.from(intermediateDetailsRaw)
+	const intermediateSignature = Buffer.from(intermediateSignatureRaw)
 	const rootKey = Buffer.from(rootPublicKey)
 	const leafDetails = decodeCertificateDetails(leafDetailsBytes)
 	const intermediateDetails = decodeCertificateDetails(intermediateDetailsBytes)
@@ -715,23 +818,36 @@ export const verifyCertChain = (
 
 /** HB-1004 add. 5/35: copy a validated key pair out of caller reach, reading each half once. */
 const snapshotKeyPair = (value: unknown): KeyPairBytes | undefined => {
-	if (!value || typeof value !== 'object') {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) {
 		return undefined
 	}
 
 	const pair = value as { publicKey?: unknown; privateKey?: unknown }
-	const publicKey = pair.publicKey
-	const privateKey = pair.privateKey
+	// HB-1004 addendum 141: a throwing key-half getter is a
+	// malformed pair, refused by the caller's structured error.
+	let publicKey: unknown
+	let privateKey: unknown
+	try {
+		publicKey = pair.publicKey
+		privateKey = pair.privateKey
+	} catch {
+		return undefined
+	}
+	// HB-1004 addendum 149: judge the intrinsic length, never
+	// the shadowable own `length` — a 5-byte public key
+	// claiming 32 used to pass construction and fail
+	// mid-handshake blaming the peer. A Proxy-wrapped half
+	// measures -1 and is refused the same way.
 	if (
 		!(publicKey instanceof Uint8Array) ||
-		publicKey.length !== 32 ||
+		intrinsicByteLength(publicKey) !== 32 ||
 		!(privateKey instanceof Uint8Array) ||
-		privateKey.length !== 32
+		intrinsicByteLength(privateKey) !== 32
 	) {
 		return undefined
 	}
 
-	return { publicKey: Buffer.from(publicKey), privateKey: Buffer.from(privateKey) }
+	return { publicKey: Buffer.from(publicKey.subarray(0, 32)), privateKey: Buffer.from(privateKey.subarray(0, 32)) }
 }
 
 /** HB-1004 add. 42: copy a validated cert chain out of caller reach, reading each field once. */
@@ -741,24 +857,41 @@ const snapshotCertChain = (value: unknown): CertChain | undefined => {
 	}
 
 	const chain = value as { leaf?: unknown; intermediate?: unknown }
-	const leaf = chain.leaf as { details?: unknown; signature?: unknown } | undefined
-	const intermediate = chain.intermediate as { details?: unknown; signature?: unknown } | undefined
-	const leafDetails = leaf && typeof leaf === 'object' ? leaf.details : undefined
-	const leafSignature = leaf && typeof leaf === 'object' ? leaf.signature : undefined
-	const intermediateDetails = intermediate && typeof intermediate === 'object' ? intermediate.details : undefined
-	const intermediateSignature = intermediate && typeof intermediate === 'object' ? intermediate.signature : undefined
+	// HB-1004 addendum 149: a throwing chain getter is a
+	// malformed chain, refused by the caller's structured
+	// error — and an unmeasurable (Proxy-wrapped) byte field
+	// is refused here instead of reaching Buffer.from raw.
+	let leafDetails: unknown
+	let leafSignature: unknown
+	let intermediateDetails: unknown
+	let intermediateSignature: unknown
+	try {
+		const leaf = chain.leaf as { details?: unknown; signature?: unknown } | undefined
+		const intermediate = chain.intermediate as { details?: unknown; signature?: unknown } | undefined
+		leafDetails = leaf && typeof leaf === 'object' ? leaf.details : undefined
+		leafSignature = leaf && typeof leaf === 'object' ? leaf.signature : undefined
+		intermediateDetails = intermediate && typeof intermediate === 'object' ? intermediate.details : undefined
+		intermediateSignature = intermediate && typeof intermediate === 'object' ? intermediate.signature : undefined
+	} catch {
+		return undefined
+	}
+
 	if (
 		!(leafDetails instanceof Uint8Array) ||
+		intrinsicByteLength(leafDetails) < 0 ||
 		!(leafSignature instanceof Uint8Array) ||
+		intrinsicByteLength(leafSignature) < 0 ||
 		!(intermediateDetails instanceof Uint8Array) ||
-		!(intermediateSignature instanceof Uint8Array)
+		intrinsicByteLength(intermediateDetails) < 0 ||
+		!(intermediateSignature instanceof Uint8Array) ||
+		intrinsicByteLength(intermediateSignature) < 0
 	) {
 		return undefined
 	}
 
 	return {
-		leaf: { details: Buffer.from(leafDetails), signature: Buffer.from(leafSignature) },
-		intermediate: { details: Buffer.from(intermediateDetails), signature: Buffer.from(intermediateSignature) }
+		leaf: { details: Buffer.from(leafDetails.subarray(0, intrinsicByteLength(leafDetails))), signature: Buffer.from(leafSignature.subarray(0, intrinsicByteLength(leafSignature))) },
+		intermediate: { details: Buffer.from(intermediateDetails.subarray(0, intrinsicByteLength(intermediateDetails))), signature: Buffer.from(intermediateSignature.subarray(0, intrinsicByteLength(intermediateSignature))) }
 	}
 }
 
@@ -791,7 +924,7 @@ export class NoiseInitiator {
 	private stage: InitiatorStage = 'start'
 
 	constructor(options: InitiatorOptions) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
 
@@ -800,21 +933,27 @@ export class NoiseInitiator {
 		// answered validly for validation and differently at flight
 		// time (identity B / username 999, a shapeless ephemeral, a
 		// string prologue) used to rewrite the handshake mid-flight.
-		const identity = snapshotKeyPair(options.identity)
-		const ephemeralOption = options.ephemeral
+		const optFail = 'NoiseInitiator options could not be read (an accessor threw)'
+		const identity = snapshotKeyPair(hostRead(() => options.identity, 'bad-noise-options', optFail))
+		const ephemeralOption = hostRead(() => options.ephemeral, 'bad-noise-options', optFail)
 		const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption)
-		const prologue = options.prologue
-		const clientPayload = options.clientPayload
-		const certRootPublicKey = options.certRootPublicKey
-		const certRootSerial = options.certRootSerial
-		const certNowSeconds = options.certNowSeconds
+		const prologue = hostRead(() => options.prologue, 'bad-noise-options', optFail)
+		const clientPayload = hostRead(() => options.clientPayload, 'bad-noise-options', optFail)
+		const certRootPublicKey = hostRead(() => options.certRootPublicKey, 'bad-noise-options', optFail)
+		const certRootSerial = hostRead(() => options.certRootSerial, 'bad-noise-options', optFail)
+		const certNowSeconds = hostRead(() => options.certNowSeconds, 'bad-noise-options', optFail)
+		// HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
+		// prologue or cert root is refused here, structured,
+		// instead of reaching Buffer.from as a raw throw.
 		if (
 			!identity ||
 			(ephemeralOption !== undefined && !ephemeral) ||
 			!(prologue instanceof Uint8Array) ||
+			intrinsicByteLength(prologue) < 0 ||
 			!clientPayload ||
 			typeof clientPayload !== 'object' ||
-			(certRootPublicKey !== undefined && !(certRootPublicKey instanceof Uint8Array))
+			Array.isArray(clientPayload) ||
+			(certRootPublicKey !== undefined && (!(certRootPublicKey instanceof Uint8Array) || intrinsicByteLength(certRootPublicKey) < 0))
 		) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
@@ -825,10 +964,10 @@ export class NoiseInitiator {
 		// caller mutating the payload object between flights cannot
 		// change what the finish flight carries.
 		this.clientPayloadBytes = encodeClientPayload(clientPayload)
-		this.certRootPublicKey = certRootPublicKey === undefined ? undefined : Buffer.from(certRootPublicKey)
+		this.certRootPublicKey = certRootPublicKey === undefined ? undefined : Buffer.from(intrinsicSubarray(certRootPublicKey, 0, intrinsicByteLength(certRootPublicKey)))
 		this.certRootSerial = certRootSerial
 		this.certNowSeconds = certNowSeconds
-		this.core = new NoiseCore(Buffer.from(prologue))
+		this.core = new NoiseCore(Buffer.from(intrinsicSubarray(prologue, 0, intrinsicByteLength(prologue))))
 		this.core.authenticate(this.ephemeral.publicKey)
 	}
 
@@ -939,7 +1078,7 @@ export class NoiseResponder {
 	private stage: ResponderStage = 'start'
 
 	constructor(options: ResponderOptions) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 
@@ -947,19 +1086,25 @@ export class NoiseResponder {
 		// prologue and certChain once at construction — a certChain
 		// getter answering validly then null used to throw a raw
 		// TypeError mid-flight.
-		const identity = snapshotKeyPair(options.identity)
-		const ephemeralOption = options.ephemeral
+		// HB-1004 addendum 149: the snapshot reads themselves are
+		// guarded like the initiator's (addendum 141) — a
+		// throwing options getter escaped raw from here, and an
+		// unmeasurable (Proxy-wrapped) prologue reached
+		// Buffer.from unguarded.
+		const optFail = 'NoiseResponder options could not be read (an accessor threw)'
+		const identity = snapshotKeyPair(hostRead(() => options.identity, 'bad-noise-options', optFail))
+		const ephemeralOption = hostRead(() => options.ephemeral, 'bad-noise-options', optFail)
 		const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption)
-		const prologue = options.prologue
-		const certChain = snapshotCertChain(options.certChain)
-		if (!identity || (ephemeralOption !== undefined && !ephemeral) || !(prologue instanceof Uint8Array) || !certChain) {
+		const prologue = hostRead(() => options.prologue, 'bad-noise-options', optFail)
+		const certChain = snapshotCertChain(hostRead(() => options.certChain, 'bad-noise-options', optFail))
+		if (!identity || (ephemeralOption !== undefined && !ephemeral) || !(prologue instanceof Uint8Array) || intrinsicByteLength(prologue) < 0 || !certChain) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 
 		this.identity = identity
 		this.ephemeral = ephemeral ?? generateX25519KeyPair()
 		this.certChainBytes = encodeCertChain(certChain)
-		this.core = new NoiseCore(Buffer.from(prologue))
+		this.core = new NoiseCore(Buffer.from(intrinsicSubarray(prologue, 0, intrinsicByteLength(prologue))))
 	}
 
 	private requireStage(expected: ResponderStage, action: string): void {

@@ -1,4 +1,4 @@
-import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js';
+import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
 import { type SenderKeyState, type SignalStore, type StoredIdentityKeyPair } from './signal-store.js';
 /**
  * Which collection an eviction came from. The event carries the kind
@@ -33,6 +33,7 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly peerIdentities;
     private readonly senderKeyStates;
     private readonly retiredSenderKeyIds;
+    private readonly groupSenderKeyHolders;
     constructor(options?: InMemorySignalStoreOptions);
     /**
      * Capacity evictions so far, per collection kind. A read-only
@@ -41,7 +42,8 @@ export declare class InMemorySignalStore implements SignalStore {
     evictionCounts(): Record<SignalStoreEvictionKind, number>;
     private notifyingEvictions;
     private evictionNoticeSuppressed;
-    private lastNotifiedEvictedKeys;
+    private lastNotifiedEvictedValues;
+    private isRescueHop;
     private noteEvictions;
     loadIdentity(): Promise<StoredIdentityKeyPair | undefined>;
     saveIdentity(identity: StoredIdentityKeyPair): Promise<void>;
@@ -71,5 +73,7 @@ export declare class InMemorySignalStore implements SignalStore {
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
     loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined>;
     saveRetiredSenderKeyIds(stateKey: string, keyIds: number[]): Promise<void>;
+    loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
+    saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
 }
 //# sourceMappingURL=memory-store.d.ts.map

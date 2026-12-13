@@ -12,6 +12,7 @@
 // the fragment and in the worker report.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -269,8 +270,11 @@ test('E: retention is bounded and expires; stop is idempotent', async () => {
 
 // ---------------------------------------------------------------- F: photo reactions
 
-const ANIMATED_WEBP = Buffer.from('524946461000000057454250565038580a00000002000000000000000000', 'hex')
-const STATIC_WEBP = Buffer.from('524946461000000057454250565038580a00000000000000000000000000', 'hex')
+// Structurally valid containers (HB-1037 addenda 2–3): the
+// animated fixture carries VP8X animation flag + ANIM + ANMF
+// frame evidence; the static one a bare VP8L image chunk.
+const ANIMATED_WEBP = Buffer.from('524946465400000057454250565038580a000000020000000900000b0000414e494d06000000000000000000414e4d46280000000000000000000900000b0000000000005650384c0f0000002f09c002000000000000000000000000', 'hex')
+const STATIC_WEBP = Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex')
 
 test('F: webp animation detection matches the golden fixtures', () => {
 	assert.equal(isWebp(ANIMATED_WEBP), true)
@@ -286,7 +290,7 @@ test('F: distinct stickers upload once and are reused; sends cycle to count', as
 	const reactions = new PhotoReactions({
 		upload: async (bytes) => {
 			uploads += 1
-			return { url: `https://media.example/${uploads}`, mimetype: 'image/webp', fileSha256: new Uint8Array(32), mediaKey: new Uint8Array(32) }
+			return { url: `https://mmg.whatsapp.net/${uploads}`, mimetype: 'image/webp', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32) }
 		},
 		send: async (chatId, content) => {
 			sent.push({ chatId, content })
@@ -309,7 +313,7 @@ test('F: distinct stickers upload once and are reused; sends cycle to count', as
 
 test('F: non-webp input without a converter port is the recorded deferred refusal', async () => {
 	const reactions = new PhotoReactions({
-		upload: async () => ({ url: 'https://media.example/x', mimetype: 'image/webp', fileSha256: new Uint8Array(32) }),
+		upload: async () => ({ url: 'https://mmg.whatsapp.net/x', mimetype: 'image/webp', fileSha256: new Uint8Array(32) }),
 		send: async () => {}
 	})
 	await assert.rejects(

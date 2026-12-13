@@ -156,7 +156,9 @@ test('HB-698 add. 22: dispose during encrypted-edit lookup stops emit and conten
 				secretEncType: 2
 			}
 		})
-		const store = { get: () => gate.then(() => undefined), getInbound: () => undefined, upsert: () => {} }
+		// HB-910 addendum 3: a peer editor's original is looked
+		// up through getInbound — gate both lookup surfaces.
+		const store = { get: () => gate.then(() => undefined), getInbound: () => gate.then(() => undefined), upsert: () => {} }
 		const h = makeHarness({ store }, { decryptFromPeer: async () => editProto })
 		h.svc.onContent = () => {
 			hookCalls += 1
@@ -315,7 +317,11 @@ test('HB-698 add. 23: dispose+restart during bundle processing stops the second 
 			encryptForPeer: async (peer) => {
 				encrypts += 1
 				h.state.encryptPeers.push(peer)
-				if (encrypts === 1) {
+				// HB-1045: the encrypt tries the per-device slot,
+				// then the legacy bare-name candidate — a fresh
+				// peer has no session under either, so both
+				// refuse before bundle processing starts.
+				if (encrypts <= 2) {
 					throw new SignalError('no-session', 'no session')
 				}
 				return { kind: 'pkmsg', body: new Uint8Array([1]) }
@@ -335,12 +341,12 @@ test('HB-698 add. 23: dispose+restart during bundle processing stops the second 
 	const pending = h.svc.send(PEER, { text: 'hi' }, { messageId: 'C2', peerBundle: bundle })
 	pending.catch(() => {})
 	await sleep(10)
-	assert.equal(encrypts, 1)
+	assert.equal(encrypts, 2)
 	h.svc.dispose()
 	h.svc.start()
 	release()
 	await assert.rejects(pending, (err) => err.code === 'messages/disposed')
-	assert.equal(encrypts, 1)
+	assert.equal(encrypts, 2)
 	assert.equal(h.sent.length, 0)
 	h.svc.dispose()
 })

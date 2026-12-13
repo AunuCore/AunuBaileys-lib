@@ -12,6 +12,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { MemoryAuthKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
 
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
@@ -59,7 +60,9 @@ test('HB-725: a just-saved pre-key with the smallest id is NOT evicted by its ow
 		await store.set(`default:pre-key:${i}`, '{}')
 	}
 
-	await auth.signalStore.savePreKey({ keyId: 1, keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) } })
+	// HB-625 addendum 19: saves prove pair consistency.
+	const genuinePair725 = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	await auth.signalStore.savePreKey({ keyId: 1, keyPair: genuinePair725 })
 	assert.ok(await auth.signalStore.loadPreKey(1), 'the just-saved smallest pre-key survives')
 	assert.equal(auth.evictionCounts().preKey, 1, 'exactly one older key was evicted to make room')
 })

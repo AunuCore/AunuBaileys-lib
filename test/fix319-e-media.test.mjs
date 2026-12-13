@@ -23,7 +23,8 @@ import { buildSoundSticker, sendSoundSticker } from '../dist/esm/services/sound-
 
 const hasCode = (code) => (error) => error && error.code === code
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10))
-const WEBP = new Uint8Array([0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+// HB-1037 addendum 2 fixture amendment: a real VP8L container.
+const WEBP = new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 const CHAT = '628111@s.whatsapp.net'
 
 // Minimal VP8L WebP the EXIF stamper can size (fix318 pattern).
@@ -108,12 +109,17 @@ const upload = (media, mediaKey = new Uint8Array(32).fill(9)) =>
 	media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey })
 
 const descriptor = (patch = {}) => ({
-	url: 'https://mmg.example.test/v/x',
+	url: 'https://mmg.whatsapp.net/v/x',
 	mimetype: 'image/webp',
-	fileSha256: new Uint8Array(32).fill(7),
+	// HB-957 addendum 2 fixture amendment: the hash of WEBP,
+	// the bytes every photo send below uploads.
+	fileSha256: new Uint8Array(createHash('sha256').update(WEBP).digest()),
+	// HB-957 addendum 3 + HB-1018 addendum 86 (G50): the
+	// descriptor names the 10x12 bytes and carries a key.
+	mediaKey: new Uint8Array(32).fill(9),
 	directPath: '/v/x',
-	width: 512,
-	height: 512,
+	width: 10,
+	height: 12,
 	...patch
 })
 
@@ -130,8 +136,8 @@ const photoReactions = (uploadPort) => {
 
 test('HB-974 add. 3: padded/internal-whitespace descriptor url and mimetype are refused and never cached', async () => {
 	for (const patch of [
-		{ url: ' https://mmg.example.test/v/x ' },
-		{ url: 'https://mmg.example.test/v/ x' },
+		{ url: ' https://mmg.whatsapp.net/v/x ' },
+		{ url: 'https://mmg.whatsapp.net/v/ x' },
 		{ mimetype: ' image/webp ' }
 	]) {
 		let uploads = 0
@@ -195,7 +201,7 @@ test('HB-1018 add. 25: control-bearing media_conn auth and upload-response locat
 })
 
 test('HB-1018 add. 25: photo-reaction key/descriptor and sound-sticker url/jid refuse controls', async () => {
-	const { reactions, sent } = photoReactions(async () => descriptor({ url: 'https://mmg.example.test/v/\u0001x' }))
+	const { reactions, sent } = photoReactions(async () => descriptor({ url: 'https://mmg.whatsapp.net/v/\u0001x' }))
 	await assert.rejects(
 		() => reactions.sendStickerReaction({ chat: '628111\u0001@s.whatsapp.net', id: 'M1' }, WEBP),
 		hasCode('runtime/photo-reaction-invalid-key')
@@ -211,7 +217,7 @@ test('HB-1018 add. 25: photo-reaction key/descriptor and sound-sticker url/jid r
 	assert.equal(sent.length, 0)
 	assert.equal(reactions.cachedUploads, 0)
 
-	const paddedUpload = async () => ({ url: 'https://cdn.example.test/\u0001x', fileSha256: new Uint8Array(32).fill(1) })
+	const paddedUpload = async (bytes) => ({ url: 'https://mmg.whatsapp.net/\u0001x', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()) })
 	await assert.rejects(
 		() => buildSoundSticker(paddedUpload, vp8lWebP(64, 64), new Uint8Array(100)),
 		hasCode('service/invalid-request')
@@ -293,7 +299,7 @@ test('HB-982 add. 11: sound-sticker mentions are capped before copying', async (
 			buildSoundSticker(
 				async () => {
 					uploads += 1
-					return { url: 'https://cdn.example.test/x', fileSha256: new Uint8Array(32).fill(1) }
+					return { url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(32).fill(1) }
 				},
 				vp8lWebP(64, 64),
 				new Uint8Array(100),
@@ -323,7 +329,7 @@ test('HB-982 add. 18: descriptor snapshot copies only recorded fields', async ()
 	const { reactions, sent } = photoReactions(async () => uploaded)
 	assert.equal(await reactions.sendStickerReaction({ chat: CHAT, id: 'M1' }, WEBP), 1)
 	assert.equal(extraReads, 0)
-	assert.equal(sent[0].content.sticker.url, 'https://mmg.example.test/v/x')
+	assert.equal(sent[0].content.sticker.url, 'https://mmg.whatsapp.net/v/x')
 	assert.equal(Object.keys(sent[0].content.sticker).some((field) => field.startsWith('extra')), false)
 })
 
@@ -355,6 +361,55 @@ test('HB-1004 add. 61: watcher snapshots options and pins onReaction once', asyn
 	watcher.stop()
 })
 
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	return new Uint8Array([
+		...page(0x02, 0, 0, head),
+		...page(0x00, 0, 1, tags),
+		...page(0x00, 960, 2, new Uint8Array([8, 1, 2, 3])),
+		...page(0x04, 1920, 3, new Uint8Array([8, 2, 3, 4]))
+	])
+})()
+
 test('HB-1004 add. 61: sound-sticker sender.send is pinned once', async () => {
 	let sendReads = 0
 	const sent = []
@@ -368,8 +423,8 @@ test('HB-1004 add. 61: sound-sticker sender.send is pinned once', async () => {
 			return async (jid, content) => sent.push({ jid, content })
 		}
 	}
-	const uploadPort = async () => ({ url: 'https://cdn.example.test/x', fileSha256: new Uint8Array(32).fill(1) })
-	await sendSoundSticker(sender, CHAT, vp8lWebP(64, 64), new Uint8Array(100), uploadPort)
+	const uploadPort = async (bytes) => ({ url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(9) })
+	await sendSoundSticker(sender, CHAT, vp8lWebP(64, 64), oggAudio, uploadPort)
 	assert.equal(sent.length, 1)
 	assert.equal(sent[0].jid, CHAT)
 })

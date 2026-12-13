@@ -22,7 +22,10 @@
 // message-proto.ts (share-phone 11, limit-sharing 27), and the rebuilt
 // rich message embedded whole as the edited message (field 14).
 
+import { classifyAddress } from '../identity/identity.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js'
 import {
 	buildMessageProto,
@@ -484,6 +487,28 @@ export const buildRichMessage = (primitives: readonly RichPrimitive[]): BuiltRic
 
 // ---- pending edit via protocol message ----------------------------------------------
 
+/**
+ * HB-953 addendum 3: key facets are addresses — the chat in a
+ * known chat domain, the participant a user address, both
+ * with digit user parts. A ghost domain or the status
+ * broadcast used to be encoded into the edit key verbatim.
+ */
+const isDigitChatKeyAddress = (value: string): boolean => {
+	const kind = classifyAddress(value)
+	const parsed = parseJid(value)
+	return (
+		(kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
+		parsed !== undefined &&
+		/^\d+$/.test(parsed.user)
+	)
+}
+
+const isDigitUserKeyAddress = (value: string): boolean => {
+	const kind = classifyAddress(value)
+	const parsed = parseJid(value)
+	return (kind === 'user-pn' || kind === 'user-lid') && parsed !== undefined && /^\d+$/.test(parsed.user)
+}
+
 const validateKey = (value: unknown): MessageKeyInput => {
 	if (!isRecord(value)) {
 		fail('rich-invalid-key', 'a rich edit needs the target message key as an object')
@@ -495,15 +520,18 @@ const validateKey = (value: unknown): MessageKeyInput => {
 	// HB-1018 addendum 11: key facets are identifiers — a
 	// whitespace-only or whitespace-bearing chat/id/participant
 	// is a ghost key, not a target.
+	// HB-1018 addendum 36: C0/DEL/C1/bidi/zero-width are not
+	// \s, yet a key facet carrying one is the same ghost key.
 	if (
 		typeof chat !== 'string' ||
 		chat.length === 0 ||
-		/\s/.test(chat) ||
+		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) ||
+		!isDigitChatKeyAddress(chat) ||
 		typeof id !== 'string' ||
 		id.length === 0 ||
-		/\s/.test(id)
+		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)
 	) {
-		fail('rich-invalid-key', 'a rich edit key needs non-empty chat and id strings without whitespace')
+		fail('rich-invalid-key', 'a rich edit key needs a chat address in a known domain with a digit user part and a non-empty id without whitespace')
 	}
 
 	const key: MessageKeyInput = { chat: chat as string, id: id as string }
@@ -518,8 +546,8 @@ const validateKey = (value: unknown): MessageKeyInput => {
 
 	const participant = record['participant']
 	if (participant !== undefined) {
-		if (typeof participant !== 'string' || participant.length === 0 || /\s/.test(participant)) {
-			fail('rich-invalid-key', 'a rich edit key participant must be a non-empty string without whitespace when present')
+		if (typeof participant !== 'string' || participant.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(participant) || !isDigitUserKeyAddress(participant)) {
+			fail('rich-invalid-key', 'a rich edit key participant must be a user address with a digit user part when present')
 		}
 
 		key.participant = participant as string
@@ -582,11 +610,14 @@ export const buildRichEdit = (keyInput: MessageKeyInput, primitives: readonly Ri
 
 /** Inverse of buildRichEdit: rejects anything that is not an edit protocol message carrying an embedded message. */
 export const parseRichEdit = (bytes: Uint8Array): ParsedRichEdit => {
-	if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+	// HB-1004 addendum 92: judge the intrinsic length — an
+	// empty array claiming bytes through a shadowed length
+	// passed this gate and died as a generic protobuf failure.
+	if (!(bytes instanceof Uint8Array) || intrinsicByteLength(bytes) === 0) {
 		fail('rich-edit-invalid', 'a rich edit must be a non-empty Uint8Array of protocol message bytes')
 	}
 
-	const outer = readProtoFields(bytes as Uint8Array)
+	const outer = readProtoFields(copyIntrinsicBytes(bytes))
 	const protocolBytes = outer.find((field) => field.field === 12)?.bytes
 	if (protocolBytes === undefined) {
 		fail('rich-edit-invalid', 'the message carries no protocol sub-message')

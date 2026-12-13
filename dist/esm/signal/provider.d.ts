@@ -34,6 +34,23 @@ export interface OwnPreKeyBundle {
     signedPreKeyChanged: boolean;
 }
 /**
+ * The recorded holders of one group's own sender-key chain
+ * (HB-1044 addendum 1): the session peer ids a distribution of
+ * the chain named by `keyId` was delivered to, plus the
+ * previous chain's holders still owed the current one
+ * (`previousHolders`, the HB-541 retry-answerability set).
+ * The messaging layer compares this snapshot against a send's
+ * member list to detect departures; persisting it through the
+ * provider keeps that detection alive across restarts, where
+ * a service-memory-only record silently reset the baseline
+ * and a member who left while offline kept decrypting.
+ */
+export interface GroupSenderKeyHolders {
+    keyId: number;
+    holders: string[];
+    previousHolders?: string[];
+}
+/**
  * The complete provider contract: identity, sessions, pre-keys, 1:1
  * ratchet traffic, and group sender-key traffic.
  */
@@ -134,10 +151,53 @@ export interface SignalProvider {
         body: Uint8Array;
     }>;
     decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>;
+    /**
+     * Return our own sender key for a group, minting it on first
+     * use. The distribution message always encodes the chain at
+     * its CURRENT iteration (HB-1044): a member handed it can
+     * decrypt from that iteration onward and cannot derive the
+     * message keys of earlier iterations, so pre-join history
+     * stays closed to late joiners. (The creation-time
+     * iteration-0 snapshot this used to hand back derived every
+     * earlier message key.)
+     */
     createGroupSession(groupId: string): Promise<{
         distributionMessage: Uint8Array;
         keyId: number;
     }>;
+    /**
+     * Replace our own sender key for a group with a fresh chain
+     * (HB-1044): a new key id, chain key and signing key,
+     * returned with the new chain's distribution message. The
+     * replaced key id is retired, so a delayed copy of its
+     * distribution can never resurrect the abandoned chain;
+     * receivers retire it the same way when the rotation
+     * distribution reaches them. Receiver states for other
+     * senders are untouched. Rotating a group with no own
+     * sender key yet mints one, exactly like
+     * `createGroupSession`. The caller must hand the returned
+     * distribution to every member that should keep reading the
+     * group — a member that never receives it keeps only the
+     * abandoned chain and cannot decrypt anything encrypted
+     * after the rotation. That is the point: rotation is how a
+     * departed member loses access to future group traffic.
+     */
+    rotateGroupSession(groupId: string): Promise<{
+        distributionMessage: Uint8Array;
+        keyId: number;
+    }>;
+    /**
+     * Optional holder-snapshot surface (HB-1044 addendum 1):
+     * load and save the recorded holders of our own sender-key
+     * chain for a group, so departure detection survives a
+     * restart. Answers undefined when no snapshot is recorded.
+     * A provider that omits the surface keeps departure
+     * detection in messaging-layer memory only, exactly the
+     * pre-addendum behaviour. The snapshot is bookkeeping, not
+     * key material: saving replaces the group's whole record.
+     */
+    loadGroupSenderKeyHolders?(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
+    saveGroupSenderKeyHolders?(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
     processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
     encryptForGroup(groupId: string, plaintext: Uint8Array): Promise<Uint8Array>;
     decryptFromGroup(groupId: string, senderId: string, body: Uint8Array): Promise<Uint8Array>;
@@ -173,6 +233,12 @@ export declare class UnconnectedSignalProvider implements SignalProvider {
         distributionMessage: Uint8Array;
         keyId: number;
     }>;
+    rotateGroupSession(): Promise<{
+        distributionMessage: Uint8Array;
+        keyId: number;
+    }>;
+    loadGroupSenderKeyHolders(): Promise<GroupSenderKeyHolders | undefined>;
+    saveGroupSenderKeyHolders(): Promise<void>;
     processGroupDistribution(): Promise<void>;
     encryptForGroup(): Promise<Uint8Array>;
     decryptFromGroup(): Promise<Uint8Array>;

@@ -630,6 +630,11 @@ test('HB-1004 add. 37: a flipping presence identity emits no empty-id update', a
 	port.me = me
 	const presence = new PresenceService(port, bus)
 	await presence.sendPresenceUpdate('available')
-	assert.deepEqual(events, [{ id: '628@s.whatsapp.net', presences: {} }])
+	// HB-795 addendum 38 (G49): the self-echo now carries
+	// its state under the canonical id, like the inbound shape.
+	assert.equal(events.length, 1)
+	assert.equal(events[0].id, '628@s.whatsapp.net')
+	assert.equal(events[0].presences['628@s.whatsapp.net'].lastKnownPresence, 'available')
+	assert.equal(typeof events[0].presences['628@s.whatsapp.net'].lastSeen, 'number')
 	assert.equal(port.sent.length, 1)
 })

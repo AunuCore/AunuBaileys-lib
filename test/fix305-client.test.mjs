@@ -311,9 +311,12 @@ test('HB-772: WsTransport with null or undefined options throws a structured Tra
 	ok.dispose()
 })
 
-test('HB-782: backoffDelay(0, null) degrades to the defaults instead of throwing a raw TypeError', () => {
-	assert.equal(backoffDelay(0, null), 1000)
-	assert.equal(backoffDelay(2, null), 4000)
+test('HB-782: backoffDelay(0, null) refuses structured instead of throwing a raw TypeError', () => {
+	// HB-975 addendum 29: a present null options container is a
+	// caller error, refused with the structured bad-options
+	// verdict — only an omitted options value defaults.
+	assert.throws(() => backoffDelay(0, null), (err) => err.code === 'transport/bad-options')
+	assert.throws(() => backoffDelay(2, null), (err) => err.code === 'transport/bad-options')
 	// Controls: the documented shapes keep their exact values.
 	assert.equal(backoffDelay(0), 1000)
 	assert.equal(backoffDelay(0, {}), 1000)
@@ -378,12 +381,13 @@ test('HB-676 add.4 control: a finite clock still shifts the window and un-latche
 // ---- pairing-code manager harness (HB-731, HB-677 add.2, HB-750 add.2) -----
 
 const PCM_KEY32 = Buffer.alloc(32, 7).toString('base64')
+const PCM_KEY32B = Buffer.alloc(32, 9).toString('base64')
 const PCM_REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcmBaseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: PCM_KEY32, private: PCM_KEY32 },
-		noiseKey: { public: PCM_KEY32, private: PCM_KEY32 },
+		noiseKey: { public: PCM_KEY32B, private: PCM_KEY32B },
 		registrationId: 42
 	})
 

@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { MemoryAuthKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
 
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
@@ -45,7 +45,8 @@ test('HB-625 add.1: InMemorySignalStore rejects a string identity instead of zer
 
 test('HB-625 add.1: a rejected string save leaves a previously stored valid identity untouched', async () => {
 	const store = new InMemorySignalStore()
-	const valid = { publicKey: prefixedPub(3), privateKey: bytes(32, 4) }
+	// HB-625 addendum 19: saves prove pair consistency.
+	const valid = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	await store.saveIdentity(valid)
 
 	await rejectsWithCode(
@@ -92,8 +93,28 @@ test('HB-625 add.1: InMemorySignalStore rejects a non-string session record at t
 	await rejectsWithCode(store.saveSession('peer@s.whatsapp.net', 42), 'signal/invalid-record')
 	assert.equal(await store.loadSession('peer@s.whatsapp.net'), undefined, 'no malformed session record was persisted')
 
-	await store.saveSession('peer@s.whatsapp.net', '{"_sessions":{}}')
-	assert.equal(await store.loadSession('peer@s.whatsapp.net'), '{"_sessions":{}}', 'valid session record roundtrips')
+	// HB-625 addendum 19: the save boundary refuses deep shapes
+	// the load guard rejects, so the roundtrip control is a
+	// genuine serialized session record from a live pair.
+	const bobStore = new InMemorySignalStore()
+	const bob = new EngineSignalProvider(bobStore)
+	const bundle = await bob.ownPreKeyBundle({ oneTimeCount: 1 })
+	const alice = new EngineSignalProvider(new InMemorySignalStore())
+	await alice.processPeerBundle('bob', {
+		registrationId: await bob.registrationId(),
+		identityKey: (await bob.identityKeyPair()).publicKey,
+		signedPreKey: {
+			keyId: bundle.signedPreKey.keyId,
+			publicKey: bundle.signedPreKey.keyPair.publicKey,
+			signature: bundle.signedPreKey.signature
+		},
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	const pk = await alice.encryptForPeer('bob', new TextEncoder().encode('hello'))
+	await bob.decryptFromPeer('alice', pk.kind, pk.body)
+	const genuine = await bobStore.loadSession('alice.1')
+	await store.saveSession('peer@s.whatsapp.net', genuine)
+	assert.equal(await store.loadSession('peer@s.whatsapp.net'), genuine, 'valid session record roundtrips')
 })
 
 test('HB-625 add.1 parity: the auth-state adapter rejects the same four shapes with structured errors', async () => {

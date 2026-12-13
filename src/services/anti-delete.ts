@@ -48,6 +48,30 @@ export interface DeletedMessageInfo {
 
 export type AntiDeleteHandler = (info: DeletedMessageInfo) => void | Promise<void>
 
+// HB-676 addendum 46: settle a host thenable and isolate whatever
+// its then() returns — a foreign then() may return a rejected
+// promise, which discarding the then() result orphaned. The
+// MessagesService.settleThenable pattern.
+const settleThenable = (
+	result: PromiseLike<unknown>,
+	onFulfilled: (() => void) | undefined,
+	onRejected: (err: unknown) => void
+): void => {
+	const returned: unknown = result.then(onFulfilled, onRejected)
+	if (
+		returned !== null &&
+		(typeof returned === 'object' || typeof returned === 'function') &&
+		typeof (returned as { then?: unknown }).then === 'function'
+	) {
+		void Promise.resolve(returned as PromiseLike<unknown>).then(undefined, () => {})
+	}
+}
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+	value !== null &&
+	(typeof value === 'object' || typeof value === 'function') &&
+	typeof (value as { then?: unknown }).then === 'function'
+
 export interface AntiDeleteOptions {
 	/** Retention cap; sanitised to a positive safe integer. Default 2,000 (recorded). */
 	maxMessages?: number
@@ -168,11 +192,11 @@ export class AntiDeleteWatcher {
 			// must neither blind this watcher nor orphan its promise.
 			try {
 				const result: unknown = previous?.(info)
-				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-					const then = (result as { then?: unknown }).then
-					if (typeof then === 'function') {
-						;(result as PromiseLike<unknown>).then(undefined, () => {})
-					}
+				if (isThenable(result)) {
+					// HB-676 addendum 46: isolate the then()
+					// RETURN value too — discarding it orphaned
+					// a rejected promise the then() produced.
+					settleThenable(result, undefined, () => {})
 				}
 			} catch {
 				// Previous-hook failures stay with that hook.
@@ -258,11 +282,26 @@ export class AntiDeleteWatcher {
 				...(retainedMessage !== undefined ? { message: copyStoredMessage(retainedMessage) } : {})
 			}
 			try {
-				const result = this.handler(payload)
-				if (result && typeof (result as Promise<void>).catch === 'function') {
-					;(result as Promise<void>).catch(() => {
-						this.handlerErrorCount += 1
-					})
+				const result: unknown = this.handler(payload)
+				// HB-676 addendum 46: a catch() RETURNING a rejected
+				// promise orphaned it (and never counted the
+				// failure). Settle thenables through the isolating
+				// pattern; a catch-only result gets its return
+				// isolated the same way.
+				const countFailure = (): void => {
+					this.handlerErrorCount += 1
+				}
+				if (isThenable(result)) {
+					settleThenable(result, undefined, countFailure)
+				} else if (
+					result !== null &&
+					(typeof result === 'object' || typeof result === 'function') &&
+					typeof (result as { catch?: unknown }).catch === 'function'
+				) {
+					const returned: unknown = (result as { catch: (onRejected: () => void) => unknown }).catch(countFailure)
+					if (isThenable(returned)) {
+						settleThenable(returned, undefined, countFailure)
+					}
 				}
 			} catch {
 				this.handlerErrorCount += 1

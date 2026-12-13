@@ -17,6 +17,21 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+
+// HB-625 addendum 19: saves prove the record shape.
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
 import { makeAuthStateFromStore, RedisKeyValueStore, SqlKeyValueStore } from '../dist/esm/store/auth-state.js'
 
 const hasCode = (code) => (err) => err && err.code === code
@@ -52,15 +67,20 @@ test('HB-936 add. 3: signed pre-key with a foreign private half is refused, not 
 	const bundleB = await b.ownPreKeyBundle({ oneTimeCount: 0 })
 	// Shape-valid, signature still verifies over the public half —
 	// only the private half belongs to another pair.
-	await storeA.saveSignedPreKey({
+	// HB-625 addendum 19: the save boundary refuses the
+	// foreign-half record, so inject it at load.
+	const foreignSigned = {
 		keyId: bundleA.signedPreKey.keyId,
 		keyPair: {
 			publicKey: bundleA.signedPreKey.keyPair.publicKey,
 			privateKey: bundleB.signedPreKey.keyPair.privateKey
 		},
 		signature: bundleA.signedPreKey.signature
-	})
-	const reloaded = new EngineSignalProvider(storeA)
+	}
+	const wrappedA = Object.create(storeA)
+	wrappedA.loadSignedPreKey = async (keyId) =>
+		keyId === undefined || keyId === foreignSigned.keyId ? foreignSigned : storeA.loadSignedPreKey(keyId)
+	const reloaded = new EngineSignalProvider(wrappedA)
 	await assert.rejects(reloaded.ownPreKeyBundle({ oneTimeCount: 0 }), hasCode('signal/corrupt-signed-pre-key'))
 })
 
@@ -72,24 +92,31 @@ test('HB-936 add. 3: one-time pre-key with a foreign private half is not re-offe
 	const bundleB = await b.ownPreKeyBundle({ oneTimeCount: 1 })
 	const first = await a.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: 'bob' })
 	const offered = first.preKeys[0]
-	await storeA.savePreKey({
+	// HB-625 addendum 19: inject the foreign-half record at load.
+	const foreignPreKey = {
 		keyId: offered.keyId,
 		keyPair: { publicKey: offered.keyPair.publicKey, privateKey: bundleB.preKeys[0].keyPair.privateKey }
-	})
+	}
+	const wrappedStoreA = Object.create(storeA)
+	wrappedStoreA.loadPreKey = async (keyId) => (keyId === foreignPreKey.keyId ? foreignPreKey : storeA.loadPreKey(keyId))
+	const aWrapped = new EngineSignalProvider(wrappedStoreA)
 	// The re-offer guard refuses the corrupt record and the bundle
 	// mints a fresh key instead of publishing the broken pair
 	// again (pre-fix the same corrupt id came back).
-	const second = await a.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: 'bob' })
+	const second = await aWrapped.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: 'bob' })
 	assert.notEqual(second.preKeys[0].keyId, offered.keyId)
 
 	// Decrypt side: a peer message built on the published public
 	// half meets the corrupt private half at load, named as such
 	// instead of a generic invalid-ciphertext.
 	const offeredB = bundleB.preKeys[0]
-	await storeB.savePreKey({
+	const foreignPreKeyB = {
 		keyId: offeredB.keyId,
 		keyPair: { publicKey: offeredB.keyPair.publicKey, privateKey: offered.keyPair.privateKey }
-	})
+	}
+	const wrappedStoreB = Object.create(storeB)
+	wrappedStoreB.loadPreKey = async (keyId) => (keyId === foreignPreKeyB.keyId ? foreignPreKeyB : storeB.loadPreKey(keyId))
+	const bWrapped = new EngineSignalProvider(wrappedStoreB)
 	const identityB = await b.identityKeyPair()
 	await a.processPeerBundle('bob', {
 		registrationId: await b.registrationId(),
@@ -102,7 +129,7 @@ test('HB-936 add. 3: one-time pre-key with a foreign private half is not re-offe
 		oneTimePreKey: { keyId: offeredB.keyId, publicKey: offeredB.keyPair.publicKey }
 	})
 	const message = await a.encryptForPeer('bob', enc.encode('hello'))
-	await assert.rejects(b.decryptFromPeer('alice', message.kind, message.body), hasCode('signal/corrupt-pre-key'))
+	await assert.rejects(bWrapped.decryptFromPeer('alice', message.kind, message.body), hasCode('signal/corrupt-pre-key'))
 })
 
 test('HB-975 add. 9: non-boolean ownPreKeyBundle flags are refused; booleans still work', async () => {
@@ -156,8 +183,19 @@ test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine 
 	assert.ok(state.iteration >= 2)
 
 	// Control: the untouched lagging snapshot is a true ancestor.
+	// HB-1044: createGroupSession now hands out the chain at its
+	// running iteration, not the stored creation snapshot — the
+	// guard still accepts the genuine state, and a receiver
+	// onboarded with the running distribution decrypts the next
+	// message (the two pre-join ones stay closed).
 	const again = await a.createGroupSession('group-1')
-	assert.deepEqual(again.distributionMessage, created.distributionMessage)
+	const againEnvelope = JSON.parse(new TextDecoder().decode(again.distributionMessage))
+	assert.equal(again.keyId, created.keyId)
+	assert.equal(againEnvelope.iteration, state.iteration)
+	const receiver = new EngineSignalProvider(new InMemorySignalStore())
+	await receiver.processGroupDistribution('group-1', 'alice', again.distributionMessage)
+	const m3 = await a.encryptForGroup('group-1', enc.encode('m3'))
+	assert.equal(new TextDecoder().decode(await receiver.decryptFromGroup('group-1', 'alice', m3)), 'm3')
 
 	// TA1: snapshot iteration 0, one chainKey byte flipped.
 	store.planted = tamperSnapshot(state, (envelope) => {
@@ -187,7 +225,11 @@ test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine 
 		chainKey: new Uint8Array(32).fill(9)
 	}
 	const far = await a.createGroupSession('group-1')
-	assert.deepEqual(far.distributionMessage, created.distributionMessage)
+	// HB-1044: the accepted state's distribution encodes its own
+	// (planted) running position — same key id, planted iteration.
+	const farEnvelope = JSON.parse(new TextDecoder().decode(far.distributionMessage))
+	assert.equal(far.keyId, created.keyId)
+	assert.equal(farEnvelope.iteration, state.iteration + 1001)
 })
 
 const senderState = (distributionMessage) => ({
@@ -201,10 +243,10 @@ const senderState = (distributionMessage) => ({
 
 test('HB-625 add. 11: InMemorySignalStore enforces per-entry key/value caps before overwriting', async () => {
 	const store = new InMemorySignalStore()
-	await store.saveSession('6281.1', '{"x":1}')
+	await store.saveSession('6281.1', SESSION_TEXT)
 	// 9 MiB record must not overwrite the healthy slot.
 	await assert.rejects(store.saveSession('6281.1', 'x'.repeat(9 * 1024 * 1024)), hasCode('signal/invalid-record'))
-	assert.equal(await store.loadSession('6281.1'), '{"x":1}')
+	assert.equal(await store.loadSession('6281.1'), SESSION_TEXT)
 	// Over-cap keys on every string-keyed save.
 	const longKey = 'k'.repeat(5000)
 	await assert.rejects(store.saveSession(longKey, '{"x":1}'), hasCode('signal/invalid-record'))
@@ -220,7 +262,7 @@ test('HB-625 add. 11: InMemorySignalStore enforces per-entry key/value caps befo
 	// distribution snapshot must also be a consistent envelope, so
 	// it is a genuine provider snapshot padded to exactly 4096 bytes
 	// (the old fill-byte snapshot is refused as garbage, not size).
-	await store.saveSession('a'.repeat(1024), '{"x":2}')
+	await store.saveSession('a'.repeat(1024), SESSION_TEXT)
 	const donorStore = new InMemorySignalStore()
 	const donor = new EngineSignalProvider(donorStore)
 	await donor.createGroupSession('g')

@@ -6,7 +6,7 @@
 // for the compact AD_JID wire form; the domain type byte values below are
 // wire constants (see spec/wire-codec.md).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.isJid = exports.formatJid = exports.parseJid = exports.serverForDomainType = exports.JID_DOMAIN = void 0;
+exports.parseServerAddress = exports.isJid = exports.formatJid = exports.parseJid = exports.serverForDomainType = exports.JID_DOMAIN = void 0;
 const errors_js_1 = require("../errors.js");
 /** Addressing domains for the compact JID wire form. */
 // Frozen (HB-988 addendum 4): `as const` is type-level only, and the
@@ -54,7 +54,7 @@ const parseJid = (value) => {
     // Addendum 19: the same for C0/DEL controls, which are not
     // whitespace — '628111\u0001@s.whatsapp.net' parsed as a real
     // user and every identifier guard downstream inherited it.
-    if (!server || userPart.includes('@') || /[\s\u0000-\u001f\u007f]/.test(userPart) || /[\s\u0000-\u001f\u007f]/.test(server)) {
+    if (!server || userPart.includes('@') || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(userPart) || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(server)) {
         return undefined;
     }
     let user = userPart;
@@ -106,4 +106,23 @@ exports.formatJid = formatJid;
 /** True when the value parses as a JID. */
 const isJid = (value) => (0, exports.parseJid)(value) !== undefined;
 exports.isJid = isJid;
+/**
+ * Servers that carry a bare server address: a JID with an empty user
+ * part ('@s.whatsapp.net', '@g.us') naming the server itself rather
+ * than any account on it. The recorded wire form is a JID pair with
+ * an empty user list (spec/wire-codec.md); parseJid deliberately
+ * keeps rejecting the empty user so identity paths never classify a
+ * server address as a peer, and this predicate is the one place the
+ * encoder recognises the form (HB-1035 addendum 4).
+ */
+const SERVER_ADDRESS_SERVERS = new Set(['s.whatsapp.net', 'g.us']);
+/** The server named by a bare server address ('@s.whatsapp.net' → 's.whatsapp.net'), or undefined when the value is not one. */
+const parseServerAddress = (value) => {
+    if (typeof value !== 'string' || !value.startsWith('@')) {
+        return undefined;
+    }
+    const server = value.slice(1);
+    return SERVER_ADDRESS_SERVERS.has(server) ? server : undefined;
+};
+exports.parseServerAddress = parseServerAddress;
 //# sourceMappingURL=jid.js.map

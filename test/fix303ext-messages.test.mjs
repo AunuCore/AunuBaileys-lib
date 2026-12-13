@@ -379,7 +379,7 @@ test('HB-609 add.4: redeliveries of a parse-failed message never count as decryp
 	}
 
 	await waitFor(() => events.escalations.length === 1, 'genuine failures still escalate')
-	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the session is recovered after genuine failures')
+	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the session is recovered after genuine failures (HB-1045: the failing device slot is reset)')
 	service.dispose()
 })
 

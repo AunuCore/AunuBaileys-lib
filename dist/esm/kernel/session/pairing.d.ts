@@ -86,7 +86,9 @@ export declare class PairingMachine {
      * Apply an event. Illegal transitions throw a descriptive SessionError.
      * 'attempt-failed' increments the counter; once the budget is spent the
      * machine reports `attemptsExhausted` so the caller dispatches the
-     * dedicated event instead of retrying forever.
+     * dedicated event instead of retrying forever — from `failed`, where
+     * that event is illegal, a spent-budget retry instead points at
+     * reset or the attempt window shifting (HB-721 addendum 5).
      */
     dispatch(event: PairingEvent): {
         state: PairingState;

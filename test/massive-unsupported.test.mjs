@@ -112,7 +112,7 @@ test('mex: executeMexQuery sends the recorded w:mex stanza and returns data[data
 	const sent = port.queries[0]
 	assert.equal(sent.tag, 'iq')
 	assert.equal(sent.attrs.type, 'get')
-	assert.equal(sent.attrs.to, 's.whatsapp.net')
+	assert.equal(sent.attrs.to, '@s.whatsapp.net')
 	assert.equal(sent.attrs.xmlns, 'w:mex')
 	assert.equal(sent.content.length, 1)
 	assert.equal(sent.content[0].tag, 'query')

@@ -42,7 +42,7 @@ import { IdentityMap } from '../dist/esm/identity/index.js'
 import { decodeNode, encodeNode, MAX_TOTAL_NODES } from '../dist/esm/kernel/codec/index.js'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
-import { InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { MemoryAuthKeyValueStore, SingleFileKeyValueStore, SqlKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
 
 const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', import.meta.url)
@@ -55,6 +55,14 @@ const prefixedPub = (fill) => {
 	out.fill(fill, 1)
 	return out
 }
+
+// HB-625 addendum 19 / HB-1004 addendum 150: save and migration
+// boundaries prove pair consistency, so fixtures carry genuine
+// pairs minted by a live provider.
+const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
+const genuineIdentity = await genuineProvider.identityKeyPair()
+const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 
 const rejectsWithCode = async (promise, code) => {
 	await assert.rejects(promise, (err) => {
@@ -134,6 +142,22 @@ test('HB-670: device-0 and bare peer pins migrate to the canonical name.device k
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fix303-store-'))
 	try {
 		const creds = JSON.parse(await fs.readFile(FIXTURE_CREDS, 'utf8'))
+		creds.signedIdentityKey = {
+			public: { type: 'Buffer', data: [...genuineIdentity.publicKey.slice(1)] },
+			private: { type: 'Buffer', data: [...genuineIdentity.privateKey] }
+		}
+		creds.noiseKey = {
+			public: { type: 'Buffer', data: [...genuineNoise.publicKey.slice(1)] },
+			private: { type: 'Buffer', data: [...genuineNoise.privateKey] }
+		}
+		creds.signedPreKey = {
+			keyId: genuineBundle.signedPreKey.keyId,
+			keyPair: {
+				public: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.publicKey.slice(1)] },
+				private: { type: 'Buffer', data: [...genuineBundle.signedPreKey.keyPair.privateKey] }
+			},
+			signature: { type: 'Buffer', data: [...genuineBundle.signedPreKey.signature] }
+		}
 		const key = { type: 'Buffer', data: [...prefixedPub(0xa0)] }
 		creds.signalIdentities = [
 			{ identifier: { name: '628333', deviceId: 0 }, identifierKey: key },
@@ -294,15 +318,16 @@ test('HB-717 add.1: InMemorySignalStore rejects zero-length key material on ever
 
 	// Control: well-formed material still round-trips on all four
 	// paths. Public keys carry the 33-byte prefixed form the
-	// provider validates (HB-625 addendum 7 exact lengths).
-	await store.saveIdentity({ publicKey: bytes(33, 5), privateKey: bytes(32, 2) })
+	// provider validates (HB-625 addendum 7 exact lengths), and
+	// pairs are genuine (HB-625 addendum 19 consistency proof).
+	await store.saveIdentity(genuineIdentity)
 	assert.equal((await store.loadIdentity())?.publicKey.length, 33)
-	await store.savePreKey({ keyId: 7, keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) } })
+	await store.savePreKey({ keyId: 7, keyPair: genuineIdentity })
 	assert.equal((await store.loadPreKey(7))?.keyPair.publicKey.length, 33)
 	await store.saveSignedPreKey({
 		keyId: 7,
-		keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) },
-		signature: bytes(64, 3)
+		keyPair: genuineBundle.signedPreKey.keyPair,
+		signature: genuineBundle.signedPreKey.signature
 	})
 	assert.equal((await store.loadSignedPreKey(7))?.signature.length, 64)
 	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 5))

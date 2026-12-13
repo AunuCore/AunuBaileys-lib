@@ -5766,3 +5766,1261 @@ fix315-i 6, fix316-a 3, fixall301-migration 7,
 fixpost-migration-collisions 13, fixr2-pairing 10,
 migration 10, phase2-auth-proto 16; fail 0 semua).
 Suite penuh ulang oleh parent saat publish.
+
+## HB-1035 add. 4 — alamat server JID-pair (12 Des 2026, belum rilis)
+
+Diag Tenka 3.0.19 (sesi registered): ack core terbukti live,
+tapi ping w:p tetap tak dibalas dan sesi mati 55,0 dtk sesudah
+open. Byte-compare encoder parent: ping v3 mengalamatkan server
+dengan token telanjang 's.whatsapp.net', alur tercatat memakai
+JID-pair '@s.whatsapp.net' (user kosong). Fix: SERVER_JID →
+'@s.whatsapp.net'; parseServerAddress mengenali alamat server
+telanjang ('@s.whatsapp.net', '@g.us') dan encoder menulisnya
+sebagai JID_PAIR+LIST_EMPTY; parseJid tidak dilonggarkan
+(identitas tetap menolak user kosong). Ping kini byte-identik
+bentuk tercatat. Tes: fix320-server-jid 5/5; suite penuh 3.480
+tes, 3.476 pass, 4 flake beban dikenal. Bukti lapangan
+menunggu diag Tenka dengan tarball diag 3.0.20-diag.0 — belum
+diklaim FIXED.
+
+## HB-1035 addendum 6 — init queries + dirty-clean (parent, 12 Des 2026)
+
+Diag.1 lapangan gagal: ping teralamat benar (@s.whatsapp.net) tetap
+tanpa result, sesi mati 56,7 dtk. Flight 2.9.0 sehat menunjukkan
+diskriminatornya: tujuh iq pasca-open (props, blocklist, privacy,
+dirty-clean, active, count, digest) dan ping dijawab. Client core
+kini menjalankan init queries props/blocklist/privacy saat
+registered (hash props dipersist + diecho), menjawab ib/dirty
+(account_sync: clean dengan mark sebelumnya lalu persist mark
+baru; groups: participating fetch lalu clean), dan creds membawa
+`lastAccountSyncTimestamp` + `lastPropHash` melewati
+normalize/snapshot/load/migrasi. Tes: fix320-session-sync 7/7
+(rig, frame client sebenarnya); terverifikasi dari tarball
+3.0.20-diag.2. Bukti idle lapangan menunggu diag.2 Tenka — belum
+diklaim FIXED.
+
+## HB-1035 addendum 7 (parent, 13 Des 2026) — mark sesi hilang di store
+Heartbeat run-2741: mark lastAccountSyncTimestamp/lastPropHash
+add. 6 hilang di semua store (credentialsToRawView +
+encodeCredentials + decodeCredentials di auth-state.ts, rawView
+MemoryCredsStore.save di creds.ts) → dirty-clean gugur lintas
+restart. Fix parent: ketiga situs auth-state + rawView creds
+meneruskan kedua mark (presence !== undefined). Tes
+fix320-creds-marks-persist 4/4 (Memory/adapter/SingleFile +
+absent-stays-absent); tarball 3.0.20-diag.3 terverifikasi 17/17
+(add.4/5/6/7). Diag.3 menggantikan diag.2 di chat Tenka.
+
+## HB-1035 addendum 8 (parent, 13 Des 2026) — ack sesudah commit
+Heartbeat run-2742: kontrak settle ack add. 2 hanya melihat
+handler ber-promise; handler message MessagesService kembali void
+sesudah enqueueReceive → ack terkirim saat enqueue, stanza
+ter-ack yang ter-drop hilang permanen. Fix parent: enqueueReceive
+mengembalikan promise pemrosesan; handler message
+mengembalikannya; drop overflow/dispose/generasi resolve
+ACK_DECLINED (simbol ekspor client baru) dan routeNode melewatkan
+ack; onNode handler type dilonggarkan ke unknown. Tes
+fix320-ack-after-commit 3/3 rig; tarball 3.0.20-diag.4
+terverifikasi 14/14. Diag.4 menggantikan diag.3 di chat Tenka.
+
+## Batch 3.0.20 (koordinator, 12-13 Des 2026) — 592 item antrean tertutup
+
+Order Aunu 12 Des 2026: batch 3.0.20 mengambil seluruh antrean
+(100 → 427 → 510 → 592 seiring run-2721 s.d. run-2744 terfile
+sebelum titik tutup). Hasil akhir: 592 item tertutup — FIXED
+dengan tes regresi bernama nomor HB di test/fix320-*.test.mjs
+(50 file: a-f, g1-g40, server-jid, session-sync,
+creds-marks-persist, ack-after-commit,
+dirty-all-children-answered), GUGUR berbukti kode, atau tertutup
+fix parent (HB-1035 add. 4/5/6/7/8/9, HB-520 add. 3, HB-611
+add. 2). Spot-check cakupan 592 item: 0 missing tes bernama.
+Build dual rc 0; seluruh file fix320 hijau; suite lama 265 file
+disapu + rerun terklasifikasi (flake kontensi/fixture/konflik
+kontrak-baru/regresi nyata — regresi diperbaiki di kode).
+
+Kelompok (rentang item → file tes):
+- A-F (1-100): 100 FIXED (fix320-a..f).
+- G1 HB-1004 add. 88-109: 20 FIXED + 2 GUGUR (add. 96 tertutup
+  add. 76 kelompok B; add. 103 tertutup add. 85 kelompok E).
+- G2 HB-1004 add. 110-131: 21 + 1 GUGUR (add. 118 tertutup
+  add. 78). G3 add. 132-148: 16 + 1 GUGUR (add. 138 tertutup
+  add. 125/131).
+- G4 HB-1018 add. 34-55: 22. G5 add. 56-77: 22.
+- G6 HB-982 add. 37-58: 21 + 1 GUGUR (add. 50 tertutup add. 31
+  kelompok C). G7 add. 59-70: 9 + 3 GUGUR (add. 64/67 tertutup
+  G6 add. 38; add. 69 tertutup G6 add. 42).
+- G8 HB-975 add. 12-33+47: 23. G9 add. 34-46: 12 + 1 GUGUR
+  (add. 45 tertutup G8).
+- G10 HB-676 add. 49-75: 27 (helper kernel
+  src/kernel/thenable.ts).
+- G12 HB-795 add. 8-27: 16 + 4 GUGUR (add. 14 tertutup HB-982
+  add. 58; add. 15 tertutup add. 65/59; add. 21 tertutup
+  add. 38; add. 9+20 gugur sebagian).
+- G13 HB-974 add. 4-23: 19 + 1 GUGUR (add. 22, findLocation
+  HB-633 add. 6 pra-ada).
+- G14-G17 misc (item 101-444): G14 22; G15 20 + 2 GUGUR
+  (HB-1019 add. 3 status-store; HB-1015 add. 10 auth-state);
+  G16 19 + 3 GUGUR (HB-912 add. 5 tertutup G15 add. 4; HB-636
+  add. 21 tertutup add. 20; add. 23 tertutup add. 17); G17 30.
+- G18 (440,442,443,444) 4; G19 (445-450) 6; G20 (451-458) 8;
+  G21 (459-464) 6; G22 (465-472) 8; G23 (473-475) 3; G24
+  (476-481) 6; G25 (482-488) 7; G26 (489-492) 4; G27
+  (493-503) 11; G28 (504-510) 7; G29 (511-521) 11; G30
+  (522-529) 8; G31 (530-535) 6; G32 (536-541) 6; G33
+  (542-548) 7; G34 (549 HB-1040) 1; G35 (550-555) 6; G36
+  (556-566) 11; G37 (568-574) 7; G38 (576-582) 7; G39
+  (583-586) 4; G40 (587-592) 3 FIXED + 3 tertutup-parent
+  terverifikasi (HB-611 add. 2 tes verifikasi baru
+  fix320-provisional-markers-stripped-on-completion).
+- Tertutup parent: 427 (HB-1035 add. 4), 439 (add. 5), 567
+  (add. 7), 575 (add. 8), 587 (HB-611 add. 2), 588 (HB-520
+  add. 3), 589 (HB-1035 add. 9).
+
+Temuan integrasi koordinator (di luar situs item tunggal):
+- Mint/liveness: proof konsistensi pasangan per save (HB-625/
+  HB-1015) memblokir loop > jendela liveness; memo proof per
+  hash SHA-256 konten di signal-store isKeyPairConsistent +
+  createPreKeysRaw yield setImmediate tiap 2 kunci. Mint tetap
+  proof-bound (~5,8 dtk/100 kunci) — budget waitFor/timeout
+  beberapa tes lama dinaikkan (fixture budget, bukan
+  pelonggaran asersi): fix309-b/c, fix310-e1/e3, fix314-b1,
+  fix307-e, fix303-run1674 HB-719 (200→5000 ms),
+  fixpost-signal HB-577 (120→1500 ms).
+- Thenable: settleReturned kernel — promise native di-settle
+  sekali tanpa rekursi; thenable asing cap MAX_SETTLE_DEPTH 64
+  + Set identitas; readThen baca then sekali ter-guard.
+- Estimator byte antrian terima berhenti di budget examined
+  8192, sisa di-charge dari content.length.
+- Reconcile mentions: kind text memakai record konten sendiri;
+  dedupe terhadap rawLength; plain-text ber-mention eksplisit
+  kosong tidak mematerialisasi @digits.
+- Guard all-closed HB-636: openEntries > 1 menolak, 0 open sah.
+- Migrasi: pre-validasi konsistensi sesi (isKeyPairConsistent +
+  assertSerializedSessionConsistent) sebelum write →
+  migration/bad-result; fixture sesi sintetis diganti sesi
+  genuine di tes migrasi.
+- allowedMediaHosts: MessageBuildOptions.allowedMediaHosts +
+  isCallerAllowedMediaUrl; sticker/sound-sticker meneruskan
+  allowedUploadHosts. Residu: quoted-stub buildMessageProto
+  tidak meneruskan allowed hosts.
+- Content-range: total tak-safe-integer tapi BigInt > end →
+  total end+1; end >= total tetap parseable agar gate resume
+  menolak.
+- Sweep host media HB-1018 add. 85: fixture cdn/mmg/
+  media.example.test → mmg.whatsapp.net; vektor
+  spec/content-catalog.md diregenerasi.
+- enc kosong → messages/no-enc-node. Verdict lone-surrogate
+  target → messages/invalid-target. directPath turunan dari
+  pathname url.
+- readMessages inbound-only (HB-696 add. 3): hanya record
+  fromMe === false dijawab.
+- Mirror commit bare-form memakai chatId bareTarget agar guard
+  duplikat HB-737 add. 5 melihat kedua bentuk.
+- Tracked-send: rejection callback men-settle controls
+  langsung; poisonAfterFailedSend menyelesaikan antrean tracked
+  sebagai session-poisoned sebelum failure-close.
+- Pin-binding: suspensi HB-636 add. 29 per alamat kanonik
+  refcount membawa identitas+baseKey envelope; guard HB-800
+  add. 3 menolak entri terbuka yang benar-benar dipakai decrypt
+  (baseKey cocok), pin-move sejati (baseKey beda) lolos.
+- findMedia extracted-once: extractMedia kelengkapan tidak
+  diulang caller.
+- Reset cap retry grup memakai kunci terstruktur
+  JSON.stringify([groupId, requesterId]) (regresi HB-555
+  facet 3 pasca HB-1018 add. 50).
+- pnAddressOf menerima bare canonical digits.
+- Tes diamendemen ke kontrak baru (fixture, bukan
+  pelonggaran): pasangan genuine via provider live, identity≠
+  noise, userpart kanonik digit, injeksi mutasi via
+  Object.create(store) + override load, verdict baru
+  (no-enc-node, invalid-target, corrupt-session pin,
+  config/bad-client-options, signal/invalid-argument konstruktor
+  store null), handlerCount 4 (langganan ack HB-1043),
+  emulasi LIKE HB-982 add. 91 di fake SQL.
+- Flake tersisa: fix316 HB-1023 (kadens 60 ms vs jendela
+  180 ms di bawah kontensi CPU; floor liveness
+  Math.max(3*interval, 1000) dipertahankan), client.test
+  "unexpected drop" (lulus terisolasi 4,2 dtk; gagal di file
+  penuh di bawah kontensi, pra-ada sebelum G40).
+
+Keputusan batas kelompok yang mengikat: cap keyId appstate
+1024 B, actionInner 65.536 B, walk SQL 1.000.000; cap segmen
+id grup/komunitas 32 digit; cap kategori privacy 256; cap
+chatId SendQueue 256; cap thumbnail JPEG 256 KiB; cap
+metadataCacheSize 100_000, maxDownloadBytes 1 GiB; cap sweep
+peerIdentityIds 10.000 per pass; poll option duplikat ditolak
+bukan didedupe; registrasi host identitas duplikat ditolak
+config/duplicate-service; interop domain chat tercatat;
+ejaan kanonik dikirim/diemit (G20); onWhatsApp dedupe sebelum
+batching; ack ber-error id outbound ter-commit → event
+messages.send-rejected + dead letter sekali (HB-1043);
+closeTransportQuietly berbatas 5.000 ms (HB-895 add. 9);
+saveCredsBounded terserialisasi (HB-732 add. 2); pin versi
+gerbang bentuk [2,3000] (HB-1012 add. 6).
+
+## Item 595 (HB-1046, G41c) — recency pin identitas pada load (13 Des 2026)
+
+Pin identitas peer hanya disimpan sekali saat commit kontak
+pertama dan sesudahnya hanya dibaca, sehingga eviksi urutan
+sisip `setBounded` membuang pin peer paling aktif lebih dulu;
+sesudah eviksi, bundle identitas berbeda diterima sebagai
+kontak pertama dan perlindungan perubahan identitas gugur
+diam-diam. Fix di `loadPeerIdentity`
+(`src/signal/memory-store.ts:762`): hit menyegarkan recency
+(delete+set, pola yang sama dengan save lewat `setBounded`),
+sehingga eviksi mengikuti pemakaian terakhir. Koleksi lain
+tidak diubah: sesi dan sender-key state tersimpan di setiap
+operasi (recency segar dari save), pre-key sekali pakai lalu
+dihapus, signed pre-key "terkini" ditentukan keyId tertinggi
+bukan urutan sisip, dan retired sender-key ids dihidrasi
+provider sekali per stateKey per masa hidup sehingga refresh
+load di store tak menolong lintas restart. Tes
+`test/fix320-pin-eviction-recency.test.mjs` (5 tes): gagal
+pra-fix (pin aktif terevaksi, swap identitas diterima),
+lulus pasca-fix; kontrol eviksi sah peer tak aktif tetap
+mengizinkan kontak pertama ulang. Sapuan regresi store/signal
+329 tes hijau; build ESM rc 0.
+
+## Item 594 (HB-1045, G41b) — derivasi peerId sesi mempertahankan device (13 Des 2026)
+
+`peerIdFromJid` memotong device sehingga device utama dan
+pendamping satu peer berbagi satu slot sesi/pin: pkmsg
+pendamping ditolak trust check di slot utama, strike
+bereskalasi me-reset sesi utama yang sehat, lalu pendamping
+ter-pin dan giliran utama tertolak (flip-flop). Fix di
+`src/services/messages.ts`: derivasi sesi baru
+`sessionPeerIdFromJid` (`name.device`; bentuk bare = device 0,
+sama dengan `:0` eksplisit; device tak-terkunci provider jatuh
+ke nama bare legacy) dan `canonicalSessionPeerId` (nama
+kanonik HB-549 + device JID asal, karena identity map menjawab
+bentuk bare). Jalur sesi/distribusi beralih ke derivasi
+per-device: dekripsi (`senderPeerId`, fallback raw/alternate
+membawa device stanza, kandidat legacy bare-name terakhir),
+kirim 1:1 (`canonicalPeerId`→sesi + kandidat legacy), distribusi
+grup (dedup/record per device, kunci bundle sesi + bare tetap
+dihormati, fallback legacy sebelum bundle), pemulihan
+(`noteDecryptFailure`/`recoverPeerSession` me-reset slot device
+yang gagal; kunci counter kegagalan per device), retry-receipt
+(injeksi bundle + reset staleness ke slot device peminta;
+re-send 1:1 ditujukan ke device peminta; gate/record grup per
+bentuk sesi). Dedup/lock/antrean terima/budget retry tetap
+lintas bentuk (nama bare): HB-556 add. 4, HB-627 add. 6,
+HB-1042 utuh; `isSelfAddress`/gema sendiri tetap buta-device
+(HB-684 utuh). Sesi pra-fix di slot bare-name tetap terjangkau
+lewat kandidat legacy saat slot per-device terbukti kosong.
+Tes `test/fix320-peer-device-session.test.mjs` (5 tes):
+pra-fix 4 gagal + kontrol gema lulus; pasca-fix 5/5 (dua
+device berdampingan tanpa reset, kirim per device, distribusi
+per device, dedup redelivery utuh). Pin derivasi lama di
+fix302/fix303/fix303ext/fix305/fix320-f/g10/g14/g16/g30/g31/g38
+diperbarui ke bentuk sesi (termasuk stub gate/skrip yang
+mengunci ejaan slot lama). Sapuan fix320+fix302/303/305:
+1511 tes, kegagalan tersisa HB-982 add. 49 (notifications,
+wilayah kelompok lain yang sedang bergerak) + flake timing
+HB-542/HB-693 yang hijau saat dijalankan sendiri. Build ESM
+rc 0.
+
+## Item 593 (HB-1044, G41a) — rotasi sender-key sendiri + distribusi iterasi berjalan (13 Des 2026)
+
+Sender-key sendiri tidak punya permukaan rotasi dan
+`createGroupSession` mengembalikan snapshot distribusi iterasi 0
+yang ditangkap saat pembuatan: anggota baru dapat menurunkan
+message key semua iterasi lampau (riwayat pra-join terbuka) dan
+anggota keluar tidak pernah kehilangan akses. Fix tiga lapis.
+Kontrak (`src/signal/provider.ts`): `rotateGroupSession(groupId)`
+baru — keyId + chainKey + signing key segar, keyId lama
+diretire, state terima pengirim lain tak disentuh; rotasi grup
+tanpa sesi sendiri mencetak sesi seperti create.
+`createGroupSession` kini mengenkode chain pada iterasi
+BERJALAN, bukan snapshot iterasi 0, sehingga penerima distribusi
+hanya dapat mendekripsi dari iterasi itu ke depan. Engine
+(`src/signal/engine-provider.ts`): rotasi terserialisasi di
+rantai `own-group:` yang sama dengan create/encrypt, retire
+sebelum mint (gagal di tengah meninggalkan chain lama utuh),
+mint bersama `mintOwnSenderKeyState` dengan jaminan keyId segar
+≠ keyId terganti. Layanan (`src/services/messages.ts`):
+`ensureGroupDistribution` mendeteksi penyusutan keanggotaan
+dari record distribusi — pemegang chain tercatat yang absen
+dari daftar anggota kiriman ini (perbandingan semua bentuk
+alamat + nama akun, keberangkatan per akun bukan per device)
+memicu rotasi sebelum distribusi, record lama dibuang dan
+anggota tersisa disuplai ulang di bawah chain baru; pemegang
+chain sebelumnya yang berangkat dipangkas dari
+`previousMembers` agar gerbang retry-receipt ikut tertutup.
+Batas: deteksi bertumpu pada record distribusi in-memory dan
+daftar `groupMembers` pemanggil — sesudah restart/eviksi
+record atau bila pemanggil tidak menamai anggota yang keluar,
+penyusutan tak terdeteksi sampai kiriman berikutnya menamai
+daftar yang menyusut; provider tanpa `rotateGroupSession`
+tetap dapat dikonstruksi tetapi kiriman yang menuntut rotasi
+ditolak tertutup (`messages/sender-key-rotation-unsupported`)
+alih-alih terenkripsi di bawah chain yang masih dipegang
+anggota keluar. Konsekuensi forward secrecy: distribusi
+retry-receipt kini membawa iterasi berjalan, jadi pesan grup
+yang terlewat sebelum distribusi tak lagi terdekripsi dari
+distribusi kiriman ulang — pemulihannya pesan berikutnya
+(tes HB-518 di messages.test dan kontrol HB-936 add. 4
+diamendemen ke kontrak ini). Tes
+`test/fix320-sender-key-rotation.test.mjs` (7 tes): pra-fix 6
+gagal (rotasi tak ada, distribusi iterasi 0, layanan tak
+merotasi), pasca-fix 7/7 — rotasi mencetak keyId/chain/signing
+baru, anggota baru tak dapat mendekripsi ciphertext pra-join,
+pemegang chain lama tak dapat mendekripsi pasca-rotasi,
+anggota tersisa tetap mendekripsi pesan baru, dan daftar
+anggota menyusut merotasi tepat sekali di layanan. Build ESM
+rc 0; sapuan regresi signal/distribusi hijau kecuali kegagalan
+fixture derivasi peerId HB-1045 milik kelompok sebelah dan
+flake timing kontensi (lulus terisolasi).
+
+## Item 602-607 (G42b, run-2746 fokus 4) — setting/deskripsi/blocklist/invite (13 Des 2026)
+
+Enam item ditutup. HB-729 add. 12: `settingUpdate` kini menolak
+kunci di luar {announce, restrict, memberAddMode} sebelum query
+pertama (pola chatModify add. 11) — typo tak lagi lolos diam-diam
+di samping kunci sah. HB-851 add. 4: `updateDescription` dan
+cermin komunitas menolak deskripsi whitespace-only (penilaian
+updateSubject); string kosong tetap bentuk delete tercatat,
+tetapi emit-nya kini tanpa field description (selaras bentuk
+undefined), jadi wire dan emit sepakat. HB-912 add. 6: cabang
+description notifikasi meneruskan attr `id` yang bersih sebagai
+`descriptionId` pada groups.update — cache tak lagi memasangkan
+body baru dengan id lama, dan edit berikutnya berantai dari prev
+yang dinyatakan server terakhir. HB-1004 add. 170: cabang create
+notifikasi meng-snapshot id/subject/creation sebelum emit pertama
+dan meng-emit salinan metadata — listener `groups.upsert` yang
+memutasi payload tak lagi meracuni `chats.upsert` sesudahnya.
+HB-672 add. 6: entri blocklist ber-action di luar
+{block, unblock} di-skip utuh (tanpa emit tanpa arah, tanpa
+menghabiskan slot dedupe/anggaran item). HB-914 add. 5: kode
+invite yang hadir tetapi rusak (whitespace/kontrol/overlong)
+tak lagi dibaca sebagai pencabutan — emit di-skip; kode absen
+tetap `inviteCode: null`, kode sah tetap terbawa. Dua ekspektasi
+tes lama yang mem-pin perilaku lama diamendemen ke kontrak ini:
+faset invite-blank HB-1018 add. 13 (fix317-b) dan emit
+bogus-action HB-657 add. 3 (fix320-d). Tes
+`test/fix320-g42b.test.mjs` (7 tes): pra-fix 0/7 lulus (terhadap
+kompilasi /tmp pra-fix), pasca-fix 7/7. Build ESM rc 0.
+
+## Item 596–601 (G42a, run-2746 fokus groups/chats/notifications) — 13 Des 2026
+
+HB-1047: star kini menamai participant — `ChatModification['star']`
+dan `starMessage(..., participant?)` membawa field participant
+opsional; wajib untuk chat grup (tanpa participant ditolak
+`service/invalid-request` sebelum patch), opsional ter-validasi
+untuk broadcast, ditolak untuk DM/channel/interop; participant
+dikanonikkan sebagai alamat user (bare digit → PN, device/leading
+zero dibuang) dan mengisi slot index star menggantikan '0' keras.
+HB-849 add. 11: peserta outbound grup/komunitas diikat domain di
+choke point snapshot (`canonicalOutboundParticipant` groups untuk
+createGroup/participantsUpdate; `canonicalOutboundUser` komunitas
+untuk assertParticipants) — `123@newsletter`/`123@g.us`/
+`abc@s.whatsapp.net`/`xyz` ditolak terstruktur dengan 0 query;
+bare digit berangkat sebagai PN kanonik. HB-609 add. 61: enam
+situs container first-child kini mengiterasi kandidat sampai isi
+dapat dipakai (pola add. 58) — outcomes participantsUpdate,
+fetchAllParticipating, acceptInvite(+WithStatus, fallback
+joined/pending tanpa jid dipertahankan), communityFetchAll
+Participating, devices notification (kandidat ber-tag tercatat),
+create notification (hanya kandidat pemenang menghabiskan
+anggaran peserta). HB-795 add. 33: record basi fetchAll
+Participating tak lagi tinggal di return — diganti salinan cache
+segar (atau dikeluarkan bila cache tak memegangnya), selaras
+cache+emit. HB-795 add. 34: receipt grup (termasuk mediaretry)
+meng-emit chatId/participant kanonik dan dedupe berkunci ejaan
+kanonik. HB-657 add. 8: device notifikasi wajib se-server dengan
+pengirim, bukan hanya se-userpart. Dua pin lama yang mem-pin return basi diamendemen ke kontrak
+add. 33 (faset return HB-795 add. 2 di fix309-e dan add. 5 P1
+di fix310-e1). Tes
+`test/fix320-g42a.test.mjs` (6 tes): pra-fix 6/6 gagal terhadap
+kompilasi /tmp pra-fix, pasca-fix 6/6. Build ESM rc 0. Sapuan
+regresi terkait 565 tes: hijau kecuali flake kontensi HB-904/
+HB-1012 (lulus terisolasi) dan kontrol HB-790 add. 3 yang gagal
+identik di kompilasi pra-fix (fixture derivasi peerId kelompok
+sebelah, bukan regresi ini).
+
+## Item 608–613 (G43a, run-2747 fokus media) — 13 Des 2026
+
+HB-801 add. 4: parser Ogg/Opus kini memvalidasi bentuk stream —
+CRC tiap halaman, sequence gapless dari nol, BOS hanya halaman
+pertama, satu EOS di halaman terakhir, flag continuation tepat
+saat paket berlanjut, byte versi 0, OpusHead minimal 19 byte
+(preSkip hanya dari head sah) — kegagalan mana pun menandai
+`complete:false` sehingga regroup mengembalikan input utuh;
+fixture lama fix307/fix308/g16 yang meninggalkan CRC nol (dan
+g16 tanpa EOS) kini menstempel CRC/EOS agar tetap well-formed.
+HB-853 add. 5: kredensial view-once dinilai terhadap kandidat
+bermarkah terpilih (`mediaOfContent`, termasuk mark envelope),
+bukan kandidat mana pun — slot tak bermarkah yang lengkap tak
+lagi menaungi slot bermarkah tanpa kunci; `rememberIfUseful`
+tak lagi mengusir salinan recent baik dan konsultasi recovery
+di `downloadMedia` kini berkunci kandidat yang diunduh +
+kandidat terpilih salinan recent se-kind. HB-676 add. 89:
+bentuk reader hasil `getReader()` divalidasi sebelum loop
+(null/tanpa `read`/getter throw) dan `read()` yang throw
+sinkron diperlakukan sebagai bentuk rusak — keduanya ditolak
+`service/invalid-response` seketika tanpa membakar resume
+download atau menyamar outage host di upload; rejection async
+tetap jalur resume. HB-676 add. 90: kegagalan send port
+PhotoReactions dibungkus `service/photo-reaction-send-failed`
+(KernelError port diteruskan apa adanya, pola add. 86). HB-876
+add. 4: snapshot `finalUrl` jatuh ke URL hop eksplisit terakhir
+bila fetch tak melaporkan `response.url`, sehingga cap host
+penyaji mengikuti host redirect yang diketahui layanan.
+HB-877 add. 13: resume yang dijawab 416 pada offset > 0
+mengembalikan byte terpegang untuk dinilai MAC/hash hilir
+(416 attempt pertama tetap gagal HTTP). Tes
+`test/fix320-g43a.test.mjs` (6 tes): pra-fix 0/6 lulus terhadap
+kompilasi /tmp pra-fix, pasca-fix 6/6. Build ESM rc 0. Sapuan
+regresi wilayah media/view-once/ogg/photo: hijau kecuali
+kegagalan wilayah kelompok sebelah (item 614–619: verifikasi
+fileSha256 descriptor + isWebp kontainer menabrak fixture lama
+sticker/photo — bukan regresi kelompok ini).
+
+## Item 614–619 (G43b, run-2747 fokus media) — 13 Des 2026
+
+HB-974 add. 28: binding host descriptor sticker/sound kini
+selaras encoder di semua kasus — `directPath` di samping url
+tak lagi membebaskan host kustom, jadi host di luar allowlist
+hanya lolos bila caller menamainya di `allowedUploadHosts`
+(penolakan `service/invalid-request` dari guard builder,
+bukan `content/invalid-locator` encoder sesudah upload).
+HB-957 add. 2: `fileSha256` descriptor diverifikasi terhadap
+SHA-256 bytes yang diserahkan ke port di ketiga permukaan
+(sticker, sound per-descriptor, PhotoReactions sebelum
+cache) — hash bytes lain ditolak terstruktur sebelum proto
+dibangun/cache ditulis; `fileEncSha256` tak diturunkan.
+HB-1037 add. 2: walk canvas WebP memvalidasi seluruh
+kontainer — VP8X di posisi mana pun harus cocok dengan image
+(statis), VP8X <10 byte malformed, overrun/tail tak terhitung
+di mana pun malformed, cap chunk tetap; `isWebp`
+PhotoReactions memakai inspeksi kontainer yang sama
+(canvas terdeterminasi), header 12 byte tanpa chunk image
+ditolak. Kontrak early-stop HB-982 add. 30 diamendemen ke
+kontrak ini (canvas tak lagi menjawab dari VP8X di depan
+tail overrun/past-cap; `webpIsAnimated` tetap header-early).
+HB-858 add. 4: `requireKey` PhotoReactions mengikat target
+seperti permukaan sticker lain sebelum upload — domain chat
+digit (user/LID/channel/grup/broadcast/interop), cap 256,
+set kontrol penuh C1/bidi/zero-width; participant terikat
+digit-user. HB-723 add. 4: derivasi chat `emitMediaRetryUpdate`
+mengutamakan grup dan mengambil kandidat pertama yang lolos
+binding (pola `retryChainKeyOf`) — bentuk direct grup menamai
+grup, `from` ghost tak lagi menaungi `to` grup sah. HB-1004
+add. 171: bacaan host permukaan media ter-guard — EXIF
+shadow-length dibaca/dicopy intrinsik, serialisasi dokumen
+EXIF (BigInt/circular/toJSON) menolak terstruktur,
+`buildMusicAllowlist` membungkus pin panjang + iterasi Proxy,
+`isWebp` tak pernah throw atas view Proxy, dan
+`ReactionTapWatcher.handle` men-snapshot field event
+ter-guard (event tak terbaca di-drop). Fixture lama yang
+mem-pin perilaku lama diamendemen: port upload kini menjawab
+SHA-256 bytes yang diterima (fix306-sticker, sound-sticker,
+fix307-c, fix310-e3, fix313-g, fix314-f1/f2/f3, fix315-o,
+fix317-c, fix318-d, fix319-e/g, fix320-a/b/g8/g10/g12/g13/
+g14/g21/g36, phase2-runtime, fix302c, fix308-c1/d/e,
+fix314-d2 faset photo), fixture webp header-only menjadi
+kontainer VP8L nyata, dan hex golden VP8X phase2/fix302c
+diperbaiki RIFF size-nya (16→22). Tes
+`test/fix320-g43b.test.mjs` (6 tes): pra-fix 0/6 lulus
+terhadap kompilasi /tmp pra-fix, pasca-fix 6/6. Build ESM
+rc 0. Sapuan regresi wilayah sticker/sound/photo/EXIF/
+mediaretry: hijau kecuali kegagalan pra-ada yang terverifikasi
+identik di kompilasi pra-fix (HB-875 devices fix308-c1,
+HB-1018 peerId `628222.0` fix315-i/j, HB-1004 add. 4/13 +
+HB-1011 fix314-d2, HB-698 add. 23 fix316-b1, HB-982 add. 14
+fix319-b, HB-614 fixr2-messages).
+
+## Item 620–625 (G44, run-2748 fokus auth-state/store) — 13 Des 2026
+
+HB-1046 add. 1: `loadPeerIdentity` adapter menyegarkan
+write-order pin pada load hit (stempel seq baru + keluar
+baseline), meniru delete+set memory store item 595 — pin
+aktif tak lagi korban pertama trim. HB-759 add. 4: supresi
+sticky kedua SignalStore menilai rescue-hop dari identitas
+nilai (fingerprint SHA-256 byte tersimpan per kunci batch
+terakhir) plus, di adapter, asal save selama delivery hook
+(`rescueOrigin` ditangkap `serializeCollection` saat save
+diterbitkan) — kunci bebas yang dipakai ulang dengan nilai
+segar kini memberitahu korbannya, rescue hook tetap
+tertekan. HB-1014 add. 5: `clearAll` menaikkan `clearDepth`
+seirama epoch bump dan epoch kedua di `finally`; save yang
+diterbitkan selama sweep gagal `auth-state/cleared`, tak
+lagi resolve-sukses lalu hilang/bangkit. HB-1015 add. 20:
+decode adapter mencerminkan assert save-side —
+`assertKeyPairConsistent` di `decodePair`/`decodePreKey`,
+`assertSerializedSessionConsistent` di `loadSession`, dan
+verifikasi tanda tangan signed-pre-key temporal: save
+menstempel `identityFingerprint` identitas yang
+memverifikasinya, load menolak `corrupt-record` hanya bila
+stempel menamai identitas tersimpan (atau tak ada stempel)
+dan tanda tangan gagal — record superseded pasca-reseed
+tetap dimuat untuk dinilai provider (HB-861). HB-982
+add. 94: walk list Mongo dipisah walk-bound
+(`MAX_MONGO_LIST_WALK`, semua dokumen) dari enumeration-cap
+(hanya berprefix), meniru SQL add. 91. HB-676 add. 91:
+`callBackend` membungkus throw sinkron/rejection mentah
+backend (adapter `checkStoreShape`, Mongo/SQL/Redis) ke
+`auth-state/backend-failed`; KernelError diteruskan utuh.
+Mark persistence HB-1035 add. 7
+(`credentialsToRawView`/`encodeCredentials`/
+`decodeCredentials`) tidak disentuh; kontrol round-trip
+mark ada di tes. Tes `test/fix320-g44.test.mjs` (17 tes):
+pra-fix 7 trial gagal/10 kontrol lulus terhadap kompilasi
+/tmp pra-fix, pasca-fix 17/17. Build ESM rc 0. Regresi
+store/auth/signal: hijau kecuali HB-614 add. 13
+(fix314-b1) yang gagal identik di kompilasi pra-fix
+(pra-ada, bukan G44).
+
+## Batch 3.0.20 — penutupan koordinator pengganti (13 Des 2026): 704 item
+
+Antrean final 704 item (592 dari koordinator lama + 112 item
+run-2745–2757 yang difix koordinator pengganti dalam kelompok
+G41–G55 (+ adjudikasi G53/G54); item 628 HB-1035 add. 10
+tertutup fix parent).
+Peta progres item-level:
+`heartbeat-tmp/batch320/progress-map-320.md` — FIXED 678,
+GUGUR 18 (tertutup addendum lain/pra-ada, bukti di ringkasan
+592 di atas), TERTUTUP-PARENT 8, MERAH 0.
+
+- G41a item 593 HB-1044: rotasi sender-key own
+  (`rotateGroupSession` di provider + engine-provider; retire
+  keyId lama sebelum mint), distribusi anggota baru membawa
+  iterasi berjalan (bukan snapshot 0), layanan merotasi saat
+  pemegang chain absen dari daftar anggota kiriman; provider
+  tanpa permukaan rotasi → kiriman ditolak
+  `messages/sender-key-rotation-unsupported`. Tes
+  `fix320-sender-key-rotation` 7 tes.
+- G41b item 594 HB-1045: peerId sesi mempertahankan device
+  (`name.device`, bare = `.0`) di jalur sesi/distribusi;
+  dedup/lock/antrean tetap lintas bentuk; kandidat legacy
+  bare-name mempertahankan sesi pra-fix. Tes
+  `fix320-peer-device-session` 5 tes.
+- G41c item 595 HB-1046: load pin identitas menyegarkan
+  recency (delete+set). Tes `fix320-pin-eviction-recency`
+  5 tes.
+- G42a item 596–601 (chats/groups/notifications/messages):
+  participant star grup, binding domain peserta outbound,
+  kandidat wadah first-child 6 situs, return segar
+  fetchAllParticipating, alamat receipt kanonik, device
+  notifikasi domain pengirim. Tes `fix320-g42a` 6 tes.
+- G42b item 602–607: settingUpdate menolak kunci tak
+  dikenal, deskripsi whitespace ditolak, descriptionId
+  diteruskan, snapshot+copy emit create, blocklist action
+  asing di-skip, invite code rusak tidak dibaca pencabutan.
+  Tes `fix320-g42b` 7 tes.
+- G43a item 608–613 (media): validasi Ogg/Opus
+  CRC/sequence/BOS/EOS, kredensial view-once dinilai
+  kandidat terpilih, bentuk reader media divalidasi, wrap
+  send photo-reactions berkode, finalUrl hop eksplisit,
+  resume 416 mengembalikan byte terpegang. Tes
+  `fix320-g43a` 6 tes.
+- G43b item 614–619 (sticker/media): binding host tanpa
+  syarat directPath, verifikasi fileSha256, walk kontainer
+  webp penuh, binding target photo-reactions, derivasi chat
+  mediaretry preferensi grup, guard bacaan host. Tes
+  `fix320-g43b` 6 tes.
+- G46 item 632–650 (messages-send/relay): 19 item termasuk
+  ack-tracking distribusi terbound, emit commit-failed,
+  validasi hasil send poll, gerbang digit-chat
+  relay/send-queue/status, latch dispose media. Tes
+  `fix320-g46` 20 tes. Keputusan G46 untuk adjudikasi
+  parent: item 635 mengambil versi penyempitan ledger
+  (konversi verdict no-session → no-credentials tanpa dead
+  letter); item 647 mengubah API viewStatus menjadi async.
+- G47 item 651–655 (socket/pairing): bound quiescence
+  performEnd per-save, maskNonCode pin wa-version, race
+  sleep ReconnectManager, settlePort VersionStore, bacaan
+  creds terstruktur. Tes `fix320-g47` 22 tes.
+- G48 item 656–660 (signal): gerbang slot fallback
+  dekripsi pin, mint SPK terverifikasi-kosong, slot
+  persisten pemegang chain grup (deteksi keberangkatan
+  selamat restart), reset stale mencakup slot
+  bentuk-alternatif, resync lompatan rantai grup. Tes
+  `fix320-g48` 16 tes.
+- G49 item 661–668 (groups/chats/notifications): pemenang
+  per-field parse grup/komunitas, kap digit 32 binding
+  alamat, readMessages kanonik, kunci typo star ditolak,
+  descriptionId emit, self-echo presence kanonik, refcount
+  registrasi TypedBus. Tes `fix320-g49` 13 tes.
+- G50 item 669–697 (media): 29 item termasuk pasangan
+  plaintext mediaKey, domain mimetype per kind, validasi
+  Ogg/Opus + WebP kontainer, probe durasi sound-sticker,
+  fabrikasi total unduhan. Tes `fix320-g50` 29 tes.
+- G55 item 703–704 (messages-send): penolakan konversi
+  legacy terstruktur di-rethrow sendOnce; counter distribusi
+  per-grup untuk abandon kunci. Tes `fix320-g55` 6 tes.
+- G54 adjudikasi 12 kegagalan pasca-G50/G53: semua kelas
+  amendemen fixture/pin (HB-1037 add. 3 menang atas
+  early-stop HB-982 add. 30; granule Ogg nyata), 0 regresi
+  kode, 0 flake selain HB-542 add. 2 di bawah beban.
+- G52 item 699–702 (messages-recv): guard fromSelf announce
+  bot-msmsg, sampling ekor budget byte antre terima, lookup
+  edit sadar-arah, mirror bare + flag pending bot dua slot.
+  Tes `fix320-g52` 4 tes.
+- G53 adjudikasi 14 kegagalan pasca-G50: 2 regresi kode
+  diperbaiki (view EXIF internal tanpa salinan; guard
+  deskriptor mencerminkan kontrak mediaKey/pasangan
+  plaintext), 12 amendemen fixture/pin, 0 flake.
+- G51 item 698 (auth-state/store): predikat repair
+  sameCredentialsSnapshot kesetaraan penuh di kedua situs
+  HB-924. Tes `fix320-g51` 7 tes. Mark persistence
+  HB-1035 add. 7 utuh.
+- G45 item 626–631 kecuali 628 (messages-recv/history):
+  derivasi chat receipt-update preferensi grup, latch
+  disposed HistorySyncService direset start(), throw sinkron
+  busEmit terisolasi try/catch, announce-owed ditunaikan
+  redelivery sesudah dispose-sebelum-restart, participant
+  view-once malformed menolak notice. Tes `fix320-g45`
+  5 tes.
+- G44 item 620–625 (auth-state/store): recency pin adapter,
+  rescue-hop dinilai fingerprint nilai, save selama sweep
+  clearAll ditolak epoch, decode mencerminkan konsistensi
+  save-side (verifikasi SPK temporal), enumerasi Mongo
+  memisah walk-bound dari cap, throw backend ter-wrap
+  `auth-state/backend-failed`. Tes `fix320-g44` 17 tes.
+  Mark persistence HB-1035 add. 7 utuh (tidak disentuh).
+
+Adjudikasi koordinator atas kegagalan warisan interaksi
+G41a/G41b (semua hijau sesudahnya): reset stale-registration
+kini mengutuk peer lintas kandidat sesi (slot per-device +
+legacy) sehingga fallback encrypt tidak membangkitkan sesi
+basi (HB-614 add. 13); snapshot/reset base-key HB-905 juga
+sadar kandidat; pin kontrak lama diamendemen ke kontrak
+baru tanpa mengubah substansi tes — peerId `.0`
+(fix309-e, fix315-i/j, fix314-b1, fix314-d2, fix316-b1,
+fixr2-messages, fix317-d, fix314-c1, fix310-b,
+fix307-a-retry, fix309-b, fixall301-messages), JID device
+kanonik `user:device@server` (fix320-g6, fix308-c1), stub
+rotasi HB-1044 (fix319-b), fileSha256 nyata
+(fix320-g4/g7), URL parseable untuk kegagalan connect
+(fix315-d), urutan emit lintas-chain insensitif
+(fix319-b HB-811 add. 2), fake SQL sadar LIKE
+(phase2-auth-proto), audio Ogg/Opus nyata (fix310-e3).
+Flake tersisa bersifat timing di bawah kontensi CPU
+(client.test waitFor bergilir antar-run; HB-542 add. 2,
+HB-693, HB-1012 add. 4) — klasifikasi final di suite penuh
+parent. Build dual `npm run build` rc 0, `test:types` rc 0.
+
+## Item 626–631 kecuali 628 (G45, run-2749 fokus messages-recv) — 13 Des 2026
+
+Item 628 (HB-1035 add. 10) tertutup fix parent, tidak
+disentuh. HB-723 add. 5: derivasi chat `emitReceiptUpdate`
+meniru `emitMediaRetryUpdate` pasca-add. 4 — preferensi
+grup, kandidat pertama lolos binding digit-chat; member
+tak lagi dinamai chat pada bentuk direct grup dan `from`
+ghost tak menaungi `to` grup sah. HB-918 add. 1:
+`HistorySyncService.start()` mereset latch `disposed`
+(pola GroupsService/MessagesService); latch status
+(`processedAnyChunk`, bootstrap/recent) sengaja tidak
+direset — keputusan parent, dipin kontrol tes
+(`isLatest` tetap false pasca-restart). HB-676 add. 92:
+wrapper `busEmit` + `emitService` membungkus panggilan
+emit host dalam try/catch — throw sinkron bus host hanya
+menghilangkan event itu, counter kegagalan dekripsi dan
+hook onContent tetap berjalan. HB-698 add. 33: kunci
+terumumkan dilacak (`announcedKeys`) dan announce yang
+terlewat cek pasca-commit saat disposed dicatat sebagai
+"announce owed" (`announceOwed`, terbatas DEDUP_LIMIT);
+cabang dedup awal/durable/pasca-dekripsi menunaikannya
+dari record tersimpan (receipt bila masih terutang,
+upsert, interop, bot payload, reaction/delete, edit,
+onContent) — situs kembar newsletter dan bot-only ikut,
+termasuk tahap content-only bila dispose mendarat selama
+resolusi edit. HB-723 add. 6: participant view-once yang
+dinyatakan tetapi tidak lolos gerbang tunggal
+`pinnedCleanAttr` + `isDigitUserAddress` menolak notice
+seluruhnya (emit + retry receipt), bukan diperlakukan
+absen. Tes `test/fix320-g45.test.mjs` (5 tes): pra-fix
+5/5 gagal terhadap kompilasi pra-fix, pasca-fix 5/5
+lulus. Build ESM `npx tsc -p tsconfig.esm.json` rc 0.
+Regresi terkait hijau (seluruh `fix320-g*` 752/752;
+history/receipt-ack/newsletter/recv); kegagalan warisan
+peerId `.0` (HB-1045) di fix317-d + fix314-c1 dan
+HB-1011 add. 1 terbukti pra-ada (gagal identik tanpa
+edit G45 di jalur receipt) — bukan amendemen G45,
+klasifikasi parent.
+
+## Item 651–655 (G47, run-2751 fokus socket/pairing) — 13 Des 2026
+
+HB-944 add. 2: bound quiescence `performEnd()` kini per-save,
+bukan satu budget total — tiap underlying save di
+`credsSavesInFlight` ditunggu bergiliran dengan budget
+`credsLoadTimeoutMs`-nya sendiri (save yang terbit selama loop
+berjalan ikut antre; save yang sudah ditunggu tidak ditunggu
+ulang), sehingga rantai save terserialisasi HB-732 add. 2 yang
+sehat tidak lagi kalah aritmetika bound dan save terakhir tidak
+mendarat sesudah `end()` menimpa kredensial penerus; store yang
+tak pernah menjawab tetap terbound per link. HB-609 add. 62:
+scan pin versi berjalan atas sumber yang di-mask state machine
+komentar/string/regex lintas baris (`maskNonCode`) — pin di
+block comment multi-baris tanpa lead `*`, di string/template
+literal, dan di block comment tak tertutup tidak lagi menang
+max cross-validation, sedangkan pin sah sesudah `*/` sebari
+kini terhitung. HB-798 add. 2: sleep injeksi ReconnectManager
+di-race melawan `disposedSignal` dan bound delay +
+`sleepTimeoutMs` baru (grace default 5000 ms, tersanitasi);
+bound habis = kontrak sleep rusak (give-up teramati), dispose
+menghitung sebagai sudah menunggu dan kini juga men-settle
+janji `start()` langsung, sehingga loop tidak lagi terparkir
+dan `start()` tidak menggantung pasca-dispose. HB-1000 add. 3:
+semua port VersionStore (read/write `storage`, `fetchLatest`)
+di-race bound `portTimeoutMs` baru (default 10000 ms,
+tersanitasi) via `settlePort` — read timeout = tak ada yang
+tersimpan, write timeout = gagal best-effort, fetch timeout =
+fetch gagal ke lantai remembered; link rantai commit selalu
+settle dan resolve berikutnya tidak terparkir seumur proses.
+HB-1004 add. 174: bacaan field `normalizeLoadedCreds` dibungkus
+`credsRead` (getter melempar = `session/bad-credentials`,
+termasuk bacaan `hasProvisionalPairingMarkers`) dan bacaan
+`snapshotRawCredentials` dibungkus `hostRead` (getter melempar
+di `initialCreds`/material pair/`me` = `config/bad-client-options`);
+nilai tetap tak divalidasi di snapshot, normalisasi tetap di
+jalur load. Tes `test/fix320-g47.test.mjs` (22 tes): pra-fix
+16 trial gagal/6 kontrol lulus terhadap kompilasi pra-fix
+/tmp, pasca-fix 22/22 lulus. Build ESM rc 0. Regresi terkait
+(client end/quiescence, wa-version, reconnect, version-store,
+creds/pairing) hijau; flake timing rig panjang (HB-705,
+HB-895 add. 9, HB-874 add. 2, HB-520 add. 2) lulus saat
+dijalankan sendirian; kegagalan warisan HB-1004 add. 53
+(`WsTransport` menolak `::bad` di konstruktor, pin tes
+fix315-d mengharap penolakan di connect) gagal identik di
+kompilasi pra-fix — bukan wilayah/amendemen G47, klasifikasi
+parent.
+
+## Item 632–650 (G46, run-2750 fokus messages-send/relay) — 13 Des 2026
+
+HB-1043 add. 1: kiriman ulang id-sama membersihkan tanda
+`surfacedAckRejections` sesudah frame-nya ter-flush, sehingga
+penolakan ack-nya sendiri terangkat lagi (ack berulang untuk
+frame yang sama tetap sekali). Add. 2: frame distribusi
+sender-key kini terdaftar di `distributionAckTracking` (terbound
+1000, kunci member+id) sebelum `sendStanza`; ack error yang
+menamainya mencabut member dari catatan terkirim
+(`members` + `previousMembers`), emit
+`messages.distribution-failed` berkode `messages/server-rejected`,
+dan kiriman berikutnya mendistribusi ulang. HB-914 add. 6:
+pengumpulan kunci target berjalan generik atas seluruh pohon
+konten (kedalaman ≤32, anggaran 4096, jaga siklus) — quoted
+chat serta participant reaction/delete/pin/pollVote/
+secretEncrypted/scheduledCallEdit di sarang mana pun (forward,
+quoted stub, view-once, album) kini terikat ke target kirim:
+participant harus termasuk bentuk target/diri (user-class) atau
+bentuk member/diri (grup dengan daftar member); tanpa daftar
+member atau kredensial tak terbaca, gerbang hilir yang menolak.
+HB-790 add. 6: verdict `messages/no-session` pada kiriman
+user-class saat kredensial host tak terbaca dikonversi menjadi
+`messages/no-credentials` tanpa dead letter — enkripsi yang
+sukses adalah bukti target bukan diri sendiri (sesi dengan diri
+sendiri tak pernah ada), sehingga degradasi kiriman peer yang
+tercatat (add. 1 + 5) tetap terkirim `from:''`; penolakan hanya
+mendarat bila target tak dapat dibuktikan bukan-diri, dan kode
+kredensial masuk daftar permanen agar anggaran retry tak terbakar.
+HB-737 add. 7: kegagalan commit mirror bentuk-bare kini emit
+`messages.commit-failed-after-send` dan mengingat kunci konten
+di `mirrorFallbacks` (terbound 1000); guard duplikat-id
+mengonsul fallback itu saat store tak dapat menjawab — konten
+identik lulus (HB-533), berbeda/tak terkunci ditolak
+`messages/duplicate-message-id`. HB-1004 add. 172: `createPoll`
+memvalidasi hasil send (id harus lolos `isPollId`, getter
+melempar = terstruktur) sebelum mencatat poll dan mengembalikan
+salinan, bukan objek hidup. HB-676 add. 93: `postStatus`
+meng-adopt hasil `sendNode` dan membungkus kegagalan asing
+menjadi `newsletter-status/send-failed` (KernelError utuh).
+HB-858 add. 5: `reqJid` relay menolak target non-digit-chat
+atau >256 karakter; perbandingan kunci stiker kanonik
+(device terpotong, nol-depan ternormalisasi per bagian dash).
+HB-795 add. 35: kunci registry scheduled, envelope, dan byte
+terkode memakai chatId kanonik — satu plafon per chat lintas
+ejaan. Add. 36: identitas poll (chatId + creatorJid) disimpan
+kanonik dan gerbang HB-606 membandingkan kanonik, sehingga vote
+wire menghitung. HB-858 add. 6: `reqNewsletterJid` menuntut
+userpart digit kanonik ≤256 (`abc@newsletter` dan
+`00123@newsletter` ditolak). HB-698 add. 34: MediaService punya
+latch dispose + generasi — panggilan pasca-dispose menolak
+`service/disposed`, dispose di tengah query media_conn
+menghentikan refresh tanpa menulis cache, dan operasi generasi
+basi tidak mengisi ulang cache sesudah restart. HB-878 add. 19:
+encoder menolak pasangan url/directPath yang menamai blob
+berbeda (`content/invalid-locator`), mencerminkan perbandingan
+media.ts. HB-858 add. 7: gerbang SendQueue menolak chatId
+non-digit-chat sebelum pacing dan kunci gap per-chat kanonik
+(entry.chatId ke port tetap apa adanya). Add. 8: domain status
+menuntut alamat digit-user sebelum klasifikasi. HB-676 add. 95:
+`viewStatus` kini async — sendNode dibaca sekali, dipin, dan
+di-adopt; kegagalan asing menjadi `status-interactions/send-failed`.
+Add. 94: empat situs sender relay membungkus kegagalan asing
+menjadi `service/sender-failed` (KernelError utuh; penyebab
+partial-delivery ikut terstruktur). HB-1004 add. 173: daftar
+stiker foto dibaca ter-guard (panjang/iterasi melempar =
+`runtime/photo-reaction-invalid-input`, dinilai via
+`intrinsicByteLength`, snapshot `copyIntrinsicBytes`) dan port
+converter/upload menerima salinan — sha256 verifikasi tetap atas
+byte murni. HB-996 add. 1: sleep pacing dimiliki instance
+(timer terdaftar + `disposedSignal`); dispose men-settle sleep
+yang berjalan seketika dan verdict-nya tetap
+`runtime/photo-reaction-disposed`. Tes
+`test/fix320-g46.test.mjs` (20 tes): pra-fix 20/20 gagal
+terhadap kompilasi pra-fix /tmp, pasca-fix 20/20 lulus. Build
+ESM + CJS rc 0. Amendemen pin lama (kontrak baru): tes HB-977
+viewStatus di fix313-h (await, add. 95) dan tes eviction voter
+massive-services (baca via `getPoll`, add. 172). Regresi
+terkait hijau di seluruh suite yang dijalankan (fix320-g*,
+fix30x–fix319, phase2, massive, followup, blackbox, client,
+e2e); kegagalan warisan terbukti identik di kompilasi pra-fix
+(HB-704 ×4, HB-549 ×2, O-1470-A ×4, HB-609 add. 9/HB-614 ×6,
+HB-713 devices, HB-698 add. 18 distribusi, D-1481-A SQL ×3,
+HB-572 ×2, D-1768-A fileSha256, HB-533 addendum ×4) dan flake
+timing rig panjang lulus saat dijalankan sendirian — bukan
+amendemen G46, klasifikasi parent.
+
+## Item 661–668 (G49, run-2753 fokus groups/chats/notifications) — 13 Des 2026
+
+HB-609 add. 63: residu shadowing first-child/first-of-tag
+ditutup di parse grup/komunitas (pemenang per-field dipilih
+dalam satu walk berbatas 1024 kandidat: body deskripsi
+non-blank pertama menang dan hanya berpasangan dengan id
+node-nya sendiri, fallback id-saja dipertahankan; kunci
+enkripsi usable pertama; addressing lid/pn usable pertama),
+di kontainer komunitas (sub_groups, membership_requests,
+membership_requests_action, action peserta, community
+accept-invite: kandidat pertama yang menghasilkan isi
+menang, ketiadaan total tetap error lama), dan di
+notifikasi (body deskripsi, participant request/member_tag,
+group_join mode, picture set/delete, reaction newsletter,
+settings newsletter per-field usable pertama). HB-849
+add. 12: binding alamat user kini berkap 32 digit
+signifikan (nol di depan dilucuti dulu) di presence dan
+messages (user/interop/group ≤2 segmen/broadcast), entri
+blocklist notifikasi terikat via canonicalUserAddressOf
+(user-pn/user-lid) sehingga non-digit/>32-digit/nol-depan
+dilewati dan bentuk device terkanonikalisasi; kandidat
+grup yang gagal binding tidak lagi jatuh ke chat user
+sendiri pada derivasi receipt/mediaretry. HB-795 add. 37:
+readMessages mengkanonikalisasi chatId di batas
+(bare-digit → chat PN, device dilucuti, interop/group/
+broadcast terikat; tak terikat = messages/invalid-input)
+dan seluruh lookup/wire/emit memakai bentuk terikat itu.
+HB-729 add. 13: kunci payload star chatModify di luar
+{messageId, starred, fromMe, participant} ditolak
+service/invalid-request sebelum patch apa pun. HB-851
+add. 5: communityCreate menolak body whitespace-saja dan
+tidak mengirim node description untuk body kosong/absen.
+HB-912 add. 7: emit groups.update updateDescription
+membawa descriptionId yang diterbitkan wire-nya sendiri
+(hapus tidak membawa id). HB-795 add. 38: self-echo
+sendPresenceUpdate available/unavailable mengemit bentuk
+kanonik diri dengan presences terisi, bukan id mentah +
+presences kosong. HB-795 add. 39: registrasi TypedBus
+berbagi kini ber-refcount — handle off pertama tidak lagi
+membunuh langganan identik kedua; pembersihan entri peta
+dijaga identitas set agar handle basi tidak menghapus
+registrasi yang lebih baru. Tes
+`test/fix320-g49.test.mjs` (13 tes): pra-fix 13/13 gagal
+terhadap kompilasi pra-fix, pasca-fix 13/13 lulus (dist
+final 120/120 bersama suite wajib fix320-g42a/g42b,
+fix309-e-groups, fix310-e1-groups). Build ESM
+`npx tsc -p tsconfig.esm.json` rc 0. Amendemen pin lama
+(kontrak baru): asersi presences self-echo di
+followup-presence, fix303-domains, fix314-e2-notif
+(HB-795 add. 38) dan emit descriptionId di fix320-g42b
+(HB-912 add. 7). Regresi terkait hijau (fix303–fix320
+groups/chats/notifications/messages/presence/bus,
+domains, followup); kegagalan warisan: HB-713 devices
+gagal identik di kompilasi pra-fix, dan HB-811 add. 2
+urutan emit lintas-chain berbalik akibat await hidrasi
+holder HB-1044 add. 1 milik parent yang masuk di antara
+kompilasi pra/pasca G49 (diff JS membuktikan; diff G49
+tidak menyentuh jalur retry) — bukan amendemen G49,
+klasifikasi parent (amendemen tes urutan-insensitif atau
+penyatuan kunci chain).
+
+## Item 656–660 (G48, run-2752 fokus signal) — 13 Des 2026
+
+HB-1039 add. 1: fallback dekripsi 1:1 tidak lagi membuka
+celah pindah-pin bentuk alternatif — kegagalan pkmsg
+`decrypt-failed` (termasuk penolakan trust) tidak membuka
+fallback, dan percobaan pkmsg di slot raw/legacy/alternatif
+hanya berjalan bila slot itu sudah memegang sesi (pin) via
+`peerSessionInfo`; slot tanpa sesi dilewati sehingga
+identitas envelope tak pernah ter-TOFU-pin di bawah bentuk
+alternatif tanpa verifikasi ikatan. Fallback `msg`
+decrypt-failed dipertahankan (ratchet tidak menulis pin).
+HB-966 add. 3: seluruh mint SPK buta `+1` (seed heal,
+reseed, antrean heal, bootstrap awal/heal, rotasi)
+diganti mint terverifikasi-kosong: enumerasi terikat
+bila store mendukung, selain itu probe okupansi berkap
+1000; cap habis = `signal/signed-pre-key-id-exhausted`,
+tidak pernah menimpa SPK hidup. HB-1044 add. 1:
+snapshot pemegang chain grup (holders + previousHolders
+per keyId) kini persisten via slot opsional provider/store
+(`loadGroupSenderKeyHolders`/`saveGroupSenderKeyHolders`,
+memori + adapter auth-state, terikat 1024 holder/1000
+grup); layanan pesan menghidrasi snapshot saat record
+absen (restart) sehingga keberangkatan selama downtime
+tetap memicu rotasi, dan kegagalan simpan snapshot
+menggagalkan kirim grup secara tertutup. HB-1045 add. 1:
+reset registrasi-basi kini juga mereset slot sesi bentuk
+alternatif (lid/pn) per-device + legacy dari JID peminta,
+bukan hanya slot kanonik. HB-1048: distribusi sender-key
+se-keyId dengan lompatan rantai >1000 kini memulihkan
+penerima — lompatan dalam anggaran langkah 100000
+diverifikasi langkah demi langkah (skipped key turunan
+dipertahankan ekor 200 terakhir, yield berkala),
+lompatan di luar anggaran mengganti state rantai dari
+distribusi terautentikasi pengirim (skipped key lama di
+bawah iterasi baru dibawa); ketidakcocokan rantai fork di
+dalam anggaran tetap `signal/distribution-mismatch`, dan
+cap lompatan jalur dekripsi tidak berubah. Tes
+`test/fix320-g48.test.mjs` (16 tes): pra-fix 11 trial
+gagal/5 kontrol lulus terhadap kompilasi pra-fix,
+pasca-fix 16/16 lulus. Build ESM
+`npx tsc -p tsconfig.esm.json` rc 0. Suite wajib hijau
+(fix320-sender-key-rotation, fix320-peer-device-session,
+fix314-b1-signal, fix320-pin-eviction-recency,
+fix320-g44: 51/51). Tanpa amendemen pin lama oleh G48.
+Kegagalan warisan di luar G48 (mekanisme terverifikasi):
+16 tes fix307-a-retry/fix310-b-messages mengunci peerId
+bare `628222` sedangkan fix induk HB-1045 kini memakai
+bentuk per-device `628222.0`; HB-871 (descriptionId
+HB-912 add. 7 milik G49) belum diamendemen di
+fix310-e1-groups; HB-693 lock-timeout di bawah beban
+paralel VM (lulus saat dijalankan sendiri); kegagalan
+ENOENT fixtures adalah artefak salinan tes /tmp.
+
+## Item 669–697 (G50, run-2754 fokus media) — 13 Des 2026
+
+Encoder media kini menolak media tanpa kunci atau pasangan
+hash plaintext (`content/invalid-media-key`), mimetype
+terikat domain per jenis media dan fileName dokumen bebas
+separator/traversal; field media tanpa slot wire menolak
+(`content/invalid-media-field`) alih-alih hilang diam-diam,
+dan angka wire (dimensi, seconds, pageCount, waveform)
+terikat domain semantiknya di encode maupun parse
+(last-wins per wire type yang benar). stickerAudio
+mengenkode fakta stikernya (canvas, isAnimated jujur,
+avatar/lottie/emojis, waveform audio) dan audio sound
+sticker diprobe sebagai stream Ogg/Opus utuh sebelum
+distempel `audio/ogg; codecs=opus` — durasi terstempel
+dari probe, klaim seconds pemanggil di atas durasi probe
+ditolak. Deskriptor foto diverifikasi terhadap byte-nya
+(fileLength, canvas, isAnimated, mimetype `image/webp`)
+sebelum masuk cache; snapshot deskriptor menyalin dalam
+objek/array dan mentions ter-dedupe sebelum cap 256;
+stiker foto berkap 5 MiB. Kontainer WebP dinilai satu
+analisis koheren (VP8X/reserved/dimensi/ANIM-ANMF/EXIF
+saling mengikat) untuk canvas dan animasi; entri EXIF
+korup tidak lagi menaungi entri valid berikutnya, bacaan
+EXIF adalah salinan, dan daftar emojis kosong ditolak.
+Parser Ogg menolak reserved bit, granule tak monoton/
+tak sejajar penyelesaian paket, header OpusHead/OpusTags
+tak berbentuk, dan amplifikasi paket segmen-nol. Unduhan:
+directPath menolak ekuivalen normalisasi URL, Location
+redirect berkap 8192, 416 melawan total dikenal adalah
+kegagalan fetch yang failover (total fabrikasi dari range
+di luar domain tidak pernah membuktikan kelengkapan —
+kegagalan integritas di bawahnya ikut failover), reader
+menolak `done` non-boolean dan ArrayBuffer detached
+secara terstruktur seketika. View-once plaintext
+(enc hash == plain hash) dapat diunduh tanpa mediaKey.
+Peserta `<rmr>` terikat digit-user dan dikanonikalisasi
+seperti peserta stanza. Userinfo URL ditolak di
+matchedText encoder, pratinjau sosial, dan host musik
+(trailing dot dikanonikalisasi). Kunci target
+status-sticker terikat alamat chat digit dan channel
+newsletter; target hantu adalah invalid-input, bukan
+deferred. Descent media-inspect membelanjakan sisa
+anggaran unwrap yang sebenarnya. Tap reaksi bertanggal
+jauh di masa depan diabaikan. Versi viewOnce tak dikenal
+adalah verdict konten. Sisa host-throw (proxy revoked,
+getter `then` melempar, Array.isArray melempar) di
+permukaan media kini terstruktur. Tes
+`test/fix320-g50.test.mjs` (29 tes): pra-fix 29/29 gagal
+terhadap kompilasi pra-fix, pasca-fix 29/29 lulus. Build
+ESM `npx tsc -p tsconfig.esm.json` rc 0. Suite terkait
+hijau (fix320-g43a/g43b, fix307-c-media, fix308-c2-media,
+fix320-g17, media/sticker/sound/photo batch). Amendemen
+fixture lama (kontrak fix baru): audio Ogg/Opus nyata
+menggantikan byte sampah di sound-sticker, fix314-f1/f2/f3,
+fix318-d, fix319-e, fix320-g43b; deskriptor foto membawa
+mediaKey + canvas/fileLength yang cocok dengan byte-nya
+(fix317-c-photo, fix318-d, fix319-e); fixture animasi
+WebP membawa frame ANMF nyata (fix306-sticker); kontrol
+channel memakai alamat newsletter nyata (fix318-d);
+deskriptor stiker membawa mediaKey (fix314-f3, fix318-d).
+
+## Item 698 (G51, run-2755 fokus auth-state/store) — 13 Des 2026
+
+HB-924 add. 2: repair save-telat tidak lagi menilai snapshot
+telat dari identitas saja (`sameCredsIdentity`:
+registrationId, me.id, pairingCode, identityKey.publicKey).
+Save creds yang kalah race timeout lalu mendarat sesudah save
+lebih baru yang hanya membawa mark sesi lebih segar
+(lastAccountSyncTimestamp / lastPropHash HB-1035 add. 6)
+sebelumnya dinilai "sudah sama dengan live", sehingga repair
+HB-924 tidak pernah jalan dan store regresi diam-diam ke
+mark basi sementara memori memegang yang baru. Predikat
+diganti kesetaraan snapshot penuh `sameCredentialsSnapshot`
+(`src/kernel/session/creds.ts`): seluruh field yang dibawa
+`snapshotCredentials` dibandingkan per konten — field
+identitas, material kunci (publik + privat identity/noise),
+advSecretKey, accountDetails, field provisional pairing
+(code/ephemeral/ref/generatedAt), me.id + me.name, dan kedua
+mark sesi; sisi yang tak terbaca (accessor melempar, byte
+view tak terukur) tidak pernah setara, sehingga repair tetap
+jalan dan save-nya gagal terstruktur best-effort lewat
+validasi snapshot, bukan dilewati diam-diam. Kedua situs
+repair memakai predikat yang sama (`client.ts`
+repairStoreAfterLateSave + `pairing-code.ts`
+repairStoreAfterLateSave); guard referensi `lastSaveRepair`
+dihapus di kedua situs karena kesetaraan konten sendiri
+membatasi rantai repair (pendaratan repair yang identik
+dengan live tidak memicu repair berikutnya), sedangkan guard
+referensi bisa melewatkan pendaratan telat kedua yang berbeda
+isi sesudah satu repair untuk objek live yang sama. Mark
+persistence HB-1035 add. 7 utuh: `credentialsToRawView` /
+`encodeCredentials` / `decodeCredentials` di auth-state.ts
+dan field mark di creds.ts tidak disentuh (helper baru hanya
+membaca kedua mark untuk perbandingan). Tes
+`test/fix320-g51.test.mjs` (7 tes): pra-fix 3 trial gagal / 4
+kontrol lulus terhadap kompilasi pra-fix di /tmp sendiri
+(trial klien pola probe run-2755, trial situs manager, dan
+pin cakupan field kesetaraan), pasca-fix 7/7 lulus; stall
+trial klien 1200ms agar urutan pendaratan deterministik di
+bawah beban paralel (400ms probe terbukti bisa berbalik
+urutan oleh latensi handler). Build ESM
+`npx tsc -p tsconfig.esm.json` rc 0, dist dibangun ulang di
+akhir pekerjaan. Suite terkait hijau: fix320-g44 +
+fix305-store + fix308-b (signal+store) + fix314-b1/b2 +
+fix318-a 92/92, dan subset HB-924/HB-924 add. 1 di
+fix310-e3-kernel 5/5. Tanpa amendemen pin lama oleh G51.
+Kegagalan warisan di luar G51 (mekanisme terverifikasi):
+kontrol HB-807 add. 1 di fix310-e3-kernel gagal identik
+pra-fix dan pasca-fix G51 (`buildSoundSticker` menolak
+fixture Ogg lama, wilayah media G50) — bukan amendemen G51.
+
+## Adjudikasi 14 kegagalan pasca-G50 (G53) — 13 Des 2026
+
+Empat belas kegagalan tes fix320 lama (g5, g21, g23, g28,
+g36, g46, g7) sesudah G50 mendarat diadjudikasi satu per
+satu: dua regresi kode nyata diperbaiki di kode, dua belas
+sisanya amendemen fixture/pin minimal terhadap kontrak fix
+baru yang sah, tanpa melonggarkan substansi tes mana pun,
+dan tanpa flake (T11b gagal juga terisolasi sebelum fix).
+
+Regresi kode (a): (1) HB-982 add. 74 T11b — salinan EXIF
+HB-1004 add. 176 di `readWebpExifData` membuat
+`readStickerExifFromWebP` mematerialisasi chunk peer
+~100 MB sebelum cap dokumen 64 KB dinilai (341–408 ms,
+cap anggaran add. 74 jebol). Pembaca internal kini memakai
+view `readWebpExifView` (`src/services/sticker-exif.ts:863`,
+dipakai di :997); pembaca publik tetap menyalin. Parse
+hanya membaca dan setiap field yang tampil adalah string
+baru dari dokumen terdekode, jadi view aman. (2) HB-1004
+add. 152 T1 + HB-982 add. 74 T5 — kontrak encoder
+HB-1018 add. 86 (mediaKey atau pasangan hash plaintext)
+belum dicerminkan guard deskriptor stiker/sound-sticker,
+sehingga deskriptor tanpa keduanya lolos guard sesudah
+upload mendarat lalu gagal di encoder dengan kode
+`content/invalid-media-key`, melawan disiplin HB-974
+add. 5. Kedua `validateUploadedMedia` kini menolak
+deskriptor tanpa mediaKey dan tanpa pasangan plaintext
+dengan `service/invalid-request`
+(`src/services/sticker.ts:491`, `src/services/sound-sticker.ts:550`);
+probe membuktikan verdict baru dan pasangan plaintext
+tetap membangun.
+
+Amendemen fixture/pin (b), substansi utuh: audio
+Ogg/Opus nyata menggantikan byte sampah di g21 T3,
+g36 HB-676 add. 86/HB-1041/HB-1004 add. 167 (asersi
+salinan dihitung dari byte Ogg-nya), dan g7 HB-982
+add. 63 (HB-1041 add. 2); deskriptor membawa mediaKey di
+g21 T1/T5 dan g46 HB-1004 add. 173/HB-996 add. 1 (beserta
+fileLength/canvas 10×12 yang dibuktikan byte-nya,
+HB-1018 add. 86 + HB-957 add. 3); literal video g28
+membawa mediaKey agar verdict locator yang dinilai
+(HB-1018 add. 86); kontrol animasi g21 T10 membawa
+ANIM+ANMF koheren dan VP8X tanpa gambar kini tanpa
+canvas (HB-1037 add. 3 — bukan regresi: analisis
+kontainer memang mengikat flag/bukti frame, dan pin G50
+mengunci penolakan itu); pin wire g36 HB-1041 mengikuti
+bentuk baru HB-1041 add. 1 (canvas terkirim, field 13
+hanya untuk animasi sejati, round-trip parse membawa
+fakta yang sama); kontrol g5 HB-1018 add. 56 memakai
+pasangan well-formed dalam bentuk persen-terkode kanonik
+dan bentuk mentahnya ditolak (HB-1021 add. 1); fake
+`peerSessionInfo` g23 HB-982 add. 76 hanya menjawab slot
+kanonik per-device `628222.0` — snapshot sadar-kandidat
+HB-1045 menanyakan slot legacy juga, dan fake lama yang
+menjawab kedua slot membuat satu sesi terhitung dua
+reset (bukan regresi koordinator: sesi nyata hidup di
+satu slot, dan kedua slot yang benar-benar macet memang
+keduanya direset).
+
+Bukti hijau: build ESM `npx tsc -p tsconfig.esm.json`
+rc 0; ketujuh file adjudikasi + fix320-g43a/g43b/g50
+171/171 lulus; sapuan regresi media/sticker/photo terkait
+(fix302–fix319 media, fix306-sticker, fix317-c-photo,
+phase2-stickers, sound-sticker, followup media) 430/430
+lulus. Tanpa perubahan di wilayah parent.
+
+## Batch 3.0.20 — kelompok G52 (run-2756, fokus messages-recv): item 699–702
+
+Empat fix di `src/services/messages.ts`, tes regresi
+`test/fix320-g52.test.mjs` (4 tes; keempatnya gagal
+terhadap kompilasi pra-fix, lulus pasca-fix):
+
+- Item 699, HB-684 add. 4 (`fix320-echo-bot-announce`):
+  tiga situs announce bot-msmsg jalur signal+bot kini
+  ber-guard `fromSelf` dan mengumumkan dengan chat
+  commit, sejajar cabang bot-only — jalur utama
+  (`messages.ts:8086`), retry pending (`:9256`, announce
+  di dalam guard receipt), dan discharge owed kind
+  signal (`:11026`, memakai `stored.chatId`). Gema device
+  sendiri tidak lagi mengumumkan payload bot-nya sebagai
+  pesan meta-ai peer di chat JID sendiri; commit fromMe
+  dan penahanan receipt gema tidak berubah.
+- Item 700, HB-742 add. 3 (`fix320-receive-byte-tail`):
+  `stanzaByteSize` (`:329`) tidak lagi menagih ekor
+  sesudah batas examined 8192 dengan tarif datar 128
+  byte/anak. Ekor disampling terbatas (≤65 bacaan,
+  anak terakhir selalu termasuk): anak tersampling masuk
+  walk seperti anak terperiksa, anak ekor tak-tersampling
+  ditagih body langsung terbesar yang benar-benar
+  dibawa sampel. Stanza ekor-gemuk kini ditolak budget
+  byte antre terima sama seperti bentuk body-di-depan;
+  ekor mungil tetap diterima.
+- Item 701, HB-910 add. 3 (`fix320-edit-shadow-lookup`):
+  lookup original di `processEncryptedEdit` (`:8918`)
+  sadar-arah editor — editor peer membaca record inbound
+  (`storeGetInbound`), editor diri membaca record
+  outbound (`storeGet`). Record outbound kita ber-id sama
+  tidak lagi membayangi original inbound penulis peer;
+  edit palsu peer atas pesan kita tetap tertolak, edit
+  diri atas pesan sendiri tetap terbit.
+- Item 702, HB-1038 add. 3 (`fix320-botpending-bare-form`):
+  mirror bare sisi terima kini me-restamp `chatId` bentuk
+  bare (`:7932`, seperti mirror sisi kirim) sehingga
+  record benar-benar mendarat di store in-tree; flag
+  `botMsmsgPending` ditulis ke slot commit dan slot
+  mirror bare (`:8036` jalur utama, `:10995` discharge);
+  kunci peta pending menamai chat dalam bentuk bare
+  (`:9111`); `retryPendingBotMsmsg` mengonsultasikan
+  kedua bentuk slot dan membersihkan flag di setiap
+  slot yang membawanya (`:9147`). Redelivery bentuk bare
+  — termasuk sesudah restart — menemukan record dan
+  payload pending, mengumumkan payload, dan mengirim
+  ulang receipt tanpa dekripsi kunci terkonsumsi.
+
+Bukti hijau: build ESM `npx tsc -p tsconfig.esm.json`
+rc 0; fix320-g52 4/4; tes terkait wajib
+(fix320-g45 + fix314-c1-recv + fix315-i-recv +
+fix309-b-messages) 73/73; sapuan tambahan wilayah
+meta-ai/edit/mirror/antre (fixall301-metaai,
+fix319-b-messages, fix314-c3-recv, fix313-a-recv,
+fix313-i-addon, fix310-b-messages, fixpost-messages,
+support-all-events, fix320-b/d/f/g1/g6/g10/g17/g23/g30/g38)
+299/303 — 3 kegagalan media/photo (HB-1004 add. 75,
+HB-676 add. 57/64) pra-ada di kompilasi pra-fix (wilayah
+kelompok lain yang sedang bergerak), dan 1 kegagalan
+g23 HB-982 add. 76 adalah salinan tes basi pra-amendemen
+fixture HB-1045 (file tes terkini lulus 11/11).
+Tanpa amendemen tes lama; tanpa perubahan di wilayah
+parent.
+
+## Adjudikasi 12 kegagalan media pasca-G50/G53 (G54) — 13 Des 2026
+
+Dua belas kegagalan tes fix320 media lama (a, b, c, g10,
+g13, g14, g16) sesudah G50 + G53 mendarat diadjudikasi
+satu per satu: tidak ada regresi kode nyata — kedua belas
+adalah amendemen fixture/pin minimal (b) terhadap kontrak
+fix baru yang sah, substansi tes utuh, tanpa perubahan
+kode sumber. Probe membuktikan tiap hipotesis sebelum
+amendemen (deskriptor ber-mediaKey membangun, stream Ogg
+fixture complete dengan durasi probe 2 dtk, stream
+ber-granule nyata mengelompok [2,1] dan 8×6, kontainer
+animasi koheren menjawab true di dalam anggaran cap).
+
+Amendemen (b) per kontrak: (1) HB-1018 add. 86 — deskriptor
+foto/sound membawa mediaKey 32-byte (g-a HB-982 add. 25,
+g10 HB-676 add. 64, g13 HB-974 add. 4 `goodDescriptor`,
+port upload g-b HB-1004 add. 75); encoder memang menolak
+media tanpa mediaKey dan tanpa pasangan plaintext, dan
+guard foto menolaknya lewat trial encoder HB-974 add. 4,
+jadi fixture tanpa kunci adalah fixture basi, bukan
+regresi guard. (2) HB-1041 add. 2 — audio Ogg/Opus nyata
+(20 paket code-0 60 ms, granule kumulatif, durasi probe
+2 dtk) menggantikan byte sampah di g-b HB-1004 add. 75,
+g10 HB-676 add. 57 (dua situs sound), g13 HB-974
+add. 5/6/12, dan g14 HB-878 add. 10; durasi probe 2 dtk
+menjaga kontrol `seconds: 2` HB-974 add. 6/12 sah di
+bawah aturan klaim-tak-melebihi-probe. (3) HB-1037 add. 3
+memenangkan kontrak atas early-stop HB-982 add. 30 untuk
+kedua pembaca: pin g-c kini memakai kontainer animasi
+koheren (VP8X flag + ANIM + ANMF ber-VP8L) — menjawab
+true dengan 500 chunk JUNK di dalam anggaran, false
+melewati cap 1024 dan false untuk flag tanpa bukti
+frame; VP8X tanpa gambar tanpa canvas, pasangan koheren
+VP8X+VP8L menjawab canvas-nya. Anggaran walk add. 30
+tetap wajib dan kini mengikat verdict animasi juga
+(`analyzeWebp` berhenti di cap), jadi substansi cap
+utuh; yang gugur hanya jawaban header-early-stop.
+(4) HB-801 add. 5 — fixture Ogg g16 kini menstempel
+granule nyata (halaman header 0, halaman audio posisi
+sampel kumulatif paket yang diselesaikannya); granule
+nol di halaman audio memang bukan stream complete
+(pin G50 `audioGranuleZero`), jadi HB-801 add. 2/3 bukan
+regresi validasi Ogg baru — regroup [2,1] dan 8×6
+kembali terbukti, stream tak-bertags/multi-serial/
+terpotong tetap utuh.
+
+Bukti hijau: build ESM `npx tsc -p tsconfig.esm.json`
+rc 0; ketujuh file adjudikasi 146/147 — satu-satunya
+kegagalan HB-542 add. 2 (keep-alive, di luar daftar G54)
+adalah flake beban paralel, lulus terisolasi; file
+terkait fix320-g43a/g43b/g50 + wilayah G53
+(g5/g21/g23/g28/g36/g46/g7) 171/171 lulus. Tanpa
+perubahan kode sumber dan tanpa perubahan di wilayah
+parent.
+
+## Batch 3.0.20 — kelompok G55 (run-2757, fokus messages-send): item 703–704
+
+- Item 703, HB-960 add. 5
+  (`fix320-sendonce-legacy-conversion-refusal`): catch
+  polos sendOnce (`src/services/messages.ts` situs build
+  ber-shim) kini me-rethrow penolakan terstruktur
+  `content/*` — penolakan deterministik konversi
+  legacy→native (mis. `content/legacy-interactive-invalid`
+  untuk buttonId ber-whitespace) tidak lagi ditelan dan
+  berangkat sebagai proto legacy yang tidak diminta
+  pemanggil. Fallback build polos hanya untuk fault
+  non-terstruktur/host (fault reconciler host tetap
+  fail-open terkirim); kirim `legacyInteractive: true`
+  eksplisit tetap membawa proto legacy; penolakan
+  caller-input tidak menghasilkan frame maupun dead
+  letter.
+- Item 704, HB-981 add. 2
+  (`fix320-abandon-per-group-distribution`): counter
+  distribusi sender-key yang semula global layanan kini
+  per-grup (`Map<groupId, number>`, entri dihapus saat
+  hitungan nol). Watchdog abandon kunci chat hanya
+  me-re-arm horizon bila distribusi grup kunci itu
+  sendiri (salah satu bentuk alamat terkunci) sedang
+  berjalan; distribusi grup tak terkait tidak lagi
+  menahan abandon chat 1:1 yang transport-nya macet,
+  sementara distribusi grup terkunci sendiri tetap
+  menahan abandon seperti HB-981/add. 1.
+
+Bukti hijau: build ESM `npx tsc -p tsconfig.esm.json`
+rc 0; pra-fix terhadap kompilasi pra-fix terpisah:
+2 tes diskriminator G55 gagal (penolakan konversi
+hilang — kirim default resolved ber-frame; abandon
+chat macet tertahan distribusi grup lain —
+`messages/lock-timeout`), 4 kontrol lulus; pasca-fix
+fix320-g55 6/6. Tes terkait wajib (fix320-g46 +
+fix314-b1-signal + fix314-d2-send) 60/60 bersama G55;
+sapuan wilayah shim/abandon/distribusi
+(fix302/303/303ext-messages2/305-messages +
+fix320-g2/g9/g31/g39) 148/148. fix313-b-send 6
+kegagalan (HB-518 add. 1 ×2, HB-636 add. 14 ×2,
+HB-955, HB-981) pra-ada — identik pada kompilasi
+pra-fix, di luar kontrak kedua fix ini. Tanpa
+amendemen tes lama; tanpa perubahan di wilayah parent.

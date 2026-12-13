@@ -27,6 +27,21 @@ import test from 'node:test'
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
+// HB-625 addendum 19: saves prove the record shape.
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+
 const enc = new TextEncoder()
 const dec = new TextDecoder()
 
@@ -182,16 +197,16 @@ test('out-of-range stored registration id is rejected at load', async () => {
 test('in-memory session map honours the 2.000-entry budget before evicting', async () => {
 	const store = new InMemorySignalStore()
 	for (let i = 0; i < 2_000; i += 1) {
-		await store.saveSession(`peer${i}.1`, 'serialized')
+		await store.saveSession(`${100000 + i}.1`, SESSION_TEXT)
 	}
 	assert.equal(
-		await store.loadSession('peer0.1'),
-		'serialized',
+		await store.loadSession('100000.1'),
+		SESSION_TEXT,
 		'the oldest session must survive until the 2.000-entry budget is exceeded'
 	)
-	await store.saveSession('peer2000.1', 'serialized')
-	assert.equal(await store.loadSession('peer0.1'), undefined, 'entry 2.001 evicts the oldest session')
-	assert.equal(await store.loadSession('peer2000.1'), 'serialized')
+	await store.saveSession('102000.1', SESSION_TEXT)
+	assert.equal(await store.loadSession('100000.1'), undefined, 'entry 2.001 evicts the oldest session')
+	assert.equal(await store.loadSession('102000.1'), SESSION_TEXT)
 })
 
 test('bus emit stops dispatching to remaining handlers once the bus is disposed mid-emit', () => {

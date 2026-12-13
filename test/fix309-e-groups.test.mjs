@@ -697,7 +697,10 @@ test('HB-795 add. 2: a bulk result does not overwrite a newer single fetch that 
 	// The bulk result lands last with older data and must not overwrite it.
 	port.bulk.resolve(iqResult([node('groups', {}, [groupNode('OLD')])]))
 	const bulk = await bulkPromise
-	assert.equal(bulk[GID].subject, 'OLD')
+	// HB-795 addendum 33: the return value agrees with the
+	// cache — the stale bulk record no longer rides the
+	// return; the fresher cached copy does.
+	assert.equal(bulk[GID].subject, 'NEW')
 
 	const cached = await groups.getGroupMetadata(GID)
 	assert.equal(cached.subject, 'NEW', 'the cache holds the fresher single-fetch data, not the bulk data')
@@ -1938,7 +1941,9 @@ const makeA3Service = (credsMode) => {
 test('HB-790 add. 3 control: a group send with readable creds filters self and distributes only to the member', async () => {
 	const { signal, port, deadLetters, service } = makeA3Service('ok')
 	await service.send(A3_GROUP, { text: 'halo' }, { messageId: 'g1', groupMembers: [A3_SELF, A3_MEMBER] })
-	assert.deepEqual(signal.encryptPeerCalls, ['628222'], 'the distribution went only to the member, never to self')
+	// HB-1045: distribution targets the member's per-device session
+	// slot (bare member = device 0); self is still filtered.
+	assert.deepEqual(signal.encryptPeerCalls, ['628222.0'], 'the distribution went only to the member, never to self')
 	assert.equal(port.messagesTo(A3_MEMBER).length, 1, 'one distribution frame left for the member')
 	assert.equal(port.messagesTo(A3_GROUP).length, 1, 'one group frame left')
 	assert.equal(port.messagesTo(A3_SELF).length, 0, 'no frame left for ourselves')

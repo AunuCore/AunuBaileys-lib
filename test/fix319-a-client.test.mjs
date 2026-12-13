@@ -664,9 +664,10 @@ test('HB-1004 add. 65: a large reassembler chunk is copied, post-push mutation c
 
 test('HB-676 add. 35: a throwing setTimer does not poison the save chain or lose the rollback', async () => {
 	const key32 = Buffer.alloc(32, 7).toString('base64')
+	const key32b = Buffer.alloc(32, 9).toString('base64')
 	let current = normalizeCredentials({
 		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32, private: key32 },
+		noiseKey: { public: key32b, private: key32b },
 		registrationId: 42
 	})
 	let saves = 0
@@ -815,9 +816,10 @@ test('HB-895 add. 8: malformed provider returns fail the upload structured, noth
 
 test('HB-1018 add. 26: control bytes in me.id and pairingCode are refused at the creds boundary', () => {
 	const key32 = Buffer.alloc(32, 7).toString('base64')
+	const key32b = Buffer.alloc(32, 9).toString('base64')
 	const base = () => ({
 		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32, private: key32 },
+		noiseKey: { public: key32b, private: key32b },
 		registrationId: 42
 	})
 	assert.throws(
@@ -847,9 +849,10 @@ test('HB-1004 add. 69: shadowed Uint8Array length claims are judged by intrinsic
 		(err) => err.code === 'session/bad-key-material' && err.context?.actual === 1
 	)
 	const key32 = Buffer.alloc(32, 7).toString('base64')
+	const key32b = Buffer.alloc(32, 9).toString('base64')
 	const base = () => ({
 		identityKey: { public: key32, private: key32 },
-		noiseKey: { public: key32, private: key32 },
+		noiseKey: { public: key32b, private: key32b },
 		registrationId: 42
 	})
 	assert.throws(

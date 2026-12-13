@@ -91,8 +91,13 @@ test('payload: a single userAgent option composes over the wire defaults (HB-715
 test('payload: guards stay structured — null options, null appVersion, mistyped fields', () => {
 	const creds = normalizeCredentials(registeredRaw())
 
-	// Null options from an untyped caller count as no options.
-	const fromNull = composeClientPayload(creds, null)
+	// HB-975 addendum 29: a present null options value is
+	// refused; only an omitted one defaults.
+	assert.throws(
+		() => composeClientPayload(creds, null),
+		(err) => err.name === 'SessionError' && err.code === 'session/bad-client-payload-options'
+	)
+	const fromNull = composeClientPayload(creds)
 	// HB-715: registered credentials default to a login payload
 	// (passive true) and always carry the default userAgent.
 	assert.equal(fromNull.passive, true)

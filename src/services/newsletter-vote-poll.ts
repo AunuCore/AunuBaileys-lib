@@ -17,13 +17,31 @@
 // DEFERRED until its facts are recorded.
 
 import { classifyAddress } from '../identity/identity.js'
-import { KernelError } from '../kernel/errors.js'
+import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
+import { adoptThenable } from '../kernel/thenable.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
 }
 
+// HB-1004 addendum 143: read one host/port-supplied field,
+// converting a throwing getter into the structured refusal.
+const hostRead = <T>(read: () => T, code: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return fail(code, 'newsletter poll vote input could not be read (an accessor threw)')
+	}
+}
+
 const MAX_VOTE_OPTIONS = 64
+
+/** HB-974 addendum 15: epoch-millisecond ceiling (year 2100) for the receipt clock. */
+const MAX_EPOCH_MS = 4_102_444_800_000
 
 /**
  * HB-1018 addendum 9: the length-only guards let a whitespace-only
@@ -33,7 +51,9 @@ const MAX_VOTE_OPTIONS = 64
  * trim-empty value (internal spaces stay legal).
  */
 const reqNonBlank = (value: unknown, message: string): string => {
-	if (typeof value !== 'string' || value.trim().length === 0) {
+	// HB-1018 addendum 52: control/C1/bidi/zero-width characters
+	// are not option-name content either.
+	if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
 		fail('newsletter-vote-invalid-input', message)
 	}
 
@@ -41,7 +61,7 @@ const reqNonBlank = (value: unknown, message: string): string => {
 }
 
 const reqNonBlankId = (value: unknown, message: string): string => {
-	if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) {
+	if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
 		fail('newsletter-vote-invalid-input', message)
 	}
 
@@ -102,7 +122,7 @@ export class NewsletterVotePoll {
 		// a structured error (mirroring the HB-676 add. 11 guard
 		// for injected sleep functions). A null `now` keeps the
 		// HB-830 treatment (absent -> Date.now).
-		const now = options?.now
+		const now = hostRead(() => options?.now, 'newsletter-vote-invalid-options')
 		if (now !== undefined && now !== null && typeof now !== 'function') {
 			fail('newsletter-vote-invalid-options', 'NewsletterVotePoll now must be a function when supplied')
 		}
@@ -113,16 +133,16 @@ export class NewsletterVotePoll {
 	/** Validate and cast one vote on a newsletter poll message. */
 	async vote(jid: string, input: NewsletterPollVoteInput): Promise<NewsletterVoteReceipt> {
 		if (typeof jid !== 'string' || classifyAddress(jid) !== 'newsletter') {
-			fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: String(jid) })
+			fail('newsletter-vote-invalid-target', 'a newsletter poll vote needs a newsletter address', { jid: safeStringify(jid) })
 		}
 
-		if (!input || typeof input !== 'object') {
+		if (!input || typeof input !== 'object' || Array.isArray(input)) {
 			fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object')
 		}
 
 		const record = input as unknown as Record<string, unknown>
-		const serverId = record['serverId']
-		const id = record['id']
+		const serverId = hostRead(() => record['serverId'], 'newsletter-vote-invalid-input')
+		const id = hostRead(() => record['id'], 'newsletter-vote-invalid-input')
 		if (serverId !== undefined) {
 			reqNonBlankId(serverId, 'serverId must be a non-empty string when present')
 		}
@@ -135,10 +155,17 @@ export class NewsletterVotePoll {
 			fail('newsletter-vote-invalid-input', 'a newsletter poll vote needs the poll message identity (serverId or id)')
 		}
 
-		const options = record['options']
-		if (!Array.isArray(options) || options.length === 0) {
+		const options = hostRead(() => record['options'], 'newsletter-vote-invalid-input')
+		if (!Array.isArray(options)) {
 			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
-				count: Array.isArray(options) ? options.length : -1
+				count: -1
+			})
+		}
+
+		const optionsLength = hostRead(() => (options as unknown[]).length, 'newsletter-vote-invalid-input')
+		if (optionsLength > MAX_VOTE_OPTIONS * 64) {
+			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+				count: optionsLength
 			})
 		}
 
@@ -147,19 +174,55 @@ export class NewsletterVotePoll {
 		// Validating the live list and spreading it again let a
 		// getter element reach the port and the receipt as '' or
 		// a number the plain form of which is refused above.
-		const optionsSnapshot: unknown[] = []
-		for (const option of options as unknown[]) {
-			optionsSnapshot.push(option)
-			if (optionsSnapshot.length > MAX_VOTE_OPTIONS) {
-				fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
-					count: optionsSnapshot.length
-				})
+		// HB-982 addendum 62: validation and dedupe run during
+		// the walk and the cap counts unique selected options —
+		// capping the raw snapshot first refused 65 copies of
+		// one option although the vote selects one. A separate
+		// examined budget keeps a lying iterator bounded.
+		const optionsSnapshot: string[] = []
+		const seenOptions = new Set<string>()
+		let examinedOptions = 0
+		try {
+			for (const option of options as unknown[]) {
+				examinedOptions++
+				if (examinedOptions > MAX_VOTE_OPTIONS * 64) {
+					fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+						count: examinedOptions
+					})
+				}
+
+				const optionName = reqNonBlank(option, 'every selected option must be a non-empty string')
+				if (seenOptions.has(optionName)) {
+					continue
+				}
+
+				if (optionsSnapshot.length >= MAX_VOTE_OPTIONS) {
+					fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+						count: optionsSnapshot.length + 1
+					})
+				}
+
+				seenOptions.add(optionName)
+				optionsSnapshot.push(optionName)
 			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			fail('newsletter-vote-invalid-input', 'newsletter poll vote options could not be read (an accessor threw)')
 		}
 
-		for (const option of optionsSnapshot) {
-			reqNonBlank(option, 'every selected option must be a non-empty string')
+		if (optionsSnapshot.length === 0) {
+			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
+				count: 0
+			})
 		}
+
+		// HB-795 add. 26: one option selected twice reached
+		// the transport and the receipt twice. Selected
+		// options are a set — first copy wins.
+		const uniqueOptions = [...new Set(optionsSnapshot as string[])]
 
 		if (this.sendVote === undefined) {
 			fail(
@@ -168,9 +231,30 @@ export class NewsletterVotePoll {
 			)
 		}
 
+		// HB-974 addendum 15: snapshot and validate the clock
+		// BEFORE the port runs. The receipt used to read the
+		// clock after a successful vote, so a throwing clock
+		// escaped as a raw Error with the vote already cast —
+		// a retry then voted twice — and a negative or NaN
+		// reading rode into the receipt verbatim. A clock
+		// that cannot answer an epoch-millisecond safe
+		// integer refuses the vote before anything is sent.
+		let sentAt: number
+		try {
+			sentAt = this.now()
+		} catch (error) {
+			return fail('newsletter-vote-clock-failed', 'the newsletter vote clock failed', {
+				reason: safeErrorMessage(error)
+			})
+		}
+
+		if (!Number.isSafeInteger(sentAt) || sentAt < 0 || sentAt > MAX_EPOCH_MS) {
+			fail('newsletter-vote-clock-failed', 'the newsletter vote clock answered outside the epoch-millisecond domain')
+		}
+
 		const vote: NewsletterPollVote = {
 			jid,
-			options: [...(optionsSnapshot as string[])]
+			options: [...uniqueOptions]
 		}
 		if (typeof serverId === 'string') {
 			vote.serverId = serverId
@@ -182,10 +266,10 @@ export class NewsletterVotePoll {
 
 		let raw: unknown
 		try {
-			raw = await (this.sendVote as NewsletterVotePort)(vote)
+			raw = await adoptThenable((this.sendVote as NewsletterVotePort)(vote))
 		} catch (error) {
 			return fail('newsletter-vote-failed', 'the newsletter vote port failed', {
-				reason: error instanceof Error ? error.message : String(error)
+				reason: safeErrorMessage(error)
 			})
 		}
 
@@ -197,7 +281,8 @@ export class NewsletterVotePoll {
 		// vote the port explicitly declined still produced a success
 		// receipt. An explicit `acknowledged: false` is a failed vote,
 		// not a cast one; `true` and a void answer keep the old receipt.
-		if (raw !== undefined && (raw as NewsletterVotePortResult).acknowledged === false) {
+		const acknowledged = raw !== undefined ? hostRead(() => (raw as NewsletterVotePortResult).acknowledged, 'newsletter-vote-invalid-response') : undefined
+		if (acknowledged === false) {
 			return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid })
 		}
 
@@ -205,7 +290,7 @@ export class NewsletterVotePoll {
 		// validated snapshot, never from the vote object handed to
 		// the port — a port mutating its argument used to falsify
 		// the receipt's options and identity after the await.
-		const receipt: NewsletterVoteReceipt = { jid, options: [...(optionsSnapshot as string[])], sentAt: this.now() }
+		const receipt: NewsletterVoteReceipt = { jid, options: [...uniqueOptions], sentAt }
 		if (typeof serverId === 'string') {
 			receipt.serverId = serverId
 		}

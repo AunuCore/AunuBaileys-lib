@@ -92,7 +92,7 @@ test('SW CH: ADMIN posts a non-text status with an explicit type', async () => {
 	const { service, sent } = makeService('ADMIN')
 	const content = {
 		image: {
-			url: 'https://example.invalid/status.jpg',
+			url: 'https://mmg.whatsapp.net/status.jpg',
 			mimetype: 'image/jpeg',
 			fileSha256: new Uint8Array(32),
 			mediaKey: new Uint8Array(32).fill(9)
@@ -136,7 +136,7 @@ test('SW CH: non-text content without a type is refused as type-required', async
 	const { service, sent } = makeService('OWNER')
 	const content = {
 		image: {
-			url: 'https://example.invalid/status.jpg',
+			url: 'https://mmg.whatsapp.net/status.jpg',
 			mimetype: 'image/jpeg',
 			fileSha256: new Uint8Array(32),
 			mediaKey: new Uint8Array(32).fill(9)

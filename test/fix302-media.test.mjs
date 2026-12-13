@@ -209,20 +209,19 @@ test('SCAN-X2: when every media_conn hostname is malformed the upload fails stru
 	assert.equal(fetchCalls, 0, 'an internal address from the wire must never be fetched')
 })
 
-test('SCAN-X2: a metacharacter custom upload host is dropped; the conn host is used', async () => {
+test('SCAN-X2: a metacharacter custom upload host is refused at construction', async () => {
+	// HB-975 addendum 57 supersedes the silent drop: a caller
+	// host that is not a plain hostname refuses construction
+	// structured, so the misconfiguration surfaces instead of
+	// vanishing. Wire media_conn hosts still drop (above).
 	const port = new FakePort(() => mediaConnResult(['good.example.test']))
-	const fetched = []
-	const media = new MediaService(port, undefined, {
-		customUploadHosts: ['trusted.example@evil.example'],
-		fetch: async (url) => {
-			fetched.push(url)
-			return okUploadResponse(new URL(url).hostname)
-		}
-	})
-	await media.uploadMedia(new TextEncoder().encode('hello'), { mediaType: 'image' })
-	assert.deepEqual(
-		fetched.map((url) => new URL(url).hostname),
-		['good.example.test']
+	assert.throws(
+		() =>
+			new MediaService(port, undefined, {
+				customUploadHosts: ['trusted.example@evil.example'],
+				fetch: async (url) => okUploadResponse(new URL(url).hostname)
+			}),
+		(err) => err.code === 'service/invalid-request'
 	)
 })
 

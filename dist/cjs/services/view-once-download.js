@@ -26,6 +26,8 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.downloadViewOnce = exports.extractViewOnceFromRawMessage = exports.RecentMessageStore = exports.isSufficientStoredMessage = exports.hasUsableMediaCredentials = exports.ViewOnceDownloader = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const media_js_1 = require("./media.js");
 const message_proto_js_1 = require("./message-proto.js");
 const fail = (code, message, context) => {
@@ -34,7 +36,13 @@ const fail = (code, message, context) => {
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
 // trim check alone let them ride into stored identifiers.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+// HB-1018 addendum 80: a caption is display text a host renders
+// into terminals and logs — C0 controls (ESC above all), DEL,
+// and C1 controls are escape injection there, not text. Tab
+// and newline are ordinary caption whitespace and stay; CR
+// rewrites terminal lines (log spoofing) and goes.
+const CAPTION_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 /** Recovered messages accepted per placeholder-resend batch (HB-982 addendum 18), matching the recent store's default capacity. */
 const MAX_PLACEHOLDER_RESEND_BATCH = 3000;
 // HB-1004 addendum 68: an own 'length'/'byteLength' property
@@ -42,29 +50,121 @@ const MAX_PLACEHOLDER_RESEND_BATCH = 3000;
 // 32 and count as usable credentials. The prototype getter
 // reports the view's real length.
 const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
-const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
-const mediaOfContent = (content) => {
+const trueByteLength = (value) => {
+    // HB-1004 addendum 144: the intrinsic getter throws on a
+    // Proxy-wrapped view; report -1 so credential gates refuse
+    // it instead of escaping raw.
+    try {
+        return typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+    }
+    catch {
+        return -1;
+    }
+};
+const mediaCandidatesOfContent = (content) => {
     if (!isRecord(content)) {
-        return undefined;
+        return [];
     }
     // HB-1004 addendum 26: snapshot each slot exactly once.
     // A content key whose value is not a usable record (undefined,
     // null, a primitive) is malformed peer/host data: skip it instead
     // of dereferencing it into a raw TypeError (HB-632 facet).
-    const image = content['image'];
+    // HB-1004 addendum 152: the slot reads are guarded — a
+    // throwing image getter escaped raw from the public
+    // download path. An unreadable slot is no candidate, like
+    // a malformed one; the caller's no-media verdict follows.
+    const readSlot = (key) => {
+        try {
+            return content[key];
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const candidates = [];
+    const image = readSlot('image');
     if (isRecord(image)) {
-        return { kind: 'image', media: image };
+        candidates.push({ kind: 'image', media: image });
     }
-    const video = content['video'];
+    const video = readSlot('video');
     if (isRecord(video)) {
-        return { kind: 'video', media: video };
+        candidates.push({ kind: 'video', media: video });
     }
-    return undefined;
+    return candidates;
 };
-const mediaOf = (message) => mediaOfContent(message.content);
+/**
+ * HB-633 addendum 9: the first media slot used to win
+ * outright — an empty image slot shadowed a complete,
+ * marked video behind it (the download then failed
+ * key-missing), and a complete unmarked image shadowed a
+ * marked video (not-view-once). Selection prefers the
+ * first candidate that is both marked and credentialed,
+ * then the first marked one; the first candidate overall
+ * remains the fallback so the failure reporting below
+ * still names the slot the message leads with.
+ */
+const mediaOfContent = (content, envelopeMarked = false) => {
+    const candidates = mediaCandidatesOfContent(content);
+    // HB-1004 addendum 152: the mark read is guarded — a
+    // throwing viewOnce getter on the media record escaped
+    // raw from the public download path; an unreadable mark
+    // is no mark.
+    const marked = (candidate) => {
+        if (envelopeMarked) {
+            return true;
+        }
+        try {
+            return candidate.media.viewOnce === true;
+        }
+        catch {
+            return false;
+        }
+    };
+    return (candidates.find((candidate) => marked(candidate) && mediaHasUsableCredentials(candidate.media)) ??
+        candidates.find((candidate) => marked(candidate)) ??
+        candidates[0]);
+};
+// HB-1004 addendum 166: the content read is guarded — the
+// entry pin in downloadViewOnce is not reused here, so a
+// content getter flipping to throw on this later read
+// escaped raw from the public download path. An unreadable
+// content names no media, and the caller's no-media verdict
+// follows.
+const mediaOf = (message) => {
+    let content;
+    try {
+        content = isRecord(message) ? message.content : undefined;
+    }
+    catch {
+        return undefined;
+    }
+    return mediaOfContent(content, isEnvelopeMarkedViewOnce(message));
+};
 /** True when the content names a media slot at all, even a malformed one. */
-const hasMediaSlotContent = (content) => isRecord(content) && ('image' in content || 'video' in content);
-const hasMediaSlot = (message) => hasMediaSlotContent(message.content);
+const hasMediaSlotContent = (content) => {
+    if (!isRecord(content)) {
+        return false;
+    }
+    // HB-1004 addendum 166: the `in` probe is guarded — a
+    // Proxy content whose has trap throws escaped raw. An
+    // unprobeable content names no slot.
+    try {
+        return 'image' in content || 'video' in content;
+    }
+    catch {
+        return false;
+    }
+};
+const hasMediaSlot = (message) => {
+    let content;
+    try {
+        content = isRecord(message) ? message.content : undefined;
+    }
+    catch {
+        return false;
+    }
+    return hasMediaSlotContent(content);
+};
 const VIEW_ONCE_VERSIONS = ['v1', 'v2', 'v2ext'];
 /**
  * True when the envelope itself carries a valid view-once version.
@@ -73,14 +173,34 @@ const VIEW_ONCE_VERSIONS = ['v1', 'v2', 'v2ext'];
  * non-mark, not a view-once mark (HB-632).
  */
 const isEnvelopeMarkedViewOnce = (message) => {
-    const viewOnce = message.viewOnce;
+    // HB-1004 addendum 159: a non-enumerable or prototype
+    // viewOnce accessor slips past the recent store's key
+    // enumeration, so this read can still meet a throwing
+    // getter — an unreadable envelope mark is no mark, the
+    // same discipline the media-slot mark read already uses.
+    let viewOnce;
+    try {
+        viewOnce = message.viewOnce;
+    }
+    catch {
+        return false;
+    }
     return VIEW_ONCE_VERSIONS.includes(viewOnce);
 };
 const isMarkedViewOnce = (message, found) => {
     if (isEnvelopeMarkedViewOnce(message)) {
         return true;
     }
-    return found.media.viewOnce === true;
+    // HB-1004 addendum 159: the media mark read is guarded
+    // the same way — a throwing viewOnce getter on the media
+    // record escaped raw from downloadViewOnce; an
+    // unreadable mark is no mark.
+    try {
+        return found.media.viewOnce === true;
+    }
+    catch {
+        return false;
+    }
 };
 /**
  * Downloads view-once media through an injected media port. One
@@ -96,7 +216,7 @@ class ViewOnceDownloader {
         if (typeof download !== 'function') {
             fail('view-once-invalid-options', 'ViewOnceDownloader requires a download port function');
         }
-        if (options === null || typeof options !== 'object') {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied');
         }
         // HB-1004 addendum 21: snapshot each option exactly
@@ -104,8 +224,15 @@ class ViewOnceDownloader {
         // it for the assignment let a getter answer an instance
         // twice and a plain object third, so construction passed
         // and the first download died with a raw TypeError.
-        const recentMessages = options.recentMessages;
-        const getMessage = options.getMessage;
+        let recentMessages;
+        let getMessage;
+        try {
+            recentMessages = options.recentMessages;
+            getMessage = options.getMessage;
+        }
+        catch {
+            fail('view-once-invalid-options', 'ViewOnceDownloader options could not be read (an accessor threw)');
+        }
         if (recentMessages !== undefined && !(recentMessages instanceof RecentMessageStore)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader recentMessages must be a RecentMessageStore when supplied');
         }
@@ -133,22 +260,102 @@ class ViewOnceDownloader {
         // batch could only evict itself.
         const list = [];
         if (Array.isArray(recovered)) {
-            const count = recovered.length;
-            if (count > MAX_PLACEHOLDER_RESEND_BATCH) {
-                fail('view-once-invalid-input', `onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`);
+            // HB-1004 addendum 144: a throwing batch element
+            // getter takes the structured invalid-input refusal.
+            // HB-982 addendum 63: dedupe runs during the walk
+            // and the cap counts unique recovered messages
+            // (by chat+id identity) — capping the raw length
+            // first refused 3001 copies of one message although
+            // the batch remembers one. A separate examined
+            // budget keeps a lying iterator bounded. Entries
+            // without a string identity keep their per-entry
+            // verdict below and count individually.
+            const seenRecovered = new Set();
+            let examinedRecovered = 0;
+            try {
+                if (recovered.length > MAX_PLACEHOLDER_RESEND_BATCH * 64) {
+                    fail('view-once-invalid-input', `onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`);
+                }
+                for (const entry of recovered) {
+                    examinedRecovered++;
+                    if (examinedRecovered > MAX_PLACEHOLDER_RESEND_BATCH * 64) {
+                        fail('view-once-invalid-input', `onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`);
+                    }
+                    const candidate = entry;
+                    const identity = isRecord(candidate) && typeof candidate.chatId === 'string' && typeof candidate.id === 'string'
+                        ? `${candidate.chatId}\n${candidate.id}`
+                        : undefined;
+                    if (identity !== undefined && seenRecovered.has(identity)) {
+                        continue;
+                    }
+                    if (list.length >= MAX_PLACEHOLDER_RESEND_BATCH) {
+                        fail('view-once-invalid-input', `onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`);
+                    }
+                    if (identity !== undefined) {
+                        seenRecovered.add(identity);
+                    }
+                    list.push(candidate);
+                }
             }
-            for (let index = 0; index < count; index += 1) {
-                list.push(recovered[index]);
+            catch (error) {
+                if (error instanceof errors_js_1.KernelError) {
+                    throw error;
+                }
+                fail('view-once-invalid-input', 'onPlaceholderResend batch could not be read (an accessor threw)');
             }
         }
         else {
             list.push(recovered);
         }
         let remembered = 0;
+        // HB-795 add. 13: the same recovered message listed
+        // twice in one batch counted twice in the returned
+        // remembered total while the store held it once.
+        // Batch entries dedupe by (chatId, id) — a JSON
+        // tuple, since either part may carry a separator.
+        const seenBatch = new Set();
         for (const message of list) {
+            if (isRecord(message)) {
+                let chatId;
+                let messageId;
+                try {
+                    chatId = message.chatId;
+                    messageId = message.id;
+                }
+                catch {
+                    fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)');
+                }
+                if (typeof chatId === 'string' && typeof messageId === 'string') {
+                    const batchKey = JSON.stringify([chatId, messageId]);
+                    if (seenBatch.has(batchKey)) {
+                        continue;
+                    }
+                    seenBatch.add(batchKey);
+                }
+            }
             let candidate = message;
-            if (isRecord(message) && isRecord(message.content) && 'deviceSentMessage' in message.content) {
-                const unwrapped = (0, message_proto_js_1.unwrapMessageRecord)(message.content);
+            let messageContent;
+            try {
+                messageContent = isRecord(message) ? message.content : undefined;
+            }
+            catch {
+                fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)');
+            }
+            // HB-1004 addendum 166: the `in` probe is guarded
+            // like the reads around it — a Proxy content whose
+            // has trap throws escaped raw from this public
+            // hook instead of the structured refusal.
+            let hasDeviceSent = false;
+            if (isRecord(message) && isRecord(messageContent)) {
+                try {
+                    hasDeviceSent = 'deviceSentMessage' in messageContent;
+                }
+                catch {
+                    fail('view-once-invalid-input', 'onPlaceholderResend recovered message could not be read (an accessor threw)');
+                }
+            }
+            if (hasDeviceSent && isRecord(messageContent)) {
+                const unwrapped = (0, message_proto_js_1.unwrapMessageRecord)(messageContent);
                 if (unwrapped.envelopes.includes('deviceSentMessage')) {
                     candidate = { ...message, content: unwrapped.record };
                 }
@@ -194,7 +401,20 @@ class ViewOnceDownloader {
      * is tried instead.
      */
     async downloadViewOnce(message, quoted) {
-        if (!message || typeof message !== 'object' || !message.content || typeof message.content !== 'object') {
+        // HB-975 addendum 31: an array is not a stored message —
+        // the quoted guard already refused arrays while the
+        // direct message guard let a property-carrying array in.
+        // HB-1004 addendum 130: pin content once under a guard —
+        // the shape check read it four times, and a throwing
+        // content getter escaped raw from this public API.
+        let messageContent;
+        try {
+            messageContent = message && typeof message === 'object' && !Array.isArray(message) ? message.content : undefined;
+        }
+        catch {
+            fail('view-once-invalid-input', 'downloadViewOnce requires a stored message');
+        }
+        if (!messageContent || typeof messageContent !== 'object' || Array.isArray(messageContent)) {
             fail('view-once-invalid-input', 'downloadViewOnce requires a stored message');
         }
         // The quoted message is validated up front with the same
@@ -207,8 +427,15 @@ class ViewOnceDownloader {
         // value (a primitive, an array, a record without a content
         // object) is refused the same structured way, before the
         // direct message's early return can hide it.
+        let quotedContent;
+        try {
+            quotedContent = quoted && typeof quoted === 'object' && !Array.isArray(quoted) ? quoted.content : undefined;
+        }
+        catch {
+            fail('view-once-invalid-input', 'downloadViewOnce quoted message could not be read');
+        }
         if (quoted !== undefined &&
-            (!quoted || typeof quoted !== 'object' || Array.isArray(quoted) || !quoted.content || typeof quoted.content !== 'object')) {
+            (!quotedContent || typeof quotedContent !== 'object' || Array.isArray(quotedContent))) {
             fail('view-once-invalid-input', 'downloadViewOnce requires the quoted message, when supplied, to be a stored message');
         }
         // Every message this surface sees is remembered into the
@@ -314,7 +541,28 @@ class ViewOnceDownloader {
         if (!isRecord(message)) {
             return false;
         }
-        const existing = this.recentMessages.get(message.chatId, message.id);
+        // HB-1004 addendum 166: the identity reads feeding the
+        // store lookup are guarded — remember() guards its own
+        // snapshot, but a throwing chatId getter escaped raw
+        // from this caller's read before remember() ever ran.
+        // An unreadable identity falls through to remember(),
+        // whose guarded snapshot lands the structured verdict.
+        let chatId;
+        let id;
+        try {
+            chatId = message.chatId;
+            id = message.id;
+        }
+        catch {
+            chatId = undefined;
+            id = undefined;
+        }
+        const existing = typeof chatId === 'string' && typeof id === 'string' ? this.recentMessages.get(chatId, id) : undefined;
+        // HB-853 addendum 5: hasUsableMediaCredentials judges
+        // the selected marked candidate, so a mixed copy whose
+        // credentials sit on an unselected slot no longer
+        // evicts a remembered copy that can actually serve
+        // the download.
         if (existing !== undefined && (0, exports.hasUsableMediaCredentials)(existing) && !(0, exports.hasUsableMediaCredentials)(message)) {
             return true;
         }
@@ -323,10 +571,22 @@ class ViewOnceDownloader {
     }
     /** The remembered copy of a message, when the store holds one. */
     recentCopy(message) {
-        if (typeof message.chatId !== 'string' || typeof message.id !== 'string') {
+        // HB-1004 addendum 166: guarded identity reads — an
+        // unreadable identity names no remembered copy,
+        // never a raw escape.
+        let chatId;
+        let id;
+        try {
+            chatId = message.chatId;
+            id = message.id;
+        }
+        catch {
             return undefined;
         }
-        return this.recentMessages.get(message.chatId, message.id);
+        if (typeof chatId !== 'string' || typeof id !== 'string') {
+            return undefined;
+        }
+        return this.recentMessages.get(chatId, id);
     }
     /**
      * Apply the sufficiency gate (D-1715-A) to one stored message:
@@ -339,9 +599,28 @@ class ViewOnceDownloader {
         if (this.getMessage === undefined || (0, exports.isSufficientStoredMessage)(message)) {
             return message;
         }
+        // HB-1007 addendum 8: pin the requested identity once —
+        // the re-fetch answer is bound to exactly this pair.
+        // HB-1004 addendum 166: the pin is guarded — a throwing
+        // chatId getter escaped raw from the sufficiency gate.
+        // An unreadable identity cannot be re-fetched; the
+        // original copy stands and the caller's structured
+        // verdicts judge it.
+        let requestChatId;
+        let requestId;
+        try {
+            requestChatId = message.chatId;
+            requestId = message.id;
+        }
+        catch {
+            return message;
+        }
+        if (typeof requestChatId !== 'string' || typeof requestId !== 'string') {
+            return message;
+        }
         let refetched;
         try {
-            refetched = await this.getMessage({ chatId: message.chatId, id: message.id });
+            refetched = await (0, thenable_js_1.adoptThenable)(this.getMessage({ chatId: requestChatId, id: requestId }));
         }
         catch (error) {
             // HB-823: a structured port failure keeps its own code;
@@ -351,18 +630,58 @@ class ViewOnceDownloader {
                 throw error;
             }
             fail('view-once-refetch-failed', 'the view-once re-fetch port failed', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: (0, errors_js_1.safeErrorMessage)(error)
             });
         }
+        // HB-1007 addendum 8: the re-fetched copy must be the
+        // message that was asked for — a port answering a
+        // different message (another chat, another id) used to
+        // have that foreign message downloaded and cached
+        // under its own identity as if it were this one.
+        // Identity is read once and bound to the request
+        // before anything is remembered or returned; a
+        // mismatch falls back to the original copy, exactly
+        // like an unusable re-fetch answer.
         if (isRecord(refetched) && isRecord(refetched.content)) {
-            this.rememberIfUseful(refetched);
-            return refetched;
+            let refetchedId;
+            let refetchedChatId;
+            try {
+                refetchedId = refetched.id;
+                refetchedChatId = refetched.chatId;
+            }
+            catch {
+                return message;
+            }
+            if (refetchedId === requestId && refetchedChatId === requestChatId) {
+                this.rememberIfUseful(refetched);
+                return refetched;
+            }
         }
         return message;
     }
     async downloadMedia(message, found) {
         let media = found.media;
-        if (!(0, exports.hasUsableMediaCredentials)(message)) {
+        // HB-1004 addendum 166: pin the identity once under a
+        // guard for the failure contexts below — reading
+        // chatId/id inside a fail() call let a throwing getter
+        // replace the structured verdict with a raw throw.
+        let messageChatId;
+        let messageId;
+        try {
+            messageChatId = message.chatId;
+            messageId = message.id;
+        }
+        catch {
+            messageChatId = undefined;
+            messageId = undefined;
+        }
+        // HB-853 addendum 5: the recovery consult is keyed to
+        // the candidate being downloaded — credentials on a
+        // different, unselected slot do not make this download
+        // credentialed, and a remembered copy recovers it only
+        // when its own selected candidate of the same kind
+        // carries usable credentials.
+        if (!mediaHasUsableCredentials(found.media)) {
             // Credential recovery (D-1709-A): before declaring the
             // download impossible, consult the recent store — a
             // remembered copy of this same message may still carry
@@ -373,9 +692,9 @@ class ViewOnceDownloader {
             // (the locator is gone even though the key survived)
             // both used to skip the consult and fail outright.
             const recent = this.recentCopy(message);
-            if (recent !== undefined && recent !== message && (0, exports.hasUsableMediaCredentials)(recent)) {
+            if (recent !== undefined && recent !== message) {
                 const recovered = mediaOf(recent);
-                if (recovered !== undefined && recovered.kind === found.kind) {
+                if (recovered !== undefined && recovered.kind === found.kind && mediaHasUsableCredentials(recovered.media)) {
                     media = recovered.media;
                 }
             }
@@ -388,16 +707,39 @@ class ViewOnceDownloader {
         // to the port; reading the caption after the await let
         // a mid-download mutation swap it.
         const mediaRecord = media;
-        const mediaKeyInput = mediaRecord['mediaKey'];
-        const urlInput = mediaRecord['url'];
-        const directPathInput = mediaRecord['directPath'];
-        const fileSha256Input = mediaRecord['fileSha256'];
-        const fileEncSha256Input = mediaRecord['fileEncSha256'];
-        const captionInput = mediaRecord['caption'];
-        const mediaKey = mediaKeyInput instanceof Uint8Array ? new Uint8Array(mediaKeyInput) : mediaKeyInput;
-        const fileSha256 = fileSha256Input instanceof Uint8Array ? new Uint8Array(fileSha256Input) : fileSha256Input;
-        const fileEncSha256 = fileEncSha256Input instanceof Uint8Array ? new Uint8Array(fileEncSha256Input) : fileEncSha256Input;
-        if (!(mediaKey instanceof Uint8Array) || mediaKey.length !== 32) {
+        // HB-1004 addendum 152: the snapshot reads are guarded —
+        // a throwing field getter escaped raw from the public
+        // download path. An unreadable field reads as absent,
+        // so the key/locator verdicts below judge it.
+        const readField = (key) => {
+            try {
+                return mediaRecord[key];
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const mediaKeyInput = readField('mediaKey');
+        const urlInput = readField('url');
+        const directPathInput = readField('directPath');
+        const fileSha256Input = readField('fileSha256');
+        const fileEncSha256Input = readField('fileEncSha256');
+        const captionInput = readField('caption');
+        // HB-1004 addendum 152: copy only a measurable 32-byte
+        // view — copying a Proxy-wrapped key threw raw, and the
+        // ordinary length gate below trusted a length claim.
+        const copyKeyBytes = (value) => value instanceof Uint8Array && trueByteLength(value) === 32 ? new Uint8Array(value) : value;
+        const mediaKey = copyKeyBytes(mediaKeyInput);
+        const fileSha256 = copyKeyBytes(fileSha256Input);
+        const fileEncSha256 = copyKeyBytes(fileEncSha256Input);
+        // HB-853 addendum 6: a plaintext blob (enc hash ==
+        // plain hash) needs no media key at all — the
+        // download layer already fetches it keyless, but
+        // this gate refused it as key-missing. The gate
+        // passes on a usable key OR the plaintext pair,
+        // and only a usable key rides into the request.
+        const hasUsableKey = mediaKey instanceof Uint8Array && trueByteLength(mediaKey) === 32;
+        if (!hasUsableKey && !isPlaintextHashPair(fileSha256, fileEncSha256)) {
             // The recorded clear error: the media key is gone, so the
             // media can never be decrypted — say so, do not guess.
             // HB-853 addendum 2: the gate used to refuse only a
@@ -408,8 +750,8 @@ class ViewOnceDownloader {
             // predicate above already demands exactly 32 bytes;
             // the gate now demands the same.
             fail('view-once-key-missing', 'the view-once media key is gone, so this media can no longer be downloaded', {
-                chatId: message.chatId,
-                id: message.id
+                chatId: messageChatId,
+                id: messageId
             });
         }
         // HB-853 addendum 1: an empty-string locator is no locator
@@ -421,13 +763,33 @@ class ViewOnceDownloader {
         // can actually use counts, and only that locator is
         // forwarded, so an invalid directPath cannot shadow a
         // valid url through the downloader's directPath priority.
-        const hasUrl = (0, media_js_1.isValidMediaDownloadUrl)(urlInput);
+        let hasUrl = (0, media_js_1.isValidMediaDownloadUrl)(urlInput);
         const hasDirectPath = (0, media_js_1.isValidMediaDirectPath)(directPathInput);
+        // HB-878 addendum 17: the two locators name ONE blob —
+        // a url whose pathname disagrees with the directPath
+        // used to ride to the download port beside it, so a
+        // port consumer preferring the url fetched a different
+        // blob than the directPath names. The directPath is
+        // the locator the downloader prefers, so the
+        // disagreeing url is dropped (the addendum 11
+        // discipline the inspector already applies).
+        if (hasUrl && hasDirectPath) {
+            let pathname;
+            try {
+                pathname = new URL(urlInput).pathname;
+            }
+            catch {
+                pathname = undefined;
+            }
+            if (pathname !== directPathInput) {
+                hasUrl = false;
+            }
+        }
         if (!hasUrl && !hasDirectPath) {
-            fail('view-once-no-locator', 'the view-once media carries neither a url nor a directPath', { chatId: message.chatId, id: message.id });
+            fail('view-once-no-locator', 'the view-once media carries neither a url nor a directPath', { chatId: messageChatId, id: messageId });
         }
         const request = {
-            mediaKey: mediaKey,
+            ...(hasUsableKey ? { mediaKey: mediaKey } : {}),
             mediaType: found.kind,
             // HB-724: forward the recorded hashes so an unencrypted
             // view-once blob (enc hash == plain hash) can take the
@@ -438,8 +800,8 @@ class ViewOnceDownloader {
             // and refused across the layer boundary as
             // service/invalid-request, even when key and locator
             // were perfectly usable without it.
-            ...(fileSha256 instanceof Uint8Array && fileSha256.length === 32 ? { fileSha256 } : {}),
-            ...(fileEncSha256 instanceof Uint8Array && fileEncSha256.length === 32 ? { fileEncSha256 } : {}),
+            ...(fileSha256 instanceof Uint8Array && trueByteLength(fileSha256) === 32 ? { fileSha256 } : {}),
+            ...(fileEncSha256 instanceof Uint8Array && trueByteLength(fileEncSha256) === 32 ? { fileEncSha256 } : {}),
             ...(hasUrl ? { url: urlInput } : {}),
             ...(hasDirectPath ? { directPath: directPathInput } : {})
         };
@@ -450,19 +812,42 @@ class ViewOnceDownloader {
         // returns a plain value instead of a promise used to throw
         // a raw TypeError from the .catch call itself, before the
         // wrapping below could run.
-        const data = await Promise.resolve(this.download(request)).catch((error) => {
+        // HB-823 addendum 2: the port call itself is wrapped —
+        // evaluating it as adoptThenable's argument let a
+        // SYNCHRONOUS throw (a revoked-proxy port included)
+        // escape before the adoption, and before the wrapping
+        // below, with no code at all. Starting the call under
+        // a try turns that throw into the rejection the
+        // wrapping already handles (the HB-676 addendum 20
+        // startUpload pattern).
+        const startDownload = () => {
+            try {
+                return (0, thenable_js_1.adoptThenable)(this.download(request));
+            }
+            catch (error) {
+                return Promise.reject(error);
+            }
+        };
+        const data = await startDownload().then(undefined, (error) => {
             if (error instanceof errors_js_1.KernelError) {
                 throw error;
             }
             return fail('view-once-download-failed', 'the view-once download port failed', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: (0, errors_js_1.safeErrorMessage)(error)
             });
         });
         if (!(data instanceof Uint8Array)) {
             fail('view-once-invalid-response', 'the download port did not return bytes');
         }
         const result = { type: found.kind, data };
-        if (typeof captionInput === 'string') {
+        // HB-1018 addendum 62: a lone-surrogate caption is not
+        // a caption — it is omitted like an absent one instead
+        // of surfacing verbatim in the result.
+        // HB-1018 addendum 80: a control-bearing caption is
+        // omitted the same way — the download itself stands,
+        // only the caption is dropped (read side: omit, never
+        // refuse the media for its caption).
+        if (typeof captionInput === 'string' && !(0, safe_render_js_1.hasLoneSurrogate)(captionInput) && !CAPTION_CONTROL.test(captionInput)) {
             result.caption = captionInput;
         }
         return result;
@@ -495,31 +880,87 @@ exports.ViewOnceDownloader = ViewOnceDownloader;
  * Malformed shapes are simply not usable — this is a predicate,
  * not a validator, so it never throws.
  */
-const hasUsableMediaCredentialsInContent = (content) => {
-    const found = mediaOfContent(content);
-    if (found === undefined) {
+// HB-853 addendum 6: the plaintext pair — both hashes
+// present as measurable 32-byte values and byte-equal —
+// names a blob that is its own plaintext, downloadable
+// with no media key (the download layer's HB-724 path).
+const isPlaintextHashPair = (fileSha256, fileEncSha256) => {
+    if (!(fileSha256 instanceof Uint8Array) || !(fileEncSha256 instanceof Uint8Array)) {
         return false;
     }
+    if (trueByteLength(fileSha256) !== 32 || trueByteLength(fileEncSha256) !== 32) {
+        return false;
+    }
+    try {
+        for (let i = 0; i < 32; i++) {
+            if (fileSha256[i] !== fileEncSha256[i]) {
+                return false;
+            }
+        }
+    }
+    catch {
+        return false;
+    }
+    return true;
+};
+const mediaHasUsableCredentials = (mediaInput) => {
     // HB-1004 addendum 38: snapshot each credential field
     // exactly once and judge the snapshot.
-    const media = found.media;
-    const mediaKey = media['mediaKey'];
-    const fileSha256 = media['fileSha256'];
-    const fileEncSha256 = media['fileEncSha256'];
-    const url = media['url'];
-    const directPath = media['directPath'];
+    // HB-1004 addendum 152: the snapshot reads are guarded —
+    // this predicate's contract is never-throws, and its
+    // internal callers (candidate selection) do not all sit
+    // behind the public wrapper's catch. An unreadable field
+    // reads as absent.
+    const media = mediaInput;
+    const read = (key) => {
+        try {
+            return media[key];
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const mediaKey = read('mediaKey');
+    const fileSha256 = read('fileSha256');
+    const fileEncSha256 = read('fileEncSha256');
+    const url = read('url');
+    const directPath = read('directPath');
     const hashUsable = (value) => value === undefined || (value instanceof Uint8Array && trueByteLength(value) === 32);
-    return (mediaKey instanceof Uint8Array &&
+    return (((mediaKey instanceof Uint8Array &&
         trueByteLength(mediaKey) === 32 &&
         hashUsable(fileSha256) &&
-        hashUsable(fileEncSha256) &&
+        hashUsable(fileEncSha256)) ||
+        isPlaintextHashPair(fileSha256, fileEncSha256)) &&
         ((0, media_js_1.isValidMediaDownloadUrl)(url) || (0, media_js_1.isValidMediaDirectPath)(directPath)));
 };
+const hasUsableMediaCredentialsInContent = (content, envelopeMarked = false) => {
+    // HB-853 addendum 5: credentials are judged on the
+    // candidate selection would download, not on any
+    // candidate — a complete unmarked slot used to shadow a
+    // marked slot without credentials, so the message read
+    // as credentialed while its download failed key-missing,
+    // the mixed copy evicted the good recent copy, and
+    // recovery was skipped. Selection already prefers the
+    // first marked-and-credentialed candidate (HB-633
+    // addendum 9), so judging the selected candidate keeps
+    // that case credentialed and refuses only the shadowed
+    // one.
+    const selected = mediaOfContent(content, envelopeMarked);
+    return selected !== undefined && mediaHasUsableCredentials(selected.media);
+};
 const hasUsableMediaCredentials = (message) => {
-    if (!isRecord(message)) {
+    // HB-1004 addendum 144: the never-throws contract — a
+    // throwing getter anywhere in the message graph reads as
+    // "not usable", never a raw escape.
+    try {
+        if (!isRecord(message)) {
+            return false;
+        }
+        return hasUsableMediaCredentialsInContent(message.content, isEnvelopeMarkedViewOnce(message));
+    }
+    catch {
         return false;
     }
-    return hasUsableMediaCredentialsInContent(message.content);
 };
 exports.hasUsableMediaCredentials = hasUsableMediaCredentials;
 /**
@@ -532,6 +973,17 @@ exports.hasUsableMediaCredentials = hasUsableMediaCredentials;
  * usable credentials, are sufficient. Never throws.
  */
 const isSufficientStoredMessage = (message) => {
+    // HB-1004 addendum 144: never throws — a throwing content
+    // getter reads as insufficient, so the caller re-fetches.
+    try {
+        return isSufficientStoredMessageInner(message);
+    }
+    catch {
+        return false;
+    }
+};
+exports.isSufficientStoredMessage = isSufficientStoredMessage;
+const isSufficientStoredMessageInner = (message) => {
     if (!isRecord(message)) {
         return false;
     }
@@ -547,11 +999,10 @@ const isSufficientStoredMessage = (message) => {
         return false;
     }
     if (hasMediaSlotContent(content)) {
-        return hasUsableMediaCredentialsInContent(content);
+        return hasUsableMediaCredentialsInContent(content, isEnvelopeMarkedViewOnce(message));
     }
     return true;
 };
-exports.isSufficientStoredMessage = isSufficientStoredMessage;
 // HB-982 addendum 11: the deep copy carries a depth cap and a
 // total node/byte budget, checked between element reads — a
 // deeply nested or flat-huge stored message used to recurse
@@ -572,8 +1023,17 @@ const chargeCopy = (budget, nodes, bytes) => {
 const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
     chargeCopy(budget, 1, typeof value === 'string' ? value.length : 0);
     if (value instanceof Uint8Array) {
-        chargeCopy(budget, 0, trueByteLength(value));
-        return new Uint8Array(value);
+        const byteLength = trueByteLength(value);
+        if (byteLength < 0) {
+            fail('recent-store-invalid-message', 'the stored message carries an unmeasurable byte field');
+        }
+        chargeCopy(budget, 0, byteLength);
+        try {
+            return new Uint8Array(value);
+        }
+        catch {
+            return fail('recent-store-invalid-message', 'the stored message byte field could not be copied');
+        }
     }
     if (value === null || typeof value !== 'object') {
         return value;
@@ -589,11 +1049,27 @@ const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { node
         // Refuse on the pinned length before reading elements:
         // a flat array past the remaining node budget is not
         // materialised element by element first.
-        chargeCopy(budget, value.length, 0);
+        // HB-1004 addendum 152: the length pin is guarded — a
+        // Proxy array whose length trap throws escaped raw.
+        let pinnedLength;
+        try {
+            pinnedLength = value.length;
+        }
+        catch {
+            return fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+        }
+        chargeCopy(budget, pinnedLength, 0);
         const copy = [];
         seen.set(value, copy);
-        for (let index = 0; index < value.length; index += 1) {
-            copy.push(copyMessageData(value[index], seen, depth + 1, budget));
+        for (let index = 0; index < pinnedLength; index += 1) {
+            let element;
+            try {
+                element = value[index];
+            }
+            catch {
+                fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+            }
+            copy.push(copyMessageData(element, seen, depth + 1, budget));
         }
         return copy;
     }
@@ -603,9 +1079,26 @@ const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { node
         // Keys first, then one value read per key with the
         // budget checked between reads: Object.entries would
         // read every getter before the first charge could refuse.
-        for (const field of Object.keys(value)) {
+        // HB-1004 addendum 152: the key enumeration is guarded —
+        // a Proxy content whose ownKeys trap throws escaped raw
+        // from remember instead of this verdict.
+        let fields;
+        try {
+            fields = Object.keys(value);
+        }
+        catch {
+            return fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+        }
+        for (const field of fields) {
             chargeCopy(budget, 0, field.length);
-            copy[field] = copyMessageData(value[field], seen, depth + 1, budget);
+            let fieldValue;
+            try {
+                fieldValue = value[field];
+            }
+            catch {
+                fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+            }
+            copy[field] = copyMessageData(fieldValue, seen, depth + 1, budget);
         }
         return copy;
     }
@@ -613,6 +1106,13 @@ const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { node
 };
 const DEFAULT_RECENT_CAPACITY = 3000;
 const DEFAULT_RECENT_TTL_MS = 24 * 60 * 60 * 1000;
+// HB-975 addendum 49: the store's bounds carry ceilings, not
+// just floors — capacity: 1e12 was accepted, leaving a
+// credential-bearing collection effectively unbounded
+// (invariant A). 100.000 entries is far past the recorded
+// 3000 default; a year of TTL is past any recovery window.
+const MAX_RECENT_CAPACITY = 100_000;
+const MAX_RECENT_TTL_MS = 366 * 24 * 60 * 60 * 1000;
 /**
  * Recent-message LRU store (D-1709-A): the credential-recovery
  * source for view-once downloads. Bounded by capacity with
@@ -627,19 +1127,30 @@ class RecentMessageStore {
     ttlMs;
     now;
     constructor(options = {}) {
-        if (options === null || typeof options !== 'object') {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied');
         }
-        const capacityInput = options.capacity;
-        const ttlMsInput = options.ttlMs;
-        const nowInput = options.now;
+        // HB-1004 addendum 130: the option reads are guarded — a
+        // throwing capacity getter escaped raw from the
+        // constructor.
+        let capacityInput;
+        let ttlMsInput;
+        let nowInput;
+        try {
+            capacityInput = options.capacity;
+            ttlMsInput = options.ttlMs;
+            nowInput = options.now;
+        }
+        catch {
+            fail('recent-store-invalid-options', 'RecentMessageStore options could not be read');
+        }
         const capacity = capacityInput ?? DEFAULT_RECENT_CAPACITY;
-        if (!Number.isInteger(capacity) || capacity <= 0) {
-            fail('recent-store-invalid-options', 'RecentMessageStore capacity must be a positive integer', { capacity });
+        if (!Number.isInteger(capacity) || capacity <= 0 || capacity > MAX_RECENT_CAPACITY) {
+            fail('recent-store-invalid-options', `RecentMessageStore capacity must be a positive integer of at most ${MAX_RECENT_CAPACITY}`, { capacity });
         }
         const ttlMs = ttlMsInput ?? DEFAULT_RECENT_TTL_MS;
-        if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-            fail('recent-store-invalid-options', 'RecentMessageStore ttlMs must be a positive finite number of milliseconds', { ttlMs });
+        if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_RECENT_TTL_MS) {
+            fail('recent-store-invalid-options', `RecentMessageStore ttlMs must be a positive finite number of milliseconds of at most ${MAX_RECENT_TTL_MS}`, { ttlMs });
         }
         if (nowInput !== undefined && typeof nowInput !== 'function') {
             fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied');
@@ -661,7 +1172,7 @@ class RecentMessageStore {
         }
         catch (error) {
             return fail('recent-store-clock-failed', 'the RecentMessageStore clock threw when called', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: (0, errors_js_1.safeErrorMessage)(error)
             });
         }
         // HB-676 addendum 21: a non-finite reading is a broken
@@ -683,9 +1194,20 @@ class RecentMessageStore {
         // let a getter retarget the entry onto another
         // message's key; storing the caller's object let later
         // mutation poison the recovery copy under its old key.
-        const id = isRecord(message) ? message.id : undefined;
-        const chatId = isRecord(message) ? message.chatId : undefined;
-        const content = isRecord(message) ? message.content : undefined;
+        // HB-1004 addendum 152: the snapshot reads are guarded —
+        // a throwing id getter escaped raw from this public
+        // store instead of its structured verdict.
+        let id;
+        let chatId;
+        let content;
+        try {
+            id = isRecord(message) ? message.id : undefined;
+            chatId = isRecord(message) ? message.chatId : undefined;
+            content = isRecord(message) ? message.content : undefined;
+        }
+        catch {
+            fail('recent-store-invalid-message', 'RecentMessageStore.remember requires a stored message with id, chatId and content');
+        }
         if (typeof id !== 'string' ||
             id.length === 0 ||
             CONTROL_OR_SPACE.test(id) ||
@@ -764,19 +1286,40 @@ exports.RecentMessageStore = RecentMessageStore;
  * recover nothing and yield undefined.
  */
 const extractViewOnceFromRawMessage = (rawBytes, base) => {
-    if (!(rawBytes instanceof Uint8Array) || rawBytes.length === 0) {
+    if (!(rawBytes instanceof Uint8Array) || trueByteLength(rawBytes) <= 0) {
         return undefined;
     }
     // HB-1004 addendum 38: snapshot the base fields exactly
     // once — validating id/chatId and then re-reading them
     // for the recovered message let a getter substitute a
     // non-string id after the check.
-    const baseId = isRecord(base) ? base.id : undefined;
-    const baseChatId = isRecord(base) ? base.chatId : undefined;
-    const baseFrom = isRecord(base) ? base.from : undefined;
-    const baseFromMe = isRecord(base) ? base.fromMe : undefined;
-    const baseTimestamp = isRecord(base) ? base.timestamp : undefined;
-    if (typeof baseId !== 'string' || typeof baseChatId !== 'string') {
+    let baseId;
+    let baseChatId;
+    let baseFrom;
+    let baseFromMe;
+    let baseTimestamp;
+    try {
+        baseId = isRecord(base) ? base.id : undefined;
+        baseChatId = isRecord(base) ? base.chatId : undefined;
+        baseFrom = isRecord(base) ? base.from : undefined;
+        baseFromMe = isRecord(base) ? base.fromMe : undefined;
+        baseTimestamp = isRecord(base) ? base.timestamp : undefined;
+    }
+    catch {
+        return undefined;
+    }
+    // HB-1018 addendum 84: an empty or control/space-bearing
+    // base identity is no identity — it used to recover a
+    // message the recent store then refused with its own
+    // layer's code, instead of this extract yielding
+    // undefined for an unusable base like every other
+    // unusable input here.
+    if (typeof baseId !== 'string' ||
+        baseId.length === 0 ||
+        CONTROL_OR_SPACE.test(baseId) ||
+        typeof baseChatId !== 'string' ||
+        baseChatId.length === 0 ||
+        CONTROL_OR_SPACE.test(baseChatId)) {
         return undefined;
     }
     let parsed;

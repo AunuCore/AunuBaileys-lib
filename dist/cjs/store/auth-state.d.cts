@@ -257,7 +257,20 @@ export interface MongoAuthCollection {
     deleteOne(filter: {
         _id: string;
     }): Promise<unknown>;
-    find(filter: Record<string, unknown>): {
+    /**
+     * HB-982 addendum 36: the list path passes a prefix filter
+     * and an {_id: 1} projection so the driver never
+     * materialises stored values for a key listing. The
+     * options parameter is optional — an adapter written
+     * against the one-argument shape keeps working (it simply
+     * returns whole documents, whose values the list path
+     * ignores as before).
+     */
+    find(filter: Record<string, unknown>, options?: {
+        projection?: {
+            _id: 1;
+        };
+    }): {
         toArray(): Promise<MongoAuthDocument[]>;
     };
 }

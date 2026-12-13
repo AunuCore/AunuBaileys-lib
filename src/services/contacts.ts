@@ -10,13 +10,17 @@ import { randomBytes } from 'node:crypto'
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
+import { classifyAddress } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
+import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, isCleanIdentifier, textOf } from './iq.js'
+import { IqClient, MAX_IDENTIFIER_LENGTH, SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, textOf } from './iq.js'
 import {
 	buildBusinessQueryElement,
 	buildBusinessUserElement,
@@ -69,14 +73,127 @@ const isNonBlankId = isCleanIdentifier
  * the recorded fallback (the answer node is still the only user
  * the query named).
  */
-const assertReturnedUser = (user: BinaryNode | undefined, jid: string, operation: string): void => {
-	const returnedJid = attrOf(user, 'jid')
-	if (returnedJid !== undefined && returnedJid !== jid) {
+/**
+ * HB-1007 addendum 9: one user identity, several spellings (bare
+ * number, device suffix, leading zeros) — the verbatim binding
+ * above rejected every legitimate spelling but the canonical
+ * one, permanently. The canonical spelling is the identity both
+ * sides compare in: a bare digit string keys as its
+ * phone-number address, a device suffix drops, leading zeros
+ * drop. A value naming no user domain keeps its spelling, so the
+ * binding still refuses it against any real answer.
+ */
+const canonicalUserJid = (value: string): string => {
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		return /^\d+$/.test(value) ? `${value.replace(/^0+(?=\d)/, '')}@s.whatsapp.net` : value
+	}
+
+	const kind = classifyAddress(value)
+	if (kind !== 'user-pn' && kind !== 'user-lid') {
+		return value
+	}
+
+	const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user
+	return `${user}@${parsed.server}`
+}
+
+/**
+ * HB-795 addendum 32: one phone number, several spellings
+ * (leading zeros, formatting, a device suffix) — the
+ * dedupe, the query, the answer matching and the fallback
+ * each read the raw digits, so one user minted two
+ * contradictory verdicts. The canonical digits drop the
+ * domain/device tail, every non-digit, and the leading
+ * zeros.
+ */
+const canonicalPhoneDigits = (value: string): string =>
+	(value.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '').replace(/^0+(?=\d)/, '')
+
+/**
+ * HB-795 addendum 32: a picture target departs in
+ * canonical spelling — a bare digit string keys as its
+ * phone-number address, a device suffix and leading
+ * zeros drop (per hyphen segment for group ids), and a
+ * target outside the user/group/newsletter domains, or
+ * with a non-digit userpart, names no picture owner.
+ */
+const canonicalPictureTarget = (value: string): string => {
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		if (/^\d+$/.test(value)) {
+			return `${value.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`
+		}
+
+		throw new KernelError('service/invalid-request', 'profilePictureUrl requires a user, group or newsletter jid', {})
+	}
+
+	const kind = classifyAddress(value)
+	const segments = parsed.user.split('-').map((segment) => (/^\d+$/.test(segment) ? segment.replace(/^0+(?=\d)/, '') : segment))
+	if (
+		(kind !== 'user-pn' && kind !== 'user-lid' && kind !== 'group' && kind !== 'newsletter') ||
+		segments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment)) ||
+		(kind !== 'group' && segments.length !== 1)
+	) {
+		throw new KernelError('service/invalid-request', 'profilePictureUrl requires a user, group or newsletter jid', {})
+	}
+
+	return `${segments.join('-')}@${parsed.server}`
+}
+
+/**
+ * HB-1007 addendum 9: pick the answer that names the requested
+ * user (in canonical spelling) instead of trusting the first
+ * <user> whatever it names — a stranger listed first shadowed
+ * the requested user's own entry behind it. An answer carrying
+ * no jid at all keeps the recorded fallback (the only user the
+ * query named); a list naming only strangers is refused.
+ */
+const selectReturnedUser = (list: BinaryNode, jid: string, operation: string): BinaryNode | undefined => {
+	const requested = canonicalUserJid(jid)
+	let fallback: BinaryNode | undefined
+	let firstNamed: string | undefined
+	// HB-982 addendum 80: the child cap counted raw
+	// <user> entries before the requested-user filter,
+	// so 256 strangers shadowed the requested user's
+	// own entry behind them and the binding refused a
+	// usable answer. The scan runs under an examined
+	// budget; the match returns at once.
+	let usersExamined = 0
+	for (const { tag: userTag, node: user } of iterateChildren(list)) {
+		if (userTag !== 'user') {
+			continue
+		}
+
+		usersExamined += 1
+		if (usersExamined > MAX_USYNC_USERS * 32) {
+			break
+		}
+
+		const returnedJid = attrOf(user, 'jid')
+		if (returnedJid === undefined) {
+			fallback ??= user
+			continue
+		}
+
+		firstNamed ??= returnedJid
+		if (canonicalUserJid(returnedJid) === requested) {
+			return user
+		}
+	}
+
+	if (fallback !== undefined && firstNamed === undefined) {
+		return fallback
+	}
+
+	if (firstNamed !== undefined) {
 		throw new KernelError('service/invalid-response', `usync ${operation} response named a different user than requested`, {
 			requested: jid,
-			received: returnedJid
+			received: firstNamed
 		})
 	}
+
+	return fallback
 }
 
 const reqNonBlankId = (value: unknown, message: string): string => {
@@ -87,8 +204,14 @@ const reqNonBlankId = (value: unknown, message: string): string => {
 	return value
 }
 
+const MAX_CONTACT_NAME_LENGTH = 4096
+
 const reqNonBlank = (value: unknown, message: string): string => {
-	if (typeof value !== 'string' || value.trim().length === 0) {
+	// HB-1018 addendum 74: a lone surrogate is not a contact
+	// name — it rode into the patch and the emit verbatim.
+	// HB-982 addendum 73: no length cap stood beside it — a
+	// 100k name rode into the patch and the emit whole.
+	if (typeof value !== 'string' || value.length > MAX_CONTACT_NAME_LENGTH || value.trim().length === 0 || hasLoneSurrogate(value)) {
 		throw new KernelError('service/invalid-request', message, {})
 	}
 
@@ -116,6 +239,15 @@ const statusSetAt = (t: string | undefined): Date | undefined => {
 
 const MAX_USYNC_USERS = 256
 
+/** HB-982 addendum 80: longest status text surfaced — overlong text reads as no status, like other display text. */
+const MAX_STATUS_TEXT_LENGTH = 4096
+
+/** HB-982 addendum 80: most digits one onWhatsApp entry may carry (the canonical userpart bound). */
+const MAX_PHONE_DIGITS = 32
+
+/** HB-982 addendum 73: total numbers one onWhatsApp call may check (the favorites total-cap shape). */
+const MAX_ONWHATSAPP_TOTAL = MAX_USYNC_USERS * 16
+
 /** Cap on blocklist entries taken from one iq result (invariant A: every collection is bounded). */
 const MAX_BLOCKLIST_ENTRIES = 4096
 
@@ -130,6 +262,58 @@ export class ContactsService implements DomainService {
 		patcher?: AppStatePatcher
 	) {
 		this.iq = new IqClient(port)
+		// HB-975 addendum 54: the bus, the patcher and
+		// the required port slot were never validated —
+		// a bus {} constructed cleanly and the first
+		// emit died raw after the query had landed.
+		// HB-1004 addendum 158: the slot reads are
+		// pinned under a guard, so a throwing getter
+		// takes the same structured refusal.
+		let querySlot: unknown
+		try {
+			querySlot = (port as { query?: unknown }).query
+		} catch {
+			throw new KernelError('service/invalid-request', 'ContactsService port.query could not be read', {})
+		}
+
+		if (typeof querySlot !== 'function') {
+			throw new KernelError('service/invalid-request', 'ContactsService port.query must be a function', {})
+		}
+
+		if (bus !== undefined) {
+			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+				throw new KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {})
+			}
+
+			let emitSlot: unknown
+			try {
+				emitSlot = (bus as { emit?: unknown }).emit
+			} catch {
+				throw new KernelError('service/invalid-request', 'ContactsService bus.emit could not be read', {})
+			}
+
+			if (typeof emitSlot !== 'function') {
+				throw new KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {})
+			}
+		}
+
+		if (patcher !== undefined) {
+			if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
+				throw new KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+
+			let applyPatchSlot: unknown
+			try {
+				applyPatchSlot = (patcher as { applyPatch?: unknown }).applyPatch
+			} catch {
+				throw new KernelError('service/invalid-request', 'ContactsService patcher.applyPatch could not be read', {})
+			}
+
+			if (typeof applyPatchSlot !== 'function') {
+				throw new KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+		}
+
 		this.patcher = patcher ?? new AppStatePatcher(port)
 	}
 
@@ -172,10 +356,40 @@ export class ContactsService implements DomainService {
 		// nobody and resolved as if that user had been asked
 		// about. Refuse it at the boundary (the HB-911 shape).
 		reqNonBlankId(jid, 'fetchStatus requires a non-empty string jid')
+		// HB-1007 addendum 9: the query and the binding both
+		// carry the canonical spelling — a bare or
+		// device-suffixed request used to fail against its
+		// own canonical answer, permanently.
+		const requestedJid = canonicalUserJid(jid)
 
-		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid } }])
-		const user = childrenNamed(list, 'user', 1)[0]
-		const statusNode = childOf(user, 'status')
+		const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid: requestedJid } }])
+		const user = selectReturnedUser(list, requestedJid, 'status')
+		// HB-609 addendum 58: the first <status> child used
+		// to decide — an empty first status shadowed the
+		// text-bearing one behind it. The first status
+		// carrying usable text wins; with none usable the
+		// first status still anchors the stamp verdict.
+		// HB-982 addendum 80: the status text is capped
+		// like other display text — an overlong text
+		// reads as no status instead of surfacing whole.
+		let statusNode: BinaryNode | undefined
+		let rawStatus: string | undefined
+		if (user) {
+			for (const { tag: statusTag, node: candidate } of iterateChildren(user)) {
+				if (statusTag !== 'status') {
+					continue
+				}
+
+				statusNode ??= candidate
+				const text = textOf(candidate)
+				if (text && text.length > 0 && text.length <= MAX_STATUS_TEXT_LENGTH && !hasLoneSurrogate(text)) {
+					statusNode = candidate
+					rawStatus = text
+					break
+				}
+			}
+		}
+
 		if (!user || !statusNode) {
 			throw new KernelError('service/invalid-response', 'usync status response carried no status for the requested user', { jid })
 		}
@@ -184,14 +398,14 @@ export class ContactsService implements DomainService {
 		// blank names nobody. HB-1007 addendum 3: a present jid
 		// naming someone else is their status, not the requested
 		// user's. An absent jid still falls back to the requested one.
-		assertReturnedUser(user, jid, 'status')
 		const returnedJid = attrOf(user, 'jid')
 
-		const rawStatus = textOf(statusNode)
 		const setAt = statusSetAt(attrOf(statusNode, 't'))
 		return {
-			jid: returnedJid ?? jid,
-			status: rawStatus && rawStatus.length > 0 ? rawStatus : null,
+			jid: returnedJid !== undefined ? canonicalUserJid(returnedJid) : requestedJid,
+			// HB-1018 addendum 74: a lone-surrogate status text
+			// states nothing — it reads as no status.
+			status: rawStatus ?? null,
 			...(setAt !== undefined ? { setAt } : {})
 		}
 	}
@@ -203,13 +417,50 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'onWhatsApp requires an array of phone numbers', {})
 		}
 
+		// HB-982 addendum 73: no length gate or total cap
+		// stood here — 5000 numbers departed as 20 batches
+		// (the favorites mirror caps its total). Refuse an
+		// overlong claim before any element is read.
+		if (numbers.length > MAX_ONWHATSAPP_TOTAL * 16) {
+			throw new KernelError('service/invalid-request', `onWhatsApp accepts at most ${MAX_ONWHATSAPP_TOTAL} numbers per call, got ${numbers.length}`, {
+				count: numbers.length,
+				max: MAX_ONWHATSAPP_TOTAL
+			})
+		}
+
 		// HB-1004 (+ add. 30): snapshot the caller's array once,
 		// before validation. The batches used to be sliced from the
 		// live array (the old `cleaned` was an alias, not a copy)
 		// after each await, so a mid-flight truncation silently
 		// left numbers unchecked and an element getter could flip
 		// between validation and the wire.
-		const numberList = [...numbers]
+		// HB-1004 addendum 151: the spread read elements
+		// outside any guard — a throwing element getter
+		// escaped raw before validation. The snapshot walks
+		// under an examined budget (a lying length claim
+		// cannot outrun it either way, HB-982 addendum 73)
+		// and a throwing read takes the structured refusal.
+		const numberList: string[] = []
+		let numbersExamined = 0
+		try {
+			for (const entry of numbers as unknown[]) {
+				numbersExamined += 1
+				if (numbersExamined > MAX_ONWHATSAPP_TOTAL * 16) {
+					throw new KernelError('service/invalid-request', `onWhatsApp accepts at most ${MAX_ONWHATSAPP_TOTAL} numbers per call, got more than ${MAX_ONWHATSAPP_TOTAL}`, {
+						count: numbersExamined,
+						max: MAX_ONWHATSAPP_TOTAL
+					})
+				}
+
+				numberList.push(entry as string)
+			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			throw new KernelError('service/invalid-request', 'onWhatsApp numbers could not be read (an accessor threw)', {})
+		}
 
 		// Every element is validated at the boundary instead of
 		// filtered silently (HB-591 addendum 5): a non-string
@@ -227,9 +478,47 @@ export class ContactsService implements DomainService {
 					entryType: typeof entry
 				})
 			}
+
+			// HB-982 addendum 80: no per-entry cap stood
+			// here — a 100-digit entry departed and the
+			// fallback printed a ghost JID over a hundred
+			// chars long. The raw entry and its canonical
+			// digits are both bounded.
+			if (entry.length > MAX_IDENTIFIER_LENGTH || canonicalPhoneDigits(entry).length > MAX_PHONE_DIGITS) {
+				throw new KernelError('service/invalid-request', `onWhatsApp entries must carry at most ${MAX_PHONE_DIGITS} digits`, {
+					index
+				})
+			}
 		}
 
-		const cleaned = numberList
+		// HB-795 add. 26: the same number listed twice was
+		// queried twice on the wire. Numbers dedupe by
+		// their normalised digits (the identity the query
+		// and the fallback both resolve to) — first copy
+		// wins.
+		const seenNumbers = new Set<string>()
+		const cleaned = numberList.filter((number) => {
+			// HB-795 addendum 32: the dedupe key is the
+			// canonical digits — '00628111' and '628111'
+			// are one number, not two queries.
+			const digits = canonicalPhoneDigits(number)
+			if (seenNumbers.has(digits)) {
+				return false
+			}
+
+			seenNumbers.add(digits)
+			return true
+		})
+		// HB-982 addendum 73: the cap counts unique validated
+		// numbers — batching is bounded per query, not in
+		// total, so an unbounded list minted unbounded
+		// queries and results.
+		if (cleaned.length > MAX_ONWHATSAPP_TOTAL) {
+			throw new KernelError('service/invalid-request', `onWhatsApp accepts at most ${MAX_ONWHATSAPP_TOTAL} numbers per call, got ${cleaned.length}`, {
+				count: cleaned.length,
+				max: MAX_ONWHATSAPP_TOTAL
+			})
+		}
 		// One usync query carries at most MAX_USYNC_USERS users: query a
 		// larger list as successive batches and merge the results, so no
 		// requested number is silently left unchecked.
@@ -243,7 +532,9 @@ export class ContactsService implements DomainService {
 		for (let offset = 0; offset < cleaned.length; offset += MAX_USYNC_USERS) {
 			const batch = cleaned.slice(offset, offset + MAX_USYNC_USERS)
 			const users: BinaryNode[] = batch.map((number) => {
-				const phone = `+${number.replace(/^\+/, '').split('@')[0]?.split(':')[0] ?? ''}`
+				// HB-795 addendum 32: the query carries the
+				// canonical digits, like the matching below.
+				const phone = `+${canonicalPhoneDigits(number)}`
 				return { tag: 'user', attrs: {}, content: [{ tag: 'contact', attrs: {}, content: phone }] }
 			})
 			const list = await this.usync('contact', { tag: 'contact', attrs: {} }, users)
@@ -251,10 +542,23 @@ export class ContactsService implements DomainService {
 			// may earn a verdict — an unrequested <user> entry minted
 			// an exists:true for a stranger and left the requested
 			// number to a contradictory unverified fallback.
-			const requestedJids = new Set(
-				batch.map((number) => `${(number.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '')}@s.whatsapp.net`)
-			)
-			for (const user of childrenNamed(list, 'user', MAX_USYNC_USERS * 4)) {
+			const requestedJids = new Set(batch.map((number) => `${canonicalPhoneDigits(number)}@s.whatsapp.net`))
+			// HB-982 addendum 68: the scan runs under an examined
+			// budget instead of a raw child cap — capping the
+			// collected <user> children first let 1024 unrequested
+			// or duplicate entries shadow the requested verdict
+			// behind them. The requested/answered filters below
+			// already bound what is kept.
+			let examinedUsers = 0
+			for (const { tag: userTag, node: user } of iterateChildren(list)) {
+				if (userTag !== 'user') {
+					continue
+				}
+
+				examinedUsers++
+				if (examinedUsers > MAX_USYNC_USERS * 32) {
+					break
+				}
 				const contactNode = childOf(user, 'contact')
 				const jid = attrOf(user, 'jid')
 				// HB-591 add. 1: a <user> entry without a <contact> child
@@ -270,8 +574,14 @@ export class ContactsService implements DomainService {
 				}
 
 				const contactTextEarly = textOf(contactNode)
-				const contactDigits = contactTextEarly ? contactTextEarly.replace(/\D/g, '') : ''
-				if (!requestedJids.has(jid) && !(contactDigits.length > 0 && requestedJids.has(`${contactDigits}@s.whatsapp.net`))) {
+				const contactDigits = contactTextEarly ? canonicalPhoneDigits(contactTextEarly) : ''
+				// HB-795 addendum 32: the answer is matched
+				// and reported in canonical spelling — a
+				// device-suffixed or leading-zero answer
+				// jid used to miss the requested set and
+				// mint a contradictory fallback beside it.
+				const answerJid = canonicalUserJid(jid)
+				if (!requestedJids.has(answerJid) && !(contactDigits.length > 0 && requestedJids.has(`${contactDigits}@s.whatsapp.net`))) {
 					continue
 				}
 
@@ -282,16 +592,16 @@ export class ContactsService implements DomainService {
 				// every requested number appears EXACTLY once. The
 				// first verdict stands; later duplicates are skipped
 				// before they can push again.
-				if (answered.has(jid)) {
+				if (answered.has(answerJid)) {
 					continue
 				}
 
-				answered.add(jid)
+				answered.add(answerJid)
 				if (contactDigits.length > 0) {
 					answered.add(`${contactDigits}@s.whatsapp.net`)
 				}
 
-				results.push({ jid, exists: attrOf(contactNode, 'type') === 'in' })
+				results.push({ jid: answerJid, exists: attrOf(contactNode, 'type') === 'in' })
 			}
 
 			// A requested number with no entry in the response was not
@@ -309,7 +619,7 @@ export class ContactsService implements DomainService {
 				// non-digits alone fused the device suffix into the
 				// digits, minting a ghost JID alongside the server's
 				// exists:true verdict).
-				const digits = (number.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '')
+				const digits = canonicalPhoneDigits(number)
 				const requestedJid = `${digits}@s.whatsapp.net`
 				if (digits.length > 0 && !answered.has(requestedJid)) {
 					results.push({ jid: requestedJid, exists: false, verified: false })
@@ -330,10 +640,10 @@ export class ContactsService implements DomainService {
 	async fetchBusinessInfo(jid: string): Promise<BusinessInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
 		reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid')
+		const requestedJid = canonicalUserJid(jid)
 
-		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid })])
-		const user = childrenNamed(list, 'user', 1)[0]
-		assertReturnedUser(user, jid, 'business')
+		const list = await this.usync('business', buildBusinessQueryElement(), [buildBusinessUserElement({ jid: requestedJid })])
+		const user = selectReturnedUser(list, requestedJid, 'business')
 		return parseBusinessUser(user)
 	}
 
@@ -341,10 +651,10 @@ export class ContactsService implements DomainService {
 	async fetchSidelistInfo(jid: string): Promise<SidelistInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
 		reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid')
+		const requestedJid = canonicalUserJid(jid)
 
-		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid } }])
-		const user = childrenNamed(list, 'user', 1)[0]
-		assertReturnedUser(user, jid, 'sidelist')
+		const list = await this.usync('sidelist', buildSidelistQueryElement(), [{ tag: 'user', attrs: { jid: requestedJid } }])
+		const user = selectReturnedUser(list, requestedJid, 'sidelist')
 		return parseSidelistUser(user)
 	}
 
@@ -358,18 +668,22 @@ export class ContactsService implements DomainService {
 	 */
 	async deleteSidelistEntry(jid: string): Promise<void> {
 		reqNonBlankId(jid, 'deleteSidelistEntry requires a non-empty string jid')
+		// HB-795 addendum 32: the delete carried the raw
+		// jid while the read beside it canonicalised —
+		// a bare number deleted nobody's entry.
+		const requestedJid = canonicalUserJid(jid)
 
-		await this.usync('sidelist', buildSidelistQueryElement(), [buildSidelistDeleteUserElement(jid)])
+		await this.usync('sidelist', buildSidelistQueryElement(), [buildSidelistDeleteUserElement(requestedJid)])
 	}
 
 	/** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
 	async fetchDeviceFeatures(jid: string): Promise<FeatureInfo> {
 		// HB-943: same unguarded <user> jid as fetchStatus above.
 		reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid')
+		const requestedJid = canonicalUserJid(jid)
 
-		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid } }])
-		const user = childrenNamed(list, 'user', 1)[0]
-		assertReturnedUser(user, jid, 'feature')
+		const list = await this.usync('feature', buildFeatureQueryElement(), [{ tag: 'user', attrs: { jid: requestedJid } }])
+		const user = selectReturnedUser(list, requestedJid, 'feature')
 		return parseFeatureUser(user)
 	}
 
@@ -383,19 +697,40 @@ export class ContactsService implements DomainService {
 		// jid-taking methods in this service).
 		reqNonBlankId(jid, 'profilePictureUrl requires a non-empty string jid')
 
+		// HB-954 addendum 1: the type was a TypeScript type
+		// only — an unrecorded string departed verbatim as
+		// the picture type and resolved. Only the two
+		// recorded types may depart.
+		if (type !== 'preview' && type !== 'image') {
+			throw new KernelError('service/invalid-request', "profilePictureUrl type must be 'preview' or 'image'", {})
+		}
+
+		// HB-795 addendum 32: the target departed
+		// verbatim — a leading-zero or device spelling
+		// asked for a ghost's picture.
+		const target = canonicalPictureTarget(jid)
 		const result = await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'w:profile:picture',
 			type: 'get',
-			extraAttrs: { target: jid },
+			extraAttrs: { target },
 			child: { tag: 'picture', attrs: { type, query: 'url' } }
 		})
-		const picture = childOf(result, 'picture')
-		if (!picture) {
-			return undefined
+		// HB-609 addendum 58: the first <picture> child
+		// used to decide — a url-less first picture
+		// shadowed the url-bearing one behind it.
+		for (const { tag: pictureTag, node: picture } of iterateChildren(result)) {
+			if (pictureTag !== 'picture') {
+				continue
+			}
+
+			const url = attrOf(picture, 'url')
+			if (url !== undefined) {
+				return url
+			}
 		}
 
-		return attrOf(picture, 'url')
+		return undefined
 	}
 
 	async fetchBlocklist(): Promise<string[]> {
@@ -405,11 +740,49 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-response', 'blocklist response carried no list node', {})
 		}
 
-		const blocklist = childrenNamed(listNode, 'item', MAX_BLOCKLIST_ENTRIES)
-			.map((entry) => attrOf(entry, 'jid'))
+		// HB-982 addendum 68: the cap counts valid deduplicated
+		// jids — capping the raw child scan first let 4096 blank
+		// or duplicate items shadow the distinct tail behind
+		// them. A separate examined budget bounds the scan.
+		const blocklist: string[] = []
+		// HB-795 add. 26: one blocked jid listed twice
+		// surfaced twice in the return value and the emit.
+		// The blocklist is a set — first copy wins.
+		const seenBlocked = new Set<string>()
+		let examinedBlocked = 0
+		for (const { tag: itemTag, node: entry } of iterateChildren(listNode)) {
+			if (itemTag !== 'item') {
+				continue
+			}
+
+			examinedBlocked++
+			if (examinedBlocked > MAX_BLOCKLIST_ENTRIES * 8) {
+				break
+			}
+
+			const jid = attrOf(entry, 'jid')
 			// HB-1018 addendum 13: a blank item jid names nobody and
 			// must not ride into the returned/emitted blocklist.
-			.filter((jid): jid is string => isNonBlankId(jid))
+			// HB-1007 addendum 9: a blocklist entry names a
+			// blocked USER — a group/newsletter jid here
+			// surfaced as a blocked contact (the notification
+			// mirror binds this already). HB-795 addendum
+			// 29: dedupe keys on the canonical spelling.
+			if (!isNonBlankId(jid) || (classifyAddress(jid) !== 'user-pn' && classifyAddress(jid) !== 'user-lid')) {
+				continue
+			}
+
+			const canonicalJid = canonicalUserJid(jid)
+			if (seenBlocked.has(canonicalJid)) {
+				continue
+			}
+
+			seenBlocked.add(canonicalJid)
+			blocklist.push(canonicalJid)
+			if (blocklist.length >= MAX_BLOCKLIST_ENTRIES) {
+				break
+			}
+		}
 		// A fetch returns the whole list at once: that is the 'set'
 		// event, distinct from the per-jid 'update' of updateBlockStatus.
 		this.bus?.emit('blocklist.set', { blocklist })
@@ -435,13 +808,22 @@ export class ContactsService implements DomainService {
 			throw new KernelError('service/invalid-request', "updateBlockStatus action must be 'block' or 'unblock'", {})
 		}
 
+		// HB-1007 addendum 9: only a user address can be
+		// blocked — a group jid departed as a blocklist item
+		// and resolved as applied. The wire and the emit
+		// carry the canonical spelling.
+		const canonicalJid = canonicalUserJid(jid)
+		if (classifyAddress(canonicalJid) !== 'user-pn' && classifyAddress(canonicalJid) !== 'user-lid') {
+			throw new KernelError('service/invalid-request', 'updateBlockStatus requires a user jid', {})
+		}
+
 		await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'blocklist',
 			type: 'set',
-			child: { tag: 'item', attrs: { action, jid } }
+			child: { tag: 'item', attrs: { action, jid: canonicalJid } }
 		})
-		this.bus?.emit('blocklist.update', { blocklist: [jid], action })
+		this.bus?.emit('blocklist.update', { blocklist: [canonicalJid], action })
 	}
 
 	async addOrEditContact(jid: string, contact: { fullName: string; firstName?: string }): Promise<void> {
@@ -456,11 +838,35 @@ export class ContactsService implements DomainService {
 		// fullName used to be re-read by the writer and the emit
 		// after validation, so a getter flipping to '' sent and
 		// announced an empty contact name.
-		const fullName = reqNonBlank(contact?.fullName, 'addOrEditContact requires a fullName')
-		const firstName = contact?.firstName
+		// HB-1004 addendum 143: a throwing name getter takes the
+		// structured invalid-request refusal, never a raw escape.
+		let fullNameRaw: unknown
+		let firstName: unknown
+		try {
+			fullNameRaw = contact && typeof contact === 'object' && !Array.isArray(contact) ? contact.fullName : undefined
+			firstName = contact && typeof contact === 'object' && !Array.isArray(contact) ? contact.firstName : undefined
+		} catch {
+			throw new KernelError('service/invalid-request', 'addOrEditContact contact could not be read (an accessor threw)', {})
+		}
 
-		if (firstName !== undefined && typeof firstName !== 'string') {
-			throw new KernelError('service/invalid-request', 'addOrEditContact firstName must be a string when present', {})
+		const fullName = reqNonBlank(fullNameRaw, 'addOrEditContact requires a fullName')
+
+		if (firstName !== undefined && (typeof firstName !== 'string' || firstName.length > MAX_CONTACT_NAME_LENGTH || hasLoneSurrogate(firstName))) {
+			throw new KernelError('service/invalid-request', 'addOrEditContact firstName must be a string within the length cap when present', {})
+		}
+
+		// HB-795 addendum 32: the patch index, the proto
+		// field and the emit carry the canonical user
+		// spelling — a bare, device-suffixed or
+		// leading-zero jid indexed a ghost contact.
+		const contactJid = canonicalUserJid(jid)
+		const parsedContact = parseJid(contactJid)
+		if (
+			(classifyAddress(contactJid) !== 'user-pn' && classifyAddress(contactJid) !== 'user-lid') ||
+			parsedContact === undefined ||
+			!/^(?:0|[1-9][0-9]{0,31})$/.test(parsedContact.user)
+		) {
+			throw new KernelError('service/invalid-request', 'addOrEditContact requires a user jid', {})
 		}
 
 		const writer = new ProtoWriter().stringField(1, fullName)
@@ -468,17 +874,23 @@ export class ContactsService implements DomainService {
 			writer.stringField(2, firstName)
 		}
 
-		writer.stringField(5, jid)
-		await this.patcher.applyPatch({
-			collection: 'critical_unblock_low',
-			index: ['contact', jid],
-			apiVersion: 2,
-			operation: 'SET',
-			actionField: SYNC_ACTION_FIELD.contact,
-			actionInner: writer.finish()
-		})
+		writer.stringField(5, contactJid)
+		// HB-676 addendum 82: the patcher is a host
+		// injection — a foreign thenable's returned
+		// rejection orphaned under native assimilation.
+		// Adopt it like the chats mirror does.
+		await adoptThenable(
+			this.patcher.applyPatch({
+				collection: 'critical_unblock_low',
+				index: ['contact', contactJid],
+				apiVersion: 2,
+				operation: 'SET',
+				actionField: SYNC_ACTION_FIELD.contact,
+				actionInner: writer.finish()
+			})
+		)
 		this.bus?.emit('contacts.upsert', {
-			contacts: [{ jid, name: fullName, ...(firstName ? { firstName } : {}) }]
+			contacts: [{ jid: contactJid, name: fullName, ...(firstName ? { firstName } : {}) }]
 		})
 	}
 
@@ -489,13 +901,29 @@ export class ContactsService implements DomainService {
 		// Refuse it at the boundary, before any patch is computed.
 		reqNonBlankId(jid, 'removeContact requires a non-empty string jid')
 
-		await this.patcher.applyPatch({
-			collection: 'critical_unblock_low',
-			index: ['contact', jid],
-			apiVersion: 2,
-			operation: 'REMOVE',
-			actionField: SYNC_ACTION_FIELD.contact,
-			actionInner: new Uint8Array(0)
-		})
+		// HB-795 addendum 32: canonical user spelling,
+		// like addOrEditContact above.
+		const contactJid = canonicalUserJid(jid)
+		const parsedContact = parseJid(contactJid)
+		if (
+			(classifyAddress(contactJid) !== 'user-pn' && classifyAddress(contactJid) !== 'user-lid') ||
+			parsedContact === undefined ||
+			!/^(?:0|[1-9][0-9]{0,31})$/.test(parsedContact.user)
+		) {
+			throw new KernelError('service/invalid-request', 'removeContact requires a user jid', {})
+		}
+
+		// HB-676 addendum 82: adopt the patcher result,
+		// like addOrEditContact above.
+		await adoptThenable(
+			this.patcher.applyPatch({
+				collection: 'critical_unblock_low',
+				index: ['contact', contactJid],
+				apiVersion: 2,
+				operation: 'REMOVE',
+				actionField: SYNC_ACTION_FIELD.contact,
+				actionInner: new Uint8Array(0)
+			})
+		)
 	}
 }

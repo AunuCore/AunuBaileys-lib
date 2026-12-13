@@ -35,12 +35,13 @@ import {
 import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+const KEY32B = Buffer.alloc(32, 9).toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		noiseKey: { public: KEY32B, private: KEY32B },
 		registrationId: 42
 	})
 

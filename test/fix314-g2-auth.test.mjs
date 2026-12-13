@@ -24,7 +24,27 @@ import test from 'node:test'
 
 import { extractStatusEntry, makeStatusStore } from '../dist/esm/services/status-store.js'
 import { createVersionStore } from '../dist/esm/services/version-store.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { MongoKeyValueStore, RedisKeyValueStore, SqlKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
+
+// HB-625 addendum 19: saves prove the record shape, so valid
+// saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const hasCode = (code) => (error) => error?.code === code
@@ -82,19 +102,28 @@ test('HB-732 add. 1: concurrent pairing-window saves cannot refund the attempt b
 test('HB-1014: clearAll waits out queued collection saves instead of being resurrected by them', async () => {
 	const backend = delayedBackend((key) => (key.includes('session:') ? 40 : 0))
 	const auth = makeAuthStateFromStore(backend)
-	const first = auth.signalStore.saveSession('111.1', '{"a":1}')
-	const second = auth.signalStore.saveSession('222.1', '{"b":2}')
+	const first = auth.signalStore.saveSession('111.1', SESSION_TEXT)
+	const second = auth.signalStore.saveSession('222.1', SESSION_TEXT)
+	// HB-1014 addendum 4: a save whose serialized turn comes
+	// after the epoch bump rejects structured instead of
+	// reporting a success whose record was dropped. clearAll
+	// bumps synchronously, before either save's turn, so both
+	// reject. The rejection handlers attach now so neither
+	// rejection is ever unhandled while clearAll runs.
+	const firstRejects = assert.rejects(first, (err) => err.code === 'auth-state/cleared')
+	const secondRejects = assert.rejects(second, (err) => err.code === 'auth-state/cleared')
 	await auth.clearAll()
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), [])
-	await Promise.all([first, second])
+	await firstRejects
+	await secondRejects
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), [])
 
 	// Control: clearAll after saves settle empties the namespace,
 	// and a save issued after the clear still lands normally.
-	await auth.signalStore.saveSession('333.1', '{"c":3}')
+	await auth.signalStore.saveSession('333.1', SESSION_TEXT)
 	await auth.clearAll()
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), [])
-	await auth.signalStore.saveSession('444.1', '{"d":4}')
+	await auth.signalStore.saveSession('444.1', SESSION_TEXT)
 	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['444.1'])
 })
 
@@ -281,8 +310,8 @@ test('HB-1015: malformed backend returns are structured corrupt-record refusals,
 	// null-means-absent answers of the document/redis clients
 	// still read as undefined.
 	const ok = makeAuthStateFromStore(delayedBackend(() => 0))
-	await ok.signalStore.saveSession('111.1', '{"a":1}')
-	assert.equal(await ok.signalStore.loadSession('111.1'), '{"a":1}')
+	await ok.signalStore.saveSession('111.1', SESSION_TEXT)
+	assert.equal(await ok.signalStore.loadSession('111.1'), SESSION_TEXT)
 	const mongoAbsent = new MongoKeyValueStore({
 		async findOne() {
 			return null

@@ -44,10 +44,25 @@
 // whose code starts with 'runtime/'.
 
 import { backoffDelay } from '../kernel/transport/index.js'
-import { KernelError } from '../kernel/errors.js'
+import { KernelError, safeStringify } from '../kernel/errors.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
+}
+
+// HB-1004 addendum 134: read one host-supplied option, converting a
+// throwing getter into the structured invalid-options refusal.
+const hostRead = <T>(read: () => T): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return fail('reconnect-invalid-options', 'reconnect options could not be read (an accessor threw)')
+	}
 }
 
 /** Recorded backoff shape: 1 s base, doubling, 30 s cap. */
@@ -59,6 +74,8 @@ export const RECONNECT_VERSION_TIMEOUT_MS = 10_000
 export const RECONNECT_CONNECT_TIMEOUT_MS = 30_000
 /** Default bound on one socket end() call (HB-798): mirrors the client flush bound for end(). */
 export const RECONNECT_END_TIMEOUT_MS = 5_000
+/** Default grace past the requested delay before an injected sleep counts as never-settling (HB-798 addendum 2): the wait bound is the delay plus this grace. */
+export const RECONNECT_SLEEP_TIMEOUT_MS = 5_000
 const MAX_TIMER_MS = 2_147_483_647
 /** Consecutive instant injected-sleep waits tolerated before the sleep contract counts as broken (HB-676 addendum 33). */
 const INSTANT_WAIT_LIMIT = 25
@@ -137,6 +154,8 @@ export interface ReconnectManagerOptions {
 	connectTimeoutMs?: number
 	/** Bound on one socket end() call in ms (sanitised). Ending is best-effort: an end() that never settles is given up on at the bound, so dispose() always returns (HB-798). Default 5000. */
 	endTimeoutMs?: number
+	/** Grace in ms (sanitised) past the requested delay before an injected sleep counts as never-settling: the wait bound is the delay plus this grace, and a sleep still pending at the bound breaks its contract and gives up (HB-798 addendum 2). Default 5000. */
+	sleepTimeoutMs?: number
 	/** Injectable wait; tests pass an instant or scripted one. Defaults to a real timer owned by the instance. */
 	sleep?: (ms: number) => Promise<void>
 	/** Anti-ban waiting policy (HB-992). Absent means the defaults; `false` disables waiting. */
@@ -164,7 +183,7 @@ const sanitizeAttempts = (value: unknown): number | undefined => {
 	}
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-		fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: String(value) })
+		fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: safeStringify(value) })
 	}
 
 	return value as number
@@ -176,7 +195,7 @@ const sanitizeTimeoutMs = (value: unknown, fallback: number, name: string): numb
 	}
 
 	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-		fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: String(value) })
+		fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: safeStringify(value) })
 	}
 
 	// Floor at 1 ms: a positive fraction below 0.5 must not round to
@@ -196,8 +215,9 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 		return undefined
 	}
 
-	if (value !== undefined && (value === null || typeof value !== 'object')) {
-		fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: String(value) })
+	// HB-975 addendum 29: an array is not an anti-ban options record.
+	if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+		fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: safeStringify(value) })
 	}
 
 	const opts: ReconnectAntiBanOptions = value ?? {}
@@ -209,17 +229,45 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 	let codes: number[] = [503]
 	const rawCodes = opts.codes
 	if (rawCodes !== undefined) {
-		if (!Array.isArray(rawCodes) || rawCodes.length === 0 || rawCodes.length > 32) {
+		if (!Array.isArray(rawCodes) || rawCodes.length > 32 * 64) {
 			fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
 		}
 
+		// HB-1004 addendum 95: cap during iteration — a Proxy
+		// answering length 1 with a 5.000-entry iterator passed
+		// the length check and built an unbounded code set.
+		// HB-982 addendum 61: the cap counts unique validated
+		// codes — capping the raw list first refused 33 copies
+		// of 503 although the policy set holds one code. A
+		// separate examined budget keeps a lying iterator
+		// bounded.
 		const snapshot: number[] = []
+		const seenCodes = new Set<number>()
+		let examinedCodes = 0
 		for (const code of rawCodes) {
+			examinedCodes++
+			if (examinedCodes > 32 * 64) {
+				fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
+			}
+
 			if (typeof code !== 'number' || !Number.isSafeInteger(code)) {
 				fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
 			}
 
+			if (seenCodes.has(code)) {
+				continue
+			}
+
+			if (snapshot.length >= 32) {
+				fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
+			}
+
+			seenCodes.add(code)
 			snapshot.push(code)
+		}
+
+		if (snapshot.length === 0) {
+			fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
 		}
 
 		codes = snapshot
@@ -229,7 +277,7 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 	const rawThreshold = opts.threshold
 	if (rawThreshold !== undefined) {
 		if (typeof rawThreshold !== 'number' || !Number.isSafeInteger(rawThreshold) || rawThreshold < 1) {
-			fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: String(rawThreshold) })
+			fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: safeStringify(rawThreshold) })
 		}
 
 		threshold = rawThreshold
@@ -252,7 +300,7 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
  */
 const snapshotCloseInfo = (value: unknown): ReconnectCloseInfo => {
 	try {
-		if (value === null || typeof value !== 'object') {
+		if (value === null || typeof value !== 'object' || Array.isArray(value)) {
 			return { unexpected: true }
 		}
 
@@ -277,12 +325,12 @@ const snapshotCloseInfo = (value: unknown): ReconnectCloseInfo => {
  * (null, `{}`, undefined) is a failed attempt, never a socket.
  */
 const hasSocketShape = (value: unknown): value is ReconnectSocket => {
-	if (value === null || typeof value !== 'object') {
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
 		return false
 	}
 
 	const events = (value as { events?: unknown }).events
-	if (events === null || typeof events !== 'object') {
+	if (events === null || typeof events !== 'object' || Array.isArray(events)) {
 		return false
 	}
 
@@ -309,9 +357,10 @@ const isThenable = (value: unknown): value is PromiseLike<unknown> => {
 const invokeHostHook = (invoke: () => unknown): void => {
 	try {
 		const result = invoke()
-		if (isThenable(result)) {
-			void Promise.resolve(result).catch(() => {})
-		}
+		// HB-676 addendum 68: settleThenable also settles whatever
+		// the hook's then() returns; Promise.resolve assimilation
+		// discarded it and orphaned a returned rejection.
+		settleThenable(result)
 	} catch {
 		// Host hook failures are isolated; the cycle proceeds.
 	}
@@ -331,7 +380,18 @@ const sanitizeVersion = (value: unknown): number[] | undefined => {
 	// part validated as 2 could reach the factory as -9.
 	const parts: number[] = []
 	for (const part of value as unknown[]) {
-		if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 0) {
+		// HB-1004 addendum 95: cap during iteration — a Proxy
+		// version array with a 5.000-entry iterator reached the
+		// factory whole.
+		if (parts.length >= 8) {
+			return undefined
+		}
+
+		// HB-1012 addendum 3: the uint32 cap the handshake
+		// payload enforces — a larger component reached the
+		// factory and every connect payload built from it was
+		// refused.
+		if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 0 || part > 0xffffffff) {
 			return undefined
 		}
 
@@ -357,6 +417,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private readonly versionTimeoutMs: number
 	private readonly connectTimeoutMs: number
 	private readonly endTimeoutMs: number
+	private readonly sleepTimeoutMs: number
 	private socket: ReconnectSocket | undefined
 	private unsubscribes: Array<() => void> = []
 	private started = false
@@ -382,7 +443,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private settleFirst: (() => void) | undefined
 
 	constructor(options: ReconnectManagerOptions) {
-		if (!options || typeof options !== 'object') {
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
 
@@ -392,19 +453,20 @@ class ReconnectManagerImpl implements ReconnectManager {
 		// (or sleep/now/hooks) after construction swapped in a factory
 		// that was never validated. All ports below read this snapshot;
 		// antiBan is snapshotted by sanitizeAntiBan into the policy.
-		const connect = options.connect
-		const onSocket = options.onSocket
-		const versionProvider = options.versionProvider
-		const onGiveUp = options.onGiveUp
-		const isLoggedOutClose = options.isLoggedOutClose
-		const maxAttemptsOption = options.maxAttempts
-		const versionTimeoutMsOption = options.versionTimeoutMs
-		const connectTimeoutMsOption = options.connectTimeoutMs
-		const endTimeoutMsOption = options.endTimeoutMs
-		const sleep = options.sleep
-		const antiBanOption = options.antiBan
-		const onWaiting = options.onWaiting
-		const now = options.now
+		const connect = hostRead(() => options.connect)
+		const onSocket = hostRead(() => options.onSocket)
+		const versionProvider = hostRead(() => options.versionProvider)
+		const onGiveUp = hostRead(() => options.onGiveUp)
+		const isLoggedOutClose = hostRead(() => options.isLoggedOutClose)
+		const maxAttemptsOption = hostRead(() => options.maxAttempts)
+		const versionTimeoutMsOption = hostRead(() => options.versionTimeoutMs)
+		const connectTimeoutMsOption = hostRead(() => options.connectTimeoutMs)
+		const endTimeoutMsOption = hostRead(() => options.endTimeoutMs)
+		const sleepTimeoutMsOption = hostRead(() => options.sleepTimeoutMs)
+		const sleep = hostRead(() => options.sleep)
+		const antiBanOption = hostRead(() => options.antiBan)
+		const onWaiting = hostRead(() => options.onWaiting)
+		const now = hostRead(() => options.now)
 		if (typeof connect !== 'function') {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
@@ -454,6 +516,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 			...(versionTimeoutMsOption !== undefined ? { versionTimeoutMs: versionTimeoutMsOption } : {}),
 			...(connectTimeoutMsOption !== undefined ? { connectTimeoutMs: connectTimeoutMsOption } : {}),
 			...(endTimeoutMsOption !== undefined ? { endTimeoutMs: endTimeoutMsOption } : {}),
+			...(sleepTimeoutMsOption !== undefined ? { sleepTimeoutMs: sleepTimeoutMsOption } : {}),
 			...(sleep !== undefined ? { sleep } : {}),
 			...(onWaiting !== undefined ? { onWaiting } : {}),
 			...(now !== undefined ? { now } : {})
@@ -462,6 +525,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 		this.versionTimeoutMs = sanitizeTimeoutMs(versionTimeoutMsOption, RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs')
 		this.connectTimeoutMs = sanitizeTimeoutMs(connectTimeoutMsOption, RECONNECT_CONNECT_TIMEOUT_MS, 'connectTimeoutMs')
 		this.endTimeoutMs = sanitizeTimeoutMs(endTimeoutMsOption, RECONNECT_END_TIMEOUT_MS, 'endTimeoutMs')
+		this.sleepTimeoutMs = sanitizeTimeoutMs(sleepTimeoutMsOption, RECONNECT_SLEEP_TIMEOUT_MS, 'sleepTimeoutMs')
 		this.antiBan = sanitizeAntiBan(antiBanOption)
 		this.disposedSignal = new Promise<void>((resolve) => {
 			this.resolveDisposed = resolve
@@ -520,6 +584,12 @@ class ReconnectManagerImpl implements ReconnectManager {
 		this.waitingInfo = undefined
 		this.generation += 1
 		this.resolveDisposed()
+		// HB-798 addendum 2: disposal ends the loop's run, so the
+		// promise start() awaits settles here too — a loop parked
+		// anywhere the disposed signal does not reach must not
+		// leave start() hanging past dispose().
+		this.settleFirst?.()
+		this.settleFirst = undefined
 		this.cancelWait?.()
 		this.cancelWait = undefined
 		// The live socket is ENDED, not merely unsubscribed and
@@ -624,7 +694,11 @@ class ReconnectManagerImpl implements ReconnectManager {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
 			return await Promise.race([
-				Promise.resolve(pending).then((value) => ({ ok: true as const, value })),
+				// HB-676 addendum 61: adopt instead of assimilating
+				// so a then() returning a rejected promise (from the
+				// version provider, the factory, socket.connect or
+				// socket.end) cannot orphan that rejection.
+				adoptThenable(pending).then((value) => ({ ok: true as const, value })),
 				new Promise<{ ok: false }>((resolve) => {
 					timer = setTimeout(() => resolve({ ok: false }), timeoutMs)
 				})
@@ -744,6 +818,20 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 		invokeHostHook(() => this.options.onSocket?.(socket))
 
+		// HB-698 addendum 26: the hook runs synchronously and may
+		// dispose the manager — dispose ends this socket, and
+		// connecting it anyway afterwards left a live socket
+		// nobody owned (the once-guard refused the second end).
+		// A stopped generation never reaches connect().
+		if (!this.running || generation !== this.generation) {
+			if (this.socket === socket) {
+				this.teardownSocket()
+			}
+
+			await this.endQuietly(socket)
+			return { kind: 'stopped' }
+		}
+
 		try {
 			// HB-798 add. 1: the fourth unbounded await in this
 			// function — the HB-798 fix bound the version provider,
@@ -830,7 +918,10 @@ class ReconnectManagerImpl implements ReconnectManager {
 
 	private safeIsLoggedOut(info: ReconnectCloseInfo): boolean {
 		try {
-			return this.options.isLoggedOutClose?.(info) === true
+			// HB-1004 addendum 102: the predicate receives its own
+			// copy — a predicate writing info.code used to rewrite
+			// the code giveUp reported and bypass anti-ban waiting.
+			return this.options.isLoggedOutClose?.({ ...info }) === true
 		} catch {
 			return false
 		}
@@ -874,14 +965,23 @@ class ReconnectManagerImpl implements ReconnectManager {
 			// HB-1004 addendum 59: the hook gets a copy, never the live
 			// waiting object the manager itself reads back.
 			const result: unknown = this.options.onWaiting?.({ ...waiting })
-			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-				const then = (result as { then?: unknown }).then
-				if (typeof then === 'function') {
-					void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
-				}
-			}
+			// HB-676 addendum 68: settle whatever then() returns
+			// too, not only the hook result itself.
+			settleThenable(result)
 		} catch {
 			// Host hook failures are isolated; waiting proceeds.
+		}
+
+		// HB-698 addendum 26: a dispose() inside the hook lands
+		// before wait() arms its cancel handle, so the cooldown
+		// timer used to run its full length past disposal. A
+		// stopped generation never arms the wait.
+		if (!this.running || generation !== this.generation) {
+			if (this.waitingInfo === waiting) {
+				this.waitingInfo = undefined
+			}
+
+			return false
 		}
 
 		const waited = await this.wait(policy.cooldownMs)
@@ -961,14 +1061,65 @@ class ReconnectManagerImpl implements ReconnectManager {
 				return false
 			}
 
-			if (!isThenable(pending)) {
+			// HB-676 addendum 50: the thenable probe itself can
+			// throw (a `then` getter) — that used to escape wait()
+			// into the run loop's catch-all and kill the loop
+			// silently with the manager still reporting running.
+			// A throwing probe is a broken sleep contract like
+			// every other broken shape here: report false so the
+			// caller gives up observably.
+			let thenable: boolean
+			try {
+				thenable = isThenable(pending)
+			} catch {
+				return false
+			}
+
+			if (!thenable) {
 				return false
 			}
 
 			const startedAt = Date.now()
+			// HB-798 addendum 2: the fifth injected promise gets
+			// the same discipline as the other four — the sleep
+			// is raced against disposal and against a bound of
+			// the requested delay plus the sleep grace. A sleep
+			// that never settles used to park the loop here
+			// forever: dispose() resolved (its cancel handle is
+			// only armed on the default timer path) while
+			// start() stayed pending and the loop never ended.
+			// Disposal counts as waited — the caller's
+			// running/generation check stops the loop, exactly
+			// like the default timer's cancel — while a bound
+			// expiry is a broken sleep contract like a rejection.
+			// The losing sleep keeps the race's handlers, so a
+			// late settlement can never orphan a rejection.
+			let boundTimer: ReturnType<typeof setTimeout> | undefined
+			let outcome: 'slept' | 'disposed' | 'failed'
 			try {
-				await pending
-			} catch {
+				outcome = await Promise.race([
+					// HB-676 addendum 68: adopt so a then() returning
+					// a rejected promise cannot orphan it.
+					adoptThenable(pending).then(
+						(): 'slept' => 'slept',
+						(): 'failed' => 'failed'
+					),
+					this.disposedSignal.then((): 'disposed' => 'disposed'),
+					new Promise<'failed'>((resolve) => {
+						boundTimer = setTimeout(() => resolve('failed'), Math.min(ms + this.sleepTimeoutMs, MAX_TIMER_MS))
+					})
+				])
+			} finally {
+				if (boundTimer !== undefined) {
+					clearTimeout(boundTimer)
+				}
+			}
+
+			if (outcome === 'disposed') {
+				return true
+			}
+
+			if (outcome !== 'slept') {
 				return false
 			}
 
@@ -1016,7 +1167,10 @@ class ReconnectManagerImpl implements ReconnectManager {
 		this.unsubscribes = []
 		for (const unsubscribe of unsubscribes) {
 			try {
-				unsubscribe()
+				// HB-676 addendum 51: an unsubscribe may answer
+				// asynchronously; its rejection (and whatever its
+				// then() returns) must be settled, not discarded.
+				settleThenable(unsubscribe())
 			} catch {
 				// Unsubscribe failures are isolated.
 			}

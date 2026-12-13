@@ -44,22 +44,54 @@ export interface SocialPreviewResult {
 	deferred: SocialPreviewDeferred[]
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	// HB-1004 addendum 175: Array.isArray on a revoked
+	// proxy throws — an unreadable value is not a record.
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 // HB-1018 addenda 20/25: a locator carries no whitespace and no
 // C0/DEL control anywhere — new URL silently strips tabs/newlines
 // and trims padding, so a padded or control-bearing url used to
 // pass parsing and ride verbatim into matchedText. Display text
 // (text/title/description) keeps its spaces.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+/** HB-982 addendum 42: preview text/title/description and locator caps — 1.000.000-char fields built a 5 MB proto whole. */
+const MAX_PREVIEW_TEXT_LENGTH = 65_536
+const MAX_PREVIEW_LOCATOR_LENGTH = 8192
+/** HB-982 addendum 42: largest preview thumbnail accepted (genuine thumbnails are a few kilobytes). */
+const MAX_PREVIEW_THUMBNAIL_BYTES = 1024 * 1024
+
+// HB-1004 addendum 137: a throwing input getter takes the
+// structured invalid-input refusal, never a raw escape.
+const hostRead = <T>(read: () => T, what: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return fail('social-preview-invalid-input', `${what} could not be read (an accessor threw)`, { what })
+	}
+}
 
 const reqText = (value: unknown, what: string, locator = false): string => {
 	// HB-1018 addendum 16: whitespace-only text/title/
 	// description is empty, like '' already was.
+	// HB-1018 addendum 39: display text refuses the
+	// control/C1/bidi/zero-width class too; locators refuse
+	// whitespace on top of it.
 	if (
 		typeof value !== 'string' ||
+		value.length > (locator ? MAX_PREVIEW_LOCATOR_LENGTH : MAX_PREVIEW_TEXT_LENGTH) ||
 		value.trim().length === 0 ||
+		/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) ||
 		(locator && CONTROL_OR_SPACE.test(value))
 	) {
 		fail('social-preview-invalid-input', `${what} must be a non-empty string`, { what })
@@ -81,8 +113,8 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 	}
 
 	const record = input as Record<string, unknown>
-	const text = reqText(record['text'], 'socialPreview.text')
-	const url = reqText(record['url'], 'socialPreview.url', true)
+	const text = reqText(hostRead(() => record['text'], 'socialPreview.text'), 'socialPreview.text')
+	const url = reqText(hostRead(() => record['url'], 'socialPreview.url'), 'socialPreview.url', true)
 	let parsed: URL
 	try {
 		parsed = new URL(url)
@@ -94,13 +126,21 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 		return fail('social-preview-invalid-input', 'socialPreview.url must be a valid http(s) URL', { what: 'socialPreview.url' })
 	}
 
+	// HB-878 addendum 20: embedded credentials are refused
+	// like the scheme — a userinfo url rode verbatim into
+	// matchedText, publishing the credentials with the
+	// preview.
+	if (parsed.username.length > 0 || parsed.password.length > 0) {
+		return fail('social-preview-invalid-input', 'socialPreview.url must not carry credentials', { what: 'socialPreview.url' })
+	}
+
 	const extended: ExtendedTextInput = { text, matchedText: url }
-	const title = optText(record['title'], 'socialPreview.title')
+	const title = optText(hostRead(() => record['title'], 'socialPreview.title'), 'socialPreview.title')
 	if (title !== undefined) {
 		extended.title = title
 	}
 
-	const description = optText(record['description'], 'socialPreview.description')
+	const description = optText(hostRead(() => record['description'], 'socialPreview.description'), 'socialPreview.description')
 	if (description !== undefined) {
 		extended.description = description
 	}
@@ -109,7 +149,7 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 	// (and copy it) — validating one read and assigning a later
 	// one let a getter swap in an empty buffer that failed
 	// downstream with a different code than the plain control.
-	const jpegThumbnail = record['jpegThumbnail']
+	const jpegThumbnail = hostRead(() => record['jpegThumbnail'], 'socialPreview.jpegThumbnail')
 	if (jpegThumbnail !== undefined) {
 		if (!(jpegThumbnail instanceof Uint8Array) || jpegThumbnail.length === 0) {
 			return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
@@ -117,11 +157,21 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 			})
 		}
 
-		extended.jpegThumbnail = new Uint8Array(jpegThumbnail)
+		// HB-982 addendum 42: cap the thumbnail bytes (checked on
+		// the copy, whose length is the true length) — an
+		// unbounded thumbnail rode into the proto whole.
+		const thumbnailCopy = new Uint8Array(jpegThumbnail)
+		if (thumbnailCopy.length > MAX_PREVIEW_THUMBNAIL_BYTES) {
+			return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail exceeds the thumbnail byte cap', {
+				what: 'socialPreview.jpegThumbnail'
+			})
+		}
+
+		extended.jpegThumbnail = thumbnailCopy
 	}
 
 	const deferred: SocialPreviewDeferred[] = []
-	const videoEndCard = record['videoEndCard']
+	const videoEndCard = hostRead(() => record['videoEndCard'], 'socialPreview.videoEndCard')
 	if (videoEndCard !== undefined && videoEndCard !== null) {
 		deferred.push({ kind: 'videoEndCard', reason: VIDEO_END_CARD_DEFERRED_REASON })
 	}

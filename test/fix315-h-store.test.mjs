@@ -10,7 +10,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { EngineSignalProvider } from '../dist/esm/signal/index.js'
 import { InMemorySignalStore } from '../dist/esm/signal/memory-store.js'
+
+// HB-625 addendum 19: saves prove the record shape, so valid
+// saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 import {
 	makeAuthStateFromStore,
 	MemoryAuthKeyValueStore,
@@ -33,7 +53,7 @@ test('HB-625 add. 9: whitespace-only save keys are refused by both signal stores
 		['adapter', makeAuthStateFromStore(new MemoryAuthKeyValueStore()).signalStore, 'auth-state'],
 		['memory', new InMemorySignalStore(), 'signal']
 	]) {
-		await assert.rejects(store.saveSession(' \n\t', '{"x":1}'), hasCode(`${prefix}/invalid-record`), name)
+		await assert.rejects(store.saveSession(' \n\t', SESSION_TEXT), hasCode(`${prefix}/invalid-record`), name)
 		await assert.rejects(store.savePeerIdentity(' ', new Uint8Array(33).fill(5)), hasCode(`${prefix}/invalid-record`), name)
 		await assert.rejects(
 			store.saveSenderKeyState(' ', senderState()),
@@ -48,8 +68,8 @@ test('HB-625 add. 9: whitespace-only save keys are refused by both signal stores
 		assert.deepEqual(await store.sessionAddresses(), [], name)
 		assert.deepEqual(await store.peerIdentityIds(), [], name)
 		// Controls: real keys still save and load.
-		await store.saveSession('6281.1', '{"x":1}')
-		assert.equal(await store.loadSession('6281.1'), '{"x":1}', name)
+		await store.saveSession('6281.1', SESSION_TEXT)
+		assert.equal(await store.loadSession('6281.1'), SESSION_TEXT, name)
 		await store.saveSenderKeyState('6281@g.us', senderState())
 		assert.ok(await store.loadSenderKeyState('6281@g.us'), name)
 	}

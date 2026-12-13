@@ -5,6 +5,7 @@
 // hand-built stickerAudio content value.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -186,11 +187,14 @@ test('stamp rejects malformed WebP chunk layouts with structured errors', () => 
 
 // ---- Convenience sender ------------------------------------------------------------------
 
+// HB-957 addendum 2 fixture amendment: upload ports answer
+// the SHA-256 of the bytes they received.
+const sha256Of = (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest())
 const sha = new Uint8Array(32).fill(0x11)
 const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
 const uploadDescriptor = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	fileSha256: sha,
 	fileEncSha256: enc,
 	mediaKey: mkey,
@@ -203,7 +207,7 @@ const makePorts = () => {
 	const sent = []
 	const upload = async (bytes, mediaType) => {
 		uploads.push({ bytes, mediaType })
-		return uploadDescriptor
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
 	}
 	const sender = {
 		send: async (jid, content) => {
@@ -214,10 +218,61 @@ const makePorts = () => {
 	return { uploads, sent, upload, sender }
 }
 
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	// 300 code-0 packets of 960 samples: a 6-second stream,
+	// so the seconds claims below stay within the probed
+	// duration (HB-1041 addendum 2).
+	const pages = [page(0x02, 0, 0, head), page(0x00, 0, 1, tags)]
+	for (let i = 0; i < 300; i++) {
+		pages.push(page(i === 299 ? 0x04 : 0x00, 960 * (i + 1), 2 + i, new Uint8Array([8, i & 0xff, 2, 3])))
+	}
+	return new Uint8Array(pages.flatMap((entry) => [...entry]))
+})()
+
 test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encodes as the sticker-audio construction', async () => {
 	const { uploads, sent, upload, sender } = makePorts()
 	const sticker = vp8lWebP(32, 32)
-	const audio = new TextEncoder().encode('fake opus bytes for the sound sticker')
+	const audio = oggAudio
 	const result = await sendSoundSticker(sender, '628111@s.whatsapp.net', sticker, audio, upload, {
 		seconds: 3,
 		ptt: true,
@@ -240,20 +295,24 @@ test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encode
 	const expected = {
 		stickerAudio: {
 			sticker: {
-				url: 'https://cdn.example.test/m/abc',
+				url: 'https://mmg.whatsapp.net/m/abc',
 				mimetype: 'image/webp',
-				fileSha256: sha,
+				fileSha256: sha256Of(uploads[0].bytes),
 				fileEncSha256: enc,
 				mediaKey: mkey,
 				directPath: '/m/abc',
 				fileLength: uploads[0].bytes.length,
 				mediaKeyTimestamp: 1700000000,
-				isAnimated: true
+				// HB-1041: the canvas facts are probed from the
+				// sticker bytes — this static 32x32 VP8L stamps
+				// width/height and no animation claim.
+				width: 32,
+				height: 32
 			},
 			audio: {
-				url: 'https://cdn.example.test/m/abc',
+				url: 'https://mmg.whatsapp.net/m/abc',
 				mimetype: 'audio/ogg; codecs=opus',
-				fileSha256: sha,
+				fileSha256: sha256Of(audio),
 				fileEncSha256: enc,
 				mediaKey: mkey,
 				directPath: '/m/abc',
@@ -274,7 +333,7 @@ test('D-1768-A: a newsletter target passes the newsletter flag to both uploads; 
 	const calls = []
 	const recordingUpload = async (bytes, mediaType, options) => {
 		calls.push({ mediaType, options })
-		return uploadDescriptor
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
 	}
 	const sent = []
 	const sender = {
@@ -284,7 +343,7 @@ test('D-1768-A: a newsletter target passes the newsletter flag to both uploads; 
 		}
 	}
 	const sticker = vp8lWebP(16, 16)
-	const audio = new Uint8Array([1, 2, 3])
+	const audio = oggAudio
 	await sendSoundSticker(sender, '120363025123456@newsletter', sticker, audio, recordingUpload, { ptt: true })
 	assert.deepEqual(
 		calls.map((call) => [call.mediaType, call.options]),
@@ -310,16 +369,16 @@ test('D-1768-A: a newsletter target passes the newsletter flag to both uploads; 
 
 test('buildSoundSticker uploads audio as audio (not ptt) when the ptt option is unset', async () => {
 	const { uploads, upload } = makePorts()
-	const built = await buildSoundSticker(upload, vp8lWebP(8, 8), new Uint8Array([1, 2, 3]))
+	const built = await buildSoundSticker(upload, vp8lWebP(8, 8), oggAudio)
 	assert.equal(uploads[1].mediaType, 'audio')
 	assert.equal(built.audio.ptt, undefined)
-	assert.equal(built.content.stickerAudio.soundSha256, computeSoundSha256(new Uint8Array([1, 2, 3])))
+	assert.equal(built.content.stickerAudio.soundSha256, computeSoundSha256(oggAudio))
 })
 
 test('sound sticker validation rejects bad options and media before any upload', async () => {
 	const { uploads, upload, sender } = makePorts()
 	const sticker = vp8lWebP(8, 8)
-	const audio = new Uint8Array([1, 2, 3])
+	const audio = oggAudio
 	await assert.rejects(() => buildSoundSticker(upload, sticker, audio, { seconds: -1 }), isInvalidRequest)
 	await assert.rejects(() => buildSoundSticker(upload, sticker, audio, { seconds: Number.NaN }), isInvalidRequest)
 	await assert.rejects(() => buildSoundSticker(upload, sticker, audio, { maxSeconds: 0 }), isInvalidRequest)

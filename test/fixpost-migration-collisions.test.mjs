@@ -23,6 +23,7 @@ import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { assertSerializedSessionConsistent } from '../dist/esm/signal/signal-store.js'
 
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/migration/legacy-auth/', import.meta.url))
 const GROUP = '120363012345678901@g.us'
@@ -53,6 +54,69 @@ const entriesFor = (result, component) => result.report.filter((entry) => entry.
 // the whole migration. The converter keeps the entry (it must not
 // drop it silently); tests applying a fixture result swap in a
 // genuine signing pair so the migration under test is consistent.
+// The golden fixture's pre-key, signed-pre-key and noise pairs
+// are synthetic fills; migration pre-validation now proves pair
+// consistency before any write, so tests applying a fixture
+// result swap in genuine pairs (the fixture identity stays —
+// round-trips depend on it).
+const makeMigrationKeysConsistent = async (result) => {
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const noise = await donor.identityKeyPair()
+	result.creds.noiseKey = { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey }
+	if (result.preKeys.length > 0) {
+		const genuine = await donor.generatePreKeys(1, result.preKeys.length)
+		result.preKeys.forEach((entry, index) => {
+			entry.keyPair = genuine[index].keyPair
+		})
+	}
+	if (result.signedPreKey) {
+		const seeded = new InMemorySignalStore()
+		const identityPublic = new Uint8Array(33)
+		identityPublic[0] = 0x05
+		identityPublic.set(result.creds.identityKey.publicKey, 1)
+		await seeded.saveIdentity({ publicKey: identityPublic, privateKey: result.creds.identityKey.privateKey })
+		const signed = await new EngineSignalProvider(seeded).generateSignedPreKey(result.signedPreKey.keyId)
+		result.signedPreKey = { keyId: signed.keyId, keyPair: signed.keyPair, signature: signed.signature }
+	}
+	await makeSessionsConsistent(result)
+}
+
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const raw = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: raw.signedPreKey.keyId, publicKey: raw.signedPreKey.keyPair.publicKey, signature: raw.signedPreKey.signature },
+		oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+
+// Migration pre-validation proves serialized-session
+// consistency; the golden fixture's synthetic sessions fail
+// it, so inconsistent entries swap in a genuine session
+// (round-trip sessions that already prove consistent stay).
+const makeSessionsConsistent = async (result) => {
+	for (const entry of result.sessions) {
+		let consistent = true
+		try {
+			assertSerializedSessionConsistent(JSON.parse(entry.serialized), (reason) => {
+				throw new Error(reason)
+			})
+		} catch {
+			consistent = false
+		}
+		if (!consistent) {
+			entry.serialized = await genuineSessionText()
+		}
+	}
+}
+
 const makeSenderKeysConsistent = async (result) => {
 	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	for (const entry of result.senderKeys) {
@@ -79,6 +143,7 @@ test('HB-578: two session files decoding to one address keep one record and repo
 			'the collision must be visible as a rejection, not a second moved'
 		)
 
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
@@ -100,6 +165,7 @@ test('HB-578: pre-key-01 colliding with pre-key-1 keeps one record and reports t
 			['moved', 'rejected']
 		)
 
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
@@ -123,6 +189,7 @@ test('HB-578: two sender-key spellings decoding to one state key keep one state 
 		const groupEntries = result.report.filter((entry) => entry.component === `sender-key/${GROUP}`)
 		assert.deepEqual(groupEntries.map((entry) => entry.status).sort(), ['moved', 'rejected'])
 
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
@@ -140,6 +207,7 @@ test('HB-578: two LID mappings sharing one LID keep the first pair and report th
 		assert.deepEqual(result.lidMappings[0], { pnJid: '628111@s.whatsapp.net', lidJid: '99887766554433@lid' })
 		assert.equal(entriesFor(result, 'lid-mapping/628999')[0]?.status, 'rejected')
 
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const map = new IdentityMap()
 		const summary = await applyMigration(result, {
@@ -161,6 +229,7 @@ test('HB-578: applyMigration summary counts distinct destination keys even for a
 		const result = await convertLegacyAuthState(dir)
 		const first = result.sessions[0]
 		result.sessions.push({ address: first.address, serialized: '{"version":100}' })
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
@@ -247,6 +316,7 @@ test('HB-560 facet: a colon-device string identifier is normalised and the pin i
 		assert.deepEqual(result.peerIdentities.map((entry) => entry.identifier), ['628222.5'])
 
 		const store = new InMemorySignalStore()
+		await makeMigrationKeysConsistent(result)
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.ok(await store.loadPeerIdentity('628222.5'), 'the migrated pin must live under the provider key')
 		assert.equal(await store.loadPeerIdentity('628222:5@s.whatsapp.net'), undefined)
@@ -266,6 +336,7 @@ test('HB-560 facet: duplicate peer identity entries keep the first pin and repor
 		assert.equal(Buffer.from(result.peerIdentities[0].identityKey)[1], Buffer.from(fixtureKey.data)[1], 'the first pin wins')
 
 		const store = new InMemorySignalStore()
+		await makeMigrationKeysConsistent(result)
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.peerIdentities, 1)
 		assert.equal(Buffer.from(await store.loadPeerIdentity('628222.5'))[1], Buffer.from(fixtureKey.data)[1])

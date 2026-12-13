@@ -1,7 +1,12 @@
 // Bounded collections (Bagian A): every long-lived collection in the
 // kernel is capped and evicts deliberately — unbounded growth is a defect
 // class here, not an accident waiting to happen.
-import { ConfigError } from '../kernel/errors.js';
+import { ConfigError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { settleThenable } from '../kernel/thenable.js';
+/** HB-974 addendum 13: written ceiling on a BoundedMap cap. */
+const MAX_BOUNDED_ENTRIES = 1_000_000;
+/** HB-974 addenda 7 + 13: written ceiling on a BoundedMap TTL (one year of milliseconds). */
+const MAX_BOUNDED_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 /**
  * A Map with a hard size cap, LRU eviction, and optional TTL. Iteration
  * order is insertion order refreshed on access (standard Map semantics
@@ -21,12 +26,22 @@ export class BoundedMap {
     // flag has cleared, so each rescue eviction was notified
     // again and the ping-pong ran without bound. Suppression
     // therefore holds after a delivered batch until a later
-    // set fits within the cap, or a set whose key was not in
-    // the last delivered batch (not a rescue hop) arrives.
+    // set fits within the cap, or a set that is not a rescue
+    // hop arrives.
+    // HB-759 addendum 3: a rescue hop is identified by the
+    // VALUE written back, not by key membership alone. Key
+    // membership misclassified genuine reuse of a freed key —
+    // the pending-query table frees an evicted id precisely so
+    // the host may re-issue it — as a rescue, and the victim
+    // that reuse displaced was never notified: its query hung
+    // to its own timeout with its id still blocked as a
+    // duplicate. A rescue writes back the very value that was
+    // evicted; a fresh entry under the same key carries a
+    // different value and is a new event the hook must hear.
     evictionNoticeSuppressed = false;
-    lastNotifiedEvictedKeys = new Set();
+    lastNotifiedEvicted = new Map();
     constructor(options) {
-        if (!options || typeof options !== 'object') {
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
             throw new ConfigError('invalid-options', 'BoundedMap requires an options object', {
                 received: options === null ? 'null' : typeof options
             });
@@ -36,18 +51,40 @@ export class BoundedMap {
         // for the assignment let a getter that changed between reads
         // smuggle an unvalidated cap (NaN) past the constructor, so
         // eviction never ran and the collection grew without bound.
-        const maxEntries = options.maxEntries;
-        const ttlMs = options.ttlMs;
-        const now = options.now;
-        const onEvict = options.onEvict;
-        if (!Number.isInteger(maxEntries) || maxEntries < 1) {
-            throw new ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer, got ${String(maxEntries)}`, { maxEntries });
+        // HB-1004 addenda 125/131: the option reads are guarded —
+        // a throwing getter escaped raw instead of the structured
+        // config verdicts below.
+        let maxEntries;
+        let ttlMs;
+        let now;
+        let onEvict;
+        try {
+            maxEntries = options.maxEntries;
+            ttlMs = options.ttlMs;
+            now = options.now;
+            onEvict = options.onEvict;
+        }
+        catch {
+            throw new ConfigError('invalid-options', 'BoundedMap options could not be read');
+        }
+        // HB-974 addendum 13: the cap itself is capped — a
+        // MAX_SAFE_INTEGER maxEntries is an unbounded
+        // collection wearing a bound's clothes (invariant A),
+        // so the written ceiling is one million entries, far
+        // above every in-tree collection.
+        if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_BOUNDED_ENTRIES) {
+            throw new ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer up to ${MAX_BOUNDED_ENTRIES}, got ${safeStringify(maxEntries)}`, { maxEntries });
         }
         // A NaN TTL would make entries immortal (now >= NaN is always
         // false), a negative one instantly dead, and Infinity immortal;
         // all are config mistakes, not policies, so reject them here.
-        if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 0)) {
-            throw new ConfigError('invalid-ttl', `BoundedMap ttlMs must be a finite non-negative number, got ${String(ttlMs)}`, {
+        // HB-974 addenda 7 + 13: a fractional TTL and a TTL so
+        // large that now + ttlMs overflows to Infinity are the
+        // same immortal entry through arithmetic — the TTL is
+        // a safe integer within one year of milliseconds.
+        if (ttlMs !== undefined &&
+            (typeof ttlMs !== 'number' || !Number.isSafeInteger(ttlMs) || ttlMs < 0 || ttlMs > MAX_BOUNDED_TTL_MS)) {
+            throw new ConfigError('invalid-ttl', `BoundedMap ttlMs must be a non-negative integer up to ${MAX_BOUNDED_TTL_MS}, got ${safeStringify(ttlMs)}`, {
                 ttlMs
             });
         }
@@ -96,7 +133,12 @@ export class BoundedMap {
             const now = this.readNow();
             // Fail closed on a broken clock: an entry written against a
             // non-finite reading is already expired, never immortal.
-            entry.expiresAt = now === undefined ? 0 : now + this.ttlMs;
+            // HB-974 addendum 7: a finite reading near the float
+            // ceiling plus the TTL overflows to Infinity, which
+            // is the same immortal entry — a non-finite expiry
+            // is already expired too.
+            const expiresAt = now === undefined ? 0 : now + this.ttlMs;
+            entry.expiresAt = Number.isFinite(expiresAt) ? expiresAt : 0;
         }
         this.entries.delete(key);
         this.entries.set(key, entry);
@@ -117,11 +159,14 @@ export class BoundedMap {
         if (evicted.length === 0) {
             // A set that fits breaks any rescue chain.
             this.evictionNoticeSuppressed = false;
+            this.lastNotifiedEvicted.clear();
         }
-        else if (this.evictionNoticeSuppressed && !this.lastNotifiedEvictedKeys.has(key)) {
-            // Not a rescue hop: a rescue writes back exactly a
-            // just-notified key, so this eviction is a fresh
-            // event the hook must hear.
+        else if (this.evictionNoticeSuppressed && !this.isRescueHop(key, value)) {
+            // Not a rescue hop: a rescue writes back the very
+            // value just evicted (HB-759 addendum 3), so any
+            // other set — a fresh key, or a freed key reused
+            // with a fresh value — is a fresh event the hook
+            // must hear.
             this.evictionNoticeSuppressed = false;
         }
         this.notifyEvictions(evicted);
@@ -150,7 +195,10 @@ export class BoundedMap {
                     // Promise.resolve — a thenable without catch, or a
                     // catch returning a rejected promise, escaped the
                     // isolation as an unhandled rejection.
-                    void Promise.resolve(returned).then(() => undefined, () => undefined);
+                    // HB-676 addendum 72: settleThenable also
+                    // settles whatever the hook's then() returns,
+                    // which Promise.resolve assimilation discarded.
+                    settleThenable(returned);
                 }
                 catch {
                     // Eviction already happened; a failing hook must not
@@ -161,8 +209,22 @@ export class BoundedMap {
         finally {
             this.notifyingEvictions = false;
             this.evictionNoticeSuppressed = true;
-            this.lastNotifiedEvictedKeys = new Set(evicted.map((entry) => entry.key));
+            this.lastNotifiedEvicted = new Map(evicted.map((entry) => [entry.key, entry.value]));
         }
+    }
+    /**
+     * HB-759 addendum 3: whether a set landing while suppression
+     * holds is the hook rescuing an entry it was just told about.
+     * A rescue writes back the identical value that was evicted;
+     * a set carrying any other value under a freed key is genuine
+     * reuse by the map's owner, and the victim it displaces must
+     * be notified like any other eviction. Sets made during
+     * delivery itself never reach this check — the
+     * notifyingEvictions guard in notifyEvictions already owns
+     * those.
+     */
+    isRescueHop(key, value) {
+        return this.lastNotifiedEvicted.has(key) && Object.is(this.lastNotifiedEvicted.get(key), value);
     }
     has(key) {
         // Existence is a property of the entry, not of its value: a key
@@ -185,9 +247,15 @@ export class BoundedMap {
         if (!entry) {
             return false;
         }
+        // HB-1004 addendum 117: judge expiry BEFORE removing —
+        // isExpired reads the injected clock, and a clock failure
+        // (config/invalid-clock) used to surface only after the
+        // entry was already gone, so a failed delete still
+        // destroyed the value while get()/has() left it intact.
+        const expired = this.isExpired(entry);
         this.entries.delete(key);
         // An expired entry was already logically absent.
-        return !this.isExpired(entry);
+        return !expired;
     }
     clear() {
         this.entries.clear();
@@ -210,7 +278,7 @@ export class BoundedMap {
         }
         catch (error) {
             throw new ConfigError('invalid-clock', 'BoundedMap now threw when called', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
         return Number.isFinite(raw) ? raw : undefined;

@@ -477,7 +477,7 @@ test('HB-1004 add. 40: now/sleep/port/bus getters are snapshotted at constructio
 	flipProp(options, 'sleep', instantSleep, 'not-a-function')
 	const service = new MessagesService(port, bus, options)
 	assert.doesNotThrow(() => service.start(), 'start uses the snapshotted methods, not a raw TypeError')
-	assert.equal(port.handlerCount(), 3)
+	assert.equal(port.handlerCount(), 4, 'message/notification/receipt + the HB-1043 ack subscription')
 	const store = service.messageStore
 	store.upsert(B_JID, { id: 'M1', chatId: B_JID, from: B_JID, fromMe: false, content: { text: 'x' }, timestamp: 1 })
 	assert.equal(service.readMessages(B_JID, ['M1']), 1)
@@ -523,7 +523,7 @@ test('HB-778 add. 1: store/botMessageSecret/historySyncProcessor options are val
 
 // ---- HB-899 add. 3 ----------------------------------------------------------
 
-test('HB-899 add. 3: dispose survives non-function and throwing unsubscribes and can restart', () => {
+test('HB-899 add. 3: dispose survives throwing unsubscribes and can restart', () => {
 	const signal = new StubSignal()
 	const port = new FakePort(signal)
 	let call = 0
@@ -540,8 +540,12 @@ test('HB-899 add. 3: dispose survives non-function and throwing unsubscribes and
 		}
 		return unsubscribe
 	}
-	const { service } = makeService({ signal, port })
-	assert.doesNotThrow(() => service.dispose())
+	const { service } = makeService({ signal, port, start: false })
+	// HB-899 addendum 7: a non-function unsubscribe is refused
+	// at subscribe time, structured — dispose never sees it.
+	assert.throws(() => service.start(), (err) => err.code === 'messages/invalid-input')
+	assert.doesNotThrow(() => service.start(), 'the next start subscribes cleanly')
+	assert.doesNotThrow(() => service.dispose(), 'a throwing unsubscribe cannot abort dispose')
 	assert.doesNotThrow(() => service.start(), 'restart is not stuck at the start guard')
 	service.dispose()
 })
@@ -564,7 +568,7 @@ test('HB-889 add. 1: a throwing subscription rolls back and a retry subscribes e
 	assert.throws(() => service.start(), /subscribe boom/)
 	assert.equal(port.handlerCount(), 0, 'the installed message subscription was rolled back')
 	assert.doesNotThrow(() => service.start())
-	assert.equal(port.handlerCount(), 3, 'retry subscribed message/notification/receipt')
+	assert.equal(port.handlerCount(), 4, 'retry subscribed message/notification/receipt + ack (HB-1043)')
 	service.dispose()
 	assert.equal(port.handlerCount(), 0)
 })

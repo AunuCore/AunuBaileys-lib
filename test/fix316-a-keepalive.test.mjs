@@ -75,7 +75,8 @@ test('HB-1023: registered session sends passive active and iq pings on the keepa
 		await waitFor(() => rig.receivedNodes.some(isPassiveActive), 'passive active iq')
 		await waitFor(() => rig.receivedNodes.filter(isPing).length >= 2, 'two iq pings')
 		const ping = rig.receivedNodes.find(isPing)
-		assert.equal(ping.attrs.to, 's.whatsapp.net')
+		// HB-1035 addendum 5: the ping addresses the recorded JID-pair server form.
+		assert.equal(ping.attrs.to, '@s.whatsapp.net')
 		assert.equal(ping.attrs.type, 'get')
 	} finally {
 		await client.end().catch(() => {})

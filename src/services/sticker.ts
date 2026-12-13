@@ -18,11 +18,17 @@
 // is NOT part of this helper — it stays with the host's converter
 // ports, as on the photo-reactions surface.
 
+import { createHash } from 'node:crypto'
+
 import { classifyAddress } from '../identity/identity.js'
-import { KernelError } from '../kernel/errors.js'
+import { parseJid } from '../kernel/codec/jid.js'
+import { KernelError, safeErrorMessage } from '../kernel/errors.js'
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { adoptThenable } from '../kernel/thenable.js'
+import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
-import { isValidMediaDirectPath, type MediaType } from './media.js'
-import { buildMessageProto, type ContentInput, type StickerInput } from './message-proto.js'
+import { isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, type MediaType } from './media.js'
+import { buildMessageProto, isDigitUserAddress, type ContentInput, type StickerInput } from './message-proto.js'
 import {
 	isWebPBuffer,
 	webpCanvasSize,
@@ -38,15 +44,22 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 const invalid = (message: string, context?: Record<string, unknown>): never =>
 	fail('invalid-request', message, context)
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	// HB-1004 addendum 175: Array.isArray on a revoked
+	// proxy throws — an unreadable value is not a record.
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 /** Cap on the raw sticker bytes the helper accepts, matching the recorded sound-sticker sticker cap. */
 export const STICKER_MAX_BYTES = 5 * 1024 * 1024
 
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
 // /\s/ guard alone let them ride verbatim into locators and JIDs.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 // HB-982 addendum 11: mentions take the encoder's 256 bound,
 // checked before any copy of the caller's array is made.
 const MAX_MENTIONS = 256
@@ -68,12 +81,16 @@ export interface StickerWebpInfo {
  * readable canvas.
  */
 export const inspectStickerWebp = (input: unknown): StickerWebpInfo => {
-	if (!(input instanceof Uint8Array) || input.length === 0) {
+	// HB-1004 addendum 152: judge the intrinsic length — a
+	// shadowed length claim could refuse real bytes as empty
+	// or wave an over-cap buffer past the gate, and a
+	// Proxy-wrapped view reports -1 here instead of throwing.
+	if (!(input instanceof Uint8Array) || intrinsicByteLength(input) <= 0) {
 		return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array')
 	}
 
-	if (input.length > STICKER_MAX_BYTES) {
-		return invalid(`a sticker is capped at ${STICKER_MAX_BYTES} bytes`, { length: input.length })
+	if (intrinsicByteLength(input) > STICKER_MAX_BYTES) {
+		return invalid(`a sticker is capped at ${STICKER_MAX_BYTES} bytes`, { length: intrinsicByteLength(input) })
 	}
 
 	if (!isWebPBuffer(input)) {
@@ -115,6 +132,14 @@ export interface StickerUploadedMedia {
 export interface StickerUploadOptions {
 	/** Upload through the recorded newsletter media paths (channel targets). */
 	newsletter?: boolean
+	/**
+	 * Extra upload hosts the descriptor url may name, beyond
+	 * the media host allowlist (HB-878 addendum 10): a host
+	 * whose upload lands on its own hosts names them here
+	 * explicitly; when present, the descriptor url's host
+	 * must be allowlisted or listed.
+	 */
+	allowedUploadHosts?: string[]
 }
 
 /**
@@ -161,7 +186,17 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 	// HB-1004 addendum 68: pin pack exactly once — validating one
 	// read and assigning a later one let a getter answer a record
 	// at the gate and anything else at the assignment.
-	const pack = record['pack']
+	// HB-1004 addendum 130: the option reads are guarded — a
+	// throwing getter escaped raw instead of the structured
+	// sticker verdict.
+	const read = (key: string): unknown => {
+		try {
+			return record[key]
+		} catch {
+			return invalid(`sticker.${key} could not be read`)
+		}
+	}
+	const pack = read('pack')
 	if (pack !== undefined) {
 		if (!isRecord(pack)) {
 			return invalid('sticker.pack must be a sticker EXIF metadata object')
@@ -170,7 +205,7 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 		resolved.pack = pack as StickerExifData
 	}
 
-	const isAvatar = record['isAvatar']
+	const isAvatar = read('isAvatar')
 	if (isAvatar !== undefined) {
 		if (typeof isAvatar !== 'boolean') {
 			return invalid('sticker.isAvatar must be a boolean')
@@ -179,7 +214,7 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 		resolved.isAvatar = isAvatar as boolean
 	}
 
-	const isLottie = record['isLottie']
+	const isLottie = read('isLottie')
 	if (isLottie !== undefined) {
 		if (typeof isLottie !== 'boolean') {
 			return invalid('sticker.isLottie must be a boolean')
@@ -188,13 +223,19 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 		resolved.isLottie = isLottie as boolean
 	}
 
-	const mentions = record['mentions']
+	const mentions = read('mentions')
 	if (mentions !== undefined) {
-		// HB-982 addendum 11: the 256 cap is checked on the
-		// pinned length before any element is read — spreading
-		// first materialised a caller-sized array whole.
-		const mentionCount = Array.isArray(mentions) ? mentions.length : -1
-		if (mentionCount < 0 || mentionCount > MAX_MENTIONS) {
+		if (!Array.isArray(mentions)) {
+			return invalid('sticker.mentions must be an array of JID strings')
+		}
+
+		let mentionLength: number
+		try {
+			mentionLength = mentions.length
+		} catch {
+			return invalid('sticker.mentions could not be read')
+		}
+		if (mentionLength > MAX_MENTIONS * 64) {
 			return invalid('sticker.mentions must be an array of JID strings')
 		}
 
@@ -202,22 +243,153 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 		// validating — validating the caller's array and then
 		// spreading it let a getter element answer a JID at
 		// validation and a non-string at the spread.
-		const snapshot: unknown[] = []
-		for (let index = 0; index < mentionCount; index += 1) {
-			snapshot.push((mentions as unknown[])[index])
+		// HB-982 addendum 63: validation and dedupe run during
+		// the walk and the cap counts unique mentions — capping
+		// the raw length first refused 257 copies of one mention
+		// although the sticker names one. A separate examined
+		// budget keeps a lying iterator bounded (HB-982
+		// addendum 11: the walk never materialises the whole
+		// caller array).
+		const snapshot: string[] = []
+		const seenMentions = new Set<string>()
+		let examinedMentions = 0
+		try {
+			for (const jid of mentions as unknown[]) {
+				examinedMentions++
+				if (examinedMentions > MAX_MENTIONS * 64) {
+					return invalid('sticker.mentions must be an array of JID strings')
+				}
+
+				// HB-1018 addendum 47: a mention is an identifier —
+				// whitespace/control/invisible characters name nobody.
+				if (typeof jid !== 'string' || jid.length === 0 || CONTROL_OR_SPACE.test(jid)) {
+					return invalid('sticker.mentions must be an array of JID strings')
+				}
+
+				// HB-974 addendum 27: a mention names a user, so
+				// it takes the encoder's digit-user binding here
+				// — a clean ghost string ('abc') used to pass
+				// this guard, land the upload, and only then
+				// fail in the encoder with a content/* code.
+				if (!isDigitUserAddress(jid)) {
+					return invalid('sticker.mentions entries must be user JIDs')
+				}
+
+				if (seenMentions.has(jid)) {
+					continue
+				}
+
+				if (snapshot.length >= MAX_MENTIONS) {
+					return invalid('sticker.mentions must be an array of JID strings')
+				}
+
+				seenMentions.add(jid)
+				snapshot.push(jid)
+			}
+		} catch {
+			return invalid('sticker.mentions could not be read')
 		}
 
-		if (snapshot.some((jid) => typeof jid !== 'string')) {
-			return invalid('sticker.mentions must be an array of JID strings')
-		}
-
-		resolved.mentions = snapshot as string[]
+		resolved.mentions = snapshot
 	}
 
 	return resolved
 }
 
-const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
+// HB-878 addendum 10: the explicit extra-host path — entries
+// are plain hostnames, snapshotted and lowercased once, so a
+// descriptor url is judged against exactly the hosts the
+// caller named (plus the media allowlist).
+const sanitizeAllowedUploadHosts = (value: unknown): string[] | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	// HB-1004 addendum 166: the shape probe is guarded —
+	// Array.isArray itself throws on a revoked proxy. The
+	// probed value is pinned into hostList so the length pin
+	// and the walk below judge one snapshot.
+	let hostList: unknown[]
+	try {
+		if (!Array.isArray(value)) {
+			return invalid('sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present')
+		}
+
+		hostList = value as unknown[]
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return invalid('sticker uploadOptions.allowedUploadHosts could not be read')
+	}
+
+	// HB-982 addendum 74: validation and dedupe run during the
+	// walk and the cap counts unique hostnames — capping the
+	// pre-read length first refused 65 copies of one host
+	// although the list names one, and a lying iterator whose
+	// length claimed 1 walked 200 hosts past the cap. A
+	// separate examined budget keeps the walk bounded (the
+	// mentions discipline, addendum 63).
+	let pinnedLength: number
+	try {
+		pinnedLength = hostList.length
+	} catch {
+		return invalid('sticker uploadOptions.allowedUploadHosts could not be read')
+	}
+
+	if (pinnedLength > 64 * 64) {
+		return invalid('sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present')
+	}
+
+	const hosts: string[] = []
+	const seenHosts = new Set<string>()
+	let examinedHosts = 0
+	try {
+		for (const entry of hostList) {
+			examinedHosts++
+			if (examinedHosts > 64 * 64) {
+				return invalid('sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present')
+			}
+
+			if (typeof entry !== 'string' || entry.length === 0 || entry.length > 253 || CONTROL_OR_SPACE.test(entry)) {
+				return invalid('sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings')
+			}
+
+			let parsed: URL
+			try {
+				parsed = new URL(`https://${entry}`)
+			} catch {
+				return invalid('sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings')
+			}
+
+			if (parsed.hostname !== entry.toLowerCase() || parsed.port.length > 0 || parsed.pathname !== '/') {
+				return invalid('sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings')
+			}
+
+			if (seenHosts.has(parsed.hostname)) {
+				continue
+			}
+
+			if (hosts.length >= 64) {
+				return invalid('sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present')
+			}
+
+			seenHosts.add(parsed.hostname)
+			hosts.push(parsed.hostname)
+		}
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return invalid('sticker uploadOptions.allowedUploadHosts could not be read')
+	}
+
+	return hosts
+}
+
+const validateUploadedMedia = (raw: unknown, allowedUploadHosts: readonly string[] | undefined, uploadedBytes: Uint8Array): StickerUploadedMedia => {
 	if (!isRecord(raw)) {
 		return invalid('the sticker upload port must answer a media descriptor object')
 	}
@@ -228,41 +400,99 @@ const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
 	// getter descriptor pass here and fail in the proto
 	// encoder with a content/* code instead of this verdict.
 	const record = raw as Record<string, unknown>
-	const url = record['url']
-	const fileSha256 = record['fileSha256']
-	const fileEncSha256 = record['fileEncSha256']
-	const mediaKey = record['mediaKey']
-	const directPath = record['directPath']
-	const mediaKeyTimestamp = record['mediaKeyTimestamp']
+	// HB-1004 addendum 130: the descriptor reads are guarded — a
+	// throwing url getter escaped raw instead of this verdict.
+	const read = (key: string): unknown => {
+		try {
+			return record[key]
+		} catch {
+			return invalid('the sticker upload port answered a descriptor that could not be read')
+		}
+	}
+	const url = read('url')
+	const fileSha256 = read('fileSha256')
+	const fileEncSha256 = read('fileEncSha256')
+	const mediaKey = read('mediaKey')
+	const directPath = read('directPath')
+	const mediaKeyTimestamp = read('mediaKeyTimestamp')
 	// HB-1018 addendum 15: whitespace anywhere in the locator
 	// is refused, not carried verbatim into the content.
 	// Addendum 25: the same for C0/DEL controls.
-	if (typeof url !== 'string' || url.length === 0 || CONTROL_OR_SPACE.test(url)) {
+	// HB-974 addendum 27: the locator cap binds here too —
+	// an overlong descriptor url used to pass this guard and
+	// fail only in the encoder, after the upload, with a
+	// content/* code instead of this verdict.
+	if (typeof url !== 'string' || url.length === 0 || url.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(url)) {
 		return invalid('the sticker upload port must answer a descriptor with a non-empty url')
 	}
 
-	if (!(fileSha256 instanceof Uint8Array)) {
-		return invalid('the sticker upload port must answer a descriptor with fileSha256 bytes')
+	// HB-974 addendum 5: the byte fields take the encoder's
+	// exact 32-byte shape here — a 1-byte fileSha256 or a
+	// 16-byte mediaKey used to pass this guard after the
+	// upload had already landed, then fail in the encoder
+	// with a content/* code instead of this verdict.
+	// HB-1004 addendum 152: the gate reads the intrinsic
+	// length — a Proxy-wrapped 1-byte hash claiming 32 passed
+	// the ordinary length read, then threw raw from the copy
+	// below (or padded into a false success). An unmeasurable
+	// view reports -1 and is refused here, before any copy.
+	if (!(fileSha256 instanceof Uint8Array) || intrinsicByteLength(fileSha256) !== 32) {
+		return invalid('the sticker upload port must answer a descriptor with 32-byte fileSha256 bytes')
 	}
 
 	const descriptor: StickerUploadedMedia = {
 		url,
-		fileSha256: new Uint8Array(fileSha256)
+		fileSha256: copyIntrinsicBytes(fileSha256)
+	}
+	// HB-957 addendum 2: the descriptor hash is verified
+	// against the bytes actually handed to the port — the
+	// shape check alone let a port answer another blob's
+	// hash, and the proto went out carrying it. (Only
+	// fileSha256 is derivable from the plaintext bytes;
+	// fileEncSha256 is left to its own path.)
+	const actualSha256 = createHash('sha256').update(uploadedBytes).digest()
+	let sha256Matches = actualSha256.length === descriptor.fileSha256.length
+	if (sha256Matches) {
+		for (let i = 0; i < actualSha256.length; i++) {
+			if (actualSha256[i] !== descriptor.fileSha256[i]) {
+				sha256Matches = false
+				break
+			}
+		}
+	}
+
+	if (!sha256Matches) {
+		return invalid('the sticker upload port answered a descriptor whose fileSha256 does not match the uploaded bytes')
 	}
 	if (fileEncSha256 !== undefined) {
-		if (!(fileEncSha256 instanceof Uint8Array)) {
-			return invalid('the sticker upload port answered a descriptor with a non-byte fileEncSha256')
+		if (!(fileEncSha256 instanceof Uint8Array) || intrinsicByteLength(fileEncSha256) !== 32) {
+			return invalid('the sticker upload port answered a descriptor with a fileEncSha256 that is not 32 bytes')
 		}
 
-		descriptor.fileEncSha256 = new Uint8Array(fileEncSha256)
+		descriptor.fileEncSha256 = copyIntrinsicBytes(fileEncSha256)
 	}
 
 	if (mediaKey !== undefined) {
-		if (!(mediaKey instanceof Uint8Array)) {
-			return invalid('the sticker upload port answered a descriptor with a non-byte mediaKey')
+		if (!(mediaKey instanceof Uint8Array) || intrinsicByteLength(mediaKey) !== 32) {
+			return invalid('the sticker upload port answered a descriptor with a mediaKey that is not 32 bytes')
 		}
 
-		descriptor.mediaKey = new Uint8Array(mediaKey)
+		descriptor.mediaKey = copyIntrinsicBytes(mediaKey)
+	}
+
+	// HB-1018 addendum 86: the encoder refuses media with
+	// neither a media key nor the plaintext hash pair
+	// (fileEncSha256 equalling fileSha256). That verdict
+	// belongs here, with the other encoder-shape checks
+	// (HB-974 addendum 5) — a descriptor carrying neither
+	// used to pass this guard after the upload had landed
+	// and fail in the encoder with a content/* code
+	// instead of this verdict.
+	const plaintextPair =
+		descriptor.fileEncSha256 !== undefined &&
+		descriptor.fileEncSha256.every((byte, index) => byte === descriptor.fileSha256[index])
+	if (descriptor.mediaKey === undefined && !plaintextPair) {
+		return invalid('the sticker upload port answered a descriptor with neither a mediaKey nor the plaintext hash pair')
 	}
 
 	if (directPath !== undefined) {
@@ -275,9 +505,46 @@ const validateUploadedMedia = (raw: unknown): StickerUploadedMedia => {
 		descriptor.directPath = directPath
 	}
 
+	// HB-878 addendum 10: the url is bound like every other
+	// locator this tree embeds into protos — https only, no
+	// embedded userinfo or explicit port, and its pathname
+	// must be the directPath it rides beside (the two name
+	// ONE blob; a foreign-path url steered recipients to a
+	// different blob than the directPath fetches).
+	// HB-974 addendum 28: the host binding matches the
+	// encoder in every case — a directPath beside the url
+	// used to free a custom host here while the encoder
+	// still refused it, so the build failed with a
+	// content/* code only after the upload had landed. A
+	// custom host passes only when the caller named it in
+	// allowedUploadHosts, exactly what the encoder is
+	// handed as caller-allowed.
+	let parsedUrl: URL
+	try {
+		parsedUrl = new URL(url)
+	} catch {
+		return invalid('the sticker upload port answered a descriptor with a malformed url')
+	}
+
+	if (parsedUrl.protocol !== 'https:' || parsedUrl.port.length > 0 || parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+		return invalid('the sticker upload port answered a descriptor with a url that is not a plain https media url')
+	}
+
+	if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
+		return invalid('the sticker upload port answered a descriptor whose url path disagrees with its directPath')
+	}
+
+	if (!isAllowedMediaHost(parsedUrl.hostname) && !(allowedUploadHosts ?? []).includes(parsedUrl.hostname)) {
+		return invalid('the sticker upload port answered a descriptor with a url outside the media host allowlist')
+	}
+
 	if (mediaKeyTimestamp !== undefined) {
-		if (typeof mediaKeyTimestamp !== 'number' || !Number.isFinite(mediaKeyTimestamp)) {
-			return invalid('the sticker upload port answered a descriptor with a non-finite mediaKeyTimestamp')
+		// HB-974 addendum 5: the timestamp takes the encoder's
+		// count shape (a non-negative safe integer) — a
+		// negative or fractional value used to pass here and
+		// fail only in the encoder, after the upload.
+		if (typeof mediaKeyTimestamp !== 'number' || !Number.isSafeInteger(mediaKeyTimestamp) || mediaKeyTimestamp < 0) {
+			return invalid('the sticker upload port answered a descriptor with an invalid mediaKeyTimestamp')
 		}
 
 		descriptor.mediaKeyTimestamp = mediaKeyTimestamp
@@ -305,6 +572,39 @@ export const buildSticker = async (
 	}
 
 	const options = resolveBuildStickerOptions(optionsInput)
+	// HB-975 addendum 31: uploadOptions crossed to the port
+	// verbatim — validate it and hand over a snapshot, so an
+	// array or a non-boolean newsletter flag cannot steer the
+	// upload while the caller believes it configured one.
+	if (uploadOptions !== undefined && !isRecord(uploadOptions)) {
+		return invalid('sticker uploadOptions must be an object when present')
+	}
+
+	// HB-1004 addendum 166: the uploadOptions reads are
+	// guarded like the build options above — a throwing
+	// newsletter/allowedUploadHosts getter escaped raw
+	// instead of the structured sticker verdict.
+	let uploadNewsletter: unknown
+	let allowedUploadHostsInput: unknown
+	try {
+		uploadNewsletter = uploadOptions?.newsletter
+		allowedUploadHostsInput = uploadOptions?.allowedUploadHosts
+	} catch {
+		return invalid('sticker uploadOptions could not be read')
+	}
+
+	if (uploadNewsletter !== undefined && typeof uploadNewsletter !== 'boolean') {
+		return invalid('sticker uploadOptions.newsletter must be a boolean when present')
+	}
+
+	const allowedUploadHosts = sanitizeAllowedUploadHosts(allowedUploadHostsInput)
+	const uploadOptionsSnapshot: StickerUploadOptions | undefined =
+		uploadOptions === undefined
+			? undefined
+			: {
+					...(uploadNewsletter !== undefined ? { newsletter: uploadNewsletter } : {}),
+					...(allowedUploadHosts !== undefined ? { allowedUploadHosts: [...allowedUploadHosts] } : {})
+				}
 	const info = inspectStickerWebp(bytesInput)
 	// HB-1004 addendum 8: copy the caller's bytes before the
 	// upload await — uploading the live buffer let a mutation
@@ -324,14 +624,14 @@ export const buildSticker = async (
 	try {
 		// HB-1004 addendum 50: the upload port gets its own copy —
 		// mutating it must not change the bytes handed back.
-		uploadedRaw = await upload(new Uint8Array(bytes), 'sticker', uploadOptions)
+		uploadedRaw = await adoptThenable(upload(new Uint8Array(bytes), 'sticker', uploadOptionsSnapshot))
 	} catch (error) {
 		return fail('sticker-upload-failed', 'the sticker upload port failed', {
-			reason: error instanceof Error ? error.message : String(error)
+			reason: safeErrorMessage(error)
 		})
 	}
 
-	const uploaded = validateUploadedMedia(uploadedRaw)
+	const uploaded = validateUploadedMedia(uploadedRaw, allowedUploadHosts, bytes)
 	const sticker: StickerInput = {
 		url: uploaded.url,
 		mimetype: 'image/webp',
@@ -357,8 +657,42 @@ export const buildSticker = async (
 			...(sticker.mentions !== undefined ? { mentions: [...sticker.mentions] } : {})
 		}
 	}
-	const protoBytes = buildMessageProto(content)
+	const protoBytes = buildMessageProto(content, allowedUploadHosts === undefined ? {} : { allowedMediaHosts: allowedUploadHosts })
 	return { content, protoBytes, sticker, info, bytes }
+}
+
+/**
+ * HB-858 addendum 3: a send target is an address in a recorded
+ * chat domain with a digit user part (the sender's own binding):
+ * a user or channel id is digits, a group id is digits with an
+ * optional creator-timestamp pair, and the one named broadcast
+ * is `status`. The recorded interop form binds through its own
+ * parse. A ghost domain or a non-digit user names no chat the
+ * sticker could be delivered to.
+ */
+const isDigitChatAddress = (value: string): boolean => {
+	const interop = parseInteropJid(value)
+	if (interop !== undefined) {
+		return /^\d+$/.test(interop.user)
+	}
+
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		return false
+	}
+
+	switch (classifyAddress(value)) {
+		case 'user-pn':
+		case 'user-lid':
+		case 'newsletter':
+			return /^\d+$/.test(parsed.user)
+		case 'group':
+			return /^\d+(-\d+)?$/.test(parsed.user)
+		case 'broadcast':
+			return parsed.user === 'status' || /^\d+$/.test(parsed.user)
+		default:
+			return false
+	}
 }
 
 /**
@@ -377,7 +711,14 @@ export const sendSticker = async (
 	// validating it and re-reading it for the call let a getter
 	// flip to an unvalidated function (or throw raw) after the
 	// upload had already landed.
-	const send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined
+	// HB-1004 addendum 130: a throwing send getter is the
+	// no-sender verdict, never a raw escape.
+	let send: unknown
+	try {
+		send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined
+	} catch {
+		send = undefined
+	}
 	if (typeof send !== 'function') {
 		return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method')
 	}
@@ -386,12 +727,36 @@ export const sendSticker = async (
 		return invalid('sendSticker requires the target chat JID as a non-empty string')
 	}
 
+	// HB-858 addendum 3: bind the target to a recorded chat
+	// domain before anything is built or uploaded — a ghost
+	// JID ('abc') used to land the upload and only then earn
+	// the sender's address verdict, orphaning the blob. The
+	// length cap matches the send path's own identifier bound.
+	if (jidInput.length > 256 || !isDigitChatAddress(jidInput)) {
+		return invalid('sendSticker requires the target chat JID to name a recorded chat address')
+	}
+
 	// Channel parity (D-1768-A): a newsletter target uploads through
 	// the newsletter paths; a chat target passes no flag, exactly as
 	// on the sound-sticker surface.
 	const uploadOptions: StickerUploadOptions | undefined =
 		classifyAddress(jidInput as string) === 'newsletter' ? { newsletter: true } : undefined
 	const built = await buildSticker(upload, bytesInput, optionsInput, uploadOptions)
-	await send.call(sender, jidInput as string, built.content)
+	// HB-676 addendum 86: a sender-port failure is wrapped
+	// like the upload port's — a raw throw (synchronous or
+	// rejected) used to escape this surface with no code. A
+	// structured port failure keeps its own code.
+	try {
+		await adoptThenable(send.call(sender, jidInput as string, built.content))
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return fail('sticker-send-failed', 'the sticker sender port failed', {
+			reason: safeErrorMessage(error)
+		})
+	}
+
 	return built
 }

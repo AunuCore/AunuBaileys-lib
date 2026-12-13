@@ -90,6 +90,8 @@ export interface SplitPaymentInput {
     note?: string;
     expiresAt?: number;
 }
+/** HB-982 addendum 47: split-payment participant cap, mirroring the equal-split cap — 5.000 participants built a 354 KB payload whole. */
+export declare const MAX_SPLIT_PARTICIPANTS = 256;
 /** Build a split-payment request: one total, split into per-participant shares that must add up to it. */
 export declare const buildSplitPayment: (input: SplitPaymentInput) => PaymentBuildResult<SplitPaymentPayload>;
 /** Local cap on equal-split participants (invariant A: every collection is bounded). */

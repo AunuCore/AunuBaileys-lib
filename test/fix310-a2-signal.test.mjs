@@ -114,12 +114,18 @@ const corruptBSession = async (bStore, mutate) => {
 	const open = Object.values(parsed._sessions).find((entry) => entry.indexInfo.closed === -1)
 	assert.ok(open, 'an open session entry exists')
 	mutate(parsed, open)
-	await bStore.saveSession(`${A_PEER}.1`, JSON.stringify(parsed))
+	// HB-625 addendum 19: the save guard refuses these records
+	// at save, so the corruption is injected at load — the
+	// shape a torn or hostile backend leaves behind.
+	const corrupted = JSON.stringify(parsed)
+	const wrapped = Object.create(bStore)
+	wrapped.loadSession = async (address) => (address === `${A_PEER}.1` ? corrupted : bStore.loadSession(address))
+	return new EngineSignalProvider(wrapped)
 }
 
 const expectCorruptSession = async (mutate) => {
-	const { b, bStore, msgBody } = await genuineBodies()
-	await corruptBSession(bStore, mutate)
+	const { bStore, msgBody } = await genuineBodies()
+	const b = await corruptBSession(bStore, mutate)
 	assert.equal(await codeOf(() => b.encryptForPeer(A_PEER, enc.encode('out'))), 'signal/corrupt-session')
 	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', msgBody)), 'signal/corrupt-session')
 }

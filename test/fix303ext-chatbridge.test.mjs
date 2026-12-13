@@ -171,7 +171,7 @@ test('F1: no group refresh is attempted for a 1:1 chat or without a refresh call
 test('F1: plain text content and a forward wrapper reconcile as documented', () => {
 	const identity = linkedIdentity()
 	const plain = { text: 'Halo @628333' }
-	assert.equal(reconcileMentions(plain, identity), plain, 'plain text carries no mention list')
+	assert.deepEqual(reconcileMentions(plain, identity), plain, 'plain text carries no mention list')
 	const forwarded = {
 		forward: { content: { extendedText: { text: 'Hi @111222333', mentions: [LID] } }, score: 2 }
 	}

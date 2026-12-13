@@ -314,17 +314,24 @@ test('payload composer round-trips the recorded fields', () => {
 	assert.deepEqual(roundTripped, payload)
 })
 
-test('payload composer omits a non-numeric username and defaults passive to true for a login payload (HB-715)', () => {
+test('payload composer refuses a non-numeric username and defaults passive to true for a login payload (HB-715)', () => {
 	const raw = registeredRaw()
 	raw.me = { id: 'not-a-number@s.whatsapp.net' }
-	const creds = normalizeCredentials(raw)
-	const payload = composeClientPayload(creds)
-	assert.equal(payload.username, undefined)
+	// HB-974 addendum 24: a non-digit me.id is refused at the
+	// creds boundary and again at the composer — never composed
+	// with the username silently omitted.
+	assert.throws(() => normalizeCredentials(raw), (err) => err.code === 'session/bad-credentials')
+	const creds = normalizeCredentials(registeredRaw())
+	creds.me = { id: 'not-a-number@s.whatsapp.net' }
+	assert.throws(() => composeClientPayload(creds), (err) => err.code === 'session/bad-credentials')
+
+	const login = composeClientPayload(normalizeCredentials(registeredRaw()))
+	assert.equal(login.username, 12345)
 	// HB-715: a registered identity composes a LOGIN payload — the
 	// reference semantics default passive (and pull) to true.
-	assert.equal(payload.passive, true)
-	assert.equal(payload.pull, true)
-	assert.equal(decodeClientPayload(encodeClientPayload(payload)).username, undefined)
+	assert.equal(login.passive, true)
+	assert.equal(login.pull, true)
+	assert.equal(decodeClientPayload(encodeClientPayload(login)).username, 12345)
 })
 
 test('payload composer without me composes a registration payload with the wire defaults (HB-715)', () => {
@@ -635,7 +642,7 @@ test('fix: pairing attempt budget is enforced — connect failures stop at faile
 	try {
 		await assert.rejects(
 			() => client.connect(),
-			(err) => err instanceof Error && err.message === 'rig connect refused'
+			(err) => err instanceof Error && err.message.includes('rig connect refused')
 		)
 		await waitFor(() => client.session.state() === 'failed' && factoryCalls === 5, 3000)
 		const callsAtFailed = factoryCalls

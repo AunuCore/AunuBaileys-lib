@@ -5,6 +5,7 @@
 // vectors are the ones recorded in spec/content-catalog.md.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -93,13 +94,23 @@ const vp8xData = (width, height, flags) => {
 const vp8xWebP = (width, height, flags = 0) =>
 	riffWrap([chunkBytes('VP8X', vp8xData(width, height, flags)), chunkBytes('VP8L', vp8lData(width, height))])
 
-/** An animated extended WebP: VP8X animation flag + ANIM chunk. */
-const animWebP = (width, height) =>
-	riffWrap([
-		chunkBytes('VP8X', vp8xData(width, height, 0x02)),
-		chunkBytes('ANIM', new Uint8Array(6)),
-		chunkBytes('VP8L', vp8lData(width, height))
-	])
+/** An animated extended WebP: VP8X animation flag + ANIM + one full-canvas ANMF frame. */
+// HB-1037 addendum 3 (G50): the animated fixture carries a
+// real ANMF frame — a bare flag/ANIM over a top-level image
+// is an incoherent container with no canvas verdict.
+const animWebP = (width, height) => {
+	const frameHeader = new Uint8Array(16)
+	const put24 = (at, value) => {
+		frameHeader[at] = value & 0xff
+		frameHeader[at + 1] = (value >> 8) & 0xff
+		frameHeader[at + 2] = (value >> 16) & 0xff
+	}
+	put24(6, width - 1)
+	put24(9, height - 1)
+	frameHeader[12] = 100
+	const frame = chunkBytes('ANMF', new Uint8Array([...frameHeader, ...chunkBytes('VP8L', vp8lData(width, height))]))
+	return riffWrap([chunkBytes('VP8X', vp8xData(width, height, 0x02)), chunkBytes('ANIM', new Uint8Array(6)), frame])
+}
 
 // ---- Independent EXIF reader -------------------------------------------------------
 
@@ -247,7 +258,7 @@ test('helper: inspectStickerWebp probes canvas and animation from the bytes them
 	assert.deepEqual(inspectStickerWebp(vp8lWebP(64, 32)), { width: 64, height: 32, isAnimated: false })
 	assert.deepEqual(inspectStickerWebp(vp8WebP(200, 100)), { width: 200, height: 100, isAnimated: false })
 	assert.deepEqual(inspectStickerWebp(vp8xWebP(100, 50)), { width: 100, height: 50, isAnimated: false })
-	assert.deepEqual(inspectStickerWebp(vp8xWebP(100, 50, 0x02)), { width: 100, height: 50, isAnimated: true })
+	assert.deepEqual(inspectStickerWebp(animWebP(100, 50)), { width: 100, height: 50, isAnimated: true })
 	assert.deepEqual(inspectStickerWebp(animWebP(24, 24)), { width: 24, height: 24, isAnimated: true })
 })
 
@@ -260,11 +271,14 @@ test('helper: inspectStickerWebp rejects non-WebP and canvas-less input with str
 	assert.throws(() => inspectStickerWebp(junk), isInvalidRequest)
 })
 
+// HB-957 addendum 2 fixture amendment: upload ports answer
+// the SHA-256 of the bytes they received.
+const sha256Of = (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest())
 const sha = new Uint8Array(32).fill(0x11)
 const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
 const uploadDescriptor = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	fileSha256: sha,
 	fileEncSha256: enc,
 	mediaKey: mkey,
@@ -277,7 +291,7 @@ const makePorts = () => {
 	const sent = []
 	const upload = async (bytes, mediaType, options) => {
 		uploads.push({ bytes, mediaType, options })
-		return uploadDescriptor
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
 	}
 	const sender = {
 		send: async (jid, content) => {
@@ -296,9 +310,9 @@ test('helper: buildSticker uploads the raw WebP and stamps the probed metadata o
 	assert.equal(uploads[0].mediaType, 'sticker')
 	assert.deepEqual(uploads[0].bytes, bytes, 'without pack metadata the uploaded bytes are the caller bytes')
 	const expectedSticker = {
-		url: 'https://cdn.example.test/m/abc',
+		url: 'https://mmg.whatsapp.net/m/abc',
 		mimetype: 'image/webp',
-		fileSha256: sha,
+		fileSha256: sha256Of(bytes),
 		fileEncSha256: enc,
 		mediaKey: mkey,
 		directPath: '/m/abc',
@@ -348,7 +362,7 @@ test('helper: buildSticker/sendSticker surface port and validation failures as s
 		throw new Error('port down')
 	}
 	await assert.rejects(() => buildSticker(failingUpload, bytes), hasCode('service/sticker-upload-failed'))
-	const badDescriptorUpload = async () => ({ url: 'https://cdn.example.test/m/abc' })
+	const badDescriptorUpload = async () => ({ url: 'https://mmg.whatsapp.net/m/abc' })
 	await assert.rejects(() => buildSticker(badDescriptorUpload, bytes), isInvalidRequest)
 	const { upload, sender } = makePorts()
 	await assert.rejects(() => sendSticker(null, '628111@s.whatsapp.net', bytes, upload), hasCode('service/sticker-no-sender'))
@@ -360,7 +374,7 @@ test('helper: buildSticker/sendSticker surface port and validation failures as s
 // ---- D-1076-A: isLottie ---------------------------------------------------------------------
 
 const lottieBase = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	mimetype: 'image/webp',
 	fileSha256: sha,
 	fileEncSha256: enc,
@@ -376,13 +390,13 @@ test('D-1076-A: isLottie encodes as StickerMessage field 21 (recorded sticker-lo
 	const bytes = buildMessageProto({ sticker: { ...lottieBase, isLottie: true } })
 	assert.equal(
 		Buffer.from(bytes).toString('hex'),
-		'd201ac010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004a80101'
+		'd201ac010a1e68747470733a2f2f6d6d672e77686174736170702e6e65742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004a80101'
 	)
 	// Without the flag the encoding is exactly the sticker-basic vector.
 	const plain = buildMessageProto({ sticker: lottieBase })
 	assert.equal(
 		Buffer.from(plain).toString('hex'),
-		'd201a9010a1e68747470733a2f2f63646e2e6578616d706c652e746573742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004'
+		'd201a9010a1e68747470733a2f2f6d6d672e77686174736170702e6e65742f6d2f6162632a0a696d6167652f776562701220111111111111111111111111111111111111111111111111111111111111111148d209222033333333333333333333333333333333333333333333333333333333333333331a20222222222222222222222222222222222222222222222222222222222222222242062f6d2f6162635080e2cfaa06308004388004'
 	)
 })
 

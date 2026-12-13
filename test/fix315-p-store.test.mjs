@@ -27,9 +27,16 @@ const pub33 = () => {
 	key[0] = 0x05
 	return key
 }
-const pair = () => ({ publicKey: b32(1), privateKey: b32(2) })
-const rawPair = () => ({ public: b32(1), private: b32(2) })
-const baseCreds = () => ({ identityKey: pair(), noiseKey: pair(), registrationId: 1234 })
+// HB-625 addendum 19 / HB-795 addendum 30: migration and
+// normalize boundaries prove pair consistency and
+// identity != noise, so the base fixtures are genuine pairs.
+const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const pair = () => ({ publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey })
+const noisePair = () => ({ publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey })
+const rawPair = () => ({ public: genuineIdentity.publicKey.slice(1), private: genuineIdentity.privateKey })
+const rawNoisePair = () => ({ public: genuineNoise.publicKey.slice(1), private: genuineNoise.privateKey })
+const baseCreds = () => ({ identityKey: pair(), noiseKey: noisePair(), registrationId: 1234 })
 const baseResult = () => ({
 	creds: baseCreds(),
 	preKeys: [],
@@ -118,7 +125,19 @@ test('HB-975 add. 5: a normal migration still applies in full', async () => {
 	const credsStore = new MemoryCredsStore()
 	const signalStore = new InMemorySignalStore()
 	const result = baseResult()
-	result.sessions = [{ address: '62812.1', serialized: '{"x":1}' }]
+	const sessionSa = new InMemorySignalStore()
+	const sessionSb = new InMemorySignalStore()
+	const sessionA = new EngineSignalProvider(sessionSa)
+	const sessionB = new EngineSignalProvider(sessionSb)
+	const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+	await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	result.sessions = [{ address: '62812.1', serialized: await sessionSa.loadSession('628222.1') }]
 	result.peerIdentities = [{ identifier: '62812.1', identityKey: pub33() }]
 	// HB-625 add. 12: a normal migration carries a consistent
 	// sender-key state, so the signing pair is a genuine one (a
@@ -141,7 +160,7 @@ test('HB-975 add. 5: a normal migration still applies in full', async () => {
 test('HB-1018 add. 4: whitespace me.id/pairingCode refuse at normalize and snapshot', () => {
 	for (const extra of [{ me: { id: '  \n' } }, { me: { id: ' @s.whatsapp.net' } }, { pairingCode: '   ' }]) {
 		assert.throws(
-			() => normalizeCredentials({ identityKey: rawPair(), noiseKey: rawPair(), registrationId: 1, ...extra }),
+			() => normalizeCredentials({ identityKey: rawPair(), noiseKey: rawNoisePair(), registrationId: 1, ...extra }),
 			hasCode('session/bad-credentials')
 		)
 	}
@@ -150,7 +169,7 @@ test('HB-1018 add. 4: whitespace me.id/pairingCode refuse at normalize and snaps
 	}
 	const ok = normalizeCredentials({
 		identityKey: rawPair(),
-		noiseKey: rawPair(),
+		noiseKey: rawNoisePair(),
 		registrationId: 1,
 		me: { id: '62812@s.whatsapp.net' },
 		pairingCode: 'ABCD1234'

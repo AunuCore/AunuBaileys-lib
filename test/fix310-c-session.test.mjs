@@ -540,7 +540,7 @@ test('HB-913: adapter removeSession / removePeerIdentity join their collection c
 	const backend = new DelayedSetBackend()
 	const auth = makeAuthStateFromStore(backend)
 	backend.delayKeys.add('default:session:628111.1')
-	const savingSession = auth.signalStore.saveSession('628111.1', 'blob')
+	const savingSession = auth.signalStore.saveSession('628111.1', await genuineSessionText())
 	await sleep(10)
 	const removingSession = auth.signalStore.removeSession('628111.1')
 	await Promise.all([savingSession, removingSession])
@@ -756,13 +756,30 @@ test('HB-863 add. 3: a failed rollback surfaces on onStoreFailure and the retry 
 
 // ---- HB-819 add. 1 (pairing-code rollback post-save re-check) -------------------
 
+
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	return sa.loadSession('628222.1')
+}
+
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+const KEY32B = Buffer.alloc(32, 9).toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const pcBaseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		noiseKey: { public: KEY32B, private: KEY32B },
 		registrationId: 42
 	})
 
@@ -1111,15 +1128,16 @@ test('HB-927: a failed multi-form lock acquisition leaves no orphaned expired re
 
 		// Send #1 holds the PN-form lock, parked inside encrypt.
 		let releaseEncrypt
+		// HB-1045: the send encrypts under the per-device slot.
 		signal.gateByPeer.set(
-			'628222',
+			'628222.0',
 			new Promise((resolve) => {
 				releaseEncrypt = resolve
 			})
 		)
 		const first = service.send(B_JID, { text: 'satu' })
 		first.catch(() => {})
-		await waitFor(() => signal.encryptPeerIds.includes('628222'))
+		await waitFor(() => signal.encryptPeerIds.includes('628222.0'))
 
 		// The peer's LID form becomes known mid-flight: send #2 (to
 		// the LID) now needs BOTH forms — it takes the LID lock at
@@ -1233,7 +1251,9 @@ test('HB-895 add. 5: a malformed rotation bundle reports session/prekey-bundle-f
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))
 	await client.connect()
 	assert.equal(client.session.state(), 'registered')
-	await waitFor(() => uploads.length >= 1)
+	// The replenishment pass mints a full pre-key batch; allow
+	// for the proof-bound mint cost on a loaded host.
+	await waitFor(() => uploads.length >= 1, 30_000)
 	uploads.length = 0
 	await client.rotateSignedPreKey()
 	assert.deepEqual(uploads.at(-1), { status: 'failed', code: 'session/prekey-bundle-failed' })
@@ -1511,7 +1531,7 @@ test('HB-928: collectionState returns a deep copy — mutating it does not corru
 	assert.equal(patcher.collectionState('regular_low').indexValueMap.get('k1')[1], 2)
 })
 
-test('HB-928: a keys-provider state is deep-copied when adopted', () => {
+test('HB-928: a keys-provider state is deep-copied when adopted', async () => {
 	const provided = {
 		version: 5,
 		hash: new Uint8Array(128).fill(0xab),
@@ -1519,7 +1539,9 @@ test('HB-928: a keys-provider state is deep-copied when adopted', () => {
 	}
 	const provider = { keys: () => appKeys, state: () => provided }
 	const patcher = new AppStatePatcher(appOkPort, provider)
-	patcher.buildPatchNode(patchSpec)
+	// HB-593 addendum 4: a preview no longer adopts state;
+	// adoption happens on the live apply path.
+	await patcher.applyPatch(patchSpec)
 	provided.indexValueMap.get('k9')[0] = 0
 	assert.equal(patcher.collectionState('regular_low').indexValueMap.get('k9')[0], 9, 'mutating the provider state after adoption must not leak in')
 })
@@ -1528,7 +1550,7 @@ test('HB-928: a keys-provider state is deep-copied when adopted', () => {
 
 const SHA32 = new Uint8Array(32).fill(4)
 const imageContent = () => ({
-	image: { url: 'https://media.example.test/x', mimetype: 'image/jpeg', fileSha256: SHA32, mediaKey: SHA32, directPath: '/x' }
+	image: { url: 'https://mmg.whatsapp.net/x', mimetype: 'image/jpeg', fileSha256: SHA32, mediaKey: SHA32, directPath: '/x' }
 })
 
 test('HB-929: countScheduledMedia refuses a non-record album/product inner with content/invalid-shape, not a raw TypeError', () => {

@@ -118,8 +118,21 @@ test('HB-571: dispose() after a force-close race terminates the replacement sock
 	}
 })
 
+test('HB-982 add. 86: an unparseable url is a permanent construction refusal, never a reconnect loop', () => {
+	// Supersedes the HB-572 trigger: a url that can never parse
+	// used to pass construction, throw inside the socket
+	// constructor at connect as a transient connect-failed, and
+	// engage the reconnect policy without bound. It is refused
+	// at construction as bad-options instead; the HB-572 path
+	// below still covers socket failures at connect.
+	assert.throws(
+		() => new WsTransport({ url: '::not-a-valid-url::' }),
+		(err) => err.name === 'TransportError' && err.code === 'transport/bad-options'
+	)
+})
+
 test('HB-572: constructor failure notifies onClose as unexpected', async () => {
-	const transport = new WsTransport({ url: '::not-a-valid-url::' })
+	const transport = new WsTransport({ url: 'ws://127.0.0.1:1' })
 	const closes = []
 	transport.onClose((info) => closes.push(info))
 	await assert.rejects(
@@ -134,7 +147,7 @@ test('HB-572: constructor failure notifies onClose as unexpected', async () => {
 
 test('HB-572: constructor failure engages the reconnect policy like other connect failures', async () => {
 	const transport = new WsTransport({
-		url: '::not-a-valid-url::',
+		url: 'ws://127.0.0.1:1',
 		reconnect: { baseMs: 40, factor: 1, maxMs: 40 }
 	})
 	let errors = 0

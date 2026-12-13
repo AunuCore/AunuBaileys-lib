@@ -1,4 +1,5 @@
 export {
+	ACK_DECLINED,
 	createClient,
 	type Client,
 	type ClientEventMap,

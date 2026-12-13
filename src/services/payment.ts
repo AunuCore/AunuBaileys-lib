@@ -44,9 +44,14 @@ const reqRecord = (value: unknown, code: string, what: string): Record<string, u
 	return value as Record<string, unknown>
 }
 
+/** HB-982 addendum 47: longest payment string (ids, titles, notes) accepted — 100.000-char values rode into the built payload whole. */
+const MAX_PAYMENT_STRING_LENGTH = 65_536
+
 const reqString = (value: unknown, code: string, what: string): string => {
-	if (typeof value !== 'string' || value.length === 0) {
-		fail(code, `${what} must be a non-empty string`, { what })
+	// HB-1018 addendum 41: blank or control-bearing request
+	// ids, participants and titles name no payment.
+	if (typeof value !== 'string' || value.length > MAX_PAYMENT_STRING_LENGTH || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+		fail(code, `${what} must be a non-empty string within the length cap`, { what })
 	}
 
 	return value as string
@@ -297,14 +302,26 @@ export interface SplitPaymentInput {
 	expiresAt?: number
 }
 
+/** HB-982 addendum 47: split-payment participant cap, mirroring the equal-split cap — 5.000 participants built a 354 KB payload whole. */
+export const MAX_SPLIT_PARTICIPANTS = 256
+
 const readParticipants = (value: unknown, currencyCode: string): SplitPaymentParticipant[] => {
 	if (!Array.isArray(value) || value.length === 0) {
 		fail('invalid-split-payment', 'splitPayment.participants must be a non-empty array')
 	}
 
+	if ((value as unknown[]).length > MAX_SPLIT_PARTICIPANTS) {
+		fail('invalid-split-payment', `splitPayment accepts at most ${MAX_SPLIT_PARTICIPANTS} participants`, {
+			count: (value as unknown[]).length
+		})
+	}
+
 	const seen = new Set<string>()
 	const participants: SplitPaymentParticipant[] = []
 	for (const entry of value as unknown[]) {
+		if (participants.length >= MAX_SPLIT_PARTICIPANTS) {
+			fail('invalid-split-payment', `splitPayment accepts at most ${MAX_SPLIT_PARTICIPANTS} participants`)
+		}
 		const record = reqRecord(entry, 'invalid-split-payment', 'splitPayment.participants[]')
 		const participant = reqString(record['participant'], 'invalid-split-payment', 'splitPayment.participants[].participant')
 		if (seen.has(participant)) {

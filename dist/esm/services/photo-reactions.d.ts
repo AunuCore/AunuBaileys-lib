@@ -1,4 +1,4 @@
-import type { ContentInput, MessageKeyInput, StickerInput } from './message-proto.js';
+import { type ContentInput, type MessageKeyInput, type StickerInput } from './message-proto.js';
 /** Recorded cap: at most 30 distinct reactions on one message. */
 export declare const MAX_PHOTO_REACTIONS = 30;
 /** Recorded upload reuse window: 6 hours. */
@@ -6,8 +6,9 @@ export declare const PHOTO_REACTION_CACHE_TTL_MS: number;
 /** Recorded tap freshness window: reactions older than 60 seconds are ignored. */
 export declare const REACTION_TAP_MAX_AGE_MS = 60000;
 /**
- * Whether the bytes are a webp image at all: the RIFF container with
- * the WEBP form type. A pure format check — never throws.
+ * Whether the bytes are a webp image at all: a sound RIFF/WEBP
+ * container whose canvas the shared container inspection can
+ * determine. A pure format check — never throws.
  */
 export declare const isWebp: (bytes: unknown) => boolean;
 /**
@@ -48,6 +49,10 @@ export declare class PhotoReactions {
     private readonly prepareInFlight;
     private readonly options;
     private disposed;
+    /** HB-996 addendum 1: pacing sleeps in flight, owned by this instance — dispose() clears their timers and settles them at once. The dispose signal races an injected sleep the instance cannot cancel. */
+    private readonly pendingSleeps;
+    private resolveDisposedSignal;
+    private readonly disposedSignal;
     constructor(options: PhotoReactionsOptions);
     /** Number of distinct sticker uploads currently cached. */
     get cachedUploads(): number;
@@ -59,6 +64,15 @@ export declare class PhotoReactions {
     sendStickerReaction(key: MessageKeyInput, stickers: Uint8Array | Uint8Array[], opts?: StickerReactionOptions): Promise<number>;
     /** Clear the upload cache and refuse further sends. */
     dispose(): void;
+    /**
+     * HB-996 addendum 1: one pacing wait owned by this
+     * instance. The default wait is an instance timer
+     * dispose() clears; an injected sleep cannot be
+     * cancelled from here, so it races the dispose signal
+     * (its own timer stays the injector's to own) and the
+     * caller settles immediately either way.
+     */
+    private sleepInterruptible;
     /**
      * HB-698 addendum 25: the disposed verdict is re-asserted
      * after every await in the send path, not only at entry —

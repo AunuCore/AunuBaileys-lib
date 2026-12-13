@@ -563,7 +563,8 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 
 	port.inject(retryReceipt(B_JID, 'm1', regOnlyChildren(9999)))
 	await waitFor(() => events.retryUnresolvable.length === 1, 'the first receipt answered with the no-session diagnosis')
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'the stale session was reset exactly once')
+	// HB-1045: one reset event deletes both session candidates.
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'the stale session was reset exactly once')
 	assert.equal(port.messagesTo(B_JID).length, 0, 'no re-send left under the stale session')
 
 	// A second identical receipt: the session is already gone, so
@@ -571,7 +572,7 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 	// (the pre-send failure rolls the charge back).
 	port.inject(retryReceipt(B_JID, 'm1', regOnlyChildren(9999)))
 	await waitFor(() => events.retryUnresolvable.length === 2, 'the second receipt answered the same way')
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'no second reset: no stored session remains to reset')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'no second reset: no stored session remains to reset')
 	assert.equal(port.messagesTo(B_JID).length, 0)
 
 	// The peer's next receipt carries its fresh bundle: it is
@@ -579,8 +580,8 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 	// locked out by the earlier reset.
 	port.inject(retryReceipt(B_JID, 'm1', bundleChildrenWithReg(9999)))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'the bundle-carrying receipt was answered with a re-send')
-	assert.deepEqual(signal.bundlePeerIds, [B_PEER], 'the fresh bundle was injected')
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'the bundle path never resets')
+	assert.deepEqual(signal.bundlePeerIds, [`${B_PEER}.0`], 'the fresh bundle was injected')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'the bundle path never resets')
 	service.dispose()
 })
 
@@ -607,7 +608,7 @@ test('HB-614 add. 12 controls: a matching registration, a stored registration of
 	port.inject(retryReceipt(B_JID, 'm3', bundleChildrenWithReg(9999)))
 	await waitFor(() => port.messagesTo(B_JID).length === 3, 'bundle receipt re-sent')
 	assert.deepEqual(signal.resetPeerIds, [])
-	assert.deepEqual(signal.bundlePeerIds, [B_PEER])
+	assert.deepEqual(signal.bundlePeerIds, [`${B_PEER}.0`])
 	service.dispose()
 })
 
@@ -1293,7 +1294,10 @@ const watchPrekeyPass = (client) => {
 		seen = true
 	})
 	return async () => {
-		const deadline = Date.now() + 3000
+		// Pair-proof minting (HB-625 addendum 19) makes the
+		// pass proof-bound; the deadline clears the mint, the
+		// assertion still proves the pass settled.
+		const deadline = Date.now() + 30000
 		while (!seen && Date.now() < deadline) {
 			await sleep(5)
 		}

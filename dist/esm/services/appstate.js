@@ -18,9 +18,11 @@
 // verification debt; the MAC chain (index/value/snapshot/patch) follows
 // the recorded construction facts exactly.
 import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
-import { KernelError } from '../kernel/errors.js';
+import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
-import { SERVER_JID, stanzaErrorOf } from './iq.js';
+import { SERVER_JID, isCleanIdentifier, stanzaErrorOf } from './iq.js';
 /** SyncActionValue field numbers (wire facts from the generated schema). */
 // HB-988 add. 2: frozen — `as const` is type-level only, and the
 // live reads in chats/contacts meant one host mutation of this
@@ -42,6 +44,16 @@ const OPERATION_VALUE = { SET: 0, REMOVE: 1 };
 const OPERATION_MAC_BYTE = { SET: 0x01, REMOVE: 0x02 };
 const HASH_WIDTH = 128;
 const MAX_COLLECTIONS = 16;
+/** HB-982 addendum 80: ceiling on live index entries per collection — adoption past it refuses, and a SET that would grow the map past it refuses instead of evicting silently (invariant A). */
+const MAX_INDEX_VALUE_ENTRIES = 16_384;
+/** HB-982 addendum 80: most parts one patch index may carry (the recorded indexes name at most five). */
+const MAX_INDEX_PARTS = 16;
+/** HB-593 addendum 5: largest keyId the key gate accepts — a server-issued key id is a short opaque byte string, and an unbounded one fed an unbounded HMAC input on every patch. The bound sits well past the 255-byte trailer-wrap point so the full-width trailer encoding stays load-bearing. */
+const MAX_KEY_ID_BYTES = 1024;
+/** HB-982 addendum 90: largest encoded inner action one patch may carry — genuine inner actions are tens of bytes (a bool, a contact name); past this bound the patch is bulk data wearing an action's clothes, and building it materialises megabytes of ciphertext for one mutation. */
+const MAX_ACTION_INNER_BYTES = 65_536;
+/** Largest field number the protobuf wire format allows (2^29 - 1), mirrored for the actionField boundary check. */
+const MAX_ACTION_FIELD = 536_870_911;
 const hmacSha256 = (key, data) => {
     return new Uint8Array(createHmac('sha256', key).update(data).digest());
 };
@@ -98,7 +110,11 @@ const mixHash = (hash, expanded, sign) => {
  * the LT-hash and the next patch's MACs — the same aliasing class
  * as HB-794's copyGroupMetadata.
  */
-const copyIndexValueMap = (map) => new Map([...map].map(([key, value]) => [key, new Uint8Array(value)]));
+const copyIndexValueMap = (map) => 
+// HB-1004 addendum 158: copy through the intrinsic bytes —
+// a Proxy-wrapped value view made the plain copy
+// constructor throw a raw TypeError.
+new Map([...map].map(([key, value]) => [key, copyIntrinsicBytes(value)]));
 const freshState = () => {
     return { version: 0, hash: new Uint8Array(HASH_WIDTH), indexValueMap: new Map() };
 };
@@ -118,10 +134,19 @@ const assertValidCollectionState = (collection, state) => {
     // after the assert stored version -9, a 4-byte hash, or a map
     // built from a string — and the next patch then threw a raw
     // RangeError folding over the short hash.
-    const version = state?.version;
-    const hash = state?.hash;
-    const indexValueMap = state?.indexValueMap;
+    let version;
+    let hash;
+    let indexValueMap;
+    try {
+        version = state?.version;
+        hash = state?.hash;
+        indexValueMap = state?.indexValueMap;
+    }
+    catch {
+        throw new KernelError('service/invalid-request', 'app-state collection state could not be read (an accessor threw)', { collection });
+    }
     if (!state ||
+        Array.isArray(state) ||
         typeof version !== 'number' ||
         !Number.isInteger(version) ||
         version < 0 ||
@@ -132,7 +157,10 @@ const assertValidCollectionState = (collection, state) => {
         // server can never verify against the version it sees.
         version > 0xfffffffe ||
         !(hash instanceof Uint8Array) ||
-        hash.length !== HASH_WIDTH ||
+        // HB-1004 addendum 158: judge the intrinsic length — a
+        // Proxy-wrapped hash view made the plain length read
+        // (and the copy below) throw a raw TypeError.
+        intrinsicByteLength(hash) !== HASH_WIDTH ||
         !(indexValueMap instanceof Map)) {
         throw new KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
     }
@@ -143,16 +171,34 @@ const assertValidCollectionState = (collection, state) => {
     // over a fabricated MAC and poisoned the LT-hash silently.
     // Snapshot the entries once so validation and the copy read
     // the same values.
-    const entries = [...indexValueMap];
-    for (const [key, value] of entries) {
-        if (typeof key !== 'string' || key.length === 0 || !(value instanceof Uint8Array) || value.length !== 32) {
-            throw new KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
+    // HB-982 addendum 80: the snapshot walk is bounded by the
+    // entry ceiling — an adopted map past it used to be copied
+    // whole, however large, and the live map then grew without
+    // a ceiling.
+    const entries = [];
+    try {
+        for (const [key, value] of indexValueMap) {
+            if (entries.length >= MAX_INDEX_VALUE_ENTRIES) {
+                throw new KernelError('service/invalid-request', `app-state collection state index map exceeds the ${MAX_INDEX_VALUE_ENTRIES}-entry ceiling`, {
+                    collection
+                });
+            }
+            if (typeof key !== 'string' || key.length === 0 || !(value instanceof Uint8Array) || intrinsicByteLength(value) !== 32) {
+                throw new KernelError('service/invalid-request', 'app-state collection state must carry an integer version, a 128-byte hash and an index map', { collection });
+            }
+            entries.push([key, copyIntrinsicBytes(value)]);
         }
     }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        throw new KernelError('service/invalid-request', 'app-state collection state index map could not be read (an accessor threw)', { collection });
+    }
     return {
-        version,
-        hash: new Uint8Array(hash),
-        indexValueMap: new Map(entries.map(([key, value]) => [key, new Uint8Array(value)]))
+        version: version,
+        hash: copyIntrinsicBytes(hash),
+        indexValueMap: new Map(entries)
     };
 };
 export class AppStatePatcher {
@@ -171,8 +217,38 @@ export class AppStatePatcher {
         // as a raw TypeError on the first applyPatch (port.query), so
         // refuse it at construction with a structured error instead
         // (mirrors HB-776 GroupsService).
-        if (typeof port !== 'object' || port === null) {
+        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
             throw new KernelError('service/invalid-request', 'AppStatePatcher requires a session port', {});
+        }
+        // HB-975 addendum 54: the required port slot was never
+        // checked — a port {} constructed cleanly and the
+        // first applyPatch died raw. HB-1004 addendum 158:
+        // the slot reads are pinned under a guard, so a
+        // throwing getter takes the same structured refusal.
+        let querySlot;
+        try {
+            querySlot = port.query;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'AppStatePatcher port.query could not be read', {});
+        }
+        if (typeof querySlot !== 'function') {
+            throw new KernelError('service/invalid-request', 'AppStatePatcher port.query must be a function', {});
+        }
+        if (keysProvider !== undefined) {
+            if (typeof keysProvider !== 'object' || keysProvider === null || Array.isArray(keysProvider)) {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher keysProvider must be an object with a keys() method', {});
+            }
+            let keysSlot;
+            try {
+                keysSlot = keysProvider.keys;
+            }
+            catch {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher keysProvider.keys could not be read', {});
+            }
+            if (typeof keysSlot !== 'function') {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher keysProvider must be an object with a keys() method', {});
+            }
         }
     }
     start() { }
@@ -206,7 +282,7 @@ export class AppStatePatcher {
         }
         catch (error) {
             throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its keys were read', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
     }
@@ -217,13 +293,13 @@ export class AppStatePatcher {
         catch (error) {
             throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its collection state was read', {
                 collection,
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
     }
     requireKeys() {
         const provided = this.callKeys();
-        if (!provided || typeof provided !== 'object') {
+        if (!provided || typeof provided !== 'object' || Array.isArray(provided)) {
             throw new KernelError('service/requires-app-state-keys', 'app-state patches need app-state sync keys, which the v3 credentials do not carry yet; supply an AppStateKeysProvider to enable this surface', {});
         }
         // HB-1004 add. 25: snapshot each field exactly once (and
@@ -233,8 +309,21 @@ export class AppStatePatcher {
         // and 16 at aesEncryptPrefixed surfaced the raw crypto
         // RangeError the length gate exists to prevent.
         const snapshotField = (field) => {
-            const value = provided[field];
-            return value instanceof Uint8Array ? new Uint8Array(value) : value;
+            // HB-1004 addendum 143: a throwing key-field getter
+            // is unusable key material, refused structurally.
+            let value;
+            try {
+                value = provided[field];
+            }
+            catch {
+                throw new KernelError('service/requires-app-state-keys', `app-state key material field ${field} could not be read (an accessor threw)`, { field });
+            }
+            // HB-1004 addendum 158: the copy sat outside the
+            // guard — a Proxy-wrapped key view threw a raw
+            // TypeError out of the snapshot. The intrinsic
+            // copy of an unmeasurable view is empty, which
+            // the length gates below refuse structurally.
+            return value instanceof Uint8Array ? copyIntrinsicBytes(value) : value;
         };
         const keys = {
             keyId: snapshotField('keyId'),
@@ -251,6 +340,13 @@ export class AppStatePatcher {
         }
         if (!(keys.keyId instanceof Uint8Array) || keys.keyId.length === 0) {
             throw new KernelError('service/requires-app-state-keys', 'app-state key material is missing a usable keyId', { field: 'keyId' });
+        }
+        // HB-593 addendum 5: the keyId length is capped at
+        // this gate — past the written bound the material is
+        // not a server-issued key id, and every patch would
+        // MAC an unbounded keyData prefix.
+        if (keys.keyId.length > MAX_KEY_ID_BYTES) {
+            throw new KernelError('service/requires-app-state-keys', `app-state keyId must be at most ${MAX_KEY_ID_BYTES} bytes, got ${keys.keyId.length}`, { field: 'keyId' });
         }
         // aes-256-cbc hard-gates its key at exactly 32 bytes. A shorter or
         // longer valueEncryptionKey would otherwise reach createCipheriv and
@@ -276,6 +372,25 @@ export class AppStatePatcher {
         return state;
     }
     /**
+     * HB-593 addendum 4: the preview twin of stateFor. buildPatchNode
+     * promises purity ("building consumes no version and folds no
+     * hash"), but computePatch reached stateFor, which stored a
+     * fresh state and permanently consumed one of the
+     * MAX_COLLECTIONS slots — sixteen previews of distinct
+     * collections locked the seventeenth real patch out. A preview
+     * of an untracked collection folds on an ephemeral state that
+     * is never stored and never budget-checked; only applyPatch
+     * (through stateFor) spends a slot.
+     */
+    stateForPreview(collection) {
+        const existing = this.states.get(collection);
+        if (existing) {
+            return existing;
+        }
+        const provided = this.callState(collection);
+        return provided ? assertValidCollectionState(collection, provided) : freshState();
+    }
+    /**
      * Build the full patch iq node for a spec without sending it.
      * Pure with respect to local state: building consumes no version
      * and folds no hash — only a successful `applyPatch` advances the
@@ -285,7 +400,7 @@ export class AppStatePatcher {
      * Throws 'service/requires-app-state-keys' when no keys are available.
      */
     buildPatchNode(spec) {
-        return this.computePatch(spec).node;
+        return this.computePatch(spec, true).node;
     }
     /** Read-only snapshot of a collection's local LT state, or undefined when never patched. */
     collectionState(collection) {
@@ -293,7 +408,7 @@ export class AppStatePatcher {
         if (!state) {
             return undefined;
         }
-        return { version: state.version, hash: new Uint8Array(state.hash), indexValueMap: copyIndexValueMap(state.indexValueMap) };
+        return { version: state.version, hash: copyIntrinsicBytes(state.hash), indexValueMap: copyIndexValueMap(state.indexValueMap) };
     }
     /**
      * Replace a collection's local LT state with a snapshot the server
@@ -304,7 +419,10 @@ export class AppStatePatcher {
      * is copied in; later patches build on it.
      */
     resyncCollection(collection, snapshot) {
-        if (typeof collection !== 'string' || collection.length === 0) {
+        // HB-1018 addendum 83: the shared identifier
+        // predicate binds here too — a whitespace or
+        // control-byte collection name used to key LT state.
+        if (!isCleanIdentifier(collection)) {
             throw new KernelError('service/invalid-request', 'resync needs a non-empty collection name', {});
         }
         const adopted = assertValidCollectionState(collection, snapshot);
@@ -326,23 +444,61 @@ export class AppStatePatcher {
      * or committed the patch against a different collection.
      */
     snapshotSpec(spec) {
-        if (!spec || typeof spec !== 'object') {
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
             return spec;
         }
-        const index = spec.index;
-        const actionInner = spec.actionInner;
-        const timestampMs = spec.timestampMs;
-        const deviceIndex = spec.deviceIndex;
-        return {
-            collection: spec.collection,
-            index: Array.isArray(index) ? [...index] : index,
-            apiVersion: spec.apiVersion,
-            operation: spec.operation,
-            actionField: spec.actionField,
-            actionInner: actionInner instanceof Uint8Array ? new Uint8Array(actionInner) : actionInner,
-            ...(timestampMs !== undefined ? { timestampMs } : {}),
-            ...(deviceIndex !== undefined ? { deviceIndex } : {})
-        };
+        // HB-1004 addendum 143: a throwing spec getter (or index
+        // element getter) takes the structured invalid-request
+        // refusal instead of escaping the snapshot raw.
+        try {
+            const index = spec.index;
+            const actionInner = spec.actionInner;
+            const timestampMs = spec.timestampMs;
+            const deviceIndex = spec.deviceIndex;
+            // HB-982 addendum 90: the index snapshot pulls at
+            // most MAX_INDEX_PARTS + 1 elements — spreading
+            // the caller's array walked its whole iterator
+            // before computePatch's part cap ever ran, so a
+            // hostile iterator was drained in full (100,000
+            // pulls) to earn a refusal the cap could have
+            // given after 17. One element past the cap is
+            // enough for the cap check to refuse; elements
+            // pulled are still read exactly once.
+            let indexSnapshot = index;
+            if (Array.isArray(index)) {
+                const pulled = [];
+                for (const part of index) {
+                    pulled.push(part);
+                    if (pulled.length > MAX_INDEX_PARTS) {
+                        break;
+                    }
+                }
+                indexSnapshot = pulled;
+            }
+            // HB-982 addendum 90: an over-cap actionInner is
+            // passed through uncopied for computePatch's cap
+            // refusal — copying it first duplicated megabytes
+            // the boundary was about to reject.
+            const actionInnerSnapshot = actionInner instanceof Uint8Array && intrinsicByteLength(actionInner) <= MAX_ACTION_INNER_BYTES
+                ? new Uint8Array(actionInner)
+                : actionInner;
+            return {
+                collection: spec.collection,
+                index: indexSnapshot,
+                apiVersion: spec.apiVersion,
+                operation: spec.operation,
+                actionField: spec.actionField,
+                actionInner: actionInnerSnapshot,
+                ...(timestampMs !== undefined ? { timestampMs } : {}),
+                ...(deviceIndex !== undefined ? { deviceIndex } : {})
+            };
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            throw new KernelError('service/invalid-request', 'a patch spec could not be read (an accessor threw)', {});
+        }
     }
     /**
      * Compute the patch node and the post-patch state for a spec,
@@ -350,10 +506,21 @@ export class AppStatePatcher {
      * the collection's version, hash and index map; the caller commits
      * `nextState` only after the server accepts the patch.
      */
-    computePatch(spec) {
+    computePatch(spec, preview = false) {
         spec = this.snapshotSpec(spec);
         const keys = this.requireKeys();
-        if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0 || !Array.isArray(spec.index) || spec.index.length === 0) {
+        // HB-1018 addendum 74: a lone surrogate in the
+        // collection name rode verbatim into the patch node
+        // attr and keyed the local LT state.
+        // HB-1018 addendum 83: whitespace/control-byte names
+        // and overlong names rode the same way — the shared
+        // identifier predicate binds the collection and
+        // every index part. HB-982 addendum 80: the part
+        // count is capped beside the per-part length the
+        // predicate already carries.
+        // HB-975 addendum 44: an array carrying spec
+        // properties is no spec — it built a patch node.
+        if (!spec || Array.isArray(spec) || !isCleanIdentifier(spec.collection) || !Array.isArray(spec.index) || spec.index.length === 0 || spec.index.length > MAX_INDEX_PARTS) {
             throw new KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
         }
         // HB-935: the index is JSON-encoded verbatim into the patch,
@@ -362,7 +529,12 @@ export class AppStatePatcher {
         // spec types the parts as strings; enforce that at this
         // choke point so every patch caller is covered.
         for (const [position, part] of spec.index.entries()) {
-            if (typeof part !== 'string') {
+            // HB-1018 addendum 74: a lone-surrogate index part
+            // is not an index element either — JSON encoding
+            // escaped it into a patch naming nothing real.
+            // HB-1018 addendum 83: an empty, whitespace or
+            // control-byte part names no index either.
+            if (!isCleanIdentifier(part)) {
                 throw new KernelError('service/invalid-request', 'a patch index element must be a string', { position, entryType: typeof part });
             }
         }
@@ -371,11 +543,59 @@ export class AppStatePatcher {
         // raw TypeError deep in the protobuf writer, so it is rejected
         // here at the boundary (HB-594).
         if (!Object.prototype.hasOwnProperty.call(OPERATION_VALUE, spec.operation)) {
-            throw new KernelError('service/invalid-request', `a patch operation must be SET or REMOVE, got "${String(spec.operation)}"`, {
-                operation: String(spec.operation)
+            throw new KernelError('service/invalid-request', `a patch operation must be SET or REMOVE, got "${safeStringify(spec.operation)}"`, {
+                operation: safeStringify(spec.operation)
             });
         }
-        const base = this.stateFor(spec.collection);
+        // HB-974 addendum 25: the numeric spec domain binds
+        // at this boundary, before stateFor consumes a
+        // collection slot — a NaN/string timestamp used to
+        // be silently replaced with now, a fraction
+        // truncated, apiVersion 0 departed, and a
+        // non-integer apiVersion/actionField was refused
+        // by the protobuf writer only after the slot was
+        // spent. A present timestampMs is a non-negative
+        // safe integer; apiVersion and actionField are
+        // positive safe integers (the field inside the
+        // wire field-number range).
+        if (spec.timestampMs !== undefined && (!Number.isSafeInteger(spec.timestampMs) || spec.timestampMs < 0)) {
+            throw new KernelError('service/invalid-request', 'app-state timestampMs must be a non-negative safe integer when present', {});
+        }
+        if (!Number.isSafeInteger(spec.apiVersion) || spec.apiVersion < 1) {
+            throw new KernelError('service/invalid-request', 'app-state apiVersion must be a positive safe integer', {});
+        }
+        if (!Number.isSafeInteger(spec.actionField) || spec.actionField < 1 || spec.actionField > MAX_ACTION_FIELD) {
+            throw new KernelError('service/invalid-request', 'app-state actionField must be a positive safe integer within the wire field range', {});
+        }
+        if (spec.deviceIndex !== undefined && (!Number.isSafeInteger(spec.deviceIndex) || spec.deviceIndex < 0)) {
+            throw new KernelError('service/invalid-request', 'app-state deviceIndex must be a non-negative safe integer when present', {});
+        }
+        // HB-982 addendum 90: the encoded inner action is
+        // capped at this boundary, before stateFor spends a
+        // collection slot — an uncapped actionInner built a
+        // multi-megabyte patch (ciphertext, MAC input and
+        // wire node all proportional) for one mutation. The
+        // intrinsic length binds, so a shadowed length claim
+        // cannot smuggle a larger view past the cap; a
+        // non-byte actionInner keeps the protobuf writer's
+        // existing refusal downstream.
+        if (spec.actionInner instanceof Uint8Array && intrinsicByteLength(spec.actionInner) > MAX_ACTION_INNER_BYTES) {
+            throw new KernelError('service/invalid-request', `app-state actionInner must be at most ${MAX_ACTION_INNER_BYTES} bytes`, {});
+        }
+        // HB-593 addendum 4: a preview folds on ephemeral state and
+        // spends no collection slot (see stateForPreview).
+        const base = preview ? this.stateForPreview(spec.collection) : this.stateFor(spec.collection);
+        // HB-593 addendum 3: the live increment used to walk
+        // past the adoption ceiling — at version 0xffffffff
+        // the next patch built version 2^32, whose MAC
+        // folds the low word 0 while the varint and attr
+        // carry the full value. Refuse before encoding;
+        // the collection needs a resync.
+        if (base.version >= 0xffffffff) {
+            throw new KernelError('service/invalid-request', 'app-state collection version is exhausted; resync the collection before patching again', {
+                collection: spec.collection
+            });
+        }
         let version = base.version;
         // Plain Uint8Array defaults to the ArrayBufferLike buffer type;
         // the copy constructor preserves it, so annotate explicitly —
@@ -384,7 +604,9 @@ export class AppStatePatcher {
         let hash = new Uint8Array(base.hash);
         const indexValueMap = new Map(base.indexValueMap);
         const indexBytes = new TextEncoder().encode(JSON.stringify(spec.index));
-        const timestamp = spec.timestampMs !== undefined && Number.isFinite(spec.timestampMs) ? Math.trunc(spec.timestampMs) : Date.now();
+        // HB-974 addendum 25: a present timestamp was
+        // validated above; only an absent one defaults.
+        const timestamp = spec.timestampMs !== undefined ? spec.timestampMs : Date.now();
         const actionValue = new ProtoWriter().varintField(1, timestamp).bytesField(spec.actionField, spec.actionInner).finish();
         const syncData = new ProtoWriter()
             .bytesField(1, indexBytes)
@@ -402,6 +624,16 @@ export class AppStatePatcher {
             hash = mixHash(hash, expandMac(previous), -1);
         }
         if (spec.operation === 'SET') {
+            // HB-982 addendum 80: a SET naming a new index
+            // past the entry ceiling refuses before the
+            // fold — the live map grew without bound, and
+            // evicting a live entry silently would desync
+            // the LT-hash from the server's.
+            if (!indexValueMap.has(indexKey) && indexValueMap.size >= MAX_INDEX_VALUE_ENTRIES) {
+                throw new KernelError('service/invalid-request', `app-state collection index map is at the ${MAX_INDEX_VALUE_ENTRIES}-entry ceiling; resync the collection before patching again`, {
+                    collection: spec.collection
+                });
+            }
             hash = mixHash(hash, expandMac(valueMac), 1);
             indexValueMap.set(indexKey, valueMac);
         }
@@ -425,9 +657,8 @@ export class AppStatePatcher {
             .bytesField(5, patchMac)
             .bytesField(6, keyIdMessage);
         if (spec.deviceIndex !== undefined) {
-            if (!Number.isSafeInteger(spec.deviceIndex) || spec.deviceIndex < 0) {
-                throw new KernelError('service/invalid-request', 'app-state deviceIndex must be a non-negative safe integer when present', {});
-            }
+            // Validated at the boundary above (HB-974
+            // addendum 25), before the slot was consumed.
             patchWriter.varintField(8, spec.deviceIndex);
         }
         const patch = patchWriter.finish();
@@ -463,7 +694,9 @@ export class AppStatePatcher {
      */
     async applyPatch(spec) {
         spec = this.snapshotSpec(spec);
-        if (!spec || typeof spec.collection !== 'string' || spec.collection.length === 0) {
+        // HB-1018 addendum 83: the queue key takes the same
+        // clean-identifier verdict computePatch applies.
+        if (!spec || !isCleanIdentifier(spec.collection)) {
             throw new KernelError('service/invalid-request', 'a patch needs a collection name and a non-empty index', {});
         }
         const generation = this.generation;
@@ -488,7 +721,7 @@ export class AppStatePatcher {
     }
     async applyPatchOnce(spec) {
         const { node, nextState, base } = this.computePatch(spec);
-        const result = await this.port.query(node);
+        const result = await adoptThenable(this.port.query(node));
         if (!result || result.tag !== 'iq') {
             throw new KernelError('service/invalid-response', 'app-state patch received no usable iq response', { collection: spec.collection });
         }
@@ -529,8 +762,14 @@ export class AppStatePatcher {
     }
     generateMac(operation, data, keys) {
         const keyData = concatBytes([new Uint8Array([OPERATION_MAC_BYTE[operation]]), keys.keyId]);
+        // HB-593 addendum 5: the trailer is the keyData
+        // length as a full 8-byte big-endian integer.
+        // Writing only the low byte wrapped the length mod
+        // 256 once keyData reached 256 bytes (a keyId of
+        // 255+), so the MAC silently diverged from the
+        // recorded construction while looking well-formed.
         const trailer = new Uint8Array(8);
-        trailer[7] = keyData.length;
+        new DataView(trailer.buffer).setBigUint64(0, BigInt(keyData.length));
         return hmacSha512Truncated(keys.valueMacKey, concatBytes([keyData, data, trailer]));
     }
 }

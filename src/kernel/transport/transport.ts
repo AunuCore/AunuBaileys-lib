@@ -6,6 +6,9 @@
 // Noise) belongs to the session layer. Implementations must be replaceable
 // without touching the layers above.
 
+import { TransportError } from '../errors.js'
+import { settleThenable } from '../thenable.js'
+
 export type TransportState = 'idle' | 'connecting' | 'open' | 'closing' | 'closed'
 
 export interface TransportCloseInfo {
@@ -63,20 +66,44 @@ const sanitizePositiveMs = (value: number | undefined, fallback: number): number
 	return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback
 }
 
+const requireBackoffOptions = (options: BackoffOptions | undefined): BackoffOptions => {
+	// HB-975 addendum 29: only an omitted options value defaults —
+	// a present null/array/string silently became the default
+	// schedule while the host believed its config applied.
+	if (options === undefined) {
+		return {}
+	}
+
+	if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+		throw new TransportError('bad-options', 'backoff options must be an object when supplied')
+	}
+
+	return options
+}
+
 export const backoffDelay = (attempt: number, options: BackoffOptions = {}): number => {
 	// Options come from host config, so every field is sanitized at this
 	// boundary: a NaN/negative/zero base, a sub-1 factor, or a NaN cap must
-	// degrade to the defaults, never to a NaN or negative timer delay. A
-	// null options object from a JS host degrades to the defaults too —
-	// the `= {}` default only covers undefined, and dereferencing null
-	// would leak a raw TypeError out of a public function (HB-782).
-	const opts: BackoffOptions = options && typeof options === 'object' ? options : {}
+	// degrade to the defaults, never to a NaN or negative timer delay.
+	const opts: BackoffOptions = requireBackoffOptions(options)
 	// HB-1004 add. 35: read each field once — a factor getter that
 	// answered 2 for the validation reads and 0.5 for the use read
 	// defeated the sub-1 guard and collapsed the reconnect delay.
-	const baseMs = opts.baseMs
-	const factorValue = opts.factor
-	const maxMs = opts.maxMs
+	// HB-1004 addendum 127: a throwing options getter degrades
+	// to the defaults like every other unusable field here —
+	// backoffDelay is a total function and must not escape raw.
+	let baseMs: number | undefined
+	let factorValue: number | undefined
+	let maxMs: number | undefined
+	try {
+		baseMs = opts.baseMs
+		factorValue = opts.factor
+		maxMs = opts.maxMs
+	} catch {
+		baseMs = undefined
+		factorValue = undefined
+		maxMs = undefined
+	}
 	const base = sanitizePositiveMs(baseMs, 1000)
 	const factor = factorValue !== undefined && Number.isFinite(factorValue) && factorValue >= 1 ? factorValue : 2
 	const cap = sanitizePositiveMs(maxMs, 60_000)
@@ -101,18 +128,36 @@ export const backoffDelay = (attempt: number, options: BackoffOptions = {}): num
  */
 export class ReconnectTimer {
 	private timer: ReturnType<typeof setTimeout> | undefined
+	private pendingDelay = 0
 	private attempt = 0
 	private stopped = false
 	private readonly options: BackoffOptions
 
 	constructor(options: BackoffOptions, private readonly callback: () => void) {
+		// HB-975 addendum 23: a non-function callback used to
+		// schedule, count an attempt, and die silently inside the
+		// timer's catch — the reconnect simply never happened.
+		if (typeof callback !== 'function') {
+			throw new TransportError('bad-options', 'ReconnectTimer requires a callback function')
+		}
+
 		// HB-1004 add. 5: snapshot the backoff fields at construction;
 		// a live options object mutated between reconnects used to
 		// rewrite the schedule of a timer already in service.
-		const opts: BackoffOptions = options && typeof options === 'object' ? options : {}
-		const baseMs = opts.baseMs
-		const factor = opts.factor
-		const maxMs = opts.maxMs
+		const opts: BackoffOptions = requireBackoffOptions(options)
+		// HB-1004 addendum 127: same degrade-to-defaults guard.
+		let baseMs: number | undefined
+		let factor: number | undefined
+		let maxMs: number | undefined
+		try {
+			baseMs = opts.baseMs
+			factor = opts.factor
+			maxMs = opts.maxMs
+		} catch {
+			baseMs = undefined
+			factor = undefined
+			maxMs = undefined
+		}
 		this.options = {
 			...(baseMs !== undefined ? { baseMs } : {}),
 			...(factor !== undefined ? { factor } : {}),
@@ -135,13 +180,17 @@ export class ReconnectTimer {
 		}
 
 		if (this.timer !== undefined) {
-			return backoffDelay(this.attempt, this.options)
+			// HB-975 addendum 23: report the delay actually armed,
+			// not the next attempt's delay.
+			return this.pendingDelay
 		}
 
 		const delay = backoffDelay(this.attempt, this.options)
 		this.attempt += 1
+		this.pendingDelay = delay
 		this.timer = setTimeout(() => {
 			this.timer = undefined
+			this.pendingDelay = 0
 			try {
 				const result: unknown = this.callback()
 				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
@@ -149,7 +198,9 @@ export class ReconnectTimer {
 					if (typeof then === 'function') {
 						// An async callback is legal for a void type; its
 						// rejection must not orphan (HB-676 add. 25).
-						void Promise.resolve(result as PromiseLike<unknown>).catch(() => {})
+						// HB-676 addendum 68: settle whatever then()
+						// returns as well as the callback result.
+						settleThenable(result)
 					}
 				}
 			} catch {
@@ -184,6 +235,7 @@ export class ReconnectTimer {
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer)
 			this.timer = undefined
+			this.pendingDelay = 0
 		}
 	}
 }

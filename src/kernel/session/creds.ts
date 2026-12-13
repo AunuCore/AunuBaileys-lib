@@ -7,7 +7,8 @@
 // class where a base64 string flowed into a key schedule as UTF-8 bytes
 // is designed out by this boundary.
 
-import { SessionError } from '../errors.js'
+import { parseJid } from '../codec/jid.js'
+import { safeStringify, SessionError } from '../errors.js'
 import type { KeyPairBytes } from './crypto.js'
 
 /** Key material as a host may supply it: raw bytes, or a base64 string. */
@@ -31,6 +32,10 @@ export interface RawCredentials {
 	pairingEphemeralKeyPair?: RawKeyPair
 	pairingCodeRef?: Uint8Array
 	pairingCodeGeneratedAt?: number
+	/** HB-1035 addendum 6: epoch-seconds mark of the last account-sync the server reported dirty; the dirty-clean reply carries the previous mark. */
+	lastAccountSyncTimestamp?: number
+	/** HB-1035 addendum 6: opaque props hash from the last props reply, echoed on the next props query. */
+	lastPropHash?: string
 }
 
 export interface Credentials {
@@ -45,9 +50,52 @@ export interface Credentials {
 	pairingEphemeralKeyPair?: KeyPairBytes
 	pairingCodeRef?: Buffer
 	pairingCodeGeneratedAt?: number
+	/** HB-1035 addendum 6: see RawCredentials. */
+	lastAccountSyncTimestamp?: number
+	/** HB-1035 addendum 6: see RawCredentials. */
+	lastPropHash?: string
 }
 
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/
+
+/**
+ * A registered identity id (HB-1018 addendum 32): a digit user
+ * address in either user domain. A group, channel or foreign
+ * domain id — or a bare word — is not an account this client
+ * can be registered as; accepting one composed a login payload
+ * with a harvested or missing username.
+ */
+const isRegisteredIdentityId = (value: string): boolean => {
+	const parsed = parseJid(value)
+	// HB-1027 addendum 6: the canonical spelling carries no
+	// leading zero, matching the identity map's link boundary —
+	// '00123@s.whatsapp.net' used to normalize as a registered
+	// identity here while IdentityMap.link refused the same form,
+	// so the account's own LID mapping was silently never recorded
+	// and the ghost spelling rode verbatim into ack attributes.
+	if (parsed === undefined || !/^(?:0|[1-9]\d*)$/.test(parsed.user)) {
+		return false
+	}
+
+	// HB-974 addendum 24: the written numeric domain binds
+	// here too — the widest wire device field is a uint16
+	// (formatJid refuses a device above 65535), and the
+	// user part rides the login payload as a numeric
+	// username, so a user that does not fit a safe integer
+	// cannot be represented either. Both used to normalize
+	// cleanly and surface only as a payload carrying an
+	// unrepresentable device or a silently omitted
+	// username.
+	if (parsed.device !== undefined && parsed.device > 0xffff) {
+		return false
+	}
+
+	if (!Number.isSafeInteger(Number(parsed.user))) {
+		return false
+	}
+
+	return parsed.server === 's.whatsapp.net' || parsed.server === 'hosted' || parsed.server === 'lid' || parsed.server === 'hosted.lid'
+}
 
 // HB-1004 addendum 69: an own-property `length`/`byteLength` shadow
 // on a host-supplied Uint8Array lies about the view size — a 1-byte
@@ -60,13 +108,72 @@ const typedArrayByteLength = Object.getOwnPropertyDescriptor(
 	'byteLength'
 )?.get as ((this: Uint8Array) => number) | undefined
 
-const intrinsicByteLength = (bytes: Uint8Array): number =>
-	typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+// HB-1004 addendum 146: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view (incompatible receiver);
+// that is malformed key material, refused structurally.
+const intrinsicByteLength = (bytes: Uint8Array): number => {
+	try {
+		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
+	} catch {
+		throw new SessionError('bad-key-material', 'key material could not be measured (not a genuine byte view)')
+	}
+}
 
-const copyBytes = (bytes: Uint8Array): Buffer => Buffer.from(bytes.subarray(0, intrinsicByteLength(bytes)))
+// HB-1004 addendum 153: the subarray is taken through the
+// intrinsic TypedArray method captured here, never through a
+// member access on the host view — an own-property subarray
+// getter on a genuine view threw raw out of every copy.
+const typedArraySubarray = Uint8Array.prototype.subarray as (
+	this: Uint8Array,
+	begin?: number,
+	end?: number
+) => Uint8Array
+
+const copyBytes = (bytes: Uint8Array): Buffer => Buffer.from(typedArraySubarray.call(bytes, 0, intrinsicByteLength(bytes)))
+
+// HB-1004 addendum 146: read one host-supplied credentials field,
+// converting a throwing getter into the structured refusal.
+const hostRead = <T>(read: () => T): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (error instanceof SessionError) {
+			throw error
+		}
+
+		throw new SessionError('bad-credentials', 'credentials could not be read (an accessor threw)')
+	}
+}
 
 /** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */
 const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024
+
+// HB-982 addendum 27: the string credential fields take written
+// caps like the byte fields above — an address, a display name and
+// a pairing code are short by construction, and a multi-MiB value
+// is a corrupt or foreign record, not a credential.
+const MAX_ME_ID_LENGTH = 256
+const MAX_ME_NAME_LENGTH = 1024
+const MAX_PAIRING_CODE_LENGTH = 64
+const MAX_PROP_HASH_LENGTH = 256
+
+// HB-974 addenda 7 + 19: epoch-millisecond fields in the
+// credential record take the epoch domain — a safe integer
+// no later than the year-2100 wire ceiling. A fractional or
+// astronomical timestamp (1e308) used to be stored verbatim
+// and poison every later age computation.
+const MAX_EPOCH_MS = 4_102_444_800_000
+
+const isEpochMs = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS
+
+/**
+ * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing
+ * attempt count, shared by the machine's budget cap and
+ * every store that persists the window — a count past it
+ * is a corrupt record, not a spent budget.
+ */
+export const MAX_PAIRING_ATTEMPTS = 1000
 
 /**
  * Normalize one piece of key material to a Buffer of exactly
@@ -75,6 +182,12 @@ const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024
  * SessionError, never a silent coercion.
  */
 export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: number, label: string): Buffer => {
+	// HB-1004 addendum 125: the label rides into template
+	// literals below — a Symbol label from a JS host threw a raw
+	// TypeError there instead of this function's structured
+	// verdict. Render it defensively once.
+	const safeLabel = typeof label === 'string' ? label : safeStringify(label)
+	label = safeLabel
 	let bytes: Buffer
 	if (typeof input === 'string') {
 		// HB-982 addendum 15: judge the encoded length before the
@@ -98,6 +211,18 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 		}
 
 		bytes = Buffer.from(compact, 'base64')
+		// HB-636 addendum 22: only the canonical encoding is
+		// key material — a padding-bits variant or
+		// whitespace-bearing spelling decodes to the same
+		// bytes here yet names a different string everywhere
+		// the material is compared or re-encoded, so the
+		// boundary refuses it instead of silently accepting
+		// two spellings of one key.
+		if (bytes.toString('base64') !== input) {
+			throw new SessionError('bad-key-material', `${label} is not canonical base64 — key material must be raw bytes or canonical base64`, {
+				label
+			})
+		}
 	} else if (input instanceof Uint8Array) {
 		// HB-982 addendum 15: exact-length verdict before the copy.
 		// HB-1004 addendum 69: judged on the intrinsic length, never
@@ -130,19 +255,41 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 }
 
 const normalizePair = (pair: RawKeyPair, label: string): KeyPairBytes => {
-	if (!pair || typeof pair !== 'object') {
+	// HB-975 addendum 32: an array is not a record — a
+	// property-carrying array used to pass the typeof guard and
+	// normalize as a key pair.
+	if (!pair || typeof pair !== 'object' || Array.isArray(pair)) {
 		throw new SessionError('bad-credentials', `credentials are missing the ${label} key pair`)
 	}
 
 	// HB-1004 add. 18: read each field once; a getter changing
 	// between a validation read and a use read must not substitute
 	// unvalidated material for the value that was checked.
-	const publicMaterial = pair.public
-	const privateMaterial = pair.private
+	const publicMaterial = hostRead(() => pair.public)
+	const privateMaterial = hostRead(() => pair.private)
 	return {
 		publicKey: normalizeKeyMaterial(publicMaterial, 32, `${label}.public`),
 		privateKey: normalizeKeyMaterial(privateMaterial, 32, `${label}.private`)
 	}
+}
+
+// HB-795 addenda 24 + 30: two roles share a key pair exactly
+// when their public keys are byte-equal. Compared by index
+// over the intrinsic view, never through a host member
+// (every/subarray) a shadow could divert.
+const samePublicKey = (a: KeyPairBytes, b: KeyPairBytes): boolean => {
+	const length = intrinsicByteLength(a.publicKey)
+	if (length !== intrinsicByteLength(b.publicKey)) {
+		return false
+	}
+
+	for (let index = 0; index < length; index += 1) {
+		if (a.publicKey[index] !== b.publicKey[index]) {
+			return false
+		}
+	}
+
+	return true
 }
 
 /**
@@ -152,7 +299,7 @@ const normalizePair = (pair: RawKeyPair, label: string): KeyPairBytes => {
  * inside the handshake.
  */
 export const normalizeCredentials = (raw: RawCredentials): Credentials => {
-	if (!raw || typeof raw !== 'object') {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
 		throw new SessionError('bad-credentials', 'credentials are missing or not an object')
 	}
 
@@ -162,33 +309,60 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	// getter that changed between reads smuggled an out-of-range
 	// registrationId, an empty me.id, or string key material past
 	// this boundary.
-	const identityKeyRaw = raw.identityKey
-	const noiseKeyRaw = raw.noiseKey
-	const registrationId = raw.registrationId
-	const meRaw = raw.me
-	const advSecretKeyRaw = raw.advSecretKey
-	const accountDetailsRaw = raw.accountDetails
-	const pairingCodeRaw = raw.pairingCode
-	const pairingEphemeralRaw = raw.pairingEphemeralKeyPair
-	const pairingCodeRefRaw = raw.pairingCodeRef
-	const pairingCodeGeneratedAtRaw = raw.pairingCodeGeneratedAt
+	const identityKeyRaw = hostRead(() => raw.identityKey)
+	const noiseKeyRaw = hostRead(() => raw.noiseKey)
+	const registrationId = hostRead(() => raw.registrationId)
+	const meRaw = hostRead(() => raw.me)
+	const advSecretKeyRaw = hostRead(() => raw.advSecretKey)
+	const accountDetailsRaw = hostRead(() => raw.accountDetails)
+	const pairingCodeRaw = hostRead(() => raw.pairingCode)
+	const pairingEphemeralRaw = hostRead(() => raw.pairingEphemeralKeyPair)
+	const pairingCodeRefRaw = hostRead(() => raw.pairingCodeRef)
+	const pairingCodeGeneratedAtRaw = hostRead(() => raw.pairingCodeGeneratedAt)
+	const lastAccountSyncTimestampRaw = hostRead(() => raw.lastAccountSyncTimestamp)
+	const lastPropHashRaw = hostRead(() => raw.lastPropHash)
 	const identityKey = normalizePair(identityKeyRaw, 'identityKey')
 	const noiseKey = normalizePair(noiseKeyRaw, 'noiseKey')
+	// HB-795 add. 24: one keypair serving two roles
+	// (identity, noise, pairing ephemeral) collapses the
+	// separation the roles exist for — the long-term
+	// identity key must never double as the transport or
+	// pairing key. Equal public keys across roles are
+	// refused at this one normalization boundary.
+	if (samePublicKey(identityKey, noiseKey)) {
+		throw new SessionError('bad-credentials', 'identityKey and noiseKey must be different key pairs')
+	}
 	if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(registrationId)}`)
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
 	}
 
 	const creds: Credentials = { identityKey, noiseKey, registrationId }
-	if (meRaw) {
-		const meId = meRaw.id
-		const meName = meRaw.name
-		// HB-1018 addendum 4: whitespace is not an identity.
-		if (typeof meId !== 'string' || meId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(meId)) {
-			throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string')
+	if (meRaw !== undefined) {
+		// HB-975 addenda 15/32: a present me must be a record — a
+		// falsy non-object (or a property-carrying array) used to
+		// be skipped or read as an identity.
+		if (!meRaw || typeof meRaw !== 'object' || Array.isArray(meRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part')
 		}
 
-		if (meName !== undefined && typeof meName !== 'string') {
-			throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`)
+		const meId = hostRead(() => meRaw.id)
+		const meName = hostRead(() => meRaw.name)
+		// HB-1018 addendum 4: whitespace is not an identity.
+		// HB-982 addendum 27: length caps bind here too (see above).
+		// HB-1018 addendum 32: the domain binds too — only a
+		// digit user address is a registered identity.
+		if (
+			typeof meId !== 'string' ||
+			meId.trim().length === 0 ||
+			meId.length > MAX_ME_ID_LENGTH ||
+			/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(meId) ||
+			!isRegisteredIdentityId(meId)
+		) {
+			throw new SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part')
+		}
+
+		if (meName !== undefined && (typeof meName !== 'string' || meName.length > MAX_ME_NAME_LENGTH || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(meName))) {
+			throw new SessionError('bad-credentials', `credentials.me.name must be a string within the length cap, got ${typeof meName}`)
 		}
 
 		creds.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) }
@@ -221,15 +395,23 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	}
 
 	if (pairingCodeRaw !== undefined) {
-		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(pairingCodeRaw)) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string')
+		// HB-982 addendum 27: a pairing code is a short code, not a blob.
+		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap')
 		}
 
 		creds.pairingCode = pairingCodeRaw
 	}
 
 	if (pairingEphemeralRaw !== undefined) {
-		creds.pairingEphemeralKeyPair = normalizePair(pairingEphemeralRaw, 'pairingEphemeralKeyPair')
+		const pairingEphemeralKeyPair = normalizePair(pairingEphemeralRaw, 'pairingEphemeralKeyPair')
+		// HB-795 add. 24: the pairing ephemeral must be its
+		// own key pair too (see the identity/noise check).
+		if (samePublicKey(pairingEphemeralKeyPair, identityKey) || samePublicKey(pairingEphemeralKeyPair, noiseKey)) {
+			throw new SessionError('bad-credentials', 'pairingEphemeralKeyPair must differ from identityKey and noiseKey')
+		}
+
+		creds.pairingEphemeralKeyPair = pairingEphemeralKeyPair
 	}
 
 	if (pairingCodeRefRaw !== undefined) {
@@ -245,11 +427,27 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	}
 
 	if (pairingCodeGeneratedAtRaw !== undefined) {
-		if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp')
+		if (!isEpochMs(pairingCodeGeneratedAtRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be an epoch-millisecond safe integer')
 		}
 
 		creds.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw
+	}
+
+	if (lastAccountSyncTimestampRaw !== undefined) {
+		if (!Number.isSafeInteger(lastAccountSyncTimestampRaw) || lastAccountSyncTimestampRaw < 0) {
+			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be a non-negative safe integer')
+		}
+
+		creds.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+	}
+
+	if (lastPropHashRaw !== undefined) {
+		if (typeof lastPropHashRaw !== 'string' || lastPropHashRaw.trim().length === 0 || lastPropHashRaw.length > MAX_PROP_HASH_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(lastPropHashRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.lastPropHash must be a non-empty string within the length cap')
+		}
+
+		creds.lastPropHash = lastPropHashRaw
 	}
 
 	return creds
@@ -259,8 +457,13 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 	// HB-1004 add. 18/27: read publicKey/privateKey once and hand
 	// the validated locals back, so the copy is made from the same
 	// values that passed the shape check.
-	const publicKey = pair && typeof pair === 'object' ? pair.publicKey : undefined
-	const privateKey = pair && typeof pair === 'object' ? pair.privateKey : undefined
+	// HB-975 addendum 32: an array carrying the fields is not a pair.
+	// HB-1004 addendum 149: the half reads are guarded like
+	// normalizePair's — a throwing key getter escaped raw
+	// from snapshotCredentials instead of the structured
+	// bad-credentials refusal.
+	const publicKey = hostRead(() => (pair && typeof pair === 'object' && !Array.isArray(pair) ? pair.publicKey : undefined))
+	const privateKey = hostRead(() => (pair && typeof pair === 'object' && !Array.isArray(pair) ? pair.privateKey : undefined))
 	// HB-975 add. 4: length is part of the shape — a 1-byte key
 	// used to snapshot cleanly and only fail deep in the handshake.
 	if (
@@ -281,30 +484,44 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	// object from a JS host may not be: dereferencing it blindly would
 	// leak a raw TypeError, and Buffer.from on a string field would
 	// silently re-encode it as UTF-8 key material.
-	if (!creds || typeof creds !== 'object') {
+	if (!creds || typeof creds !== 'object' || Array.isArray(creds)) {
 		throw new SessionError('bad-credentials', 'cannot snapshot missing or non-object credentials')
 	}
 
 	// HB-1004 add. 18/27: snapshot every field exactly once, then
 	// validate and copy that local — a getter changing between the
 	// check and the copy used to store string bytes as key material.
-	const identityPair = requirePairShape(creds.identityKey, 'identityKey')
-	const noisePair = requirePairShape(creds.noiseKey, 'noiseKey')
-	const registrationId = creds.registrationId
-	const meRaw = creds.me
-	const advSecretKeyRaw = creds.advSecretKey
-	const accountDetailsRaw = creds.accountDetails
-	const pairingCodeRaw = creds.pairingCode
-	const pairingEphemeralRaw = creds.pairingEphemeralKeyPair
-	const pairingCodeRefRaw = creds.pairingCodeRef
-	const pairingCodeGeneratedAtRaw = creds.pairingCodeGeneratedAt
+	// HB-1004 addendum 149: the snapshot reads are guarded
+	// like normalizeCredentials' — a throwing top-level
+	// getter (identityKey, me, …) escaped raw from here
+	// instead of the structured bad-credentials refusal.
+	const identityPair = requirePairShape(hostRead(() => creds.identityKey), 'identityKey')
+	const noisePair = requirePairShape(hostRead(() => creds.noiseKey), 'noiseKey')
+	// HB-795 addendum 30: the snapshot boundary takes the
+	// cross-role refusal normalizeCredentials applies — a
+	// snapshot is the pairing rollback source, so material
+	// the normalization boundary rejects must not enter
+	// through it either.
+	if (samePublicKey(identityPair, noisePair)) {
+		throw new SessionError('bad-credentials', 'identityKey and noiseKey must be different key pairs')
+	}
+	const registrationId = hostRead(() => creds.registrationId)
+	const meRaw = hostRead(() => creds.me)
+	const advSecretKeyRaw = hostRead(() => creds.advSecretKey)
+	const accountDetailsRaw = hostRead(() => creds.accountDetails)
+	const pairingCodeRaw = hostRead(() => creds.pairingCode)
+	const pairingEphemeralRaw = hostRead(() => creds.pairingEphemeralKeyPair)
+	const pairingCodeRefRaw = hostRead(() => creds.pairingCodeRef)
+	const pairingCodeGeneratedAtRaw = hostRead(() => creds.pairingCodeGeneratedAt)
+	const lastAccountSyncTimestampRaw = hostRead(() => creds.lastAccountSyncTimestamp)
+	const lastPropHashRaw = hostRead(() => creds.lastPropHash)
 	// HB-975 add. 4: snapshot validation matches normalizeCredentials
 	// — registrationId range, me shape, and the byte-field lengths
 	// were previously unchecked here, so a hand-assembled object
 	// with a string registrationId or numeric me.id snapshotted
 	// cleanly and poisoned every later consumer.
 	if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${String(registrationId)}`)
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
 	}
 
 	if (advSecretKeyRaw !== undefined && (!(advSecretKeyRaw instanceof Uint8Array) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
@@ -331,20 +548,29 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 		},
 		registrationId
 	}
-	if (meRaw) {
-		if (typeof meRaw !== 'object') {
+	if (meRaw !== undefined) {
+		if (!meRaw || typeof meRaw !== 'object' || Array.isArray(meRaw)) {
 			throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string')
 		}
 
-		const meId = meRaw.id
-		const meName = meRaw.name
+		const meId = hostRead(() => meRaw.id)
+		const meName = hostRead(() => meRaw.name)
 		// HB-1018 addendum 4: whitespace is not an identity.
-		if (typeof meId !== 'string' || meId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(meId)) {
-			throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string')
+		// HB-982 addendum 27: the snapshot boundary takes the same
+		// length caps as normalizeCredentials.
+		// HB-1018 addendum 32: and the same domain binding.
+		if (
+			typeof meId !== 'string' ||
+			meId.trim().length === 0 ||
+			meId.length > MAX_ME_ID_LENGTH ||
+			/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(meId) ||
+			!isRegisteredIdentityId(meId)
+		) {
+			throw new SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part')
 		}
 
-		if (meName !== undefined && typeof meName !== 'string') {
-			throw new SessionError('bad-credentials', `credentials.me.name must be a string, got ${typeof meName}`)
+		if (meName !== undefined && (typeof meName !== 'string' || meName.length > MAX_ME_NAME_LENGTH || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(meName))) {
+			throw new SessionError('bad-credentials', `credentials.me.name must be a string within the length cap, got ${typeof meName}`)
 		}
 
 		copy.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) }
@@ -359,8 +585,9 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	}
 
 	if (pairingCodeRaw !== undefined) {
-		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(pairingCodeRaw)) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string')
+		// HB-982 addendum 27: a pairing code is a short code, not a blob.
+		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap')
 		}
 
 		copy.pairingCode = pairingCodeRaw
@@ -368,6 +595,12 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 
 	if (pairingEphemeralRaw !== undefined) {
 		const ephemeralPair = requirePairShape(pairingEphemeralRaw, 'pairingEphemeralKeyPair')
+		// HB-795 addendum 30: the pairing ephemeral is its
+		// own key pair at this boundary too (see above).
+		if (samePublicKey(ephemeralPair, identityPair) || samePublicKey(ephemeralPair, noisePair)) {
+			throw new SessionError('bad-credentials', 'pairingEphemeralKeyPair must differ from identityKey and noiseKey')
+		}
+
 		copy.pairingEphemeralKeyPair = {
 			publicKey: copyBytes(ephemeralPair.publicKey),
 			privateKey: copyBytes(ephemeralPair.privateKey)
@@ -387,14 +620,110 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	}
 
 	if (pairingCodeGeneratedAtRaw !== undefined) {
-		if (!Number.isFinite(pairingCodeGeneratedAtRaw) || pairingCodeGeneratedAtRaw < 0) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be a finite non-negative timestamp')
+		if (!isEpochMs(pairingCodeGeneratedAtRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must be an epoch-millisecond safe integer')
 		}
 
 		copy.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw
 	}
 
+	if (lastAccountSyncTimestampRaw !== undefined) {
+		if (!Number.isSafeInteger(lastAccountSyncTimestampRaw) || lastAccountSyncTimestampRaw < 0) {
+			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be a non-negative safe integer')
+		}
+
+		copy.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+	}
+
+	if (lastPropHashRaw !== undefined) {
+		if (typeof lastPropHashRaw !== 'string' || lastPropHashRaw.trim().length === 0 || lastPropHashRaw.length > MAX_PROP_HASH_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(lastPropHashRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.lastPropHash must be a non-empty string within the length cap')
+		}
+
+		copy.lastPropHash = lastPropHashRaw
+	}
+
 	return copy
+}
+
+const sameByteField = (a: Uint8Array | undefined, b: Uint8Array | undefined): boolean => {
+	if (a === undefined || b === undefined) {
+		return a === b
+	}
+
+	if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
+		return false
+	}
+
+	const length = intrinsicByteLength(a)
+	if (length !== intrinsicByteLength(b)) {
+		return false
+	}
+
+	for (let index = 0; index < length; index += 1) {
+		if (a[index] !== b[index]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+const sameKeyPair = (a: KeyPairBytes | undefined, b: KeyPairBytes | undefined): boolean =>
+	a !== undefined && b !== undefined && sameByteField(a.publicKey, b.publicKey) && sameByteField(a.privateKey, b.privateKey)
+
+/**
+ * HB-924 addendum 2: full content equality over every field
+ * snapshotCredentials carries — identity fields, key material,
+ * provisional pairing fields, and the session-sync marks
+ * (lastAccountSyncTimestamp, lastPropHash) alike. The late-save
+ * repair used to judge a timed-out save by identity alone, so a
+ * stale snapshot that differed from live only in a mark was
+ * treated as already persisted and the store silently regressed
+ * to it. Compared by content because snapshots are copies. A
+ * side that cannot be read (a throwing accessor, an
+ * unmeasurable byte view) is equal to nothing: the repair then
+ * runs, and its save re-validates through snapshotCredentials
+ * and fails structured, best-effort, instead of the divergence
+ * being skipped in silence.
+ */
+export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean => {
+	try {
+		if (!a || typeof a !== 'object' || Array.isArray(a) || !b || typeof b !== 'object' || Array.isArray(b)) {
+			return false
+		}
+
+		if (
+			a.registrationId !== b.registrationId ||
+			a.pairingCode !== b.pairingCode ||
+			a.pairingCodeGeneratedAt !== b.pairingCodeGeneratedAt ||
+			a.lastAccountSyncTimestamp !== b.lastAccountSyncTimestamp ||
+			a.lastPropHash !== b.lastPropHash
+		) {
+			return false
+		}
+
+		if ((a.me === undefined) !== (b.me === undefined) || a.me?.id !== b.me?.id || a.me?.name !== b.me?.name) {
+			return false
+		}
+
+		if (!sameKeyPair(a.identityKey, b.identityKey) || !sameKeyPair(a.noiseKey, b.noiseKey)) {
+			return false
+		}
+
+		const ephemeralEqual =
+			a.pairingEphemeralKeyPair === undefined || b.pairingEphemeralKeyPair === undefined
+				? a.pairingEphemeralKeyPair === b.pairingEphemeralKeyPair
+				: sameKeyPair(a.pairingEphemeralKeyPair, b.pairingEphemeralKeyPair)
+		return (
+			ephemeralEqual &&
+			sameByteField(a.advSecretKey, b.advSecretKey) &&
+			sameByteField(a.accountDetails, b.accountDetails) &&
+			sameByteField(a.pairingCodeRef, b.pairingCodeRef)
+		)
+	} catch {
+		return false
+	}
 }
 
 /** Persistence boundary for credentials. Implementations must store atomically. */
@@ -450,20 +779,27 @@ const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptW
 	// HB-1004 add. 22: read attempts/windowStartedAt once and return
 	// the validated snapshot; storing a later read let a changing
 	// getter persist a window this same store then refused to load.
-	const attempts = window && typeof window === 'object' ? window.attempts : undefined
-	const windowStartedAt = window && typeof window === 'object' ? window.windowStartedAt : undefined
+	// HB-1004 addendum 125: a throwing window getter is the
+	// bad-pairing-window verdict, never a raw escape.
+	let attempts: unknown
+	let windowStartedAt: unknown
+	try {
+		attempts = window && typeof window === 'object' && !Array.isArray(window) ? window.attempts : undefined
+		windowStartedAt = window && typeof window === 'object' && !Array.isArray(window) ? window.windowStartedAt : undefined
+	} catch {
+		throw new SessionError('bad-pairing-window', 'a pairing attempt window could not be read')
+	}
 	if (
 		typeof attempts !== 'number' ||
 		!Number.isSafeInteger(attempts) ||
 		attempts < 0 ||
-		typeof windowStartedAt !== 'number' ||
-		!Number.isFinite(windowStartedAt) ||
-		windowStartedAt < 0 ||
+		attempts > MAX_PAIRING_ATTEMPTS ||
+		!isEpochMs(windowStartedAt) ||
 		isFarFuturePairingWindowStart(windowStartedAt)
 	) {
 		throw new SessionError(
 			'bad-pairing-window',
-			'a pairing attempt window needs a non-negative integer attempts count and a finite windowStartedAt that is not far in the future'
+			'a pairing attempt window needs an attempts count within the written cap and an epoch-millisecond windowStartedAt that is not far in the future'
 		)
 	}
 
@@ -525,37 +861,77 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 		// identityKey/noiseKey/pairingEphemeralKeyPair and dereferenced
 		// a later read, so a getter returning a pair then null threw
 		// a raw TypeError past the structured guard.
-		const identityKey = creds && typeof creds === 'object' ? creds.identityKey : undefined
-		const noiseKey = creds && typeof creds === 'object' ? creds.noiseKey : undefined
-		if (!identityKey || typeof identityKey !== 'object' || !noiseKey || typeof noiseKey !== 'object') {
+		// HB-1004 addendum 153: every snapshot read below is
+		// guarded like normalizeCredentials' — a throwing
+		// identityKey/me/ephemeral getter escaped raw from
+		// this save instead of the bad-credentials refusal.
+		const identityKey = hostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.identityKey : undefined))
+		const noiseKey = hostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.noiseKey : undefined))
+		if (
+			!identityKey ||
+			typeof identityKey !== 'object' ||
+			Array.isArray(identityKey) ||
+			!noiseKey ||
+			typeof noiseKey !== 'object' ||
+			Array.isArray(noiseKey)
+		) {
 			throw new SessionError('bad-credentials', 'cannot save credentials without identityKey and noiseKey pairs')
 		}
 
-		const identityPublic = identityKey.publicKey
-		const identityPrivate = identityKey.privateKey
-		const noisePublic = noiseKey.publicKey
-		const noisePrivate = noiseKey.privateKey
-		const registrationId = creds.registrationId
-		const me = creds.me
-		const advSecretKey = creds.advSecretKey
-		const accountDetails = creds.accountDetails
-		const pairingCode = creds.pairingCode
-		const pairingEphemeralKeyPair = creds.pairingEphemeralKeyPair
-		const pairingCodeRef = creds.pairingCodeRef
-		const pairingCodeGeneratedAt = creds.pairingCodeGeneratedAt
-		const ephemeralPublic = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined
-		const ephemeralPrivate = pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined
+		const identityPublic = hostRead(() => identityKey.publicKey)
+		const identityPrivate = hostRead(() => identityKey.privateKey)
+		const noisePublic = hostRead(() => noiseKey.publicKey)
+		const noisePrivate = hostRead(() => noiseKey.privateKey)
+		const registrationId = hostRead(() => creds.registrationId)
+		const me = hostRead(() => creds.me)
+		const advSecretKey = hostRead(() => creds.advSecretKey)
+		const accountDetails = hostRead(() => creds.accountDetails)
+		const pairingCode = hostRead(() => creds.pairingCode)
+		const pairingEphemeralKeyPair = hostRead(() => creds.pairingEphemeralKeyPair)
+		const pairingCodeRef = hostRead(() => creds.pairingCodeRef)
+		const pairingCodeGeneratedAt = hostRead(() => creds.pairingCodeGeneratedAt)
+		// HB-1035 addendum 7: the session-sync marks travel with
+		// the creds — this raw view dropped them, so the add. 6
+		// dirty-clean saw a perpetually first-seen mark after
+		// every save/load round-trip.
+		const lastAccountSyncTimestamp = hostRead(() => creds.lastAccountSyncTimestamp)
+		const lastPropHash = hostRead(() => creds.lastPropHash)
+		// HB-975 addendum 52: an array is not a pair at this
+		// boundary either. Reading publicKey/privateKey off a
+		// property-carrying array and rebuilding a plain
+		// object laundered exactly the shape
+		// snapshotCredentials refuses into a persisted valid
+		// pair — the two invariant-B boundaries must give
+		// the same verdict on the same input, so refuse any
+		// present non-record ephemeral before its fields are
+		// read, with snapshotCredentials' own verdict.
+		if (
+			pairingEphemeralKeyPair !== undefined &&
+			(!pairingEphemeralKeyPair || typeof pairingEphemeralKeyPair !== 'object' || Array.isArray(pairingEphemeralKeyPair))
+		) {
+			throw new SessionError('bad-credentials', 'credentials.pairingEphemeralKeyPair must be a key pair of 32-byte arrays')
+		}
+
+		const ephemeralPublic = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined))
+		const ephemeralPrivate = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined))
 		// Re-run the normalization boundary on the way in: a Credentials
 		// object assembled by hand is validated exactly like raw input.
+		// HB-975 addendum 15: presence is `!== undefined`, never
+		// truthiness — a falsy-but-present optional field (an empty
+		// advSecretKey string, a null me) used to vanish silently
+		// here while the adapter store refused the same object, so
+		// the two stores diverged on identical input. Present
+		// values now reach the normalization boundary and fail
+		// there, identically everywhere.
 		const rawView: RawCredentials = {
 			identityKey: { public: identityPublic, private: identityPrivate },
 			noiseKey: { public: noisePublic, private: noisePrivate },
 			registrationId,
-			...(me ? { me } : {}),
-			...(advSecretKey ? { advSecretKey } : {}),
-			...(accountDetails ? { accountDetails } : {}),
+			...(me !== undefined ? { me } : {}),
+			...(advSecretKey !== undefined ? { advSecretKey } : {}),
+			...(accountDetails !== undefined ? { accountDetails } : {}),
 			...(pairingCode !== undefined ? { pairingCode } : {}),
-			...(pairingEphemeralKeyPair
+			...(pairingEphemeralKeyPair !== undefined
 				? {
 						pairingEphemeralKeyPair: {
 							public: ephemeralPublic as Uint8Array,
@@ -563,8 +939,10 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 						}
 					}
 				: {}),
-			...(pairingCodeRef ? { pairingCodeRef } : {}),
-			...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {})
+			...(pairingCodeRef !== undefined ? { pairingCodeRef } : {}),
+			...(pairingCodeGeneratedAt !== undefined ? { pairingCodeGeneratedAt } : {}),
+			...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
+			...(lastPropHash !== undefined ? { lastPropHash } : {})
 		}
 		this.stored = snapshotCredentials(normalizeCredentials(rawView))
 	}

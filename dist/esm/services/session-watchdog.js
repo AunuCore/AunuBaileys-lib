@@ -24,6 +24,7 @@
 //     inbound traffic arrives (markInbound), which also closes a
 //     fired episode with a single 'recovered' report.
 import { KernelError } from '../kernel/errors.js';
+import { settleThenable } from '../kernel/thenable.js';
 export const DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = 10 * 60 * 1000;
 export const DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000;
 /** Node's timer ceiling: a delay above this overflows setInterval to ~1 ms (HB-963). */
@@ -41,7 +42,11 @@ const sanitisePositiveMs = (value, fallback) =>
 typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback;
 const probeOrFalse = (probe) => {
     try {
-        return probe();
+        // HB-729 addendum 7: only the boolean true proves the
+        // session usable — a truthy non-boolean probe result
+        // ('false' from an untyped host) read as "connected"
+        // and fired the deaf-session report on no evidence.
+        return probe() === true;
     }
     catch {
         // A throwing probe proves nothing about the session; treating
@@ -50,6 +55,7 @@ const probeOrFalse = (probe) => {
         return false;
     }
 };
+const sharedEpisodeByBus = new WeakMap();
 export class SessionWatchdogService {
     name = 'session-watchdog';
     emit;
@@ -58,17 +64,34 @@ export class SessionWatchdogService {
     isConnected;
     isHealthy;
     nowFn;
-    lastInboundAt;
-    firedForEpisode = false;
+    shared;
     timer;
     constructor(options) {
-        const bus = options?.bus;
+        // HB-975 addendum 29: an array is not an options record.
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+            throw new KernelError('service/invalid-request', 'SessionWatchdogService requires an options object with a bus', {});
+        }
+        // HB-1004 addenda 134/141: a throwing bus/emit/option
+        // getter takes the same structured refusal as a missing
+        // emit function.
+        const hostRead = (read) => {
+            try {
+                return read();
+            }
+            catch (error) {
+                if (error instanceof KernelError) {
+                    throw error;
+                }
+                throw new KernelError('service/invalid-request', 'SessionWatchdogService options could not be read (an accessor threw)', {});
+            }
+        };
+        const bus = hostRead(() => options?.bus);
         // HB-1004 add. 47: snapshot emit once, bound — storing the live
         // bus and re-reading emit at report time let a getter swap in a
         // non-function after validation, so checkNow threw a raw
         // TypeError with the episode already marked fired and the deaf
         // report burned.
-        const emit = typeof bus === 'object' && bus !== null ? bus.emit : undefined;
+        const emit = hostRead(() => typeof bus === 'object' && bus !== null && !Array.isArray(bus) ? bus.emit : undefined);
         if (typeof emit !== 'function') {
             throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {});
         }
@@ -78,20 +101,47 @@ export class SessionWatchdogService {
         // assignment let a getter answer a function first and a
         // non-function (or a throw) second, so construction
         // passed and the first check died raw.
-        const quietAfterMs = options.quietAfterMs;
-        const checkIntervalMs = options.checkIntervalMs;
-        const isConnected = options.isConnected;
-        const isHealthy = options.isHealthy;
-        const now = options.now;
+        const quietAfterMs = hostRead(() => options.quietAfterMs);
+        const checkIntervalMs = hostRead(() => options.checkIntervalMs);
+        const isConnected = hostRead(() => options.isConnected);
+        const isHealthy = hostRead(() => options.isHealthy);
+        const now = hostRead(() => options.now);
         this.quietAfterMs = sanitisePositiveMs(quietAfterMs, DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS);
         this.checkIntervalMs = sanitisePositiveMs(checkIntervalMs, DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS);
+        // HB-975 addendum 17: a present-but-non-function probe or
+        // clock used to be silently replaced by the permissive
+        // default — a host that wired isConnected to a config
+        // string got deaf reports on no evidence. Only an absent
+        // probe defaults.
+        if (isConnected !== undefined && typeof isConnected !== 'function') {
+            throw new KernelError('service/invalid-request', 'SessionWatchdogService isConnected must be a function when supplied', {
+                received: typeof isConnected
+            });
+        }
+        if (isHealthy !== undefined && typeof isHealthy !== 'function') {
+            throw new KernelError('service/invalid-request', 'SessionWatchdogService isHealthy must be a function when supplied', {
+                received: typeof isHealthy
+            });
+        }
+        if (now !== undefined && typeof now !== 'function') {
+            throw new KernelError('service/invalid-request', 'SessionWatchdogService now must be a function when supplied', {
+                received: typeof now
+            });
+        }
         this.isConnected = typeof isConnected === 'function' ? isConnected : () => true;
         this.isHealthy = typeof isHealthy === 'function' ? isHealthy : () => true;
         this.nowFn = typeof now === 'function' ? now : Date.now;
         // The episode clock starts at construction: a session that has
         // never carried traffic is quiet from the moment the watchdog
-        // begins watching it, not from some earlier epoch.
-        this.lastInboundAt = this.safeNow();
+        // begins watching it, not from some earlier epoch. A
+        // sibling watchdog over the same bus joins the
+        // episode already running (HB-795 add. 24).
+        let shared = sharedEpisodeByBus.get(bus);
+        if (shared === undefined) {
+            shared = { lastInboundAt: this.safeNow(), firedForEpisode: false };
+            sharedEpisodeByBus.set(bus, shared);
+        }
+        this.shared = shared;
     }
     start() {
         if (this.timer !== undefined) {
@@ -123,19 +173,26 @@ export class SessionWatchdogService {
     }
     /** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
     markInbound() {
-        this.lastInboundAt = this.safeNow();
-        if (this.firedForEpisode) {
-            // HB-676 add. 30: isolate a throwing host bus.emit and
-            // clear the episode only once the recovered report
-            // actually left — clearing first burned the report
-            // and threw raw into the inbound path.
+        this.shared.lastInboundAt = this.safeNow();
+        if (this.shared.firedForEpisode) {
+            // HB-698 addendum 29: close the episode BEFORE the
+            // emit — a handler calling markInbound (or
+            // checkNow) from inside the recovered report used
+            // to re-enter with the episode still fired and
+            // emit a second report for the same episode. A
+            // throwing emit re-arms the episode so the next
+            // markInbound retries the report (HB-676 add. 30).
+            this.shared.firedForEpisode = false;
             try {
-                this.emit('session.watchdog', { state: 'recovered' });
-                this.firedForEpisode = false;
+                // HB-676 addendum 79: settle the emit result —
+                // a host bus whose emit is async (assignable
+                // to void) and rejects orphaned that
+                // rejection with no owner. A synchronous
+                // throw still lands in the catch below.
+                settleThenable(this.emit('session.watchdog', { state: 'recovered' }));
             }
             catch {
-                // Episode stays fired; the next markInbound retries
-                // the recovered report.
+                this.shared.firedForEpisode = true;
             }
         }
     }
@@ -144,29 +201,42 @@ export class SessionWatchdogService {
         if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
             return false;
         }
-        const quietForMs = this.safeNow() - this.lastInboundAt;
-        if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.firedForEpisode) {
+        const quietForMs = this.safeNow() - this.shared.lastInboundAt;
+        if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.shared.firedForEpisode) {
             return false;
         }
-        // HB-676 add. 30: isolate a throwing host bus.emit and mark
-        // the episode fired only once the deaf report actually
-        // left — marking first burned the report (never retried)
-        // and threw raw to the caller / interval.
+        // HB-698 addendum 29: mark the episode fired BEFORE
+        // the emit — a handler calling checkNow from inside
+        // the deaf report used to emit a second deaf report
+        // for the same episode, and a handler calling
+        // markInbound left the episode fired over fresh
+        // traffic, arming a phantom recovered. A throwing
+        // emit un-marks the episode (HB-676 add. 30: the
+        // report is retried, never burned) unless inbound
+        // traffic already closed it during the emit.
+        const episodeStamp = this.shared.lastInboundAt;
+        this.shared.firedForEpisode = true;
         try {
-            this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` });
+            // HB-676 addendum 79: settle the emit result (see
+            // markInbound) — the episode stays marked fired
+            // before the emit, and only a synchronous throw
+            // un-marks it below.
+            settleThenable(this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` }));
         }
         catch {
+            if (this.shared.lastInboundAt === episodeStamp) {
+                this.shared.firedForEpisode = false;
+            }
             return false;
         }
-        this.firedForEpisode = true;
         return true;
     }
     getState() {
         return {
-            lastInboundAt: this.lastInboundAt,
-            quietForMs: this.safeNow() - this.lastInboundAt,
+            lastInboundAt: this.shared.lastInboundAt,
+            quietForMs: this.safeNow() - this.shared.lastInboundAt,
             running: this.timer !== undefined,
-            firedForEpisode: this.firedForEpisode
+            firedForEpisode: this.shared.firedForEpisode
         };
     }
     safeNow() {

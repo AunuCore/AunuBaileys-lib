@@ -35,6 +35,25 @@ import test from 'node:test'
 import { MemoryCredsStore, normalizeCredentials, snapshotCredentials } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+
+// HB-625 addendum 19: saves prove the record shape, so valid
+// saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 import {
 	BoundedMap,
 	MemoryAuthKeyValueStore,
@@ -48,7 +67,16 @@ import {
 
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
 const b64 = (value) => Buffer.from(value).toString('base64')
-const pair = (fill) => ({ publicKey: bytes(32, fill), privateKey: bytes(32, fill + 1) })
+// HB-625 addendum 19: save/migration boundaries prove pair
+// consistency, so the fill-keyed pairs below are genuine
+// pairs from a donor pool (copies — tests mutate them).
+const poolDonor = new EngineSignalProvider(new InMemorySignalStore())
+const genuinePool = (await poolDonor.generatePreKeys(1000, 32)).map((record) => record.keyPair)
+const poolPair = (fill) => genuinePool[Math.abs(fill) % genuinePool.length]
+const pair = (fill) => ({
+	publicKey: new Uint8Array(poolPair(fill).publicKey.slice(1)),
+	privateKey: new Uint8Array(poolPair(fill).privateKey)
+})
 // HB-625 add. 8: pre-key records carry 33-byte prefixed public keys.
 // HB-625 add. 10: the 0x05 prefix is part of the shape now.
 const pub33 = (fill) => {
@@ -56,8 +84,14 @@ const pub33 = (fill) => {
 	key[0] = 0x05
 	return key
 }
-const pair33 = (fill) => ({ publicKey: pub33(fill), privateKey: bytes(32, fill + 1) })
-const rawPair = (fill) => ({ public: bytes(32, fill), private: bytes(32, fill + 1) })
+const pair33 = (fill) => ({
+	publicKey: new Uint8Array(poolPair(fill).publicKey),
+	privateKey: new Uint8Array(poolPair(fill).privateKey)
+})
+const rawPair = (fill) => ({
+	public: new Uint8Array(poolPair(fill).publicKey.slice(1)),
+	private: new Uint8Array(poolPair(fill).privateKey)
+})
 const creds = (fill = 1) => ({
 	identityKey: pair(fill),
 	noiseKey: pair(fill + 2),
@@ -115,7 +149,7 @@ const baseResult = () => ({
 	creds: creds(),
 	preKeys: [{ keyId: 2, keyPair: pair(10) }],
 	signedPreKey: { keyId: 7, keyPair: pair(20), signature: bytes(64, 8) },
-	sessions: [{ address: '111.1', serialized: '{"v":1}' }],
+	sessions: [{ address: '111.1', serialized: SESSION_TEXT }],
 	peerIdentities: [{ identifier: '222.1', identityKey: pub33(9) }],
 	senderKeys: [
 		{
@@ -278,7 +312,7 @@ test('HB-717 add. 2: 0-byte accountDetails is rejected at save, in both stores',
 
 const prefillSessions = async (backend, count) => {
 	for (let i = 0; i < count; i += 1) {
-		await backend.set(`default:session:s${String(i).padStart(4, '0')}`, '{"v":1}')
+		await backend.set(`default:session:s${String(i).padStart(4, '0')}`, SESSION_TEXT)
 	}
 }
 
@@ -299,7 +333,7 @@ test('HB-725 add. 3: victims deleted before a partial failure are still notified
 	}
 	const evicted = []
 	const auth = makeAuthStateFromStore(backend, { onEvict: (eviction) => evicted.push(eviction.key) })
-	await auth.signalStore.saveSession('zzzz.1', '{"v":2}')
+	await auth.signalStore.saveSession('zzzz.1', SESSION_TEXT)
 	assert.deepEqual(evicted, ['session:s0000'], 'the deleted victim is surfaced despite the later failure')
 	assert.equal(auth.evictionCounts().session, 1)
 	assert.equal(await inner.get('default:session:s0000'), undefined)
@@ -327,7 +361,7 @@ test('HB-676 add. 22: an async onEvict rejection is swallowed in all three store
 			}
 		})
 		for (let i = 0; i < 2001; i += 1) {
-			await memory.saveSession(`s${i}.1`, '{"v":1}')
+			await memory.saveSession(`s${i}.1`, SESSION_TEXT)
 		}
 
 		const backend = new MemoryAuthKeyValueStore()
@@ -337,7 +371,7 @@ test('HB-676 add. 22: an async onEvict rejection is swallowed in all three store
 				throw new Error('adapter hook failed')
 			}
 		})
-		await adapter.signalStore.saveSession('zzzz.1', '{"v":2}')
+		await adapter.signalStore.saveSession('zzzz.1', SESSION_TEXT)
 
 		await new Promise((resolve) => setTimeout(resolve, 30))
 		assert.equal(unhandled, 0, 'no hook rejection may escape unhandled')
@@ -398,7 +432,7 @@ test('HB-1004 add. 2: a queued pre-key save encodes the record as handed in', as
 	await second
 	const loaded = await auth.signalStore.loadPreKey(2)
 	assert.equal(loaded.keyId, 2)
-	assert.equal(loaded.keyPair.publicKey[1], 40, 'the queued encode must not see the mutation')
+	assert.deepEqual(Uint8Array.from(loaded.keyPair.publicKey), Uint8Array.from(pair33(40).publicKey), 'the queued encode must not see the mutation')
 })
 
 test('HB-1004 add. 2/9: applyMigration applies the snapshot, not mid-apply mutations', async () => {
@@ -484,7 +518,7 @@ test('HB-1004 add. 18: normalizeCredentials/snapshotCredentials store the valida
 	const snapshotInput = creds()
 	seqProp(snapshotInput, 'identityKey', [pair(50), { publicKey: 'string-key-material', privateKey: 'x' }])
 	const snapshot = snapshotCredentials(snapshotInput)
-	assert.equal(snapshot.identityKey.publicKey[0], 50)
+	assert.deepEqual(Uint8Array.from(snapshot.identityKey.publicKey), Uint8Array.from(pair(50).publicKey))
 	assert.equal(snapshot.identityKey.publicKey.length, 32)
 })
 
@@ -508,8 +542,8 @@ test('HB-1004 add. 18: store/client methods are snapshotted at construction', as
 	}
 	seqProp(backend, 'get', [(key) => inner.get(key), 'not-a-function'])
 	const auth = makeAuthStateFromStore(backend)
-	await auth.signalStore.saveSession('111.1', '{"v":1}')
-	assert.equal(await auth.signalStore.loadSession('111.1'), '{"v":1}')
+	await auth.signalStore.saveSession('111.1', SESSION_TEXT)
+	assert.equal(await auth.signalStore.loadSession('111.1'), SESSION_TEXT)
 
 	const rows = []
 	const client = { query: async () => rows }
@@ -541,7 +575,7 @@ test('HB-1004 add. 22: adapter onEvict getter fn-then-non-fn still delivers', as
 	const options = {}
 	seqProp(options, 'onEvict', [(eviction) => evicted.push(eviction.key), 'not-a-function'])
 	const auth = makeAuthStateFromStore(backend, options)
-	await auth.signalStore.saveSession('zzzz.1', '{"v":2}')
+	await auth.signalStore.saveSession('zzzz.1', SESSION_TEXT)
 	assert.deepEqual(evicted, ['session:s0000'])
 })
 
@@ -564,13 +598,13 @@ test('HB-1004 add. 22: raw-view identity getter pair-then-null cannot throw raw'
 	const input = creds()
 	seqProp(input, 'identityKey', [pair(80), null])
 	await auth.credsStore.save(input)
-	assert.equal((await auth.credsStore.load()).identityKey.publicKey[0], 80)
+	assert.deepEqual(Uint8Array.from((await auth.credsStore.load()).identityKey.publicKey), Uint8Array.from(pair(80).publicKey))
 
 	const memory = new MemoryCredsStore()
 	const memoryInput = creds()
 	seqProp(memoryInput, 'noiseKey', [pair(90), null])
 	await memory.save(memoryInput)
-	assert.equal((await memory.load()).noiseKey.publicKey[0], 90)
+	assert.deepEqual(Uint8Array.from((await memory.load()).noiseKey.publicKey), Uint8Array.from(pair(90).publicKey))
 })
 
 // ---- HB-1004 add. 27 ---------------------------------------------------------
@@ -623,11 +657,11 @@ test('HB-1004 add. 27: snapshot optional fields and sender-key skipped list are 
 // ---- HB-1004 add. 32 ---------------------------------------------------------
 
 test('HB-1004 add. 32: applyMigration dedup keys come from the snapshot read', async () => {
-	const getterSession = { serialized: '{"v":"getter"}' }
+	const getterSession = { serialized: SESSION_TEXT }
 	seqProp(getterSession, 'address', ['111.1', '111.1', '222.1'])
 	const result = {
 		...baseResult(),
-		sessions: [getterSession, { address: '111.1', serialized: '{"v":"plain"}' }],
+		sessions: [getterSession, { address: '111.1', serialized: SESSION_TEXT }],
 		peerIdentities: [],
 		senderKeys: [],
 		preKeys: [],
@@ -638,7 +672,7 @@ test('HB-1004 add. 32: applyMigration dedup keys come from the snapshot read', a
 	const summary = await applyMigration(result, targets)
 	assert.equal(summary.sessions, 1, 'first wins under the snapshot address')
 	const sessionCalls = targets.calls.filter(([name]) => name === 'session')
-	assert.deepEqual(sessionCalls, [['session', '111.1', '{"v":"getter"}']])
+	assert.deepEqual(sessionCalls, [['session', '111.1', SESSION_TEXT]])
 })
 
 // ---- HB-1004 add. 39 ---------------------------------------------------------
@@ -648,12 +682,12 @@ test('HB-1004 add. 39: encodePreKey keyPair and pairingEphemeral raw-view are re
 	const record = { keyId: 5 }
 	seqProp(record, 'keyPair', [pair33(100), null])
 	await auth.signalStore.savePreKey(record)
-	assert.equal((await auth.signalStore.loadPreKey(5)).keyPair.publicKey[1], 100)
+	assert.deepEqual(Uint8Array.from((await auth.signalStore.loadPreKey(5)).keyPair.publicKey), Uint8Array.from(pair33(100).publicKey))
 
 	const input = { ...creds(), pairingCode: '12345678' }
 	seqProp(input, 'pairingEphemeralKeyPair', [pair(110), null])
 	await auth.credsStore.save(input)
-	assert.equal((await auth.credsStore.load()).pairingEphemeralKeyPair.publicKey[0], 110)
+	assert.deepEqual(Uint8Array.from((await auth.credsStore.load()).pairingEphemeralKeyPair.publicKey), Uint8Array.from(pair(110).publicKey))
 })
 
 test('HB-1004 add. 39: result.creds/signedPreKey are read once by applyMigration', async () => {
@@ -667,7 +701,7 @@ test('HB-1004 add. 39: result.creds/signedPreKey are read once by applyMigration
 	assert.equal(summary.signedPreKey, true)
 	assert.ok(targets.calls.some(([name]) => name === 'signedPreKey'), 'the signed pre-key actually lands')
 	const identity = targets.calls.find(([name]) => name === 'identity')
-	assert.equal(identity[1].publicKey[1], 1, 'identity seeding uses the same creds that were saved')
+	assert.deepEqual(Uint8Array.from(identity[1].publicKey.slice(1)), Uint8Array.from(firstCreds.identityKey.publicKey), 'identity seeding uses the same creds that were saved')
 })
 
 test('HB-1004 add. 39: Mongo/Redis methods are snapshotted at construction', async () => {
@@ -702,9 +736,9 @@ test('HB-1004 add. 39: signingPrivateKey and saveIdentity keys are read once', a
 	// junk after the first read.
 	const donorStore = new InMemorySignalStore()
 	const donor = new EngineSignalProvider(donorStore)
-	await donor.createGroupSession('group@g.us')
-	await donor.encryptForGroup('group@g.us', new TextEncoder().encode('m1'))
-	const genuine = await donorStore.loadSenderKeyState('own:group@g.us')
+	await donor.createGroupSession('120363001@g.us')
+	await donor.encryptForGroup('120363001@g.us', new TextEncoder().encode('m1'))
+	const genuine = await donorStore.loadSenderKeyState('own:120363001@g.us')
 	const state = { ...genuine }
 	seqProp(state, 'signingPrivateKey', [genuine.signingPrivateKey, bytes(32, 9)])
 	await auth.signalStore.saveSenderKeyState('peer:g:111.1', state)
@@ -713,8 +747,12 @@ test('HB-1004 add. 39: signingPrivateKey and saveIdentity keys are read once', a
 		[...genuine.signingPrivateKey]
 	)
 
-	const identity = { privateKey: bytes(32, 2) }
-	seqProp(identity, 'publicKey', [pub33(1), pub33(9)])
+	// The save boundary proves pair consistency (HB-625
+	// addendum 19), so the first read is a genuine public key
+	// and the flip lands on junk after it.
+	const genuineIdentity = await donor.identityKeyPair()
+	const identity = { privateKey: genuineIdentity.privateKey }
+	seqProp(identity, 'publicKey', [genuineIdentity.publicKey, pub33(9)])
 	await auth.signalStore.saveIdentity(identity)
-	assert.equal((await auth.signalStore.loadIdentity()).publicKey[1], 1)
+	assert.equal((await auth.signalStore.loadIdentity()).publicKey[1], genuineIdentity.publicKey[1])
 })

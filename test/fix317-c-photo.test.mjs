@@ -14,21 +14,30 @@
 // ever uploading again.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { buildMessageProto } from '../dist/esm/services/message-proto.js'
 import { PhotoReactions } from '../dist/esm/services/photo-reactions.js'
 
-const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
-const webp2 = new Uint8Array([0x52, 0x49, 0x46, 0x46, 5, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 1])
+// HB-1037 addendum 2 fixture amendment: real VP8L containers
+// (a bare RIFF/WEBP header is no longer a webp sticker).
+const webp = new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
+const webp2 = new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f0ac002000000000000000000000000', 'hex'))
 const key = { chat: '628111@s.whatsapp.net', id: 'M1' }
-const good = () => ({
-	url: 'https://mmg.example.test/v/x',
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+// HB-957 addendum 3 + HB-1018 addendum 86 (G50): the
+// descriptor names the bytes it describes (10x12 canvas)
+// and carries a media key, so the encoder trial passes.
+const good = (bytes = webp) => ({
+	url: 'https://mmg.whatsapp.net/v/x',
 	mimetype: 'image/webp',
-	fileSha256: new Uint8Array(32).fill(7),
+	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
+	mediaKey: new Uint8Array(32).fill(2),
 	directPath: '/v/x',
-	width: 512,
-	height: 512
+	width: 10,
+	height: 12
 })
 const defer = () => {
 	let resolve
@@ -66,7 +75,7 @@ test('HB-698 add. 25: dispose during the sleep between sends stops the next reac
 	const gate = defer()
 	let sends = 0
 	const reactions = new PhotoReactions({
-		upload: async () => good(),
+		upload: async (bytes) => good(bytes),
 		send: async () => {
 			sends += 1
 		},
@@ -86,7 +95,7 @@ test('HB-698 add. 25: dispose during a send await stops the next reaction', asyn
 	const gate = defer()
 	let sends = 0
 	const reactions = new PhotoReactions({
-		upload: async () => good(),
+		upload: async (bytes) => good(bytes),
 		send: async () => {
 			sends += 1
 			if (sends === 1) {
@@ -111,7 +120,7 @@ test('HB-698 add. 25: dispose during the second sticker prepare sends nothing an
 	const reactions = new PhotoReactions({
 		upload: () => {
 			uploads += 1
-			return uploads === 1 ? Promise.resolve(good()) : gate.promise
+			return uploads === 1 ? Promise.resolve(good(webp)) : gate.promise
 		},
 		send: async () => {
 			sends += 1
@@ -122,7 +131,7 @@ test('HB-698 add. 25: dispose during the second sticker prepare sends nothing an
 	await tick()
 	assert.equal(uploads, 2)
 	reactions.dispose()
-	gate.resolve(good())
+	gate.resolve(good(webp2))
 	await rejectsWithCode(pending, 'runtime/photo-reaction-disposed')
 	assert.equal(sends, 0)
 	assert.equal(reactions.cachedUploads, 0)
@@ -151,7 +160,7 @@ test('HB-698 add. 25: dispose during the converter await never starts the upload
 test('HB-698 add. 25 control: a normal run still sends, and dispose before the call still refuses', async () => {
 	let sends = 0
 	const reactions = new PhotoReactions({
-		upload: async () => good(),
+		upload: async (bytes) => good(bytes),
 		send: async (_chat, content) => {
 			sends += 1
 			buildMessageProto(content)
@@ -221,11 +230,12 @@ test('HB-974 add. 2 control: a fully populated valid descriptor encodes, sends a
 				...good(),
 				fileEncSha256: new Uint8Array(32).fill(1),
 				mediaKey: new Uint8Array(32).fill(2),
-				fileLength: 1234,
+				fileLength: webp.length,
 				mediaKeyTimestamp: 1700000000,
-				jpegThumbnail: new Uint8Array([0xff, 0xd8, 0xff]),
-				caption: 'hi',
-				isAnimated: true,
+				// HB-729 addendum 14 (G50): jpegThumbnail/caption
+				// have no sticker wire slot and now refuse
+				// instead of dropping silently.
+				isAnimated: false,
 				isAvatar: false,
 				isLottie: false,
 				emojis: 'x'

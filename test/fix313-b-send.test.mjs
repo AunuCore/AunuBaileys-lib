@@ -128,14 +128,17 @@ class StubSignal {
 	async processGroupDistribution() {}
 
 	async encryptForPeer(peerId, protoBytes) {
-		this.encryptPeerIds.push(peerId)
-		const hangMs = this.firstEncryptHangByPeer.get(peerId)
-		if (hangMs !== undefined && !this.hungPeers.has(peerId)) {
-			this.hungPeers.add(peerId)
+		// HB-1045: the service addresses per-device session
+		// slots; this rig keys behaviour by the bare peer name.
+		const barePeerId = peerId.replace(/\.\d+$/, '')
+		this.encryptPeerIds.push(barePeerId)
+		const hangMs = this.firstEncryptHangByPeer.get(barePeerId)
+		if (hangMs !== undefined && !this.hungPeers.has(barePeerId)) {
+			this.hungPeers.add(barePeerId)
 			await sleep(hangMs)
 		}
 
-		const err = this.encryptErrorByPeer.get(peerId)
+		const err = this.encryptErrorByPeer.get(barePeerId)
 		if (err !== undefined) {
 			throw err
 		}
@@ -160,7 +163,7 @@ class StubSignal {
 	}
 
 	async resetPeer(peerId) {
-		this.resetPeerIds.push(peerId)
+		this.resetPeerIds.push(peerId.replace(/\.\d+$/, ''))
 	}
 
 	async decryptFromPeer() {
@@ -329,8 +332,12 @@ test('HB-955: the same peer under a device form and under a linked LID form is d
 	port.identity.link(B_JID, B_LID)
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [`${B_ID}:5@s.whatsapp.net`, B_LID] })
 	const distributions = port.messages().filter((node) => node.attrs.to !== GROUP)
-	assert.equal(distributions.length, 1, 'two spellings of one peer collapse to one distribution')
-	assert.equal(encryptCountFor(signal, B_ID), 1, 'one 1:1 encryption for the peer')
+	// HB-1045: device 5 and the LID-named primary are distinct
+	// session slots — each device receives its own distribution
+	// under its own session; the peer is still supplied once
+	// per device, never twice to the same slot.
+	assert.equal(distributions.length, 2, 'one distribution per device slot of the peer')
+	assert.equal(encryptCountFor(signal, B_ID), 2, 'one 1:1 encryption per device slot')
 	assert.equal(port.groupFrames().length, 1)
 	service.dispose()
 })

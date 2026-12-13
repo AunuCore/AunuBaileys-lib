@@ -25,7 +25,9 @@
 // silently coerced.
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
 import { snapshotPlainValue } from './content.js';
 import { stanzaErrorOf } from './iq.js';
@@ -60,11 +62,16 @@ const reqString = (value, what) => {
     }
     return value;
 };
+/** Local bound on a scheduled identifier (chat id / message id), mirroring the tree's identifier cap. */
+const MAX_SCHEDULED_ID_LENGTH = 256;
 /** HB-1018 addendum 11: the scheduled id is an identifier — whitespace-only or whitespace-bearing values are ghost ids. */
 const reqIdString = (value, what) => {
     const text = reqString(value, what);
-    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
-        fail('invalid-input', `${what} must not contain whitespace`, { what });
+    // HB-1031 addendum 1: the identifier is length-capped too —
+    // an uncapped chatId/id rode into envelopes and registry keys
+    // verbatim on both the encode and decode sides.
+    if (text.length > MAX_SCHEDULED_ID_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
+        fail('invalid-input', `${what} must not contain whitespace and must fit the ${MAX_SCHEDULED_ID_LENGTH}-character identifier cap`, { what });
     }
     return text;
 };
@@ -75,21 +82,58 @@ const reqSafeInt = (value, what) => {
     return value;
 };
 const requireRevealKey = (value) => {
-    if (!(value instanceof Uint8Array) || value.length !== REVEAL_KEY_LENGTH) {
+    // HB-1004 addendum 89: judge the intrinsic length — a 16-byte
+    // key claiming 32 through a shadowed length passed this gate
+    // and died as a raw crypto RangeError at cipher construction.
+    if (!(value instanceof Uint8Array) || intrinsicByteLength(value) !== REVEAL_KEY_LENGTH) {
         fail('reveal-key-invalid', `a reveal key must be exactly ${REVEAL_KEY_LENGTH} bytes`, {
-            length: value instanceof Uint8Array ? value.length : -1
+            length: value instanceof Uint8Array ? intrinsicByteLength(value) : -1
         });
     }
-    return value;
+    return copyIntrinsicBytes(value);
+};
+// ---- target and window validation ----------------------------------------------
+/**
+ * HB-795 addendum 35: the canonical spelling of a scheduling
+ * target — device-stripped, with digit user parts free of
+ * leading zeros. Registry keys, envelopes and lookups all
+ * carry this form, so one chat has one registry entry set
+ * however the caller spelled it: keyed verbatim, '123@…',
+ * '00123@…' and '123:5@…' held three per-chat caps for one
+ * chat, and a canonical cancel missed ghost-spelled
+ * entries. An unparseable value returns unchanged;
+ * scheduledTargetKindOf refuses it.
+ */
+const canonicalScheduledChatId = (chatId) => {
+    const parsed = parseJid(chatId);
+    if (parsed === undefined) {
+        return chatId;
+    }
+    const user = parsed.user
+        .split('-')
+        .map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
+        .join('-');
+    return `${user}@${parsed.server}`;
 };
 /** Classify a scheduling target: a newsletter address gets the newsletter window; a user or group address is a chat. Anything else cannot be scheduled to. */
 export const scheduledTargetKindOf = (chatId) => {
     const id = reqIdString(chatId, 'scheduled chatId');
     const kind = classifyAddress(id);
-    if (kind === 'newsletter') {
+    // HB-1031 addendum 2: the domain alone is not the
+    // binding — a non-digit user part ('abc@s.whatsapp.net')
+    // classified as a user and scheduled to a ghost peer.
+    // The user part takes the digit shape its domain
+    // carries everywhere else in the tree.
+    const parsed = parseJid(id);
+    const digitUser = parsed !== undefined && /^\d+$/.test(parsed.user);
+    const digitGroup = parsed !== undefined && /^\d+(-\d+)?$/.test(parsed.user);
+    if (kind === 'newsletter' && digitUser) {
         return 'newsletter';
     }
-    if (kind === 'user-pn' || kind === 'user-lid' || kind === 'group') {
+    if ((kind === 'user-pn' || kind === 'user-lid') && digitUser) {
+        return 'chat';
+    }
+    if (kind === 'group' && digitGroup) {
         return 'chat';
     }
     return fail('invalid-target', `scheduled messages need a chat or newsletter address, got address kind "${kind}"`, { chatId: id });
@@ -197,7 +241,10 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
         fail('invalid-input', 'encryptWithRevealKey options must be an object when supplied');
     }
     const key = requireRevealKey(revealKey);
-    if (!(plaintext instanceof Uint8Array) || plaintext.length === 0) {
+    // HB-1004 addendum 89: an empty plaintext claiming bytes
+    // through a shadowed length encrypted to a payload this
+    // module's own decrypt then refused.
+    if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) === 0) {
         fail('invalid-input', 'encryptWithRevealKey requires a non-empty Uint8Array plaintext');
     }
     // HB-1004 addendum 28: read the IV exactly once and copy
@@ -207,12 +254,15 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
     const suppliedIv = options.iv;
     let iv;
     if (suppliedIv !== undefined) {
-        if (!(suppliedIv instanceof Uint8Array) || suppliedIv.length !== GCM_IV_LENGTH) {
+        // HB-1004 addendum 89: a short IV claiming 12 bytes
+        // through a shadowed length encrypted under the short
+        // IV and produced a payload decrypt could not read back.
+        if (!(suppliedIv instanceof Uint8Array) || intrinsicByteLength(suppliedIv) !== GCM_IV_LENGTH) {
             fail('reveal-iv-invalid', `a supplied reveal IV must be exactly ${GCM_IV_LENGTH} bytes`, {
-                length: suppliedIv instanceof Uint8Array ? suppliedIv.length : -1
+                length: suppliedIv instanceof Uint8Array ? intrinsicByteLength(suppliedIv) : -1
             });
         }
-        iv = new Uint8Array(suppliedIv);
+        iv = copyIntrinsicBytes(suppliedIv);
     }
     else {
         iv = new Uint8Array(randomBytes(GCM_IV_LENGTH));
@@ -233,12 +283,14 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
  */
 export const decryptWithRevealKey = (payload, revealKey) => {
     const key = requireRevealKey(revealKey);
-    if (!(payload instanceof Uint8Array) || payload.length <= GCM_IV_LENGTH + GCM_TAG_LENGTH) {
+    // HB-1004 addendum 89: measure and slice by the intrinsic
+    // length — a shadowed claim mis-sliced the IV/tag boundary.
+    if (!(payload instanceof Uint8Array) || intrinsicByteLength(payload) <= GCM_IV_LENGTH + GCM_TAG_LENGTH) {
         fail('reveal-decrypt-failed', 'a reveal payload must carry an IV, a ciphertext and a GCM tag', {
-            length: payload instanceof Uint8Array ? payload.length : -1
+            length: payload instanceof Uint8Array ? intrinsicByteLength(payload) : -1
         });
     }
-    const bytes = payload;
+    const bytes = copyIntrinsicBytes(payload);
     const iv = bytes.subarray(0, GCM_IV_LENGTH);
     const tag = bytes.subarray(bytes.length - GCM_TAG_LENGTH);
     const body = bytes.subarray(GCM_IV_LENGTH, bytes.length - GCM_TAG_LENGTH);
@@ -274,7 +326,10 @@ export const encodeScheduledMessage = (input, revealKey) => {
     // must all name the same message. A getter chatId used to
     // register under one chat and encode another, and a getter
     // album items list passed the 1-media cap then encoded 2.
-    const chatId = reqIdString(record['chatId'], 'scheduled chatId');
+    // HB-795 addendum 35: the envelope (and its encoded
+    // bytes) carries the canonical chat spelling, so the
+    // firing host never receives a ghost-spelled target.
+    const chatId = canonicalScheduledChatId(reqIdString(record['chatId'], 'scheduled chatId'));
     const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled sendAtSeconds');
     const nowSeconds = reqSafeInt(record['nowSeconds'], 'scheduled nowSeconds');
     const rawContent = record['content'];
@@ -316,6 +371,17 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
     // duplicated envelope fields (first-wins used to let a ghost
     // field shadow the real one), whitespace/control-bearing
     // chatId/id, and a send time outside the safe-integer range.
+    // HB-1031 addendum 1: fields outside the recorded 1–4 layout
+    // are refused too (a forged field 99 rode through silently),
+    // the chatId is classified exactly like the encoder's target
+    // check (a broadcast address the encoder rejects decoded
+    // cleanly), and both identifiers take the encoder's length
+    // cap.
+    for (const entry of fields) {
+        if (entry.field !== 1 && entry.field !== 2 && entry.field !== 3 && entry.field !== 4) {
+            fail('invalid-envelope', 'a scheduled envelope carries a field outside the recorded layout', { field: entry.field });
+        }
+    }
     for (const field of [1, 2, 3, 4]) {
         if (fields.filter((entry) => entry.field === field).length > 1) {
             fail('invalid-envelope', 'a scheduled envelope field must not be duplicated', { field });
@@ -327,13 +393,20 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
     const id = fString(fields, 4);
     if (chatId === undefined ||
         chatId.length === 0 ||
-        /[\s\u0000-\u001f\u007f]/.test(chatId) ||
+        chatId.length > MAX_SCHEDULED_ID_LENGTH ||
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatId) ||
         sendAtSeconds === undefined ||
         !Number.isSafeInteger(sendAtSeconds) ||
         sendAtSeconds < 0 ||
         payload === undefined ||
-        (id !== undefined && (id.length === 0 || /[\s\u0000-\u001f\u007f]/.test(id)))) {
+        (id !== undefined && (id.length === 0 || id.length > MAX_SCHEDULED_ID_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)))) {
         fail('invalid-envelope', 'a scheduled envelope needs a chat id, a send time and an encrypted payload');
+    }
+    try {
+        scheduledTargetKindOf(chatId);
+    }
+    catch {
+        fail('invalid-envelope', 'a scheduled envelope chat id is not a schedulable target');
     }
     const protoBytes = decryptWithRevealKey(payload, revealKey);
     let content;
@@ -372,7 +445,14 @@ export const buildConditionalRevealMessage = (input, revealKey) => {
 export const buildScheduledMsgMetaNode = (meta) => {
     const record = reqRecord(meta, 'scheduled meta');
     const id = reqIdString(record['id'], 'scheduled meta id');
-    const chatId = reqString(record['chatId'], 'scheduled meta chatId');
+    // HB-1018 addendum 31: chatId is an identifier — reqString let
+    // ' ' and C0/DEL-bearing addresses into the meta node.
+    // HB-1031 addendum 2: the meta node names a scheduling
+    // target, so it takes the same target binding the
+    // encode/decode paths enforce — a status, foreign or
+    // non-digit address used to ride verbatim.
+    const chatId = reqIdString(record['chatId'], 'scheduled meta chatId');
+    scheduledTargetKindOf(chatId);
     const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled meta sendAtSeconds');
     return { tag: 'scheduled', attrs: { id, to: chatId, send_at: String(sendAtSeconds) }, content: [] };
 };
@@ -386,9 +466,15 @@ export const buildScheduledMsgMetaNode = (meta) => {
  */
 export const buildUnscheduleProtocolMessage = (input) => {
     const record = reqRecord(input, 'unschedule input');
+    // HB-1031 addendum 2: same target binding as the meta
+    // builder — an unschedule descriptor for a ghost target
+    // cancels nothing that could ever have been scheduled.
+    const chatId = reqIdString(record['chatId'], 'unschedule chatId');
+    scheduledTargetKindOf(chatId);
     return {
         kind: 'unschedule',
-        chatId: reqString(record['chatId'], 'unschedule chatId'),
+        // HB-1018 addendum 31: same identifier binding as the meta builder.
+        chatId,
         scheduledId: reqIdString(record['scheduledId'], 'unschedule scheduledId')
     };
 };
@@ -461,7 +547,11 @@ export class ScheduledMessageRegistry {
             ...(rawId !== undefined ? { id: rawId } : {}),
             ...(rawIv !== undefined ? { iv: rawIv } : {})
         };
-        const chatId = reqString(snapshotInput.chatId, 'scheduled chatId');
+        // HB-795 addendum 35: one canonical registry key per
+        // chat — the cap, the duplicate-id check and the
+        // envelope all judge the same spelling.
+        const chatId = canonicalScheduledChatId(reqString(snapshotInput.chatId, 'scheduled chatId'));
+        snapshotInput.chatId = chatId;
         const existing = this.chats.get(chatId);
         if (existing !== undefined && existing.size >= SCHEDULED_PER_CHAT_CAP) {
             fail('chat-cap-exceeded', `chat ${chatId} already holds the recorded cap of ${SCHEDULED_PER_CHAT_CAP} scheduled messages`, {
@@ -510,7 +600,10 @@ export class ScheduledMessageRegistry {
         if (record['kind'] !== 'unschedule') {
             fail('invalid-input', 'cancel requires an unschedule descriptor from buildUnscheduleProtocolMessage');
         }
-        const chatId = reqString(record['chatId'], 'unschedule chatId');
+        // HB-795 addendum 35: cancel looks up the canonical
+        // key, so any spelling of the chat cancels the entry
+        // any other spelling registered.
+        const chatId = canonicalScheduledChatId(reqString(record['chatId'], 'unschedule chatId'));
         const scheduledId = reqIdString(record['scheduledId'], 'unschedule scheduledId');
         const chat = this.chats.get(chatId);
         if (chat === undefined) {
@@ -545,10 +638,10 @@ export class ScheduledMessageRegistry {
         return due.sort((a, b) => a.sendAtSeconds - b.sendAtSeconds || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     }
     count(chatId) {
-        return this.chats.get(chatId)?.size ?? 0;
+        return this.chats.get(canonicalScheduledChatId(chatId))?.size ?? 0;
     }
     list(chatId) {
-        return [...(this.chats.get(chatId)?.values() ?? [])].map(copyEntry);
+        return [...(this.chats.get(canonicalScheduledChatId(chatId))?.values() ?? [])].map(copyEntry);
     }
     dispose() {
         this.chats.clear();

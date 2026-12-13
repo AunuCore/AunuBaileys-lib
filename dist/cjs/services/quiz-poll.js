@@ -49,7 +49,9 @@ const buildQuizPoll = (input) => {
     // The name getter used to answer validation with a real name
     // and the descriptor/pollCreation reads with '' and a number.
     const name = record['name'];
-    if (typeof name !== 'string' || name.length === 0) {
+    // HB-1018 addendum 52: a blank or control-bearing name
+    // names no quiz.
+    if (typeof name !== 'string' || name.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name)) {
         fail('quiz-invalid-input', 'a quiz poll requires a non-empty name');
     }
     const values = record['values'];
@@ -68,7 +70,7 @@ const buildQuizPoll = (input) => {
         }
     }
     for (const value of valuesSnapshot) {
-        if (typeof value !== 'string' || value.length === 0) {
+        if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
             fail('quiz-invalid-input', 'every quiz poll option must be a non-empty string');
         }
     }
@@ -125,7 +127,8 @@ const copyDescriptor = (descriptor) => {
     const hideVoters = record['hideVoters'];
     const canAddOption = record['canAddOption'];
     if (typeof name !== 'string' ||
-        name.length === 0 ||
+        name.trim().length === 0 ||
+        /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name) ||
         !Array.isArray(values) ||
         values.length === 0 ||
         !pollCreation ||
@@ -134,9 +137,15 @@ const copyDescriptor = (descriptor) => {
         typeof canAddOption !== 'boolean') {
         fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll');
     }
+    // HB-950 addendum 4: the copy mirrors buildQuizPoll's
+    // domain — a forged descriptor with a single value (or
+    // past the option cap) was stored whole.
+    if (values.length < 2 || values.length > MAX_POLL_OPTIONS) {
+        fail('quiz-invalid-input', `a quiz descriptor requires between 2 and ${MAX_POLL_OPTIONS} option names`);
+    }
     const valuesSnapshot = [...values];
     for (const value of valuesSnapshot) {
-        if (typeof value !== 'string' || value.length === 0) {
+        if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
             fail('quiz-invalid-input', 'a quiz descriptor values must be non-empty strings');
         }
     }
@@ -154,13 +163,34 @@ const copyDescriptor = (descriptor) => {
     if (typeof creationName !== 'string' || !Array.isArray(creationOptions)) {
         fail('quiz-invalid-input', 'a quiz descriptor pollCreation must carry a name and options');
     }
+    // HB-950 addendum 4: the pollCreation half is validated
+    // to the same domain buildQuizPoll writes — an empty
+    // creation name, non-string options, or a selectableCount
+    // outside [1, options] (or a non-number silently dropped)
+    // used to be stored as a descriptor no builder made. The
+    // creation mirrors the descriptor's own name/values, and
+    // selectableCount is exactly the builder's graded-quiz 1.
+    if (creationName !== name) {
+        fail('quiz-invalid-input', 'a quiz descriptor pollCreation name must match the descriptor name');
+    }
+    const creationOptionsSnapshot = [...creationOptions];
+    if (creationOptionsSnapshot.length !== valuesSnapshot.length ||
+        creationOptionsSnapshot.some((option, index) => option !== valuesSnapshot[index])) {
+        fail('quiz-invalid-input', 'a quiz descriptor pollCreation options must match the descriptor values');
+    }
+    if (selectableCount !== undefined && selectableCount !== 1) {
+        fail('quiz-invalid-input', 'a quiz descriptor pollCreation selectableCount must be 1 when present');
+    }
+    if ((correctAnswerIndex === undefined) !== (selectableCount === undefined)) {
+        fail('quiz-invalid-input', 'a quiz descriptor pollCreation selectableCount must be present exactly for a graded quiz');
+    }
     const copy = {
         name: name,
         values: [...valuesSnapshot],
         pollCreation: {
             name: creationName,
-            options: [...creationOptions],
-            ...(typeof selectableCount === 'number' ? { selectableCount } : {})
+            options: [...creationOptionsSnapshot],
+            ...(selectableCount !== undefined ? { selectableCount: 1 } : {})
         },
         hideVoters: hideVoters,
         canAddOption: canAddOption

@@ -24,45 +24,114 @@
 // is capped (maxQueueSize, default 500 — HB-615): a send that
 // arrives at a full queue rejects with 'runtime/send-queue-full'
 // instead of growing the list without bound.
-import { KernelError } from '../kernel/errors.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { KernelError, safeStringify } from '../kernel/errors.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { snapshotPlainValue } from './content.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
+// HB-1004 addendum 82: stringifying a foreign error can itself
+// throw (a throwing message getter, a hostile toString) — inside
+// the pump's failure capture that raw throw escaped the per-entry
+// guard and stranded the entry. Render defensively and cap it.
+const safeErrorMessage = (error) => {
+    try {
+        const text = error instanceof Error ? error.message : String(error);
+        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+    }
+    catch {
+        return 'unknown error';
+    }
+};
 const MINUTE_MS = 60_000;
 const MAX_CHAT_TIMESTAMPS = 1_000;
+/** Chat-id length cap at the queue gate (HB-982 addendum 93), mirroring the send path's caller-string cap: an overlong chat id is no address the send port could ever accept. */
+const MAX_CHAT_ID_LENGTH = 256;
+/**
+ * HB-858 addendum 7: the queue gate binds the target like
+ * the send path does — a known chat domain with a digit
+ * user part (the named broadcast `status` included, group
+ * ids in their dash form). A ghost chat id used to pass the
+ * gate, wait out its pacing, stamp the per-minute window,
+ * and only then earn the port's refusal, delaying the next
+ * legitimate send by a full window.
+ */
+const isDigitChatAddress = (value) => {
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (parsed.server) {
+        case 's.whatsapp.net':
+        case 'hosted':
+        case 'lid':
+        case 'hosted.lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'g.us':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
+};
+/**
+ * HB-858 addendum 7: the per-chat pacing key is the chat's
+ * canonical spelling — device-stripped and
+ * leading-zero-normalised. Keyed on the raw string, the
+ * bare and device forms of one peer held separate gaps and
+ * the per-chat delay was evadable by spelling alone.
+ */
+const pacingKeyOf = (chatId) => {
+    const parsed = parseJid(chatId);
+    if (parsed === undefined) {
+        return chatId;
+    }
+    const user = parsed.user
+        .split('-')
+        .map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
+        .join('-');
+    return `${user}@${parsed.server}`;
+};
 const MAX_TIMER_MS = 2_147_483_647;
+// HB-974 addendum 20: the queue sanitizers take the count
+// domain — a fractional cap or gap used to be floored
+// silently, so the pacing in force was never the pacing
+// configured (a maxPerMinute of 1.9 capped at 1).
 const sanitizeGap = (value, what) => {
     if (value === undefined) {
         return 0;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        fail('send-queue-invalid-options', `${what} must be a finite non-negative number`, { [what]: String(value) });
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        fail('send-queue-invalid-options', `${what} must be a non-negative safe integer`, { [what]: safeStringify(value) });
     }
-    return Math.min(MAX_TIMER_MS, Math.floor(value));
+    return Math.min(MAX_TIMER_MS, value);
 };
 const sanitizePerMinute = (value) => {
     if (value === undefined) {
         return undefined;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
-        fail('send-queue-invalid-options', 'maxPerMinute must be a finite number of at least 1', { maxPerMinute: String(value) });
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_PER_MINUTE_LIMIT) {
+        fail('send-queue-invalid-options', `maxPerMinute must be an integer in 1..${MAX_PER_MINUTE_LIMIT}`, { maxPerMinute: safeStringify(value) });
     }
-    return Math.floor(value);
+    return value;
 };
+const MAX_PER_MINUTE_LIMIT = 100_000;
 const DEFAULT_MAX_QUEUE_SIZE = 500;
 const MAX_QUEUE_SIZE_LIMIT = 100_000;
 const sanitizeQueueSize = (value) => {
     if (value === undefined) {
         return DEFAULT_MAX_QUEUE_SIZE;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1 || value > MAX_QUEUE_SIZE_LIMIT) {
-        fail('send-queue-invalid-options', `maxQueueSize must be a finite integer in 1..${MAX_QUEUE_SIZE_LIMIT}`, {
-            maxQueueSize: String(value)
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_SIZE_LIMIT) {
+        fail('send-queue-invalid-options', `maxQueueSize must be an integer in 1..${MAX_QUEUE_SIZE_LIMIT}`, {
+            maxQueueSize: safeStringify(value)
         });
     }
-    return Math.floor(value);
+    return value;
 };
 // The default pacing wait is owned by the queue instance (below) so
 // dispose() can clear its timer; there is no module-level sleep whose
@@ -96,18 +165,32 @@ export class SendQueue {
         // HB-842: the options argument is validated like the port —
         // null used to throw a raw TypeError reading .minDelayMs
         // below (the default only covers undefined).
-        if (!options || typeof options !== 'object') {
+        // HB-975 addenda 28/47: an array is not an options record.
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
             fail('send-queue-invalid-options', 'SendQueue options must be an object when present');
         }
         // HB-1004 addendum 28: snapshot every option exactly
         // once — a getter `now` used to validate as a function
         // and store 42, so every send rejected at pump time.
-        const minDelayMs = options.minDelayMs;
-        const perChatDelayMs = options.perChatDelayMs;
-        const maxPerMinute = options.maxPerMinute;
-        const maxQueueSize = options.maxQueueSize;
-        const nowOption = options.now;
-        const sleepOption = options.sleep;
+        // HB-1004 addendum 126: the snapshot reads are guarded — a
+        // throwing options getter escaped raw from the constructor.
+        let minDelayMs;
+        let perChatDelayMs;
+        let maxPerMinute;
+        let maxQueueSize;
+        let nowOption;
+        let sleepOption;
+        try {
+            minDelayMs = options.minDelayMs;
+            perChatDelayMs = options.perChatDelayMs;
+            maxPerMinute = options.maxPerMinute;
+            maxQueueSize = options.maxQueueSize;
+            nowOption = options.now;
+            sleepOption = options.sleep;
+        }
+        catch {
+            fail('send-queue-invalid-options', 'SendQueue options could not be read');
+        }
         this.port = port;
         this.minDelayMs = sanitizeGap(minDelayMs, 'minDelayMs');
         this.perChatDelayMs = sanitizeGap(perChatDelayMs, 'perChatDelayMs');
@@ -146,10 +229,18 @@ export class SendQueue {
         }
         // HB-1018 addendum 1: a whitespace-bearing chatId is no
         // address — it used to ride through to the send port.
-        if (typeof chatId !== 'string' || chatId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId)) {
-            return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a non-empty chatId'));
+        // HB-982 addendum 93: the length cap joins the same gate —
+        // a 100,000-character chatId was accepted and stored as a
+        // pacing-map key, though the send path refuses it.
+        // HB-858 addendum 7: the digit chat binding joins it
+        // too — a ghost chatId is refused here, before any
+        // pacing wait or window stamp, instead of burning a
+        // per-minute slot on a send that can never leave.
+        if (typeof chatId !== 'string' || chatId.length === 0 || chatId.length > MAX_CHAT_ID_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatId) || !isDigitChatAddress(chatId)) {
+            return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a chatId naming a recorded chat address'));
         }
-        if (!content || typeof content !== 'object') {
+        // HB-975 addenda 28/47: an array is not a content record.
+        if (!content || typeof content !== 'object' || Array.isArray(content)) {
             return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a content object'));
         }
         if (this.entries.length >= this.maxQueueSize) {
@@ -242,7 +333,10 @@ export class SendQueue {
                     }
                     const startedAt = this.safeNow();
                     this.lastGlobalStartAt = startedAt;
-                    this.lastChatStartAt.set(entry.chatId, startedAt);
+                    // HB-858 addendum 7: the per-chat stamp keys
+                    // on the canonical spelling, matching
+                    // waitForSlot's lookup.
+                    this.lastChatStartAt.set(pacingKeyOf(entry.chatId), startedAt);
                     // Start times are recorded ONLY when a per-minute cap
                     // is configured (HB-610): the rolling window is the
                     // array's only reader, and uncapped it was pushed on
@@ -252,7 +346,10 @@ export class SendQueue {
                         this.recentStarts.push(startedAt);
                     }
                     try {
-                        entry.resolve(await this.port(entry.chatId, entry.content));
+                        // HB-676 addendum 53: adopt the port result so a
+                        // then() returning a rejected promise cannot
+                        // orphan that rejection.
+                        entry.resolve(await adoptThenable(this.port(entry.chatId, entry.content)));
                     }
                     catch (error) {
                         entry.reject(error);
@@ -262,7 +359,7 @@ export class SendQueue {
                     entry.reject(error instanceof KernelError
                         ? error
                         : new KernelError('runtime/send-queue-wait-failed', 'the send queue pacing wait failed for this entry', {
-                            cause: error instanceof Error ? error.message : String(error)
+                            cause: safeErrorMessage(error)
                         }));
                 }
             }
@@ -282,8 +379,16 @@ export class SendQueue {
      * the pattern content.ts already uses for its injected clock.
      */
     safeNow() {
-        const value = this.now();
-        return Number.isFinite(value) ? value : Date.now();
+        // HB-1004 addendum 109: a clock that throws when called
+        // degrades to the wall clock — the raw throw used to
+        // escape the pacing wait as a foreign error.
+        try {
+            const value = this.now();
+            return Number.isFinite(value) ? value : Date.now();
+        }
+        catch {
+            return Date.now();
+        }
     }
     /** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
     async waitForSlot(chatId) {
@@ -308,7 +413,7 @@ export class SendQueue {
             if (this.lastGlobalStartAt !== undefined) {
                 waitMs = Math.max(waitMs, this.lastGlobalStartAt + this.minDelayMs - now);
             }
-            const lastChat = this.lastChatStartAt.get(chatId);
+            const lastChat = this.lastChatStartAt.get(pacingKeyOf(chatId));
             if (lastChat !== undefined) {
                 waitMs = Math.max(waitMs, lastChat + this.perChatDelayMs - now);
             }
@@ -361,7 +466,9 @@ export class SendQueue {
      */
     pacingSleep(ms) {
         if (this.sleep !== undefined) {
-            return Promise.race([this.sleep(ms), this.disposedSignal]);
+            // HB-676 addendum 47: adopt before racing so a then()
+            // returning a rejected promise cannot orphan it.
+            return Promise.race([adoptThenable(this.sleep(ms)), this.disposedSignal]);
         }
         return new Promise((resolve) => {
             this.pacingResolve = resolve;

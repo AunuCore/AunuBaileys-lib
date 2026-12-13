@@ -9,6 +9,7 @@
 // Fully offline: fake ports + fake fetches only.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { MediaService } from '../dist/esm/services/media.js'
@@ -105,14 +106,67 @@ const webp = () => {
 	return out
 }
 
-const descriptor = () => ({ url: 'https://mmg.whatsapp.net/v/stk', fileSha256: new Uint8Array(32).fill(7) })
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+// HB-1018 addendum 86 (G50): descriptors carry a media key — keyless media no longer encodes.
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	return new Uint8Array([
+		...page(0x02, 0, 0, head),
+		...page(0x00, 0, 1, tags),
+		...page(0x00, 960, 2, new Uint8Array([8, 1, 2, 3])),
+		...page(0x04, 1920, 3, new Uint8Array([8, 2, 3, 4]))
+	])
+})()
+
+const descriptor = (bytes) => ({ url: 'https://mmg.whatsapp.net/v/stk', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(7) })
 
 test('HB-1004 add. 50: the sticker upload port cannot mutate the returned bytes or content', async () => {
 	let uploadedCopy
 	const built = await buildSticker(async (bytes) => {
 		uploadedCopy = new Uint8Array(bytes)
+		const answer = descriptor(bytes)
 		bytes[0] = 0x58
-		return descriptor()
+		return answer
 	}, webp())
 	assert.deepEqual([...built.bytes], [...uploadedCopy])
 	assert.notEqual(built.content.sticker, built.sticker)
@@ -121,7 +175,7 @@ test('HB-1004 add. 50: the sticker upload port cannot mutate the returned bytes 
 })
 
 test('HB-1004 add. 50: sound-sticker content does not alias the returned sticker/audio', async () => {
-	const built = await buildSoundSticker(async () => descriptor(), webp(), new Uint8Array([1, 2, 3, 4]))
+	const built = await buildSoundSticker(async (bytes) => descriptor(bytes), webp(), oggAudio)
 	assert.notEqual(built.content.stickerAudio.sticker, built.sticker)
 	assert.notEqual(built.content.stickerAudio.audio, built.audio)
 	built.audio.url = 'https://evil.example.test/a'

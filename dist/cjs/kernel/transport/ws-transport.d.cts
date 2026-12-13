@@ -16,6 +16,17 @@ export interface WsTransportOptions {
     reconnect?: BackoffOptions | false;
 }
 type Handler<T> = (value: T) => void;
+/**
+ * Snapshot and validate caller-supplied upgrade headers
+ * (HB-982 addendum 48): at most MAX_WS_HEADERS entries, bounded
+ * name/value lengths and a bounded total, no control bytes in
+ * either (a CR/LF in a value is header injection into the
+ * upgrade request). Anything else is a structured bad-options
+ * refusal at construction, never a raw socket-library throw at
+ * connect time. The walk stops at the cap instead of
+ * materialising the whole record first.
+ */
+export declare const snapshotWsHeaders: (headers: unknown) => Record<string, string>;
 export declare class WsTransport implements Transport {
     private socket;
     private _state;

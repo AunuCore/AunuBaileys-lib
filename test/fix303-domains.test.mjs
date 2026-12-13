@@ -439,11 +439,11 @@ test('HB-713: a devices notification routes the delta to onDevicesUpdate', async
 	port.emitNode(
 		'notification',
 		notif('N-DEV-1', ACTOR, 'devices', [
-			node('update', { device_hash: 'x' }, [node('device', { jid: '6281111111111@s.whatsapp.net:1' })])
+			node('update', { device_hash: 'x' }, [node('device', { jid: '6281111111111:1@s.whatsapp.net' })])
 		])
 	)
 	await flush()
-	assert.deepEqual(updates, [{ user: ACTOR, action: 'update', devices: ['6281111111111@s.whatsapp.net:1'] }])
+	assert.deepEqual(updates, [{ user: ACTOR, action: 'update', devices: ['6281111111111:1@s.whatsapp.net'] }])
 	assert.deepEqual(events, [])
 	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })
@@ -627,7 +627,12 @@ test('HB-686 control: sendPresenceUpdate with a known identity still sends and e
 	await presence.sendPresenceUpdate('available')
 	assert.equal(port.sent.length, 1)
 	assert.equal(port.sent[0].tag, 'presence')
-	assert.deepEqual(events, [{ id: '111@s.whatsapp.net', presences: {} }])
+	// HB-795 addendum 38 (G49): the self-echo now carries
+	// its state under the canonical id, like the inbound shape.
+	assert.equal(events.length, 1)
+	assert.equal(events[0].id, '111@s.whatsapp.net')
+	assert.equal(events[0].presences['111@s.whatsapp.net'].lastKnownPresence, 'available')
+	assert.equal(typeof events[0].presences['111@s.whatsapp.net'].lastSeen, 'number')
 })
 
 // ---- HB-689: voip observer isolation ---------------------------------------------------

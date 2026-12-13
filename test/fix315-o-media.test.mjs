@@ -68,10 +68,12 @@ const vp8l = () => {
 	out.set(body, 12)
 	return out
 }
-const descriptor = (url, directPath) => async () => ({
+// HB-957 addendum 2 fixture amendment: the descriptor hash
+// is the SHA-256 of the bytes handed to the port.
+const descriptor = (url, directPath) => async (bytes) => ({
 	url,
 	directPath,
-	fileSha256: sha,
+	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
 	fileEncSha256: sha,
 	mediaKey: new Uint8Array(32)
 })

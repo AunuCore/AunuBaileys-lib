@@ -34,7 +34,7 @@ export declare class BoundedMap<K, V> {
     private readonly onEvict;
     private notifyingEvictions;
     private evictionNoticeSuppressed;
-    private lastNotifiedEvictedKeys;
+    private lastNotifiedEvicted;
     constructor(options: BoundedMapOptions<K, V>);
     get size(): number;
     get(key: K): V | undefined;
@@ -47,6 +47,18 @@ export declare class BoundedMap<K, V> {
      * entry back would ping-pong evictions without bound.
      */
     private notifyEvictions;
+    /**
+     * HB-759 addendum 3: whether a set landing while suppression
+     * holds is the hook rescuing an entry it was just told about.
+     * A rescue writes back the identical value that was evicted;
+     * a set carrying any other value under a freed key is genuine
+     * reuse by the map's owner, and the victim it displaces must
+     * be notified like any other eviction. Sets made during
+     * delivery itself never reach this check — the
+     * notifyingEvictions guard in notifyEvictions already owns
+     * those.
+     */
+    private isRescueHop;
     has(key: K): boolean;
     delete(key: K): boolean;
     clear(): void;

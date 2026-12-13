@@ -17,7 +17,10 @@
 // the dual-package hazard rule). Sending is optional: a builder built
 // with a sender port can `send(jid)`; without one, `send` refuses with
 // a structured error while `build()` keeps working offline.
+import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { buildOutgoing, snapshotPlainValue } from './content.js';
 import {} from './message-proto.js';
 import { compileRichMessage } from './rich-message.js';
@@ -70,10 +73,21 @@ const reqText = (value, what, max = MAX_BUILDER_TEXT_LENGTH) => {
     // passed the length-only guard and encoded as a ghost
     // button; whitespace-only is not text. Internal spaces in
     // real text stay legal.
-    if (typeof value !== 'string' || value.trim().length === 0 || value.length > max) {
+    // HB-1018 addendum 52: the control/C1/bidi/zero-width
+    // class is not builder text either — a bidi button id
+    // rode into paramsJson verbatim.
+    if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) || value.length > max) {
         fail('builder-invalid-input', `${what} must be a non-empty string of at most ${max} characters`, { what });
     }
     return value;
+};
+/** Identifier-shaped builder fields (button ids, copy codes) additionally refuse whitespace anywhere. */
+const reqIdText = (value, what, max = MAX_BUILDER_LABEL_LENGTH) => {
+    const text = reqText(value, what, max);
+    if (/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
+        fail('builder-invalid-input', `${what} must not contain whitespace or invisible characters`, { what });
+    }
+    return text;
 };
 const reqLabel = (value, what) => reqText(value, what, MAX_BUILDER_LABEL_LENGTH);
 const reqUrl = (value, what) => {
@@ -88,14 +102,39 @@ const reqUrl = (value, what) => {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         fail('builder-invalid-input', `${what} must be a valid http(s) URL`, { what });
     }
+    // HB-878 addendum 14: userinfo rode verbatim into the
+    // wire params (url + merchant_url) — credentials in a
+    // builder URL are refused, never shipped to the peer.
+    if (parsed.username !== '' || parsed.password !== '') {
+        fail('builder-invalid-input', `${what} must not carry URL userinfo credentials`, { what });
+    }
     return url;
+};
+/**
+ * HB-953 addendum 3: a send target is an address in a known
+ * chat domain with a digit user part — a ghost domain
+ * (`999@evil.example`), a non-digit user (`abc@s.whatsapp.net`),
+ * the status broadcast, or an empty-user `@newsletter` used
+ * to pass the '@' check and reach the sender port verbatim.
+ */
+const isDigitChatTarget = (value) => {
+    const kind = classifyAddress(value);
+    const parsed = parseJid(value);
+    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
+        parsed !== undefined &&
+        /^\d+$/.test(parsed.user));
 };
 const reqJid = (value) => {
     // HB-1018 add. 6: a whitespace-bearing target (' @lid')
     // passed the includes('@') check and was handed to the
     // sender port as an address; no address carries whitespace.
-    if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value) || !value.includes('@')) {
-        fail('builder-invalid-input', 'send target must be a non-empty JID string', { what: 'jid' });
+    // HB-982 addendum 85: the length is capped at the same 256
+    // the send path enforces — a 100.000-digit target reached
+    // the sender port verbatim here while MessagesService.send
+    // refused the identical string. The cap sits before the
+    // parse so an overlong value is never walked at all.
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_BUILDER_LABEL_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) || !value.includes('@') || !isDigitChatTarget(value)) {
+        fail('builder-invalid-input', 'send target must be a chat address in a known domain with a digit user part', { what: 'jid' });
     }
     return value;
 };
@@ -108,7 +147,7 @@ const sendVia = async (sender, jidInput, built) => {
     // fix, rich/sticker): a non-object sender, or one without a
     // send() method, would otherwise throw a raw TypeError out of
     // every builder's send().
-    if (typeof sender !== 'object' || sender === null) {
+    if (typeof sender !== 'object' || sender === null || Array.isArray(sender)) {
         return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
     }
     // HB-1004 addendum 64: read sender.send exactly once and pin
@@ -134,11 +173,18 @@ const sendVia = async (sender, jidInput, built) => {
     // the delivered bytes differ from build()'s protoBytes despite
     // the shared secret. With both options forwarded, the bytes
     // that leave are the bytes build() returned (invariant D).
-    return send.call(sender, jid, built.content, {
+    // HB-676 addendum 84: the sender result is adopted, not
+    // returned raw — native assimilation of a foreign thenable
+    // discards whatever its then() returns, so a thenable handing
+    // back a rejected promise orphaned that rejection while this
+    // send reported whatever the callbacks said. Adoption settles
+    // the returned value too, the tree's standing isolation rule
+    // at host boundaries.
+    return adoptThenable(send.call(sender, jid, built.content, {
         legacyInteractive: true,
         mentionFormat: 'keep',
         ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
-    });
+    }));
 };
 /**
  * Fluent rich-response builder. Text primitives compile through the
@@ -170,24 +216,64 @@ export class AIRichBuilder {
         return this;
     }
     addTable(rows) {
-        if (!Array.isArray(rows)) {
-            fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
-        }
-        // Copy so later caller mutation cannot rewrite a built message.
-        const copied = rows.map((row) => {
-            if (!Array.isArray(row)) {
-                return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
+        // HB-1004 addendum 164: the host array is snapshotted
+        // inside a guard — an element getter that throws used to
+        // escape raw, with no code, from a builder whose every
+        // other refusal is structured. Cells are validated as
+        // strings at add time too: deferring the type verdict to
+        // build() let an unusable primitive sit in state until
+        // compile time. Copy so later caller mutation cannot
+        // rewrite a built message.
+        let copied;
+        try {
+            if (!Array.isArray(rows)) {
+                fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
             }
-            return [...row];
-        });
+            copied = rows.map((row) => {
+                if (!Array.isArray(row)) {
+                    return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
+                }
+                return [...row].map((cell) => {
+                    if (typeof cell !== 'string') {
+                        return fail('builder-invalid-input', 'table cells must be strings', { what: 'rows' });
+                    }
+                    return cell;
+                });
+            });
+        }
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            return fail('builder-invalid-input', 'table rows could not be read (an accessor threw)', { what: 'rows' });
+        }
         this.state.primitives.push({ kind: 'table', rows: copied });
         return this;
     }
     addSuggest(suggestions) {
-        if (!Array.isArray(suggestions)) {
-            fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' });
+        // HB-1004 addendum 164: the same guarded snapshot as
+        // addTable — a throwing element getter escaped raw from
+        // the bare spread, and a non-string suggestion was only
+        // refused at build() time.
+        let copied;
+        try {
+            if (!Array.isArray(suggestions)) {
+                fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' });
+            }
+            copied = [...suggestions].map((suggestion) => {
+                if (typeof suggestion !== 'string') {
+                    return fail('builder-invalid-input', 'suggestions must be strings', { what: 'suggestions' });
+                }
+                return suggestion;
+            });
         }
-        this.state.primitives.push({ kind: 'suggestions', suggestions: [...suggestions] });
+        catch (err) {
+            if (err instanceof KernelError) {
+                throw err;
+            }
+            return fail('builder-invalid-input', 'suggestions could not be read (an accessor threw)', { what: 'suggestions' });
+        }
+        this.state.primitives.push({ kind: 'suggestions', suggestions: copied });
         return this;
     }
     build() {
@@ -240,7 +326,7 @@ export class ButtonBuilder {
         return this;
     }
     addReply(label, id) {
-        this.pushAction({ kind: 'reply', label: reqLabel(label, 'label'), id: reqText(id, 'id', MAX_BUILDER_LABEL_LENGTH) });
+        this.pushAction({ kind: 'reply', label: reqLabel(label, 'label'), id: reqIdText(id, 'id') });
         return this;
     }
     addUrl(label, url) {
@@ -248,7 +334,7 @@ export class ButtonBuilder {
         return this;
     }
     addCopy(label, code) {
-        this.pushAction({ kind: 'copy', label: reqLabel(label, 'label'), code: reqText(code, 'code', MAX_BUILDER_LABEL_LENGTH) });
+        this.pushAction({ kind: 'copy', label: reqLabel(label, 'label'), code: reqIdText(code, 'code') });
         return this;
     }
     pushAction(action) {
@@ -359,7 +445,7 @@ export class ButtonV2Builder {
                 what: 'buttons'
             });
         }
-        this.state.buttons.push({ buttonId: reqText(id, 'id', MAX_BUILDER_LABEL_LENGTH), displayText: reqLabel(label, 'label') });
+        this.state.buttons.push({ buttonId: reqIdText(id, 'id'), displayText: reqLabel(label, 'label') });
         return this;
     }
     build() {
@@ -462,9 +548,32 @@ export class CarouselBuilder {
             // HB-982 addendum 14: deferred facets per card are a
             // handful by construction; cap the snapshot at the
             // rich-submessage bound instead of accepting 100,000.
+            // HB-1003 addendum 1: each entry is shape-validated and
+            // snapshotted like the card content beside it — a null
+            // or malformed entry used to ride into build() output
+            // verbatim, and the caller's live entry object let a
+            // post-addCard mutation rewrite the next build.
             const deferred = [];
             for (const entry of rawDeferred) {
-                deferred.push(entry);
+                if (!isRecord(entry)) {
+                    fail('builder-invalid-input', 'carousel card deferred entries must be records from ButtonBuilder.toCard()', { what: 'cards.deferred' });
+                }
+                const entryRecord = entry;
+                const entryIndex = entryRecord['index'];
+                const entryKind = entryRecord['kind'];
+                const entryReason = entryRecord['reason'];
+                if (typeof entryIndex !== 'number' ||
+                    !Number.isSafeInteger(entryIndex) ||
+                    entryIndex < -1 ||
+                    typeof entryKind !== 'string' ||
+                    entryKind.trim().length === 0 ||
+                    entryKind.length > MAX_BUILDER_LABEL_LENGTH ||
+                    typeof entryReason !== 'string' ||
+                    entryReason.trim().length === 0 ||
+                    entryReason.length > MAX_BUILDER_TEXT_LENGTH) {
+                    fail('builder-invalid-input', 'carousel card deferred entries need a safe-integer index and non-empty kind/reason strings', { what: 'cards.deferred' });
+                }
+                deferred.push({ index: entryIndex, kind: entryKind, reason: entryReason });
                 if (deferred.length > MAX_CARD_DEFERRED) {
                     fail('builder-invalid-input', `a carousel card carries at most ${MAX_CARD_DEFERRED} deferred facets`, { what: 'cards.deferred' });
                 }
@@ -483,7 +592,36 @@ export class CarouselBuilder {
             }
             validated.push(stored);
         }
-        this.state.cards.push(...validated);
+        // HB-795 add. 23: the same card added twice (in one
+        // addCard call or across calls) rendered twice in the
+        // built carousel. Cards dedupe by structural content
+        // — first copy wins. An unkeyable card is never
+        // merged with another.
+        const cardKeyOf = (card) => {
+            try {
+                return JSON.stringify([card.content, card.imageUrl ?? ''], (_key, val) => (val instanceof Uint8Array ? [...val] : val));
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const seenCards = new Set();
+        for (const existing of this.state.cards) {
+            const key = cardKeyOf(existing);
+            if (key !== undefined) {
+                seenCards.add(key);
+            }
+        }
+        for (const card of validated) {
+            const key = cardKeyOf(card);
+            if (key !== undefined) {
+                if (seenCards.has(key)) {
+                    continue;
+                }
+                seenCards.add(key);
+            }
+            this.state.cards.push(card);
+        }
         return this;
     }
     build() {

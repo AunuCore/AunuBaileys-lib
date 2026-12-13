@@ -231,7 +231,9 @@ const makeService = (options = {}) => {
 const incomingFrom = (from, id, extraAttrs = {}) => ({
 	tag: 'message',
 	attrs: { from, id, type: 'text', ...extraAttrs },
-	content: [{ tag: 'enc', attrs: { v: '2', type: 'msg' }, content: new Uint8Array([1, 2, 3]) }]
+	// Group ciphertext is sender-key ('skmsg') by construction;
+	// HB-609 addendum 56 refuses a 1:1 kind on a group stanza.
+	content: [{ tag: 'enc', attrs: { v: '2', type: from.endsWith('@g.us') ? 'skmsg' : 'msg' }, content: new Uint8Array([1, 2, 3]) }]
 })
 
 // ---- HB-547 -----------------------------------------------------------------
@@ -299,7 +301,7 @@ test('HB-549: 1:1 decryption uses the canonical (PN) peer id when the sender arr
 	port.identity.link(B_JID, B_LID)
 	port.inject(incomingFrom(B_LID, 'IN-LID-1'))
 	await waitFor(() => events.upserts.length === 1, 'message committed')
-	assert.deepEqual(signal.decryptPeerIds, [B_ID], 'decrypt must be keyed by the canonical PN peer id, not the raw LID')
+	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`], 'decrypt must be keyed by the canonical PN peer id, not the raw LID')
 	service.dispose()
 })
 
@@ -308,12 +310,12 @@ test('HB-549: group decryption and distribution processing use the canonical sen
 	port.identity.link(B_JID, B_LID)
 	port.inject(incomingFrom(GROUP, 'IN-GRP-1', { participant: B_LID }))
 	await waitFor(() => events.upserts.length === 1, 'group message committed')
-	assert.deepEqual(signal.decryptGroupSenderIds, [B_ID])
+	assert.deepEqual(signal.decryptGroupSenderIds, [`${B_ID}.0`])
 
 	signal.plaintext = buildSenderKeyDistributionProto(GROUP, new Uint8Array([7, 7, 7]))
 	port.inject(incomingFrom(B_LID, 'IN-DIST-1'))
 	await waitFor(() => signal.distributionSenderIds.length === 1, 'distribution processed')
-	assert.deepEqual(signal.distributionSenderIds, [B_ID])
+	assert.deepEqual(signal.distributionSenderIds, [`${B_ID}.0`])
 	service.dispose()
 })
 
@@ -441,7 +443,7 @@ test('O-1470-A: consecutive decrypt failures escalate at the threshold and the c
 	await waitFor(() => events.escalations.length >= 1, 'escalation event after consecutive failures')
 	assert.equal(events.escalations[0].failures, 3)
 	await waitFor(() => port.receipts().length === 1, 'retry receipt after the session reset')
-	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the stale session is reset at the crossing')
+	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the stale session is reset at the crossing')
 	const retryReceipts = port.receipts().filter((node) => node.attrs?.type === 'retry')
 	assert.equal(retryReceipts.length, 1, 'exactly one retry receipt for the whole run')
 	assert.equal(retryReceipts[0].attrs.id, 'FAIL-3', 'the retry receipt names the crossing message')

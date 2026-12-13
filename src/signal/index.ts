@@ -1,6 +1,7 @@
 export {
 	UnconnectedSignalProvider,
 	type CiphertextKind,
+	type GroupSenderKeyHolders,
 	type OwnPreKeyBundle,
 	type PeerPreKeyBundle,
 	type PreKeyRecord,

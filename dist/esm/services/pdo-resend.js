@@ -25,10 +25,45 @@
 // state. Duplicate candidates collapse, order is stable: base,
 // alternate-participant, alternate-chat, both-alternates, then the
 // opposite-direction pair when the direction is uncertain.
+import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
 /** Own identities accepted per enumeration (HB-982 addendum 13). */
 const MAX_OWN_JIDS = 64;
+// HB-953 addendum 2: candidate keys name stored messages —
+// a remote chat must be a known digit chat domain and a
+// participant (or own identity) a digit user address, the
+// same bindings the receive pipeline stores under. Ghost
+// domains used to enumerate verbatim, and a ghost
+// participant matching a ghost own identity computed a
+// fabricated fromMe.
+const DIGIT_USER_PART = /^\d+$/;
+const GROUP_USER_PART = /^\d+(-\d+)?$/;
+const isDigitChatAddress = (jid) => {
+    const parsed = parseJid(jid);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (classifyAddress(jid)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+        case 'broadcast':
+            return DIGIT_USER_PART.test(parsed.user);
+        case 'group':
+            return GROUP_USER_PART.test(parsed.user);
+        default:
+            return false;
+    }
+};
+const isDigitUserAddress = (jid) => {
+    const kind = classifyAddress(jid);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return false;
+    }
+    const parsed = parseJid(jid);
+    return parsed !== undefined && DIGIT_USER_PART.test(parsed.user);
+};
 /** Same user = same user part on the same server, device suffix ignored. */
 const isSameUser = (a, b) => {
     const parsedA = parseJid(a);
@@ -66,7 +101,9 @@ export const buildPdoResendKeys = (input) => {
     const resolveAltJid = input.resolveAltJid;
     // HB-1018 addendum 10: a whitespace-bearing target id is no
     // id — the length-only check enumerated keys under a ghost.
-    if (typeof targetId !== 'string' || targetId.trim().length === 0 || /\s/.test(targetId)) {
+    // HB-1018 addendum 31: C0/DEL control bytes join the refusal
+    // at every identifier site in this enumeration.
+    if (typeof targetId !== 'string' || targetId.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(targetId)) {
         throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {});
     }
     // HB-806 addendum 1: the JID fields join the boundary checks —
@@ -86,8 +123,18 @@ export const buildPdoResendKeys = (input) => {
         // and landed verbatim in the candidate keys.
         if (value !== undefined &&
             value !== null &&
-            (typeof value !== 'string' || value.trim().length === 0 || /\s/.test(value))) {
+            (typeof value !== 'string' || value.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value))) {
             throw new KernelError('pdo-resend/invalid-input', `${field} must be a non-empty JID string when present`, {});
+        }
+        // HB-953 addendum 2: the domain binding per role —
+        // remote fields name chats, participant fields name
+        // users; a ghost-domain value enumerates keys no
+        // stored record can sit under.
+        if (typeof value === 'string') {
+            const isRemote = field === 'targetRemoteJid' || field === 'altRemoteJid';
+            if (isRemote ? !isDigitChatAddress(value) : !isDigitUserAddress(value)) {
+                throw new KernelError('pdo-resend/invalid-input', `${field} must be a ${isRemote ? 'known chat address' : 'user address'} when present`, {});
+            }
         }
     }
     // HB-806: the optional direction inputs are shape-checked at
@@ -115,19 +162,25 @@ export const buildPdoResendKeys = (input) => {
     const ownJidsSnapshot = [];
     if (Array.isArray(ownJidsInput)) {
         for (let index = 0; index < ownCount; index += 1) {
-            ownJidsSnapshot.push(ownJidsInput[index]);
+            // HB-953 addendum 2: an own identity is a digit
+            // user address — a ghost-domain entry can never
+            // be one of ours, so it takes no part in the
+            // direction computation instead of matching a
+            // ghost participant into a fabricated fromMe.
+            const entry = ownJidsInput[index];
+            ownJidsSnapshot.push(typeof entry === 'string' && isDigitUserAddress(entry) ? entry : undefined);
         }
     }
     const ownJids = ownJidsSnapshot;
     const remoteJid = (targetRemoteJid ?? undefined);
     const participant = (targetParticipant ?? undefined);
     const fallback = (fallbackParticipant ?? undefined);
-    const resolveAlt = (jid, supplied) => {
+    const resolveAlt = (jid, supplied, fits) => {
         // HB-1018 addendum 10: a whitespace-bearing alternate form
         // is no alternate form, supplied or resolved (' @lid' from
         // a resolver used to enter the keys); degrade to "no
         // alternate known", exactly like a failing resolver.
-        if (typeof supplied === 'string' && supplied.trim().length > 0 && !/\s/.test(supplied)) {
+        if (typeof supplied === 'string' && supplied.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(supplied)) {
             return supplied;
         }
         if (jid === undefined || jid.length === 0 || typeof resolveAltJid !== 'function') {
@@ -135,7 +188,11 @@ export const buildPdoResendKeys = (input) => {
         }
         try {
             const resolved = resolveAltJid(jid);
-            return typeof resolved === 'string' && resolved.trim().length > 0 && !/\s/.test(resolved) ? resolved : undefined;
+            // HB-953 addendum 2: a resolved alternate form
+            // takes the same domain binding as a supplied
+            // one — a ghost-domain answer degrades to "no
+            // alternate known", like a failing resolver.
+            return typeof resolved === 'string' && resolved.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(resolved) && fits(resolved) ? resolved : undefined;
         }
         catch {
             // A failing resolver degrades to "no alternate form known";
@@ -143,14 +200,17 @@ export const buildPdoResendKeys = (input) => {
             return undefined;
         }
     };
-    const resolvedAltRemoteJid = resolveAlt(remoteJid, altRemoteJid);
-    const resolvedAltParticipant = resolveAlt(participant, altParticipant);
+    const resolvedAltRemoteJid = resolveAlt(remoteJid, altRemoteJid, isDigitChatAddress);
+    const resolvedAltParticipant = resolveAlt(participant, altParticipant, isDigitUserAddress);
     const uncertainFromMe = targetFromMe === undefined || targetFromMe === null;
     const computedFromMe = targetFromMe ?? isParticipantMe(ownJids, [participant, resolvedAltParticipant, fallback]);
     const keys = [];
     const seen = new Set();
     const push = (key) => {
-        const signature = `${key.remoteJid ?? ''}|${key.participant ?? ''}|${key.fromMe ? '1' : '0'}`;
+        // HB-1018 addendum 51: separator-joined signatures
+        // collide when a component carries '|' — encode the
+        // tuple structurally (absent stays distinct from '').
+        const signature = JSON.stringify([key.remoteJid ?? null, key.participant ?? null, key.fromMe ? '1' : '0']);
         if (seen.has(signature)) {
             return;
         }

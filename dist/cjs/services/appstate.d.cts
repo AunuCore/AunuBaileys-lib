@@ -83,6 +83,18 @@ export declare class AppStatePatcher implements DomainService {
     private requireKeys;
     private stateFor;
     /**
+     * HB-593 addendum 4: the preview twin of stateFor. buildPatchNode
+     * promises purity ("building consumes no version and folds no
+     * hash"), but computePatch reached stateFor, which stored a
+     * fresh state and permanently consumed one of the
+     * MAX_COLLECTIONS slots — sixteen previews of distinct
+     * collections locked the seventeenth real patch out. A preview
+     * of an untracked collection folds on an ephemeral state that
+     * is never stored and never budget-checked; only applyPatch
+     * (through stateFor) spends a slot.
+     */
+    private stateForPreview;
+    /**
      * Build the full patch iq node for a spec without sending it.
      * Pure with respect to local state: building consumes no version
      * and folds no hash — only a successful `applyPatch` advances the

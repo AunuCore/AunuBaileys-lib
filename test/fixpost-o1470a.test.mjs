@@ -221,7 +221,7 @@ test('O-1470-A(a): a consecutive decrypt-failure run reaching the threshold rese
 
 	port.inject(incomingFrom(B_JID, 'FAIL-3'))
 	await waitFor(() => port.retryReceipts().length === 1, 'retry receipt at the threshold crossing')
-	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the stale 1:1 session is reset for the canonical peer id')
+	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the stale 1:1 session is reset for the canonical peer id')
 	assert.deepEqual(order, ['reset', 'retry-receipt'], 'the reset completes before the retry receipt leaves')
 	const retry = port.retryReceipts()[0]
 	assert.equal(retry.attrs.id, 'FAIL-3', 'the retry receipt names the undecryptable crossing message')
@@ -318,7 +318,7 @@ test('O-1470-A: the failure counter and escalation event keep their pre-existing
 	await waitFor(() => events.escalations.length === 1, 'escalation at the third consecutive failure')
 	assert.deepEqual(
 		{ chatId: events.escalations[0].chatId, peerId: events.escalations[0].peerId, failures: events.escalations[0].failures },
-		{ chatId: B_JID, peerId: B_ID, failures: 3 },
+		{ chatId: B_JID, peerId: `${B_ID}.0`, failures: 3 },
 		'the escalation payload is unchanged'
 	)
 	assert.ok(events.decryptFailures.every((event) => typeof event.code === 'string' && event.code.length > 0))
@@ -336,7 +336,7 @@ test('O-1470-A(a): a failed session reset surfaces session-reset-failed and no r
 	}
 
 	await waitFor(() => events.resetFailed.length === 1, 'session-reset-failed event')
-	assert.equal(events.resetFailed[0].peerId, B_ID)
+	assert.equal(events.resetFailed[0].peerId, `${B_ID}.0`)
 	assert.equal(events.resetFailed[0].code, 'signal/reset-unsupported')
 	assert.equal(events.escalations.length, 1, 'the escalation event still fires')
 	assert.equal(port.receipts().length, 0, 'no retry receipt: a redelivery cannot be accepted under a session that was not rebuilt')

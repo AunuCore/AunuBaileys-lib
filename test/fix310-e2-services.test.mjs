@@ -291,7 +291,7 @@ const answerAllResponder = (queryNode) => {
 const silentResponder = () => iqResult([node('usync', {}, [node('list', {}, [])])])
 
 const crossBatchInput = () => {
-	const fillers = Array.from({ length: 255 }, (_, i) => `628${1000000000 + i}`)
+	const fillers = Array.from({ length: 256 }, (_, i) => `628${1000000000 + i}`)
 	return [TARGET, ...fillers, TARGET]
 }
 
@@ -300,9 +300,11 @@ test('HB-591 add. 7: a number in two batches, answered twice, yields exactly one
 	port.responder = answerAllResponder
 	const contacts = new ContactsService(port)
 	const results = await contacts.onWhatsApp(crossBatchInput())
+	// HB-795 addendum 32: input dedupes canonically before
+	// batching, so the repeated number is queried once.
 	assert.equal(port.queries.length, 2)
 	assert.equal(results.filter((entry) => entry.jid === TARGET_JID).length, 1)
-	assert.equal(results.length, 256)
+	assert.equal(results.length, 257)
 })
 
 test('HB-591 add. 7: a number answered in batch 1 and silent in batch 2 gets no contradictory fallback', async () => {
@@ -316,7 +318,12 @@ test('HB-591 add. 7: a number answered in batch 1 and silent in batch 2 gets no 
 	const results = await contacts.onWhatsApp(crossBatchInput())
 	const forTarget = results.filter((entry) => entry.jid === TARGET_JID)
 	assert.deepEqual(forTarget, [{ jid: TARGET_JID, exists: true }])
-	assert.equal(results.length, 256)
+	// HB-795 addendum 32 dedupes before batching: 257 unique
+	// numbers, batch 2 holds one filler whose silence earns
+	// the unverified fallback — every unique number still
+	// gets exactly one verdict.
+	assert.equal(results.length, 257)
+	assert.equal(results.filter((entry) => entry.verified === false).length, 1)
 })
 
 test('HB-591 add. 7: control — 257 distinct numbers yield 257 unique results', async () => {

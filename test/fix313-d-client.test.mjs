@@ -479,12 +479,13 @@ test('HB-949: a savePairingWindow that never settles does not wedge later window
 // ---- manager rig ---------------------------------------------------------------
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+const KEY32B = Buffer.alloc(32, 9).toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		noiseKey: { public: KEY32B, private: KEY32B },
 		registrationId: 42
 	})
 
@@ -633,7 +634,11 @@ test('HB-948 add. 1: dispose() waits for the repair save a timed-out save trigge
 	const repairGate = new Promise((resolve) => {
 		releaseRepair = resolve
 	})
+	// A wide save budget keeps the dispose quiescence bound
+	// (saveTimeoutMs) far past the 40 ms probe below, so the
+	// assertion measures the gate, not timer coalescing.
 	const harness = makeManagerHarness({
+		saveTimeoutMs: 2000,
 		saveImpl: async (_creds, callIndex) => {
 			if (callIndex === 1) {
 				await firstGate
@@ -651,7 +656,7 @@ test('HB-948 add. 1: dispose() waits for the repair save a timed-out save trigge
 	const requestSettled = assert.rejects(requesting, isSessionCode('creds-save-failed'))
 	// Let the race time out and the rollback get issued, THEN release
 	// the loser: its late landing triggers the repair save.
-	await sleep(80)
+	await sleep(2200)
 	releaseFirst()
 	await requestSettled
 	await waitFor(() => harness.saveCalls === 3, 2000)
@@ -723,9 +728,13 @@ const payloadCreds = (identityLength) => ({
 	noiseKey: { publicKey: new Uint8Array(32), privateKey: new Uint8Array(32) }
 })
 
-const registrationMaterial = (skeyLength, sigLength) => ({
-	signedPreKey: { keyId: 7, publicKey: new Uint8Array(skeyLength), signature: new Uint8Array(sigLength) }
-})
+const registrationMaterial = (skeyLength, sigLength) => {
+	const publicKey = new Uint8Array(skeyLength)
+	// HB-625 addendum 10: the 33-byte form carries the 0x05
+	// type prefix as part of its shape.
+	if (skeyLength === 33) publicKey[0] = 0x05
+	return { signedPreKey: { keyId: 7, publicKey, signature: new Uint8Array(sigLength) } }
+}
 
 test('HB-945: composeClientPayload rejects wrong-length key material with a structured error', () => {
 	// The probe's malformed set: 16 / 16 / 32 — composed silently before the fix.

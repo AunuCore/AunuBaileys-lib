@@ -16,6 +16,8 @@ export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | '
  */
 export declare const NEWSLETTER_MEDIA_PATH: Partial<Record<MediaType, string>>;
 export declare const isAllowedMediaHost: (hostname: string) => boolean;
+/** HB-982 addendum 42: longest media locator (directPath/url) accepted — a 1.000.000-char locator passed the shape guards and rode into fetches and protos whole. Exported so the descriptor guards and the encoder's caller-allowed branch bind to the same cap instead of a copy that can drift. */
+export declare const MAX_MEDIA_LOCATOR_LENGTH = 8192;
 export declare const isValidMediaDirectPath: (value: unknown) => value is string;
 /**
  * Whether a download url is shaped the way the downloader accepts
@@ -116,9 +118,14 @@ export declare class MediaService implements DomainService {
     private readonly timeoutMs;
     private readonly customUploadHosts;
     private cachedConn;
+    /** HB-698 addendum 34: the dispose latch and its generation — dispose used to only clear the cache, so a post-dispose call ran in full and re-filled it. The generation tells a stale in-flight operation (started before a dispose+restart) from a live one. */
+    private disposed;
+    private generation;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: MediaServiceOptions);
     start(): void;
     dispose(): void;
+    /** HB-698 addendum 34: refuse work from a disposed (or stale-generation) service with the structured disposed verdict, at entry and after every await that could have spanned a dispose. */
+    private assertNotDisposed;
     /**
      * One fetch bounded by the configured timeout. The timeout covers
      * the whole exchange, not just time-to-headers: the timer stays

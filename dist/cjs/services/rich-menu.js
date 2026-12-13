@@ -19,6 +19,8 @@
 // never dropped silently.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendRichMenu = exports.RichMenuBuilder = exports.buildRichMenu = exports.MAX_RICH_MENU_CARDS = exports.MAX_RICH_MENU_BUTTONS = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const message_proto_js_1 = require("./message-proto.js");
 const fail = (code, message, context) => {
@@ -38,12 +40,35 @@ const reqRecord = (value, what) => {
     return value;
 };
 const reqText = (value, what) => {
-    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_RICH_MENU_TEXT_LENGTH) {
+    // HB-1018 addendum 41: blank text names nothing, and the
+    // control/C1/bidi/zero-width class is not display content.
+    if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) || value.length > MAX_RICH_MENU_TEXT_LENGTH) {
         fail('rich-menu-invalid-spec', `${what} must be a non-empty string`, { what });
     }
     return value;
 };
 const optText = (value, what) => value === undefined ? undefined : reqText(value, what);
+/**
+ * HB-953 addendum 4: a send target is an address in a known
+ * chat domain with a digit user part (the HB-953 addendum 3
+ * rule at the builder/native-flow sites) — the status
+ * broadcast, a ghost domain, a non-digit user, or an
+ * empty-user address used to pass the '@' check here and
+ * reach the sender port verbatim.
+ */
+const isDigitChatTarget = (value) => {
+    const kind = (0, identity_js_1.classifyAddress)(value);
+    const parsed = (0, jid_js_1.parseJid)(value);
+    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
+        parsed !== undefined &&
+        /^\d+$/.test(parsed.user));
+};
+const reqSendTarget = (jid) => {
+    if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(jid) || !jid.includes('@') || !isDigitChatTarget(jid)) {
+        fail('rich-menu-invalid-spec', 'send target must be a chat address in a known domain with a digit user part', { what: 'jid' });
+    }
+    return jid;
+};
 const reqUrl = (value, what) => {
     const url = reqText(value, what);
     let parsed;
@@ -55,6 +80,12 @@ const reqUrl = (value, what) => {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         fail('rich-menu-invalid-spec', `${what} must be a valid http(s) URL`, { what });
+    }
+    // HB-878 addendum 13: the scheme allowlist alone let a
+    // credential-bearing userinfo or a non-default port ride
+    // into the footer/image locator verbatim.
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
+        fail('rich-menu-invalid-spec', `${what} must be a valid http(s) URL without userinfo or a non-default port`, { what });
     }
     return url;
 };
@@ -181,9 +212,7 @@ class RichMenuBuilder {
         return (0, exports.buildRichMenu)(spec);
     }
     async send(jid) {
-        if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(jid) || !jid.includes('@')) {
-            fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
-        }
+        reqSendTarget(jid);
         if (this.sender === undefined) {
             return fail('rich-menu-no-sender', 'this rich menu builder was created without a sender port; call build() and deliver the content yourself');
         }
@@ -233,9 +262,7 @@ const sendRichMenu = async (sender, jid, spec) => {
         fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
     }
     const built = (0, exports.buildRichMenu)(spec);
-    if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(jid) || !jid.includes('@')) {
-        fail('rich-menu-invalid-spec', 'send target must be a non-empty JID string', { what: 'jid' });
-    }
+    reqSendTarget(jid);
     await send.call(sender, jid, built.content);
     return built;
 };

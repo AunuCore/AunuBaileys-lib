@@ -214,16 +214,20 @@ test('HB-593: a corrupt provider state is rejected, not silently normalised, whe
 	)
 })
 
-test('HB-593: control — a well-formed provider state is adopted verbatim', () => {
+test('HB-593: control — a well-formed provider state is adopted verbatim', async () => {
 	const provider = {
 		keys: () => appKeys,
 		state: () => ({ version: 5, hash: new Uint8Array(128).fill(0xab), indexValueMap: new Map() })
 	}
 	const patcher = new AppStatePatcher(okPort, provider)
-	patcher.buildPatchNode(patchSpec)
+	// HB-593 addendum 4: a preview (buildPatchNode) no longer
+	// consumes the collection slot; adoption happens on apply.
+	await patcher.applyPatch(patchSpec)
 	const adopted = patcher.collectionState('regular_low')
-	assert.equal(adopted?.version, 5)
-	assert.ok(adopted?.hash.every((byte) => byte === 0xab))
+	// The provider base (version 5) was adopted and the
+	// applied patch advanced it by one.
+	assert.equal(adopted?.version, 6)
+	assert.equal(adopted?.hash.length, 128)
 })
 
 // ---- HB-594: an unknown operation is a structured error ---------------------

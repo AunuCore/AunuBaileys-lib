@@ -51,6 +51,13 @@ const reqNonEmptyString = (value, what, maxLength) => {
     return value;
 };
 const VISIBILITIES = ['public', 'unlisted', 'private'];
+// HB-1004 addendum 84: an own 'byteLength' property shadows the
+// typed-array accessor, so a 2 MiB source claiming 10 bytes
+// passed the ceiling gate and an empty source claiming 10
+// passed the empty gate. Read the prototype getter (the
+// media.ts trueByteLength pattern).
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const trueByteLength = (value) => typedArrayByteLength ? typedArrayByteLength.call(value) : value.byteLength;
 const htmlByteLength = (html) => {
     if (typeof html === 'string') {
         if (html.length === 0) {
@@ -59,10 +66,11 @@ const htmlByteLength = (html) => {
         return new TextEncoder().encode(html).byteLength;
     }
     if (html instanceof Uint8Array) {
-        if (html.byteLength === 0) {
+        const length = trueByteLength(html);
+        if (length === 0) {
             fail('invalid-input', 'an HTML app source must not be empty', {});
         }
-        return html.byteLength;
+        return length;
     }
     return fail('invalid-input', 'an HTML app source must be a string or bytes', {});
 };
@@ -112,11 +120,16 @@ export const validateHtmlApp = (input) => {
         deferredGuards: ['visibility', 'storage'],
         deferredReason: HTML_APP_GUARD_DEFERRED_REASON
     };
-    if (record['visibility'] !== undefined) {
-        if (!VISIBILITIES.includes(record['visibility'])) {
+    // HB-1004 addendum 84: pin visibility once — reading the
+    // getter three times let a flipping getter answer a
+    // recorded value to the closed-set check and a bogus one
+    // to the result.
+    const visibility = record['visibility'];
+    if (visibility !== undefined) {
+        if (!VISIBILITIES.includes(visibility)) {
             fail('invalid-input', `visibility must be one of: ${VISIBILITIES.join(', ')}`, { what: 'visibility' });
         }
-        result.visibility = record['visibility'];
+        result.visibility = visibility;
     }
     if (record['storage'] !== undefined) {
         const storage = validateStorageDeclaration(record['storage']);

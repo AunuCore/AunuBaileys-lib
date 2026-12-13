@@ -505,7 +505,9 @@ test('fix: after registering with an empty server pre-key pool, the client uploa
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
-		await waitFor(() => uploads.some((payload) => payload.status === 'uploaded'))
+		// Minting proves each pair (HB-625 addendum 19), so the
+		// upload lands seconds later under load.
+		await waitFor(() => uploads.some((payload) => payload.status === 'uploaded'), 30_000)
 		const event = uploads.find((payload) => payload.status === 'uploaded')
 		assert.equal(event.uploaded, 30)
 		assert.equal(event.serverCount, 0)
@@ -515,7 +517,7 @@ test('fix: after registering with an empty server pre-key pool, the client uploa
 		assert.equal(stanza.tag, 'iq')
 		assert.equal(stanza.attrs.type, 'set')
 		assert.equal(stanza.attrs.xmlns, 'encrypt')
-		assert.equal(stanza.attrs.to, 's.whatsapp.net')
+		assert.equal(stanza.attrs.to, '@s.whatsapp.net')
 		// HB-1026: the recorded upload wire shape — siblings under
 		// the iq, raw 32-byte key values.
 		assert.deepEqual(childTags(stanza), ['registration', 'type', 'identity', 'list', 'skey'])

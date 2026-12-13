@@ -44,13 +44,24 @@ test('HB-577 add. 2: generateSignedPreKey refuses a stored signed pre-key signed
 	// record — the two halves of a bootstrap that landed from
 	// different attempts.
 	const storeB = new InMemorySignalStore()
-	const b = new EngineSignalProvider(storeB)
-	await b.identityKeyPair()
-	await storeB.saveSignedPreKey({
+	// HB-625 addendum 19: the save boundary now refuses a
+	// foreign-signed record outright, so the mismatched record
+	// is injected at load — the shape a torn bootstrap leaves.
+	const foreignRecord = {
 		keyId: foreign.keyId,
 		keyPair: { publicKey: foreign.keyPair.publicKey, privateKey: foreign.keyPair.privateKey },
 		signature: foreign.signature
-	})
+	}
+	const wrappedB = Object.create(storeB)
+	// HB-976 heals a divergent store at bootstrap, so the
+	// foreign record lands after boot: both consumers then
+	// meet it as the stored current record and must refuse.
+	let injectForeign = false
+	wrappedB.loadSignedPreKey = async (keyId) =>
+		injectForeign && (keyId === undefined || keyId === foreignRecord.keyId) ? foreignRecord : storeB.loadSignedPreKey(keyId)
+	const b = new EngineSignalProvider(wrappedB)
+	await b.identityKeyPair()
+	injectForeign = true
 	// Both consumers of the record now refuse it with the same
 	// diagnosis; before the fix generateSignedPreKey returned it
 	// as if it were B's own.

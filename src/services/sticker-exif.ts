@@ -16,6 +16,7 @@
 // and a hostile or corrupt sticker must not break the receive path.
 
 import { KernelError } from '../kernel/errors.js'
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`service/${code}`, message, context)
@@ -24,8 +25,13 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 const invalid = (message: string, context?: Record<string, unknown>): never =>
 	fail('invalid-request', message, context)
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 /** The recorded sticker metadata document (D-1100-A), in caller-side shape. */
 export interface StickerExifData {
@@ -44,22 +50,33 @@ export interface StickerExifData {
 // ---- WebP byte helpers -----------------------------------------------------------
 
 /** RIFF/WEBP magic check: 'RIFF' at 0 and 'WEBP' at 8, at least the 12-byte header. */
-export const isWebPBuffer = (bytes: Uint8Array): boolean =>
+export const isWebPBuffer = (bytes: Uint8Array): boolean => {
 	// HB-838: a non-bytes input is simply not a WebP buffer — this
 	// predicate is the root guard for webpCanvasSize /
 	// webpIsAnimated, which used to inherit a raw TypeError on
 	// null from here (mirrors the instanceof checks the readers
 	// in this module already carry).
-	bytes instanceof Uint8Array &&
-	bytes.length >= 12 &&
-	bytes[0] === 0x52 &&
-	bytes[1] === 0x49 &&
-	bytes[2] === 0x46 &&
-	bytes[3] === 0x46 &&
-	bytes[8] === 0x57 &&
-	bytes[9] === 0x45 &&
-	bytes[10] === 0x42 &&
-	bytes[11] === 0x50
+	// HB-1004 addendum 152: a Proxy-wrapped view passes instanceof
+	// yet its index/length traps throw — the readers below carry
+	// a written never-throws contract over peer bytes, so an
+	// unreadable view is simply not a WebP buffer.
+	try {
+		return (
+			bytes instanceof Uint8Array &&
+			bytes.length >= 12 &&
+			bytes[0] === 0x52 &&
+			bytes[1] === 0x49 &&
+			bytes[2] === 0x46 &&
+			bytes[3] === 0x46 &&
+			bytes[8] === 0x57 &&
+			bytes[9] === 0x45 &&
+			bytes[10] === 0x42 &&
+			bytes[11] === 0x50
+		)
+	} catch {
+		return false
+	}
+}
 
 export const readU32LE = (bytes: Uint8Array, offset: number): number =>
 	((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8) | ((bytes[offset + 2] ?? 0) << 16) | ((bytes[offset + 3] ?? 0) << 24)) >>>
@@ -88,6 +105,35 @@ export interface WebpChunk {
 }
 
 /**
+ * HB-1037: the RIFF size field bounds the container — the
+ * walks below used to run to the buffer end whatever it
+ * declared, so a file declaring 4 bytes still yielded a
+ * canvas, and trailing bytes past the declared end were
+ * silently dropped by the writer's rebuild. The declared
+ * end must land exactly on the buffer end.
+ */
+const riffEndOf = (webp: Uint8Array): number | undefined => {
+	// HB-1004 addendum 152: the size reads go through the view's
+	// traps on a Proxy-wrapped input — an unreadable header is
+	// malformed, never a raw throw out of a reader.
+	try {
+		const riffSize = readU32LE(webp, 4)
+		if (riffSize < 4 || 8 + riffSize !== webp.length) {
+			return undefined
+		}
+
+		return 8 + riffSize
+	} catch {
+		return undefined
+	}
+}
+
+/** True when a chunk walk landed exactly on the RIFF end (a final odd chunk may omit its pad byte). */
+const walkLandedOnRiffEnd = (offset: number, riffEnd: number): boolean =>
+	offset === riffEnd || offset === riffEnd + 1
+
+
+/**
  * Splits a WebP into its chunks (data slices are copies). Throws a
  * structured error when a chunk's declared size overruns the file —
  * the writer-side behaviour; readers use their own guarded walk.
@@ -101,21 +147,54 @@ export const readWebpChunks = (webp: Uint8Array): WebpChunk[] => {
 		return invalid('readWebpChunks requires the WebP bytes')
 	}
 
-	const chunks: WebpChunk[] = []
-	let offset = 12
-	while (offset + 8 <= webp.length) {
-		const fourCC = fourCCAt(webp, offset)
-		const size = readU32LE(webp, offset + 4)
-		if (offset + 8 + size > webp.length) {
-			return invalid('malformed WebP: chunk overruns the file')
-		}
-
-		chunks.push({ fourCC, data: webp.slice(offset + 8, offset + 8 + size) })
-		offset += 8 + size + (size % 2)
+	const riffEnd = riffEndOf(webp)
+	if (riffEnd === undefined) {
+		return invalid('malformed WebP: RIFF size does not match the file')
 	}
 
-	return chunks
+	// HB-1004 addendum 152: the walk reads through the view —
+	// a Proxy-wrapped input whose traps throw mid-walk is a
+	// malformed WebP, not a raw escape past this structured
+	// contract.
+	try {
+		const chunks: WebpChunk[] = []
+		let offset = 12
+		while (offset + 8 <= riffEnd) {
+			// HB-982 addendum 30: cap the chunk count — 200.000 empty
+			// chunks materialised 200.001 entries for a 1.6 MB file.
+			if (chunks.length >= MAX_WEBP_CHUNKS) {
+				return invalid('malformed WebP: too many chunks')
+			}
+
+			const fourCC = fourCCAt(webp, offset)
+			const size = readU32LE(webp, offset + 4)
+			if (offset + 8 + size > riffEnd) {
+				return invalid('malformed WebP: chunk overruns the file')
+			}
+
+			chunks.push({ fourCC, data: webp.slice(offset + 8, offset + 8 + size) })
+			offset += 8 + size + (size % 2)
+		}
+
+		// HB-1037: bytes the walk could not account for (a
+		// trailing tail shorter than a chunk header) used to be
+		// dropped silently by the writer's rebuild.
+		if (!walkLandedOnRiffEnd(offset, riffEnd)) {
+			return invalid('malformed WebP: trailing bytes past the last chunk')
+		}
+
+		return chunks
+	} catch (error) {
+		if (error instanceof KernelError) {
+			throw error
+		}
+
+		return invalid('malformed WebP: bytes could not be read')
+	}
 }
+
+/** HB-982 addendum 30: chunk-count cap for every WebP walk in this module. */
+const MAX_WEBP_CHUNKS = 1024
 
 /** Guarded chunk walk for readers: any malformation reads as "no chunks". */
 const tryReadWebpChunks = (webp: Uint8Array): WebpChunk[] | undefined => {
@@ -123,19 +202,303 @@ const tryReadWebpChunks = (webp: Uint8Array): WebpChunk[] | undefined => {
 		return undefined
 	}
 
-	const chunks: WebpChunk[] = []
-	let offset = 12
-	while (offset + 8 <= webp.length) {
-		const size = readU32LE(webp, offset + 4)
-		if (offset + 8 + size > webp.length) {
+	const riffEnd = riffEndOf(webp)
+	if (riffEnd === undefined) {
+		return undefined
+	}
+
+	// HB-1004 addendum 152: a Proxy-wrapped view whose traps
+	// throw mid-walk reads as "no chunks" — this walk backs
+	// readers that never throw.
+	try {
+		const chunks: WebpChunk[] = []
+		let offset = 12
+		while (offset + 8 <= riffEnd) {
+			if (chunks.length >= MAX_WEBP_CHUNKS) {
+				return undefined
+			}
+
+			const size = readU32LE(webp, offset + 4)
+			if (offset + 8 + size > riffEnd) {
+				return undefined
+			}
+
+			chunks.push({ fourCC: fourCCAt(webp, offset), data: webp.subarray(offset + 8, offset + 8 + size) })
+			offset += 8 + size + (size % 2)
+		}
+
+		return walkLandedOnRiffEnd(offset, riffEnd) ? chunks : undefined
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * HB-982 addendum 30: early-stop header walk for the canvas /
+ * animated readers. It visits chunk headers in order without
+ * materialising the chunk list, stops as soon as `visit`
+ * answers, and never walks past the chunk cap — a valid VP8X
+ * followed by 200.000 empty chunks (or a trailing overrun) used
+ * to cost two full walks and still answer "unknown".
+ */
+const walkWebpHeaders = <T>(webp: Uint8Array, visit: (fourCC: string, data: Uint8Array) => T | undefined): T | undefined => {
+	const riffEnd = riffEndOf(webp)
+	if (riffEnd === undefined) {
+		return undefined
+	}
+
+	// HB-1004 addendum 152: the header reads and the subarray
+	// go through the view — a Proxy-wrapped input answers
+	// "unknown", never a raw throw out of a reader.
+	try {
+		let offset = 12
+		let examined = 0
+		while (offset + 8 <= riffEnd && examined < MAX_WEBP_CHUNKS) {
+			examined += 1
+			const size = readU32LE(webp, offset + 4)
+			if (offset + 8 + size > riffEnd) {
+				return undefined
+			}
+
+			const answer = visit(fourCCAt(webp, offset), webp.subarray(offset + 8, offset + 8 + size))
+			if (answer !== undefined) {
+				return answer
+			}
+
+			offset += 8 + size + (size % 2)
+		}
+
+		return undefined
+	} catch {
+		return undefined
+	}
+}
+
+const MAX_WEBP_DIMENSION = 16384
+
+const readWebpImageSize = (fourCC: string, data: Uint8Array): { width: number; height: number } | undefined => {
+	if (fourCC === 'VP8L') {
+		if (data.length < 5 || data[0] !== 0x2f) {
 			return undefined
 		}
 
-		chunks.push({ fourCC: fourCCAt(webp, offset), data: webp.subarray(offset + 8, offset + 8 + size) })
+		const bits = readU32LE(data, 1)
+		if (((bits >>> 29) & 0x07) !== 0) {
+			return undefined
+		}
+
+		return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }
+	}
+
+	if (fourCC === 'VP8 ') {
+		if (data.length < 10 || data[3] !== 0x9d || data[4] !== 0x01 || data[5] !== 0x2a || ((data[0] ?? 0) & 0x01) !== 0) {
+			return undefined
+		}
+
+		const width = ((data[6] ?? 0) | ((data[7] ?? 0) << 8)) & 0x3fff
+		const height = ((data[8] ?? 0) | ((data[9] ?? 0) << 8)) & 0x3fff
+		if (width < 1 || height < 1) {
+			return undefined
+		}
+
+		return { width, height }
+	}
+
+	return undefined
+}
+
+const readUint24LE = (data: Uint8Array, offset: number): number =>
+	(data[offset] ?? 0) | ((data[offset + 1] ?? 0) << 8) | ((data[offset + 2] ?? 0) << 16)
+
+interface WebpFrameInfo {
+	x: number
+	y: number
+	width: number
+	height: number
+}
+
+const readWebpFrame = (data: Uint8Array): WebpFrameInfo | undefined => {
+	if (data.length < 16) {
+		return undefined
+	}
+
+	const width = readUint24LE(data, 6) + 1
+	const height = readUint24LE(data, 9) + 1
+	if (width > MAX_WEBP_DIMENSION || height > MAX_WEBP_DIMENSION) {
+		return undefined
+	}
+
+	let imageSize: { width: number; height: number } | undefined
+	let imageCount = 0
+	let alphCount = 0
+	let offset = 16
+	let examined = 0
+	while (offset + 8 <= data.length) {
+		examined += 1
+		if (examined > MAX_WEBP_CHUNKS) {
+			return undefined
+		}
+
+		const size = readU32LE(data, offset + 4)
+		if (offset + 8 + size > data.length) {
+			return undefined
+		}
+
+		const fourCC = fourCCAt(data, offset)
+		const subData = data.subarray(offset + 8, offset + 8 + size)
+		if (fourCC === 'ALPH') {
+			alphCount += 1
+			if (alphCount > 1 || imageCount > 0) {
+				return undefined
+			}
+		} else if (fourCC === 'VP8L' || fourCC === 'VP8 ') {
+			imageCount += 1
+			if (imageCount > 1) {
+				return undefined
+			}
+
+			imageSize = readWebpImageSize(fourCC, subData)
+			if (imageSize === undefined) {
+				return undefined
+			}
+		} else {
+			return undefined
+		}
+
 		offset += 8 + size + (size % 2)
 	}
 
-	return chunks
+	if (!walkLandedOnRiffEnd(offset, data.length) || imageSize === undefined || imageSize.width !== width || imageSize.height !== height) {
+		return undefined
+	}
+
+	return { x: readUint24LE(data, 0) * 2, y: readUint24LE(data, 3) * 2, width, height }
+}
+
+interface WebpAnalysis {
+	width: number
+	height: number
+	animated: boolean
+}
+
+const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
+	if (!isWebPBuffer(webp)) {
+		return undefined
+	}
+
+	const riffEnd = riffEndOf(webp)
+	if (riffEnd === undefined) {
+		return undefined
+	}
+
+	try {
+		let vp8x: { width: number; height: number; flags: number } | undefined
+		let imageSize: { width: number; height: number } | undefined
+		let imageCount = 0
+		let animCount = 0
+		let exifCount = 0
+		const frames: WebpFrameInfo[] = []
+		let offset = 12
+		let examined = 0
+		while (offset + 8 <= riffEnd) {
+			examined += 1
+			if (examined > MAX_WEBP_CHUNKS) {
+				return undefined
+			}
+
+			const size = readU32LE(webp, offset + 4)
+			if (offset + 8 + size > riffEnd) {
+				return undefined
+			}
+
+			const fourCC = fourCCAt(webp, offset)
+			const data = webp.subarray(offset + 8, offset + 8 + size)
+			if (fourCC === 'VP8X') {
+				if (vp8x !== undefined || data.length !== 10 || (data[1] ?? 0) !== 0 || (data[2] ?? 0) !== 0 || (data[3] ?? 0) !== 0) {
+					return undefined
+				}
+
+				const flags = data[0] ?? 0
+				const width = readUint24LE(data, 4) + 1
+				const height = readUint24LE(data, 7) + 1
+				if ((flags & 0xc1) !== 0 || width > MAX_WEBP_DIMENSION || height > MAX_WEBP_DIMENSION) {
+					return undefined
+				}
+
+				vp8x = { width, height, flags }
+			} else if (fourCC === 'ANIM') {
+				animCount += 1
+				if (data.length !== 6) {
+					return undefined
+				}
+			} else if (fourCC === 'ANMF') {
+				const frame = readWebpFrame(data)
+				if (frame === undefined) {
+					return undefined
+				}
+
+				frames.push(frame)
+			} else if (fourCC === 'EXIF') {
+				exifCount += 1
+			} else if (fourCC === 'VP8L' || fourCC === 'VP8 ') {
+				imageCount += 1
+				if (imageCount > 1) {
+					return undefined
+				}
+
+				imageSize = readWebpImageSize(fourCC, data)
+				if (imageSize === undefined) {
+					return undefined
+				}
+			}
+
+			offset += 8 + size + (size % 2)
+		}
+
+		if (!walkLandedOnRiffEnd(offset, riffEnd)) {
+			return undefined
+		}
+
+		if (vp8x === undefined) {
+			if (animCount > 0 || frames.length > 0 || imageCount !== 1 || imageSize === undefined) {
+				return undefined
+			}
+
+			return { width: imageSize.width, height: imageSize.height, animated: false }
+		}
+
+		const animationFlag = (vp8x.flags & 0x02) !== 0
+		const exifFlag = (vp8x.flags & 0x08) !== 0
+		if (exifFlag !== (exifCount > 0)) {
+			return undefined
+		}
+
+		if (animationFlag) {
+			if (animCount !== 1 || frames.length === 0 || imageCount > 0) {
+				return undefined
+			}
+
+			for (const frame of frames) {
+				if (frame.x + frame.width > vp8x.width || frame.y + frame.height > vp8x.height) {
+					return undefined
+				}
+			}
+
+			return { width: vp8x.width, height: vp8x.height, animated: true }
+		}
+
+		if (animCount > 0 || frames.length > 0 || imageCount !== 1 || imageSize === undefined) {
+			return undefined
+		}
+
+		if (imageSize.width !== vp8x.width || imageSize.height !== vp8x.height) {
+			return undefined
+		}
+
+		return { width: vp8x.width, height: vp8x.height, animated: false }
+	} catch {
+		return undefined
+	}
 }
 
 /**
@@ -144,57 +507,12 @@ const tryReadWebpChunks = (webp: Uint8Array): WebpChunk[] | undefined => {
  * 'VP8L' lossless). Undefined when no size can be determined.
  */
 export const webpCanvasSize = (webp: Uint8Array): { width: number; height: number } | undefined => {
-	if (!isWebPBuffer(webp)) {
-		return undefined
-	}
-
-	const chunks = tryReadWebpChunks(webp)
-	if (chunks === undefined) {
-		return undefined
-	}
-
-	for (const chunk of chunks) {
-		if (chunk.fourCC === 'VP8X') {
-			if (chunk.data.length < 10) {
-				return undefined
-			}
-
-			const width = (chunk.data[4] ?? 0) | ((chunk.data[5] ?? 0) << 8) | ((chunk.data[6] ?? 0) << 16)
-			const height = (chunk.data[7] ?? 0) | ((chunk.data[8] ?? 0) << 8) | ((chunk.data[9] ?? 0) << 16)
-			return { width: width + 1, height: height + 1 }
-		}
-	}
-
-	for (const chunk of chunks) {
-		const data = chunk.data
-		if (chunk.fourCC === 'VP8L') {
-			// Signature byte, then width-1 and height-1 as 14-bit LE fields.
-			if (data.length < 5 || data[0] !== 0x2f) {
-				return undefined
-			}
-
-			const bits = readU32LE(data, 1)
-			return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }
-		}
-
-		if (chunk.fourCC === 'VP8 ') {
-			// 3-byte frame tag, 3-byte start code, then 14-bit width/height.
-			if (
-				data.length < 10 ||
-				data[3] !== 0x9d ||
-				data[4] !== 0x01 ||
-				data[5] !== 0x2a
-			) {
-				return undefined
-			}
-
-			const width = (data[6] ?? 0) | ((data[7] ?? 0) << 8)
-			const height = (data[8] ?? 0) | ((data[9] ?? 0) << 8)
-			return { width: width & 0x3fff, height: height & 0x3fff }
-		}
-	}
-
-	return undefined
+	// HB-1037 addendum 3: one coherent container analysis
+	// backs both canvas and animation verdicts. Header claims
+	// are not facts when their image/frame evidence is absent,
+	// contradictory, reserved, oversize, or outside the canvas.
+	const analysis = analyzeWebp(webp)
+	return analysis === undefined ? undefined : { width: analysis.width, height: analysis.height }
 }
 
 /**
@@ -203,24 +521,7 @@ export const webpCanvasSize = (webp: Uint8Array): { width: number; height: numbe
  * same recorded detection the photo-reactions surface uses. Non-WebP
  * input is simply not animated (false, never a throw).
  */
-export const webpIsAnimated = (webp: Uint8Array): boolean => {
-	const chunks = tryReadWebpChunks(webp)
-	if (chunks === undefined) {
-		return false
-	}
-
-	for (const chunk of chunks) {
-		if (chunk.fourCC === 'ANIM') {
-			return true
-		}
-
-		if (chunk.fourCC === 'VP8X' && chunk.data.length >= 1 && ((chunk.data[0] ?? 0) & 0x02) !== 0) {
-			return true
-		}
-	}
-
-	return false
-}
+export const webpIsAnimated = (webp: Uint8Array): boolean => analyzeWebp(webp)?.animated ?? false
 
 // ---- EXIF payload ------------------------------------------------------------------
 
@@ -234,7 +535,22 @@ export const webpIsAnimated = (webp: Uint8Array): boolean => {
  * payload.
  */
 export const buildExifChunkData = (document: Record<string, unknown>): Uint8Array => {
-	const payload = new TextEncoder().encode(JSON.stringify(document))
+	// HB-1004 addendum 171: serialisation is guarded — a
+	// document carrying a BigInt, a cycle, or a throwing
+	// toJSON escaped as the raw TypeError instead of this
+	// writer's structured verdict.
+	let json: string | undefined
+	try {
+		json = JSON.stringify(document)
+	} catch {
+		return invalid('sticker EXIF document could not be serialised')
+	}
+
+	if (typeof json !== 'string') {
+		return invalid('sticker EXIF document could not be serialised')
+	}
+
+	const payload = new TextEncoder().encode(json)
 	const exif = new Uint8Array(26 + payload.length)
 	exif[0] = 0x49 // 'I'
 	exif[1] = 0x49 // 'I'
@@ -258,12 +574,33 @@ export const buildExifChunkData = (document: Record<string, unknown>): Uint8Arra
 // trim check alone let them ride into EXIF fields verbatim. An
 // identifier field (packId) additionally carries no whitespace;
 // display fields (pack name/publisher) keep their spaces.
-const CONTROL = /[\u0000-\u001f\u007f]/
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 /** Emoji entries per sticker (HB-982 addendum 11): the encoder's sticker-emoji bound, checked before any copy of the caller's array. */
 const MAX_STICKER_EXIF_EMOJIS = 64
+// HB-982 addendum 74: EXIF text fields carry a length cap on
+// both surfaces — a 100.000-char pack name used to mint a
+// 100.050-byte payload at the writer and surface verbatim at
+// the reader. Pack metadata is short display text; 1024 code
+// units is generous headroom over any real pack name.
+const MAX_STICKER_EXIF_FIELD_LENGTH = 1024
+// HB-982 addendum 74: one emoji entry is a grapheme cluster,
+// never a paragraph — entries past this length are refused
+// (writer) or dropped (reader) before the control scan, so a
+// peer document of 50 KB "emojis" cannot spend the scan.
+const MAX_STICKER_EXIF_EMOJI_LENGTH = 256
+// HB-982 addendum 74: reader-side cap on the EXIF JSON
+// document bytes, judged before decode/parse.
+const MAX_STICKER_EXIF_DOCUMENT_BYTES = 64 * 1024
 
 const reqNonEmptyString = (value: unknown, field: string, identifier = false): string => {
+	// HB-982 addendum 74: the length cap is judged before the
+	// trim/control scans, so an oversize field is refused
+	// without scanning it.
+	if (typeof value === 'string' && value.length > MAX_STICKER_EXIF_FIELD_LENGTH) {
+		return invalid(`sticker EXIF ${field} must be at most ${MAX_STICKER_EXIF_FIELD_LENGTH} characters`)
+	}
+
 	// HB-1018 addendum 15: whitespace-only is empty — a blank
 	// pack field written into EXIF names no pack.
 	if (
@@ -293,12 +630,24 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
 	// the emojis elements included, before validating — a
 	// getter element answering a string at validation and a
 	// number at the spread published {"emojis":[42]}.
+	// HB-1004 addendum 166: the snapshot reads are guarded —
+	// a throwing packName getter escaped raw from this
+	// writer instead of its structured verdict.
 	const record = input as Record<string, unknown>
-	const packId = record['packId']
-	const packName = record['packName']
-	const packPublisher = record['packPublisher']
-	const emojisInput = record['emojis']
-	const soundSha256Input = record['soundSha256']
+	let packId: unknown
+	let packName: unknown
+	let packPublisher: unknown
+	let emojisInput: unknown
+	let soundSha256Input: unknown
+	try {
+		packId = record['packId']
+		packName = record['packName']
+		packPublisher = record['packPublisher']
+		emojisInput = record['emojis']
+		soundSha256Input = record['soundSha256']
+	} catch {
+		return invalid('sticker EXIF metadata could not be read')
+	}
 	const document: Record<string, unknown> = {}
 	if (packId !== undefined) {
 		document['sticker-pack-id'] = reqNonEmptyString(packId, 'packId', true)
@@ -313,25 +662,78 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
 	}
 
 	if (emojisInput !== undefined) {
-		// HB-982 addendum 11: the cap is checked on the pinned
-		// length before any element is read — spreading first
-		// materialised a caller-sized array whole. HB-1018
-		// addendum 25: a control-bearing entry names no emoji.
-		const emojiCount = Array.isArray(emojisInput) ? emojisInput.length : -1
-		if (emojiCount < 0 || emojiCount > MAX_STICKER_EXIF_EMOJIS) {
+		if (!Array.isArray(emojisInput)) {
 			return invalid('sticker EXIF emojis must be an array of strings')
 		}
 
-		const emojis: unknown[] = []
-		for (let index = 0; index < emojiCount; index += 1) {
-			emojis.push((emojisInput as unknown[])[index])
+		// HB-1004 addendum 166: the length pin and the walk are
+		// guarded — a throwing length/element getter or a
+		// lying iterator escaped raw instead of this verdict.
+		let emojisLength: number
+		try {
+			emojisLength = emojisInput.length
+		} catch {
+			return invalid('sticker EXIF emojis could not be read')
 		}
 
-		if (emojis.some((emoji) => typeof emoji !== 'string' || emoji.trim().length === 0 || CONTROL.test(emoji))) {
+		if (emojisLength > MAX_STICKER_EXIF_EMOJIS * 64) {
 			return invalid('sticker EXIF emojis must be an array of strings')
 		}
 
-		document['emojis'] = emojis as string[]
+		// HB-982 addendum 63: validation and dedupe run during
+		// the walk and the cap counts unique emojis — capping
+		// the raw length first refused 65 copies of one emoji
+		// although the document carries one. A separate
+		// examined budget keeps a lying iterator bounded
+		// (HB-982 addendum 11: the list is never spread whole).
+		// HB-1018 addendum 25: a control-bearing entry names
+		// no emoji.
+		const emojis: string[] = []
+		const seenEmojis = new Set<string>()
+		let examinedEmojis = 0
+		try {
+			for (const emoji of emojisInput as unknown[]) {
+				examinedEmojis++
+				if (examinedEmojis > MAX_STICKER_EXIF_EMOJIS * 64) {
+					return invalid('sticker EXIF emojis must be an array of strings')
+				}
+
+				// HB-982 addendum 74: an entry past the emoji length
+				// cap is refused before the control scan.
+				if (typeof emoji !== 'string' || emoji.length > MAX_STICKER_EXIF_EMOJI_LENGTH || emoji.trim().length === 0 || CONTROL.test(emoji)) {
+					return invalid('sticker EXIF emojis must be an array of strings')
+				}
+
+				// HB-795 add. 13: one emoji listed twice was written
+				// twice into the EXIF document. Emojis are a set —
+				// first copy wins.
+				if (seenEmojis.has(emoji)) {
+					continue
+				}
+
+				if (emojis.length >= MAX_STICKER_EXIF_EMOJIS) {
+					return invalid('sticker EXIF emojis must be an array of strings')
+				}
+
+				seenEmojis.add(emoji)
+				emojis.push(emoji)
+			}
+		} catch (error) {
+			if (error instanceof KernelError) {
+				throw error
+			}
+
+			return invalid('sticker EXIF emojis could not be read')
+		}
+
+		// HB-795 addendum 40: an explicitly supplied list
+		// that dedupes to nothing names no emoji — it is
+		// refused rather than written as an empty set.
+		if (emojis.length === 0) {
+			return invalid('sticker EXIF emojis must be an array of strings')
+		}
+
+		document['emojis'] = emojis
 	}
 
 	if (soundSha256Input !== undefined) {
@@ -367,16 +769,42 @@ export const writeWebpExif = (webp: Uint8Array, exif: Uint8Array): Uint8Array =>
 		return invalid('sticker EXIF can only be written into a WebP image')
 	}
 
-	if (!(exif instanceof Uint8Array) || exif.length === 0) {
+	// HB-1004 addendum 171: judge and copy the intrinsic
+	// bytes — a shadowed length claim sized the output
+	// below too small for the real bytes and the chunk
+	// copy threw a raw RangeError. An unmeasurable view
+	// reports -1 and is refused here.
+	if (!(exif instanceof Uint8Array) || intrinsicByteLength(exif) <= 0) {
+		return invalid('the EXIF chunk data must be a non-empty Uint8Array')
+	}
+
+	const exifBytes = copyIntrinsicBytes(exif)
+	if (exifBytes.length === 0) {
 		return invalid('the EXIF chunk data must be a non-empty Uint8Array')
 	}
 
 	const chunks = readWebpChunks(webp)
+	// HB-1037: a container carrying two VP8X headers or two
+	// EXIF chunks is malformed — the write used to keep the
+	// first VP8X (stamping its canvas claim unchecked) and
+	// silently drop the second EXIF.
+	if (chunks.filter((chunk) => chunk.fourCC === 'VP8X').length > 1) {
+		return invalid('malformed WebP: duplicate VP8X chunk')
+	}
+
+	if (chunks.filter((chunk) => chunk.fourCC === 'EXIF').length > 1) {
+		return invalid('malformed WebP: duplicate EXIF chunk')
+	}
+
 	const kept = chunks.filter((chunk) => chunk.fourCC !== 'EXIF')
 	const vp8x = kept.find((chunk) => chunk.fourCC === 'VP8X')
 	if (vp8x) {
 		if (vp8x.data.length < 10) {
 			return invalid('malformed WebP: VP8X chunk too short')
+		}
+
+		if (webpCanvasSize(webp) === undefined) {
+			return invalid('malformed WebP: VP8X canvas does not match the image chunk')
 		}
 
 		// The chunk data is a slice copy, so setting the EXIF flag here
@@ -395,7 +823,7 @@ export const writeWebpExif = (webp: Uint8Array, exif: Uint8Array): Uint8Array =>
 		kept.unshift({ fourCC: 'VP8X', data })
 	}
 
-	kept.push({ fourCC: 'EXIF', data: exif })
+	kept.push({ fourCC: 'EXIF', data: exifBytes })
 	let bodyLength = 0
 	for (const chunk of kept) {
 		bodyLength += 8 + chunk.data.length + (chunk.data.length % 2)
@@ -425,8 +853,14 @@ export const writeStickerExifToWebP = (webp: Uint8Array, data: StickerExifData):
 
 // ---- EXIF read (receive side) ---------------------------------------------------------
 
-/** The raw EXIF chunk payload of a WebP, or undefined when absent or malformed. Never throws. */
-export const readWebpExifData = (webp: Uint8Array): Uint8Array | undefined => {
+/**
+ * The EXIF chunk payload as a view into the caller's buffer,
+ * for internal readers that only inspect it. The document
+ * cap (HB-982 addendum 74) is judged on the TIFF entry
+ * before any decode, so an oversize peer chunk is refused
+ * without first materialising a copy of it.
+ */
+const readWebpExifView = (webp: Uint8Array): Uint8Array | undefined => {
 	if (!(webp instanceof Uint8Array)) {
 		return undefined
 	}
@@ -436,8 +870,33 @@ export const readWebpExifData = (webp: Uint8Array): Uint8Array | undefined => {
 		return undefined
 	}
 
-	const exif = chunks.find((chunk) => chunk.fourCC === 'EXIF')
-	return exif?.data
+	// HB-1037: two EXIF chunks name no single metadata
+	// document — the first used to shadow the second
+	// whatever either carried.
+	const exifs = chunks.filter((chunk) => chunk.fourCC === 'EXIF')
+	if (exifs.length !== 1) {
+		return undefined
+	}
+
+	return (exifs[0] as WebpChunk).data
+}
+
+/** The raw EXIF chunk payload of a WebP, or undefined when absent or malformed. Never throws. */
+export const readWebpExifData = (webp: Uint8Array): Uint8Array | undefined => {
+	const view = readWebpExifView(webp)
+	if (view === undefined) {
+		return undefined
+	}
+
+	// HB-1004 addendum 176: the chunk data is a view into
+	// the caller's buffer — hand back a copy, so mutating
+	// the returned bytes cannot rewrite the source WebP
+	// (and later source mutation cannot rewrite the read).
+	try {
+		return copyIntrinsicBytes(view)
+	} catch {
+		return undefined
+	}
 }
 
 /**
@@ -446,6 +905,17 @@ export const readWebpExifData = (webp: Uint8Array): Uint8Array | undefined => {
  * and any deviation from the recorded layout reads as undefined.
  */
 const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefined => {
+	// HB-1004 addendum 152: the TIFF reads go through the view;
+	// an unreadable payload is malformed, never a raw throw out
+	// of the receive-side reader.
+	try {
+		return parseExifDocumentInner(exif)
+	} catch {
+		return undefined
+	}
+}
+
+const parseExifDocumentInner = (exif: Uint8Array): Record<string, unknown> | undefined => {
 	// 'II', u16LE 0x2a, u32LE IFD offset — the recorded little-endian shape.
 	if (exif.length < 8 || exif[0] !== 0x49 || exif[1] !== 0x49 || exif[2] !== 0x2a || exif[3] !== 0) {
 		return undefined
@@ -470,6 +940,18 @@ const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefine
 		}
 
 		const length = readU32LE(exif, entry + 4)
+		// HB-982 addendum 74: the document itself is capped
+		// before decode/parse — the budgeted field walks below
+		// cannot bound a parse that already materialised a
+		// ~100 MB peer document. The recorded fields under
+		// their caps serialise far below this bound.
+		if (length > MAX_STICKER_EXIF_DOCUMENT_BYTES) {
+			// HB-609 addendum 65: one unusable 0x5741 entry
+			// does not condemn the document — a later entry
+			// may still carry the recorded JSON.
+			continue
+		}
+
 		let value: Uint8Array
 		if (length <= 4) {
 			// Values of up to 4 bytes are stored inline in the entry.
@@ -477,7 +959,7 @@ const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefine
 		} else {
 			const valueOffset = readU32LE(exif, entry + 8)
 			if (valueOffset + length > exif.length) {
-				return undefined
+				continue
 			}
 
 			value = exif.subarray(valueOffset, valueOffset + length)
@@ -487,10 +969,12 @@ const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefine
 		try {
 			parsed = JSON.parse(new TextDecoder().decode(value))
 		} catch {
-			return undefined
+			continue
 		}
 
-		return isRecord(parsed) ? (parsed as Record<string, unknown>) : undefined
+		if (isRecord(parsed)) {
+			return parsed as Record<string, unknown>
+		}
 	}
 
 	return undefined
@@ -504,7 +988,13 @@ const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefine
  * wrong type is dropped, not trusted.
  */
 export const readStickerExifFromWebP = (webp: Uint8Array): StickerExifData | undefined => {
-	const exif = readWebpExifData(webp)
+	// The view is enough here: the parse only reads, and
+	// every surfaced field is a fresh string from the
+	// decoded document. Copying the whole chunk first
+	// (the public reader's contract) spent the HB-982
+	// addendum 74 budget materialising the very peer
+	// document the cap exists to refuse unread.
+	const exif = readWebpExifView(webp)
 	if (exif === undefined) {
 		return undefined
 	}
@@ -516,17 +1006,23 @@ export const readStickerExifFromWebP = (webp: Uint8Array): StickerExifData | und
 
 	const data: StickerExifData = {}
 	const packId = document['sticker-pack-id']
-	if (typeof packId === 'string' && packId.trim().length > 0) {
+	// HB-1018 addendum 35: the reader mirrors the writer — a
+	// pack id carrying whitespace/control/invisible characters
+	// names no pack and is dropped, not surfaced verbatim.
+	// HB-982 addendum 74: the writer's field length cap binds
+	// here too, judged before the scans — an oversize peer
+	// field is dropped, not surfaced verbatim.
+	if (typeof packId === 'string' && packId.length <= MAX_STICKER_EXIF_FIELD_LENGTH && packId.trim().length > 0 && !CONTROL_OR_SPACE.test(packId)) {
 		data.packId = packId
 	}
 
 	const packName = document['sticker-pack-name']
-	if (typeof packName === 'string' && packName.trim().length > 0) {
+	if (typeof packName === 'string' && packName.length <= MAX_STICKER_EXIF_FIELD_LENGTH && packName.trim().length > 0 && !CONTROL.test(packName)) {
 		data.packName = packName
 	}
 
 	const packPublisher = document['sticker-pack-publisher']
-	if (typeof packPublisher === 'string' && packPublisher.trim().length > 0) {
+	if (typeof packPublisher === 'string' && packPublisher.length <= MAX_STICKER_EXIF_FIELD_LENGTH && packPublisher.trim().length > 0 && !CONTROL.test(packPublisher)) {
 		data.packPublisher = packPublisher
 	}
 
@@ -534,7 +1030,42 @@ export const readStickerExifFromWebP = (webp: Uint8Array): StickerExifData | und
 	if (Array.isArray(emojis)) {
 		// HB-1018 addendum 15: blank entries name no emoji and
 		// are dropped on the receive side, like a blank field.
-		const kept = emojis.filter((emoji): emoji is string => typeof emoji === 'string' && emoji.trim().length > 0)
+		// HB-1018 addendum 35: control-bearing entries are
+		// dropped like blank ones, and the kept list takes the
+		// writer's 64-entry cap.
+		// HB-795 add. 13: a peer document listing one emoji
+		// twice surfaced it twice. Dedupe first-wins before
+		// the cap so duplicates cannot spend it.
+		// HB-982 addendum 74: the walk is budgeted and stops at
+		// 64 unique kept entries — filter+Set over the whole
+		// peer array scanned 2000 entries of 50 KB each (tens of
+		// seconds) for a 64-entry verdict. An entry past the
+		// emoji length cap is dropped before the control scan.
+		const kept: string[] = []
+		const seenEmojis = new Set<string>()
+		let examinedEmojis = 0
+		for (const emoji of emojis as unknown[]) {
+			if (kept.length >= MAX_STICKER_EXIF_EMOJIS) {
+				break
+			}
+
+			examinedEmojis++
+			if (examinedEmojis > MAX_STICKER_EXIF_EMOJIS * 64) {
+				break
+			}
+
+			if (typeof emoji !== 'string' || emoji.length > MAX_STICKER_EXIF_EMOJI_LENGTH || emoji.trim().length === 0 || CONTROL.test(emoji)) {
+				continue
+			}
+
+			if (seenEmojis.has(emoji)) {
+				continue
+			}
+
+			seenEmojis.add(emoji)
+			kept.push(emoji)
+		}
+
 		if (kept.length > 0) {
 			data.emojis = kept
 		}

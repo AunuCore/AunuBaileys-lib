@@ -14,7 +14,7 @@
 //    So each of its seven methods throws 'service/unsupported' with
 //    the reason recorded — an explicit error, not a silent stub.
 import { KernelError } from '../kernel/errors.js';
-import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, unsupportedError } from './iq.js';
+import { IqClient, SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, unsupportedError } from './iq.js';
 /** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
 const PRIVACY_CATEGORIES = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages']);
 /**
@@ -24,14 +24,62 @@ const PRIVACY_CATEGORIES = new Set(['readreceipts', 'last', 'online', 'profile',
  * Identifiers refuse whitespace anywhere (the chats/newsletter
  * shape), inbound and outbound alike.
  */
-const isNonBlankId = (value) => typeof value === 'string' && value.length > 0 && !/\s/.test(value);
+// HB-1018 addendum 79: the local predicate refused whitespace
+// only — a lone-surrogate or control-byte value departed
+// verbatim, and no length cap stood beside it (HB-982 addendum
+// 73). The shared identifier predicate refuses all three
+// alphabets and caps the length, like every sibling service.
+const isNonBlankId = isCleanIdentifier;
 const MEX_REASON = 'the mex privacy layer has no query id, variables shape or data path in any clean donor (checked in the clean upstream 7.2.0 donor and not found there); the only farmed carriers are recorded malware donors forbidden as a source';
+/**
+ * HB-982 addendum 88: cap on valid unique settings one fetch may
+ * surface — the recorded categories are single-digit, so 256 is
+ * generous headroom for future categories while the record stays
+ * bounded (invariant A). The examined budget below bounds the
+ * raw scan behind it.
+ */
+const MAX_PRIVACY_SETTINGS_ENTRIES = 256;
 export class PrivacyService {
     bus;
     name = 'privacy';
     iq;
     constructor(port, bus) {
         this.bus = bus;
+        // HB-975 addendum 56: the constructor validated nothing —
+        // a port {} constructed cleanly and the first query died
+        // raw, and a bus without emit let setPrivacy land its
+        // query and only then die raw on the emit, so the caller
+        // saw failure for a write that had already taken effect.
+        // The slot reads are pinned under a guard (the HB-975
+        // addendum 54 shape), before the iq client is built.
+        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+            throw new KernelError('service/invalid-request', 'PrivacyService requires a session port', {});
+        }
+        let querySlot;
+        try {
+            querySlot = port.query;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'PrivacyService port.query could not be read', {});
+        }
+        if (typeof querySlot !== 'function') {
+            throw new KernelError('service/invalid-request', 'PrivacyService port.query must be a function', {});
+        }
+        if (bus !== undefined) {
+            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+                throw new KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {});
+            }
+            let emitSlot;
+            try {
+                emitSlot = bus.emit;
+            }
+            catch {
+                throw new KernelError('service/invalid-request', 'PrivacyService bus.emit could not be read', {});
+            }
+            if (typeof emitSlot !== 'function') {
+                throw new KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {});
+            }
+        }
         this.iq = new IqClient(port);
     }
     start() { }
@@ -48,11 +96,43 @@ export class PrivacyService {
             throw new KernelError('service/invalid-response', 'privacy settings response carried no privacy node', {});
         }
         const settings = {};
-        for (const category of childrenNamed(privacyNode, 'category')) {
+        // HB-982 addendum 88: the category scan had no budget —
+        // a response naming 20.000 unique categories grew the
+        // record without bound, and the child list was
+        // materialised whole before the loop. One pass now: the
+        // cap counts valid unique entries (invalid and duplicate
+        // categories spend nothing), and a separate examined
+        // budget bounds the raw scan.
+        let entries = 0;
+        let examined = 0;
+        for (const { tag, node: category } of iterateChildren(privacyNode)) {
+            examined += 1;
+            if (examined > MAX_PRIVACY_SETTINGS_ENTRIES * 64 || entries >= MAX_PRIVACY_SETTINGS_ENTRIES) {
+                break;
+            }
+            if (tag !== 'category') {
+                continue;
+            }
             const name = attrOf(category, 'name');
             const value = attrOf(category, 'value');
             if (isNonBlankId(name) && isNonBlankId(value)) {
-                settings[name] = value;
+                // HB-1004 addendum 151: assigning '__proto__'
+                // through the prototype setter silently
+                // dropped the entry, and a duplicate name
+                // silently overwrote the first. First
+                // copy wins, and '__proto__' is stored as
+                // an own data property so it stays
+                // visible like every other entry.
+                if (Object.prototype.hasOwnProperty.call(settings, name)) {
+                    continue;
+                }
+                if (name === '__proto__') {
+                    Object.defineProperty(settings, name, { value, enumerable: true, writable: true, configurable: true });
+                }
+                else {
+                    settings[name] = value;
+                }
+                entries += 1;
             }
         }
         return settings;

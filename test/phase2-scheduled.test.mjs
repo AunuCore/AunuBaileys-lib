@@ -59,9 +59,12 @@ const IV = Uint8Array.from({ length: 12 }, (_, i) => i)
 const WRONG_KEY = Uint8Array.from({ length: 32 }, (_, i) => 0xff - i)
 
 const media = (over = {}) => ({
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	mimetype: 'image/jpeg',
 	fileSha256: new Uint8Array(32).fill(0x11),
+	// HB-1018 addendum 86: encodable media carries a mediaKey
+	// (or the plaintext hash pair).
+	mediaKey: new Uint8Array(32).fill(0x22),
 	...over
 })
 
@@ -382,7 +385,7 @@ test('sender sends status + revoke through sendNode and reaction through query w
 	port.responder = () => ({ tag: 'message', attrs: { id: 'ack-1', server_id: 'srv-7' } })
 	const sender = makeNewsletterStatusSender(port)
 
-	const statusNode = sender.sendStatus({ jid: NEWSLETTER, content: { text: 'Status kanal' } })
+	const statusNode = await sender.sendStatus({ jid: NEWSLETTER, content: { text: 'Status kanal' } })
 	assert.equal(port.sent.length, 1)
 	assert.equal(port.sent[0], statusNode)
 	assert.equal(Buffer.from(encodeNode(port.sent[0])).toString('hex'), STATUS_GOLDEN)
@@ -392,7 +395,7 @@ test('sender sends status + revoke through sendNode and reaction through query w
 	assert.equal(port.queries.length, 1)
 	assert.deepEqual(port.queries[0], buildNewsletterStatusReactionNode({ jid: NEWSLETTER, serverId: 'srv-7', reaction: '👍' }))
 
-	const revokeNode = sender.revokeStatus({ jid: NEWSLETTER, serverId: 'srv-7' })
+	const revokeNode = await sender.revokeStatus({ jid: NEWSLETTER, serverId: 'srv-7' })
 	assert.equal(port.sent.length, 2)
 	assert.equal(port.sent[1], revokeNode)
 })

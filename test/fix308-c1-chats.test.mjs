@@ -141,12 +141,11 @@ test('HB-880 control: a fully valid multi-key modification still applies every k
 	])
 })
 
-test('HB-880 control: { delete: false } alone still counts as no recognised modification', async () => {
+test('HB-880 control: { delete: false } alone is a recognised modification that applies nothing', async () => {
+	// HB-729 addendum 11: delete:false is recognised (like
+	// archive:false) and applies nothing.
 	const { port, events, chats } = makeChats()
-	await assert.rejects(
-		() => chats.chatModify(CHAT, { delete: false }),
-		(err) => isInvalidRequest(err) && err.message === 'chatModify received no recognised modification'
-	)
+	await chats.chatModify(CHAT, { delete: false })
 	assert.equal(port.queries.length, 0)
 	assert.deepEqual(events, [])
 })

@@ -23,28 +23,61 @@
 // it owns, "sound-sha256", through that machinery.
 import { createHash } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
-import { KernelError } from '../kernel/errors.js';
-import { isValidMediaDirectPath } from './media.js';
-import { buildMessageProto } from './message-proto.js';
-import { buildExifChunkData, isWebPBuffer, writeWebpExif } from './sticker-exif.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { KernelError, safeErrorMessage } from '../kernel/errors.js';
+import { adoptThenable } from '../kernel/thenable.js';
+import { parseInteropJid } from './interop.js';
+import { isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH } from './media.js';
+import { buildMessageProto, isDigitUserAddress } from './message-proto.js';
+import { oggOpusDurationSamples } from './ogg-opus.js';
+import { buildExifChunkData, isWebPBuffer, webpCanvasSize, webpIsAnimated, writeWebpExif } from './sticker-exif.js';
 const fail = (code, message, context) => {
     throw new KernelError(`service/${code}`, message, context);
 };
 const invalid = (message, context) => fail('invalid-request', message, context);
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isRecord = (value) => {
+    // HB-1004 addendum 175: Array.isArray on a revoked
+    // proxy throws — an unreadable value is not a record.
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
 // /\s/ guard alone let them ride verbatim into locators and JIDs.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 // HB-982 addendum 11: mentions take the encoder's 256 bound,
 // checked before any copy of the caller's array is made.
 const MAX_MENTIONS = 256;
+// HB-1004 addendum 75: an own 'length' property shadows the
+// typed-array length, so empty media could claim bytes (and
+// over-cap audio could claim few) at the gate below while the
+// copy carried the real length. Read the prototype getter.
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+const trueByteLength = (value) => {
+    // HB-1004 addendum 152: the intrinsic getter throws on a
+    // Proxy-wrapped view; report -1 so every length gate
+    // refuses it structurally instead of escaping raw (the
+    // media.ts addendum 144 discipline).
+    try {
+        return typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+    }
+    catch {
+        return -1;
+    }
+};
 /** Local bounds on the raw media the convenience accepts, matching the recorded sound-sticker limits. */
 export const SOUND_STICKER_MAX_STICKER_BYTES = 5 * 1024 * 1024;
 export const SOUND_STICKER_MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 // ---- SHA-256 -------------------------------------------------------------------
 /** Hex SHA-256 of the audio bytes — the value stamped into the sticker EXIF and recorded as soundSha256. */
 export const computeSoundSha256 = (audioBytes) => {
-    if (!(audioBytes instanceof Uint8Array)) {
+    // HB-1004 addendum 152: a Proxy-wrapped view passes
+    // instanceof yet the hash update throws raw on it — an
+    // unmeasurable view is refused with this verdict.
+    if (!(audioBytes instanceof Uint8Array) || trueByteLength(audioBytes) < 0) {
         return invalid('computeSoundSha256 requires the audio bytes as a Uint8Array');
     }
     return createHash('sha256').update(audioBytes).digest('hex');
@@ -80,56 +113,130 @@ const resolveSoundStickerOptions = (input) => {
     }
     const record = input;
     const resolved = {};
-    const seconds = record['seconds'];
+    // HB-1004 addendum 152: the option reads are guarded — a
+    // throwing seconds getter escaped raw instead of the
+    // structured sound-sticker verdict (the plain sticker
+    // surface has read this way since addendum 130).
+    const read = (key) => {
+        try {
+            return record[key];
+        }
+        catch {
+            return invalid(`stickerAudio.${key} could not be read`);
+        }
+    };
+    const seconds = read('seconds');
     if (seconds !== undefined) {
-        if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
-            return invalid('stickerAudio.seconds must be a non-negative finite number');
+        // HB-974 addenda 6 + 12: seconds rides the encoder's
+        // count field, so it takes the count shape here — a
+        // fractional value used to be truncated silently by
+        // the encoder, and a value past the safe-integer
+        // bound failed only after both uploads had landed.
+        if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 0) {
+            return invalid('stickerAudio.seconds must be a non-negative safe integer');
         }
         resolved.seconds = seconds;
     }
-    const ptt = record['ptt'];
+    const ptt = read('ptt');
     if (ptt !== undefined) {
         if (typeof ptt !== 'boolean') {
             return invalid('stickerAudio.ptt must be a boolean');
         }
         resolved.ptt = ptt;
     }
-    const maxSeconds = record['maxSeconds'];
+    const maxSeconds = read('maxSeconds');
     if (maxSeconds !== undefined) {
-        if (typeof maxSeconds !== 'number' || !Number.isFinite(maxSeconds) || maxSeconds <= 0) {
-            return invalid('stickerAudio.maxSeconds must be a positive finite number');
+        // HB-974 addendum 12: the cap is compared against the
+        // integer seconds above, so it takes the same shape —
+        // a fractional cap silently widened or narrowed the
+        // comparison the caller configured.
+        if (typeof maxSeconds !== 'number' || !Number.isSafeInteger(maxSeconds) || maxSeconds <= 0) {
+            return invalid('stickerAudio.maxSeconds must be a positive safe integer');
         }
         resolved.maxSeconds = maxSeconds;
     }
     if (resolved.maxSeconds !== undefined && resolved.seconds !== undefined && resolved.seconds > resolved.maxSeconds) {
         return invalid(`stickerAudio.seconds (${resolved.seconds}) exceeds stickerAudio.maxSeconds (${resolved.maxSeconds})`);
     }
-    const mentions = record['mentions'];
+    const mentions = read('mentions');
     if (mentions !== undefined) {
-        if (!Array.isArray(mentions) || mentions.length > MAX_MENTIONS) {
+        if (!Array.isArray(mentions)) {
+            return invalid('stickerAudio.mentions must be an array of JID strings');
+        }
+        let mentionLength;
+        try {
+            mentionLength = mentions.length;
+        }
+        catch {
+            return invalid('stickerAudio.mentions could not be read');
+        }
+        if (mentionLength > MAX_MENTIONS * 64) {
             return invalid('stickerAudio.mentions must be an array of JID strings');
         }
         // HB-1004 addendum 31: snapshot before validating, as
-        // on the plain sticker surface — but only after the
-        // HB-982 addendum 11 cap above, so an oversized list is
-        // refused without being spread whole first.
+        // on the plain sticker surface.
+        // HB-982 addendum 63: validation and dedupe run during
+        // the walk and the cap counts unique mentions — capping
+        // the raw length first refused 257 copies of one mention
+        // although the sticker names one. A separate examined
+        // budget keeps a lying iterator bounded (HB-974
+        // addendum 6: the walk, not a pinned length, is what
+        // the cap binds; HB-982 addendum 11: the list is never
+        // spread whole).
         const snapshot = [];
-        for (let index = 0; index < mentions.length; index += 1) {
-            snapshot.push(mentions[index]);
+        const seenMentions = new Set();
+        let examinedMentions = 0;
+        try {
+            for (const jid of mentions) {
+                examinedMentions++;
+                if (examinedMentions > MAX_MENTIONS * 64) {
+                    return invalid('stickerAudio.mentions must be an array of JID strings');
+                }
+                // HB-1018 addendum 47: a mention is an identifier —
+                // whitespace/control/invisible characters name nobody.
+                if (typeof jid !== 'string' || jid.length === 0 || CONTROL_OR_SPACE.test(jid)) {
+                    return invalid('stickerAudio.mentions must be an array of JID strings');
+                }
+                // HB-974 addendum 27: a mention names a user, so
+                // it takes the encoder's digit-user binding here
+                // — a clean ghost string used to pass this guard,
+                // land both uploads, and only then fail in the
+                // encoder with a content/* code.
+                if (!isDigitUserAddress(jid)) {
+                    return invalid('stickerAudio.mentions entries must be user JIDs');
+                }
+                if (seenMentions.has(jid)) {
+                    continue;
+                }
+                if (snapshot.length >= MAX_MENTIONS) {
+                    return invalid('stickerAudio.mentions must be an array of JID strings');
+                }
+                seenMentions.add(jid);
+                snapshot.push(jid);
+            }
         }
-        if (snapshot.some((jid) => typeof jid !== 'string')) {
-            return invalid('stickerAudio.mentions must be an array of JID strings');
+        catch {
+            return invalid('stickerAudio.mentions could not be read');
         }
         resolved.mentions = snapshot;
     }
     return resolved;
 };
 const reqMediaBytes = (value, what, maxBytes) => {
-    if (!(value instanceof Uint8Array) || value.length === 0) {
+    if (!(value instanceof Uint8Array)) {
         return invalid(`a sound sticker requires ${what} as a non-empty Uint8Array`);
     }
-    if (value.length > maxBytes) {
-        return invalid(`a sound sticker's ${what} is capped at ${maxBytes} bytes`, { length: value.length });
+    // HB-1004 addendum 75: judge the intrinsic length (see above) —
+    // the copy below carries the real length either way.
+    // HB-1004 addendum 152: an unmeasurable (Proxy-wrapped)
+    // view reports -1 and is refused here — the copy below
+    // used to throw raw on it.
+    const length = trueByteLength(value);
+    if (length <= 0) {
+        return invalid(`a sound sticker requires ${what} as a non-empty Uint8Array`);
+    }
+    if (length > maxBytes) {
+        return invalid(`a sound sticker's ${what} is capped at ${maxBytes} bytes`, { length });
     }
     // HB-1004 addendum 8: return a copy — the sound hash is
     // stamped before the upload await, so uploading the
@@ -137,43 +244,180 @@ const reqMediaBytes = (value, what, maxBytes) => {
     // make the uploaded audio disagree with its stamped hash.
     return new Uint8Array(value);
 };
-const validateUploadedMedia = (raw, what) => {
+// HB-878 addendum 10: the explicit extra-host path, as on
+// the plain sticker surface — plain hostnames, snapshotted
+// and lowercased once.
+const sanitizeAllowedUploadHosts = (value) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    // HB-1004 addendum 166: the shape probe is guarded —
+    // Array.isArray itself throws on a revoked proxy. The
+    // probed value is pinned into hostList so the length pin
+    // and the walk below judge one snapshot.
+    let hostList;
+    try {
+        if (!Array.isArray(value)) {
+            return invalid('sound sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present');
+        }
+        hostList = value;
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
+    }
+    // HB-982 addendum 74: validation and dedupe run during the
+    // walk and the cap counts unique hostnames, as on the plain
+    // sticker surface — a lying iterator walked 200 hosts past
+    // the pre-read length cap, and 65 copies of one host were
+    // refused although the list names one.
+    let pinnedLength;
+    try {
+        pinnedLength = hostList.length;
+    }
+    catch {
+        return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
+    }
+    if (pinnedLength > 64 * 64) {
+        return invalid('sound sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present');
+    }
+    const hosts = [];
+    const seenHosts = new Set();
+    let examinedHosts = 0;
+    try {
+        for (const entry of hostList) {
+            examinedHosts++;
+            if (examinedHosts > 64 * 64) {
+                return invalid('sound sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present');
+            }
+            if (typeof entry !== 'string' || entry.length === 0 || entry.length > 253 || CONTROL_OR_SPACE.test(entry)) {
+                return invalid('sound sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings');
+            }
+            let parsed;
+            try {
+                parsed = new URL(`https://${entry}`);
+            }
+            catch {
+                return invalid('sound sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings');
+            }
+            if (parsed.hostname !== entry.toLowerCase() || parsed.port.length > 0 || parsed.pathname !== '/') {
+                return invalid('sound sticker uploadOptions.allowedUploadHosts entries must be plain hostname strings');
+            }
+            if (seenHosts.has(parsed.hostname)) {
+                continue;
+            }
+            if (hosts.length >= 64) {
+                return invalid('sound sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present');
+            }
+            seenHosts.add(parsed.hostname);
+            hosts.push(parsed.hostname);
+        }
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
+    }
+    return hosts;
+};
+const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes) => {
     if (!isRecord(raw)) {
         return invalid(`the sound sticker upload port must answer a ${what} media descriptor object`);
     }
     // HB-1004 addendum 21: snapshot every field exactly once
     // (byte fields copied), then validate and use the snapshot,
     // as on the plain sticker surface.
+    // HB-1004 addendum 152: the descriptor reads are guarded —
+    // a throwing url getter escaped raw instead of this
+    // verdict (the plain sticker surface has read this way
+    // since addendum 130).
     const record = raw;
-    const url = record['url'];
-    const fileSha256 = record['fileSha256'];
-    const fileEncSha256 = record['fileEncSha256'];
-    const mediaKey = record['mediaKey'];
-    const directPath = record['directPath'];
-    const mediaKeyTimestamp = record['mediaKeyTimestamp'];
+    const read = (key) => {
+        try {
+            return record[key];
+        }
+        catch {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor that could not be read`);
+        }
+    };
+    const url = read('url');
+    const fileSha256 = read('fileSha256');
+    const fileEncSha256 = read('fileEncSha256');
+    const mediaKey = read('mediaKey');
+    const directPath = read('directPath');
+    const mediaKeyTimestamp = read('mediaKeyTimestamp');
     // HB-1018 addendum 15: whitespace anywhere in the locator
     // is refused, not carried verbatim into the content.
-    if (typeof url !== 'string' || url.length === 0 || CONTROL_OR_SPACE.test(url)) {
+    // HB-974 addendum 27: the locator cap binds here too —
+    // an overlong descriptor url used to pass this guard and
+    // fail only in the encoder, after both uploads, with a
+    // content/* code instead of this verdict.
+    if (typeof url !== 'string' || url.length === 0 || url.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(url)) {
         return invalid(`the sound sticker upload port must answer a ${what} descriptor with a non-empty url`);
     }
-    if (!(fileSha256 instanceof Uint8Array)) {
-        return invalid(`the sound sticker upload port must answer a ${what} descriptor with fileSha256 bytes`);
+    // HB-974 addendum 5: the byte fields take the encoder's
+    // exact 32-byte shape here, as on the plain sticker
+    // surface — a short hash or key used to pass after both
+    // uploads had landed, then fail in the encoder with a
+    // content/* code instead of this verdict.
+    // HB-1004 addendum 152: the gate reads the intrinsic
+    // length — a Proxy-wrapped 1-byte hash claiming 32 passed
+    // the ordinary length read, then threw raw from the copy
+    // below. An unmeasurable view reports -1 and is refused
+    // here, before any copy.
+    if (!(fileSha256 instanceof Uint8Array) || trueByteLength(fileSha256) !== 32) {
+        return invalid(`the sound sticker upload port must answer a ${what} descriptor with 32-byte fileSha256 bytes`);
     }
     const descriptor = {
         url,
         fileSha256: new Uint8Array(fileSha256)
     };
+    // HB-957 addendum 2: the descriptor hash is verified
+    // against the bytes actually handed to the port, as on
+    // the plain sticker surface — the shape check alone
+    // let a port answer another blob's hash and the proto
+    // went out carrying it.
+    const actualSha256 = createHash('sha256').update(uploadedBytes).digest();
+    let sha256Matches = actualSha256.length === descriptor.fileSha256.length;
+    if (sha256Matches) {
+        for (let i = 0; i < actualSha256.length; i++) {
+            if (actualSha256[i] !== descriptor.fileSha256[i]) {
+                sha256Matches = false;
+                break;
+            }
+        }
+    }
+    if (!sha256Matches) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor whose fileSha256 does not match the uploaded bytes`);
+    }
     if (fileEncSha256 !== undefined) {
-        if (!(fileEncSha256 instanceof Uint8Array)) {
-            return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-byte fileEncSha256`);
+        if (!(fileEncSha256 instanceof Uint8Array) || trueByteLength(fileEncSha256) !== 32) {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor with a fileEncSha256 that is not 32 bytes`);
         }
         descriptor.fileEncSha256 = new Uint8Array(fileEncSha256);
     }
     if (mediaKey !== undefined) {
-        if (!(mediaKey instanceof Uint8Array)) {
-            return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-byte mediaKey`);
+        if (!(mediaKey instanceof Uint8Array) || trueByteLength(mediaKey) !== 32) {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor with a mediaKey that is not 32 bytes`);
         }
         descriptor.mediaKey = new Uint8Array(mediaKey);
+    }
+    // HB-1018 addendum 86: the encoder refuses media with
+    // neither a media key nor the plaintext hash pair
+    // (fileEncSha256 equalling fileSha256). That verdict
+    // belongs here, with the other encoder-shape checks
+    // (HB-974 addendum 5), as on the plain sticker
+    // surface — a descriptor carrying neither used to
+    // pass this guard after both uploads had landed and
+    // fail in the encoder with a content/* code instead
+    // of this verdict.
+    const plaintextPair = descriptor.fileEncSha256 !== undefined &&
+        descriptor.fileEncSha256.every((byte, index) => byte === descriptor.fileSha256[index]);
+    if (descriptor.mediaKey === undefined && !plaintextPair) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor with neither a mediaKey nor the plaintext hash pair`);
     }
     if (directPath !== undefined) {
         // HB-1021: same locator rule as the downloader.
@@ -182,9 +426,40 @@ const validateUploadedMedia = (raw, what) => {
         }
         descriptor.directPath = directPath;
     }
+    // HB-878 addendum 10: the url is bound like every other
+    // locator this tree embeds into protos, as on the plain
+    // sticker surface — https only, no embedded userinfo or
+    // explicit port, and pathname equal to the directPath
+    // it rides beside.
+    // HB-974 addendum 28: the host binding matches the
+    // encoder in every case — a directPath beside the url
+    // used to free a custom host here while the encoder
+    // still refused it, so the build failed with a
+    // content/* code only after both uploads had landed. A
+    // custom host passes only when the caller named it in
+    // allowedUploadHosts.
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(url);
+    }
+    catch {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor with a malformed url`);
+    }
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.port.length > 0 || parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor with a url that is not a plain https media url`);
+    }
+    if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor whose url path disagrees with its directPath`);
+    }
+    if (!isAllowedMediaHost(parsedUrl.hostname) && !(allowedUploadHosts ?? []).includes(parsedUrl.hostname)) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor with a url outside the media host allowlist`);
+    }
     if (mediaKeyTimestamp !== undefined) {
-        if (typeof mediaKeyTimestamp !== 'number' || !Number.isFinite(mediaKeyTimestamp)) {
-            return invalid(`the sound sticker upload port answered a ${what} descriptor with a non-finite mediaKeyTimestamp`);
+        // HB-974 addendum 5: the timestamp takes the encoder's
+        // count shape (a non-negative safe integer), as on
+        // the plain sticker surface.
+        if (typeof mediaKeyTimestamp !== 'number' || !Number.isSafeInteger(mediaKeyTimestamp) || mediaKeyTimestamp < 0) {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor with an invalid mediaKeyTimestamp`);
         }
         descriptor.mediaKeyTimestamp = mediaKeyTimestamp;
     }
@@ -204,11 +479,69 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
         return fail('sound-sticker-no-upload', 'buildSoundSticker requires an upload port function');
     }
     const options = resolveSoundStickerOptions(optionsInput);
+    // HB-975 addendum 31: validate uploadOptions and hand the
+    // port a snapshot instead of the caller's live value.
+    if (uploadOptions !== undefined && !isRecord(uploadOptions)) {
+        return invalid('sound sticker uploadOptions must be an object when present');
+    }
+    // HB-1004 addendum 166: the uploadOptions reads are
+    // guarded like the build options above — a throwing
+    // newsletter/allowedUploadHosts getter escaped raw
+    // instead of the structured sound-sticker verdict.
+    let uploadNewsletter;
+    let allowedUploadHostsInput;
+    try {
+        uploadNewsletter = uploadOptions?.newsletter;
+        allowedUploadHostsInput = uploadOptions?.allowedUploadHosts;
+    }
+    catch {
+        return invalid('sound sticker uploadOptions could not be read');
+    }
+    if (uploadNewsletter !== undefined && typeof uploadNewsletter !== 'boolean') {
+        return invalid('sound sticker uploadOptions.newsletter must be a boolean when present');
+    }
+    const allowedUploadHosts = sanitizeAllowedUploadHosts(allowedUploadHostsInput);
+    const uploadOptionsSnapshot = uploadOptions === undefined
+        ? undefined
+        : {
+            ...(uploadNewsletter !== undefined ? { newsletter: uploadNewsletter } : {}),
+            ...(allowedUploadHosts !== undefined ? { allowedUploadHosts: [...allowedUploadHosts] } : {})
+        };
     const stickerBytes = reqMediaBytes(stickerInput, 'sticker', SOUND_STICKER_MAX_STICKER_BYTES);
     const audioBytes = reqMediaBytes(audioInput, 'audio', SOUND_STICKER_MAX_AUDIO_BYTES);
     if (!isWebPBuffer(stickerBytes)) {
         return invalid('stickerAudio.sticker must be a WebP image (the sound-sha256 EXIF is written into the WebP)');
     }
+    // HB-1041: probe the sticker's own bytes for its canvas
+    // and animation facts, as the plain sticker surface
+    // does — the animation flag used to be stamped true
+    // unconditionally and the canvas never stamped at all,
+    // so every static sound sticker encoded a false
+    // animation claim with no dimensions.
+    const stickerCanvas = webpCanvasSize(stickerBytes);
+    if (!stickerCanvas || stickerCanvas.width < 1 || stickerCanvas.height < 1) {
+        return invalid('stickerAudio.sticker WebP canvas size could not be determined');
+    }
+    const stickerIsAnimated = webpIsAnimated(stickerBytes);
+    // HB-1041 addendum 2: the audio is probed like the
+    // sticker — the mimetype below claims Ogg/Opus and
+    // the seconds field claims a duration, and both used
+    // to be stamped onto unexamined bytes (any garbage
+    // uploaded as 'audio/ogg; codecs=opus' with a
+    // caller-invented 9999-second duration). The bytes
+    // must parse as a complete Ogg/Opus stream, a
+    // caller-claimed duration may not exceed the probed
+    // one, and the stamped duration is the probed one
+    // when the caller claims none.
+    const audioSamples = oggOpusDurationSamples(audioBytes);
+    if (audioSamples === undefined) {
+        return invalid('stickerAudio.audio must be a complete Ogg/Opus stream');
+    }
+    const probedSeconds = Math.ceil(audioSamples / 48000);
+    if (options.seconds !== undefined && options.seconds > probedSeconds) {
+        return invalid('stickerAudio.seconds exceeds the duration of the supplied audio');
+    }
+    const resolvedSeconds = options.seconds !== undefined ? options.seconds : Math.max(1, probedSeconds);
     const soundSha256 = computeSoundSha256(audioBytes);
     const stampedSticker = stampSoundSha256IntoWebP(stickerBytes, soundSha256);
     // HB-807 add. 1: the cap is re-checked AFTER the stamp —
@@ -229,7 +562,7 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
     // a plain value instead of a promise.
     const startUpload = (start) => {
         try {
-            return Promise.resolve(start());
+            return adoptThenable(start());
         }
         catch (error) {
             return Promise.reject(error);
@@ -237,18 +570,24 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
     };
     let uploaded;
     try {
+        // HB-1004 addendum 167: each upload hands the port its
+        // own copy, as the plain sticker surface does — the
+        // sound hash is stamped from audioBytes before the
+        // upload, so a port mutating the live buffer made the
+        // uploaded audio disagree with its stamped hash while
+        // the build still succeeded.
         uploaded = await Promise.all([
-            startUpload(() => upload(stampedSticker, 'sticker', uploadOptions)),
-            startUpload(() => upload(audioBytes, options.ptt === true ? 'ptt' : 'audio', uploadOptions))
+            startUpload(() => upload(new Uint8Array(stampedSticker), 'sticker', uploadOptionsSnapshot)),
+            startUpload(() => upload(new Uint8Array(audioBytes), options.ptt === true ? 'ptt' : 'audio', uploadOptionsSnapshot))
         ]);
     }
     catch (error) {
         return fail('sound-sticker-upload-failed', 'the sound sticker upload port failed', {
-            reason: error instanceof Error ? error.message : String(error)
+            reason: safeErrorMessage(error)
         });
     }
-    const stickerUpload = validateUploadedMedia(uploaded[0], 'sticker');
-    const audioUpload = validateUploadedMedia(uploaded[1], 'audio');
+    const stickerUpload = validateUploadedMedia(uploaded[0], 'sticker', allowedUploadHosts, stampedSticker);
+    const audioUpload = validateUploadedMedia(uploaded[1], 'audio', allowedUploadHosts, audioBytes);
     const sticker = {
         url: stickerUpload.url,
         mimetype: 'image/webp',
@@ -258,7 +597,13 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
         ...(stickerUpload.directPath !== undefined ? { directPath: stickerUpload.directPath } : {}),
         fileLength: stampedSticker.length,
         ...(stickerUpload.mediaKeyTimestamp !== undefined ? { mediaKeyTimestamp: stickerUpload.mediaKeyTimestamp } : {}),
-        isAnimated: true
+        // HB-1041: the canvas and animation facts probed from
+        // the sticker bytes above — the animation flag rides
+        // only when the bytes carry it, exactly as the plain
+        // sticker surface stamps it.
+        width: stickerCanvas.width,
+        height: stickerCanvas.height,
+        ...(stickerIsAnimated ? { isAnimated: true } : {})
     };
     const audio = {
         url: audioUpload.url,
@@ -269,7 +614,7 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
         ...(audioUpload.directPath !== undefined ? { directPath: audioUpload.directPath } : {}),
         fileLength: audioBytes.length,
         ...(audioUpload.mediaKeyTimestamp !== undefined ? { mediaKeyTimestamp: audioUpload.mediaKeyTimestamp } : {}),
-        ...(options.seconds !== undefined ? { seconds: options.seconds } : {}),
+        seconds: resolvedSeconds,
         ...(options.ptt !== undefined ? { ptt: options.ptt } : {})
     };
     // HB-1004 addendum 50: content carries its own sticker/audio
@@ -282,8 +627,39 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
         ...(options.mentions !== undefined && options.mentions.length > 0 ? { mentions: [...options.mentions] } : {})
     };
     const content = { stickerAudio };
-    const protoBytes = buildMessageProto(content);
+    const protoBytes = buildMessageProto(content, allowedUploadHosts === undefined ? {} : { allowedMediaHosts: allowedUploadHosts });
     return { content, protoBytes, soundSha256, sticker, audio };
+};
+/**
+ * HB-858 addendum 3: a send target is an address in a recorded
+ * chat domain with a digit user part (the sender's own binding),
+ * as on the plain sticker surface: a user or channel id is
+ * digits, a group id is digits with an optional
+ * creator-timestamp pair, and the one named broadcast is
+ * `status`. The recorded interop form binds through its own
+ * parse.
+ */
+const isDigitChatAddress = (value) => {
+    const interop = parseInteropJid(value);
+    if (interop !== undefined) {
+        return /^\d+$/.test(interop.user);
+    }
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (classifyAddress(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return /^\d+$/.test(parsed.user);
+        case 'group':
+            return /^\d+(-\d+)?$/.test(parsed.user);
+        case 'broadcast':
+            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+        default:
+            return false;
+    }
 };
 /**
  * Convenience sender mirroring the recorded sendSoundSticker surface:
@@ -294,19 +670,50 @@ export const sendSoundSticker = async (sender, jidInput, stickerInput, audioInpu
     // HB-1004 addendum 61: pin sender.send exactly once —
     // validating it and re-reading it for the call let a getter
     // flip to an unvalidated function (or throw raw).
-    const send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined;
+    // HB-1004 addendum 152: a throwing send getter is the
+    // no-sender verdict, never a raw escape (the plain sticker
+    // surface has read this way since addendum 130).
+    let send;
+    try {
+        send = sender !== null && sender !== undefined && typeof sender === 'object' ? sender.send : undefined;
+    }
+    catch {
+        send = undefined;
+    }
     if (typeof send !== 'function') {
         return fail('sound-sticker-no-sender', 'sendSoundSticker requires a sender port with a send() method');
     }
     if (typeof jidInput !== 'string' || jidInput.length === 0 || CONTROL_OR_SPACE.test(jidInput)) {
         return invalid('sendSoundSticker requires the target chat JID as a non-empty string');
     }
+    // HB-858 addendum 3: bind the target to a recorded chat
+    // domain before anything is built or uploaded — a ghost
+    // JID used to land both uploads and only then earn the
+    // sender's address verdict, orphaning the blobs. The
+    // length cap matches the send path's own identifier bound.
+    if (jidInput.length > 256 || !isDigitChatAddress(jidInput)) {
+        return invalid('sendSoundSticker requires the target chat JID to name a recorded chat address');
+    }
     // Channel parity (D-1768-A): a newsletter target uploads both
     // media through the newsletter paths; a chat target passes no
     // flag, exactly as before.
     const uploadOptions = classifyAddress(jidInput) === 'newsletter' ? { newsletter: true } : undefined;
     const built = await buildSoundSticker(upload, stickerInput, audioInput, optionsInput, uploadOptions);
-    await send.call(sender, jidInput, built.content);
+    // HB-676 addendum 86: a sender-port failure is wrapped
+    // like the upload port's — a raw throw (synchronous or
+    // rejected) used to escape this surface with no code. A
+    // structured port failure keeps its own code.
+    try {
+        await adoptThenable(send.call(sender, jidInput, built.content));
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        return fail('sound-sticker-send-failed', 'the sound sticker sender port failed', {
+            reason: safeErrorMessage(error)
+        });
+    }
     return built;
 };
 //# sourceMappingURL=sound-sticker.js.map

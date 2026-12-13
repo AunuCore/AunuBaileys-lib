@@ -66,7 +66,11 @@ test('HB-719: concurrent hinted operations consult their own device TOFU pin, ne
 			return typeof v === 'function' ? v.bind(target) : v
 		}
 	})
-	const alice = new EngineSignalProvider(store, { operationTimeoutMs: 200 })
+	// Pair-proof session loads (HB-625 addendum 19) make each
+	// operation proof-bound; the timeout clears the proofs,
+	// the 250/300ms load delays still force the interleaving
+	// this test exists to create.
+	const alice = new EngineSignalProvider(store, { operationTimeoutMs: 5000 })
 	const peer = new EngineSignalProvider(new InMemorySignalStore())
 	const bundle = await bundleFor(peer)
 	await alice.processPeerBundle('bob.2', bundle)

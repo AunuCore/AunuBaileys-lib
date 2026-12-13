@@ -8,9 +8,17 @@
 
 import { CodecError } from '../errors.js'
 import { MAX_NODE_DEPTH } from './decode.js'
-import { parseJid, serverForDomainType } from './jid.js'
+import { parseJid, parseServerAddress, serverForDomainType } from './jid.js'
 import type { BinaryNode } from './node.js'
 import { TAG, lookupToken } from './tokens.js'
+
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get as ((this: Uint8Array) => number) | undefined
+
+const intrinsicByteLength = (bytes: Uint8Array): number =>
+	typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
 
 /** Attribute-pair cap from the 16-bit wire list header: 1 + 2 * attrs + content <= 0xffff (HB-982 addendum 15). */
 const MAX_NODE_ATTRS = 0x7fff
@@ -141,6 +149,21 @@ const writeString = (writer: ByteWriter, value: string | undefined): void => {
 		return
 	}
 
+	// HB-1035 addendum 4: a bare server address ('@s.whatsapp.net',
+	// '@g.us') is a JID pair with an empty user list on the wire —
+	// the recorded form server-directed iqs are addressed with.
+	// parseJid rejects the empty user (identity paths must never
+	// see a server address as a peer), so without this branch the
+	// address fell through to a plain string token and the w:p
+	// ping addressed that way went unanswered in the field.
+	const serverAddress = parseServerAddress(value)
+	if (serverAddress) {
+		writer.byte(TAG.JID_PAIR)
+		writer.byte(TAG.LIST_EMPTY)
+		writeString(writer, serverAddress)
+		return
+	}
+
 	const jid = parseJid(value)
 	if (jid) {
 		if (jid.device !== undefined) {
@@ -257,8 +280,13 @@ const writeNode = (writer: ByteWriter, node: BinaryNode, depth = 0): void => {
 	if (typeof content === 'string') {
 		writeString(writer, content)
 	} else if (content instanceof Uint8Array) {
-		writeByteLength(writer, content.length)
-		writer.raw(content)
+		// HB-1004 addendum 72: the declared byte length must be the
+		// intrinsic view length — a shadowed `length` claiming 1
+		// for 100 real bytes wrote a header the body then overran,
+		// producing a corrupt frame the encoder itself emitted.
+		const bytes = content.subarray(0, intrinsicByteLength(content))
+		writeByteLength(writer, intrinsicByteLength(bytes))
+		writer.raw(bytes)
 	} else if (Array.isArray(content)) {
 		// Every child is validated by the recursive writeNode call below;
 		// silently filtering out malformed children would drop caller

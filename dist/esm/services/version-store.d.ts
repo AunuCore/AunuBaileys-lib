@@ -12,7 +12,11 @@ export interface VersionStoreOptions {
     fetchLatest?: FetchLatestVersion;
     /** Storage port override (tests, non-file hosts). */
     storage?: VersionStorage;
+    /** Bound on one port call (storage read/write, fetchLatest) in ms (sanitised). A port that never settles times out at the bound — a read counts as nothing stored, a write as a best-effort failure, a fetch as a failed fetch — so no commit-chain link can park every later resolve forever (HB-1000 addendum 3). Default 10000. */
+    portTimeoutMs?: number;
 }
+/** Default bound on one VersionStore port call (HB-1000 addendum 3): mirrors the version fetch's own 10 s budget. */
+export declare const VERSION_PORT_TIMEOUT_MS = 10000;
 export interface VersionStore {
     /** The newest version known: the newer of the remembered and the freshly fetched, persisted when the fetch wins. */
     resolve(): Promise<number[]>;

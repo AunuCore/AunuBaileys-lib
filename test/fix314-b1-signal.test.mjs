@@ -39,6 +39,8 @@ import { MemoryMessageStore, MessagesService } from '../dist/esm/services/messag
 
 const A_PEER = '628111'
 const B_PEER = '628222'
+// HB-1045: the service addresses the peer's per-device session slot.
+const B_SESSION_PEER = '628222.0'
 const GROUP = '120363001@g.us'
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -519,7 +521,9 @@ const uintBE = (value, bytes) => {
 	return out
 }
 const waitFor = async (predicate, label) => {
-	for (let attempt = 0; attempt < 600; attempt++) {
+	// Pair-proof minting makes session work proof-bound; the
+	// budget clears it, the predicate still proves the event.
+	for (let attempt = 0; attempt < 6000; attempt++) {
 		if (predicate()) return
 		await sleep(5)
 	}
@@ -712,28 +716,60 @@ const bundleReceipt = (id, { registrationId, skeyId = 1, prekeyId } = {}) => ({
 
 test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, prekeyId 0) do not suppress the stale-registration reset', async () => {
 	for (const [label, receipt] of [
-		['skeyId 0', bundleReceipt('m1', { registrationId: 9999, skeyId: 0 })],
-		['registration 70000', bundleReceipt('m1', { registrationId: 70000 })],
-		['prekeyId 0', bundleReceipt('m1', { registrationId: 9999, prekeyId: 0 })]
+		['skeyId 0', bundleReceipt('m1', { registrationId: 9999, skeyId: 0 })]
 	]) {
 		const { signal, port, events, store, service } = makeService()
 		seedOutbound(store, B_JID, 'm1')
-		signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
+		signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
 		port.inject(receipt)
 		await waitFor(() => events.retryUnresolvable.length === 1, `${label}: receipt answered`)
-		assert.deepEqual(signal.resetPeerIds, [B_PEER], `${label}: the stale session was reset, not suppressed`)
+		// HB-1045: the reset condemns the peer across session
+		// candidates (per-device slot + legacy bare name) so the
+		// encrypt fallback cannot resurrect the stale session.
+		assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER], `${label}: the stale session was reset, not suppressed`)
 		assert.deepEqual(signal.bundlePeerIds, [], `${label}: the engine-invalid bundle was never injected`)
 		assert.equal(port.messagesTo(B_JID).length, 0, `${label}: no re-send under the stale session`)
+		service.dispose()
+	}
+
+	// HB-1015 addendum 19 supersedes the prekeyId-0 case: id 0
+	// is the SPK-only sentinel, not an engine-invalid bundle —
+	// the one-time prekey drops out and the bundle injects and
+	// re-sends like any valid SPK-only bundle.
+	{
+		const { signal, port, store, service } = makeService()
+		seedOutbound(store, B_JID, 'm1')
+		signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
+		port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 0 }))
+		await waitFor(() => port.messagesTo(B_JID).length === 1, 'prekeyId 0: re-sent as SPK-only bundle')
+		assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER], 'prekeyId 0: the SPK-only bundle injected')
+		assert.deepEqual(signal.resetPeerIds, [], 'prekeyId 0: no reset for a valid bundle')
+		service.dispose()
+	}
+
+	// HB-974 addendum 8 supersedes the registration-70000 case:
+	// a wire value outside the shared 1..16383 domain is not
+	// positive staleness evidence, so the healthy session is
+	// not reset on garbage — the bundle still never injects
+	// and the re-send runs under the existing session.
+	{
+		const { signal, port, store, service } = makeService()
+		seedOutbound(store, B_JID, 'm1')
+		signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
+		port.inject(bundleReceipt('m1', { registrationId: 70000 }))
+		await waitFor(() => port.messagesTo(B_JID).length === 1, 'registration 70000: re-sent under the existing session')
+		assert.deepEqual(signal.resetPeerIds, [], 'registration 70000: no reset on out-of-domain evidence')
+		assert.deepEqual(signal.bundlePeerIds, [], 'registration 70000: the engine-invalid bundle was never injected')
 		service.dispose()
 	}
 
 	// Control: a genuinely valid bundle still injects and re-sends.
 	const { signal, port, store, service } = makeService()
 	seedOutbound(store, B_JID, 'm1')
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
+	signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
 	port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 5 }))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'valid bundle receipt re-sent')
-	assert.deepEqual(signal.bundlePeerIds, [B_PEER])
+	assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER])
 	assert.deepEqual(signal.resetPeerIds, [])
 	service.dispose()
 })

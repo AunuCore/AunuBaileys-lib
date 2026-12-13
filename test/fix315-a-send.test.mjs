@@ -223,7 +223,10 @@ test('HB-698 add. 18: dispose+restart during group distribution emits and dead-l
 	h.svc.dispose()
 	h.svc.start()
 	rejectEncrypt(new SignalError('no-session', 'no session record'))
-	await assert.rejects(pending, hasCode('messages/no-session'))
+	// HB-698 addendum 28: the generation guard names the
+	// dispose+restart that killed the send, not the session
+	// verdict of a dead generation.
+	await assert.rejects(pending, hasCode('messages/disposed'))
 	assert.deepEqual(h.events, [])
 	assert.equal(h.svc.deadLetters().length, 0)
 	assert.equal(h.sent.length, 0)

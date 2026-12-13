@@ -7,7 +7,8 @@
 // This module defines the machine and its guards only — the QR scan and
 // pairing-code channels plug into the awaiting states later.
 
-import { SessionError } from '../errors.js'
+import { safeStringify, SessionError } from '../errors.js'
+import { MAX_PAIRING_ATTEMPTS } from './creds.js'
 
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
@@ -123,6 +124,12 @@ const HISTORY_LIMIT = 64
 /** Spec Bagian 10: at most 5 attempts per 10-minute window per creds identity. */
 export const PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000
 
+/** HB-974 addendum 21: written attempt-window range (one second to one day). */
+const MIN_ATTEMPT_WINDOW_MS = 1000
+const MAX_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000
+/** HB-974 addendum 21: epoch-millisecond ceiling (year 2100) for window starts. */
+const MAX_EPOCH_MS = 4_102_444_800_000
+
 /** Spec Bagian 10: a QR challenge may be re-issued at most 6 times within one attempt. */
 export const MAX_QR_CHALLENGE_REISSUES = 6
 
@@ -167,7 +174,9 @@ export class PairingMachine {
 	private readonly now: () => number
 
 	constructor(options: PairingMachineOptions = {}) {
-		if (!options || typeof options !== 'object') {
+		// HB-975 addendum 29: an array is not an options record,
+		// and a present null field is not an omitted one.
+		if (!options || typeof options !== 'object' || Array.isArray(options)) {
 			// The `= {}` default only covers undefined; a null options
 			// object from a JS host must fail with the same structured
 			// config error as any other bad pairing config (S-1850).
@@ -178,17 +187,44 @@ export class PairingMachine {
 		// validate and store that local — a clock getter answering
 		// function, function, 42 used to pass validation and store
 		// the number, so dispatch threw a raw TypeError.
-		const maxAttempts = options.maxAttempts
-		const attemptWindowMs = options.attemptWindowMs
-		const nowOption = options.now
-		this.maxAttempts = maxAttempts ?? 5
-		if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
-			throw new SessionError('bad-pairing-config', `maxAttempts must be a positive integer, got ${String(maxAttempts)}`)
+		// HB-1004 addendum 127: the option reads are guarded — a
+		// throwing getter escaped raw from the constructor.
+		let maxAttempts: number | undefined
+		let attemptWindowMs: number | undefined
+		let nowOption: PairingMachineOptions['now']
+		try {
+			maxAttempts = options.maxAttempts
+			attemptWindowMs = options.attemptWindowMs
+			nowOption = options.now
+		} catch {
+			throw new SessionError('bad-pairing-config', 'PairingMachine options could not be read')
+		}
+		this.maxAttempts = maxAttempts === undefined ? 5 : maxAttempts
+		// HB-974 addendum 21: the budget cap is itself capped
+		// at the written pairing ceiling — a maxAttempts of
+		// 1e15 is a budget that never exhausts, the permanent
+		// retry the cooldown exists to prevent.
+		if (!Number.isSafeInteger(this.maxAttempts) || this.maxAttempts < 1 || this.maxAttempts > MAX_PAIRING_ATTEMPTS) {
+			throw new SessionError(
+				'bad-pairing-config',
+				`maxAttempts must be an integer in 1..${MAX_PAIRING_ATTEMPTS}, got ${safeStringify(maxAttempts)}`
+			)
 		}
 
-		this.attemptWindowMs = attemptWindowMs ?? PAIRING_ATTEMPT_WINDOW_MS
-		if (!Number.isFinite(this.attemptWindowMs) || this.attemptWindowMs <= 0) {
-			throw new SessionError('bad-pairing-config', `attemptWindowMs must be a positive finite number, got ${String(attemptWindowMs)}`)
+		this.attemptWindowMs = attemptWindowMs === undefined ? PAIRING_ATTEMPT_WINDOW_MS : attemptWindowMs
+		// HB-974 addendum 21: the window is a written range —
+		// a sub-second window evaporates the cooldown and an
+		// astronomical one latches `failed` past every real
+		// restart; a fractional window was neither.
+		if (
+			!Number.isSafeInteger(this.attemptWindowMs) ||
+			this.attemptWindowMs < MIN_ATTEMPT_WINDOW_MS ||
+			this.attemptWindowMs > MAX_ATTEMPT_WINDOW_MS
+		) {
+			throw new SessionError(
+				'bad-pairing-config',
+				`attemptWindowMs must be an integer in ${MIN_ATTEMPT_WINDOW_MS}..${MAX_ATTEMPT_WINDOW_MS}, got ${safeStringify(attemptWindowMs)}`
+			)
 		}
 
 		if (nowOption !== undefined && typeof nowOption !== 'function') {
@@ -218,7 +254,13 @@ export class PairingMachine {
 						return Date.now()
 					}
 
-					return Number.isFinite(value) ? value : Date.now()
+					// HB-974 addendum 21: the reading also
+					// takes the epoch domain — a fractional
+					// or astronomical clock stamped a
+					// window start the stores refuse to
+					// persist, so the budget silently
+					// reset on restart.
+					return Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now()
 				}
 			: () => Date.now()
 	}
@@ -259,17 +301,37 @@ export class PairingMachine {
 		// HB-1004 add. 14: snapshot both fields once — an attempts
 		// getter answering 1 then NaN stored NaN, and the budget
 		// never exhausted again.
-		const attempts = snapshot && typeof snapshot === 'object' ? snapshot.attempts : undefined
-		const windowStartedAt = snapshot && typeof snapshot === 'object' ? snapshot.windowStartedAt : undefined
+		// HB-1004 addendum 141: a throwing snapshot getter takes
+		// the same structured refusal as a malformed window.
+		let attempts: unknown
+		let windowStartedAt: unknown
+		try {
+			attempts = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot.attempts : undefined
+			windowStartedAt = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot.windowStartedAt : undefined
+		} catch {
+			throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot could not be read (an accessor threw)')
+		}
+		// HB-974 addenda 21 + 23: the restored window takes
+		// the stores' domains — attempts a safe integer
+		// within the written cap (2^60 used to restore, then
+		// snapshot back a window both stores refuse, losing
+		// the budget silently on restart) and windowStartedAt
+		// an epoch-millisecond safe integer.
 		if (
 			!snapshot ||
 			typeof snapshot !== 'object' ||
-			!Number.isInteger(attempts) ||
+			Array.isArray(snapshot) ||
+			!Number.isSafeInteger(attempts) ||
 			(attempts as number) < 0 ||
-			!Number.isFinite(windowStartedAt) ||
-			(windowStartedAt as number) < 0
+			(attempts as number) > MAX_PAIRING_ATTEMPTS ||
+			!Number.isSafeInteger(windowStartedAt) ||
+			(windowStartedAt as number) < 0 ||
+			(windowStartedAt as number) > MAX_EPOCH_MS
 		) {
-			throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot needs a non-negative integer attempts count and a finite windowStartedAt')
+			throw new SessionError(
+				'bad-pairing-window',
+				'a pairing attempt window snapshot needs an attempts count within the written cap and an epoch-millisecond windowStartedAt'
+			)
 		}
 
 		// HB-907: a snapshot with attempts > 0 but windowStartedAt 0
@@ -344,13 +406,15 @@ export class PairingMachine {
 	 * Apply an event. Illegal transitions throw a descriptive SessionError.
 	 * 'attempt-failed' increments the counter; once the budget is spent the
 	 * machine reports `attemptsExhausted` so the caller dispatches the
-	 * dedicated event instead of retrying forever.
+	 * dedicated event instead of retrying forever — from `failed`, where
+	 * that event is illegal, a spent-budget retry instead points at
+	 * reset or the attempt window shifting (HB-721 addendum 5).
 	 */
 	dispatch(event: PairingEvent): { state: PairingState; attemptsExhausted: boolean } {
 		this.pruneWindow()
 		const transition = PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event)
 		if (!transition) {
-			throw new SessionError('illegal-transition', `pairing event "${event}" is not valid in state "${this._state}"`, {
+			throw new SessionError('illegal-transition', `pairing event "${safeStringify(event)}" is not valid in state "${this._state}"`, {
 				state: this._state,
 				event
 			})
@@ -430,9 +494,23 @@ export class PairingMachine {
 		}
 
 		if (event === 'retry' && this._attempts >= this.maxAttempts) {
-			throw new SessionError('attempts-exhausted', `pairing attempt budget (${this.maxAttempts}) is spent — dispatch attempts-exhausted`, {
-				attempts: this._attempts
-			})
+			// HB-721 addendum 5: the guidance must name an exit
+			// that exists from the CURRENT state. From
+			// `recovering`, attempts-exhausted is the legal
+			// dedicated event. From `failed` that event is an
+			// illegal transition — pointing the caller at it
+			// sent them into a second structured error with no
+			// way forward; the exits from `failed` are reset
+			// or the attempt window shifting.
+			throw new SessionError(
+				'attempts-exhausted',
+				transition.from === 'failed'
+					? `pairing attempt budget (${this.maxAttempts}) is spent — dispatch reset, or wait for the attempt window to shift`
+					: `pairing attempt budget (${this.maxAttempts}) is spent — dispatch attempts-exhausted`,
+				{
+					attempts: this._attempts
+				}
+			)
 		}
 
 		if (event === 'reset') {

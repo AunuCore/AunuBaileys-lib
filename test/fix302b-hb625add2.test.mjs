@@ -16,6 +16,22 @@ import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/in
 const bytes = (length, fill) => new Uint8Array(length).fill(fill)
 const sameBytes = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+
 const rejectsWithCode = async (promise, code) => {
 	await assert.rejects(promise, (err) => {
 		assert.ok(!(err instanceof TypeError), `expected a structured error, got raw TypeError: ${err.message}`)
@@ -28,9 +44,12 @@ const rejectsWithCode = async (promise, code) => {
 // save guard (HB-625 addendum 7) rejects the raw 32-byte form, so the
 // valid-record controls below must carry prefixed keys or they fail
 // for the wrong reason and never reach the id validation under test.
+// HB-625 addendum 19: saves prove pair consistency, so the
+// valid-record controls carry a genuine pair.
+const genuinePair = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const preKey = (keyId) => ({
 	keyId,
-	keyPair: { publicKey: bytes(33, 5), privateKey: bytes(32, 2) }
+	keyPair: genuinePair
 })
 
 const signedPreKey = (keyId) => ({
@@ -98,7 +117,7 @@ test('HB-625 add.2: InMemorySignalStore rejects non-integer pre-key and signed p
 	await store.savePreKey(preKey(5))
 	const loaded = await store.loadPreKey(5)
 	assert.equal(loaded.keyId, 5, 'a valid pre-key still saves and loads')
-	assert.ok(sameBytes(loaded.keyPair.publicKey, bytes(33, 5)), 'the stored public key survived')
+	assert.ok(sameBytes(loaded.keyPair.publicKey, genuinePair.publicKey), 'the stored public key survived')
 
 	await store.saveSignedPreKey(signedPreKey(9))
 	const signed = await store.loadSignedPreKey(9)
@@ -136,11 +155,16 @@ test('HB-625 add.2: InMemorySignalStore rejects empty session addresses and peer
 	await rejectsWithCode(store.savePeerIdentity('', bytes(33, 5)), code)
 	await rejectsWithCode(store.savePeerIdentity(42, bytes(33, 5)), code)
 
-	assert.equal(await store.loadSession(''), undefined, 'no session was keyed under an empty address')
-	assert.equal(await store.loadPeerIdentity(''), undefined, 'no peer identity was keyed under an empty identifier')
+	// Loads of an empty key refuse structured too (the
+	// entry-key domain binds reads and writes alike).
+	await rejectsWithCode(store.loadSession(''), code)
+	await rejectsWithCode(store.loadPeerIdentity(''), code)
 
-	await store.saveSession('peer@s.whatsapp.net', '{"v":1}')
-	assert.equal(await store.loadSession('peer@s.whatsapp.net'), '{"v":1}', 'a valid session still saves and loads')
+	// HB-625 addendum 19: the save guard proves the record
+	// shape, so the control carries a genuine session.
+	const sessionText = await genuineSessionText()
+	await store.saveSession('peer@s.whatsapp.net', sessionText)
+	assert.equal(await store.loadSession('peer@s.whatsapp.net'), sessionText, 'a valid session still saves and loads')
 
 	await store.savePeerIdentity('peer@s.whatsapp.net', bytes(33, 5))
 	assert.ok(sameBytes(await store.loadPeerIdentity('peer@s.whatsapp.net'), bytes(33, 5)), 'a valid peer identity still saves and loads')

@@ -9,7 +9,9 @@
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
-import { KernelError } from '../kernel/errors.js'
+import { parseJid } from '../kernel/codec/jid.js'
+import { KernelError, safeStringify } from '../kernel/errors.js'
+import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { isCleanIdentifier } from './iq.js'
@@ -27,10 +29,93 @@ export type PresenceType = 'available' | 'unavailable' | 'composing' | 'recordin
 // overlong ids name nobody either (shared predicate).
 const isNonBlankId = isCleanIdentifier
 
+/**
+ * HB-795 addendum 29: one peer, several spellings (device
+ * suffix, leading zeros) — the verbatim id was emitted as a
+ * ghost presence identity no canonical lookup could match. The
+ * canonical spelling drops the device and the leading zeros.
+ */
+const canonicalSpelling = (value: string): string => {
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		return value
+	}
+
+	const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user
+	return `${user}@${parsed.server}`
+}
+
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerId = (node: BinaryNode): string | undefined => {
 	const from = node.attrs?.from
-	return isNonBlankId(from) ? from : undefined
+	return isNonBlankId(from) ? canonicalSpelling(from) : undefined
+}
+
+/**
+ * HB-752 addendum 1: presence authority is a user address. A
+ * group/newsletter/bare-domain sender states no peer presence,
+ * and a chatstate participant only names the typer on a group
+ * stanza — on a 1:1 stanza the sender is the typer, so a
+ * participant there could only impersonate someone else.
+ */
+// HB-849 addendum 9: the suffix check alone let a
+// non-digit userpart ('abc@s.whatsapp.net') surface as a
+// presence identity. A user address carries a digit
+// userpart; the canonical spelling strips its device and
+// leading zeros at emit.
+// HB-849 addendum 12: the digit check carried no length
+// cap — a 200-digit userpart surfaced as a presence
+// identity no canonical lookup could ever name (every
+// sibling binding caps the segment at 32 digits). The
+// cap counts significant digits: leading zeros strip
+// first, exactly as the canonical spelling at emit and
+// the outbound target binding below already judge it.
+const isUserAddress = (jid: string): boolean => {
+	const parsed = parseJid(jid)
+	if (parsed === undefined || (parsed.server !== 's.whatsapp.net' && parsed.server !== 'lid')) {
+		return false
+	}
+
+	return /^\d+$/.test(parsed.user) && /^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user.replace(/^0+(?=\d)/, ''))
+}
+
+const isGroupAddress = (jid: string): boolean => jid.indexOf('@') > 0 && jid.endsWith('@g.us')
+
+/**
+ * HB-795 addendum 32: an outbound presence target departs
+ * in canonical spelling — a bare digit string keys as its
+ * phone-number address, a device suffix and leading zeros
+ * drop (per hyphen segment for group ids), and a target
+ * outside the allowed domains, or with a non-digit
+ * userpart, names no chat.
+ */
+const canonicalPresenceTarget = (jid: string, allowGroup: boolean): string => {
+	const parsed = parseJid(jid)
+	if (parsed === undefined) {
+		if (/^\d+$/.test(jid)) {
+			return `${jid.replace(/^0+(?=\d)/, '')}@s.whatsapp.net`
+		}
+
+		throw new KernelError('service/invalid-request', 'presence target must be a user or group jid', {})
+	}
+
+	const segments = parsed.user.split('-')
+	const canonicalSegments = segments.map((segment) => (/^\d+$/.test(segment) ? segment.replace(/^0+(?=\d)/, '') : segment))
+	const isUser = parsed.server === 's.whatsapp.net' || parsed.server === 'lid'
+	const isGroup = parsed.server === 'g.us'
+	if (
+		(!isUser && !(allowGroup && isGroup)) ||
+		canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment)) ||
+		(isUser && canonicalSegments.length !== 1)
+	) {
+		throw new KernelError(
+			'service/invalid-request',
+			allowGroup ? 'presence target must be a user or group jid' : 'presenceSubscribe requires a user jid',
+			{}
+		)
+	}
+
+	return `${canonicalSegments.join('-')}@${parsed.server}`
 }
 
 /**
@@ -66,8 +151,44 @@ export class PresenceService implements DomainService {
 		// HB-814: refuse a missing port at construction with a
 		// structured error instead of letting start() throw a raw
 		// TypeError (mirrors the HB-776/HB-785 service guards).
-		if (typeof port !== 'object' || port === null) {
+		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
 			throw new KernelError('service/invalid-request', 'PresenceService requires a session port', {})
+		}
+
+		// HB-975 addendum 54: the required port slots
+		// (onNode/sendNode/creds) and the bus were never
+		// validated — a port {} constructed cleanly and
+		// sendPresenceUpdate died raw after the stanza
+		// had departed. HB-1004 addendum 158: the slot
+		// reads are pinned under a guard.
+		for (const slot of ['onNode', 'sendNode', 'creds'] as const) {
+			let slotValue: unknown
+			try {
+				slotValue = (port as unknown as Record<string, unknown>)[slot]
+			} catch {
+				throw new KernelError('service/invalid-request', `PresenceService port.${slot} could not be read`, {})
+			}
+
+			if (typeof slotValue !== 'function') {
+				throw new KernelError('service/invalid-request', `PresenceService port.${slot} must be a function`, {})
+			}
+		}
+
+		if (bus !== undefined) {
+			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+				throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {})
+			}
+
+			let emitSlot: unknown
+			try {
+				emitSlot = (bus as { emit?: unknown }).emit
+			} catch {
+				throw new KernelError('service/invalid-request', 'PresenceService bus.emit could not be read', {})
+			}
+
+			if (typeof emitSlot !== 'function') {
+				throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {})
+			}
 		}
 	}
 
@@ -91,6 +212,14 @@ export class PresenceService implements DomainService {
 				// that cannot be read is dropped, not thrown.
 			}
 		})
+		// HB-899 addendum 8: a non-function unsubscribe handle
+		// stored verbatim left dispose() unable to release the
+		// subscription — and a second start() subscribed again
+		// on top. Refuse it at start, before anything is
+		// committed, so a retry starts from zero.
+		if (typeof presenceUnsubscribe !== 'function') {
+			throw new KernelError('service/invalid-request', 'PresenceService port onNode must return an unsubscribe function', {})
+		}
 		let chatstateUnsubscribe: () => void
 		try {
 			chatstateUnsubscribe = this.port.onNode('chatstate', (node) => {
@@ -100,8 +229,15 @@ export class PresenceService implements DomainService {
 					// See above.
 				}
 			})
+			if (typeof chatstateUnsubscribe !== 'function') {
+				throw new KernelError('service/invalid-request', 'PresenceService port onNode must return an unsubscribe function', {})
+			}
 		} catch (error) {
-			presenceUnsubscribe()
+			try {
+				presenceUnsubscribe()
+			} catch {
+				// Rollback failure must not mask the start verdict.
+			}
 			throw error
 		}
 
@@ -110,15 +246,35 @@ export class PresenceService implements DomainService {
 	}
 
 	dispose(): void {
-		this.presenceUnsubscribe?.()
+		// HB-899 addendum 4: clear each handle BEFORE calling it and
+		// isolate a synchronous throw / non-function handle per
+		// subscription — one bad unsubscribe used to abort the
+		// teardown, leak the second subscription, and re-throw at
+		// the same point on every retry.
+		const presenceUnsubscribe = this.presenceUnsubscribe
 		this.presenceUnsubscribe = undefined
-		this.chatstateUnsubscribe?.()
+		const chatstateUnsubscribe = this.chatstateUnsubscribe
 		this.chatstateUnsubscribe = undefined
+		for (const unsubscribe of [presenceUnsubscribe, chatstateUnsubscribe]) {
+			if (typeof unsubscribe !== 'function') {
+				continue
+			}
+
+			try {
+				// HB-676 addendum 77: the inline one-level settle
+				// discarded whatever then() returned, orphaning a
+				// multi-level thenable's deepest rejection. The
+				// kernel settle recurses to the end.
+				settleThenable(unsubscribe())
+			} catch {
+				// Teardown never surfaces an unsubscribe failure.
+			}
+		}
 	}
 
 	private handlePresence(node: BinaryNode): void {
 		const from = peerId(node)
-		if (from === undefined) {
+		if (from === undefined || !isUserAddress(from)) {
 			return
 		}
 
@@ -155,11 +311,23 @@ export class PresenceService implements DomainService {
 		// state to the group itself. The 1:1 fallback to `from` stays.
 		const participant = node.attrs?.participant
 		const hasParticipant = isNonBlankId(participant)
-		if (from.endsWith('@g.us') && !hasParticipant) {
+		if (isGroupAddress(from)) {
+			// HB-752 addendum 1: on a group stanza only a user
+			// participant names the typer — a newsletter/group/
+			// bare-domain participant is no typer at all.
+			if (!hasParticipant || !isUserAddress(participant)) {
+				return
+			}
+		} else if (!isUserAddress(from)) {
 			return
 		}
 
-		const actor = hasParticipant ? participant : from
+		// HB-752 addendum 1: a 1:1 stanza's sender is the typer;
+		// its participant attribute is ignored, never trusted to
+		// name a third party.
+		// HB-795 addendum 29: the emitted actor is the
+		// canonical spelling, like the presence sender.
+		const actor = isGroupAddress(from) && hasParticipant ? canonicalSpelling(participant as string) : from
 		for (const child of node.content) {
 			const mapped = chatstatePresence(child)
 			if (mapped !== undefined) {
@@ -198,7 +366,15 @@ export class PresenceService implements DomainService {
 				tag: 'presence',
 				attrs: { type, ...(typeof name === 'string' && name ? { name: name.replace(/@/g, '') } : {}) }
 			})
-			this.bus?.emit('presence.update', { id: meId, presences: {} })
+			// HB-795 addendum 38: the self-echo rode the creds
+			// id verbatim — a device-form own id keyed the
+			// host's presence store under a ghost identity —
+			// and its presences map was empty, so the own
+			// state never recorded under the canonical key
+			// the inbound shape uses. Echo through the same
+			// emit the inbound path uses: canonical id, and
+			// the sent type as the last known presence.
+			this.emitPresence(canonicalSpelling(meId), type)
 			return
 		}
 
@@ -206,7 +382,7 @@ export class PresenceService implements DomainService {
 		// wire; any other value (a JS caller's 'typing', 'online' or
 		// a number) used to be forwarded verbatim as the child tag.
 		if (type !== 'composing' && type !== 'recording' && type !== 'paused') {
-			throw new KernelError('service/invalid-request', `presence type "${String(type)}" is not a recorded presence or chatstate type`, {})
+			throw new KernelError('service/invalid-request', `presence type "${safeStringify(type)}" is not a recorded presence or chatstate type`, {})
 		}
 
 		// HB-867: the guard must refuse every jid that is not a
@@ -218,6 +394,11 @@ export class PresenceService implements DomainService {
 			throw new KernelError('service/invalid-request', `presence type "${type}" is a chatstate and requires a target jid`, { type })
 		}
 
+		// HB-795 addendum 32: the target departed
+		// verbatim — a leading-zero or device spelling
+		// addressed a ghost chat, and a newsletter
+		// address departed as a chatstate target.
+		const target = canonicalPresenceTarget(jid, true)
 		const meId = this.port.creds()?.me?.id
 		if (!isNonBlankId(meId)) {
 			throw new KernelError('service/not-authenticated', 'cannot send a chatstate before the session identity is known', {})
@@ -225,7 +406,7 @@ export class PresenceService implements DomainService {
 
 		this.port.sendNode({
 			tag: 'chatstate',
-			attrs: { from: meId, to: jid },
+			attrs: { from: meId, to: target },
 			content: [
 				{
 					tag: type === 'recording' ? 'composing' : type,
@@ -245,9 +426,14 @@ export class PresenceService implements DomainService {
 			throw new KernelError('service/invalid-request', 'presenceSubscribe requires a non-empty string jid', {})
 		}
 
+		// HB-795 addendum 32: a subscription names a
+		// peer — the target binds to the user domain in
+		// canonical spelling instead of departing
+		// verbatim to a group or ghost address.
+		const target = canonicalPresenceTarget(jid, false)
 		this.port.sendNode({
 			tag: 'presence',
-			attrs: { to: jid, type: 'subscribe' }
+			attrs: { to: target, type: 'subscribe' }
 		})
 	}
 }

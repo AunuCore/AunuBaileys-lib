@@ -22,12 +22,22 @@
 // KernelError whose code starts with 'content/'. No module state.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.convertLegacyInteractive = exports.checkNativeFlowButtons = exports.NATIVE_FLOW_BUTTON_LIMITS = exports.NATIVE_FLOW_BUTTON_TO_FLOW = exports.WEB_SUPPORTED_INTERACTIVE_FLOWS = exports.NATIVE_FLOW_BUTTON_NAMES = exports.NATIVE_FLOW_D1767D_ADD1_BUTTON_NAMES = exports.NATIVE_FLOW_D1767D_BUTTON_NAMES = exports.NATIVE_FLOW_D1710B_BUTTON_NAMES = exports.NATIVE_FLOW_BASE_BUTTON_NAMES = exports.isLegacyInteractiveContent = exports.sendReviewAndPay = exports.buildReviewAndPayMessage = exports.prepareNativeFlowMessageForRelay = exports.validateReviewAndPayParams = exports.MAX_NATIVE_FLOW_PARAMS_BYTES = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const content_js_1 = require("./content.js");
 const message_proto_js_1 = require("./message-proto.js");
 // ---- errors, bounds -------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
+};
+/** HB-953 addendum 3: a send target in a known chat domain with a digit user part (see message-builder's reqJid). */
+const isDigitChatTarget = (value) => {
+    const kind = (0, identity_js_1.classifyAddress)(value);
+    const parsed = (0, jid_js_1.parseJid)(value);
+    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
+        parsed !== undefined &&
+        /^\d+$/.test(parsed.user));
 };
 /** Recorded guard: one button's params JSON carries at most 64 KB (UTF-8 bytes). */
 exports.MAX_NATIVE_FLOW_PARAMS_BYTES = 65536;
@@ -76,7 +86,7 @@ const reqText = (value, code, what) => {
 /** HB-1018 addendum 11: identifier-shaped values (reference, payment identifier, button name) carry no whitespace at all — 'a b' is not an identifier. */
 const reqIdText = (value, code, what) => {
     const text = reqText(value, code, what);
-    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
+    if (/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
         fail(code, `${what} must not contain whitespace`, { what });
     }
     return text;
@@ -538,8 +548,11 @@ const sendReviewAndPay = async (sender, chatJid, input) => {
     }
     // HB-1018 addendum 11: ' @s.whatsapp.net' passed the
     // length+'@' guard and was sent to as a ghost target.
-    if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /[\s\u0000-\u001f\u007f]/.test(chatJid)) {
-        return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a non-empty JID string');
+    // HB-953 addendum 3: the target is an address in a known
+    // chat domain with a digit user part — ghost domains and
+    // the status broadcast reached the sender verbatim.
+    if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatJid) || !isDigitChatTarget(chatJid)) {
+        return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a chat address in a known domain with a digit user part');
     }
     const built = (0, exports.buildReviewAndPayMessage)(input);
     return send.call(sender, chatJid, built.content);
@@ -562,18 +575,22 @@ const isLegacyInteractiveContent = (content) => {
     return kind === 'buttons' || kind === 'list';
 };
 exports.isLegacyInteractiveContent = isLegacyInteractiveContent;
+/** HB-982 addendum 47: longest legacy interactive text accepted — a 100.000-char text rode into the converted card whole. */
+const MAX_LEGACY_TEXT_LENGTH = 65_536;
 const reqLegacyText = (value, what) => {
     // HB-1018 addendum 11: whitespace-only display/label text
     // is empty; internal spaces stay legitimate.
-    if (typeof value !== 'string' || value.trim().length === 0) {
-        fail('legacy-interactive-invalid', `${what} must be a non-empty string`, { what });
+    // HB-1018 addendum 41: the control/C1/bidi/zero-width
+    // class is not display content either.
+    if (typeof value !== 'string' || value.length > MAX_LEGACY_TEXT_LENGTH || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+        fail('legacy-interactive-invalid', `${what} must be a non-empty string within the length cap`, { what });
     }
     return value;
 };
 /** HB-1018 addendum 11: button/row ids carry no whitespace at all. */
 const reqLegacyIdText = (value, what) => {
     const text = reqLegacyText(value, what);
-    if (/[\s\u0000-\u001f\u007f]/.test(text)) {
+    if (/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
         fail('legacy-interactive-invalid', `${what} must not contain whitespace`, { what });
     }
     return text;
@@ -643,6 +660,10 @@ const convertList = (input) => {
     if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
         fail('legacy-interactive-invalid', 'list.sections must be a non-empty array', { what: 'list.sections' });
     }
+    // HB-982 addendum 47: the row cap is a TOTAL across sections
+    // — the per-section caps alone let 64 sections x 64 rows
+    // (4.096 rows) build a 247 KB card whole.
+    let totalRows = 0;
     const sections = boundedSnapshot(sectionsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'list.sections').map((sectionEntry, sectionIndex) => {
         const section = reqLegacyRecord(sectionEntry, `list.sections[${sectionIndex}]`);
         const rowsRaw = section['rows'];
@@ -651,7 +672,14 @@ const convertList = (input) => {
                 what: `list.sections[${sectionIndex}].rows`
             });
         }
-        const rows = boundedSnapshot(rowsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', `list.sections[${sectionIndex}].rows`).map((rowEntry, rowIndex) => {
+        const rowsSnapshot = boundedSnapshot(rowsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', `list.sections[${sectionIndex}].rows`);
+        totalRows += rowsSnapshot.length;
+        if (totalRows > MAX_FLOW_BUTTONS) {
+            fail('legacy-interactive-invalid', `list sections carry at most ${MAX_FLOW_BUTTONS} rows in total`, {
+                what: 'list.sections'
+            });
+        }
+        const rows = rowsSnapshot.map((rowEntry, rowIndex) => {
             const row = reqLegacyRecord(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`);
             const rowTitle = reqLegacyText(row['title'], `list.sections[${sectionIndex}].rows[${rowIndex}].title`);
             const rowId = reqLegacyIdText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`);

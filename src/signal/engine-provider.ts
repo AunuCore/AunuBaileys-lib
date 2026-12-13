@@ -19,17 +19,21 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes, randomInt } from 'node:crypto'
 
 import { KernelError, SignalError } from '../kernel/errors.js'
+import { sliceWellFormed, toWellFormedText } from '../kernel/safe-render.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import { readProtoFields } from '../kernel/session/proto.js'
 import { engine, type EngineSessionRecord, type EngineStorage } from './engine-api.js'
 import { InMemorySignalStore } from './memory-store.js'
 import type {
 	CiphertextKind,
+	GroupSenderKeyHolders,
 	OwnPreKeyBundle,
 	PeerPreKeyBundle,
 	PreKeyRecord,
 	SignalProvider,
 	SignedPreKeyRecord
 } from './provider.js'
+import { isKeyPairConsistent } from './signal-store.js'
 import type { SenderKeyState, SignalStore, StoredIdentityKeyPair } from './signal-store.js'
 
 const MAX_REGISTRATION_ID = 0x3fff
@@ -43,11 +47,46 @@ const MAX_SKIPPED_MESSAGE_KEYS = 200
 /** Enumeration caps mirroring the bundled store (HB-982 addendum 6). */
 const MAX_PRE_KEY_ID_ENUMERATION = 10_000
 const MAX_SIGNED_PRE_KEY_ID_ENUMERATION = 1_000
+/**
+ * HB-982 addendum 23: a distribution envelope is fixed-size material
+ * (~163 bytes on the wire); 4_096 matches the bundled store's
+ * snapshot cap and bounds the copy + JSON.parse a peer-supplied
+ * envelope may demand. The identity-bound sweep enumerations get
+ * the same 10_000 ceiling the pre-key enumerations already carry.
+ */
+const MAX_DISTRIBUTION_ENVELOPE_BYTES = 4_096
+const MAX_SWEEP_ENUMERATION = 10_000
+/**
+ * HB-982 addendum 72: hard ceiling on raw elements scanned per
+ * sweep pass. The examined budget above counts only entries
+ * that pass the basic filter (invalid entries never leave the
+ * enumeration, so counting them starved every valid entry
+ * behind them); this raw cap keeps a lying iterator bounded
+ * without reintroducing that starvation for any plausible
+ * enumeration.
+ */
+const MAX_SWEEP_RAW_SCAN = 1_000_000
+/** HB-982 addendum 72: pre-parse ceiling for stored session text, aligned with peerSessionInfo (addendum 29). */
+const MAX_SESSION_RECORD_TEXT_LENGTH = 8 * 1024 * 1024
 /** Load-side session-record budgets (HB-1025 addendum 2). */
 const MAX_SESSION_ENTRIES_PER_RECORD = 128
 const MAX_CHAINS_PER_SESSION_ENTRY = 256
 const MAX_MESSAGE_KEYS_PER_CHAIN_LOAD = 2_000
 const MAX_CHAIN_JUMP = 1_000
+/**
+ * Stepping budget for verifying a same-chain distribution that
+ * lands ahead of the stored chain (HB-1048): up to this many
+ * chain steps the re-delivery is verified by stepping the
+ * stored chain forward and comparing chain keys, exactly like
+ * an in-window re-delivery; past it the distribution is
+ * accepted as an unverified resync instead of being refused,
+ * because a receiver more than one jump window behind could
+ * otherwise never heal. The budget bounds the verification
+ * work per distribution; it never refuses the resync itself.
+ */
+const MAX_DISTRIBUTION_RESYNC_STEPS = 100_000
+/** Per-group holder snapshot cap (HB-1044 addendum 1), aligned with the messaging layer's distribution-record bound. */
+const MAX_GROUP_HOLDERS = 1_024
 /**
  * How many receiving chains one stored 1:1 session entry may hold
  * (HB-1025). Every direction switch is a ratchet step that adds a
@@ -108,10 +147,176 @@ export interface EngineSignalProviderOptions {
 	onStoreFailure?: (err: SignalError) => void
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-676 addendum 76: the local one-level settle this file used
+// to carry (addendum 43) settled only what then() returned once,
+// so a two-level thenable orphaned its level-2 rejection. The
+// kernel settleThenable settles recursively; use it directly.
 
-const isBytes = (value: unknown): value is Uint8Array => value instanceof Uint8Array
+/**
+ * HB-676 addenda 55/62/69: wrap the host SignalStore once, at the
+ * boundary, so every store call the provider awaits is adopted
+ * through adoptThenable. Native await assimilation discards
+ * whatever a foreign then() returns, so a store answering with a
+ * thenable whose then() hands back a rejected promise orphaned
+ * that rejection even when the store operation itself succeeded.
+ * Optional store surfaces are wrapped only when the host store
+ * actually provides them, preserving every typeof presence check
+ * downstream. A non-object store passes through untouched so the
+ * existing null guards keep their meaning.
+ */
+/**
+ * The optional store surfaces, pinned once by the constructor's
+ * validation pass (HB-1004 addendum 150): adoption used to
+ * re-read each slot off the host store to decide presence, so
+ * a slot getter that answered `undefined` to the validation
+ * read and threw on the adoption re-read escaped the
+ * constructor raw. Presence AND the callable come from the
+ * pinned values only (HB-1004 addendum 73): a slot getter
+ * flipping to a non-function after the capability check must
+ * not degrade a supported operation — the pinned method is
+ * the one called. The required slots keep the guarded live
+ * read below (HB-975 addendum 53).
+ */
+interface PinnedSignalStoreSlots {
+	signedPreKeyIds: SignalStore['signedPreKeyIds']
+	sessionAddresses: SignalStore['sessionAddresses']
+	peerIdentityIds: SignalStore['peerIdentityIds']
+	removeSession: SignalStore['removeSession']
+	removePeerIdentity: SignalStore['removePeerIdentity']
+	loadPreKeyHighWater: SignalStore['loadPreKeyHighWater']
+	savePreKeyHighWater: SignalStore['savePreKeyHighWater']
+	loadRetiredSenderKeyIds: SignalStore['loadRetiredSenderKeyIds']
+	saveRetiredSenderKeyIds: SignalStore['saveRetiredSenderKeyIds']
+	loadGroupSenderKeyHolders: SignalStore['loadGroupSenderKeyHolders']
+	saveGroupSenderKeyHolders: SignalStore['saveGroupSenderKeyHolders']
+}
+
+const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): SignalStore => {
+	if (store === null || (typeof store !== 'object' && typeof store !== 'function')) {
+		return store
+	}
+
+	const callSlot = <T>(
+		slot: string,
+		read: () => unknown,
+		invoke: (fn: (this: SignalStore, ...args: unknown[]) => T) => T
+	): Promise<T> => {
+		let fn: unknown
+		try {
+			fn = read()
+		} catch (err) {
+			return Promise.reject(err)
+		}
+		if (typeof fn !== 'function') {
+			return Promise.reject(new SignalError('store-failed', `the store's ${slot} surface is no longer callable`, { slot }))
+		}
+		try {
+			return adoptThenable(invoke(fn as (this: SignalStore, ...args: unknown[]) => T))
+		} catch (err) {
+			return Promise.reject(err)
+		}
+	}
+
+	// HB-975 addendum 53: the required slots ride the same
+	// guarded live read as the optional ones — a slot getter
+	// that answered a function to the constructor's validation
+	// read and throws (or stops being callable) afterwards must
+	// surface as a rejected promise the callers' structured
+	// wrapping handles, never a raw synchronous throw.
+	return {
+		loadIdentity: () => callSlot('loadIdentity', () => store.loadIdentity, (fn) => fn.call(store)),
+		saveIdentity: (identity) => callSlot('saveIdentity', () => store.saveIdentity, (fn) => fn.call(store, identity)),
+		loadRegistrationId: () => callSlot('loadRegistrationId', () => store.loadRegistrationId, (fn) => fn.call(store)),
+		saveRegistrationId: (registrationId) =>
+			callSlot('saveRegistrationId', () => store.saveRegistrationId, (fn) => fn.call(store, registrationId)),
+		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId)),
+		savePreKey: (record) => callSlot('savePreKey', () => store.savePreKey, (fn) => fn.call(store, record)),
+		removePreKey: (keyId) => callSlot('removePreKey', () => store.removePreKey, (fn) => fn.call(store, keyId)),
+		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store)),
+		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId)),
+		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record)),
+		loadSession: (address) => callSlot('loadSession', () => store.loadSession, (fn) => fn.call(store, address)),
+		saveSession: (address, serialized) =>
+			callSlot('saveSession', () => store.saveSession, (fn) => fn.call(store, address, serialized)),
+		loadPeerIdentity: (identifier) =>
+			callSlot('loadPeerIdentity', () => store.loadPeerIdentity, (fn) => fn.call(store, identifier)),
+		savePeerIdentity: (identifier, identityKey) =>
+			callSlot('savePeerIdentity', () => store.savePeerIdentity, (fn) => fn.call(store, identifier, identityKey)),
+		loadSenderKeyState: (stateKey) =>
+			callSlot('loadSenderKeyState', () => store.loadSenderKeyState, (fn) => fn.call(store, stateKey)),
+		saveSenderKeyState: (stateKey, state) =>
+			callSlot('saveSenderKeyState', () => store.saveSenderKeyState, (fn) => fn.call(store, stateKey, state)),
+		...(typeof pinned.signedPreKeyIds === 'function'
+			? { signedPreKeyIds: () => callSlot('signedPreKeyIds', () => pinned.signedPreKeyIds, (fn) => fn.call(store)) }
+			: {}),
+		...(typeof pinned.sessionAddresses === 'function'
+			? { sessionAddresses: () => callSlot('sessionAddresses', () => pinned.sessionAddresses, (fn) => fn.call(store)) }
+			: {}),
+		...(typeof pinned.peerIdentityIds === 'function'
+			? { peerIdentityIds: () => callSlot('peerIdentityIds', () => pinned.peerIdentityIds, (fn) => fn.call(store)) }
+			: {}),
+		...(typeof pinned.removeSession === 'function'
+			? { removeSession: (address: string) => callSlot('removeSession', () => pinned.removeSession, (fn) => fn.call(store, address)) }
+			: {}),
+		...(typeof pinned.removePeerIdentity === 'function'
+			? { removePeerIdentity: (identifier: string) => callSlot('removePeerIdentity', () => pinned.removePeerIdentity, (fn) => fn.call(store, identifier)) }
+			: {}),
+		...(typeof pinned.loadPreKeyHighWater === 'function'
+			? { loadPreKeyHighWater: () => callSlot('loadPreKeyHighWater', () => pinned.loadPreKeyHighWater, (fn) => fn.call(store)) }
+			: {}),
+		...(typeof pinned.savePreKeyHighWater === 'function'
+			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark)) }
+			: {}),
+		...(typeof pinned.loadRetiredSenderKeyIds === 'function'
+			? { loadRetiredSenderKeyIds: (stateKey: string) => callSlot('loadRetiredSenderKeyIds', () => pinned.loadRetiredSenderKeyIds, (fn) => fn.call(store, stateKey)) }
+			: {}),
+		...(typeof pinned.saveRetiredSenderKeyIds === 'function'
+			? { saveRetiredSenderKeyIds: (stateKey: string, keyIds: number[]) => callSlot('saveRetiredSenderKeyIds', () => pinned.saveRetiredSenderKeyIds, (fn) => fn.call(store, stateKey, keyIds)) }
+			: {}),
+		...(typeof pinned.loadGroupSenderKeyHolders === 'function'
+			? { loadGroupSenderKeyHolders: (groupId: string) => callSlot('loadGroupSenderKeyHolders', () => pinned.loadGroupSenderKeyHolders, (fn) => fn.call(store, groupId)) }
+			: {}),
+		...(typeof pinned.saveGroupSenderKeyHolders === 'function'
+			? { saveGroupSenderKeyHolders: (groupId: string, holders: GroupSenderKeyHolders) => callSlot('saveGroupSenderKeyHolders', () => pinned.saveGroupSenderKeyHolders, (fn) => fn.call(store, groupId, holders)) }
+			: {})
+	}
+}
+
+// HB-1004 addendum 165: both predicates must survive a revoked
+// Proxy — `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once the
+// proxy is revoked. A value that cannot even answer its own
+// shape is simply not the shape: false here lets every caller's
+// structured refusal speak instead of the raw throw.
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 165: `err instanceof SignalError` in a catch
+// block throws raw when the caught value is a revoked Proxy (a
+// host store may throw one). The classification every catch
+// wants is "already structured, pass it through" — a value that
+// cannot answer the prototype question is not structured, so
+// it takes the wrapping branch like any other host throw.
+const isSignalError = (err: unknown): err is SignalError => {
+	try {
+		return err instanceof SignalError
+	} catch {
+		return false
+	}
+}
 
 /**
  * True byte length via the prototype getter (HB-1004 addendum 66):
@@ -120,18 +325,115 @@ const isBytes = (value: unknown): value is Uint8Array => value instanceof Uint8A
  * this file measures through the intrinsic getter — the validated
  * length is the length a copy would actually carry.
  */
-const uint8ArrayByteLengthGetter = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'byteLength')?.get
-const byteLengthOf = (value: Uint8Array): number =>
-	uint8ArrayByteLengthGetter ? (uint8ArrayByteLengthGetter.call(value) as number) : value.length
+// HB-1004 addendum 73: the byteLength accessor lives on
+// %TypedArray%.prototype, not Uint8Array.prototype — reading the
+// descriptor off the wrong prototype yielded undefined, so every
+// measurement silently fell back to the shadowable `value.length`
+// and the addendum-66 fix in this file never engaged.
+const uint8ArrayByteLengthGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteLength'
+)?.get
+// HB-1004 addendum 150: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view (incompatible receiver) —
+// that raw throw escaped bundle/ciphertext validation instead
+// of the site's structured verdict. An unmeasurable view
+// measures -1 here: every exact-length check refuses it, and
+// the non-empty gates below read `<= 0` so the sentinel is
+// refused there too, never copied.
+const byteLengthOf = (value: Uint8Array): number => {
+	try {
+		return uint8ArrayByteLengthGetter ? (uint8ArrayByteLengthGetter.call(value) as number) : value.byteLength
+	} catch {
+		return -1
+	}
+}
 
 const isIntegerInRange = (value: unknown, min: number, max: number): value is number =>
 	typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
 
-/** Engine public keys are 33 bytes: a 0x05 type prefix plus 32 key bytes. */
-const isPublicKey = (value: unknown): value is Uint8Array =>
-	isBytes(value) && byteLengthOf(value) === 33 && value[0] === 0x05
+/**
+ * Engine public keys are 33 bytes: a 0x05 type prefix plus 32 key bytes.
+ * HB-974 addenda 10 + 16: the all-zero point (0x05 followed by
+ * 32 zero bytes) is not a curve public key anyone holds the
+ * private half of — it used to pass this shape check at the
+ * group-distribution parse, the sender-key state assert and
+ * bundle validation, poisoning stored state that only failed
+ * later as an unverifiable signature. The zero point is
+ * refused here, at the one predicate every site shares.
+ */
+const isPublicKey = (value: unknown): value is Uint8Array => {
+	if (!isBytes(value) || byteLengthOf(value) !== 33 || value[0] !== 0x05) {
+		return false
+	}
 
-const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+	for (let index = 1; index < 33; index += 1) {
+		if (value[index] !== 0) {
+			return true
+		}
+	}
+
+	return false
+}
+
+/**
+ * HB-1004 addendum 85: stringifying an untrusted value for an
+ * error message must never itself throw — a peer id, group id,
+ * kind or store id whose toString/valueOf (or an Error whose
+ * message getter) throws used to escape as that raw throw,
+ * replacing the structured SignalError and, on the store path,
+ * losing the store-failed classification entirely.
+ */
+const safeStringify = (value: unknown): string => {
+	try {
+		// HB-1018 addenda 60/73: the echo is well-formed text —
+		// a lone surrogate in the source value (a peer id, a
+		// kind, a store-returned id) must not ride verbatim
+		// into the SignalError built from this string.
+		return toWellFormedText(String(value))
+	} catch {
+		return `<${value === null ? 'null' : typeof value}>`
+	}
+}
+
+// HB-1004 addenda 135/142: read one stored-record field,
+// converting a throwing getter into the structured corrupt-record
+// refusal for that record kind.
+const readStored = <T>(read: () => T, code: string, message: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (isSignalError(error)) {
+			throw error
+		}
+
+		throw new SignalError(code, message)
+	}
+}
+
+// HB-982 addendum 87: describe() echoes host error text into
+// SignalError messages and contexts the host then logs — an
+// uncapped echo let a 50.000-char store error become a
+// 50.000-char SignalError. Cap the echo pair-safely (the
+// truncateIdentifier discipline); the classification and the
+// opening of the message, which is what diagnosis reads, are
+// untouched.
+const MAX_DESCRIBE_LENGTH = 512
+const capDescribe = (text: string): string =>
+	text.length > MAX_DESCRIBE_LENGTH ? `${sliceWellFormed(text, MAX_DESCRIBE_LENGTH)}…` : text
+
+const describe = (err: unknown): string => {
+	try {
+		if (err instanceof Error) {
+			const message: unknown = err.message
+			return capDescribe(typeof message === 'string' ? toWellFormedText(message) : safeStringify(message))
+		}
+
+		return capDescribe(toWellFormedText(String(err)))
+	} catch {
+		return 'unprintable error'
+	}
+}
 
 /**
  * Yield to the macrotask queue (HB-864 addendum 1). A long scan
@@ -167,12 +469,19 @@ const PEER_ID_PATTERN = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/
  * a peer-supplied million-character id must not become a
  * million-character error message/context the host then logs.
  */
-const truncateIdentifier = (value: string): string => (value.length > 128 ? `${value.slice(0, 128)}…` : value)
+// HB-1018 addendum 73: the truncation itself manufactured lone
+// surrogates — slicing at 128 code units split a surrogate pair
+// straddling the boundary, so a well-formed input echoed as
+// ill-formed text. Sanitize, then slice pair-safely.
+const truncateIdentifier = (value: string): string => {
+	const clean = toWellFormedText(value)
+	return clean.length > 128 ? `${sliceWellFormed(clean, 128)}…` : clean
+}
 
 export const parsePeerId = (peerId: unknown): { name: string; deviceId: number; address: string } => {
 	if (typeof peerId !== 'string') {
 		throw new SignalError('invalid-peer-id', 'peerId must be a string in the form "name" or "name.device"', {
-			peerId: truncateIdentifier(String(peerId))
+			peerId: truncateIdentifier(safeStringify(peerId))
 		})
 	}
 	// HB-982 addendum 16: length cap BEFORE the regex scan — the
@@ -185,7 +494,15 @@ export const parsePeerId = (peerId: unknown): { name: string; deviceId: number; 
 			{ peerId: truncateIdentifier(peerId) }
 		)
 	}
-	const name = match[1] as string
+	// HB-1027 addendum 4: a purely numeric name is a decimal
+	// user part, and its canonical spelling carries no
+	// leading zero — '00628222.1' and '628222.1' used to be
+	// two addresses, so a session built under the ghost
+	// spelling was invisible to the canonical encrypt (and
+	// pins keyed twice). The device part already normalised
+	// through parseInt; the name now does too.
+	const rawName = match[1] as string
+	const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName
 	const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10)
 	if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255) {
 		throw new SignalError('invalid-peer-id', `peerId "${truncateIdentifier(peerId)}" has an out-of-range device id`, {
@@ -227,7 +544,12 @@ const canonicalPeerIdentifier = (identifier: string, deviceHint?: number): strin
 			return identifier
 		}
 	}
-	return `${match[1] as string}.${deviceHint ?? 1}`
+	// HB-1027 addendum 4: the bare-name completion takes the
+	// same numeric-name normalisation as parsePeerId, so a
+	// pin never keys under the leading-zero ghost spelling.
+	const rawName = match[1] as string
+	const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName
+	return `${name}.${deviceHint ?? 1}`
 }
 
 const validateGroupId = (groupId: unknown): string => {
@@ -236,14 +558,30 @@ const validateGroupId = (groupId: unknown): string => {
 	// HB-1018 addendum 23: C0/DEL control characters are equally
 	// ghost identifiers. HB-982 addendum 16: the length cap runs
 	// before trim/regex scans and the echoed id is truncated.
+	// HB-1018 addendum 33: a JID-shaped groupId must be a group
+	// address — a channel, user or broadcast JID arriving as a
+	// distribution's groupId (peer-controlled wire content)
+	// opened sender-key state under a chat that is not a group.
+	// A bare host-chosen id carries no '@' and stays opaque.
+	// HB-849 addendum 8: the group domain alone was not enough —
+	// a leading-zero ('00123@g.us'), device-suffixed
+	// ('123:5@g.us') or non-digit ('abc@g.us') userpart opened
+	// sender-key state under a ghost spelling the canonical
+	// lookup could never hit, so a distribution installed under
+	// the ghost spelling decrypted nothing and a device-form
+	// create minted a separate own chain. A group userpart is
+	// one or two hyphen-joined decimal segments in canonical
+	// spelling (the legacy creator-timestamp form), mirroring
+	// the groups choke point (HB-849 addendum 6).
 	if (
 		typeof groupId !== 'string' ||
 		groupId.length > MAX_GROUP_ID_LENGTH ||
 		groupId.trim().length === 0 ||
-		/[\s\u0000-\u001f\u007f]/.test(groupId)
+		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(groupId) ||
+		(groupId.includes('@') && !/^(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*))?@g\.us$/.test(groupId))
 	) {
 		throw new SignalError('invalid-group-id', 'groupId must be a non-empty string of at most 256 characters', {
-			groupId: truncateIdentifier(String(groupId))
+			groupId: truncateIdentifier(safeStringify(groupId))
 		})
 	}
 	return groupId
@@ -257,11 +595,18 @@ const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
 	// body reads the plaintext after queueing and identity/store
 	// awaits, so handing it the caller's live array let a mutation
 	// after the call change what was encrypted.
-	return new Uint8Array(value)
+	// HB-1004 addendum 150: the copy itself refuses a
+	// Proxy-wrapped view with a raw TypeError (no internal
+	// slots) — that is the same invalid-argument verdict.
+	try {
+		return new Uint8Array(value)
+	} catch {
+		throw new SignalError('invalid-argument', `${operation}: plaintext must be a Uint8Array`, { operation })
+	}
 }
 
 const validateCiphertextBody = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value) || byteLengthOf(value) === 0) {
+	if (!isBytes(value) || byteLengthOf(value) <= 0) {
 		throw new SignalError('invalid-ciphertext', `${operation}: ciphertext body must be a non-empty Uint8Array`, {
 			operation
 		})
@@ -396,6 +741,88 @@ class EngineStorageAdapter implements EngineStorage {
 	 * practice.
 	 */
 	private readonly pendingPeerIdentities = new Map<string, Uint8Array>()
+	/**
+	 * HB-800 addendum 3 reconciliation: the load-time pin
+	 * binding is suspended while a pkmsg decrypt or a bundle
+	 * process runs — those paths trust-check the incoming
+	 * identity themselves (initIncoming / bundle validation)
+	 * and archive the old session, so a record whose open
+	 * entry still speaks for the pre-reinstall identity must
+	 * load for the recovery to happen at all. Every other
+	 * load (msg decrypt, encrypt) keeps the binding.
+	 *
+	 * HB-636 addendum 29: the suspension is scoped to the one
+	 * peer whose recovery operation asked for it, counted so
+	 * a nested suspension for the same peer unwinds cleanly.
+	 * The previous instance-wide boolean leaked across peers:
+	 * while peer A's pkmsg decrypt sat suspended in a slow
+	 * loadSession, a concurrent encrypt for peer B skipped
+	 * B's pin binding too, degrading B's corrupt-session
+	 * verdict to a generic encrypt failure. Entries live
+	 * only for the operation's duration (deleted at zero),
+	 * so the map is bounded by concurrent recoveries.
+	 */
+	private readonly pinBindSuspensions = new Map<
+		string,
+		Array<{ identity?: Uint8Array; baseKey?: Uint8Array } | undefined>
+	>()
+
+	async withPinBindSuspended<T>(
+		address: string,
+		operation: () => Promise<T>,
+		envelope?: { identity?: Uint8Array; baseKey?: Uint8Array }
+	): Promise<T> {
+		const canonical = canonicalPeerIdentifier(address)
+		const stack = this.pinBindSuspensions.get(canonical) ?? []
+		stack.push(
+			envelope === undefined
+				? undefined
+				: {
+						...(envelope.identity === undefined ? {} : { identity: new Uint8Array(envelope.identity) }),
+						...(envelope.baseKey === undefined ? {} : { baseKey: new Uint8Array(envelope.baseKey) })
+					}
+		)
+		this.pinBindSuspensions.set(canonical, stack)
+		try {
+			return await operation()
+		} finally {
+			stack.pop()
+			if (stack.length === 0) {
+				this.pinBindSuspensions.delete(canonical)
+			}
+		}
+	}
+
+	// The suspension exists for a genuine pin-move: a pkmsg or
+	// bundle speaking for a NEW identity while the stored
+	// record still names the old one — the engine archives
+	// the old entry and builds a new session, so the guard
+	// must not block the load. But when the envelope speaks
+	// for the pin itself AND names the stored open entry's
+	// own base key, the decrypt will USE that entry: a record
+	// whose identity then disagrees with the pin is corrupt,
+	// and the HB-800 addendum 3 guard must still refuse it
+	// instead of degrading to an inner-MAC failure. An
+	// operation with no readable envelope keeps the legacy
+	// suspension (the engine classifies the envelope itself).
+	private pinBindGuardApplies(canonical: string, pin: Uint8Array, entryBaseKey: unknown): boolean {
+		const stack = this.pinBindSuspensions.get(canonical)
+		if (stack === undefined || stack.length === 0) {
+			return true
+		}
+
+		return stack.some(
+			(envelope) =>
+				envelope !== undefined &&
+				envelope.identity !== undefined &&
+				envelope.baseKey !== undefined &&
+				isBytes(entryBaseKey) &&
+				byteLengthOf(envelope.identity) === byteLengthOf(pin) &&
+				Buffer.from(envelope.identity).equals(Buffer.from(pin)) &&
+				byteLengthOf(envelope.baseKey) === byteLengthOf(entryBaseKey) &&
+				Buffer.from(envelope.baseKey).equals(Buffer.from(entryBaseKey))
+		)
+	}
 	constructor(
 		store: SignalStore,
 		ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>
@@ -430,12 +857,24 @@ class EngineStorageAdapter implements EngineStorage {
 			// session for a store flake. A record that loads fine
 			// but does not parse keeps the corrupt-session
 			// diagnosis below.
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the stored session: ${describe(err)}`, {
 				address: id
 			})
 		}
 		if (serialized === undefined) return null
+		// HB-982 addendum 72: cap the record text before the
+		// parse, aligned with peerSessionInfo (addendum 29) —
+		// the bundled stores cap values at 8 MiB, but a host
+		// store could hand back a 60M-char record that was
+		// parsed whole on every operation. A non-string answer
+		// is the same corruption, not a parse input.
+		if (typeof serialized !== 'string' || serialized.length > MAX_SESSION_RECORD_TEXT_LENGTH) {
+			throw new SignalError('corrupt-session', `stored session for ${id} is not valid serialized data`, {
+				address: id,
+				cause: 'stored session record exceeds the size cap'
+			})
+		}
 		let parsed: unknown
 		try {
 			parsed = JSON.parse(serialized)
@@ -474,6 +913,54 @@ class EngineStorageAdapter implements EngineStorage {
 		// instead of letting each surface later as a generic
 		// per-operation failure.
 		assertSessionRecordShape(record, id)
+		// HB-800 addendum 3: the open entry's remoteIdentityKey
+		// is the identity this session speaks for — when a
+		// TOFU pin is stored for the peer, the two must agree.
+		// A record whose open entry carried a different (still
+		// well-formed) identity key loaded cleanly and then
+		// failed encrypt/decrypt generically, strike after
+		// strike, with no corrupt-session diagnosis. Only the
+		// open entry is bound: a closed entry legitimately
+		// remembers the identity of its own era. No stored
+		// pin, no verdict — first contact pins at trust time.
+		const canonical = canonicalPeerIdentifier(id)
+		let pin: Uint8Array | undefined
+		try {
+			pin = await this.store.loadPeerIdentity(canonical)
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('store-failed', `failed to load the peer identity for the session load: ${describe(err)}`, {
+				address: id
+			})
+		}
+
+		if (pin !== undefined && isBytes(pin)) {
+			const sessions = (record as unknown as { sessions?: unknown }).sessions
+			const entries = isRecord(sessions) ? Object.values(sessions) : []
+			for (const entryRaw of entries) {
+				if (!isRecord(entryRaw) || !isRecord(entryRaw['indexInfo'])) {
+					continue
+				}
+
+				const indexInfo = entryRaw['indexInfo']
+				if (indexInfo['closed'] !== -1) {
+					continue
+				}
+
+				if (!this.pinBindGuardApplies(canonical, pin, indexInfo['baseKey'])) {
+					continue
+				}
+
+				const remoteIdentity = indexInfo['remoteIdentityKey']
+				if (!isBytes(remoteIdentity) || byteLengthOf(remoteIdentity) !== byteLengthOf(pin) || !Buffer.from(remoteIdentity).equals(Buffer.from(pin))) {
+					throw new SignalError('corrupt-session', `stored session for ${id} is not a usable session record: the open entry remoteIdentityKey does not match the pinned peer identity`, {
+						address: id,
+						cause: 'open entry remoteIdentityKey does not match the pinned peer identity'
+					})
+				}
+			}
+		}
+
 		return record
 	}
 
@@ -523,11 +1010,32 @@ class EngineStorageAdapter implements EngineStorage {
 			// flake is recoverable by redelivery once the store
 			// answers again — the session record is only stored
 			// after this check passes.
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the peer identity for the trust check: ${describe(err)}`, {
 				peerId: canonical
 			})
 		}
+		// HB-1004 addendum 73: shape-guard the pin before any
+		// deref — a store resolving a string or a lookalike object
+		// used to reach `known.every` and surface as an unstructured
+		// session-init failure (or an empty-message one) instead of
+		// a store verdict. A malformed candidate key simply is not
+		// trusted.
+		// HB-800 addendum 2: the guard is the full public-key
+		// shape, not mere byte material — a short or wrong-prefix
+		// pin used to read as a plain identity mismatch (generic
+		// session-init failure, retried identically forever), and
+		// a plain-array pin was trusted outright. A pin that is
+		// not a 33-byte prefixed public key is corrupt store
+		// material and says so.
+		if (stored !== undefined && !isPublicKey(stored)) {
+			throw new SignalError('corrupt-peer-identity', 'the stored peer identity pin is not a 33-byte prefixed public key', { peerId: canonical })
+		}
+
+		if (!isBytes(identityKey)) {
+			return false
+		}
+
 		const known = stored ?? this.pendingPeerIdentities.get(canonical)
 		if (known === undefined) {
 			if (this.pendingPeerIdentities.size >= MAX_PENDING_PEER_IDENTITIES) {
@@ -537,13 +1045,20 @@ class EngineStorageAdapter implements EngineStorage {
 			this.pendingPeerIdentities.set(canonical, new Uint8Array(identityKey))
 			return true
 		}
-		if (byteLengthOf(known) !== byteLengthOf(identityKey)) return false
-		return known.every((byte, index) => byte === identityKey[index])
+		const knownBytes = new Uint8Array(known)
+		if (byteLengthOf(knownBytes) !== byteLengthOf(identityKey)) return false
+		return knownBytes.every((byte, index) => byte === identityKey[index])
 	}
 
 	async loadPreKey(id: number | string) {
 		const keyId = typeof id === 'string' ? Number.parseInt(id, 10) : id
 		if (!Number.isInteger(keyId)) return undefined
+		// HB-1015 addendum 19: id 0 is the engine's sentinel
+		// for "the pkmsg carried no one-time pre-key" — answer
+		// undefined here, at the engine boundary, so no host
+		// store's save-domain mirror can refuse the read and
+		// strand an SPK-only pkmsg.
+		if (keyId === 0) return undefined
 		let record: PreKeyRecord | undefined
 		try {
 			record = await this.store.loadPreKey(keyId)
@@ -553,7 +1068,7 @@ class EngineStorageAdapter implements EngineStorage {
 			// (HB-660 addendum 6) — never folded into the
 			// decrypt failure the engine caller would
 			// otherwise misreport it as.
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the stored pre-key: ${describe(err)}`, { keyId })
 		}
 		if (!record) return undefined
@@ -576,6 +1091,10 @@ class EngineStorageAdapter implements EngineStorage {
 	}
 
 	async removePreKey(id: number): Promise<void> {
+		// HB-1015 addendum 19: the 0 sentinel names no stored
+		// record — removing it is a no-op, never a store call
+		// a save-domain mirror could refuse.
+		if (id === 0) return
 		await this.store.removePreKey(id)
 	}
 
@@ -589,7 +1108,7 @@ class EngineStorageAdapter implements EngineStorage {
 			// (HB-660 addendum 6). A record that is simply
 			// absent keeps the missing-signed-pre-key
 			// diagnosis below.
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the stored signed pre-key: ${describe(err)}`, {
 				keyId: id ?? null
 			})
@@ -803,6 +1322,16 @@ const decodeBase64Field = (value: unknown, expectedLength: number, field: string
 			{ field, actualLength: byteLengthOf(bytes) }
 		)
 	}
+	// HB-636 addendum 25: the encoding must be canonical — a
+	// padding-bit variant decodes to the same bytes but is not
+	// the encoding any genuine sender produces, and accepting
+	// two spellings of one field lets a distribution be
+	// re-spelled past every string-keyed comparison downstream.
+	if (bytes.toString('base64') !== value) {
+		throw new SignalError('invalid-distribution', `group distribution field "${field}" is not canonical base64`, {
+			field
+		})
+	}
 	return new Uint8Array(bytes)
 }
 
@@ -816,15 +1345,11 @@ const decodeBase64Field = (value: unknown, expectedLength: number, field: string
  * (HB-936 addendum 1). Callers run the shape guard first, so both
  * arguments are known to be well-formed bytes.
  */
-const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
-	try {
-		const probe = new TextEncoder().encode('stored key pair consistency probe')
-		const signature = engine.curve.calculateSignature(Buffer.from(privateKey), Buffer.from(probe))
-		return engine.curve.verifySignature(Buffer.from(publicKey), Buffer.from(probe), Buffer.from(signature))
-	} catch {
-		return false
-	}
-}
+// The probe proof itself lives in signal-store.ts
+// (isKeyPairConsistent, memoised by content hash): the store
+// boundary and this provider prove the same pairs, and one
+// shared verdict cache keeps a record proven at save from
+// paying a second sign + verify at load.
 
 /**
  * Stored identity material comes back from a host store that may have
@@ -841,8 +1366,19 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 	// caller re-read the fields again after validation. The
 	// returned snapshot is the validated value; callers use it,
 	// never the original object.
-	const publicKey: unknown = isRecord(identity) ? identity.publicKey : undefined
-	const privateKey: unknown = isRecord(identity) ? identity.privateKey : undefined
+	// HB-1004 addendum 122: a throwing key getter is the
+	// corrupt-identity verdict, never a raw escape.
+	let publicKey: unknown
+	let privateKey: unknown
+	try {
+		publicKey = isRecord(identity) ? identity.publicKey : undefined
+		privateKey = isRecord(identity) ? identity.privateKey : undefined
+	} catch {
+		throw new SignalError(
+			'corrupt-identity',
+			'stored identity key pair could not be read'
+		)
+	}
 	if (
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
@@ -859,8 +1395,10 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 
 const assertStoredRegistrationId = (registrationId: number): number => {
 	if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
-		throw new SignalError('corrupt-identity', `stored registration id ${String(registrationId)} is out of range`, {
-			registrationId
+		throw new SignalError('corrupt-identity', `stored registration id ${safeStringify(registrationId)} is out of range`, {
+			// HB-1018 addendum 73: a non-number registration id
+			// echoes sanitized; a number keeps its numeric form.
+			registrationId: typeof registrationId === 'number' ? registrationId : safeStringify(registrationId)
 		})
 	}
 	return registrationId
@@ -879,10 +1417,10 @@ const assertStoredPreKey = (record: PreKeyRecord): PreKeyRecord => {
 	// return the validated snapshot (bytes copied). Callers used
 	// to re-read `record.keyPair` after this guard, so a changing
 	// getter handed the engine a pair that was never validated.
-	const keyId: unknown = isRecord(record) ? record.keyId : undefined
-	const keyPair: unknown = isRecord(record) ? record.keyPair : undefined
-	const publicKey: unknown = isRecord(keyPair) ? keyPair.publicKey : undefined
-	const privateKey: unknown = isRecord(keyPair) ? keyPair.privateKey : undefined
+	const keyId: unknown = readStored(() => (isRecord(record) ? record.keyId : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
+	const keyPair: unknown = readStored(() => (isRecord(record) ? record.keyPair : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
+	const publicKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.publicKey : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
+	const privateKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.privateKey : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
 	if (
 		!isIntegerInRange(keyId, 0, MAX_KEY_ID) ||
 		!isPublicKey(publicKey) ||
@@ -914,11 +1452,11 @@ const assertStoredSignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecor
 	// validation and the error context must describe the same
 	// values, and a getter that changes between reads must not
 	// turn the guard itself into a raw TypeError.
-	const keyId: unknown = isRecord(record) ? record.keyId : undefined
-	const keyPair: unknown = isRecord(record) ? record.keyPair : undefined
-	const publicKey: unknown = isRecord(keyPair) ? keyPair.publicKey : undefined
-	const privateKey: unknown = isRecord(keyPair) ? keyPair.privateKey : undefined
-	const signature: unknown = isRecord(record) ? record.signature : undefined
+	const keyId: unknown = readStored(() => (isRecord(record) ? record.keyId : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const keyPair: unknown = readStored(() => (isRecord(record) ? record.keyPair : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const publicKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.publicKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const privateKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.privateKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const signature: unknown = readStored(() => (isRecord(record) ? record.signature : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
 	if (
 		// HB-870 addendum 2: id 0 is corrupt in a STORED record
 		// too, not only at mint and bundle-validation time — a
@@ -973,13 +1511,24 @@ const assertStoredSignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecor
  */
 const snapshotSignedPreKeyRecord = (record: SignedPreKeyRecord): SignedPreKeyRecord => {
 	if (!isRecord(record)) return record
-	const keyPair: unknown = record.keyPair
-	return {
-		keyId: record.keyId,
-		keyPair: (isRecord(keyPair)
-			? { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey }
-			: keyPair) as SignedPreKeyRecord['keyPair'],
-		signature: record.signature
+	// HB-1004 addenda 135/142: a throwing field getter is a
+	// malformed stored record, refused with the same structured
+	// error the shape guard raises — never the raw host throw.
+	try {
+		const keyPair: unknown = record.keyPair
+		return {
+			keyId: record.keyId,
+			keyPair: (isRecord(keyPair)
+				? { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey }
+				: keyPair) as SignedPreKeyRecord['keyPair'],
+			signature: record.signature
+		}
+	} catch (error) {
+		if (isSignalError(error)) {
+			throw error
+		}
+
+		throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
 	}
 }
 
@@ -996,11 +1545,11 @@ const snapshotSignedPreKeyRecord = (record: SignedPreKeyRecord): SignedPreKeyRec
 const assertStoredSignedPreKeySignature = (record: SignedPreKeyRecord, identity: StoredIdentityKeyPair): void => {
 	// One read per field (HB-1004 addendum 24): the verified
 	// values and the error context must be the same read.
-	const keyId: unknown = isRecord(record) ? record.keyId : undefined
-	const keyPair: unknown = isRecord(record) ? record.keyPair : undefined
-	const publicKey: unknown = isRecord(keyPair) ? keyPair.publicKey : undefined
-	const signature: unknown = isRecord(record) ? record.signature : undefined
-	const identityPublicKey: unknown = isRecord(identity) ? identity.publicKey : undefined
+	const keyId: unknown = readStored(() => (isRecord(record) ? record.keyId : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const keyPair: unknown = readStored(() => (isRecord(record) ? record.keyPair : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const publicKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.publicKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const signature: unknown = readStored(() => (isRecord(record) ? record.signature : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	const identityPublicKey: unknown = readStored(() => (isRecord(identity) ? identity.publicKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
 	let valid = false
 	try {
 		valid =
@@ -1082,6 +1631,14 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 	if (Object.keys(sessions).length > MAX_SESSION_ENTRIES_PER_RECORD) {
 		fail('session map holds too many entries')
 	}
+	// HB-636 addendum 18: the engine encrypts through exactly
+	// one open entry — a record with none (every entry closed)
+	// or several open entries has no session the engine can
+	// speak for, yet it loaded cleanly and encrypt died with
+	// the generic encrypt-failed forever, never taking the
+	// corrupt-session reset path. Count the open entries as
+	// they validate; the verdict lands after the loop.
+	let openEntries = 0
 	for (const [mapKey, entryRaw] of Object.entries(sessions)) {
 		const entry = rec(entryRaw, 'a session entry is not an object')
 		if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, MAX_REGISTRATION_ID)) {
@@ -1094,11 +1651,23 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 		// entries by it): a mismatch means the entry does not belong
 		// under this key, and session-restore logic keyed on the map
 		// would roll the wrong entry back (HB-636 addendum 5).
-		if (!Buffer.from(mapKey, 'base64').equals(Buffer.from(baseKey))) {
+		// HB-636 addendum 20: the map key must also round-trip
+		// canonically — Buffer.from is lenient (extra '=' padding
+		// or embedded spaces decode to the same bytes), but the
+		// engine looks entries up by the canonical encoding, so a
+		// non-canonical key names a slot no lookup can reach.
+		if (Buffer.from(baseKey).toString('base64') !== mapKey) {
 			fail('a session entry baseKey does not match its session map key')
 		}
 		const closed = indexInfo['closed']
-		if (typeof closed !== 'number' || !Number.isFinite(closed) || (closed !== -1 && closed < 0)) {
+		// HB-636 addendum 26: a fractional closed stamp (1.5)
+		// is neither -1 nor a timestamp the engine wrote; it
+		// passed the finite check and encrypt failed generically.
+		// HB-636 addendum 19: closed is -1 (open) or a
+		// positive close stamp — 0 is neither, and a closed
+		// entry carrying it loaded cleanly beside the open
+		// entry under a stamp no close ever wrote.
+		if (typeof closed !== 'number' || !Number.isInteger(closed) || (closed !== -1 && closed <= 0)) {
 			fail('a session entry closed flag is not a valid timestamp or -1')
 		}
 		if (!isPublicKey(indexInfo['remoteIdentityKey'])) {
@@ -1113,6 +1682,18 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 		if (!isBytes(ephemeral['privKey']) || byteLengthOf(ephemeral['privKey'] as Uint8Array) !== 32) {
 			fail('a session entry ephemeral privKey is not 32 bytes')
 		}
+
+		// HB-636 addendum 17: the ephemeral pair is the one stored
+		// key pair this guard never probed for consistency (the
+		// identity, pre-key, signed pre-key and sender-signing
+		// pairs all carry the HB-936 probe). A privKey from
+		// another pair loaded cleanly, encrypt succeeded, and
+		// every reply on the next ratchet step failed
+		// invalid-ciphertext forever with no corrupt-session
+		// diagnosis. Probe it like the others.
+		if (!isKeyPairConsistent(ephemeral['pubKey'] as Uint8Array, ephemeral['privKey'] as Uint8Array)) {
+			fail('a session entry ephemeral privKey is not the pair of its pubKey')
+		}
 		if (!isWireCounter(ratchet['previousCounter'])) fail('a session entry previousCounter is out of range')
 		// HB-636 addendum 15: the pending pre-key block drives the
 		// pkmsg header verbatim at encrypt time, but deserialize
@@ -1125,6 +1706,15 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 			const pending = rec(pendingPreKey, 'a session entry pendingPreKey is not an object')
 			if (!isPublicKey(pending['baseKey'])) {
 				fail('a session entry pendingPreKey baseKey is not a 33-byte prefixed public key')
+			}
+			// HB-636 addendum 19: the pending block's baseKey
+			// IS this entry's base key — the pkmsg header
+			// carries it verbatim, so a foreign (well-formed)
+			// baseKey loaded cleanly, encrypt "succeeded",
+			// and the peer rejected the pkmsg it could not
+			// match to the bundle it issued.
+			if (!Buffer.from(pending['baseKey'] as Uint8Array).equals(Buffer.from(baseKey))) {
+				fail('a session entry pendingPreKey baseKey does not match the entry baseKey')
 			}
 			if (!isIntegerInRange(pending['signedKeyId'], 1, MAX_KEY_ID)) {
 				fail('a session entry pendingPreKey signedKeyId is out of range')
@@ -1142,12 +1732,34 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 		}
 		const ownPubKey = ephemeral['pubKey'] as Uint8Array
 		const lastRemote = ratchet['lastRemoteEphemeralKey']
+		// HB-636 addendum 18: the open entry encrypts through
+		// the sending chain keyed by its own ephemeral key —
+		// track whether that chain exists with key material.
+		// HB-636 addendum 19: track the sending-chain keying
+		// itself too — a CLOSED entry still decrypts, and its
+		// ratchet step DHs through the stored ephemeral pair,
+		// so a sending chain keyed by anything else means
+		// the ephemeral pair is not the pair that chain was
+		// built from.
+		let hasSendingChain = false
+		let hasAnySendingChain = false
+		let sendingChainKeyedByEphemeral = false
 		for (const [chainKeyText, chainRaw] of Object.entries(chains)) {
 			const chain = rec(chainRaw, 'a chain entry is not an object')
 			const chainType = chain['chainType']
 			if (chainType !== 1 && chainType !== 2) fail('a chain type is not 1 (sending) or 2 (receiving)')
 			const chainKeyBytes = Buffer.from(chainKeyText, 'base64')
 			if (!isPublicKey(chainKeyBytes)) fail('a chain key is not a 33-byte prefixed public key')
+			// HB-636 addendum 20: the chain map key must
+			// round-trip canonically (see the session map key
+			// above) — a key with surplus '=' padding decoded
+			// to a real public key yet no engine lookup by the
+			// canonical encoding could ever reach the chain,
+			// and a genuine message failed generically instead
+			// of taking the corrupt-session diagnosis.
+			if (chainKeyBytes.toString('base64') !== chainKeyText) {
+				fail('a chain key is not the canonical base64 encoding of its public key')
+			}
 			// Chain-type/key consistency: the chain keyed by OUR
 			// current ephemeral key is the sending chain by
 			// construction, and a chain keyed by the last remote
@@ -1167,16 +1779,81 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
 					fail('a chain key is not 32 bytes')
 				}
 			}
+			if (chainType === 1) {
+				hasAnySendingChain = true
+				if (chainKeyBytes.equals(Buffer.from(ownPubKey))) {
+					sendingChainKeyedByEphemeral = true
+				}
+			}
+
+			if (
+				chainType === 1 &&
+				chainKeyBytes.equals(Buffer.from(ownPubKey)) &&
+				isBytes(keyMaterial) &&
+				byteLengthOf(keyMaterial as Uint8Array) === 32
+			) {
+				hasSendingChain = true
+			}
 			const messageKeys = rec(chain['messageKeys'], 'a chain message key map is missing')
 			if (Object.keys(messageKeys).length > MAX_MESSAGE_KEYS_PER_CHAIN_LOAD) {
 				fail('a chain holds too many skipped message keys')
 			}
-			for (const messageKey of Object.values(messageKeys)) {
+			// HB-636 addendum 20: a skipped-key slot is named by
+			// its counter — the key must be the canonical
+			// decimal of a counter in [0, chain counter]. A
+			// 'bogus-key', a negative, or a counter ahead of the
+			// chain used to load and persist verbatim, a slot
+			// no decrypt could ever consume.
+			// HB-636 addendum 30: the bound is strict — a slot
+			// AT the chain counter resurrects a consumed
+			// message key. An honest ratchet only ever stores
+			// slots strictly behind the counter (the counter's
+			// own key is consumed and deleted in the same
+			// decrypt that advanced the counter onto it), so a
+			// slot == counter can only come from a crafted or
+			// rolled-back record, and accepting it replays the
+			// message that key already decrypted.
+			const chainCounter = chainKey['counter'] as number
+			for (const [slot, messageKey] of Object.entries(messageKeys)) {
+				if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) >= chainCounter) {
+					fail('a stored message key slot is not a canonical counter within the chain')
+				}
+
 				if (!isBytes(messageKey) || byteLengthOf(messageKey as Uint8Array) !== 32) {
 					fail('a stored message key is not 32 bytes')
 				}
 			}
 		}
+		// HB-636 addendum 19: an entry holding a sending
+		// chain keyed by a key other than its ephemeral
+		// pubKey carries an ephemeral pair the chain was
+		// never built from — the open entry's material
+		// check below catches its facet, a closed entry's
+		// foreign pair loaded cleanly and its next ratchet
+		// step failed invalid-ciphertext forever.
+		if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
+			fail('a session entry sending chain is not keyed by its ephemeral key')
+		}
+
+		if (closed === -1) {
+			openEntries += 1
+			// HB-636 addendum 18: an open entry with no sending
+			// chain — or a sending chain whose key material is
+			// `false`/absent — cannot encrypt, yet loaded
+			// cleanly and failed generically forever.
+			if (!hasSendingChain) {
+				fail('an open session entry holds no sending chain with key material')
+			}
+		}
+	}
+	// HB-636 addendum 24: zero open entries is the legitimate
+	// archived state (every entry closed at an integer stamp,
+	// validated per entry above) — decrypt still speaks for
+	// it, and the encrypt pre-check names it no-session
+	// before this guard. More than one open entry stays
+	// corrupt: the engine encrypts through exactly one.
+	if (openEntries > 1) {
+		fail('a session record must hold at most one open entry')
 	}
 }
 
@@ -1188,6 +1865,14 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
  * a peer could ever accept.
  */
 const parseDistributionEnvelope = (bytes: Uint8Array): SenderKeyState => {
+	// HB-982 addendum 23: refuse oversize envelopes before the
+	// decode + JSON.parse — unknown fields are ignored below, so a
+	// multi-megabyte pad field used to be parsed in full only to
+	// yield the same fixed-size state.
+	if (byteLengthOf(bytes) > MAX_DISTRIBUTION_ENVELOPE_BYTES) {
+		throw new SignalError('invalid-distribution', 'group distribution message exceeds the envelope size cap')
+	}
+
 	let parsed: unknown
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(bytes))
@@ -1215,6 +1900,10 @@ const parseDistributionEnvelope = (bytes: Uint8Array): SenderKeyState => {
 		throw new SignalError('invalid-distribution', 'group distribution signingPublicKey is not valid base64')
 	}
 	const signingPublicKey = new Uint8Array(Buffer.from(signingField, 'base64'))
+	// HB-636 addendum 25: canonical encoding, like decodeBase64Field.
+	if (encodeBase64(signingPublicKey) !== signingField) {
+		throw new SignalError('invalid-distribution', 'group distribution signingPublicKey is not canonical base64')
+	}
 	if (!isPublicKey(signingPublicKey)) {
 		throw new SignalError('invalid-distribution', 'group distribution signingPublicKey is not a valid curve public key')
 	}
@@ -1240,9 +1929,14 @@ const parseDistributionEnvelope = (bytes: Uint8Array): SenderKeyState => {
  * object they loaded.
  */
 const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKeyState => {
+	// HB-1018 addendum 66: the state key is echoed into the
+	// message and the context — sanitize the echo so a key
+	// carrying a lone surrogate cannot make the error itself
+	// ill-formed text.
+	const echoedStateKey = toWellFormedText(stateKey)
 	const fail = (reason: string): never => {
-		throw new SignalError('corrupt-sender-key-state', `stored sender-key state "${stateKey}" is malformed: ${reason}`, {
-			stateKey
+		throw new SignalError('corrupt-sender-key-state', `stored sender-key state "${echoedStateKey}" is malformed: ${reason}`, {
+			stateKey: echoedStateKey
 		})
 	}
 	if (!isRecord(state)) fail('state is not an object')
@@ -1254,13 +1948,23 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	// object whose getters changed between reads escaped as a raw
 	// TypeError, retired the wrong sender-key id (reopening the
 	// rollback guard), or minted over a live own state.
-	const keyId: unknown = state.keyId
-	const iteration: unknown = state.iteration
-	const chainKey: unknown = state.chainKey
-	const signingPublicKey: unknown = state.signingPublicKey
-	const signingPrivateKey: unknown = state.signingPrivateKey
-	const skippedRaw: unknown = state.skippedMessageKeys
-	const distributionMessage: unknown = state.distributionMessage
+	// HB-1004 addendum 142: a throwing field getter is a
+	// malformed stored state, refused through fail() like every
+	// other shape violation here.
+	const readState = <T>(read: () => T): T => {
+		try {
+			return read()
+		} catch {
+			return fail('state could not be read (an accessor threw)')
+		}
+	}
+	const keyId: unknown = readState(() => state.keyId)
+	const iteration: unknown = readState(() => state.iteration)
+	const chainKey: unknown = readState(() => state.chainKey)
+	const signingPublicKey: unknown = readState(() => state.signingPublicKey)
+	const signingPrivateKey: unknown = readState(() => state.signingPrivateKey)
+	const skippedRaw: unknown = readState(() => state.skippedMessageKeys)
+	const distributionMessage: unknown = readState(() => state.distributionMessage)
 	if (!isIntegerInRange(keyId, 0, 0xffffffff)) fail('keyId is out of range')
 	if (!isIntegerInRange(iteration, 0, MAX_KEY_ID)) fail('iteration is out of range')
 	if (!isBytes(chainKey) || byteLengthOf(chainKey) !== 32) fail('chainKey must be 32 bytes')
@@ -1268,7 +1972,7 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || byteLengthOf(signingPrivateKey) !== 32)) {
 		fail('signingPrivateKey must be 32 bytes')
 	}
-	if (!Array.isArray(skippedRaw) || skippedRaw.length > MAX_SKIPPED_MESSAGE_KEYS) {
+	if (!Array.isArray(skippedRaw) || readState(() => skippedRaw.length) > MAX_SKIPPED_MESSAGE_KEYS) {
 		fail(`skippedMessageKeys must be an array of at most ${MAX_SKIPPED_MESSAGE_KEYS} entries`)
 	}
 	// The guards above have proven these shapes; name the proven
@@ -1284,12 +1988,25 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	// HB-982 addendum 6: count while iterating — a hostile array
 	// whose length claims 1 while its iterator yields 100_000
 	// entries must hit the cap at entry 201, not after the walk.
-	for (const entry of skippedRaw as unknown[]) {
+	// HB-1004 addendum 157: the step's own done/value reads are
+	// host code too — a custom iterator whose step getters throw
+	// (or whose next() answers null) escaped raw past readState,
+	// which only wrapped next() itself. Every step read goes
+	// through readState, and a non-object step is the same
+	// malformed-state verdict as any other shape violation.
+	const skippedIterator = readState(() => (skippedRaw as unknown[])[Symbol.iterator]())
+	while (true) {
+		const step: unknown = readState(() => skippedIterator.next())
+		if (!isRecord(step)) fail('skippedMessageKeys iterator yielded a malformed step')
+		const stepRecord = step as Record<string, unknown>
+		const stepDone: unknown = readState(() => stepRecord['done'])
+		if (stepDone) break
+		const entry: unknown = readState(() => stepRecord['value'])
 		if (skippedMessageKeys.length >= MAX_SKIPPED_MESSAGE_KEYS) {
 			fail(`skippedMessageKeys must be an array of at most ${MAX_SKIPPED_MESSAGE_KEYS} entries`)
 		}
-		const entryIteration: unknown = isRecord(entry) ? entry.iteration : undefined
-		const entryMessageKey: unknown = isRecord(entry) ? entry.messageKey : undefined
+		const entryIteration: unknown = readState(() => (isRecord(entry) ? entry.iteration : undefined))
+		const entryMessageKey: unknown = readState(() => (isRecord(entry) ? entry.messageKey : undefined))
 		if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || byteLengthOf(entryMessageKey) !== 32) {
 			fail('a skipped message key entry is malformed')
 		}
@@ -1315,7 +2032,7 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 		skippedMessageKeys.push({ iteration: validEntryIteration, messageKey: new Uint8Array(validEntryMessageKey) })
 	}
 	if (validDistributionMessage !== undefined) {
-		if (!isBytes(validDistributionMessage) || byteLengthOf(validDistributionMessage) === 0) {
+		if (!isBytes(validDistributionMessage) || byteLengthOf(validDistributionMessage) <= 0) {
 			fail('distributionMessage must be non-empty bytes')
 		}
 		// HB-936: a non-empty snapshot is not enough — garbage bytes
@@ -1439,6 +2156,13 @@ const copySignedPreKeyRecord = (record: SignedPreKeyRecord): SignedPreKeyRecord 
 	}
 }
 
+/** Copy a holder snapshot so callers and the store never alias the cached arrays (HB-1044 addendum 1). */
+const copyGroupHolders = (holders: GroupSenderKeyHolders): GroupSenderKeyHolders => ({
+	keyId: holders.keyId,
+	holders: [...holders.holders],
+	...(holders.previousHolders !== undefined ? { previousHolders: [...holders.previousHolders] } : {})
+})
+
 interface GroupMessageEnvelope {
 	keyId: number
 	iteration: number
@@ -1513,6 +2237,18 @@ export class EngineSignalProvider implements SignalProvider {
 	private readonly retiredSenderKeyIds = new Map<string, number[]>()
 	/** State keys whose retired list has been hydrated from the store's durable slot. */
 	private readonly retiredHydrated = new Set<string>()
+	/**
+	 * Recorded holders of our own group sender-key chains
+	 * (HB-1044 addendum 1), cached per group and persisted
+	 * through the store's optional holders slot whenever the
+	 * store offers one, so departure detection survives a
+	 * provider restart over the same store; with a store that
+	 * omits the slot the snapshot is in-memory only. Bounded
+	 * to the sender-key state budget overall.
+	 */
+	private readonly groupSenderKeyHolders = new Map<string, GroupSenderKeyHolders>()
+	/** Groups whose holder snapshot has been hydrated from the store's durable slot. */
+	private readonly groupHoldersHydrated = new Set<string>()
 	/**
 	 * Highest one-time pre-key id this provider has minted or observed
 	 * in the store (HB-528 addendum facet 2). The engine deletes a
@@ -1592,15 +2328,124 @@ export class EngineSignalProvider implements SignalProvider {
 		// HB-773: the default parameter only covers `undefined`; a
 		// null (or otherwise non-object) options value would deref
 		// into a raw TypeError on the reads below, without a `code`.
-		if (options === null || typeof options !== 'object') {
+		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
 			throw new SignalError('invalid-argument', 'EngineSignalProvider options must be an object', {
-				received: options === null ? 'null' : typeof options
+				received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
 			})
 		}
 
-		this.store = store
-		this.storage = new EngineStorageAdapter(store, () => this.ensureIdentity())
-		const configured = options.operationTimeoutMs
+		// HB-975 addendum 24: the store is validated at the same
+		// boundary — an array or null store used to construct
+		// cleanly and fail generically at the first identity load.
+		if (store === null || typeof store !== 'object' || Array.isArray(store)) {
+			throw new SignalError('invalid-argument', 'EngineSignalProvider store must be a signal store object', {
+				received: store === null ? 'null' : Array.isArray(store) ? 'array' : typeof store
+			})
+		}
+
+		// HB-975 addendum 53: the REQUIRED slots were never
+		// validated — a store missing them (or carrying a
+		// non-function in one) constructed cleanly and failed
+		// generically at the first operation instead of at this
+		// boundary. Each required slot is read once, guarded
+		// like the optional slots below, and must be a function.
+		for (const slot of [
+			'loadIdentity',
+			'saveIdentity',
+			'loadRegistrationId',
+			'saveRegistrationId',
+			'loadPreKey',
+			'savePreKey',
+			'removePreKey',
+			'preKeyIds',
+			'loadSignedPreKey',
+			'saveSignedPreKey',
+			'loadSession',
+			'saveSession',
+			'loadPeerIdentity',
+			'savePeerIdentity',
+			'loadSenderKeyState',
+			'saveSenderKeyState'
+		] as const) {
+			let slotValue: unknown
+			try {
+				slotValue = (store as unknown as Record<string, unknown>)[slot]
+			} catch {
+				throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} could not be read`, { slot })
+			}
+
+			if (typeof slotValue !== 'function') {
+				throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} must be a function`, {
+					slot,
+					received: slotValue === null ? 'null' : typeof slotValue
+				})
+			}
+		}
+
+		// HB-975 addendum 18: an optional store slot that is
+		// present but not a function is a host misconfiguration,
+		// not an absent slot — the high-water mark silently never
+		// persisted while the host believed it did. Refuse it
+		// here, on the raw store, before adoption drops it.
+		// HB-1004 addendum 150: each optional slot is read ONCE
+		// here and the pinned value is handed to adoption — a
+		// second read let a flipping getter throw raw out of
+		// the constructor after validation had passed.
+		const pinnedSlots: Record<string, unknown> = {}
+		for (const slot of [
+			'signedPreKeyIds',
+			'sessionAddresses',
+			'peerIdentityIds',
+			'removeSession',
+			'removePeerIdentity',
+			'loadPreKeyHighWater',
+			'savePreKeyHighWater',
+			'loadRetiredSenderKeyIds',
+			'saveRetiredSenderKeyIds',
+			'loadGroupSenderKeyHolders',
+			'saveGroupSenderKeyHolders'
+		] as const) {
+			let slotValue: unknown
+			try {
+				slotValue = (store as unknown as Record<string, unknown>)[slot]
+			} catch {
+				throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} could not be read`, { slot })
+			}
+
+			if (slotValue !== undefined && typeof slotValue !== 'function') {
+				throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} must be a function when present`, {
+					slot,
+					received: typeof slotValue
+				})
+			}
+
+			pinnedSlots[slot] = slotValue
+		}
+
+		this.store = adoptSignalStore(store, pinnedSlots as unknown as PinnedSignalStoreSlots)
+		this.storage = new EngineStorageAdapter(this.store, () => this.ensureIdentity())
+		// HB-1004 addendum 122: the option reads are guarded — a
+		// throwing getter escaped raw from the constructor instead
+		// of the structured invalid-argument verdict below.
+		let configured: unknown
+		let onStoreFailureRaw: unknown
+		try {
+			configured = options.operationTimeoutMs
+			onStoreFailureRaw = options.onStoreFailure
+		} catch {
+			throw new SignalError('invalid-argument', 'EngineSignalProvider options could not be read')
+		}
+		// HB-773 addendum 2: a defined timeout that is not a
+		// finite positive number used to fall through to the
+		// 30s default silently — the host believed its bound
+		// applied while operations ran under another. Refuse
+		// it like the onStoreFailure seam below; only an
+		// omitted value takes the default.
+		if (configured !== undefined && (typeof configured !== 'number' || !Number.isFinite(configured) || configured <= 0)) {
+			throw new SignalError('invalid-argument', 'EngineSignalProvider options.operationTimeoutMs must be a finite positive number', {
+				received: configured === null ? 'null' : typeof configured
+			})
+		}
 		// HB-773 addendum 1: a fractional timeout below 0.5 rounded
 		// to 0, and every operation then raced a 0ms timer into
 		// `signal/lock-timeout`. A positive configured value means
@@ -1610,7 +2455,7 @@ export class EngineSignalProvider implements SignalProvider {
 			configured !== undefined && Number.isFinite(configured) && configured > 0
 				? Math.min(Math.max(1, Math.round(configured)), MAX_TIMER_MS)
 				: DEFAULT_OPERATION_TIMEOUT_MS
-		const onStoreFailure = options.onStoreFailure
+		const onStoreFailure = onStoreFailureRaw as EngineSignalProviderOptions['onStoreFailure']
 		// HB-773 addendum 1: a non-function seam was accepted
 		// silently and every call site swallowed the resulting
 		// TypeError, so the host believed failures were being
@@ -1654,10 +2499,7 @@ export class EngineSignalProvider implements SignalProvider {
 				(typeof returned === 'object' || typeof returned === 'function') &&
 				typeof (returned as { then?: unknown }).then === 'function'
 			) {
-				void Promise.resolve(returned as PromiseLike<unknown>).then(
-					() => undefined,
-					() => undefined
-				)
+				settleThenable(returned as PromiseLike<unknown>)
 			}
 		} catch {
 			// The plaintext won; a host callback never takes it back.
@@ -1743,7 +2585,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			raw = await this.store.preKeyIds()
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to read the stored pre-key ids: ${describe(err)}`)
 		}
 		if (!Array.isArray(raw)) {
@@ -1753,30 +2595,64 @@ export class EngineSignalProvider implements SignalProvider {
 		// validation. Returning the store's live array let a
 		// changing element getter poison the high-water mark with
 		// a value that was never validated.
+		// HB-982 addendum 38: dedupe during the walk and cap the
+		// UNIQUE ids — the raw-count cap refused an enumeration
+		// of 10.001 copies of one id (the leading-zero adapter
+		// keys enumerate the same id repeatedly) and wedged
+		// minting. A separate examined budget keeps a lying
+		// iterator bounded.
 		const ids: number[] = []
-		for (const id of raw as unknown[]) {
-			// HB-982 addendum 6: cap the enumeration itself (counted
-			// during iteration), aligned with the bundled store.
-			if (ids.length >= MAX_PRE_KEY_ID_ENUMERATION) {
-				throw new SignalError('corrupt-pre-key', 'the store returned too many pre-key ids')
+		const seen = new Set<number>()
+		let examined = 0
+		// HB-1004 addendum 150: iterating a Proxy-array whose
+		// element read throws escaped raw — the enumeration is
+		// unreadable, which is this site's corrupt verdict.
+		try {
+			for (const id of raw as unknown[]) {
+				examined += 1
+				if (examined > MAX_PRE_KEY_ID_ENUMERATION * 10) {
+					throw new SignalError('corrupt-pre-key', 'the store returned too many pre-key ids')
+				}
+				if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
+					throw new SignalError('corrupt-pre-key', `the store returned an invalid pre-key id: ${safeStringify(id)}`, {
+						keyId: safeStringify(id)
+					})
+				}
+				if (seen.has(id)) {
+					continue
+				}
+				// HB-982 addendum 6: cap the enumeration itself (counted
+				// during iteration), aligned with the bundled store.
+				if (ids.length >= MAX_PRE_KEY_ID_ENUMERATION) {
+					throw new SignalError('corrupt-pre-key', 'the store returned too many pre-key ids')
+				}
+				seen.add(id)
+				ids.push(id)
 			}
-			if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
-				throw new SignalError('corrupt-pre-key', `the store returned an invalid pre-key id: ${String(id)}`, {
-					keyId: String(id)
-				})
-			}
-			ids.push(id)
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('corrupt-pre-key', 'the store returned a pre-key id list that could not be read')
 		}
 		return ids
 	}
 
 	private async loadValidatedPreKeyHighWater(): Promise<number | undefined> {
-		if (typeof this.store.loadPreKeyHighWater !== 'function') return undefined
+		// HB-1004 addendum 128: pin the capability once under a
+		// guard — a throwing loadPreKeyHighWater getter escaped
+		// raw from the typeof check. Unreadable is a load failure.
+		let loadMark: SignalStore['loadPreKeyHighWater']
+		try {
+			loadMark = this.store.loadPreKeyHighWater
+		} catch (err) {
+			throw new SignalError('prekey-failed', `failed to load the pre-key high-water mark: ${describe(err)}`)
+		}
+
+		if (typeof loadMark !== 'function') return undefined
 		let raw: unknown
 		try {
-			raw = await this.store.loadPreKeyHighWater()
+			raw = await loadMark.call(this.store)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			// HB-860 addendum 1: the bundled adapter's load throws
 			// `auth-state/corrupt-record` when the STORED TEXT is
 			// unparseable — and both minting paths call this load
@@ -1795,8 +2671,8 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		if (raw === undefined) return undefined
 		if (!isIntegerInRange(raw, 0, MAX_KEY_ID)) {
-			throw new SignalError('corrupt-pre-key', `the stored pre-key high-water mark is invalid: ${String(raw)}`, {
-				mark: String(raw)
+			throw new SignalError('corrupt-pre-key', `the stored pre-key high-water mark is invalid: ${safeStringify(raw)}`, {
+				mark: safeStringify(raw)
 			})
 		}
 		return raw
@@ -1816,7 +2692,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			raw = await this.store.signedPreKeyIds()
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to read the stored signed pre-key ids: ${describe(err)}`)
 		}
 		if (!Array.isArray(raw)) {
@@ -1825,19 +2701,120 @@ export class EngineSignalProvider implements SignalProvider {
 		// HB-1004 addendum 36: same one-pass snapshot as the
 		// one-time id enumeration above — the sweep must iterate
 		// the validated values, not a second read of a live array.
+		// HB-982 addendum 55: dedupe during the walk and cap the
+		// UNIQUE ids (the addendum 38 discipline) — 1.001 copies
+		// of one id forced the probing fallback, and 1.000 copies
+		// made the reseed sweep load the same signed key 1.000
+		// times. A separate examined budget keeps a lying
+		// iterator bounded.
 		const ids: number[] = []
-		for (const id of raw as unknown[]) {
-			if (ids.length >= MAX_SIGNED_PRE_KEY_ID_ENUMERATION) {
-				throw new SignalError('corrupt-signed-pre-key', 'the store returned too many signed pre-key ids')
+		const seen = new Set<number>()
+		let examined = 0
+		// HB-1004 addendum 150: same unreadable-enumeration
+		// wrap as the one-time id walk above.
+		try {
+			for (const id of raw as unknown[]) {
+				examined += 1
+				if (examined > MAX_SIGNED_PRE_KEY_ID_ENUMERATION * 10) {
+					throw new SignalError('corrupt-signed-pre-key', 'the store returned too many signed pre-key ids')
+				}
+				if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
+					throw new SignalError('corrupt-signed-pre-key', `the store returned an invalid signed pre-key id: ${safeStringify(id)}`, {
+						keyId: safeStringify(id)
+					})
+				}
+				if (seen.has(id)) {
+					continue
+				}
+				if (ids.length >= MAX_SIGNED_PRE_KEY_ID_ENUMERATION) {
+					throw new SignalError('corrupt-signed-pre-key', 'the store returned too many signed pre-key ids')
+				}
+				seen.add(id)
+				ids.push(id)
 			}
-			if (!isIntegerInRange(id, 0, MAX_KEY_ID)) {
-				throw new SignalError('corrupt-signed-pre-key', `the store returned an invalid signed pre-key id: ${String(id)}`, {
-					keyId: String(id)
-				})
-			}
-			ids.push(id)
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('corrupt-signed-pre-key', 'the store returned a signed pre-key id list that could not be read')
 		}
 		return ids
+	}
+
+	/**
+	 * The next signed pre-key id verified empty above a floor
+	 * (HB-966 addenda 2–3): enumerate when the store offers it,
+	 * then probe occupancy as the fallback and the belt. A mint
+	 * may only land on an id a probe actually found empty —
+	 * when the probe budget runs out first, the caller fails
+	 * structured instead of minting over the live record the
+	 * exhausted probe was still looking at (addendum 3: the
+	 * rotation loop exited on its cap with the candidate still
+	 * occupied and minted over it, stranding every in-flight
+	 * pkmsg built from that record's published bundle). Every
+	 * "next id" mint (rotation, the bootstrap heal, the reseed
+	 * mints) funnels through here, so a stale current read can
+	 * never name a live id as the mint target again.
+	 */
+	private async nextVerifiedEmptySignedPreKeyId(floorKeyId: number): Promise<number> {
+		let candidate = floorKeyId + 1
+		const storedIds = await this.loadValidatedSignedPreKeyIds()
+		if (storedIds !== undefined) {
+			for (const storedId of storedIds) {
+				if (storedId >= candidate) candidate = storedId + 1
+			}
+		}
+		let probes = 0
+		let sawCorruptOccupant = false
+		for (;;) {
+			if (!isIntegerInRange(candidate, 1, MAX_KEY_ID)) {
+				throw new SignalError('invalid-argument', 'signed pre-key id cannot advance past the maximum key id', {
+					keyId: floorKeyId
+				})
+			}
+			let occupant: SignedPreKeyRecord | undefined
+			try {
+				occupant = await this.store.loadSignedPreKey(candidate)
+			} catch (err) {
+				if (isSignalError(err)) throw err
+				throw new SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`)
+			}
+			if (occupant === undefined) {
+				return candidate
+			}
+			// A malformed occupant is a corrupt record (HB-800),
+			// not a live key: counting it as an ordinary
+			// occupant exhausted the probe budget and
+			// misdiagnosed corruption as id exhaustion. A
+			// record with no key pair at all holds no key
+			// material to protect — the slot is verified-empty
+			// of a usable key and minting over it heals the
+			// store. A record WITH key material that fails the
+			// shape guard is stepped over, and exhaustion then
+			// reports the corruption, not exhaustion.
+			try {
+				assertStoredSignedPreKey(occupant)
+			} catch (err) {
+				if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key') throw err
+				const keyPair: unknown = isRecord(occupant) ? occupant.keyPair : undefined
+				if (!isRecord(keyPair)) {
+					return candidate
+				}
+				sawCorruptOccupant = true
+			}
+			probes += 1
+			if (probes > MAX_SIGNED_PRE_KEY_ID_ENUMERATION) {
+				if (sawCorruptOccupant) {
+					throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key record is malformed', {
+						keyId: floorKeyId
+					})
+				}
+				throw new SignalError(
+					'signed-pre-key-id-exhausted',
+					'no verified-empty signed pre-key id within the probe budget; refusing to mint over a live signed pre-key',
+					{ keyId: floorKeyId }
+				)
+			}
+			candidate += 1
+		}
 	}
 
 	private async saveValidatedPreKeyHighWater(mark: number): Promise<void> {
@@ -1845,7 +2822,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			await this.store.savePreKeyHighWater(mark)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to persist the pre-key high-water mark: ${describe(err)}`)
 		}
 	}
@@ -1933,7 +2910,7 @@ export class EngineSignalProvider implements SignalProvider {
 				signature: new Uint8Array(record.signature)
 			}
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to generate signed pre-key: ${describe(err)}`)
 		}
 	}
@@ -1943,6 +2920,21 @@ export class EngineSignalProvider implements SignalProvider {
 		const records: PreKeyRecord[] = []
 		try {
 			for (let offset = 0; offset < count; offset += 1) {
+				// Minting is synchronous curve work per key (keygen
+				// plus the store's pair-consistency proof on save):
+				// a full batch run back-to-back starves the host
+				// event loop for over a second, and a transport
+				// liveness window shorter than the batch then
+				// terminates a healthy connection mid-mint. Yield
+				// to the macrotask queue every few keys so timers
+				// and socket I/O keep their cadence; the batch
+				// still completes as one serialized operation.
+				if (offset > 0 && offset % 2 === 0) {
+					await new Promise<void>((resolve) => {
+						setImmediate(resolve)
+					})
+				}
+
 				const generated = engine.keyhelper.generatePreKey(startId + offset)
 				const record: PreKeyRecord = {
 					keyId: generated.keyId,
@@ -1958,7 +2950,7 @@ export class EngineSignalProvider implements SignalProvider {
 				records.push(copyPreKeyRecord(record))
 			}
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to generate pre-keys: ${describe(err)}`)
 		}
 		// Every minted id advances the in-memory high-water mark past
@@ -2015,9 +3007,24 @@ export class EngineSignalProvider implements SignalProvider {
 		// One-read snapshot (HB-1004 addendum 43): the locked body
 		// compares and saves these exact bytes, never a re-read of
 		// the caller's object after validation.
-		const snapshot = {
-			identity: assertStoredIdentity(seed?.identity),
-			registrationId: assertStoredRegistrationId(seed?.registrationId as number)
+		// HB-1004 addendum 122: a throwing seed getter is the
+		// corrupt-identity verdict, never a raw escape.
+		let snapshot: { identity: StoredIdentityKeyPair; registrationId: number }
+		try {
+			// HB-975 addendum 43: the seed container itself must be
+			// a record — an array carrying identity/registrationId
+			// as properties is not a seed.
+			if (!isRecord(seed)) {
+				throw new SignalError('corrupt-identity', 'the identity seed must be an object')
+			}
+
+			snapshot = {
+				identity: assertStoredIdentity(seed.identity),
+				registrationId: assertStoredRegistrationId(seed.registrationId as number)
+			}
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('corrupt-identity', 'the identity seed could not be read')
 		}
 		// Captured synchronously at call time: an attempt already in
 		// flight is queued AHEAD of this seed on the identity chain,
@@ -2129,7 +3136,7 @@ export class EngineSignalProvider implements SignalProvider {
 							}
 
 							if (!pairWhole) {
-								await this.createSignedPreKeyRaw(identity, currentSignedPreKey.keyId + 1)
+								await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey.keyId))
 							}
 							await this.invalidateSupersededSignedPreKeys(
 								existingIdentity,
@@ -2140,6 +3147,13 @@ export class EngineSignalProvider implements SignalProvider {
 						await this.invalidateIdentityBoundState()
 					}
 
+					// HB-967 addendum 4: a registration-only heal
+					// installs the seed identity over a store whose
+					// signed pre-key may still be foreign-signed
+					// (partial restore); the witness sweep covers
+					// that residue. After an identity heal it is a
+					// no-op (the re-minted record verifies).
+					await this.sweepStateBoundToForeignIdentity(identity, false)
 				} catch (healError) {
 					if (existingIdentity !== undefined) {
 						try {
@@ -2172,13 +3186,25 @@ export class EngineSignalProvider implements SignalProvider {
 				})
 			}
 
+			// HB-967 addendum 4: filling an empty identity slot
+			// (or re-seeding the identity the slot already
+			// holds) must sweep state bound to a foreign
+			// identity left by a partial restore — the plain
+			// fill-empty used to strand its sessions, pins and
+			// wedged signed pre-key beside the seed identity.
+			// The sweep is witness-gated and idempotent, so a
+			// retry after a mid-sweep failure completes it.
+			if (!existingIdentity || !identityDiverges) {
+				await this.sweepStateBoundToForeignIdentity(seed.identity, false)
+			}
+
 			if (existingRegistrationId === undefined) {
 				await this.store.saveRegistrationId(seed.registrationId)
 			}
 
 			this.identityEstablishedInProcess = true
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to seed signal identity: ${describe(err)}`)
 		}
 	}
@@ -2199,9 +3225,20 @@ export class EngineSignalProvider implements SignalProvider {
 	 * next identity read re-loads from the store.
 	 */
 	async reseedIdentity(seed: { identity: StoredIdentityKeyPair; registrationId: number }): Promise<void> {
-		const snapshot = {
-			identity: assertStoredIdentity(seed?.identity),
-			registrationId: assertStoredRegistrationId(seed?.registrationId as number)
+		// HB-1004 addendum 122: same guarded seed read as seedIdentity.
+		let snapshot: { identity: StoredIdentityKeyPair; registrationId: number }
+		try {
+			if (!isRecord(seed)) {
+				throw new SignalError('corrupt-identity', 'the identity seed must be an object')
+			}
+
+			snapshot = {
+				identity: assertStoredIdentity(seed.identity),
+				registrationId: assertStoredRegistrationId(seed.registrationId as number)
+			}
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('corrupt-identity', 'the identity seed could not be read')
 		}
 		// Same capture discipline as seedIdentity: an attempt in
 		// flight is queued ahead of this call on the identity
@@ -2302,7 +3339,7 @@ export class EngineSignalProvider implements SignalProvider {
 				// verifies against the identity now advertised.
 				const loadedSignedPreKey = await this.store.loadSignedPreKey()
 				const currentSignedPreKey = loadedSignedPreKey ? snapshotSignedPreKeyRecord(loadedSignedPreKey) : undefined
-				await this.createSignedPreKeyRaw(identity, (currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1) + 1)
+				await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(currentSignedPreKey?.keyId ?? INITIAL_SIGNED_PRE_KEY_ID - 1))
 				// HB-861: the mint above only covers the NEXT id — every
 				// older signed pre-key is still signed by the previous
 				// identity, and generateSignedPreKey(id) verifies the
@@ -2399,7 +3436,7 @@ export class EngineSignalProvider implements SignalProvider {
 			// longer verifies against it.
 			this.queueSignedPreKeyHeal()
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to reseed signal identity: ${describe(err)}`)
 		}
 	}
@@ -2416,6 +3453,84 @@ export class EngineSignalProvider implements SignalProvider {
 	 * host seam as `signal/store-failed` and the sweep continues:
 	 * the reseed itself has already landed by this point.
 	 */
+	/**
+	 * HB-967 addendum 4: installing an identity into an EMPTY slot
+	 * (seed fill-empty, bootstrap generation) used to skip the
+	 * reseed sweep entirely — a store left by a partial restore
+	 * kept sessions, peer pins and signed pre-keys bound to the
+	 * identity that used to occupy the slot, and the old signed
+	 * pre-key stayed wedged behind the never-re-mint rule. The
+	 * witness for foreign state is the newest signed pre-key: a
+	 * signature that does not verify under the installed identity
+	 * proves the store's identity-bound state belongs to another
+	 * identity (a freshly generated identity makes ANY surviving
+	 * state foreign by construction). The sweep drops the
+	 * sessions/pins first and re-mints each foreign signed
+	 * pre-key at its own id under the installed identity, so a
+	 * failed sweep leaves the witness foreign and a retry runs
+	 * the whole sweep again; a store whose signed pre-key
+	 * verifies under the installed identity is that identity's
+	 * own partial restore and keeps its sessions.
+	 */
+	private async sweepStateBoundToForeignIdentity(identity: StoredIdentityKeyPair, freshlyGenerated: boolean): Promise<void> {
+		let foreign = freshlyGenerated
+		const loaded = await this.store.loadSignedPreKey()
+		const current = loaded === undefined ? undefined : snapshotSignedPreKeyRecord(loaded)
+		if (current !== undefined) {
+			let whole = true
+			try {
+				assertStoredSignedPreKeySignature(current, identity)
+			} catch {
+				whole = false
+			}
+
+			if (!whole) {
+				foreign = true
+			}
+		}
+
+		if (!foreign) {
+			return
+		}
+
+		await this.invalidateIdentityBoundState()
+		let enumerated: number[] | undefined
+		try {
+			enumerated = await this.loadValidatedSignedPreKeyIds()
+		} catch {
+			enumerated = undefined
+		}
+
+		// HB-795 add. 25: a duplicated candidate id re-ran
+		// the load/verify (and possible recreate) per copy.
+		// Candidates dedupe first-wins before the loop.
+		const candidateIds = [...new Set(enumerated ?? (current === undefined ? [] : [current.keyId]))]
+		for (const keyId of candidateIds) {
+			let record: SignedPreKeyRecord | undefined
+			try {
+				const loadedRecord = await this.store.loadSignedPreKey(keyId)
+				record = loadedRecord === undefined ? undefined : snapshotSignedPreKeyRecord(loadedRecord)
+			} catch {
+				continue
+			}
+
+			if (record === undefined) {
+				continue
+			}
+
+			let verifies = true
+			try {
+				assertStoredSignedPreKeySignature(record, identity)
+			} catch {
+				verifies = false
+			}
+
+			if (!verifies) {
+				await this.createSignedPreKeyRaw(identity, keyId)
+			}
+		}
+	}
+
 	private async invalidateIdentityBoundState(): Promise<void> {
 		if (typeof this.store.sessionAddresses === 'function' && typeof this.store.removeSession === 'function') {
 			try {
@@ -2439,9 +3554,44 @@ export class EngineSignalProvider implements SignalProvider {
 						break
 					}
 
-					const fresh = addresses.filter(
-						(address) => typeof address === 'string' && address.length > 0 && !swept.has(address)
-					)
+					// HB-982 addendum 23: examine at most
+					// MAX_SWEEP_ENUMERATION entries per pass — a
+					// whole-list filter per pass made the sweep's
+					// cost the store's full address count times
+					// the pass count. Removed addresses leave the
+					// enumeration, so later passes reach the rest.
+					// HB-982 addendum 72: the budget counts only
+					// entries that pass the basic filter — an
+					// invalid entry never leaves the enumeration
+					// (nothing removes it), so counting it burned
+					// the whole budget every pass and a valid
+					// address behind 10.001 invalid ones was
+					// never swept. A separate hard raw-scan cap
+					// keeps a lying iterator bounded.
+					const fresh: string[] = []
+					let examined = 0
+					let scanned = 0
+					for (const address of addresses) {
+						scanned += 1
+						if (scanned > MAX_SWEEP_RAW_SCAN) {
+							break
+						}
+
+						if (typeof address === 'string' && address.length > 0 && !swept.has(address)) {
+							examined += 1
+							if (examined > MAX_SWEEP_ENUMERATION) {
+								break
+							}
+
+							// HB-795 add. 18: mark swept at
+							// collection time — a duplicate
+							// later in the SAME enumeration
+							// used to collect again and draw
+							// a second removal.
+							swept.add(address)
+							fresh.push(address)
+						}
+					}
 					if (fresh.length === 0) {
 						break
 					}
@@ -2478,10 +3628,59 @@ export class EngineSignalProvider implements SignalProvider {
 
 		if (typeof this.store.peerIdentityIds === 'function' && typeof this.store.removePeerIdentity === 'function') {
 			try {
-				const identifiers = await this.store.peerIdentityIds()
-				if (Array.isArray(identifiers)) {
+				// HB-913 addendum 4: the pin enumeration repeats
+				// until a pass finds no new identifier, mirroring
+				// the session sweep above. A single enumeration
+				// missed a pin committed mid-sweep — a peer
+				// operation that had passed ensureIdentity before
+				// the reseed pinned the peer under the old
+				// identity after the enumeration ran, and the
+				// surviving pin then rejected the peer's
+				// legitimate post-reseed bundle as an identity
+				// change. The pass count is bounded like the
+				// session sweep's.
+				const peerIdentityIds = this.store.peerIdentityIds
+				const sweptPins = new Set<string>()
+				for (let pass = 0; pass < 100; pass += 1) {
+					const identifiers = await peerIdentityIds.call(this.store)
+					if (!Array.isArray(identifiers)) {
+						break
+					}
+
+					// HB-982 addendum 23: examine at most
+					// MAX_SWEEP_ENUMERATION entries per pass;
+					// removed identifiers leave the enumeration,
+					// so later passes reach the rest.
+					// HB-982 addendum 72: same filter-first
+					// budget as the session sweep above — invalid
+					// entries never leave the enumeration, so
+					// they must not burn the examined budget.
+					const fresh: string[] = []
+					let examined = 0
+					let scanned = 0
 					for (const identifier of identifiers) {
-						if (typeof identifier !== 'string' || identifier.length === 0) continue
+						scanned += 1
+						if (scanned > MAX_SWEEP_RAW_SCAN) {
+							break
+						}
+						if (typeof identifier === 'string' && identifier.length > 0 && !sweptPins.has(identifier)) {
+							examined += 1
+							if (examined > MAX_SWEEP_ENUMERATION) {
+								break
+							}
+
+							// HB-795 add. 18: same intra-pass
+							// dedupe as the session sweep.
+							sweptPins.add(identifier)
+							fresh.push(identifier)
+						}
+					}
+					if (fresh.length === 0) {
+						break
+					}
+
+					for (const identifier of fresh) {
+						sweptPins.add(identifier)
 						this.storage.discardPendingPeerIdentity(identifier)
 						try {
 							// HB-913: same peer-chain routing as the
@@ -2556,7 +3755,7 @@ export class EngineSignalProvider implements SignalProvider {
 					// identity: mint the next id under the current one.
 				}
 
-				await this.createSignedPreKeyRaw(identity, current.keyId + 1)
+				await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(current.keyId))
 			} catch {
 				// Best-effort heal; see the note above.
 			}
@@ -2685,7 +3884,7 @@ export class EngineSignalProvider implements SignalProvider {
 			identity = await this.store.loadIdentity()
 			registrationId = await this.store.loadRegistrationId()
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('identity-failed', `failed to load the stored identity during a reseed: ${describe(err)}`)
 		}
 
@@ -2755,6 +3954,13 @@ export class EngineSignalProvider implements SignalProvider {
 						privateKey: new Uint8Array(generated.privKey)
 					}
 					await this.store.saveIdentity(identity)
+					// HB-967 addendum 4: a generated identity
+					// installed into an empty slot makes any
+					// surviving sessions, pins and signed
+					// pre-keys foreign by construction — sweep
+					// them like a reseed instead of stranding
+					// them beside the fresh identity.
+					await this.sweepStateBoundToForeignIdentity(identity, true)
 				} else {
 					identity = assertStoredIdentity(identity)
 				}
@@ -2775,7 +3981,7 @@ export class EngineSignalProvider implements SignalProvider {
 				const loadedSignedPreKey = await this.store.loadSignedPreKey()
 				const signedPreKey = loadedSignedPreKey ? snapshotSignedPreKeyRecord(loadedSignedPreKey) : undefined
 				if (!signedPreKey) {
-					await this.createSignedPreKeyRaw(identity, INITIAL_SIGNED_PRE_KEY_ID)
+					await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(INITIAL_SIGNED_PRE_KEY_ID - 1))
 				} else {
 					// HB-976: every other load site verifies the stored
 					// signed pre-key against the stored identity (the
@@ -2788,7 +3994,12 @@ export class EngineSignalProvider implements SignalProvider {
 					// here too, and heal the way the reseed path does:
 					// mint the next id under the identity the store
 					// actually holds, so the current record verifies
-					// from the first bundle on. A record too malformed
+					// from the first bundle on. The mint target is
+					// the next verified-empty id (HB-966 addendum
+					// 3): a stale current read named a live id at
+					// current+1 and the heal overwrote the signed
+					// pre-key peers already held bundles for. A
+					// record too malformed
 					// to name a next id fails the mint's own id check
 					// and surfaces loudly instead of healing over it.
 					// HB-870 addendum 2: a stored record with keyId 0
@@ -2805,7 +4016,7 @@ export class EngineSignalProvider implements SignalProvider {
 					}
 
 					if (!pairWhole) {
-						await this.createSignedPreKeyRaw(identity, signedPreKey.keyId + 1)
+						await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(signedPreKey.keyId))
 					}
 				}
 				const preKeyIds = await this.loadValidatedPreKeyIds()
@@ -2847,7 +4058,7 @@ export class EngineSignalProvider implements SignalProvider {
 				this.identityEstablishedInProcess = true
 				return { identity, registrationId }
 			}).catch((err: unknown) => {
-				throw err instanceof SignalError
+				throw isSignalError(err)
 					? err
 					: new SignalError('identity-failed', `failed to initialise signal identity: ${describe(err)}`)
 			})
@@ -3036,7 +4247,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			existing = await this.store.loadSignedPreKey(keyId)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`)
 		}
 
@@ -3098,11 +4309,33 @@ export class EngineSignalProvider implements SignalProvider {
 		// options object after the call rotated a signed pre-key
 		// nobody asked to rotate or recorded a publication bundle
 		// for re-offer.
-		const snapshot = {
-			oneTimeCount: options?.oneTimeCount,
-			rotateSignedPreKey: options?.rotateSignedPreKey,
-			reuseUnconsumedOneTimeKey: options?.reuseUnconsumedOneTimeKey,
-			reusePeerId: options?.reusePeerId
+		// HB-975 addendum 48: the options container itself is
+		// shape-checked before the snapshot — an array carrying
+		// a oneTimeCount property used to be read as an options
+		// object and built a bundle, while the constructor's
+		// options boundary (addendum 24) refuses arrays.
+		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+			throw new SignalError('invalid-argument', 'ownPreKeyBundle: options must be an object', {
+				received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+			})
+		}
+		// HB-1004 addendum 122: a throwing options getter is the
+		// structured invalid-argument verdict, never a raw escape.
+		let snapshot: {
+			oneTimeCount: number
+			rotateSignedPreKey: boolean | undefined
+			reuseUnconsumedOneTimeKey: boolean | undefined
+			reusePeerId: string | undefined
+		}
+		try {
+			snapshot = {
+				oneTimeCount: options?.oneTimeCount,
+				rotateSignedPreKey: options?.rotateSignedPreKey,
+				reuseUnconsumedOneTimeKey: options?.reuseUnconsumedOneTimeKey,
+				reusePeerId: options?.reusePeerId
+			}
+		} catch {
+			throw new SignalError('invalid-argument', 'ownPreKeyBundle: options could not be read')
 		}
 		// The whole bundle assembly is one load-modify-save unit (read
 		// the stored signed pre-key, maybe rotate it, read the one-time
@@ -3148,11 +4381,31 @@ export class EngineSignalProvider implements SignalProvider {
 			(typeof reusePeerId !== 'string' ||
 				reusePeerId.length > 256 ||
 				reusePeerId.trim().length === 0 ||
-				/[\s\u0000-\u001f\u007f]/.test(reusePeerId))
+				/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(reusePeerId))
 		) {
 			throw new SignalError('invalid-argument', 'ownPreKeyBundle: reusePeerId must be a non-empty string', {
 				received: typeof reusePeerId
 			})
+		}
+		// HB-1018 addendum 33: the reuse slot is keyed by peer
+		// id, so the value must BE one — a JID-shaped ghost
+		// ('999@newsletter') minted a slot that re-offered the
+		// same one-time key outside any real peer's budget.
+		// HB-1027 addendum 5: the reuse slot is keyed by the
+		// CANONICAL address parsePeerId derives, not the
+		// caller's spelling — 'bob' vs 'bob.1' and '00628222'
+		// vs '628222' are one peer, and keying by the verbatim
+		// string minted a fresh one-time key per spelling and
+		// burned the 64-slot eviction budget on ghost slots.
+		let reuseSlot: string | undefined
+		if (reusePeerId !== undefined) {
+			try {
+				reuseSlot = parsePeerId(reusePeerId).address
+			} catch {
+				throw new SignalError('invalid-argument', 'ownPreKeyBundle: reusePeerId must be a valid peer id', {
+					received: typeof reusePeerId
+				})
+			}
 		}
 		if (!isIntegerInRange(oneTimeCount, 0, MAX_PRE_KEY_COUNT)) {
 			throw new SignalError(
@@ -3170,7 +4423,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			loadedCurrent = await this.store.loadSignedPreKey()
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the signed pre-key: ${describe(err)}`)
 		}
 
@@ -3199,12 +4452,19 @@ export class EngineSignalProvider implements SignalProvider {
 		assertStoredSignedPreKeySignature(current, identity)
 		let signedPreKeyChanged = false
 		if (rotateSignedPreKey) {
-			const nextKeyId = current.keyId + 1
-			if (!isIntegerInRange(nextKeyId, 1, MAX_KEY_ID)) {
-				throw new SignalError('invalid-argument', 'ownPreKeyBundle: signed pre-key id cannot rotate past the maximum key id', {
-					keyId: current.keyId
-				})
-			}
+			// HB-966 addenda 2–3: the next id is minted above
+			// the highest id the store actually holds, not
+			// blindly above the current read. A store whose
+			// current read is stale (replica lag) handed back
+			// an older record, and current+1 landed on a live
+			// id — the mint overwrote that signed pre-key, so
+			// every in-flight pkmsg built from its published
+			// bundle failed its inner MAC with no recovery.
+			// The shared verified-empty selection enumerates
+			// and probes, and fails structured when its probe
+			// budget runs out instead of minting over the
+			// live id the exhausted probe was looking at.
+			const nextKeyId = await this.nextVerifiedEmptySignedPreKeyId(current.keyId)
 			current = await this.createSignedPreKeyRaw(identity, nextKeyId)
 			signedPreKeyChanged = true
 		}
@@ -3262,7 +4522,7 @@ export class EngineSignalProvider implements SignalProvider {
 			// the key was first handed to. A different recovering
 			// peer mints its own key below; it must never receive
 			// a key another peer may consume first.
-			const reusableKeyId = reuseUnconsumedOneTimeKey ? this.lastBundlePreKeyByPeer.get(reusePeerId) : undefined
+			const reusableKeyId = reuseUnconsumedOneTimeKey ? this.lastBundlePreKeyByPeer.get(reuseSlot) : undefined
 			if (oneTimeCount === 1 && reusableKeyId !== undefined && ids.includes(reusableKeyId)) {
 				try {
 					const stored = await this.store.loadPreKey(reusableKeyId)
@@ -3286,8 +4546,8 @@ export class EngineSignalProvider implements SignalProvider {
 						preKeys = [snapshot]
 						// Refresh recency so an actively recovering
 						// peer is not the eviction victim.
-						this.lastBundlePreKeyByPeer.delete(reusePeerId)
-						this.lastBundlePreKeyByPeer.set(reusePeerId, reusableKeyId)
+						this.lastBundlePreKeyByPeer.delete(reuseSlot)
+						this.lastBundlePreKeyByPeer.set(reuseSlot, reusableKeyId)
 					}
 				} catch {
 					preKeys = []
@@ -3319,8 +4579,8 @@ export class EngineSignalProvider implements SignalProvider {
 				// for re-offer: a key an unflagged bundle published
 				// may already be in a peer's hands (HB-528 addendum).
 				if (oneTimeCount === 1 && reuseUnconsumedOneTimeKey && preKeys[0] !== undefined) {
-					this.lastBundlePreKeyByPeer.delete(reusePeerId)
-					this.lastBundlePreKeyByPeer.set(reusePeerId, preKeys[0].keyId)
+					this.lastBundlePreKeyByPeer.delete(reuseSlot)
+					this.lastBundlePreKeyByPeer.set(reuseSlot, preKeys[0].keyId)
 					while (this.lastBundlePreKeyByPeer.size > 64) {
 						const oldest = this.lastBundlePreKeyByPeer.keys().next().value
 						this.lastBundlePreKeyByPeer.delete(oldest)
@@ -3346,10 +4606,20 @@ export class EngineSignalProvider implements SignalProvider {
 		// aliased the caller's arrays, so mutating them after the
 		// signature check pinned an identity whose signature was
 		// never verified.
-		const registrationId: unknown = candidate['registrationId']
-		const identityKey: unknown = candidate['identityKey']
-		const signedRaw: unknown = candidate['signedPreKey']
-		const oneTimeRaw: unknown = candidate['oneTimePreKey']
+		// HB-1004 addendum 122: field reads are guarded — a
+		// throwing bundle getter is the invalid-bundle verdict,
+		// never a raw escape.
+		const read = (get: () => unknown, what: string): unknown => {
+			try {
+				return get()
+			} catch {
+				return fail(`${what} could not be read`)
+			}
+		}
+		const registrationId: unknown = read(() => candidate['registrationId'], 'registrationId')
+		const identityKey: unknown = read(() => candidate['identityKey'], 'identityKey')
+		const signedRaw: unknown = read(() => candidate['signedPreKey'], 'signedPreKey')
+		const oneTimeRaw: unknown = read(() => candidate['oneTimePreKey'], 'oneTimePreKey')
 		if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
 			fail(`registrationId must be an integer in [0, ${MAX_REGISTRATION_ID}]`)
 		}
@@ -3358,9 +4628,9 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		if (!isRecord(signedRaw)) fail('signedPreKey must be an object')
 		const signed = signedRaw as Record<string, unknown>
-		const signedKeyId: unknown = signed['keyId']
-		const signedPublicKey: unknown = signed['publicKey']
-		const signedSignature: unknown = signed['signature']
+		const signedKeyId: unknown = read(() => signed['keyId'], 'signedPreKey.keyId')
+		const signedPublicKey: unknown = read(() => signed['publicKey'], 'signedPreKey.publicKey')
+		const signedSignature: unknown = read(() => signed['signature'], 'signedPreKey.signature')
 		// HB-870 add. 1: a signed pre-key id of 0 is invalid, not
 		// merely unusual — the pkmsg mirror requires it nonzero,
 		// so a bundle carrying it can never be decrypted by the
@@ -3382,8 +4652,8 @@ export class EngineSignalProvider implements SignalProvider {
 		if (oneTimeRaw !== undefined) {
 			if (!isRecord(oneTimeRaw)) fail('oneTimePreKey must be an object')
 			const oneTime = oneTimeRaw as Record<string, unknown>
-			const oneTimeKeyId: unknown = oneTime['keyId']
-			const oneTimePublicKey: unknown = oneTime['publicKey']
+			const oneTimeKeyId: unknown = read(() => oneTime['keyId'], 'oneTimePreKey.keyId')
+			const oneTimePublicKey: unknown = read(() => oneTime['publicKey'], 'oneTimePreKey.publicKey')
 			// HB-870: a one-time pre-key id of 0 is invalid, not
 			// merely unusual — the engine reads it as "no one-time
 			// pre-key", so accepting the bundle would build a
@@ -3433,6 +4703,11 @@ export class EngineSignalProvider implements SignalProvider {
 			invalidBundle('signedPreKey.signature does not verify against identityKey')
 		}
 		await this.ensureIdentity()
+		// HB-660 addendum 8: initOutgoing persists the built
+		// session before the pin commit below can fail — capture
+		// the prior record so a failed bundle leaves no session
+		// state behind (see rollbackSession).
+		const rollbackSnapshot = await this.captureSessionRollback(address)
 		try {
 			const builder = new engine.SessionBuilder(this.storageForDevice(deviceId), new engine.ProtocolAddress(name, deviceId))
 			// The engine insists on Buffer instances at its boundary, so
@@ -3452,7 +4727,7 @@ export class EngineSignalProvider implements SignalProvider {
 					publicKey: Buffer.from(validated.oneTimePreKey.publicKey)
 				}
 			}
-			await builder.initOutgoing(engineBundle)
+			await this.storage.withPinBindSuspended(address, () => builder.initOutgoing(engineBundle), { identity: validated.identityKey })
 			// The session exists now: only now may the staged TOFU pin
 			// become durable (HB-550 facet).
 			await this.storage.commitPendingPeerIdentity(address)
@@ -3460,7 +4735,12 @@ export class EngineSignalProvider implements SignalProvider {
 			// A failed init commits nothing: drop the staged pin so a
 			// later legitimate reinstall is not locked out by it.
 			this.storage.discardPendingPeerIdentity(address)
-			if (err instanceof SignalError) throw err
+			// HB-660 addendum 8: the session initOutgoing stored
+			// is part of the failed operation too — roll it back
+			// so the next encrypt does not run (and burn ratchet
+			// counters) against a session whose pin never landed.
+			await this.rollbackSession(address, rollbackSnapshot)
+			if (isSignalError(err)) throw err
 			throw new SignalError('session-init-failed', `failed to build a session from the peer bundle: ${describe(err)}`, {
 				peerId
 			})
@@ -3487,10 +4767,11 @@ export class EngineSignalProvider implements SignalProvider {
 	 * pre-checks read): `_sessions` keyed by base64 base key, each
 	 * entry carrying its `registrationId` and an `indexInfo` whose
 	 * `closed` is -1 for the open session and whose `used` stamp
-	 * orders the archived ones. The open session wins; otherwise
-	 * the most recently used one speaks for the peer. Any shape
-	 * surprise answers undefined — the callers treat "unknown"
-	 * as "no evidence", never as a mismatch.
+	 * orders the archived ones. Exactly one shape-valid open
+	 * session speaks for the peer (HB-905 addendum 2); any other
+	 * shape — no open entry, several, or a malformed one —
+	 * answers undefined — the callers treat "unknown" as "no
+	 * evidence", never as a mismatch.
 	 */
 	async peerSessionInfo(peerId: string): Promise<{ registrationId: number; baseKey: string } | undefined> {
 		const { address } = parsePeerId(peerId)
@@ -3506,6 +4787,14 @@ export class EngineSignalProvider implements SignalProvider {
 				return undefined
 			}
 
+			// HB-982 addendum 29: cap the record text before the
+			// parse — the bundled store caps values at 8 MiB, but
+			// a host store could hand back a 20M-char record that
+			// was parsed and walked whole for an "unknown" answer.
+			if (typeof serialized !== 'string' || serialized.length > 8 * 1024 * 1024) {
+				return undefined
+			}
+
 			let parsed: unknown
 			try {
 				parsed = JSON.parse(serialized)
@@ -3517,12 +4806,42 @@ export class EngineSignalProvider implements SignalProvider {
 				return undefined
 			}
 
-			let best: { registrationId: number; baseKey: string; open: boolean; used: number } | undefined
-			for (const [baseKey, session] of Object.entries(parsed['_sessions'])) {
+			// HB-905 addendum 2: only the engine's open session
+			// speaks for the peer, and only when there is
+			// exactly one of it and it is shape-valid. Picking
+			// the highest-`used` open entry (or falling back to
+			// a closed entry when the open one was malformed)
+			// reported a different session than the one
+			// encrypt/decrypt actually run through — a
+			// retry-receipt consumer could reset a healthy
+			// session on another entry's evidence. Anything
+			// but exactly one valid open entry is "unknown".
+			let openCount = 0
+			let openValid: { registrationId: number; baseKey: string } | undefined
+			let overflow = false
+			// HB-982 addenda 23/29: examine at most the per-record
+			// session-entry budget, enumerating keys directly —
+			// Object.entries materialized every entry of a hostile
+			// record before any cap spoke.
+			let examinedEntries = 0
+			for (const baseKey in parsed['_sessions']) {
+				examinedEntries += 1
+				if (examinedEntries > MAX_SESSION_ENTRIES_PER_RECORD) {
+					overflow = true
+					break
+				}
+
+				const session: unknown = (parsed['_sessions'] as Record<string, unknown>)[baseKey]
 				if (!isRecord(session)) {
 					continue
 				}
 
+				const indexInfo = isRecord(session['indexInfo']) ? session['indexInfo'] : undefined
+				if (indexInfo === undefined || indexInfo['closed'] !== -1) {
+					continue
+				}
+
+				openCount += 1
 				// HB-905 addendum 1: the shape-surprise contract
 				// covers ranges too — a registrationId past the
 				// 14-bit domain, or a map key that is not a
@@ -3532,26 +4851,33 @@ export class EngineSignalProvider implements SignalProvider {
 				if (!isIntegerInRange(registrationId, 0, MAX_REGISTRATION_ID)) {
 					continue
 				}
-				if (!BASE64_PATTERN.test(baseKey) || !isPublicKey(new Uint8Array(Buffer.from(baseKey, 'base64')))) {
+				// HB-982 addenda 23/29: a 33-byte key encodes to
+				// exactly 44 chars — refuse any other map-key length
+				// before the pattern test and base64 decode spend.
+				if (baseKey.length !== 44 || !BASE64_PATTERN.test(baseKey) || !isPublicKey(new Uint8Array(Buffer.from(baseKey, 'base64')))) {
+					continue
+				}
+				// HB-636 addendum 26: the entry must name THIS
+				// map key in its indexInfo — a mismatched
+				// indexInfo.baseKey is the corrupt record the
+				// load guard refuses, and reporting it here
+				// spoke for a session encrypt cannot use.
+				if (indexInfo['baseKey'] !== baseKey) {
+					continue
+				}
+				// HB-636 addendum 28: the reported baseKey must
+				// be the canonical spelling — a padding-bit
+				// variant (or surplus '=') decoded to a real
+				// key and was reported verbatim, so a consumer
+				// comparing spellings reset a healthy session.
+				if (encodeBase64(new Uint8Array(Buffer.from(baseKey, 'base64'))) !== baseKey) {
 					continue
 				}
 
-				const indexInfo = isRecord(session['indexInfo']) ? session['indexInfo'] : undefined
-				const open = indexInfo !== undefined && indexInfo['closed'] === -1
-				const used =
-					indexInfo !== undefined && typeof indexInfo['used'] === 'number' && Number.isFinite(indexInfo['used'])
-						? indexInfo['used']
-						: 0
-				if (
-					best === undefined ||
-					(open && !best.open) ||
-					(open === best.open && used > best.used)
-				) {
-					best = { registrationId, baseKey, open, used }
-				}
+				openValid = { registrationId, baseKey }
 			}
 
-			return best === undefined ? undefined : { registrationId: best.registrationId, baseKey: best.baseKey }
+			return !overflow && openCount === 1 ? openValid : undefined
 		})
 	}
 
@@ -3560,11 +4886,25 @@ export class EngineSignalProvider implements SignalProvider {
 		// the constructor default only covers `undefined` — a null
 		// store escaped here as a raw TypeError before the
 		// structured error below could fire.
-		if (
-			this.store === null ||
-			typeof this.store.removeSession !== 'function' ||
-			typeof this.store.removePeerIdentity !== 'function'
-		) {
+		// HB-1004 addendum 73: pin the optional store methods once
+		// — the capability check read them, then the calls below
+		// re-read them, so a getter flipping function→non-function
+		// between reads degraded a supported reset into a
+		// reset-failed. The pinned locals are what get called.
+		const store = this.store
+		// HB-1004 addendum 122: the capability reads are guarded —
+		// a throwing removeSession getter escaped raw before the
+		// structured verdict below. Unreadable means unsupported.
+		let removeSession: SignalStore['removeSession']
+		let removePeerIdentity: SignalStore['removePeerIdentity']
+		try {
+			removeSession = store === null || store === undefined ? undefined : store.removeSession
+			removePeerIdentity = store === null || store === undefined ? undefined : store.removePeerIdentity
+		} catch {
+			removeSession = undefined
+			removePeerIdentity = undefined
+		}
+		if (typeof removeSession !== 'function' || typeof removePeerIdentity !== 'function') {
 			throw new SignalError(
 				'reset-unsupported',
 				'resetPeer: the configured signal store does not implement removeSession/removePeerIdentity, so peer recovery is unavailable',
@@ -3580,10 +4920,10 @@ export class EngineSignalProvider implements SignalProvider {
 			// session first would leave a half-reset peer (session
 			// gone, stale pin still rejecting the peer's new
 			// identity) whenever the second removal failed.
-			await this.store.removePeerIdentity(address)
-			await this.store.removeSession(address)
+			await removePeerIdentity.call(store, address)
+			await removeSession.call(store, address)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('reset-failed', `failed to reset peer state: ${describe(err)}`, { peerId: address })
 		}
 	}
@@ -3623,23 +4963,97 @@ export class EngineSignalProvider implements SignalProvider {
 		const data = validatePlaintext(plaintext, 'encryptForPeer')
 		await this.ensureIdentity()
 		const { address } = parsePeerId(peerId)
+		// HB-636 addendum 24: a record whose every entry is
+		// closed is a legitimate archived state (decrypt still
+		// speaks for it), not corruption — but it holds no
+		// session to encrypt through. The engine answered its
+		// raw "No open session", wrapped as the generic
+		// encrypt-failed, so the caller never took the
+		// no-session rebuild path. Name it here, before the
+		// engine load guard can call the record corrupt: only
+		// a record that parses whole, holds at least one
+		// entry, and has every entry closed at an integer
+		// stamp takes this verdict — anything malformed falls
+		// through to the load guard's corrupt-session.
+		try {
+			const serialized = await this.store.loadSession(address)
+			// HB-982 addendum 72: the same pre-parse cap as the
+			// adapter load — an oversize record skips this
+			// pre-check and the engine load below refuses it
+			// as corrupt-session without parsing it whole.
+			if (serialized !== undefined && typeof serialized === 'string' && serialized.length <= MAX_SESSION_RECORD_TEXT_LENGTH) {
+				const parsed: unknown = JSON.parse(serialized)
+				if (isRecord(parsed) && isRecord(parsed['_sessions'])) {
+					// HB-982 addendum 79: the closed-only scan takes
+					// the per-record examined budget — an unbounded
+					// every() over thousands of all-closed entries
+					// answered no-session for a record the load
+					// guard refuses as corrupt-session (>128
+					// entries), inverting the classification. Past
+					// the budget the pre-check stays silent and the
+					// engine load below classifies the record.
+					let examinedEntries = 0
+					let closedOnly = true
+					for (const entryKey in parsed['_sessions']) {
+						examinedEntries += 1
+						if (examinedEntries > MAX_SESSION_ENTRIES_PER_RECORD) {
+							closedOnly = false
+							break
+						}
+						const entry: unknown = parsed['_sessions'][entryKey]
+						if (!isRecord(entry) || !isRecord(entry['indexInfo'])) {
+							closedOnly = false
+							break
+						}
+						const closed = entry['indexInfo']['closed']
+						if (typeof closed !== 'number' || !Number.isInteger(closed) || closed < 0) {
+							closedOnly = false
+							break
+						}
+					}
+					closedOnly = closedOnly && examinedEntries > 0
+					if (closedOnly) {
+						throw new SignalError('no-session', 'encryptForPeer: the stored session record holds only closed sessions', {
+							peerId
+						})
+					}
+				}
+			}
+		} catch (err) {
+			if (isSignalError(err)) {
+				throw err
+			}
+			// A store read or parse failure falls through: the
+			// engine load below surfaces it with its own
+			// structured verdict.
+		}
+		// HB-660 addendum 8: the engine advances and persists
+		// the sending ratchet inside encrypt(), before the pin
+		// commit below can fail. Capture the record first so
+		// any failure from here on rolls the advance back
+		// instead of burning a counter per retry (see
+		// rollbackSession).
+		const rollbackSnapshot = await this.captureSessionRollback(address)
 		let result: { type: number; body: Buffer }
 		try {
 			result = await this.cipherFor(peerId).encrypt(Buffer.from(data))
 			await this.storage.commitPendingPeerIdentity(address)
 		} catch (err) {
 			this.storage.discardPendingPeerIdentity(address)
-			if (err instanceof SignalError) throw err
+			await this.rollbackSession(address, rollbackSnapshot)
+			if (isSignalError(err)) throw err
 			throw new SignalError('encrypt-failed', `failed to encrypt for peer: ${describe(err)}`, { peerId })
 		}
 		// Engine ciphertext types: 3 = pre-key message, 1 = ratchet message.
 		if (result.type !== 3 && result.type !== 1) {
+			await this.rollbackSession(address, rollbackSnapshot)
 			throw new SignalError('encrypt-failed', `engine returned an unknown ciphertext type ${result.type}`, {
 				peerId
 			})
 		}
 		const kind: CiphertextKind = result.type === 3 ? 'pkmsg' : 'msg'
 		if (!isBytes(result.body)) {
+			await this.rollbackSession(address, rollbackSnapshot)
 			throw new SignalError('encrypt-failed', 'engine returned a non-binary ciphertext body', { peerId })
 		}
 		return { kind, body: new Uint8Array(result.body) }
@@ -3664,7 +5078,7 @@ export class EngineSignalProvider implements SignalProvider {
 			)
 		}
 		if (kind !== 'pkmsg' && kind !== 'msg') {
-			throw new SignalError('unsupported-kind', `decryptFromPeer: unknown ciphertext kind "${String(kind)}"`, {
+			throw new SignalError('unsupported-kind', `decryptFromPeer: unknown ciphertext kind "${safeStringify(kind)}"`, {
 				peerId
 			})
 		}
@@ -3709,7 +5123,7 @@ export class EngineSignalProvider implements SignalProvider {
 		// last-wins reading cannot be mirrored safely for scalar
 		// ids without a store lookup, and a genuine encoder never
 		// writes a field twice.
-		type MirrorFieldKind = 'key' | 'bytes' | 'varint' | 'varint-nonzero'
+		type MirrorFieldKind = 'key' | 'bytes' | 'varint' | 'varint-nonzero' | 'varint-key-id' | 'varint-registration'
 		interface MirrorFieldRule {
 			field: number
 			kind: MirrorFieldKind
@@ -3731,7 +5145,7 @@ export class EngineSignalProvider implements SignalProvider {
 				if (rule.kind === 'key' && !isPublicKey(occurrence.bytes)) {
 					return `field ${rule.field} is not a 33-byte 0x05-prefixed public key`
 				}
-				if (rule.kind === 'bytes' && (occurrence.wire !== 2 || occurrence.bytes === undefined || byteLengthOf(occurrence.bytes) === 0)) {
+				if (rule.kind === 'bytes' && (occurrence.wire !== 2 || occurrence.bytes === undefined || byteLengthOf(occurrence.bytes) <= 0)) {
 					return `field ${rule.field} is not a non-empty length-delimited field`
 				}
 				if (rule.kind === 'varint' && (occurrence.wire !== 0 || occurrence.varint === undefined)) {
@@ -3742,6 +5156,41 @@ export class EngineSignalProvider implements SignalProvider {
 					(occurrence.wire !== 0 || occurrence.varint === undefined || occurrence.varint === 0n)
 				) {
 					return `field ${rule.field} is not a non-zero varint field`
+				}
+				// HB-609 addendum 54: a key id past MAX_KEY_ID
+				// names a key this provider can never hold —
+				// the engine answered it from the load phase
+				// as missing-pre-key/missing-signed-pre-key,
+				// the classes that draw a bundled retry
+				// receipt for an id that can never be owned.
+				// The mirror takes the mint range [1,
+				// MAX_KEY_ID] and refuses it as
+				// invalid-ciphertext instead.
+				if (
+					rule.kind === 'varint-key-id' &&
+					(occurrence.wire !== 0 ||
+						occurrence.varint === undefined ||
+						occurrence.varint < 1n ||
+						occurrence.varint > BigInt(MAX_KEY_ID))
+				) {
+					return `field ${rule.field} is not a key id in [1, ${MAX_KEY_ID}]`
+				}
+				// HB-609 addendum 49: the registration id sits
+				// OUTSIDE the inner MAC, so a peer or relay can
+				// rewrite it undetected — past MAX_REGISTRATION_ID
+				// the first decrypt succeeded, the poisoned
+				// session record then failed every reply as
+				// corrupt-session until a manual reset. The
+				// mirror takes the bundle range [0,
+				// MAX_REGISTRATION_ID] and refuses it as
+				// invalid-ciphertext before the engine.
+				if (
+					rule.kind === 'varint-registration' &&
+					(occurrence.wire !== 0 ||
+						occurrence.varint === undefined ||
+						occurrence.varint > BigInt(MAX_REGISTRATION_ID))
+				) {
+					return `field ${rule.field} is not a registration id in [0, ${MAX_REGISTRATION_ID}]`
 				}
 			}
 			return undefined
@@ -3824,12 +5273,12 @@ export class EngineSignalProvider implements SignalProvider {
 			// there; the inner message is validated either way.
 			if (strictFields) {
 				const violation = mirrorViolation(fields, [
-					{ field: 1, kind: 'varint', required: false },
+					{ field: 1, kind: 'varint-key-id', required: false },
 					{ field: 2, kind: 'key', required: true },
 					{ field: 3, kind: 'key', required: true },
 					{ field: 4, kind: 'bytes', required: true },
-					{ field: 5, kind: 'varint', required: false },
-					{ field: 6, kind: 'varint-nonzero', required: true }
+					{ field: 5, kind: 'varint-registration', required: false },
+					{ field: 6, kind: 'varint-key-id', required: true }
 				])
 				if (violation !== undefined) {
 					throw new SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId })
@@ -3848,12 +5297,12 @@ export class EngineSignalProvider implements SignalProvider {
 				// field and may legitimately be trimmed away, so
 				// they are only shape-checked when they survive.
 				const violation = mirrorViolation(fields, [
-					{ field: 1, kind: 'varint', required: false },
+					{ field: 1, kind: 'varint-key-id', required: false },
 					{ field: 2, kind: 'key', required: true },
 					{ field: 3, kind: 'key', required: true },
 					{ field: 4, kind: 'bytes', required: true },
-					{ field: 5, kind: 'varint', required: false },
-					{ field: 6, kind: 'varint-nonzero', required: false }
+					{ field: 5, kind: 'varint-registration', required: false },
+					{ field: 6, kind: 'varint-key-id', required: false }
 				])
 				if (violation !== undefined) {
 					throw new SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId })
@@ -3959,15 +5408,40 @@ export class EngineSignalProvider implements SignalProvider {
 		let msgChainFresh = false
 		let freshPreviousMatches = false
 		const recordForPreCheck = kind === 'msg' ? sessionSnapshot : await this.snapshotSession(address)
-		if (recordForPreCheck !== undefined) {
+		// HB-982 addendum 79: the pre-check parse takes the same
+		// pre-parse cap as the adapter load — an oversize record
+		// was parsed whole here and scanned to its tail on every
+		// decrypt, and its verdicts spoke for a record the load
+		// guard refuses unread. Past the cap (or past the
+		// examined budget below) the pre-check stays silent and
+		// the engine load classifies the record.
+		if (
+			recordForPreCheck !== undefined &&
+			typeof recordForPreCheck === 'string' &&
+			recordForPreCheck.length <= MAX_SESSION_RECORD_TEXT_LENGTH
+		) {
 			let parsedRecord: unknown
 			try {
 				parsedRecord = JSON.parse(recordForPreCheck)
 			} catch {
 				parsedRecord = undefined
 			}
-			const sessions =
+			const sessionsRaw =
 				isRecord(parsedRecord) && isRecord(parsedRecord['_sessions']) ? parsedRecord['_sessions'] : undefined
+			// HB-982 addendum 79: count the session entries under
+			// the per-record examined budget before any verdict
+			// is drawn from the map — a record past the budget
+			// is the load guard's corrupt-session, not this
+			// pre-check's to classify from a partial scan.
+			let sessionEntryCount = 0
+			if (sessionsRaw !== undefined) {
+				for (const sessionKey in sessionsRaw) {
+					void sessionKey
+					sessionEntryCount += 1
+					if (sessionEntryCount > MAX_SESSION_ENTRIES_PER_RECORD) break
+				}
+			}
+			const sessions = sessionEntryCount > MAX_SESSION_ENTRIES_PER_RECORD ? undefined : sessionsRaw
 			if (sessions !== undefined) {
 				// HB-636 addendum 16 / HB-609 addendum 33: an
 				// empty session map is corrupt-session on the
@@ -3976,7 +5450,7 @@ export class EngineSignalProvider implements SignalProvider {
 				// classification (bundled retry, no strike) —
 				// decided here, before the engine load refuses
 				// the record.
-				if (kind === 'msg' && Object.keys(sessions).length === 0) {
+				if (kind === 'msg' && sessionEntryCount === 0) {
 					throw new SignalError('no-session', 'decryptFromPeer: the stored session record holds no sessions', {
 						peerId
 					})
@@ -4024,7 +5498,15 @@ export class EngineSignalProvider implements SignalProvider {
 							typeof session['indexInfo']['closed'] === 'number' &&
 							session['indexInfo']['closed'] > 0
 						const chain = session['_chains'][ephemeralId]
-						if (isRecord(chain) && isRecord(chain['chainKey'])) {
+						// HB-609 addendum 52: an archived entry's
+						// chain match must not overwrite the open
+						// session's — the last-match-wins scan let
+						// a closed clone (same receiving chain, key
+						// material deleted) veto a genuine message
+						// with 'Chain closed', order-dependently.
+						// Closed entries take no part in the match,
+						// exactly as the J2 facet already required.
+						if (!sessionClosed && isRecord(chain) && isRecord(chain['chainKey'])) {
 							const counter = chain['chainKey']['counter']
 							if (chain['chainType'] === 1) {
 								sendingChainSeen = true
@@ -4180,7 +5662,30 @@ export class EngineSignalProvider implements SignalProvider {
 					: undefined
 			)
 			if (kind === 'pkmsg') {
-				const decrypted = await cipher.decryptPreKeyWhisperMessage(Buffer.from(data))
+				// The envelope identity (field 3) and base key
+				// (field 2) tell a genuine pin-move apart from
+				// a corrupt record: they ride into the
+				// suspension so the load guard still refuses
+				// the entry this decrypt will actually use
+				// when that entry disagrees with the pin the
+				// envelope itself speaks for.
+				const envelopeFields = walkFields(data.subarray(1))
+				const envelopeKeyOf = (fieldNumber: number): Uint8Array | undefined => {
+					const found = envelopeFields?.find((field) => field.field === fieldNumber)
+					return found !== undefined && isBytes(found.bytes) && byteLengthOf(found.bytes) === 33 ? new Uint8Array(found.bytes) : undefined
+				}
+				const envelopeIdentity = envelopeKeyOf(3)
+				const envelopeBaseKey = envelopeKeyOf(2)
+				const decrypted = await this.storage.withPinBindSuspended(
+					address,
+					() => cipher.decryptPreKeyWhisperMessage(Buffer.from(data)),
+					envelopeIdentity === undefined && envelopeBaseKey === undefined
+						? undefined
+						: {
+								...(envelopeIdentity === undefined ? {} : { identity: envelopeIdentity }),
+								...(envelopeBaseKey === undefined ? {} : { baseKey: envelopeBaseKey })
+							}
+				)
 				plaintext = new Uint8Array(decrypted)
 			} else {
 				// Drive the engine's decryptWithSessions directly
@@ -4264,7 +5769,7 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 		} catch (err) {
 			this.storage.discardPendingPeerIdentity(address)
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			// Engine rejections that are really pre-decrypt
 			// validation outcomes (HB-609 addenda 22 and 25): a
 			// ratchet counter more than the engine's 2000-message
@@ -4459,6 +5964,96 @@ export class EngineSignalProvider implements SignalProvider {
 	}
 
 	/**
+	 * HB-660 addendum 8: capture the raw stored session record
+	 * before an operation that advances the ratchet (encrypt,
+	 * bundle init), so a failure AFTER the engine persisted
+	 * its advance can be rolled back. `captured` separates
+	 * "no record stored" from "the capture read failed": on a
+	 * failed capture the operation proceeds unprotected, but
+	 * the engine's own load reads the same store first and
+	 * surfaces the store failure before any ratchet moves.
+	 */
+	private async captureSessionRollback(address: string): Promise<{ captured: boolean; raw: string | undefined }> {
+		try {
+			return { captured: true, raw: await this.store.loadSession(address) }
+		} catch {
+			return { captured: false, raw: undefined }
+		}
+	}
+
+	/**
+	 * HB-660 addendum 8: undo a ratchet advance a failed
+	 * operation persisted. The encrypt path advances and
+	 * stores the sending chain inside the engine call, and
+	 * only then commits the staged peer pin — when that
+	 * commit failed, the operation reported encrypt-failed
+	 * while the counter burn stayed durable, so every retry
+	 * burned one more counter and past 2000 burns the peer
+	 * refused every later message as too far in the future,
+	 * locking the session until the peer re-initiated.
+	 * Restoring the pre-operation record makes a failed
+	 * operation leave the ratchet exactly where it found
+	 * it. The restore compares first: an operation that
+	 * failed before storing (a corrupt record, a trust
+	 * refusal) leaves the record byte-identical and pays no
+	 * write. A record the failed operation created where
+	 * none existed is removed when the store offers
+	 * removeSession; without it the record stays (the
+	 * encrypt-side rollback still prevents any counter
+	 * burn) and the gap is surfaced on the host seam. One
+	 * retry, then the failure is noted, never thrown — the
+	 * operation's own verdict is what the caller gets.
+	 */
+	private async rollbackSession(address: string, snapshot: { captured: boolean; raw: string | undefined }): Promise<void> {
+		if (!snapshot.captured) return
+		let current: string | undefined
+		try {
+			current = await this.store.loadSession(address)
+		} catch (err) {
+			this.noteStoreFailure(
+				new SignalError('store-failed', `session rollback could not read the stored record: ${describe(err)}`, {
+					peerId: address
+				})
+			)
+			return
+		}
+		if (current === snapshot.raw) return
+		const write = async (): Promise<void> => {
+			if (snapshot.raw !== undefined) {
+				await this.store.saveSession(address, snapshot.raw)
+				return
+			}
+			let removeSession: SignalStore['removeSession']
+			try {
+				removeSession = this.store === null || this.store === undefined ? undefined : this.store.removeSession
+			} catch {
+				removeSession = undefined
+			}
+			if (typeof removeSession !== 'function') {
+				throw new SignalError(
+					'store-failed',
+					'session rollback cannot remove the record a failed operation created: the store offers no removeSession',
+					{ peerId: address }
+				)
+			}
+			await removeSession.call(this.store, address)
+		}
+		try {
+			await write()
+		} catch (firstError) {
+			try {
+				await write()
+			} catch {
+				this.noteStoreFailure(
+					new SignalError('store-failed', `session rollback failed after a failed operation: ${describe(firstError)}`, {
+						peerId: address
+					})
+				)
+			}
+		}
+	}
+
+	/**
 	 * Best-effort read of the raw stored session record; undefined
 	 * when absent or unreadable. A failed read is retried once and
 	 * then surfaced on the host seam (HB-712 addendum 2): a silent
@@ -4516,6 +6111,24 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			const currentRaw = await this.store.loadSession(address)
 			if (!currentRaw || currentRaw === snapshotRaw) return
+			// HB-982 addendum 79: both records take the pre-parse
+			// cap before either is parsed — an oversize snapshot
+			// or current record was parsed whole (and its entries
+			// walked unbounded) on this best-effort path. Past the
+			// cap the restore is skipped like any other failure,
+			// surfaced on the host seam.
+			if (
+				typeof snapshotRaw !== 'string' ||
+				typeof currentRaw !== 'string' ||
+				snapshotRaw.length > MAX_SESSION_RECORD_TEXT_LENGTH ||
+				currentRaw.length > MAX_SESSION_RECORD_TEXT_LENGTH
+			) {
+				this.noteRestoreFailure(
+					new SignalError('store-failed', 'session record exceeds the size cap; restore skipped'),
+					address
+				)
+				return
+			}
 			// A corrupt snapshot or current record skips the restore
 			// like any other failure, but not silently (HB-712
 			// addendum 2, folded JSON.parse facet): the host is told
@@ -4533,6 +6146,30 @@ export class EngineSignalProvider implements SignalProvider {
 			const snapshotSessions = snapshot['_sessions']
 			const currentSessions = current['_sessions']
 			if (!isRecord(snapshotSessions) || !isRecord(currentSessions)) return
+			// HB-982 addendum 79: the entry walks below (winner
+			// scan, restore loop) take the per-record examined
+			// budget — a record past it is not one this restore
+			// may partially repair, so it is skipped and
+			// surfaced like the cap above.
+			const countEntries = (sessions: Record<string, unknown>): number => {
+				let count = 0
+				for (const entryKey in sessions) {
+					void entryKey
+					count += 1
+					if (count > MAX_SESSION_ENTRIES_PER_RECORD) break
+				}
+				return count
+			}
+			if (
+				countEntries(snapshotSessions) > MAX_SESSION_ENTRIES_PER_RECORD ||
+				countEntries(currentSessions) > MAX_SESSION_ENTRIES_PER_RECORD
+			) {
+				this.noteRestoreFailure(
+					new SignalError('store-failed', 'session record holds too many entries; restore skipped'),
+					address
+				)
+				return
+			}
 			const usedOf = (sessions: Record<string, unknown>, key: string): number => {
 				const entry = sessions[key]
 				if (!isRecord(entry)) return 0
@@ -4652,20 +6289,69 @@ export class EngineSignalProvider implements SignalProvider {
 		// own state.
 		const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined
 		if (existing && existing.signingPrivateKey) {
-			// The distribution is the one captured at creation: the
-			// current state has advanced past the messages a late
-			// recipient missed, so a fresh encoding would be useless
-			// to them. States predating the snapshot field fall back
-			// to an encoding of the loaded state.
+			// HB-1044: the distribution encodes the chain at its
+			// CURRENT iteration, never the creation-time snapshot
+			// this branch used to hand back. The chain only steps
+			// forward (HMAC), so a member handed the current chain
+			// key decrypts from this iteration onward and cannot
+			// derive any earlier message key; the iteration-0
+			// snapshot derived them all and opened pre-join
+			// history to every late joiner. A recipient already
+			// holding this chain accepts the re-delivery through
+			// the same-key-id arm of processGroupDistribution,
+			// which steps its stored chain forward and buffers
+			// the skipped keys it jumps over.
 			return {
-				// A copy, never the stored snapshot itself (HB-559 facet).
-				distributionMessage: new Uint8Array(existing.distributionMessage ?? this.encodeDistribution(existing)),
+				distributionMessage: this.encodeDistribution(existing),
 				keyId: existing.keyId
 			}
 		}
+		return this.mintOwnSenderKeyState(stateKey, existing?.keyId)
+	}
+
+	async rotateGroupSession(groupId: string): Promise<{ distributionMessage: Uint8Array; keyId: number }> {
+		const group = validateGroupId(groupId)
+		// The same serial chain as create/encrypt: a rotation must
+		// never interleave with an encrypt under the chain it
+		// replaces (HB-1044).
+		return this.serializeOp(`own-group:${group}`, () => this.rotateGroupSessionLocked(group))
+	}
+
+	private async rotateGroupSessionLocked(
+		group: string
+	): Promise<{ distributionMessage: Uint8Array; keyId: number }> {
+		await this.ensureIdentity()
+		const stateKey = this.ownSenderKeyId(group)
+		const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey)
+		const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined
+		// HB-1044: retire the replaced key id BEFORE minting, so
+		// a failure anywhere below leaves the old chain intact
+		// and a delayed copy of its distribution can never be
+		// mistaken for a live one. Only our own state slot is
+		// replaced — receiver states for other senders in this
+		// group live under separate keys and stay untouched.
+		if (existing && existing.signingPrivateKey) {
+			await this.noteRetiredSenderKeyId(stateKey, existing.keyId)
+		}
+		return this.mintOwnSenderKeyState(stateKey, existing?.keyId)
+	}
+
+	/** Mint a fresh own sender-key state (iteration 0) and persist it; shared by create and rotation (HB-1044). */
+	private async mintOwnSenderKeyState(
+		stateKey: string,
+		replacedKeyId: number | undefined
+	): Promise<{ distributionMessage: Uint8Array; keyId: number }> {
 		const signing = engine.curve.generateKeyPair()
+		let keyId = randomInt(0, 0xffffffff)
+		// Key ids are random, but a mint that re-used the replaced
+		// id would hand receivers a same-id distribution under a
+		// different signing key — their forgery guard rejects
+		// exactly that shape — so the fresh id must differ.
+		while (replacedKeyId !== undefined && keyId === replacedKeyId) {
+			keyId = randomInt(0, 0xffffffff)
+		}
 		const state: SenderKeyState = {
-			keyId: randomInt(0, 0xffffffff),
+			keyId,
 			iteration: 0,
 			chainKey: new Uint8Array(randomBytes(32)),
 			signingPublicKey: new Uint8Array(signing.pubKey),
@@ -4676,11 +6362,203 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			await this.store.saveSenderKeyState(stateKey, state)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to persist the sender-key state: ${describe(err)}`, { stateKey })
 		}
 		// A copy, never the saved snapshot object itself (HB-559 facet).
 		return { distributionMessage: new Uint8Array(state.distributionMessage), keyId: state.keyId }
+	}
+
+	/**
+	 * Load the recorded holders of our own sender-key chain for
+	 * a group (HB-1044 addendum 1): the snapshot the messaging
+	 * layer compares against a send's member list to detect a
+	 * departed holder and rotate. Hydrated from the store's
+	 * durable slot on first use per group, so the detection
+	 * survives a provider restart; a store without the slot
+	 * answers from this instance's cache only.
+	 */
+	async loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined> {
+		const group = validateGroupId(groupId)
+		return this.serializeOp(`group-holders:${group}`, () => this.loadGroupSenderKeyHoldersLocked(group))
+	}
+
+	private async loadGroupSenderKeyHoldersLocked(group: string): Promise<GroupSenderKeyHolders | undefined> {
+		const cached = this.groupSenderKeyHolders.get(group)
+		if (cached !== undefined) {
+			return copyGroupHolders(cached)
+		}
+		if (this.groupHoldersHydrated.has(group)) {
+			return undefined
+		}
+		// Pin the capability once under a guard (HB-1004 addendum
+		// 128): a throwing getter is a store failure, and the
+		// pinned method is the one called.
+		let loadSlot: SignalStore['loadGroupSenderKeyHolders']
+		try {
+			loadSlot = this.store.loadGroupSenderKeyHolders
+		} catch (err) {
+			throw new SignalError('store-failed', `failed to load the group sender-key holders: ${describe(err)}`, {
+				groupId: group
+			})
+		}
+		if (typeof loadSlot !== 'function') {
+			this.markGroupHoldersHydrated(group)
+			return undefined
+		}
+		let raw: unknown
+		try {
+			raw = await loadSlot.call(this.store, group)
+		} catch (err) {
+			if (isSignalError(err)) throw err
+			throw new SignalError('store-failed', `failed to load the group sender-key holders: ${describe(err)}`, {
+				groupId: group
+			})
+		}
+		this.markGroupHoldersHydrated(group)
+		if (raw === undefined) {
+			return undefined
+		}
+		const snapshot = this.validateGroupHolders(raw, group, 'corrupt-sender-key-state')
+		this.cacheGroupHolders(group, snapshot)
+		return copyGroupHolders(snapshot)
+	}
+
+	/**
+	 * Replace the recorded holders of our own sender-key chain
+	 * for a group (HB-1044 addendum 1): cached for this
+	 * instance and persisted through the store's durable slot
+	 * when it offers one, so the next restart compares
+	 * departures against the same baseline.
+	 */
+	async saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void> {
+		const group = validateGroupId(groupId)
+		const snapshot = this.validateGroupHolders(holders, group, 'invalid-argument')
+		return this.serializeOp(`group-holders:${group}`, async () => {
+			let saveSlot: SignalStore['saveGroupSenderKeyHolders']
+			try {
+				saveSlot = this.store.saveGroupSenderKeyHolders
+			} catch (err) {
+				throw new SignalError('store-failed', `failed to persist the group sender-key holders: ${describe(err)}`, {
+					groupId: group
+				})
+			}
+			if (typeof saveSlot === 'function') {
+				try {
+					await saveSlot.call(this.store, group, copyGroupHolders(snapshot))
+				} catch (err) {
+					if (isSignalError(err)) throw err
+					throw new SignalError('store-failed', `failed to persist the group sender-key holders: ${describe(err)}`, {
+						groupId: group
+					})
+				}
+			}
+			this.cacheGroupHolders(group, snapshot)
+		})
+	}
+
+	/** Mark a group's holder snapshot hydrated, keeping the memo bounded (the HB-695 addendum 6 discipline). */
+	private markGroupHoldersHydrated(group: string): void {
+		this.groupHoldersHydrated.delete(group)
+		this.groupHoldersHydrated.add(group)
+		while (this.groupHoldersHydrated.size > 1_000) {
+			const oldest = this.groupHoldersHydrated.values().next().value
+			if (oldest === undefined || oldest === group) break
+			this.groupHoldersHydrated.delete(oldest)
+		}
+	}
+
+	/** Cache a holder snapshot, evicting the oldest groups past the sender-key state budget from cache and memo together. */
+	private cacheGroupHolders(group: string, snapshot: GroupSenderKeyHolders): void {
+		this.groupSenderKeyHolders.delete(group)
+		this.groupSenderKeyHolders.set(group, snapshot)
+		this.markGroupHoldersHydrated(group)
+		while (this.groupSenderKeyHolders.size > 1_000) {
+			const oldest = this.groupSenderKeyHolders.keys().next().value
+			if (oldest === undefined || oldest === group) break
+			this.groupSenderKeyHolders.delete(oldest)
+			this.groupHoldersHydrated.delete(oldest)
+		}
+	}
+
+	/**
+	 * Shape-validate a holder snapshot at the provider boundary:
+	 * caller input fails as invalid-argument, a stored record
+	 * as corrupt-sender-key-state. Holder ids are the messaging
+	 * layer's session peer ids — short, whitespace-free strings
+	 * — deduplicated under the per-group cap with a separate
+	 * examined budget (the HB-982 addendum 38 discipline).
+	 */
+	private validateGroupHolders(
+		raw: unknown,
+		group: string,
+		failure: 'invalid-argument' | 'corrupt-sender-key-state'
+	): GroupSenderKeyHolders {
+		const fail = (reason: string): never => {
+			throw new SignalError(failure, `group sender-key holders ${reason}`, { groupId: group })
+		}
+		if (!isRecord(raw)) {
+			fail('must be an object')
+		}
+		const record = raw as Record<string, unknown>
+		let keyIdRaw: unknown
+		let holdersRaw: unknown
+		let previousRaw: unknown
+		try {
+			keyIdRaw = record['keyId']
+			holdersRaw = record['holders']
+			previousRaw = record['previousHolders']
+		} catch {
+			fail('could not be read')
+		}
+		if (!isIntegerInRange(keyIdRaw, 0, 0xffffffff)) {
+			fail('keyId is out of range')
+		}
+		const list = (value: unknown, what: string): string[] => {
+			if (!Array.isArray(value)) {
+				fail(`${what} must be an array`)
+			}
+			const out: string[] = []
+			const seen = new Set<string>()
+			let examined = 0
+			try {
+				for (const entry of value as unknown[]) {
+					examined += 1
+					if (examined > MAX_GROUP_HOLDERS * 64) {
+						fail(`${what} examines more entries than the examined budget`)
+					}
+					if (typeof entry !== 'string') {
+						fail('a holder id is not a valid peer id string')
+					}
+					const holder = entry as string
+					if (
+						holder.length === 0 ||
+						holder.length > 256 ||
+						holder.trim().length === 0 ||
+						/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(holder)
+					) {
+						fail('a holder id is not a valid peer id string')
+					}
+					if (seen.has(holder)) {
+						continue
+					}
+					if (out.length >= MAX_GROUP_HOLDERS) {
+						fail(`${what} holds more than ${MAX_GROUP_HOLDERS} entries`)
+					}
+					seen.add(holder)
+					out.push(holder)
+				}
+			} catch (err) {
+				if (isSignalError(err)) throw err
+				fail(`${what} could not be read`)
+			}
+			return out
+		}
+		return {
+			keyId: keyIdRaw as number,
+			holders: list(holdersRaw, 'holders'),
+			...(previousRaw !== undefined ? { previousHolders: list(previousRaw, 'previousHolders') } : {})
+		}
 	}
 
 	/**
@@ -4694,7 +6572,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			return await this.store.loadSenderKeyState(stateKey)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to load the sender-key state: ${describe(err)}`, { stateKey })
 		}
 	}
@@ -4706,9 +6584,17 @@ export class EngineSignalProvider implements SignalProvider {
 		// time; the locked body decodes them after queueing, and a
 		// caller mutating its array in between must not change
 		// which chain gets installed.
-		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) === 0) {
+		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) <= 0) {
 			throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array')
 		}
+
+		// HB-982 addendum 23: cap before the snapshot copy — the
+		// envelope is fixed-size material, so an oversize input is
+		// refused here instead of being copied whole and parsed.
+		if (byteLengthOf(distributionMessage) > MAX_DISTRIBUTION_ENVELOPE_BYTES) {
+			throw new SignalError('invalid-distribution', 'group distribution message exceeds the envelope size cap')
+		}
+
 		const snapshot = new Uint8Array(distributionMessage)
 		return this.serializeOp(`peer-group:${group}:${sender.address}`, () =>
 			this.processGroupDistributionLocked(group, senderId, snapshot)
@@ -4721,7 +6607,7 @@ export class EngineSignalProvider implements SignalProvider {
 		distributionMessage: Uint8Array
 	): Promise<void> {
 		const sender = parsePeerId(senderId)
-		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) === 0) {
+		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) <= 0) {
 			throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array')
 		}
 		const state = this.decodeDistribution(distributionMessage)
@@ -4803,45 +6689,80 @@ export class EngineSignalProvider implements SignalProvider {
 				// inflated iteration, does not match and is rejected —
 				// accepting either would silently fork or desync the
 				// receiver's chain until the next rotation.
+				// HB-1048: the consistency proof runs up to the resync
+				// stepping budget, not one chain-jump window. Refusing
+				// a distribution more than MAX_CHAIN_JUMP ahead wedged
+				// the receiver permanently: every later ciphertext
+				// also jumped past the cap, and the one artefact that
+				// could heal the chain — a fresh distribution at the
+				// running iteration — was refused for the same jump.
+				// Past the stepping budget the distribution is accepted
+				// as an unverified resync: it reached this method over
+				// the sender's authenticated 1:1 session (the channel
+				// guarantee the rotation arm relies on), and the sender
+				// could rotate to a fresh chain at any time anyway, so
+				// replacing the stored chain trusts the sender no more
+				// than a rotation does. The chain-jump cap itself
+				// stays where it belongs: on ciphertext decryption
+				// without a distribution.
 				const jump = state.iteration - existing.iteration
-				if (jump > MAX_CHAIN_JUMP) {
-					throw new SignalError(
-						'invalid-distribution',
-						'group distribution iteration is too far ahead of the stored chain to verify',
-						{ groupId: group, senderId, iteration: state.iteration }
-					)
+				if (jump > MAX_DISTRIBUTION_RESYNC_STEPS) {
+					// Unverified resync: replace the stored chain.
+					// Buffered skipped keys behind the new iteration
+					// carry over — they belong to this same chain —
+					// and the jumped-over iterations derive nothing.
+					const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration)
+					while (carried.length > MAX_SKIPPED_MESSAGE_KEYS) {
+						carried.shift()
+					}
+					state.skippedMessageKeys = carried
+				} else {
+					let chainKey: Uint8Array = existing.chainKey
+					const derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }> = []
+					for (let at = existing.iteration; at < state.iteration; at += 1) {
+						const step = this.stepChain(chainKey)
+						derivedSkipped.push({ iteration: at, messageKey: new Uint8Array(step.messageKey) })
+						// Only the newest skipped keys can still be
+						// buffered (the merge below caps at
+						// MAX_SKIPPED_MESSAGE_KEYS), so derivation
+						// retains a bounded tail instead of one entry
+						// per jumped iteration.
+						if (derivedSkipped.length > MAX_SKIPPED_MESSAGE_KEYS) {
+							derivedSkipped.shift()
+						}
+						chainKey = new Uint8Array(step.nextChainKey)
+						// A long verification walk must not starve
+						// timers on a synchronous store (the HB-864
+						// addendum 1 discipline at this site).
+						if (jump > MAX_CHAIN_JUMP && at % 4096 === 4095) {
+							await yieldToEventLoop()
+						}
+					}
+					if (
+						byteLengthOf(chainKey) !== byteLengthOf(state.chainKey) ||
+						!chainKey.every((byte, index) => byte === state.chainKey[index])
+					) {
+						throw new SignalError(
+							'distribution-mismatch',
+							'group distribution chain key does not match the stored chain at its claimed iteration',
+							{ groupId: group, senderId, iteration: state.iteration }
+						)
+					}
+					// Accept, without losing buffered work (HB-675 and its
+					// addendum 1, HB-517 addendum 1 facet A): skipped keys
+					// already buffered stay valid — they derive from this
+					// same chain — and the iterations this re-delivery jumps
+					// over get their message keys derived and buffered too,
+					// so a late arrival below the new iteration still
+					// decrypts instead of reading as already consumed.
+					const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration)
+					const carriedIterations = new Set(carried.map((entry) => entry.iteration))
+					const merged = [...carried, ...derivedSkipped.filter((entry) => !carriedIterations.has(entry.iteration))]
+					while (merged.length > MAX_SKIPPED_MESSAGE_KEYS) {
+						merged.shift()
+					}
+					state.skippedMessageKeys = merged
 				}
-				let chainKey: Uint8Array = existing.chainKey
-				const derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }> = []
-				for (let at = existing.iteration; at < state.iteration; at += 1) {
-					const step = this.stepChain(chainKey)
-					derivedSkipped.push({ iteration: at, messageKey: new Uint8Array(step.messageKey) })
-					chainKey = new Uint8Array(step.nextChainKey)
-				}
-				if (
-					byteLengthOf(chainKey) !== byteLengthOf(state.chainKey) ||
-					!chainKey.every((byte, index) => byte === state.chainKey[index])
-				) {
-					throw new SignalError(
-						'distribution-mismatch',
-						'group distribution chain key does not match the stored chain at its claimed iteration',
-						{ groupId: group, senderId, iteration: state.iteration }
-					)
-				}
-				// Accept, without losing buffered work (HB-675 and its
-				// addendum 1, HB-517 addendum 1 facet A): skipped keys
-				// already buffered stay valid — they derive from this
-				// same chain — and the iterations this re-delivery jumps
-				// over get their message keys derived and buffered too,
-				// so a late arrival below the new iteration still
-				// decrypts instead of reading as already consumed.
-				const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration)
-				const carriedIterations = new Set(carried.map((entry) => entry.iteration))
-				const merged = [...carried, ...derivedSkipped.filter((entry) => !carriedIterations.has(entry.iteration))]
-				while (merged.length > MAX_SKIPPED_MESSAGE_KEYS) {
-					merged.shift()
-				}
-				state.skippedMessageKeys = merged
 			} else {
 				// A different keyId from the same sender is a rotation
 				// and replaces the chain — unless the id was already
@@ -4902,7 +6823,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			await this.store.saveSenderKeyState(stateKey, state)
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('store-failed', `failed to persist the sender-key state: ${describe(err)}`, { stateKey })
 		}
 	}
@@ -4918,12 +6839,24 @@ export class EngineSignalProvider implements SignalProvider {
 	 */
 	private async retiredSenderKeyIdsFor(stateKey: string): Promise<number[]> {
 		if (!this.retiredHydrated.has(stateKey)) {
-			if (typeof this.store.loadRetiredSenderKeyIds === 'function') {
+			// HB-1004 addendum 128: pin the capability once under
+			// a guard — a throwing getter escaped raw from the
+			// typeof check. Unreadable is a store failure.
+			let loadRetired: SignalStore['loadRetiredSenderKeyIds']
+			try {
+				loadRetired = this.store.loadRetiredSenderKeyIds
+			} catch (err) {
+				throw new SignalError('store-failed', `failed to load the retired sender-key ids: ${describe(err)}`, {
+					stateKey
+				})
+			}
+
+			if (typeof loadRetired === 'function') {
 				let raw: unknown
 				try {
-					raw = await this.store.loadRetiredSenderKeyIds(stateKey)
+					raw = await loadRetired.call(this.store, stateKey)
 				} catch (err) {
-					if (err instanceof SignalError) throw err
+					if (isSignalError(err)) throw err
 					throw new SignalError('store-failed', `failed to load the retired sender-key ids: ${describe(err)}`, {
 						stateKey
 					})
@@ -4939,26 +6872,56 @@ export class EngineSignalProvider implements SignalProvider {
 					// then iterating the live array again let a changing
 					// element getter retire the fresh distribution's own
 					// key id and reject it as stale.
+					// HB-982 addendum 38: dedupe during the walk and
+					// cap the UNIQUE ids — 65 copies of one retired
+					// id were refused as corrupt although the merge
+					// below retains at most 64 unique values. A
+					// separate examined budget keeps a lying
+					// iterator bounded.
 					const validatedIds: number[] = []
-					for (const id of raw as unknown[]) {
-						// HB-982 addendum 6: bounded iteration — the merge
-						// below retains at most 64, so an enumeration far
-						// past that is corrupt, not work to walk whole.
-						if (validatedIds.length >= MAX_RETIRED_SENDER_KEY_IDS) {
-							throw new SignalError(
+					const seenRetired = new Set<number>()
+					let examinedRetired = 0
+					// HB-1004 addendum 150: a Proxy-array whose
+					// element read throws during this walk
+					// escaped raw — unreadable is corrupt here.
+					try {
+						for (const id of raw as unknown[]) {
+							examinedRetired += 1
+							if (examinedRetired > MAX_RETIRED_SENDER_KEY_IDS * 64) {
+								throw new SignalError(
 									'corrupt-sender-key-state',
 									'the store returned too many retired sender-key ids',
 									{ stateKey }
-							)
+								)
+							}
+							if (isIntegerInRange(id, 0, 0xffffffff) && seenRetired.has(id)) {
+								continue
+							}
+							// HB-982 addendum 6: bounded iteration — the merge
+							// below retains at most 64, so an enumeration far
+							// past that is corrupt, not work to walk whole.
+							if (validatedIds.length >= MAX_RETIRED_SENDER_KEY_IDS) {
+								throw new SignalError(
+										'corrupt-sender-key-state',
+										'the store returned too many retired sender-key ids',
+										{ stateKey }
+								)
+							}
+							if (!isIntegerInRange(id, 0, 0xffffffff)) {
+								throw new SignalError(
+									'corrupt-sender-key-state',
+									'the store returned an invalid retired sender-key id list',
+									{ stateKey }
+								)
+							}
+							seenRetired.add(id)
+							validatedIds.push(id)
 						}
-						if (!isIntegerInRange(id, 0, 0xffffffff)) {
-							throw new SignalError(
-								'corrupt-sender-key-state',
-								'the store returned an invalid retired sender-key id list',
-								{ stateKey }
-							)
-						}
-						validatedIds.push(id)
+					} catch (err) {
+						if (isSignalError(err)) throw err
+						throw new SignalError('corrupt-sender-key-state', 'the store returned a retired sender-key id list that could not be read', {
+							stateKey
+						})
 					}
 					const merged = [...(this.retiredSenderKeyIds.get(stateKey) ?? [])]
 					for (const id of validatedIds) {
@@ -5055,7 +7018,7 @@ export class EngineSignalProvider implements SignalProvider {
 			try {
 				await this.store.saveRetiredSenderKeyIds(stateKey, [...retired])
 			} catch (err) {
-				if (err instanceof SignalError) throw err
+				if (isSignalError(err)) throw err
 				throw new SignalError('store-failed', `failed to persist the retired sender-key ids: ${describe(err)}`, {
 					stateKey
 				})
@@ -5143,7 +7106,7 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 			return new TextEncoder().encode(JSON.stringify(envelope))
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('group-encrypt-failed', `failed to encrypt for group: ${describe(err)}`, {
 				groupId: group
 			})
@@ -5160,6 +7123,18 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 		if (!isRecord(parsed) || parsed['v'] !== 1) fail('unsupported shape or version')
 		const record = parsed as Record<string, unknown>
+		// HB-982 addendum 39: the envelope is a fixed five-field
+		// shape (the distribution decode's addendum 23 discipline
+		// for the message envelope) — an unknown field is refused
+		// instead of ignored, and the JSON overhead around the
+		// declared ciphertext/signature is capped, so a peer
+		// cannot pad a valid envelope with megabytes of inert
+		// text that every receiver copies and parses whole.
+		for (const key of Object.keys(record)) {
+			if (key !== 'v' && key !== 'keyId' && key !== 'iteration' && key !== 'ciphertext' && key !== 'signature') {
+				fail('envelope carries an unknown field')
+			}
+		}
 		if (!isIntegerInRange(record['keyId'], 0, 0xffffffff)) fail('keyId is out of range')
 		// HB-751: same bound as the distribution decode — an
 		// envelope at MAX_KEY_ID would advance the stored chain to
@@ -5173,9 +7148,22 @@ export class EngineSignalProvider implements SignalProvider {
 		if (typeof signatureField !== 'string' || signatureField.length > 88 || !BASE64_PATTERN.test(signatureField)) {
 			fail('signature exceeds the maximum encoded length for 64 bytes')
 		}
+		// HB-982 addendum 39 (continued): bound the structural
+		// overhead — everything in the body that is not the two
+		// base64 payloads is field names, punctuation and the two
+		// small integers, a few dozen bytes in a genuine envelope.
+		if (byteLengthOf(body) - (ciphertextField as string).length - (signatureField as string).length > 1024) {
+			fail('envelope overhead exceeds the maximum for its declared ciphertext')
+		}
 		const ciphertext = new Uint8Array(Buffer.from(ciphertextField as string, 'base64'))
 		const signature = new Uint8Array(Buffer.from(signatureField as string, 'base64'))
-		if (byteLengthOf(ciphertext) === 0) fail('ciphertext is empty')
+		// HB-636 addendum 27: both payloads must be canonical
+		// base64 (the distribution decode's addendum 25 rule) —
+		// a padding-bit variant decoded to the same bytes and
+		// decrypted, giving one envelope two accepted spellings.
+		if (encodeBase64(ciphertext) !== ciphertextField) fail('ciphertext is not canonical base64')
+		if (encodeBase64(signature) !== signatureField) fail('signature is not canonical base64')
+		if (byteLengthOf(ciphertext) <= 0) fail('ciphertext is empty')
 		if (byteLengthOf(signature) !== 64) fail('signature must be 64 bytes')
 		return {
 			keyId: record['keyId'] as number,
@@ -5338,7 +7326,7 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 			return decrypted
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('decrypt-failed', `failed to decrypt group message: ${describe(err)}`, {
 				groupId: group,
 				senderId

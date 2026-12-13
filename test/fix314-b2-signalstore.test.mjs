@@ -30,6 +30,25 @@ import { resolveOutboundAddress } from '../dist/esm/identity/index.js'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+
+// HB-625 addendum 19: saves prove the record shape, so valid
+// saves below carry a genuine serialized session.
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+const SESSION_TEXT = await genuineSessionText()
 import { MemoryAuthKeyValueStore, makeAuthStateFromStore } from '../dist/esm/store/index.js'
 
 const A_PEER = '628111'
@@ -129,9 +148,15 @@ test('HB-636 add. 15: a corrupt pendingPreKey block is refused at load as corrup
 		const entry = Object.values(record._sessions)[0]
 		assert.ok(entry.pendingPreKey, 'fixture carries a pending pre-key block')
 		mutate(entry.pendingPreKey)
-		await aStore.saveSession(address, JSON.stringify(record))
+		// HB-625 addendum 19: the save boundary now refuses the
+		// corrupt record outright, so it lands at load — the
+		// shape a host store without the proof hands back.
+		const corruptText = JSON.stringify(record)
+		const wrapped = Object.create(aStore)
+		wrapped.loadSession = async (addr) => (addr === address ? corruptText : aStore.loadSession(addr))
+		const reader = new EngineSignalProvider(wrapped)
 		assert.equal(
-			await codeOf(() => a.encryptForPeer(B_PEER, enc.encode('hello'))),
+			await codeOf(() => reader.encryptForPeer(B_PEER, enc.encode('hello'))),
 			'signal/corrupt-session',
 			'encrypt must refuse the corrupt record instead of emitting a pkmsg the peer rejects'
 		)
@@ -143,6 +168,7 @@ test('HB-636 add. 15: a corrupt pendingPreKey block is refused at load as corrup
 test('HB-608 add. 1: a migrated one-time pre-key is prefixed and its pkmsg decrypts', async () => {
 	const donor = new EngineSignalProvider(new InMemorySignalStore())
 	const identity = await donor.identityKeyPair()
+	const noiseIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	const registrationId = await donor.registrationId()
 	const signed = await donor.generateSignedPreKey(1)
 	const preKeys = await donor.generatePreKeys(41, 1)
@@ -150,7 +176,7 @@ test('HB-608 add. 1: a migrated one-time pre-key is prefixed and its pkmsg decry
 	const result = {
 		creds: {
 			identityKey: { publicKey: raw(identity.publicKey), privateKey: identity.privateKey },
-			noiseKey: { publicKey: bytes(32, 3), privateKey: bytes(32, 4) },
+			noiseKey: { publicKey: raw(noiseIdentity.publicKey), privateKey: noiseIdentity.privateKey },
 			registrationId
 		},
 		preKeys: [{ keyId: preKeys[0].keyId, keyPair: { publicKey: raw(preKeys[0].keyPair.publicKey), privateKey: preKeys[0].keyPair.privateKey } }],
@@ -189,23 +215,27 @@ test('HB-608 add. 1: a migrated one-time pre-key is prefixed and its pkmsg decry
 
 test('HB-625 add. 6: whitespace-only serialized sessions are refused by both stores', async () => {
 	const memory = new InMemorySignalStore()
-	await memory.saveSession('628111.1', '{"v":1}')
+	await memory.saveSession('628111.1', SESSION_TEXT)
 	assert.equal(await codeOf(() => memory.saveSession('628111.1', ' \n\t ')), 'signal/invalid-record')
-	assert.equal(await memory.loadSession('628111.1'), '{"v":1}', 'the working session survives')
+	assert.equal(await memory.loadSession('628111.1'), SESSION_TEXT, 'the working session survives')
 
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
-	await auth.signalStore.saveSession('628111.1', '{"v":1}')
+	await auth.signalStore.saveSession('628111.1', SESSION_TEXT)
 	assert.equal(await codeOf(() => auth.signalStore.saveSession('628111.1', ' \n\t ')), 'auth-state/invalid-record')
-	assert.equal(await auth.signalStore.loadSession('628111.1'), '{"v":1}', 'the working session survives')
+	assert.equal(await auth.signalStore.loadSession('628111.1'), SESSION_TEXT, 'the working session survives')
 })
 
 // ---- HB-625 addendum 7 ----------------------------------------------------------
 
 test('HB-625 add. 7: exact key lengths and array caps at the in-memory save boundary', async () => {
 	const store = new InMemorySignalStore()
-	await store.saveIdentity({ publicKey: pub33(1), privateKey: bytes(32, 2) })
+	// HB-625 addendum 19: the healthy baseline pair must be
+	// consistent, or the pair proof refuses it before the
+	// length verdicts under test.
+	const healthyIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+	await store.saveIdentity(healthyIdentity)
 	assert.equal(await codeOf(() => store.saveIdentity({ publicKey: bytes(1, 1), privateKey: bytes(1, 2) })), 'signal/invalid-record')
-	assert.equal((await store.loadIdentity()).publicKey[1], 1, 'the healthy identity survives')
+	assert.deepEqual((await store.loadIdentity()).publicKey, healthyIdentity.publicKey, 'the healthy identity survives')
 	assert.equal(await codeOf(() => store.savePeerIdentity('628111.1', bytes(1, 1))), 'signal/invalid-record')
 	assert.equal(
 		await codeOf(() => store.savePreKey({ keyId: 1, keyPair: { publicKey: bytes(1, 1), privateKey: bytes(32, 2) } })),
@@ -320,16 +350,15 @@ test('HB-1004 add. 15: bundle registrationId, reuse flag, copyPreKey pair and on
 	// copyPreKey keyPair getter A,A,A,B: the stored pair is A's.
 	const store = new InMemorySignalStore()
 	const record = { keyId: 5 }
-	seqProp(record, 'keyPair', [
-		{ publicKey: pub33(1), privateKey: bytes(32, 2) },
-		{ publicKey: pub33(1), privateKey: bytes(32, 2) },
-		{ publicKey: pub33(1), privateKey: bytes(32, 2) },
-		{ publicKey: pub33(3), privateKey: bytes(32, 4) }
-	])
+	// HB-625 addendum 19: A and B are genuine pairs, or the
+	// pair proof refuses the save before the read-once verdict.
+	const pairDonor = new EngineSignalProvider(new InMemorySignalStore())
+	const [pairA, pairB] = (await pairDonor.generatePreKeys(1000, 2)).map((entry) => entry.keyPair)
+	seqProp(record, 'keyPair', [pairA, pairA, pairA, pairB])
 	await store.savePreKey(record)
 	const stored = await store.loadPreKey(5)
-	assert.equal(stored.keyPair.publicKey[1], 1)
-	assert.equal(stored.keyPair.privateKey[0], 2)
+	assert.deepEqual(stored.keyPair.publicKey, pairA.publicKey)
+	assert.deepEqual(stored.keyPair.privateKey, pairA.privateKey)
 
 	// onEvict getter fn,fn,undefined: the hook survives construction.
 	let hookCalls = 0
@@ -345,7 +374,7 @@ test('HB-1004 add. 15: bundle registrationId, reuse flag, copyPreKey pair and on
 	])
 	const evicting = new InMemorySignalStore(storeOptions)
 	for (let i = 0; i < 2001; i += 1) {
-		await evicting.saveSession(`peer${i}.1`, '{"v":1}')
+		await evicting.saveSession(`peer${i}.1`, SESSION_TEXT)
 	}
 	assert.ok(hookCalls >= 1, 'evictions reach the registered hook')
 	assert.ok(evicting.evictionCounts().session >= 1)
@@ -578,22 +607,22 @@ test('HB-759 add. 2: a deferred rescue write cannot ping-pong eviction notificat
 				rescues += 1
 				const key = String(eviction.key)
 				queueMicrotask(() => {
-					void store.saveSession(key, '{"v":1}')
+					void store.saveSession(key, SESSION_TEXT)
 				})
 			}
 		}
 	})
 	for (let i = 0; i < 2000; i += 1) {
-		await store.saveSession(`peer${i}.1`, '{"v":1}')
+		await store.saveSession(`peer${i}.1`, SESSION_TEXT)
 	}
-	await store.saveSession('peer2000.1', '{"v":1}')
+	await store.saveSession('peer2000.1', SESSION_TEXT)
 	// Let every deferred rescue land.
 	await new Promise((resolve) => setTimeout(resolve, 50))
 	assert.equal(notifications, 1, 'only the original eviction is notified; the rescue hop is suppressed')
 	assert.ok(store.evictionCounts().session >= 2, 'the rescue eviction still happened and was counted')
 
 	// A fresh save (not a rescue hop) lifts the suppression.
-	await store.saveSession('fresh.1', '{"v":1}')
+	await store.saveSession('fresh.1', SESSION_TEXT)
 	await new Promise((resolve) => setTimeout(resolve, 50))
 	assert.equal(notifications, 2, 'a fresh eviction is notified again')
 })

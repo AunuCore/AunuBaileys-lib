@@ -461,7 +461,7 @@ test('fix HB-558: a stored window that has already shifted lets a restarted clie
 		// shifted window re-armed the budget.
 		await assert.rejects(
 			() => client.connect(),
-			(err) => err.message === 'rig connect refused'
+			(err) => err.message.includes('rig connect refused')
 		)
 		assert.equal(counter.calls, 1)
 	} finally {

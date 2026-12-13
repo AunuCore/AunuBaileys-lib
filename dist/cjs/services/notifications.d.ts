@@ -68,6 +68,8 @@ export declare class NotificationsService implements DomainService {
     private parseNewsletterNotification;
     /** HB-713: a Mex push; only the message-capping operation has a registered event in this layer. */
     private parseMexNotification;
+    /** One capping update attempt; true when it emitted. */
+    private emitMexCappingUpdate;
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     private parseDevicesNotification;
     /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */

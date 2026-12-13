@@ -12,6 +12,7 @@
 // terminally instead of counting as absent like '' already did.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { buildExternalAdReplyContext } from '../dist/esm/services/external-ad-reply.js'
@@ -129,7 +130,8 @@ test('HB-1018 add. 15: status-sticker constructors refuse blank text and blank m
 
 	// Control: a valid input still reaches the deferred verdict.
 	assert.throws(
-		() => buildChannelSticker({ stickerRef: 'ref-1', channelId: 'chan-1' }),
+		// HB-858 addendum 10 (G50): the control channel is a real newsletter address.
+		() => buildChannelSticker({ stickerRef: 'ref-1', channelId: '120363000000000000@newsletter' }),
 		hasCode('content/sticker-constructor-deferred')
 	)
 })
@@ -160,18 +162,68 @@ test('HB-1018 add. 15: inspect drops a whitespace-only mimetype and a padded url
 	assert.equal(control.media.mimetype, 'image/jpeg')
 })
 
+
+// HB-1041 addendum 2 (G50): sound-sticker audio is probed as
+// Ogg/Opus before upload, so fixture audio is a real minimal
+// stream instead of garbage bytes.
+const oggAudio = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	const crc = (page) => {
+		let c = 0
+		for (let i = 0; i < page.length; i++) {
+			c = (((c << 8) >>> 0) ^ table[((c >>> 24) & 0xff) ^ page[i]]) >>> 0
+		}
+		return c >>> 0
+	}
+	const page = (type, granule, seq, packet) => {
+		const out = new Uint8Array(28 + packet.length)
+		out.set([0x4f, 0x67, 0x67, 0x53], 0)
+		out[5] = type
+		const view = new DataView(out.buffer)
+		view.setBigUint64(6, BigInt(granule), true)
+		view.setUint32(14, 42, true)
+		view.setUint32(18, seq, true)
+		out[26] = 1
+		out[27] = packet.length
+		out.set(packet, 28)
+		view.setUint32(22, crc(out), true)
+		return out
+	}
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	return new Uint8Array([
+		...page(0x02, 0, 0, head),
+		...page(0x00, 0, 1, tags),
+		...page(0x00, 960, 2, new Uint8Array([8, 1, 2, 3])),
+		...page(0x04, 1920, 3, new Uint8Array([8, 2, 3, 4]))
+	])
+})()
+
 test('HB-1018 add. 15: sticker and sound-sticker descriptors refuse a padded url', async () => {
-	const padded = async () => ({ url: ' https://cdn.example.test/m/abc ', fileSha256: new Uint8Array(32).fill(1) })
+	// HB-1018 addendum 86 (G50): descriptors carry a media key so the padded-url guard is what refuses.
+	const padded = async (bytes) => ({ url: ' https://mmg.whatsapp.net/m/abc ', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(7) })
 	await assert.rejects(() => buildSticker(padded, vp8lWebP(64, 64)), hasCode('service/invalid-request'))
 	await assert.rejects(
-		() => buildSoundSticker(padded, vp8lWebP(64, 64), new Uint8Array(100)),
+		() => buildSoundSticker(padded, vp8lWebP(64, 64), oggAudio),
 		hasCode('service/invalid-request')
 	)
 
-	const clean = async () => ({ url: 'https://cdn.example.test/m/abc', fileSha256: new Uint8Array(32).fill(1) })
+	const clean = async (bytes) => ({ url: 'https://mmg.whatsapp.net/m/abc', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(7) })
 	const built = await buildSticker(clean, vp8lWebP(64, 64))
-	assert.equal(built.sticker.url, 'https://cdn.example.test/m/abc')
-	const sound = await buildSoundSticker(clean, vp8lWebP(64, 64), new Uint8Array(100))
+	assert.equal(built.sticker.url, 'https://mmg.whatsapp.net/m/abc')
+	const sound = await buildSoundSticker(clean, vp8lWebP(64, 64), oggAudio)
 	assert.ok(sound.protoBytes.length > 0)
 })
 
@@ -237,7 +289,9 @@ test('HB-878 add. 8: a whitespace-only direct_path beside a valid url counts as 
 		const { media, fetches } = uploadWithPayload({ direct_path: directPath, url: 'https://mmg.whatsapp.net/dl/ok' })
 		const out = await upload(media)
 		assert.equal(out.url, 'https://mmg.whatsapp.net/dl/ok')
-		assert.equal(out.directPath, '')
+		// HB-878 addendum 17: a whitespace direct_path counts as
+		// absent, so the locator pair derives it from the url.
+		assert.equal(out.directPath, '/dl/ok')
 		assert.equal(fetches(), 1)
 	}
 })
@@ -288,7 +342,7 @@ test('HB-1018 add. 16: postTextStatus refuses whitespace-only text and sends not
 		onNode: () => () => {},
 		query: async () => node('iq', { type: 'result' })
 	}
-	const service = new ChannelStatusService(port, async () => ({ viewerRole: 'OWNER' }))
+	const service = new ChannelStatusService(port, async () => ({ id: CHANNEL, viewerRole: 'OWNER' }))
 	await assert.rejects(() => service.postTextStatus(CHANNEL, ' '), hasCode('newsletter-status/invalid-input'))
 	assert.equal(sent.length, 0)
 
@@ -324,7 +378,7 @@ test('HB-1018 add. 16: external ad reply refuses blank text and whitespace-beari
 		{ body: ' \t' },
 		{ thumbnailUrl: ' ' },
 		{ sourceUrl: ' ' },
-		{ thumbnailUrl: ' https://cdn.example.test/x.png ' }
+		{ thumbnailUrl: ' https://mmg.whatsapp.net/x.png ' }
 	]) {
 		assert.throws(() => buildExternalAdReplyContext(options), hasCode('content/invalid-external-ad-reply'))
 	}
@@ -350,16 +404,18 @@ test('HB-1018 add. 16: social preview refuses blank text, title and description'
 // ---- HB-1018 addendum 17: photo reactions ------------------------------------
 
 test('HB-1018 add. 17: PhotoReactions refuses a whitespace-only chat, id or participant and sends nothing', async () => {
-	const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+	const webp = new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 	let sends = 0
 	const reactions = new PhotoReactions({
-		upload: async () => ({
-			url: 'https://mmg.example.test/v/x',
+		upload: async (bytes) => ({
+			url: 'https://mmg.whatsapp.net/v/x',
 			mimetype: 'image/webp',
-			fileSha256: new Uint8Array(32).fill(7),
+			fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
+			// HB-957 addendum 3 + HB-1018 addendum 86 (G50).
+			mediaKey: new Uint8Array(32).fill(7),
 			directPath: '/v/x',
-			width: 512,
-			height: 512
+			width: 10,
+			height: 12
 		}),
 		send: async () => {
 			sends += 1

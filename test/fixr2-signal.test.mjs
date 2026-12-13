@@ -284,9 +284,18 @@ test('HB-577 addendum: ownPreKeyBundle refuses a stored identity/signed-pre-key 
 	// arriving as a later partial write: the provider's identity
 	// beside A's signed pre-key (signed by A, not by it).
 	const store = new InMemorySignalStore()
-	const provider = new EngineSignalProvider(store)
+	// HB-625 addendum 19: the save boundary refuses the
+	// mismatched record, so the post-boot corruption lands at
+	// load instead.
+	let corruptSigned
+	const wrapped = Object.create(store)
+	wrapped.loadSignedPreKey = async (keyId) =>
+		corruptSigned !== undefined && (keyId === undefined || keyId === corruptSigned.keyId)
+			? corruptSigned
+			: store.loadSignedPreKey(keyId)
+	const provider = new EngineSignalProvider(wrapped)
 	await provider.identityKeyPair()
-	await store.saveSignedPreKey(await storeA.loadSignedPreKey())
+	corruptSigned = await storeA.loadSignedPreKey()
 
 	await assert.rejects(
 		() => provider.ownPreKeyBundle({ oneTimeCount: 0 }),
@@ -317,14 +326,24 @@ const establish = async (a, b) => {
 
 test('HB-636: a JSON-valid but malformed session record surfaces signal/corrupt-session on every operation', async () => {
 	const storeB = new InMemorySignalStore()
-	const b = new EngineSignalProvider(storeB)
+	// HB-625 addendum 19: the save boundary refuses malformed
+	// session shapes, so the corrupt record lands at load.
+	let sessionOverride
+	const wrappedB = Object.create(storeB)
+	wrappedB.loadSession = async (address) =>
+		sessionOverride !== undefined && address === `${A_ID}.1` ? sessionOverride : storeB.loadSession(address)
+	wrappedB.removeSession = async (address) => {
+		if (address === `${A_ID}.1`) sessionOverride = undefined
+		return storeB.removeSession(address)
+	}
+	const b = new EngineSignalProvider(wrappedB)
 	const a = new EngineSignalProvider(new InMemorySignalStore())
 	const msgBytes = await establish(a, b)
 
 	// The probe's S2 shape: parses as JSON, but the _sessions entry
 	// is structurally wrong, so record deserialisation dereferences
 	// unchecked fields inside the engine.
-	await storeB.saveSession(`${A_ID}.1`, JSON.stringify({ version: 'v1', _sessions: { dead: {} } }))
+	sessionOverride = JSON.stringify({ version: 'v1', _sessions: { dead: {} } })
 
 	await assert.rejects(
 		() => b.decryptFromPeer(`${A_ID}.1`, 'msg', msgBytes),
@@ -354,7 +373,7 @@ test('HB-636: a JSON-valid but malformed session record surfaces signal/corrupt-
 	)
 
 	// Control: invalid JSON has always produced the same code.
-	await storeB.saveSession(`${A_ID}.1`, '{not json')
+	sessionOverride = '{not json'
 	await assert.rejects(
 		() => b.decryptFromPeer(`${A_ID}.1`, 'msg', msgBytes),
 		isSignalErrorWithCode('signal/corrupt-session'),

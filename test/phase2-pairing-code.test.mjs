@@ -24,14 +24,23 @@ import {
 } from '../dist/esm/kernel/session/pairing-code.js'
 import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 import { createClient } from '../dist/esm/client/client.js'
+import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+// HB-625 addendum 19 / HB-795 addendum 30: normalize proves
+// pair consistency and identity != noise.
+const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const ID_PUB = Buffer.from(genuineIdentity.publicKey.slice(1)).toString('base64')
+const ID_PRIV = Buffer.from(genuineIdentity.privateKey).toString('base64')
+const NOISE_PUB = Buffer.from(genuineNoise.publicKey.slice(1)).toString('base64')
+const NOISE_PRIV = Buffer.from(genuineNoise.privateKey).toString('base64')
 const REF = Buffer.from('ref-test-01', 'utf8')
 
 const baseCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: KEY32, private: KEY32 },
-		noiseKey: { public: KEY32, private: KEY32 },
+		identityKey: { public: ID_PUB, private: ID_PRIV },
+		noiseKey: { public: NOISE_PUB, private: NOISE_PRIV },
 		registrationId: 42
 	})
 

@@ -12,52 +12,188 @@
 // The bridge holds no state beyond its subscriptions; dispose()
 // removes every one of them, so a disposed bridge forwards nothing.
 import { KernelError } from '../kernel/errors.js';
+import { settleThenable } from '../kernel/thenable.js';
+/** The client events this bridge forwards, in subscription order. */
+const BRIDGED_EVENTS = ['connection', 'close', 'creds'];
 export class ClientEventBridge {
     clientBus;
     serviceBus;
     name = 'event-bridge';
-    offs = [];
+    /** Live unsubscribe handles by client event, committed atomically by start(). */
+    subs = new Map();
+    /** True only while start() has committed; handlers of a retained (leaked) subscription stay inert while false. */
+    active = false;
     constructor(clientBus, serviceBus) {
         this.clientBus = clientBus;
         this.serviceBus = serviceBus;
         // HB-832: refuse missing buses at construction with a
         // structured error instead of letting start() throw a raw
         // TypeError on the first subscription.
-        if (!clientBus || typeof clientBus !== 'object' || typeof clientBus.on !== 'function') {
+        // HB-889 addendum 2: the slot reads are pinned under a
+        // guard — a throwing on/emit getter used to escape
+        // construction raw.
+        if (!clientBus || typeof clientBus !== 'object' || Array.isArray(clientBus)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
         }
-        if (!serviceBus || typeof serviceBus !== 'object' || typeof serviceBus.emit !== 'function') {
+        let onSlot;
+        try {
+            onSlot = clientBus.on;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on could not be read', {});
+        }
+        if (typeof onSlot !== 'function') {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
+        }
+        if (!serviceBus || typeof serviceBus !== 'object' || Array.isArray(serviceBus)) {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
+        }
+        let emitSlot;
+        try {
+            emitSlot = serviceBus.emit;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge service bus emit could not be read', {});
+        }
+        if (typeof emitSlot !== 'function') {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
         }
     }
+    /** Subscribe one client event through a pinned, guarded read of the bus slot. */
+    subscribe(event, handler) {
+        let onSlot;
+        try {
+            onSlot = this.clientBus.on;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on could not be read', {});
+        }
+        if (typeof onSlot !== 'function') {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
+        }
+        let off;
+        try {
+            off = onSlot.call(this.clientBus, event, handler);
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on() threw when subscribing', {});
+        }
+        // HB-899 addendum 8: a non-function handle stored verbatim
+        // left dispose() unable to release the subscription, so
+        // the next start() stacked a second one. Refuse it
+        // before the handle is committed.
+        if (typeof off !== 'function') {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on must return an unsubscribe function', {});
+        }
+        return off;
+    }
+    /** Run one unsubscribe in isolation; true when it released. */
+    release(off) {
+        try {
+            // HB-676 addendum 44: an unsubscribe may be async (the
+            // `() => void` type admits an async function), so its
+            // rejection is settled, never orphaned.
+            settleThenable(off());
+            return true;
+        }
+        catch {
+            // Teardown never surfaces an unsubscribe failure; the
+            // caller keeps the handle for a later retry.
+            return false;
+        }
+    }
     start() {
-        if (this.offs.length > 0) {
+        if (this.active) {
             return;
         }
-        this.offs.push(this.clientBus.on('connection', (payload) => {
-            this.serviceBus.emit('connection.update', {
-                connection: payload.state,
-                ...(payload.state === 'open' ? { isOnline: true } : {}),
-                ...(payload.reason !== undefined ? { reason: payload.reason } : {})
-            });
-        }));
-        this.offs.push(this.clientBus.on('close', (payload) => {
-            this.serviceBus.emit('connection.update', {
-                connection: 'closed',
-                isOnline: false,
-                ...(payload.reason !== undefined ? { reason: payload.reason } : {})
-            });
-        }));
-        this.offs.push(this.clientBus.on('creds', () => {
-            // The client event fires only after the creds write has
-            // succeeded; the service payload names no changed fields
-            // because the client event does not diff them either.
-            this.serviceBus.emit('creds.update', {});
-        }));
+        // HB-889 addendum 2: subscribe into locals and commit
+        // only when every subscription exists — handles used to
+        // be pushed one by one under an offs-length guard, so a
+        // subscribe that threw midway left the half-started
+        // bridge reading as started and a retry returned
+        // normally with forwarding dead forever. On failure the
+        // locals roll back (a rollback handle that itself fails
+        // to release is retained, inert, for the next attempt)
+        // and a retry starts from the retained state, reusing
+        // any subscription a failed dispose could not release
+        // instead of stacking a duplicate on top of it.
+        const pending = new Map();
+        try {
+            if (!this.subs.has('connection')) {
+                pending.set('connection', this.subscribe('connection', (payload) => {
+                    if (!this.active) {
+                        return;
+                    }
+                    this.serviceBus.emit('connection.update', {
+                        connection: payload.state,
+                        ...(payload.state === 'open' ? { isOnline: true } : {}),
+                        ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                    });
+                }));
+            }
+            if (!this.subs.has('close')) {
+                pending.set('close', this.subscribe('close', (payload) => {
+                    if (!this.active) {
+                        return;
+                    }
+                    this.serviceBus.emit('connection.update', {
+                        connection: 'closed',
+                        isOnline: false,
+                        ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                    });
+                }));
+            }
+            if (!this.subs.has('creds')) {
+                pending.set('creds', this.subscribe('creds', () => {
+                    if (!this.active) {
+                        return;
+                    }
+                    // The client event fires only after the creds write has
+                    // succeeded; the service payload names no changed fields
+                    // because the client event does not diff them either.
+                    this.serviceBus.emit('creds.update', {});
+                }));
+            }
+        }
+        catch (error) {
+            for (const [event, off] of pending) {
+                if (!this.release(off)) {
+                    this.subs.set(event, off);
+                }
+            }
+            throw error;
+        }
+        for (const [event, off] of pending) {
+            this.subs.set(event, off);
+        }
+        this.active = true;
     }
     dispose() {
-        for (const off of this.offs.splice(0)) {
-            off();
+        // HB-889 addendum 2: forwarding stops first, so even a
+        // subscription whose unsubscribe fails cannot forward
+        // out of a disposed bridge. Each handle is then
+        // released in isolation — one off() that throws used to
+        // abort the loop and leak every subscription behind it.
+        // A failed handle gets one bounded retry pass in this
+        // same teardown (a transient throw releases there);
+        // a handle that still fails stays recorded so the next
+        // dispose() (or start()) retries it instead of losing
+        // it (the HB-899 addendum 4 shape).
+        this.active = false;
+        for (let pass = 0; pass < 2 && this.subs.size > 0; pass += 1) {
+            let released = 0;
+            for (const [event, off] of [...this.subs]) {
+                if (this.release(off)) {
+                    this.subs.delete(event);
+                    released += 1;
+                }
+            }
+            if (released === 0) {
+                break;
+            }
         }
     }
 }

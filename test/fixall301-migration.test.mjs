@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { assertSerializedSessionConsistent } from '../dist/esm/signal/signal-store.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures/migration/legacy-auth/', import.meta.url))
@@ -62,6 +63,69 @@ const reportEntry = (result, component) => result.report.find((entry) => entry.c
 // the whole migration. The converter keeps the entry (it must not
 // drop it silently); tests applying a fixture result swap in a
 // genuine signing pair so the migration under test is consistent.
+// The golden fixture's pre-key, signed-pre-key and noise pairs
+// are synthetic fills; migration pre-validation now proves pair
+// consistency before any write, so tests applying a fixture
+// result swap in genuine pairs (the fixture identity stays —
+// round-trips depend on it).
+const makeMigrationKeysConsistent = async (result) => {
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const noise = await donor.identityKeyPair()
+	result.creds.noiseKey = { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey }
+	if (result.preKeys.length > 0) {
+		const genuine = await donor.generatePreKeys(1, result.preKeys.length)
+		result.preKeys.forEach((entry, index) => {
+			entry.keyPair = genuine[index].keyPair
+		})
+	}
+	if (result.signedPreKey) {
+		const seeded = new InMemorySignalStore()
+		const identityPublic = new Uint8Array(33)
+		identityPublic[0] = 0x05
+		identityPublic.set(result.creds.identityKey.publicKey, 1)
+		await seeded.saveIdentity({ publicKey: identityPublic, privateKey: result.creds.identityKey.privateKey })
+		const signed = await new EngineSignalProvider(seeded).generateSignedPreKey(result.signedPreKey.keyId)
+		result.signedPreKey = { keyId: signed.keyId, keyPair: signed.keyPair, signature: signed.signature }
+	}
+	await makeSessionsConsistent(result)
+}
+
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const raw = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: raw.signedPreKey.keyId, publicKey: raw.signedPreKey.keyPair.publicKey, signature: raw.signedPreKey.signature },
+		oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
+	})
+	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+	return sa.loadSession('628222.1')
+}
+
+// Migration pre-validation proves serialized-session
+// consistency; the golden fixture's synthetic sessions fail
+// it, so inconsistent entries swap in a genuine session
+// (round-trip sessions that already prove consistent stay).
+const makeSessionsConsistent = async (result) => {
+	for (const entry of result.sessions) {
+		let consistent = true
+		try {
+			assertSerializedSessionConsistent(JSON.parse(entry.serialized), (reason) => {
+				throw new Error(reason)
+			})
+		} catch {
+			consistent = false
+		}
+		if (!consistent) {
+			entry.serialized = await genuineSessionText()
+		}
+	}
+}
+
 const makeSenderKeysConsistent = async (result) => {
 	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	for (const entry of result.senderKeys) {
@@ -126,7 +190,8 @@ test('HB-560: device-1 sessions and group sender keys convert to the name.1 form
 		[`peer:${GROUP}:628222.1`]
 	)
 
-	await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
+	await makeMigrationKeysConsistent(result)
+		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 	const signalStore = new InMemorySignalStore()
 	await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore })
 	assert.ok(await signalStore.loadSession('628333.1'), 'session stored under the provider key')
@@ -157,6 +222,7 @@ test('HB-560 round-trip: a migrated 1:1 session continues through the provider a
 	const dir = await copyFixtureSource({ 'session-628333@s_whatsapp_net.json': serialized })
 	try {
 		const result = await convertLegacyAuthState(dir)
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const storeA2 = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: storeA2 })
@@ -200,6 +266,7 @@ test('HB-560 round-trip: a migrated group sender key lets the provider decrypt a
 	const dir = await copyFixtureSource({ [`sender-key-${GROUP}__628222@s.whatsapp.net.json`]: JSON.stringify(legacyState) })
 	try {
 		const result = await convertLegacyAuthState(dir)
+		await makeMigrationKeysConsistent(result)
 		const migratedStore = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: migratedStore })
 		const migratedReceiver = new EngineSignalProvider(migratedStore)
@@ -220,6 +287,7 @@ test('HB-566: a _reverse lid-mapping file is skipped explicitly and never linked
 		assert.ok(entry, 'the skipped bookkeeping file is reported, not silently dropped')
 		assert.notEqual(entry.status, 'moved', 'the bookkeeping file is not reported as a moved mapping')
 
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const identityMap = new IdentityMap()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: new InMemorySignalStore(), identityMap })
@@ -236,6 +304,7 @@ test('HB-566: a _reverse file with full-JID content does not make applyMigration
 	const dir = await copyFixtureSource({ 'lid-mapping-99887766554433_reverse.json': JSON.stringify('628111@s.whatsapp.net') })
 	try {
 		const result = await convertLegacyAuthState(dir)
+		await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 		const identityMap = new IdentityMap()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: new InMemorySignalStore(), identityMap })
@@ -259,6 +328,7 @@ test('HB-566: malformed lid mappings are report rejections and applyMigration st
 		assert.equal(result.lidMappings.length, 0)
 		assert.equal(reportEntry(result, 'lid-mapping/628999').status, 'rejected')
 		assert.equal(reportEntry(result, 'lid-mapping/abc').status, 'rejected')
+		await makeMigrationKeysConsistent(result)
 		const summary = await applyMigration(result, {
 			credsStore: new MemoryCredsStore(),
 			signalStore: new InMemorySignalStore(),

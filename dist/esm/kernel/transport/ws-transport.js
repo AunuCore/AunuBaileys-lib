@@ -6,7 +6,9 @@
 // partial-frame stall) are owned by this instance and cleared on
 // close/dispose.
 import WebSocket from 'ws';
-import { TransportError } from '../errors.js';
+import { safeErrorMessage, safeStringify, TransportError } from '../errors.js';
+import { hasLoneSurrogate } from '../safe-render.js';
+import { settleThenable } from '../thenable.js';
 import { backoffDelay, ReconnectTimer } from './transport.js';
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -22,6 +24,77 @@ const MAX_TIMER_MS = 2_147_483_647;
  * reconnect path already treats as a dropped session.
  */
 const MAX_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024;
+/** HB-982 addendum 48: upgrade-header budgets — 10.001 headers (one value 100.000 chars) were snapshotted and re-sent whole on every reconnect. */
+const MAX_WS_HEADERS = 64;
+const MAX_WS_HEADER_NAME_LENGTH = 256;
+const MAX_WS_HEADER_VALUE_LENGTH = 8192;
+const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768;
+/**
+ * Snapshot and validate caller-supplied upgrade headers
+ * (HB-982 addendum 48): at most MAX_WS_HEADERS entries, bounded
+ * name/value lengths and a bounded total, no control bytes in
+ * either (a CR/LF in a value is header injection into the
+ * upgrade request). Anything else is a structured bad-options
+ * refusal at construction, never a raw socket-library throw at
+ * connect time. The walk stops at the cap instead of
+ * materialising the whole record first.
+ */
+export const snapshotWsHeaders = (headers) => {
+    if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+        throw new TransportError('bad-options', 'WsTransport headers must be a record of header name/value strings');
+    }
+    const snapshot = {};
+    let count = 0;
+    let total = 0;
+    for (const name in headers) {
+        if (!Object.prototype.hasOwnProperty.call(headers, name)) {
+            continue;
+        }
+        count += 1;
+        if (count > MAX_WS_HEADERS) {
+            throw new TransportError('bad-options', `WsTransport accepts at most ${MAX_WS_HEADERS} headers`);
+        }
+        // HB-1004 addendum 149: a throwing value getter escaped
+        // raw from this snapshot instead of the structured
+        // bad-options refusal its contract promises.
+        let value;
+        try {
+            value = headers[name];
+        }
+        catch {
+            throw new TransportError('bad-options', 'WsTransport headers could not be read (an accessor threw)');
+        }
+        // HB-982 addendum 71: a header name must be an HTTP
+        // token (RFC 9110 tchar) — a name carrying a space or
+        // a colon used to snapshot cleanly and fail only at
+        // connect time as a transient connect-failed, so the
+        // reconnect policy retried a configuration that can
+        // never connect. The token shape subsumes the old
+        // control-byte check on names.
+        // HB-982 addendum 78: the same permanence applies to
+        // the value charset — HTTP field values are latin1,
+        // so a value carrying a code point above U+00FF used
+        // to snapshot cleanly and throw ERR_INVALID_CHAR at
+        // connect time, classified transient, and the
+        // reconnect policy retried it forever. Refuse it
+        // here as the bad-options it is.
+        if (name.length === 0 ||
+            name.length > MAX_WS_HEADER_NAME_LENGTH ||
+            !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
+            typeof value !== 'string' ||
+            value.length > MAX_WS_HEADER_VALUE_LENGTH ||
+            /[\u0000-\u001f\u007f]/.test(value) ||
+            /[^\u0000-\u00ff]/.test(value)) {
+            throw new TransportError('bad-options', 'WsTransport headers must carry bounded token names and latin1 string values without control bytes');
+        }
+        total += name.length + value.length;
+        if (total > MAX_WS_HEADERS_TOTAL_LENGTH) {
+            throw new TransportError('bad-options', 'WsTransport headers exceed the total header length cap');
+        }
+        snapshot[name] = value;
+    }
+    return snapshot;
+};
 const positiveMsOr = (value, fallback) => {
     // Clamped to the 32-bit timer range (HB-542): an unclamped
     // connectTimeoutMs above MAX_TIMER_MS overflows Node's setTimeout to
@@ -33,9 +106,11 @@ const positiveMsOr = (value, fallback) => {
 };
 /** Every error leaving this transport is a TransportError; raw socket errors never cross the boundary. */
 const wrapSocketError = (error, code, context) => {
+    // HB-1004 addendum 111: a socket error whose message getter
+    // throws used to escape raw from inside the error path itself.
     return error instanceof TransportError
         ? error
-        : new TransportError(code, `${context}: ${error.message}`);
+        : new TransportError(code, `${context}: ${safeErrorMessage(error)}`);
 };
 /**
  * One recipient's own copy of a transport error (HB-1004 add. 53):
@@ -47,7 +122,17 @@ const wrapSocketError = (error, code, context) => {
 const copyTransportError = (error) => {
     if (error instanceof TransportError) {
         const suffix = error.code.startsWith('transport/') ? error.code.slice('transport/'.length) : error.code;
-        const copy = new TransportError(suffix, error.message, error.context ? { ...error.context } : undefined);
+        // HB-1004 addendum 111: the message/context reads are
+        // guarded like wrapSocketError's — a throwing getter on a
+        // foreign TransportError lookalike must not escape raw.
+        let context;
+        try {
+            context = error.context ? { ...error.context } : undefined;
+        }
+        catch {
+            context = undefined;
+        }
+        const copy = new TransportError(suffix, safeErrorMessage(error), context);
         const cause = error.cause;
         if (cause !== undefined) {
             ;
@@ -58,8 +143,8 @@ const copyTransportError = (error) => {
         }
         return copy;
     }
-    const copy = new Error(error.message);
-    copy.name = error.name;
+    const copy = new Error(safeErrorMessage(error));
+    copy.name = safeStringify(error.name);
     if (error.stack !== undefined) {
         copy.stack = error.stack;
     }
@@ -68,13 +153,13 @@ const copyTransportError = (error) => {
 /** Invoke one handler, isolating sync throws and async rejections alike (HB-676 add. 25). */
 const invokeHandler = (handler, value) => {
     try {
-        const result = handler(value);
-        if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-            const then = result.then;
-            if (typeof then === 'function') {
-                void Promise.resolve(result).catch(() => { });
-            }
-        }
+        // HB-676 addendum 85: settle through settleThenable, not
+        // Promise.resolve assimilation — assimilation calls the
+        // handler result's then() and discards whatever it
+        // returns, so a foreign thenable handing back a rejected
+        // promise orphaned that rejection even though the
+        // handler itself succeeded.
+        settleThenable(handler(value));
     }
     catch {
         // A handler failure must not crash the socket loop or starve
@@ -100,7 +185,8 @@ export class WsTransport {
     lastActivityAt = 0;
     options;
     constructor(options) {
-        if (!options || typeof options !== 'object') {
+        // HB-975 addendum 29: an array is not an options record.
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
             // A null/undefined options object from a JS host is a
             // configuration failure, not a TypeError (HB-772).
             throw new TransportError('bad-options', 'WsTransport requires an options object with a url');
@@ -113,18 +199,115 @@ export class WsTransport {
         // the mutated backoff while ReconnectTimer (which snapshots,
         // transport.ts) kept the original schedule, so the diagnostic
         // delay disagreed with the timer. Both now read this snapshot.
-        const url = options.url;
-        const headersOption = options.headers;
-        const connectTimeoutMs = options.connectTimeoutMs;
-        const keepAliveMs = options.keepAliveMs;
-        const partialFrameTimeoutMs = options.partialFrameTimeoutMs;
-        const reconnectOption = options.reconnect;
-        const headers = headersOption && typeof headersOption === 'object' ? { ...headersOption } : headersOption;
+        // HB-1004 addendum 127: the snapshot reads are guarded — a
+        // throwing options getter escaped raw from the constructor.
+        let url;
+        try {
+            url = options.url;
+        }
+        catch {
+            throw new TransportError('bad-options', 'WsTransport options could not be read');
+        }
+        // HB-1018 addendum 59: the url and header values are
+        // validated here, at construction — a lone surrogate (or
+        // a blank/non-string url) used to snapshot verbatim and
+        // fail only inside the socket library at connect time,
+        // as an opaque raw throw instead of a structured
+        // bad-options refusal.
+        if (typeof url !== 'string' || url.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(url) || hasLoneSurrogate(url)) {
+            throw new TransportError('bad-options', 'WsTransport requires a non-empty url string');
+        }
+        // HB-982 addendum 71: the scheme is part of the
+        // construction contract — an http: url used to
+        // snapshot cleanly and fail at connect as a
+        // transient connect-failed, so the reconnect policy
+        // retried a configuration that can never connect.
+        // Only ws:/wss: can ever open here.
+        // HB-982 addendum 86: a url too broken to parse is
+        // the same permanent configuration failure — it used
+        // to keep the HB-572 connect path, so construction
+        // passed, the socket constructor threw at connect as
+        // a transient connect-failed, and the reconnect
+        // policy retried a url that can never parse without
+        // bound. The HB-572 path stands for socket
+        // constructor failures at connect; an unparseable
+        // url is refused here instead.
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(url);
+        }
+        catch {
+            throw new TransportError('bad-options', 'WsTransport requires a parseable ws: or wss: url');
+        }
+        if (parsedUrl.protocol !== 'ws:' && parsedUrl.protocol !== 'wss:') {
+            throw new TransportError('bad-options', 'WsTransport requires a ws: or wss: url');
+        }
+        let headersOption;
+        try {
+            headersOption = options.headers;
+        }
+        catch {
+            throw new TransportError('bad-options', 'WsTransport options could not be read');
+        }
+        // HB-982 addendum 48: the bounded snapshot runs FIRST —
+        // Object.entries used to materialise every header before
+        // any cap was checked. The surrogate check then runs over
+        // the bounded snapshot only.
+        let headers;
+        if (headersOption !== undefined) {
+            try {
+                headers = snapshotWsHeaders(headersOption);
+            }
+            catch (err) {
+                if (err instanceof TransportError) {
+                    throw err;
+                }
+                throw new TransportError('bad-options', 'WsTransport headers could not be read');
+            }
+            for (const [name, value] of Object.entries(headers)) {
+                if (hasLoneSurrogate(name) || hasLoneSurrogate(value)) {
+                    throw new TransportError('bad-options', 'WsTransport header names and values must be well-formed strings without control characters');
+                }
+            }
+        }
+        let connectTimeoutMs;
+        let keepAliveMs;
+        let partialFrameTimeoutMs;
+        let reconnectOption;
+        try {
+            connectTimeoutMs = options.connectTimeoutMs;
+            keepAliveMs = options.keepAliveMs;
+            partialFrameTimeoutMs = options.partialFrameTimeoutMs;
+            reconnectOption = options.reconnect;
+        }
+        catch {
+            throw new TransportError('bad-options', 'WsTransport options could not be read');
+        }
+        // HB-729 addendum 7: a truthy non-object reconnect (the
+        // string 'false' from an env/JSON config) used to arm the
+        // reconnect timer through the bare truthiness check
+        // below. Only an options object, false, or absence is a
+        // reconnect setting.
+        if (reconnectOption !== undefined &&
+            reconnectOption !== false &&
+            (typeof reconnectOption !== 'object' || reconnectOption === null || Array.isArray(reconnectOption))) {
+            throw new TransportError('bad-options', 'WsTransport reconnect must be a backoff options object or false');
+        }
         let reconnect;
         if (reconnectOption && typeof reconnectOption === 'object') {
-            const baseMs = reconnectOption.baseMs;
-            const factor = reconnectOption.factor;
-            const maxMs = reconnectOption.maxMs;
+            // HB-1004 addendum 127: same guarded read for the
+            // nested backoff fields.
+            let baseMs;
+            let factor;
+            let maxMs;
+            try {
+                baseMs = reconnectOption.baseMs;
+                factor = reconnectOption.factor;
+                maxMs = reconnectOption.maxMs;
+            }
+            catch {
+                throw new TransportError('bad-options', 'WsTransport reconnect options could not be read');
+            }
             reconnect = {
                 ...(baseMs !== undefined ? { baseMs } : {}),
                 ...(factor !== undefined ? { factor } : {}),
@@ -181,7 +364,7 @@ export class WsTransport {
                 // The constructor throws raw errors (e.g. SyntaxError for a
                 // malformed URL); the caller only ever sees TransportError.
                 this._state = 'closed';
-                const error = wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`);
+                const error = wrapSocketError(err, 'connect-failed', `connection to ${safeStringify(this.options.url)} failed`);
                 this.emitError(error);
                 reject(copyTransportError(error));
                 // No socket exists, so no 'close' event will ever fire for
@@ -269,10 +452,10 @@ export class WsTransport {
             });
             socket.on('error', (err) => {
                 if (!settled) {
-                    fail(wrapSocketError(err, 'connect-failed', `connection to ${this.options.url} failed`));
+                    fail(wrapSocketError(err, 'connect-failed', `connection to ${safeStringify(this.options.url)} failed`));
                 }
                 else if (this.socket === socket) {
-                    this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.options.url}`));
+                    this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${safeStringify(this.options.url)}`));
                 }
             });
             socket.on('close', (code, reason) => {
@@ -320,12 +503,12 @@ export class WsTransport {
         try {
             this.socket.send(data, (err) => {
                 if (err) {
-                    this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`));
+                    this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`));
                 }
             });
         }
         catch (err) {
-            throw wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`);
+            throw wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`);
         }
     }
     sendTracked(data) {
@@ -340,7 +523,7 @@ export class WsTransport {
             try {
                 socket.send(data, (err) => {
                     if (err) {
-                        const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`);
+                        const error = wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`);
                         this.emitError(error);
                         reject(copyTransportError(error));
                         return;
@@ -349,7 +532,7 @@ export class WsTransport {
                 });
             }
             catch (err) {
-                const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.options.url} failed`);
+                const error = wrapSocketError(err, 'send-failed', `send on connection to ${safeStringify(this.options.url)} failed`);
                 this.emitError(error);
                 reject(copyTransportError(error));
             }
@@ -518,22 +701,32 @@ export class WsTransport {
      * `false` (the frame completed or was dropped) disarms it.
      */
     notePartialFramePending(pending) {
-        if (!pending) {
+        // HB-729 addendum 7: only the boolean true arms the stall
+        // timer — a truthy non-boolean ('false' from an untyped
+        // host) armed it exactly like a real partial frame.
+        if (pending !== true) {
             this.clearPartialFrameTimer();
             return;
         }
-        if (this.disposed || this.partialFrameTimer !== undefined) {
+        // HB-527 addendum 3: the stall timer is bound to the
+        // socket generation that reported the partial frame. A
+        // report with no live socket (idle, or stale after a
+        // close) arms nothing, and the callback terminates only
+        // the captured socket — a timer armed for generation N
+        // used to kill the healthy generation N+1 connection.
+        const socket = this.socket;
+        if (this.disposed || this.partialFrameTimer !== undefined || !socket) {
             return;
         }
         const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000);
         this.partialFrameTimer = setTimeout(() => {
             this.partialFrameTimer = undefined;
-            if (this.disposed || !this.socket) {
+            if (this.disposed || this.socket !== socket) {
                 return;
             }
-            this.emitError(new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.options.url}`));
+            this.emitError(new TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${safeStringify(this.options.url)}`));
             try {
-                this.socket.terminate();
+                socket.terminate();
             }
             catch {
                 // already gone; the close path handles the fallout
@@ -569,7 +762,16 @@ export class WsTransport {
             // reconnect policy, instead of pinging a corpse forever
             // (HB-527). A live peer answers every ping with a pong, so
             // its activity timestamp never ages past one interval.
-            if (Date.now() - this.lastActivityAt > 3 * interval) {
+            // HB-1023: the window floors at one second — the pong
+            // handler and this timer share the event loop, so a
+            // synchronous block (key minting proofs, a loaded host)
+            // ages the activity timestamp by the block's own length
+            // and a 150 ms window at the 50 ms cadence floor
+            // terminated healthy connections whose pong was merely
+            // queued behind local work. One second still separates
+            // a dead peer from ordinary jitter at any cadence; at
+            // the production cadence the 3x window dominates.
+            if (Date.now() - this.lastActivityAt > Math.max(3 * interval, 1000)) {
                 try {
                     socket.terminate();
                 }

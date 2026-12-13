@@ -14,6 +14,7 @@
 // test/fix305-messages.test.mjs.
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
@@ -192,7 +193,7 @@ const sha = new Uint8Array(32).fill(0x11)
 const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
 const media = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	mimetype: 'image/jpeg',
 	fileSha256: sha,
 	fileEncSha256: enc,
@@ -315,7 +316,7 @@ const vp8lWebP = (width, height) => {
 }
 
 const uploadDescriptor = {
-	url: 'https://cdn.example.test/m/abc',
+	url: 'https://mmg.whatsapp.net/m/abc',
 	fileSha256: sha,
 	fileEncSha256: enc,
 	mediaKey: mkey,
@@ -323,15 +324,77 @@ const uploadDescriptor = {
 	mediaKeyTimestamp: 1700000000
 }
 
+// A structurally valid Ogg/Opus stream (BOS OpusHead page,
+// OpusTags page, two audio pages, EOS last) — the sound-sticker
+// builder refuses anything less (batch 3.0.20 G43a).
+const oggCrcTable = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let r = (i << 24) >>> 0
+		for (let j = 0; j < 8; j++) {
+			r = r & 0x80000000 ? ((r << 1) ^ 0x04c11db7) >>> 0 : (r << 1) >>> 0
+		}
+		table[i] = r >>> 0
+	}
+	return table
+})()
+
+const oggPage = (headerType, granule, seq, packet) => {
+	const page = new Uint8Array(27 + 1 + packet.length)
+	page.set([0x4f, 0x67, 0x67, 0x53], 0)
+	page[5] = headerType
+	const view = new DataView(page.buffer)
+	view.setBigUint64(6, BigInt(granule), true)
+	view.setUint32(14, 42, true)
+	view.setUint32(18, seq, true)
+	page[26] = 1
+	page[27] = packet.length
+	page.set(packet, 28)
+	let crc = 0
+	for (let i = 0; i < page.length; i++) {
+		crc = (((crc << 8) >>> 0) ^ oggCrcTable[((crc >>> 24) & 0xff) ^ page[i]]) >>> 0
+	}
+	view.setUint32(22, crc, true)
+	return page
+}
+
+const opusStream = () => {
+	const head = new Uint8Array(19)
+	head.set([...'OpusHead'].map((c) => c.charCodeAt(0)), 0)
+	head[8] = 1
+	head[9] = 1
+	head[10] = 0x38
+	head[11] = 0x01
+	new DataView(head.buffer).setUint32(12, 48000, true)
+	const tags = new Uint8Array(16)
+	tags.set([...'OpusTags'].map((c) => c.charCodeAt(0)), 0)
+	// 150 audio packets of 960 samples (20 ms at 48 kHz) with
+	// continuous granules: the stream really carries the
+	// 3 seconds the test declares.
+	const pages = [oggPage(0x02, 0, 0, head), oggPage(0x00, 0, 1, tags)]
+	for (let i = 0; i < 150; i++) {
+		pages.push(oggPage(i === 149 ? 0x04 : 0x00, 312 + 960 * (i + 1), 2 + i, new Uint8Array([8, i & 0xff, 2, 3])))
+	}
+	const out = new Uint8Array(pages.reduce((n, p) => n + p.length, 0))
+	let at = 0
+	for (const p of pages) {
+		out.set(p, at)
+		at += p.length
+	}
+	return out
+}
+
 test('D-1768-A: a sound sticker sends end-to-end to a channel (real MessagesService + real sendSoundSticker)', async () => {
 	const { signal, port, service } = makeService()
 	const uploads = []
 	const upload = async (bytes, mediaType, options) => {
 		uploads.push({ bytes, mediaType, options })
-		return uploadDescriptor
+		// The descriptor's fileSha256 must hash the uploaded
+		// bytes (batch 3.0.20 G50 descriptor verification).
+		return { ...uploadDescriptor, fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()) }
 	}
 	const sender = { send: (jid, content) => service.send(jid, content, { messageId: 'CH-SOUND' }) }
-	const built = await sendSoundSticker(sender, CHANNEL, vp8lWebP(32, 32), new TextEncoder().encode('fake opus bytes'), upload, {
+	const built = await sendSoundSticker(sender, CHANNEL, vp8lWebP(32, 32), opusStream(), upload, {
 		seconds: 3,
 		ptt: true
 	})

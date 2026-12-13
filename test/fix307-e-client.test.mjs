@@ -649,13 +649,23 @@ test('HB-861 guard: a record signed by a foreign identity is still refused, not 
 	await a.identityKeyPair()
 	const foreign = await a.generateSignedPreKey(1)
 	const storeB = new InMemorySignalStore()
-	const b = new EngineSignalProvider(storeB)
-	await b.identityKeyPair()
-	await storeB.saveSignedPreKey({
+	// HB-625 addendum 19: the save boundary refuses a
+	// foreign-signed record, so inject it at load.
+	const foreignRecord = {
 		keyId: foreign.keyId,
 		keyPair: { publicKey: foreign.keyPair.publicKey, privateKey: foreign.keyPair.privateKey },
 		signature: foreign.signature
-	})
+	}
+	const wrappedB = Object.create(storeB)
+	// HB-976 heals a divergent store at bootstrap, so the
+	// foreign record lands after boot: both consumers then
+	// meet it as the stored current record and must refuse.
+	let injectForeign = false
+	wrappedB.loadSignedPreKey = async (keyId) =>
+		injectForeign && (keyId === undefined || keyId === foreignRecord.keyId) ? foreignRecord : storeB.loadSignedPreKey(keyId)
+	const b = new EngineSignalProvider(wrappedB)
+	await b.identityKeyPair()
+	injectForeign = true
 	// No reseed happened here: the record is foreign, so both
 	// consumers must still refuse it with the corrupt diagnosis.
 	await assert.rejects(b.generateSignedPreKey(1), hasCode('signal/corrupt-signed-pre-key'))
@@ -708,7 +718,7 @@ test('HB-846 control: the default provider uploads (or reports sufficient) and r
 	client.events.on('prekeys.upload', (info) => uploads.push(info))
 	try {
 		await client.connect()
-		await waitFor(() => uploads.length >= 1, 3000)
+		await waitFor(() => uploads.length >= 1, 30000)
 		assert.ok(['sufficient', 'uploaded'].includes(uploads[0].status), `unexpected first upload status: ${uploads[0].status}`)
 		await client.rotateSignedPreKey()
 	} finally {

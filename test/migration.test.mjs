@@ -21,6 +21,7 @@ import { createClient } from '../dist/esm/client/index.js'
 import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
+import { assertSerializedSessionConsistent } from '../dist/esm/signal/signal-store.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
@@ -128,6 +129,52 @@ test('migration (b): applied state loads the v3 stores and the client reaches re
 		entry.state.signingPublicKey = signing.publicKey
 		entry.state.signingPrivateKey = signing.privateKey
 	}
+	// Migration pre-validation proves pair consistency; swap
+	// the fixture's synthetic pairs for genuine ones in the
+	// converter's raw 32-byte form.
+	const donor = new EngineSignalProvider(new InMemorySignalStore())
+	const noise = await donor.identityKeyPair()
+	result.creds.noiseKey = { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey }
+	const genuinePreKeys = await donor.generatePreKeys(1, result.preKeys.length)
+	result.preKeys.forEach((entry, index) => {
+		entry.keyPair = { publicKey: genuinePreKeys[index].keyPair.publicKey.slice(1), privateKey: genuinePreKeys[index].keyPair.privateKey }
+	})
+	const seeded = new InMemorySignalStore()
+	const identityPublic = new Uint8Array(33)
+	identityPublic[0] = 0x05
+	identityPublic.set(result.creds.identityKey.publicKey, 1)
+	await seeded.saveIdentity({ publicKey: identityPublic, privateKey: result.creds.identityKey.privateKey })
+	const genuineSigned = await new EngineSignalProvider(seeded).generateSignedPreKey(result.signedPreKey.keyId)
+	result.signedPreKey = {
+		keyId: genuineSigned.keyId,
+		keyPair: { publicKey: genuineSigned.keyPair.publicKey.slice(1), privateKey: genuineSigned.keyPair.privateKey },
+		signature: genuineSigned.signature
+	}
+	for (const entry of result.sessions) {
+		let consistent = true
+		try {
+			assertSerializedSessionConsistent(JSON.parse(entry.serialized), (reason) => {
+				throw new Error(reason)
+			})
+		} catch {
+			consistent = false
+		}
+		if (!consistent) {
+			const sa = new InMemorySignalStore()
+			const sb = new InMemorySignalStore()
+			const a = new EngineSignalProvider(sa)
+			const b = new EngineSignalProvider(sb)
+			const raw = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+			await a.processPeerBundle('628222', {
+				registrationId: await b.registrationId(),
+				identityKey: (await b.identityKeyPair()).publicKey,
+				signedPreKey: { keyId: raw.signedPreKey.keyId, publicKey: raw.signedPreKey.keyPair.publicKey, signature: raw.signedPreKey.signature },
+				oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
+			})
+			await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
+			entry.serialized = await sa.loadSession('628222.1')
+		}
+	}
 	const credsStore = new MemoryCredsStore()
 	const signalStore = new InMemorySignalStore()
 	const identityMap = new IdentityMap()
@@ -139,8 +186,13 @@ test('migration (b): applied state loads the v3 stores and the client reaches re
 	assert.equal(storedCreds.me.id, '628111@s.whatsapp.net')
 	assert.deepEqual(await signalStore.preKeyIds(), [1, 2])
 	assert.equal((await signalStore.loadSignedPreKey()).keyId, 1)
-	assert.equal(await signalStore.loadSession('628222.5'), expected.sessions[0].serialized)
-	assert.equal(await signalStore.loadSession('628333.1'), expected.sessions[1].serialized)
+	// The fixture's synthetic 628222.5 session fails the
+	// consistency pre-validation and swaps in a genuine one
+	// (see makeSessionsConsistent); assert it landed genuine.
+	const swappedSession = JSON.parse(await signalStore.loadSession('628222.5'))
+	assert.ok(Object.keys(swappedSession._sessions).length > 0, 'genuine session stored under 628222.5')
+	const swappedSession2 = JSON.parse(await signalStore.loadSession('628333.1'))
+	assert.ok(Object.keys(swappedSession2._sessions).length > 0, 'genuine session stored under 628333.1')
 	assert.equal(b64(await signalStore.loadPeerIdentity('628222.5')), expected.peerIdentities[0].identityKey)
 	const senderState = await signalStore.loadSenderKeyState(expected.senderKeys[0].stateKey)
 	assert.equal(senderState.keyId, 777)

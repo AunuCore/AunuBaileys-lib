@@ -27,6 +27,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AntiTeleGuard = exports.CallsService = exports.buildCallLinkNode = exports.parseCallLink = exports.buildCallLinkUrl = exports.CALL_LINK_VIDEO_PREFIX = exports.CALL_LINK_AUDIO_PREFIX = exports.buildCallAckNode = exports.parseCallEvents = exports.callStatusFromNode = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const bounded_map_js_1 = require("../store/bounded-map.js");
 const iq_js_1 = require("./iq.js");
 /**
@@ -136,20 +137,23 @@ const buildCallAckNode = (node) => {
     const stanza = node;
     const from = (0, iq_js_1.attrOf)(stanza, 'from');
     const id = (0, iq_js_1.attrOf)(stanza, 'id');
-    if (!from || !id) {
+    // HB-1018 addendum 30: a whitespace/C0/DEL-bearing identifier
+    // names no stanza — the length-only guard acked id ' ' to ' '
+    // and echoed control-bearing fields verbatim.
+    if (!(0, iq_js_1.isCleanIdentifier)(from) || !(0, iq_js_1.isCleanIdentifier)(id)) {
         return undefined;
     }
     const attrs = { class: 'call', id, to: from };
     const type = (0, iq_js_1.attrOf)(stanza, 'type');
-    if (type) {
+    if ((0, iq_js_1.isCleanIdentifier)(type)) {
         attrs['type'] = type;
     }
     const participant = (0, iq_js_1.attrOf)(stanza, 'participant');
-    if (participant) {
+    if ((0, iq_js_1.isCleanIdentifier)(participant)) {
         attrs['participant'] = participant;
     }
     const recipient = (0, iq_js_1.attrOf)(stanza, 'recipient');
-    if (recipient) {
+    if ((0, iq_js_1.isCleanIdentifier)(recipient)) {
         attrs['recipient'] = recipient;
     }
     return { tag: 'ack', attrs };
@@ -318,7 +322,7 @@ class CallsService {
         };
     }
     async rejectCall(fromJid, callId) {
-        const result = await this.port.query(this.buildRejectNode(fromJid, callId));
+        const result = await (0, thenable_js_1.adoptThenable)(this.port.query(this.buildRejectNode(fromJid, callId)));
         // The outgoing reject is a <call> stanza, but its response is
         // held to the same shape standard as the sibling services: a
         // missing response or a non-iq node is a structured failure,
@@ -343,7 +347,7 @@ class CallsService {
             throw new errors_js_1.KernelError('service/invalid-request', 'createCallLink options must be an object when supplied', {});
         }
         const node = (0, exports.buildCallLinkNode)(kind, options.eventStartTime);
-        const result = await this.port.query(node, options.timeoutMs);
+        const result = await (0, thenable_js_1.adoptThenable)(this.port.query(node, options.timeoutMs));
         if (!result || typeof result !== 'object') {
             throw new errors_js_1.KernelError('service/invalid-response', 'call link creation received no usable response', {});
         }

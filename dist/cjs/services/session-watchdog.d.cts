@@ -30,8 +30,7 @@ export declare class SessionWatchdogService implements DomainService {
     private readonly isConnected;
     private readonly isHealthy;
     private readonly nowFn;
-    private lastInboundAt;
-    private firedForEpisode;
+    private readonly shared;
     private timer;
     constructor(options: SessionWatchdogOptions);
     start(): void;

@@ -16,6 +16,7 @@ export {
 	MemoryCredsStore,
 	normalizeCredentials,
 	normalizeKeyMaterial,
+	sameCredentialsSnapshot,
 	snapshotCredentials,
 	type Credentials,
 	type CredsStore,

@@ -32,10 +32,30 @@ import {
 
 const bytes = (fill, length = 32) => Buffer.alloc(length, fill)
 
+// HB-625 addendum 19 / HB-795 addendum 30: save boundaries
+// prove pair consistency and identity != noise.
+const donor = new EngineSignalProvider(new InMemorySignalStore())
+const genuineIdentity = await donor.identityKeyPair()
+const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuinePreKey = (await donor.generatePreKeys(3, 1))[0]
+const genuineSigned = await donor.generateSignedPreKey(7)
+const sessionSa = new InMemorySignalStore()
+const sessionSb = new InMemorySignalStore()
+const sessionA = new EngineSignalProvider(sessionSa)
+const sessionB = new EngineSignalProvider(sessionSb)
+const rawBundle = await sessionB.ownPreKeyBundle({ oneTimeCount: 1 })
+await sessionA.processPeerBundle('628222', {
+		registrationId: await sessionB.registrationId(),
+		identityKey: (await sessionB.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: rawBundle.signedPreKey.keyId, publicKey: rawBundle.signedPreKey.keyPair.publicKey, signature: rawBundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
+	})
+await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
+const SESSION_TEXT = await sessionSa.loadSession('628222.1')
 const sampleCreds = () =>
 	normalizeCredentials({
-		identityKey: { public: bytes(0x11), private: bytes(0x12) },
-		noiseKey: { public: bytes(0x13), private: bytes(0x14) },
+		identityKey: { public: Buffer.from(genuineIdentity.publicKey.slice(1)), private: Buffer.from(genuineIdentity.privateKey) },
+		noiseKey: { public: Buffer.from(genuineNoise.publicKey.slice(1)), private: Buffer.from(genuineNoise.privateKey) },
 		registrationId: 1234,
 		me: { id: '628111@s.whatsapp.net', name: 'Uji' },
 		advSecretKey: bytes(0x15),
@@ -50,25 +70,25 @@ const exerciseRoundtrip = async (auth, label) => {
 	await auth.credsStore.savePairingWindow({ attempts: 2, windowStartedAt: 1700000000000 })
 	assert.deepEqual(await auth.credsStore.loadPairingWindow(), { attempts: 2, windowStartedAt: 1700000000000 }, `${label}: pairing window roundtrip`)
 
-	const identity = { publicKey: bytes(0x05, 33), privateKey: bytes(0x22) }
+	const identity = { publicKey: Buffer.from(genuineIdentity.publicKey), privateKey: Buffer.from(genuineIdentity.privateKey) }
 	await auth.signalStore.saveIdentity(identity)
 	assert.deepEqual(await auth.signalStore.loadIdentity(), identity, `${label}: identity roundtrip`)
 
 	await auth.signalStore.saveRegistrationId(4321)
 	assert.equal(await auth.signalStore.loadRegistrationId(), 4321, `${label}: registration id roundtrip`)
 
-	const preKey = { keyId: 3, keyPair: { publicKey: bytes(0x05, 33), privateKey: bytes(0x24) } }
+	const preKey = { keyId: 3, keyPair: { publicKey: Buffer.from(genuinePreKey.keyPair.publicKey), privateKey: Buffer.from(genuinePreKey.keyPair.privateKey) } }
 	await auth.signalStore.savePreKey(preKey)
 	assert.deepEqual(await auth.signalStore.loadPreKey(3), preKey, `${label}: pre-key roundtrip`)
 	assert.deepEqual(await auth.signalStore.preKeyIds(), [3], `${label}: pre-key ids`)
 
-	const signed = { keyId: 7, keyPair: { publicKey: bytes(0x05, 33), privateKey: bytes(0x26) }, signature: bytes(0x27, 64) }
+	const signed = { keyId: 7, keyPair: { publicKey: Buffer.from(genuineSigned.keyPair.publicKey), privateKey: Buffer.from(genuineSigned.keyPair.privateKey) }, signature: Buffer.from(genuineSigned.signature) }
 	await auth.signalStore.saveSignedPreKey(signed)
 	assert.deepEqual(await auth.signalStore.loadSignedPreKey(7), signed, `${label}: signed pre-key roundtrip`)
 	assert.deepEqual(await auth.signalStore.loadSignedPreKey(), signed, `${label}: newest signed pre-key`)
 
-	await auth.signalStore.saveSession('628222.0', 'serialized-session-uji')
-	assert.equal(await auth.signalStore.loadSession('628222.0'), 'serialized-session-uji', `${label}: session roundtrip`)
+	await auth.signalStore.saveSession('628222.0', SESSION_TEXT)
+	assert.equal(await auth.signalStore.loadSession('628222.0'), SESSION_TEXT, `${label}: session roundtrip`)
 
 	await auth.signalStore.savePeerIdentity('628222', bytes(0x05, 33))
 	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), bytes(0x05, 33), `${label}: peer identity roundtrip`)
@@ -115,9 +135,9 @@ const exerciseRoundtrip = async (auth, label) => {
 
 const exerciseIsolation = async (authA, authB, label) => {
 	await authA.credsStore.save(sampleCreds())
-	await authA.signalStore.saveSession('peer.0', 'hanya-namespace-a')
+	await authA.signalStore.saveSession('628333.0', SESSION_TEXT)
 	assert.equal(await authB.credsStore.load(), undefined, `${label}: creds isolated by namespace`)
-	assert.equal(await authB.signalStore.loadSession('peer.0'), undefined, `${label}: keys isolated by namespace`)
+	assert.equal(await authB.signalStore.loadSession('628333.0'), undefined, `${label}: keys isolated by namespace`)
 	await authA.clearAll()
 	assert.equal(await authA.credsStore.load(), undefined, `${label}: clearAll empties own namespace`)
 }
@@ -148,6 +168,13 @@ class FakeSqlClient {
 
 	async query(sql, params) {
 		this.sqlLog.push(sql)
+		if (sql.includes('LIKE')) {
+			// HB-982 addendum 91: the list query filters by an
+			// escaped LIKE prefix pattern.
+			const prefix = params[0].replace(/%$/, '').replace(/\\(.)/g, '$1')
+			return [...this.rows.entries()].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => ({ k, v }))
+		}
+
 		if (sql.includes('WHERE')) {
 			const value = this.rows.get(params[0])
 			return value === undefined ? [] : [{ k: params[0], v: value }]
@@ -256,12 +283,12 @@ test('D-1481-A: single-file backend round-trips and re-reads from disk in a fres
 
 	const second = useSingleFileAuthState(file)
 	await second.credsStore.save(sampleCreds())
-	await second.signalStore.saveSession('peer.9', 'dari-disk')
+	await second.signalStore.saveSession('628444.9', SESSION_TEXT)
 	second.dispose()
 
 	const third = useSingleFileAuthState(file)
 	assert.deepEqual(await third.credsStore.load(), sampleCreds())
-	assert.equal(await third.signalStore.loadSession('peer.9'), 'dari-disk')
+	assert.equal(await third.signalStore.loadSession('628444.9'), SESSION_TEXT)
 	third.dispose()
 })
 

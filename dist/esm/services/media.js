@@ -12,8 +12,9 @@
 // is testable offline; the media connection (hosts + auth + ttl) comes
 // from the 'w:m' iq and is cached only until its ttl lapses.
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
-import { KernelError } from '../kernel/errors.js';
-import { IqClient, SERVER_JID, attrOf, childOf, childrenNamed, sanitizeInt } from './iq.js';
+import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { adoptThenable, settleThenable } from '../kernel/thenable.js';
+import { IqClient, SERVER_JID, attrOf, iterateChildren, sanitizeInt } from './iq.js';
 /** HKDF info fragments per media type (wire facts). */
 const HKDF_INFO = {
     image: 'Image',
@@ -87,6 +88,8 @@ const PLACEHOLDER_MEDIA_HOST = 'a.whatsapp.net';
 const MAC_LENGTH = 10;
 /** Default download cap: generous for legitimate media, but a fixed bound against hostile blobs. */
 const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+/** HB-975 addendum 20: ceiling for a host-configured download cap — past it the cap no longer bounds memory. */
+const MAX_DOWNLOAD_BYTES_CAP = 1024 * 1024 * 1024;
 /**
  * Hosts a media download may be fetched from. Media is served from
  * the operator's own hosts only; anything else is either rejected
@@ -97,6 +100,12 @@ const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
  */
 const ALLOWED_MEDIA_HOST_SUFFIXES = ['.whatsapp.net', '.fbcdn.net'];
 export const isAllowedMediaHost = (hostname) => {
+    // HB-1004 addendum 130: a non-string hostname from a JS host
+    // is simply not allowed — it used to throw a raw TypeError
+    // out of this predicate.
+    if (typeof hostname !== 'string') {
+        return false;
+    }
     const host = hostname.toLowerCase();
     return (host === 'whatsapp.net' ||
         host === 'fbcdn.net' ||
@@ -113,11 +122,43 @@ export const isAllowedMediaHost = (hostname) => {
  */
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
 // /\s/ guard alone let them ride verbatim into fetches and protos.
-const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
-export const isValidMediaDirectPath = (value) => 
-// HB-1021: a whitespace-only remainder ('/   ') is not a locator —
-// it fetched verbatim and embedded into outgoing protos.
-typeof value === 'string' && value.startsWith('/') && !CONTROL_OR_SPACE.test(value) && !value.split('/').includes('..');
+const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/** HB-982 addendum 42: longest media locator (directPath/url) accepted — a 1.000.000-char locator passed the shape guards and rode into fetches and protos whole. Exported so the descriptor guards and the encoder's caller-allowed branch bind to the same cap instead of a copy that can drift. */
+export const MAX_MEDIA_LOCATOR_LENGTH = 8192;
+export const isValidMediaDirectPath = (value) => {
+    // HB-1021: a whitespace-only remainder ('/   ') is not a locator —
+    // it fetched verbatim and embedded into outgoing protos.
+    // HB-1021 addendum 1: the literal-segment check was
+    // bypassed by every URL-normalisation equivalent —
+    // '/v/%2e%2e/secret' and '/v\..\secret' fetch as
+    // '/secret', '/v/./abc' collapses, and '?oh=evil#x'
+    // smuggles a query onto the allowlisted host. The path
+    // must survive URL normalisation unchanged, carry no
+    // backslash/query/fragment or encoded separator/dot,
+    // and name at least one real segment past the root.
+    if (typeof value !== 'string' ||
+        value.length < 2 ||
+        value.length > MAX_MEDIA_LOCATOR_LENGTH ||
+        !value.startsWith('/') ||
+        CONTROL_OR_SPACE.test(value) ||
+        value.includes('\\') ||
+        value.includes('?') ||
+        value.includes('#') ||
+        /%(?:2e|2f|5c)/i.test(value) ||
+        /%(?![0-9a-fA-F]{2})/.test(value)) {
+        return false;
+    }
+    const segments = value.split('/').slice(1);
+    if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')) {
+        return false;
+    }
+    try {
+        return new URL(`https://media.invalid${value}`).pathname === value;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * Whether a download url is shaped the way the downloader accepts
  * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
@@ -129,12 +170,21 @@ export const isValidMediaDownloadUrl = (value) => {
     // HB-1018 addendum 15: whitespace anywhere is refused —
     // new URL silently trims padding, so a padded locator used
     // to pass here and ride verbatim into protos.
-    if (typeof value !== 'string' || value.length === 0 || CONTROL_OR_SPACE.test(value)) {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(value)) {
         return false;
     }
     try {
         const parsed = new URL(value);
-        return parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname);
+        // HB-878 addendum 12: a non-default port or embedded
+        // userinfo is outside the allowlist even on an
+        // allowlisted host (the URL parser normalises the
+        // default https port away, so any surviving port is
+        // non-default).
+        return (parsed.protocol === 'https:' &&
+            parsed.port.length === 0 &&
+            parsed.username.length === 0 &&
+            parsed.password.length === 0 &&
+            isAllowedMediaHost(parsed.hostname));
     }
     catch {
         return false;
@@ -153,7 +203,10 @@ export const isValidMediaDownloadUrl = (value) => {
  * allowlist, never the raw input.
  */
 const parseMediaHost = (raw) => {
-    if (typeof raw !== 'string' || raw.length === 0 || CONTROL_OR_SPACE.test(raw)) {
+    // HB-982 addendum 42: a hostname longer than the DNS maximum
+    // (253 chars) is not a hostname — a 100.013-char "hostname"
+    // was accepted and interpolated into fetch URLs whole.
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253 || CONTROL_OR_SPACE.test(raw)) {
         throw new KernelError('service/invalid-request', 'downloadMedia requires a media host that is a plain hostname', {});
     }
     let parsed;
@@ -201,7 +254,17 @@ const plainHostnameOrUndefined = (raw) => {
 // the gate below, encrypting under an empty key. The prototype
 // getter reports the real length without copying first.
 const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
-const trueByteLength = (value) => typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+const trueByteLength = (value) => {
+    // HB-1004 addendum 144: the intrinsic getter throws on a
+    // Proxy-wrapped view; report -1 so every exact-length gate
+    // refuses it structurally instead of escaping raw.
+    try {
+        return typedArrayLengthGetter === undefined ? value.length : typedArrayLengthGetter.call(value);
+    }
+    catch {
+        return -1;
+    }
+};
 const resolveUploadMediaKey = (provided) => {
     if (provided === undefined) {
         return new Uint8Array(randomBytes(32));
@@ -253,25 +316,78 @@ const MAX_TIMER_MS = 2_147_483_647;
 // thousands was spread, deduplicated and cached whole, then
 // iterated on every attempt. Real lists are a handful of hosts.
 const MAX_MEDIA_HOSTS = 64;
-const MAX_MEDIA_HOST_SCAN = 256;
+/** HB-982 addendum 57: host entries examined per sanitise/refresh pass — the host cap counts valid unique hostnames, so empty/duplicate entries ahead of a valid one no longer spend it; this separate budget keeps the scan bounded. */
+const MAX_MEDIA_HOST_EXAMINE = 8192;
 const sanitizeCustomUploadHosts = (value) => {
-    if (!Array.isArray(value)) {
+    // HB-975 addendum 20: a present-but-non-array host list is a
+    // host config mistake — it silently became "no custom hosts"
+    // and uploads went to hosts the caller never configured.
+    if (value === undefined) {
         return [];
     }
+    // HB-1004 addendum 166: Array.isArray itself throws on a
+    // revoked proxy — the shape probe is guarded like the walk.
+    let valueIsArray;
+    try {
+        valueIsArray = Array.isArray(value);
+    }
+    catch {
+        throw new KernelError('service/invalid-request', 'customUploadHosts could not be read', {});
+    }
+    if (!valueIsArray) {
+        throw new KernelError('service/invalid-request', 'customUploadHosts must be an array of hostnames when supplied', {});
+    }
+    // HB-982 addendum 57: the cap counts entries that pass the
+    // filter/dedupe — scanning only the first 256 raw entries let
+    // 256 empty (or duplicate) hosts shadow a valid custom host
+    // behind them.
+    // HB-1004 addendum 166: the walk itself is guarded — an
+    // element getter (or a lying iterator) threw raw out of
+    // the MediaService constructor instead of this verdict.
+    // HB-975 addendum 57: a string entry that is not a plain
+    // hostname (URL metacharacters, overlong) used to be
+    // dropped silently by the upload-time parse, so the
+    // caller believed a host was in rotation that never
+    // fetched — the same silent-config-loss the non-string
+    // refusal above exists to prevent. A non-empty entry
+    // must survive the plain-hostname parse here, at
+    // construction; empty and duplicate entries keep their
+    // established skip.
     const seen = new Set();
     const hosts = [];
-    const scan = Math.min(value.length, MAX_MEDIA_HOST_SCAN);
-    for (let index = 0; index < scan && hosts.length < MAX_MEDIA_HOSTS; index += 1) {
-        const entry = value[index];
-        if (typeof entry !== 'string') {
-            continue;
+    let examined = 0;
+    try {
+        for (const entry of value) {
+            examined += 1;
+            if (examined > MAX_MEDIA_HOST_EXAMINE || hosts.length >= MAX_MEDIA_HOSTS) {
+                break;
+            }
+            if (typeof entry !== 'string') {
+                // HB-975 addendum 20: a non-string entry vanished
+                // silently; the caller believed every listed host
+                // was in rotation.
+                throw new KernelError('service/invalid-request', 'customUploadHosts entries must be hostname strings', {});
+            }
+            const trimmed = entry.trim();
+            if (trimmed.length === 0) {
+                continue;
+            }
+            const hostname = plainHostnameOrUndefined(trimmed);
+            if (hostname === undefined) {
+                throw new KernelError('service/invalid-request', 'customUploadHosts entries must be plain hostname strings', {});
+            }
+            if (seen.has(hostname)) {
+                continue;
+            }
+            seen.add(hostname);
+            hosts.push(hostname);
         }
-        const hostname = entry.trim();
-        if (hostname.length === 0 || seen.has(hostname)) {
-            continue;
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
         }
-        seen.add(hostname);
-        hosts.push(hostname);
+        throw new KernelError('service/invalid-request', 'customUploadHosts could not be read', {});
     }
     return hosts;
 };
@@ -344,8 +460,16 @@ const parseContentLength = (raw) => {
     if (typeof raw !== 'string') {
         return undefined;
     }
-    const value = Number(raw.trim());
-    return Number.isInteger(value) && value >= 0 ? value : undefined;
+    // HB-877 addendum 11: Number() accepted shapes no header
+    // grammar allows — '' and '  ' became a total of 0 (every
+    // body then "exceeded" it), '0x18' and '2.4e1' became 24.
+    // Only a plain decimal digit run is a reported length.
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+        return undefined;
+    }
+    const value = Number(trimmed);
+    return Number.isSafeInteger(value) ? value : undefined;
 };
 /** Parse a content-range header into its start/end/total triple; unreported when absent or malformed. */
 const parseContentRange = (range) => {
@@ -353,7 +477,38 @@ const parseContentRange = (range) => {
         return undefined;
     }
     const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range.trim());
-    return match ? { start: Number(match[1]), end: Number(match[2]), total: Number(match[3]) } : undefined;
+    if (!match) {
+        return undefined;
+    }
+    // HB-877 addendum 12: the numeric domain is bound — a
+    // 400-digit total parsed to Infinity and a total past
+    // 2^53 lost precision, so a complete body was judged
+    // truncated and resumed into a download failure. Only
+    // safe integers in range order describe a range.
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const total = Number(match[3]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+        return undefined;
+    }
+    if (!Number.isSafeInteger(total)) {
+        // HB-877 addendum 12: an out-of-domain total (400
+        // digits, past 2^53) is no usable total, but the
+        // segment bounds are — the segment stands on its
+        // own start/end and the hash decides completeness,
+        // instead of the whole reply reading unparseable.
+        // HB-877 addendum 14: the substituted end+1 is a
+        // fabrication, not a total — it is marked as one,
+        // so it never establishes completeness: the blob
+        // the host claimed is larger than the segment, and
+        // only the hash can tell a whole blob from a
+        // truncated one (see fetchDownload).
+        return BigInt(match[3]) > BigInt(end) ? { start, end, total: end + 1, fabricatedTotal: true } : undefined;
+    }
+    // A total at or below the segment end still parses: the
+    // resume gate refuses it against the bytes already held
+    // with the held/total verdict (HB-877 addendum 1).
+    return { start, end, total };
 };
 /**
  * The total blob length a ranged (206) response describes: the
@@ -363,7 +518,10 @@ const parseContentRange = (range) => {
 const parseRangedTotal = (rangeHeader, lengthHeader, rangeStart) => {
     const range = parseContentRange(rangeHeader);
     if (range) {
-        return range.total;
+        // HB-877 addendum 14: a fabricated total reports
+        // no total — the segment's own bounds stand, but
+        // completeness is unproven until the hash judges.
+        return range.fabricatedTotal === true ? undefined : range.total;
     }
     const length = parseContentLength(lengthHeader);
     return length === undefined ? undefined : rangeStart + length;
@@ -401,8 +559,8 @@ const isPlaintextDownload = (request) => {
     const enc = request.fileEncSha256;
     return (plain instanceof Uint8Array &&
         enc instanceof Uint8Array &&
-        plain.length === 32 &&
-        enc.length === 32 &&
+        trueByteLength(plain) === 32 &&
+        trueByteLength(enc) === 32 &&
         timingSafeEqual(Buffer.from(plain), Buffer.from(enc)));
 };
 const deriveMediaKeys = (mediaKey, mediaType) => {
@@ -426,11 +584,14 @@ const encryptMedia = (plaintext, keys) => {
     return new Uint8Array(Buffer.concat([ciphertext, mac]));
 };
 const decryptMedia = (blob, keys) => {
-    if (blob.length <= MAC_LENGTH) {
+    // HB-1004 addendum 93: slice by the intrinsic length — a
+    // shadowed claim mis-sliced the MAC boundary.
+    const blobLength = trueByteLength(blob);
+    if (blobLength <= MAC_LENGTH) {
         throw new KernelError('service/invalid-response', 'media blob is too short to carry a MAC', {});
     }
-    const ciphertext = blob.subarray(0, blob.length - MAC_LENGTH);
-    const mac = blob.subarray(blob.length - MAC_LENGTH);
+    const ciphertext = blob.subarray(0, blobLength - MAC_LENGTH);
+    const mac = blob.subarray(blobLength - MAC_LENGTH, blobLength);
     const expected = computeMac(keys.macKey, keys.iv, new Uint8Array(ciphertext));
     if (!timingSafeEqual(Buffer.from(expected), Buffer.from(mac))) {
         throw new KernelError('service/media-mac-mismatch', 'media MAC verification failed; refusing to decrypt', {});
@@ -478,6 +639,21 @@ const defaultFetch = async (url, init) => {
         ...(typeof reportedUrl === 'string' ? { url: reportedUrl } : {})
     };
 };
+/**
+ * HB-974 addendum 18: a fetch outcome is usable only inside
+ * its domain — ok a boolean, status an integer HTTP code,
+ * and a true ok only on a 2xx status. An ok:true answer
+ * with status 404 (or 999) used to be accepted as a
+ * successful transfer of an error body. A false ok stays
+ * usable at any status: the download path judges a 206 by
+ * its range, not by ok.
+ */
+const isUsableResponseOutcome = (ok, status) => typeof ok === 'boolean' &&
+    typeof status === 'number' &&
+    Number.isSafeInteger(status) &&
+    status >= 100 &&
+    status <= 599 &&
+    (ok !== true || (status >= 200 && status <= 299));
 /** Redirect statuses a media fetch may be asked to follow. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 /**
@@ -504,7 +680,9 @@ const discardBody = (response) => {
     try {
         const body = response?.body;
         if (body && typeof body.cancel === 'function') {
-            void Promise.resolve(body.cancel()).catch(() => { });
+            // HB-676 addendum 57: settle whatever then() returns
+            // as well as the cancel result itself.
+            settleThenable(body.cancel());
         }
     }
     catch {
@@ -522,6 +700,9 @@ export class MediaService {
     timeoutMs;
     customUploadHosts;
     cachedConn;
+    /** HB-698 addendum 34: the dispose latch and its generation — dispose used to only clear the cache, so a post-dispose call ran in full and re-filled it. The generation tells a stale in-flight operation (started before a dispose+restart) from a live one. */
+    disposed = false;
+    generation = 0;
     constructor(port, bus, options = {}) {
         this.port = port;
         this.bus = bus;
@@ -529,14 +710,41 @@ export class MediaService {
         // client, so a missing or malformed port is rejected here
         // with a structured error instead of surfacing as a raw
         // TypeError on the first call (HB-777).
-        if (!port || typeof port.query !== 'function') {
+        // HB-975 addendum 26: an array is not a port, a bus, or an
+        // options record.
+        // HB-1004 addendum 152: the port/bus shape reads are
+        // guarded — a Proxy port whose query getter throws (or a
+        // bus whose emit getter throws) escaped raw from the
+        // constructor instead of these verdicts (the options
+        // reads below have been guarded since addendum 124).
+        let portUsable = false;
+        try {
+            portUsable = !!port && !Array.isArray(port) && typeof port.query === 'function';
+        }
+        catch {
+            portUsable = false;
+        }
+        if (!portUsable) {
             throw new KernelError('service/invalid-request', 'MediaService requires a session port with a query method', {});
+        }
+        let busUsable = bus === undefined;
+        if (!busUsable) {
+            try {
+                busUsable =
+                    typeof bus === 'object' && bus !== null && !Array.isArray(bus) && typeof bus.emit === 'function';
+            }
+            catch {
+                busUsable = false;
+            }
+        }
+        if (!busUsable) {
+            throw new KernelError('service/invalid-request', 'MediaService bus must be an event bus with an emit() method', {});
         }
         // The default parameter only covers `undefined`: a null (or
         // otherwise non-object) options value would be dereferenced
         // below into a raw TypeError from a public constructor
         // (HB-769).
-        if (options === null || typeof options !== 'object') {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             throw new KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {});
         }
         // HB-1004 addendum 17: snapshot every option exactly once,
@@ -545,11 +753,24 @@ export class MediaService {
         // let a getter answer a function twice and a non-function
         // third, so construction passed and every download failed
         // as a fake host outage.
-        const fetchOption = options.fetch;
-        const nowOption = options.now;
-        const maxDownloadBytesOption = options.maxDownloadBytes;
-        const timeoutMsOption = options.timeoutMs;
-        const customUploadHostsOption = options.customUploadHosts;
+        // HB-1004 addendum 124: the snapshot reads are guarded — a
+        // throwing options getter escaped raw from the constructor
+        // instead of the structured invalid-request verdict.
+        let fetchOption;
+        let nowOption;
+        let maxDownloadBytesOption;
+        let timeoutMsOption;
+        let customUploadHostsOption;
+        try {
+            fetchOption = options.fetch;
+            nowOption = options.now;
+            maxDownloadBytesOption = options.maxDownloadBytes;
+            timeoutMsOption = options.timeoutMs;
+            customUploadHostsOption = options.customUploadHosts;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'MediaService options could not be read', {});
+        }
         this.iq = new IqClient(port);
         // The injected fetch is validated like the injected clock
         // below (HB-676 addendum 12): a non-function fetch used to
@@ -578,8 +799,8 @@ export class MediaService {
         // bound: it is rejected with the same structured discipline
         // timeoutMs gets below, never silently replaced by the
         // default, which would fail open at 256 MiB (HB-747).
-        if (configuredCap !== undefined && (!Number.isInteger(configuredCap) || configuredCap <= 0)) {
-            throw new KernelError('service/invalid-request', 'maxDownloadBytes must be a positive integer number of bytes', {
+        if (configuredCap !== undefined && (!Number.isInteger(configuredCap) || configuredCap <= 0 || configuredCap > MAX_DOWNLOAD_BYTES_CAP)) {
+            throw new KernelError('service/invalid-request', 'maxDownloadBytes must be a positive integer number of bytes within the download cap ceiling', {
                 maxDownloadBytes: configuredCap
             });
         }
@@ -596,9 +817,23 @@ export class MediaService {
                 : Math.max(1, Math.min(MAX_TIMER_MS, Math.round(configuredTimeout)));
         this.customUploadHosts = sanitizeCustomUploadHosts(customUploadHostsOption);
     }
-    start() { }
+    start() {
+        // HB-698 addendum 34: a restart revives the service
+        // under a fresh generation, like the sibling services'
+        // start() latch resets.
+        this.disposed = false;
+        this.generation += 1;
+    }
     dispose() {
+        this.disposed = true;
+        this.generation += 1;
         this.cachedConn = undefined;
+    }
+    /** HB-698 addendum 34: refuse work from a disposed (or stale-generation) service with the structured disposed verdict, at entry and after every await that could have spanned a dispose. */
+    assertNotDisposed(generation) {
+        if (this.disposed || (generation !== undefined && generation !== this.generation)) {
+            throw new KernelError('service/disposed', 'the media service has been disposed', {});
+        }
     }
     /**
      * One fetch bounded by the configured timeout. The timeout covers
@@ -643,7 +878,7 @@ export class MediaService {
             // indistinguishable from a real network failure.
             // The ViewOnceDownloader port was hardened the same
             // way (HB-823 add. 1).
-            Promise.resolve(this.fetchFn(target, { ...requestInit, signal: controller.signal })).then((value) => {
+            adoptThenable(this.fetchFn(target, { ...requestInit, signal: controller.signal })).then((value) => {
                 controller.signal.removeEventListener('abort', onAbort);
                 // HB-1010: a fetch that resolves after losing
                 // the timeout race is discarded by the race —
@@ -668,12 +903,31 @@ export class MediaService {
             let currentInit = init;
             for (let hop = 0;; hop += 1) {
                 const response = await raceFetch(currentUrl, currentInit);
+                // HB-676 addendum 52: a null (or non-object)
+                // response from an injected fetch used to be
+                // masked as a host outage downstream — the
+                // upload path dereferenced it raw and the
+                // download path burned resume attempts on it.
+                // A malformed response is a structured refusal
+                // at this one boundary instead.
+                if (response === null || typeof response !== 'object') {
+                    throw new KernelError('service/invalid-response', 'media fetch response was malformed', {});
+                }
                 let redirect;
                 try {
                     redirect = this.redirectTarget(response, currentUrl, currentInit, hop);
                     if (redirect === undefined) {
                         const finalUrl = this.assertFinalUrlAllowed(response, currentUrl);
-                        return { response, ...(finalUrl !== undefined ? { finalUrl } : {}), signal: controller.signal, finish };
+                        // HB-876 addendum 4: when the fetch reports
+                        // no response.url, the serving host is still
+                        // known — it is the host of the last explicit
+                        // hop fetched here (currentUrl, already
+                        // allowlist-checked as a redirect target or
+                        // as the original request). Handing that URL
+                        // over as the snapshot keeps the download cap
+                        // charged to the serving host instead of the
+                        // first host the URL named.
+                        return { response, finalUrl: finalUrl ?? currentUrl, signal: controller.signal, finish };
                     }
                 }
                 catch (error) {
@@ -726,13 +980,44 @@ export class MediaService {
         // it for the 307/308 replay decision let a getter answer
         // 302 at the gate and 307 at the decision, replaying an
         // upload POST past the method-rewrite refusal below.
-        const status = response.status;
-        if (!REDIRECT_STATUSES.has(status)) {
-            return undefined;
+        // HB-676 addendum 48: the snapshot reads are guarded — a
+        // throwing status/headers getter on an injected fetch
+        // used to escape as that raw throw.
+        let status;
+        let location;
+        try {
+            const statusRaw = response.status;
+            if (typeof statusRaw !== 'number' || !Number.isSafeInteger(statusRaw) || statusRaw < 100 || statusRaw > 599) {
+                throw new KernelError('service/download-failed', 'media fetch response carried no usable status', {});
+            }
+            status = statusRaw;
+            if (!REDIRECT_STATUSES.has(status)) {
+                return undefined;
+            }
+            const headers = response.headers;
+            if (headers !== null && headers !== undefined) {
+                const getHeader = headers.get;
+                if (typeof getHeader !== 'function') {
+                    throw new KernelError('service/download-failed', 'media fetch response headers carry no get method', {});
+                }
+                location = getHeader.call(headers, 'location');
+            }
         }
-        const location = response.headers?.get('location');
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            throw new KernelError('service/download-failed', 'media fetch response metadata could not be read', {});
+        }
         if (typeof location !== 'string' || location.length === 0) {
             return undefined;
+        }
+        // HB-878 addendum 21: a redirect target is a locator
+        // like any other — the 8192 cap every other locator
+        // takes was never applied here, so a 100k Location
+        // was fetched verbatim.
+        if (location.length > MAX_MEDIA_LOCATOR_LENGTH) {
+            throw new KernelError('service/download-failed', 'media fetch redirect location exceeded the locator cap', {});
         }
         if (hop >= MAX_REDIRECT_HOPS) {
             throw new KernelError('service/download-failed', `media fetch exceeded ${MAX_REDIRECT_HOPS} redirects`, {});
@@ -743,6 +1028,9 @@ export class MediaService {
         }
         catch {
             throw new KernelError('service/download-failed', 'media fetch redirect carried an unparseable location', {});
+        }
+        if (target.href.length > MAX_MEDIA_LOCATOR_LENGTH) {
+            throw new KernelError('service/download-failed', 'media fetch redirect location exceeded the locator cap', {});
         }
         if (target.protocol !== 'https:' || !this.isMediaRedirectHost(target.hostname)) {
             throw new KernelError('service/download-failed', 'media fetch redirect points outside the media host allowlist', {
@@ -760,6 +1048,14 @@ export class MediaService {
             throw new KernelError('service/download-failed', 'media fetch redirect points at a non-default port', {
                 host: target.hostname,
                 port: target.port
+            });
+        }
+        // HB-878 addendum 12: embedded userinfo is refused
+        // like the port — credentials in a redirect target
+        // would ride into the follow-up fetch verbatim.
+        if (target.username.length > 0 || target.password.length > 0) {
+            throw new KernelError('service/download-failed', 'media fetch redirect points at a URL carrying userinfo', {
+                host: target.hostname
             });
         }
         if (status === 307 || status === 308) {
@@ -785,7 +1081,15 @@ export class MediaService {
         // charged against this same value, so a getter flipping
         // the URL after this check cannot swap the serving host
         // (and its advertised limit) for another one.
-        const finalUrl = response.url;
+        // HB-676 addendum 48: a throwing url getter is a
+        // structured refusal, not that raw throw.
+        let finalUrl;
+        try {
+            finalUrl = response.url;
+        }
+        catch {
+            throw new KernelError('service/download-failed', 'media fetch response metadata could not be read', {});
+        }
         if (typeof finalUrl !== 'string' || finalUrl.length === 0) {
             return undefined;
         }
@@ -796,7 +1100,13 @@ export class MediaService {
             requested = new URL(requestUrl);
         }
         catch {
-            return finalUrl;
+            // HB-878 addendum 16: an unparseable landing URL
+            // used to be returned as-is, so the scheme, port,
+            // userinfo and host guards below never ran and the
+            // download was accepted from an unjudged landing.
+            // Unreadable landing metadata is a refusal, like
+            // the unreadable url getter above.
+            throw new KernelError('service/download-failed', 'media fetch landed on an unreadable URL', {});
         }
         // HB-878 addendum 2: the scheme is judged BEFORE the
         // same-host return — a landing on plain http is a
@@ -817,6 +1127,13 @@ export class MediaService {
             throw new KernelError('service/download-failed', 'media fetch landed on a URL with a non-default port', {
                 host: parsed.hostname,
                 port: parsed.port
+            });
+        }
+        // HB-878 addendum 12: userinfo on the landing URL is
+        // judged before the same-host return, like the port.
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+            throw new KernelError('service/download-failed', 'media fetch landed on a URL carrying userinfo', {
+                host: parsed.hostname
             });
         }
         if (parsed.hostname === requested.hostname) {
@@ -854,7 +1171,7 @@ export class MediaService {
             // `.then`, which the upload path then reported as a host
             // failure indistinguishable from a real outage and the
             // download path burned through its whole resume budget.
-            Promise.resolve(operation()).then((value) => {
+            adoptThenable(operation()).then((value) => {
                 signal.removeEventListener('abort', onAbort);
                 resolve(value);
             }, (error) => {
@@ -909,11 +1226,21 @@ export class MediaService {
         }
         catch (error) {
             throw new KernelError('service/clock-failed', 'the injected media clock threw when called', {
-                reason: error instanceof Error ? error.message : String(error)
+                reason: safeErrorMessage(error)
             });
         }
     }
     async refreshMediaConn(force = false) {
+        // HB-698 addendum 34: a disposed service issues no
+        // media_conn query and answers no cache.
+        this.assertNotDisposed();
+        const generation = this.generation;
+        // HB-975 addendum 20: a truthy non-boolean force (the
+        // string 'false') used to force a refresh the caller
+        // meant to avoid.
+        if (typeof force !== 'boolean') {
+            throw new KernelError('service/invalid-request', 'refreshMediaConn force must be a boolean when supplied', {});
+        }
         if (!force && this.cachedConn && this.clockNow() - this.cachedConn.fetchedAt < this.cachedConn.ttlSeconds * 1000) {
             return snapshotMediaConn(this.cachedConn);
         }
@@ -923,36 +1250,87 @@ export class MediaService {
             type: 'set',
             child: { tag: 'media_conn', attrs: {} }
         });
-        const connNode = childOf(result, 'media_conn');
-        const auth = attrOf(connNode, 'auth');
-        // HB-1021: a whitespace-only auth is an absent auth.
-        // HB-1018 addendum 25: whitespace/control anywhere in the
-        // auth is refused, not encoded into the upload url.
-        if (!connNode || !auth || CONTROL_OR_SPACE.test(auth)) {
-            throw new KernelError('service/invalid-response', 'media_conn response is missing the media_conn node or its auth', {});
+        // HB-698 addendum 34: a dispose landing during the
+        // query stops the refresh here — the cache dispose
+        // cleared must not be re-filled by a dead generation.
+        this.assertNotDisposed(generation);
+        // HB-609 addendum 55: the first media_conn child used
+        // to win outright — a malformed first child (no auth,
+        // no usable host) failed the refresh while a valid
+        // second child sat behind it. Candidates are tried in
+        // order and the first one passing auth + host wins;
+        // the refusal names what no candidate supplied.
+        let connNode;
+        let auth;
+        let hosts = [];
+        let sawAuth = false;
+        let candidatesExamined = 0;
+        for (const { tag: connTag, node: candidate } of iterateChildren(result)) {
+            if (connTag !== 'media_conn') {
+                continue;
+            }
+            candidatesExamined += 1;
+            if (candidatesExamined > MAX_MEDIA_HOST_EXAMINE) {
+                break;
+            }
+            const candidateAuth = attrOf(candidate, 'auth');
+            // HB-1021: a whitespace-only auth is an absent auth.
+            // HB-1018 addendum 25: whitespace/control anywhere in the
+            // auth is refused, not encoded into the upload url.
+            // HB-982 addendum 42: the auth is length-capped too — a
+            // 1.000.000-char auth was cached and sent on every upload.
+            if (!candidateAuth || candidateAuth.length > 4096 || CONTROL_OR_SPACE.test(candidateAuth)) {
+                continue;
+            }
+            sawAuth = true;
+            // HB-982 addendum 11: cap the advertised hosts before
+            // mapping/retaining them in the cache snapshot.
+            // HB-1004 addendum 61: each attr is read exactly once —
+            // re-reading maxContentLengthBytes let a getter answer
+            // one limit to the presence check and another to the
+            // sanitiser.
+            // HB-982 addendum 42: the host cap counts entries that
+            // pass the plain-hostname parse, deduplicated (first
+            // advertisement wins, the advertisedLimitIn reading) —
+            // slicing the raw scan first let 256 empty hostnames
+            // shadow the one usable host behind them. A separate
+            // examined budget bounds the scan.
+            const candidateHosts = [];
+            const seenHosts = new Set();
+            let hostsExamined = 0;
+            for (const { tag: hostTag, node: entry } of iterateChildren(candidate)) {
+                if (hostTag !== 'host') {
+                    continue;
+                }
+                hostsExamined += 1;
+                if (hostsExamined > MAX_MEDIA_HOST_EXAMINE || candidateHosts.length >= MAX_MEDIA_HOSTS) {
+                    break;
+                }
+                const hostname = plainHostnameOrUndefined(attrOf(entry, 'hostname') ?? '');
+                if (hostname === undefined || seenHosts.has(hostname)) {
+                    continue;
+                }
+                seenHosts.add(hostname);
+                const maxContentLengthBytes = attrOf(entry, 'maxContentLengthBytes');
+                candidateHosts.push({
+                    hostname,
+                    ...(maxContentLengthBytes !== undefined
+                        ? { maxContentLengthBytes: sanitizeInt(maxContentLengthBytes, 0) }
+                        : {})
+                });
+            }
+            if (candidateHosts.length === 0) {
+                continue;
+            }
+            connNode = candidate;
+            auth = candidateAuth;
+            hosts = candidateHosts;
+            break;
         }
-        // HB-982 addendum 11: cap the advertised hosts before
-        // mapping/retaining them in the cache snapshot.
-        // HB-1004 addendum 61: each attr is read exactly once —
-        // re-reading maxContentLengthBytes let a getter answer
-        // one limit to the presence check and another to the
-        // sanitiser.
-        const hosts = childrenNamed(connNode, 'host')
-            .slice(0, MAX_MEDIA_HOST_SCAN)
-            .map((entry) => {
-            const hostname = attrOf(entry, 'hostname') ?? '';
-            const maxContentLengthBytes = attrOf(entry, 'maxContentLengthBytes');
-            return {
-                hostname,
-                ...(maxContentLengthBytes !== undefined
-                    ? { maxContentLengthBytes: sanitizeInt(maxContentLengthBytes, 0) }
-                    : {})
-            };
-        })
-            .filter((entry) => entry.hostname.length > 0)
-            .slice(0, MAX_MEDIA_HOSTS);
-        if (hosts.length === 0) {
-            throw new KernelError('service/invalid-response', 'media_conn response carried no usable host', {});
+        if (connNode === undefined || auth === undefined) {
+            throw new KernelError('service/invalid-response', sawAuth
+                ? 'media_conn response carried no usable host'
+                : 'media_conn response is missing the media_conn node or its auth', {});
         }
         // The ttl is a wire number, so it is sanitised into a sane
         // range at the boundary (HB-662 + addendum 1): an unbounded
@@ -980,10 +1358,17 @@ export class MediaService {
         return advertisedLimitIn(conn.hosts, hostname);
     }
     async uploadMedia(bytes, options) {
-        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+        // HB-698 addendum 34: a post-dispose upload refuses
+        // structurally instead of running a fresh media_conn
+        // query and fetch from a dead service.
+        this.assertNotDisposed();
+        const generation = this.generation;
+        // HB-1004 addendum 75: the intrinsic length, like the media-key
+        // gate above — a shadowed claim let an empty upload through.
+        if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) <= 0) {
             throw new KernelError('service/invalid-request', 'uploadMedia requires non-empty bytes', {});
         }
-        if (!options || typeof options !== 'object') {
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
             throw new KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {});
         }
         // Own-key lookup only, matching the download path's HKDF_INFO
@@ -997,14 +1382,35 @@ export class MediaService {
         // re-reading the newsletter flag per attempt let a
         // mutation mid-failover stamp server_thumb_gen=1 onto a
         // regular /mms/ path.
-        const mediaType = options.mediaType;
-        const newsletter = options.newsletter === true;
-        const suppliedMediaKey = options.mediaKey;
+        // HB-1004 addendum 124: a throwing options getter is the
+        // structured invalid-request verdict, never a raw escape.
+        let mediaType;
+        let newsletterOption;
+        let suppliedMediaKey;
+        try {
+            mediaType = options.mediaType;
+            newsletterOption = options.newsletter;
+            suppliedMediaKey = options.mediaKey;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'uploadMedia options could not be read', {});
+        }
+        // HB-975 addendum 20: a present-but-non-boolean newsletter
+        // flag (the string 'true') silently took the regular
+        // upload path.
+        if (newsletterOption !== undefined && typeof newsletterOption !== 'boolean') {
+            throw new KernelError('service/invalid-request', 'uploadMedia newsletter must be a boolean when supplied', {});
+        }
+        const newsletter = newsletterOption === true;
         const pathMap = newsletter ? NEWSLETTER_MEDIA_PATH : MEDIA_PATH;
-        const path = Object.prototype.hasOwnProperty.call(pathMap, mediaType) ? pathMap[mediaType] : undefined;
+        // HB-1004 addendum 115: a non-string mediaType (a hostile
+        // toString above all) must meet the unsupported verdict,
+        // not a raw throw from the property-key coercion or the
+        // message interpolation.
+        const path = typeof mediaType === 'string' && Object.prototype.hasOwnProperty.call(pathMap, mediaType) ? pathMap[mediaType] : undefined;
         if (!path) {
-            throw new KernelError('service/unsupported', `media type "${mediaType}" has no recorded ${newsletter ? 'newsletter ' : ''}upload path`, {
-                mediaType
+            throw new KernelError('service/unsupported', `media type "${safeStringify(mediaType)}" has no recorded ${newsletter ? 'newsletter ' : ''}upload path`, {
+                mediaType: safeStringify(mediaType)
             });
         }
         const mediaKey = resolveUploadMediaKey(suppliedMediaKey);
@@ -1028,6 +1434,10 @@ export class MediaService {
             }
             conn = this.cachedConn;
         }
+        // HB-698 addendum 34: the cached fallback above must
+        // not revive an upload whose generation died during
+        // the refresh.
+        this.assertNotDisposed(generation);
         let hostnames = this.uploadHostnames(conn);
         if (hostnames.length === 0) {
             throw new KernelError('service/invalid-response', 'no media host available for upload', {});
@@ -1058,6 +1468,9 @@ export class MediaService {
             if (attempts >= MAX_UPLOAD_ATTEMPTS) {
                 break;
             }
+            // HB-698 addendum 34: no further host attempt
+            // leaves from a disposed generation.
+            this.assertNotDisposed(generation);
             const host = hostnames.find((hostname) => !tried.has(hostname) && !skipped.has(hostname));
             if (host === undefined) {
                 // HB-683 addendum 2: when every host was skipped
@@ -1117,8 +1530,28 @@ export class MediaService {
                 });
                 try {
                     const response = timed.response;
-                    const responseOk = response.ok;
-                    const responseStatus = response.status;
+                    // HB-676 addendum 52: snapshot ok/status
+                    // guarded like the download path — a
+                    // throwing getter (or a non-boolean ok)
+                    // used to escape raw and masquerade as a
+                    // per-host outage.
+                    let responseOk;
+                    let responseStatus;
+                    try {
+                        const okRaw = response.ok;
+                        const statusRaw = response.status;
+                        if (!isUsableResponseOutcome(okRaw, statusRaw)) {
+                            throw new KernelError('service/upload-failed', 'media upload response carried no usable ok/status', {});
+                        }
+                        responseOk = okRaw;
+                        responseStatus = statusRaw;
+                    }
+                    catch (error) {
+                        if (error instanceof KernelError) {
+                            throw error;
+                        }
+                        throw new KernelError('service/upload-failed', 'media upload response metadata could not be read', {});
+                    }
                     if (!responseOk) {
                         // HB-1010: the error body is never read.
                         discardBody(response);
@@ -1185,8 +1618,8 @@ export class MediaService {
                         !isValidMediaDirectPath(directPath)) {
                         throw new KernelError('service/invalid-response', 'media upload response carried a malformed direct_path', {});
                     }
+                    let parsedUrl;
                     if (mediaUrl !== undefined) {
-                        let parsedUrl;
                         try {
                             parsedUrl = new URL(mediaUrl);
                         }
@@ -1208,12 +1641,42 @@ export class MediaService {
                             // Mirrors parseMediaHost's port
                             // refusal.
                             parsedUrl.port.length > 0 ||
+                            // HB-878 addendum 12: embedded userinfo is
+                            // refused too — it would be embedded into
+                            // outgoing protos verbatim.
+                            parsedUrl.username.length > 0 ||
+                            parsedUrl.password.length > 0 ||
                             !(isAllowedMediaHost(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname))) {
                             throw new KernelError('service/invalid-response', 'media upload response carried a url outside the media host allowlist', {});
                         }
                     }
-                    const resolvedDirectPath = directPath ?? '';
+                    // HB-878 addendum 9: the two locators name ONE
+                    // blob — a url whose pathname disagrees with
+                    // the direct_path used to ride into outgoing
+                    // protos beside it, steering recipients to a
+                    // different blob than the downloader fetches.
+                    // The pair must agree (the query string is
+                    // the url's own), and a url-only answer
+                    // derives its directPath from that pathname
+                    // instead of returning an empty locator.
+                    let resolvedDirectPath = directPath ?? '';
+                    if (parsedUrl !== undefined) {
+                        if (directPath !== undefined && parsedUrl.pathname !== directPath) {
+                            throw new KernelError('service/invalid-response', 'media upload response carried a url whose path disagrees with its direct_path', {});
+                        }
+                        if (directPath === undefined) {
+                            if (!isValidMediaDirectPath(parsedUrl.pathname)) {
+                                throw new KernelError('service/invalid-response', 'media upload response carried a url with no usable direct path', {});
+                            }
+                            resolvedDirectPath = parsedUrl.pathname;
+                        }
+                    }
                     const resolvedUrl = mediaUrl ?? `https://${host}${resolvedDirectPath}`;
+                    // HB-698 addendum 34: a dispose during the
+                    // fetch or body read refuses the result —
+                    // the blob may sit on the host, but a dead
+                    // service reports no success.
+                    this.assertNotDisposed(generation);
                     return { directPath: resolvedDirectPath, url: resolvedUrl, mediaKey, fileSha256, fileEncSha256 };
                 }
                 finally {
@@ -1234,7 +1697,7 @@ export class MediaService {
                 // (HB-714): retrying it across hosts only masks the
                 // real verdict behind the generic failure.
                 if (error instanceof KernelError &&
-                    (error.code === 'service/media-too-large' || error.code === 'service/invalid-response')) {
+                    (error.code === 'service/media-too-large' || error.code === 'service/invalid-response' || error.code === 'service/disposed')) {
                     throw error;
                 }
                 lastError = error;
@@ -1288,7 +1751,12 @@ export class MediaService {
         throw new KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost });
     }
     async downloadMedia(callerRequest) {
-        if (!callerRequest || typeof callerRequest !== 'object') {
+        // HB-698 addendum 34: a post-dispose download refuses
+        // structurally — the HTTP leg needs no session, so
+        // without the latch it ran in full from a dead service.
+        this.assertNotDisposed();
+        const generation = this.generation;
+        if (!callerRequest || typeof callerRequest !== 'object' || Array.isArray(callerRequest)) {
             throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {});
         }
         // HB-1004 addenda 1 + 17: snapshot the request exactly
@@ -1302,15 +1770,24 @@ export class MediaService {
         // directPath flipping to '@evil…' after validation
         // steered the fetch past the host allowlist.
         const copyBytes = (value) => (value instanceof Uint8Array ? new Uint8Array(value) : value);
-        const request = {
-            url: callerRequest.url,
-            directPath: callerRequest.directPath,
-            mediaKey: copyBytes(callerRequest.mediaKey),
-            mediaType: callerRequest.mediaType,
-            mediaHost: callerRequest.mediaHost,
-            fileSha256: copyBytes(callerRequest.fileSha256),
-            fileEncSha256: copyBytes(callerRequest.fileEncSha256)
-        };
+        // HB-1004 addendum 124: the snapshot reads are guarded — a
+        // throwing request getter escaped raw instead of the
+        // structured invalid-request verdict.
+        let request;
+        try {
+            request = {
+                url: callerRequest.url,
+                directPath: callerRequest.directPath,
+                mediaKey: copyBytes(callerRequest.mediaKey),
+                mediaType: callerRequest.mediaType,
+                mediaHost: callerRequest.mediaHost,
+                fileSha256: copyBytes(callerRequest.fileSha256),
+                fileEncSha256: copyBytes(callerRequest.fileEncSha256)
+            };
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'downloadMedia request could not be read', {});
+        }
         // A non-string directPath is truthy host data that would
         // otherwise reach `startsWith` in resolveDownloadUrl and
         // escape as a raw TypeError (HB-757); reject its shape here,
@@ -1324,7 +1801,7 @@ export class MediaService {
         // real 32-byte digests before any equality verdict is trusted.
         for (const field of ['fileSha256', 'fileEncSha256']) {
             const value = request[field];
-            if (value !== undefined && (!(value instanceof Uint8Array) || value.length !== 32)) {
+            if (value !== undefined && (!(value instanceof Uint8Array) || trueByteLength(value) !== 32)) {
                 throw new KernelError('service/invalid-request', `downloadMedia requires ${field} to be a 32-byte digest when supplied`, {
                     field
                 });
@@ -1333,26 +1810,37 @@ export class MediaService {
         // HB-724: unencrypted media (enc hash == plain hash) needs no
         // media key at all; every other download still requires the
         // exact 32-byte key its decryption is derived from.
-        if (!isPlaintextDownload(request) && (!(request.mediaKey instanceof Uint8Array) || request.mediaKey.length !== 32)) {
+        if (!isPlaintextDownload(request) && (!(request.mediaKey instanceof Uint8Array) || trueByteLength(request.mediaKey) !== 32)) {
             throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {});
         }
-        if (!Object.prototype.hasOwnProperty.call(HKDF_INFO, request.mediaType)) {
-            throw new KernelError('service/invalid-request', `downloadMedia has no recorded keys for media type "${String(request.mediaType)}"`, {
-                mediaType: String(request.mediaType)
+        // HB-1004 addendum 152: a non-string mediaType (a hostile
+        // toString above all) must meet this verdict, not a raw
+        // throw from the property-key coercion — the upload path
+        // has judged this way since addendum 115.
+        if (typeof request.mediaType !== 'string' || !Object.prototype.hasOwnProperty.call(HKDF_INFO, request.mediaType)) {
+            throw new KernelError('service/invalid-request', `downloadMedia has no recorded keys for media type "${safeStringify(request.mediaType)}"`, {
+                mediaType: safeStringify(request.mediaType)
             });
         }
+        let downloaded;
         if (!request.directPath) {
             // A caller-supplied url names one exact location: it stays a
             // single attempt (documented boundary, run-1461 O1).
-            return this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
         }
-        if (request.mediaHost !== undefined) {
+        else if (request.mediaHost !== undefined) {
             // An explicitly named host is likewise a single attempt;
             // resolveDownloadUrl applies the allowlist (folding an
             // unlisted host back to the default).
-            return this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request));
         }
-        return this.downloadWithFailover(request);
+        else {
+            downloaded = await this.downloadWithFailover(request);
+        }
+        // HB-698 addendum 34: bytes fetched across a dispose
+        // are not a live service's success to report.
+        this.assertNotDisposed(generation);
+        return downloaded;
     }
     /**
      * One download against one resolved url (the single-attempt
@@ -1388,12 +1876,18 @@ export class MediaService {
             catch {
                 throw error;
             }
+            // HB-698 addendum 34: the rescue re-fetch does not
+            // run from a disposed service.
+            this.assertNotDisposed();
             return this.fetchDownload(request, url);
         }
     }
     /** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
     async fetchDownload(request, url) {
-        const blob = await this.fetchDownloadBytes(url);
+        const { bytes: blob, untrustedTotal } = await this.fetchDownloadBytes(url);
+        // HB-698 addendum 34: no decrypt-and-report from a
+        // service disposed while the blob was in flight.
+        this.assertNotDisposed();
         try {
             if (isPlaintextDownload(request)) {
                 // HB-724: the blob is the plaintext itself — return
@@ -1452,6 +1946,17 @@ export class MediaService {
             // (timeout, oversize, MAC, hash) keep their own codes:
             // they are properties of the blob or the bound, not of
             // the host, and must not be masked or failed over.
+            // HB-877 addendum 14: under a fabricated range
+            // total completeness was never proven, so a
+            // hash/MAC failure may be nothing but the
+            // truncation the host's own claim described —
+            // that is the host's misreport, and it fails
+            // over like one instead of condemning the blob.
+            if (untrustedTotal &&
+                error instanceof KernelError &&
+                (error.code === 'service/media-hash-mismatch' || error.code === 'service/media-mac-mismatch')) {
+                throw new KernelError('service/download-failed', 'media download body failed integrity under an unusable advertised total', {});
+            }
             if (error instanceof KernelError) {
                 throw error;
             }
@@ -1490,7 +1995,16 @@ export class MediaService {
         // The total an earlier attempt established; a later ranged
         // reply must agree with it (HB-877 addendum 1).
         let knownTotal;
+        // HB-877 addendum 14: a reply whose total had to be
+        // fabricated (out-of-domain claim) never proves the
+        // assembled bytes complete — the flag rides to
+        // fetchDownload, where an integrity failure under
+        // it is the host's misreport, not the blob's.
+        let untrustedTotal = false;
         for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
+            // HB-698 addendum 34: no resume attempt leaves from
+            // a disposed service.
+            this.assertNotDisposed();
             const offset = accumulated.length;
             let timed;
             try {
@@ -1520,16 +2034,79 @@ export class MediaService {
                 // 200 body, skipping content-range validation;
                 // re-reading content-range for the parse let a
                 // null first answer become a valid range second.
-                const responseOk = response.ok;
-                const responseStatus = response.status;
-                // HB-1004 addendum 61: pin the headers object once —
-                // re-reading response.headers per header let a getter
-                // pair a range from one answer with a length from
-                // another.
-                const responseHeaders = response.headers;
-                const rangeHeader = responseHeaders?.get('content-range');
-                const lengthHeader = responseHeaders?.get('content-length');
+                // HB-676 addendum 48: the snapshot reads are guarded
+                // — an injected fetch whose ok/status/headers
+                // getters throw (or whose headers carry no get)
+                // used to escape as that raw throw with no code.
+                let responseOk;
+                let responseStatus;
+                let rangeHeader;
+                let lengthHeader;
+                try {
+                    const okRaw = response.ok;
+                    const statusRaw = response.status;
+                    if (!isUsableResponseOutcome(okRaw, statusRaw)) {
+                        throw new KernelError('service/download-failed', 'media download response carried no usable ok/status', {});
+                    }
+                    responseOk = okRaw;
+                    responseStatus = statusRaw;
+                    // HB-1004 addendum 61: pin the headers object once —
+                    // re-reading response.headers per header let a getter
+                    // pair a range from one answer with a length from
+                    // another.
+                    const responseHeaders = response.headers;
+                    if (responseHeaders !== null && responseHeaders !== undefined) {
+                        const getHeader = responseHeaders.get;
+                        if (typeof getHeader !== 'function') {
+                            throw new KernelError('service/download-failed', 'media download response headers carry no get method', {});
+                        }
+                        const rangeRaw = getHeader.call(responseHeaders, 'content-range');
+                        const lengthRaw = getHeader.call(responseHeaders, 'content-length');
+                        rangeHeader = typeof rangeRaw === 'string' ? rangeRaw : undefined;
+                        lengthHeader = typeof lengthRaw === 'string' ? lengthRaw : undefined;
+                    }
+                }
+                catch (error) {
+                    if (error instanceof KernelError) {
+                        throw error;
+                    }
+                    throw new KernelError('service/download-failed', 'media download response metadata could not be read', {});
+                }
                 if (!responseOk && responseStatus !== 206) {
+                    // HB-877 addendum 13: a 416 answering a resume
+                    // (offset > 0) says the range starts at or past
+                    // the blob's end — the stream that failed on
+                    // the final byte with no total ever reported
+                    // already handed over the whole blob, and
+                    // discarding the held bytes failed a complete
+                    // download (addendum 9 could only rescue the
+                    // case where a total was known). The held
+                    // bytes are returned for the MAC/hash checks
+                    // downstream to judge, exactly like a clean
+                    // read: a 416 can also mean the offset
+                    // overshot, so nothing here claims the blob
+                    // is whole. A 416 on the first attempt holds
+                    // nothing and stays an HTTP failure.
+                    if (responseStatus === 416 && offset > 0) {
+                        // HB-877 addendum 14: the held bytes are
+                        // only worth the hash's judgement when
+                        // completeness is unproven. A total an
+                        // earlier attempt established that is
+                        // LARGER than the held bytes proves the
+                        // blob incomplete — the host's 416
+                        // contradicts its own total, a fetch
+                        // failure the next host may not repeat,
+                        // not a terminal hash verdict on a
+                        // provably partial blob.
+                        if (knownTotal !== undefined && knownTotal > offset) {
+                            throw new KernelError('service/download-failed', 'media download resume was refused before the advertised total was reached', {
+                                held: offset,
+                                total: knownTotal
+                            });
+                        }
+                        discardBody(response);
+                        return { bytes: accumulated, untrustedTotal };
+                    }
                     // HB-1010: the error body is never read; the
                     // catch below cancels it (bodyReadStarted is
                     // still false).
@@ -1580,6 +2157,9 @@ export class MediaService {
                         });
                     }
                     segmentRange = range;
+                    if (range.fabricatedTotal === true) {
+                        untrustedTotal = true;
+                    }
                 }
                 expectedTotal = ranged ? parseRangedTotal(rangeHeader, lengthHeader, offset) : parseContentLength(lengthHeader);
                 if (expectedTotal !== undefined) {
@@ -1647,6 +2227,11 @@ export class MediaService {
                 // host's smaller limit no longer fails a download a
                 // roomier serving host would have served, and a
                 // serving host's own smaller limit binds instead.
+                // HB-876 addendum 4: the same charge applies when
+                // the redirect was explicit and the fetch reported
+                // no response.url — the snapshot then names the
+                // last hop this service fetched, which is the
+                // serving host it already knows.
                 let attemptLimit = limit;
                 // HB-1004 addendum 45: charge the cap against the
                 // finalUrl snapshot taken at the allowlist check,
@@ -1696,6 +2281,23 @@ export class MediaService {
                     if (segment.length === 0 && attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
                         throw new KernelError('service/download-failed', 'media download body failed', {});
                     }
+                    // HB-877 addendum 10: a partial that overshoots
+                    // its own claim is judged here, on the
+                    // stream-error path too — the segment-exact
+                    // and over-total checks below only ran on a
+                    // clean read, so a segment delivering more
+                    // bytes than its content-range claimed (or
+                    // than the established total) was appended
+                    // whole and the next resume asked for a
+                    // range past the blob's end.
+                    if ((segmentRange !== undefined && segment.length > segmentRange.end - segmentRange.start + 1) ||
+                        (knownTotal !== undefined && (ranged || offset === 0 ? offset + segment.length : segment.length) > knownTotal)) {
+                        throw new KernelError('service/download-failed', 'media download resume segment exceeded its advertised length', {
+                            received: segment.length,
+                            ...(segmentRange !== undefined ? { expected: segmentRange.end - segmentRange.start + 1 } : {}),
+                            ...(knownTotal !== undefined ? { total: knownTotal } : {})
+                        });
+                    }
                     accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment;
                     // HB-877 addendum 9: a stream that fails AFTER
                     // delivering the final byte (a reset right at
@@ -1706,7 +2308,7 @@ export class MediaService {
                     // The held bytes are judged by the MAC/hash
                     // checks downstream exactly like a clean read.
                     if (knownTotal !== undefined && accumulated.length === knownTotal) {
-                        return accumulated;
+                        return { bytes: accumulated, untrustedTotal };
                     }
                     if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
                         throw new KernelError('service/download-failed', 'media download body failed', {});
@@ -1775,7 +2377,7 @@ export class MediaService {
                     }
                     continue;
                 }
-                return accumulated;
+                return { bytes: accumulated, untrustedTotal };
             }
             catch (error) {
                 if (!bodyReadStarted) {
@@ -1816,6 +2418,9 @@ export class MediaService {
             // already cached; with no cache the default host is tried.
             conn = this.cachedConn;
         }
+        // HB-698 addendum 34: the cache fallback must not
+        // revive a download across a dispose.
+        this.assertNotDisposed();
         let hostnames = dedupHostnames(conn);
         if (hostnames.length === 0) {
             hostnames = [DEFAULT_MEDIA_HOST];
@@ -1832,6 +2437,9 @@ export class MediaService {
             if (attempts >= MAX_DOWNLOAD_ATTEMPTS) {
                 break;
             }
+            // HB-698 addendum 34: no further host attempt
+            // leaves from a disposed service.
+            this.assertNotDisposed();
             const host = hostnames.find((hostname) => !tried.has(hostname));
             if (host === undefined) {
                 break;
@@ -1946,7 +2554,11 @@ export class MediaService {
             // trims padding, so a control-bearing url must be
             // refused before parsing, not fetched as its cleaned
             // form while the raw value rides elsewhere.
-            if (typeof request.url !== 'string' || CONTROL_OR_SPACE.test(request.url)) {
+            // HB-982 addendum 74: the locator length cap binds
+            // here too — the predicate refuses past
+            // MAX_MEDIA_LOCATOR_LENGTH, but this fetch branch
+            // fetched a 100.025-char url verbatim.
+            if (typeof request.url !== 'string' || request.url.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(request.url)) {
                 throw new KernelError('service/invalid-request', 'downloadMedia requires a valid download url', {});
             }
             let parsed;
@@ -1963,6 +2575,25 @@ export class MediaService {
             }
             if (!isAllowedMediaHost(parsed.hostname)) {
                 throw new KernelError('service/invalid-request', 'downloadMedia refuses a download host outside the media allowlist', {
+                    host: parsed.hostname
+                });
+            }
+            // HB-878 addendum 15: same port refusal as the
+            // predicate — a non-default port on an allowlisted
+            // host was fetched verbatim (and survived the
+            // placeholder fold below).
+            if (parsed.port !== '') {
+                throw new KernelError('service/invalid-request', 'downloadMedia refuses a download url with a non-default port', {
+                    host: parsed.hostname,
+                    port: parsed.port
+                });
+            }
+            // HB-878 addendum 12: a non-default port or
+            // embedded userinfo on an allowlisted host is
+            // refused before any fetch — the fetch used to go
+            // out to `https://user:pass@host:8443/...` verbatim.
+            if (parsed.port.length > 0 || parsed.username.length > 0 || parsed.password.length > 0) {
+                throw new KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a non-default port or userinfo', {
                     host: parsed.hostname
                 });
             }
@@ -2010,9 +2641,52 @@ export class MediaService {
      * and label.
      */
     async readBoundedBody(response, signal, limit = this.downloadLimitBytes(), label = 'media download', partial) {
-        const body = response.body;
-        if (body && typeof body.getReader === 'function') {
-            const reader = body.getReader();
+        // HB-676 addendum 48: acquiring the body/reader is
+        // guarded like the metadata reads — a throwing body or
+        // getReader getter on an injected fetch is a structured
+        // refusal, not that raw throw.
+        let body;
+        let reader;
+        let readerAcquired = false;
+        try {
+            body = response.body;
+            if (body && typeof body.getReader === 'function') {
+                reader = body.getReader();
+                readerAcquired = true;
+            }
+        }
+        catch {
+            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response body could not be read`, {});
+        }
+        // HB-676 addendum 89: the shape of what getReader
+        // answered is validated before the read loop — a null
+        // reader, a reader without a read method, or a read
+        // accessor that throws used to reach the loop as a raw
+        // throw, which the download path read as a mid-stream
+        // failure (burning the whole resume budget) and the
+        // upload path masked as a host outage. A malformed
+        // reader is a property of the response, refused at
+        // once as invalid-response; only a body with no
+        // getReader at all keeps the arrayBuffer fallback.
+        let readMethod;
+        if (readerAcquired) {
+            const readerShape = reader;
+            let readRaw;
+            try {
+                readRaw = readerShape?.read;
+            }
+            catch {
+                readRaw = undefined;
+            }
+            if (readerShape === null ||
+                (typeof readerShape !== 'object' && typeof readerShape !== 'function') ||
+                typeof readRaw !== 'function') {
+                discardBody(response);
+                throw new KernelError('service/invalid-response', `${label} stream reader was malformed`, {});
+            }
+            readMethod = readRaw;
+        }
+        if (reader !== undefined) {
             // Chunks are accumulated into ONE running buffer with
             // geometric growth, never kept as a list of per-chunk
             // objects: a hostile stream yielding 1-byte chunks would
@@ -2045,25 +2719,93 @@ export class MediaService {
                     // Each chunk read runs under the same timeout as
                     // the fetch itself, so a stalled stream trips
                     // 'service/media-timeout' instead of hanging.
-                    const { done, value } = await this.bodyWithTimeout(signal, () => reader.read());
-                    if (done) {
+                    // HB-676 addendum 89: the snapshotted read method
+                    // is invoked under a guard — a real reader never
+                    // throws synchronously (its failures reject), so
+                    // a synchronous throw is the malformed-reader
+                    // shape above, refused at once instead of
+                    // resuming against it. An asynchronously
+                    // rejecting read keeps the resume discipline.
+                    const readResult = await this.bodyWithTimeout(signal, () => {
+                        try {
+                            return readMethod.call(reader);
+                        }
+                        catch {
+                            throw new KernelError('service/invalid-response', `${label} stream reader read threw synchronously`, {});
+                        }
+                    });
+                    // HB-676 addendum 52: a null read result used
+                    // to throw a raw TypeError on the destructure
+                    // and burn the whole download resume budget
+                    // on a malformed stream. A read that answers
+                    // no result object is a structured refusal.
+                    if (readResult === null || typeof readResult !== 'object') {
+                        throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream read answered no result`, {});
+                    }
+                    // HB-676 addendum 78: the done/value reads are
+                    // guarded — a throwing done getter escaped raw
+                    // into the resume loop, which read it as a
+                    // mid-stream failure and burned the whole
+                    // resume budget (8 fetches) on a malformed
+                    // stream. An unreadable result is the same
+                    // structured refusal as no result, at once.
+                    let done;
+                    let value;
+                    try {
+                        done = readResult.done;
+                        value = readResult.value;
+                    }
+                    catch {
+                        throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream read result could not be read`, {});
+                    }
+                    // HB-676 addendum 96: done is a boolean in
+                    // the reader contract — a truthy
+                    // non-boolean ('yes') used to end the
+                    // read and discard the chunk riding with
+                    // it, surfacing as a downstream hash
+                    // mismatch. A malformed result is the
+                    // structured refusal the unreadable-result
+                    // case already takes, at once.
+                    if (done === true) {
                         break;
+                    }
+                    if (done !== false) {
+                        throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream read result carried a non-boolean done`, {});
                     }
                     reads += 1;
                     if (reads % 1024 === 0 && (signal.aborted || Date.now() - readStartedAt >= this.timeoutMs)) {
                         throw mediaTimeoutError(this.timeoutMs);
                     }
                     if (value) {
-                        total += value.byteLength;
+                        // HB-676 addendum 48: a stream chunk is byte
+                        // material or it is a malformed body — a
+                        // string chunk used to be copied as zero
+                        // bytes and surface only as a misleading
+                        // hash mismatch downstream.
+                        if (!(value instanceof Uint8Array)) {
+                            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded a non-binary chunk`, {});
+                        }
+                        // HB-1004 addendum 86: charge the cap and
+                        // the offsets by the chunk's TRUE byte
+                        // length — a shadowed byteLength claiming
+                        // 3 for 100,000 bytes burned the resume
+                        // budget into a generic failure, and one
+                        // claiming 999,999 for 3 bytes drew a
+                        // false too-large verdict.
+                        const chunkLength = trueByteLength(value);
+                        if (chunkLength < 0) {
+                            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded an unmeasurable chunk`, {});
+                        }
+                        total += chunkLength;
                         if (total > limit) {
                             throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit });
                         }
                         if (total > out.byteLength) {
                             const grown = new Uint8Array(Math.max(out.byteLength * 2, total));
-                            grown.set(out.subarray(0, total - value.byteLength));
+                            grown.set(out.subarray(0, total - chunkLength));
                             out = grown;
                         }
-                        out.set(value, total - value.byteLength);
+                        out.set(value, total - chunkLength);
                     }
                 }
             }
@@ -2085,7 +2827,9 @@ export class MediaService {
                 // forever. The rejection handler keeps it from ever
                 // becoming an orphan rejection.
                 try {
-                    void Promise.resolve(reader.cancel()).catch(() => { });
+                    // HB-676 addendum 57: settle whatever then()
+                    // returns as well as the cancel result itself.
+                    settleThenable(reader.cancel());
                 }
                 catch {
                     // A synchronously throwing cancel is equally best-effort.
@@ -2093,8 +2837,49 @@ export class MediaService {
             }
             return out.slice(0, total);
         }
-        const buffered = new Uint8Array(await this.bodyWithTimeout(signal, () => response.arrayBuffer()));
-        if (buffered.byteLength > limit) {
+        // HB-676 addendum 48: arrayBuffer() must answer an
+        // ArrayBuffer — a numeric answer used to allocate a
+        // Uint8Array of that size before the cap was consulted,
+        // and a missing method threw a raw TypeError.
+        // HB-676 addendum 87: the method read itself is guarded
+        // like the body/getReader reads above — a throwing
+        // arrayBuffer getter escaped raw, and the download
+        // resume loop read that raw throw as a mid-stream
+        // failure and burned its whole resume budget on a
+        // malformed response. An unreadable method is the
+        // same structured refusal as no method, at once.
+        let arrayBufferMethod;
+        try {
+            arrayBufferMethod = response.arrayBuffer;
+        }
+        catch {
+            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer could not be read`, {});
+        }
+        if (typeof arrayBufferMethod !== 'function') {
+            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response carried no arrayBuffer method`, {});
+        }
+        const rawBuffered = await this.bodyWithTimeout(signal, () => arrayBufferMethod.call(response));
+        if (!(rawBuffered instanceof ArrayBuffer)) {
+            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer did not answer an ArrayBuffer`, {});
+        }
+        // HB-676 addendum 96: a detached ArrayBuffer still
+        // passes instanceof, and viewing it throws a raw
+        // TypeError the resume loop read as a mid-stream
+        // failure, burning the whole budget. An unreadable
+        // buffer is the same structured refusal as no
+        // buffer, at once.
+        let buffered;
+        try {
+            const detached = rawBuffered.detached === true;
+            if (detached) {
+                throw new Error('detached');
+            }
+            buffered = new Uint8Array(rawBuffered);
+        }
+        catch {
+            throw new KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer answered an unreadable buffer`, {});
+        }
+        if (trueByteLength(buffered) > limit) {
             throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit });
         }
         return buffered;

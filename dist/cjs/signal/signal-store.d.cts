@@ -1,6 +1,11 @@
-/** The view's real byte length, immune to own-property shadowing. */
+/**
+ * The view's real byte length, immune to own-property shadowing.
+ * HB-1004 addendum 146: the intrinsic getter throws a raw
+ * TypeError on a Proxy-wrapped view (incompatible receiver);
+ * that is malformed key material, refused structurally.
+ */
 export declare const intrinsicByteLength: (bytes: Uint8Array) => number;
-import type { PreKeyRecord, SignedPreKeyRecord } from './provider.js';
+import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
 export interface StoredIdentityKeyPair {
     publicKey: Uint8Array;
     privateKey: Uint8Array;
@@ -143,6 +148,23 @@ export interface SignalStore {
      */
     loadRetiredSenderKeyIds?(stateKey: string): Promise<number[] | undefined>;
     saveRetiredSenderKeyIds?(stateKey: string, keyIds: number[]): Promise<void>;
+    /**
+     * Optional durable slot for the recorded holders of our own
+     * group sender-key chains (HB-1044 addendum 1), keyed by
+     * group id. The messaging layer detects a departed member
+     * by comparing the holders of the current chain against a
+     * send's member list and rotating on a shrink; keeping the
+     * holder snapshot only in service memory meant a restart
+     * reset the baseline to the current membership, so a
+     * member who left while the service was down was never
+     * detected and kept decrypting under the unrotated chain.
+     * A store that persists this slot keeps the detection
+     * across restarts; a store that omits it gets the
+     * provider's in-memory snapshot only. Saves replace the
+     * group's whole snapshot.
+     */
+    loadGroupSenderKeyHolders?(groupId: string): Promise<GroupSenderKeyHolders | undefined>;
+    saveGroupSenderKeyHolders?(groupId: string, holders: GroupSenderKeyHolders): Promise<void>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
 }
@@ -163,4 +185,36 @@ export interface SignalStore {
  * structured error via `fail`.
  */
 export declare const assertSenderKeyStateConsistent: (state: SenderKeyState, fail: (reason: string) => never) => void;
+export declare const isKeyPairConsistent: (publicKey: Uint8Array, privateKey: Uint8Array) => boolean;
+export declare const assertKeyPairConsistent: (publicKey: Uint8Array, privateKey: Uint8Array, fail: (reason: string) => never, what: string) => void;
+/**
+ * Save-boundary signature guard for signed pre-keys (HB-625
+ * addendum 15): when the store already holds an identity, a
+ * signed pre-key whose signature does not verify against that
+ * identity is refused at save instead of poisoning the slot
+ * the provider refuses on every load. With no identity stored
+ * yet there is nothing to verify against, so the signature is
+ * left to the provider's load guard.
+ */
+export declare const assertSignedPreKeySignatureConsistent: (publicKey: Uint8Array, signature: Uint8Array, identityPublicKey: Uint8Array | undefined, fail: (reason: string) => never) => void;
+/**
+ * Save-boundary deep-shape guard for serialised 1:1 session
+ * records (HB-625 addendum 19), shared by both bundled
+ * SignalStore implementations. The addendum 17 guard checked
+ * only the coarse envelope (a JSON object holding a non-empty
+ * `_sessions` map of objects), so a record whose inner shape
+ * the provider's load guard refuses as `signal/corrupt-session`
+ * — an entry with no indexInfo, more than 128 entries, a
+ * `closed: 0` stamp, a fractional chain counter, a baseKey
+ * that does not match its map key, an inconsistent ephemeral
+ * pair — was accepted at save and overwrote a healthy session,
+ * surfacing only later as a corrupt-session (or no-session)
+ * failure at encrypt time. This guard deserialises the parsed
+ * record and mirrors the load guard's checks exactly, so a
+ * record accepted here is a record a load will accept. The
+ * caller parses the JSON text and shape-checks the envelope
+ * first; verdicts report through the caller's own structured
+ * error via `fail`.
+ */
+export declare const assertSerializedSessionConsistent: (parsed: unknown, fail: (reason: string) => never) => void;
 //# sourceMappingURL=signal-store.d.ts.map

@@ -6,6 +6,8 @@
 // result and never takes the other services down with it.
 
 import { ConfigError } from '../kernel/errors.js'
+import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { adoptThenable } from '../kernel/thenable.js'
 
 export interface DomainService {
 	readonly name: string
@@ -21,6 +23,13 @@ export interface ServiceFault {
 
 export class ServiceHost {
 	private readonly services: DomainService[] = []
+	// HB-795 add. 17/24: identity registries beside the name
+	// registry — the same service object (renamed between
+	// registrations) or the same own start/dispose function
+	// pair under two names used to register twice and run
+	// its lifecycle twice.
+	private readonly registeredObjects = new WeakSet<object>()
+	private readonly registeredPairs: Array<{ start: unknown; dispose: unknown }> = []
 	private started: DomainService[] = []
 	private startRun: Promise<ServiceFault[]> | null = null
 	private disposeRun: Promise<ServiceFault[]> | null = null
@@ -46,12 +55,26 @@ export class ServiceHost {
 		// as 'media2' and then answer 'media', defeating the
 		// duplicate-service refusal; a later mutation likewise
 		// renamed a running service.
-		const name = service && typeof service === 'object' ? service.name : undefined
-		const start = service && typeof service === 'object' ? service.start : undefined
-		const dispose = service && typeof service === 'object' ? service.dispose : undefined
+		// HB-1004 addenda 134/141: a throwing name/start/dispose
+		// getter takes the same structured refusal as a malformed
+		// service shape.
+		let name: unknown
+		let start: unknown
+		let dispose: unknown
+		try {
+			name = service && typeof service === 'object' && !Array.isArray(service) ? service.name : undefined
+			start = service && typeof service === 'object' && !Array.isArray(service) ? service.start : undefined
+			dispose = service && typeof service === 'object' && !Array.isArray(service) ? service.dispose : undefined
+		} catch {
+			throw new ConfigError('invalid-service', 'a service could not be read (an accessor threw)')
+		}
+		// HB-1018 addendum 65: a lone-surrogate service name is
+		// not a name — it keyed the registry and echoed verbatim
+		// into duplicate-service errors and fault records.
 		if (
 			typeof name !== 'string' ||
 			name.length === 0 ||
+			hasLoneSurrogate(name) ||
 			typeof start !== 'function' ||
 			typeof dispose !== 'function'
 		) {
@@ -63,6 +86,29 @@ export class ServiceHost {
 
 		if (this.services.some((s) => s.name === name)) {
 			throw new ConfigError('duplicate-service', `a service named "${name}" is already registered`)
+		}
+
+		// HB-795 add. 17: the same object registered again
+		// under a mutated name is the same service — its
+		// start/dispose would run twice per lifecycle.
+		if (this.registeredObjects.has(service as object)) {
+			throw new ConfigError('duplicate-service', `the service object registered as "${name}" is already registered`)
+		}
+
+		// HB-795 add. 24: the same own start/dispose function
+		// pair under a second name is the same lifecycle
+		// wearing another label. Prototype methods are not
+		// own properties — two instances of one service
+		// class stay distinct registrations.
+		const ownsPair =
+			Object.prototype.hasOwnProperty.call(service, 'start') && Object.prototype.hasOwnProperty.call(service, 'dispose')
+		if (ownsPair && this.registeredPairs.some((pair) => pair.start === start && pair.dispose === dispose)) {
+			throw new ConfigError('duplicate-service', `the start/dispose pair registered as "${name}" is already registered`)
+		}
+
+		this.registeredObjects.add(service as object)
+		if (ownsPair) {
+			this.registeredPairs.push({ start, dispose })
 		}
 
 		this.services.push({
@@ -111,7 +157,10 @@ export class ServiceHost {
 			}
 
 			try {
-				await service.start()
+				// HB-676 addendum 61: adopt the service result so
+				// a then() returning a rejected promise cannot
+				// orphan that rejection.
+				await adoptThenable(service.start())
 			} catch (error) {
 				faults.push({ service: service.name, phase: 'start', error })
 				continue
@@ -123,7 +172,7 @@ export class ServiceHost {
 				// rather than recording a running service that no later
 				// dispose will ever reach.
 				try {
-					await service.dispose()
+					await adoptThenable(service.dispose())
 				} catch (error) {
 					faults.push({ service: service.name, phase: 'dispose', error })
 				}
@@ -167,7 +216,7 @@ export class ServiceHost {
 		this.started = []
 		for (const service of toDispose) {
 			try {
-				await service.dispose()
+				await adoptThenable(service.dispose())
 			} catch (error) {
 				faults.push({ service: service.name, phase: 'dispose', error })
 			}

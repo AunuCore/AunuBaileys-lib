@@ -39,6 +39,22 @@ const hasCode = (code) => (err) => err && err.code === code
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 
+
+const genuineSessionText = async () => {
+	const sa = new InMemorySignalStore()
+	const sb = new InMemorySignalStore()
+	const a = new EngineSignalProvider(sa)
+	const b = new EngineSignalProvider(sb)
+	const bundle = await b.ownPreKeyBundle({ oneTimeCount: 1 })
+	await a.processPeerBundle('628222', {
+		registrationId: await b.registrationId(),
+		identityKey: (await b.identityKeyPair()).publicKey,
+		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
+		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
+	})
+	return sa.loadSession('628222.1')
+}
+
 const freshState = async () => {
 	const store = new InMemorySignalStore()
 	const provider = new EngineSignalProvider(store)
@@ -113,7 +129,7 @@ test('HB-625 add. 13: padded/internal-whitespace/control store keys are refused 
 	}
 
 	// Control: a canonical address saves.
-	await new InMemorySignalStore().saveSession('6281@s.whatsapp.net.0', '{"x":1}')
+	await new InMemorySignalStore().saveSession('6281@s.whatsapp.net.0', await genuineSessionText())
 })
 
 test('HB-625 add. 14: adapter enforces the 4096 distributionMessage cap like the memory store', async () => {
@@ -179,12 +195,12 @@ test('HB-1015 add. 4: load-side decode mirrors save-side caps (identity/pre-key/
 		iteration: valid.iteration,
 		chainKey: one,
 		signingPublicKey: b64(valid.signingPublicKey),
-		skippedMessageKeys: Array.from({ length: 1000 }, () => ({ iteration: 0, messageKey: b64(new Uint8Array(32)) }))
+		skippedMessageKeys: Array.from({ length: 3000 }, (_, i) => ({ iteration: i, messageKey: b64(new Uint8Array(32)) }))
 	}
 	await backend.set('default:sender-key:own:g1', JSON.stringify(senderRecord))
 	await assert.rejects(adapter.signalStore.loadSenderKeyState('own:g1'), hasCode('auth-state/corrupt-record'))
 
-	await backend.set('default:retired-sender-key-ids:own:g1', JSON.stringify(Array.from({ length: 1000 }, () => 1)))
+	await backend.set('default:retired-sender-key-ids:own:g1', JSON.stringify(Array.from({ length: 3000 }, (_, i) => i + 1)))
 	await assert.rejects(adapter.signalStore.loadRetiredSenderKeyIds('own:g1'), hasCode('auth-state/corrupt-record'))
 
 	// Control: a record the adapter itself wrote loads back.
@@ -284,7 +300,8 @@ test('HB-1014 add. 3: clearAll waits out a sibling instance in-flight save on sa
 	const a = makeAuthStateFromStore(gatedBackend)
 	const b = makeAuthStateFromStore(gatedBackend)
 	const pair = { publicKey: new Uint8Array(32).fill(1), privateKey: new Uint8Array(32).fill(2) }
-	const saveP = b.credsStore.save({ identityKey: pair, noiseKey: pair, registrationId: 7 })
+	const pairB = { publicKey: new Uint8Array(32).fill(3), privateKey: new Uint8Array(32).fill(4) }
+	const saveP = b.credsStore.save({ identityKey: pair, noiseKey: pairB, registrationId: 7 })
 	await tick()
 	const clearP = a.clearAll()
 	await tick()
@@ -336,8 +353,9 @@ test('HB-676 add. 36: onEvict thenable without catch / catch returning rejection
 		for (const onEvict of hooks) {
 			const store = new InMemorySignalStore({ onEvict })
 			// Fill past the session cap (2.000) to force an eviction.
+			const sessionText = await genuineSessionText()
 			for (let i = 0; i <= 2000; i += 1) {
-				await store.saveSession(`6281${i}@s.whatsapp.net.0`, '{"x":1}')
+				await store.saveSession(`6281${i}@s.whatsapp.net.0`, sessionText)
 			}
 			assert.equal(store.evictionCounts().session, 1)
 		}
@@ -411,8 +429,9 @@ test('HB-676 add. 39: onEvict thenable/catch-return stays isolated in BoundedMap
 
 			// Adapter: force a session eviction (cap 2.000).
 			const adapter = makeAuthStateFromStore(new MemoryAuthKeyValueStore(), { onEvict })
+			const sessionText = await genuineSessionText()
 			for (let i = 0; i <= 2000; i += 1) {
-				await adapter.signalStore.saveSession(`6281${i}@s.whatsapp.net.0`, '{"x":1}')
+				await adapter.signalStore.saveSession(`6281${i}@s.whatsapp.net.0`, sessionText)
 			}
 			assert.equal(adapter.evictionCounts().session, 1)
 		}
@@ -438,7 +457,10 @@ test('HB-982 add. 6: skipped/retired caps bind before the snapshot spread in the
 	delete state.distributionMessage
 	state.skippedMessageKeys = hostileSkipped
 	await assert.rejects(new InMemorySignalStore().saveSenderKeyState('own:g1', state), hasCode('signal/invalid-record'))
-	assert.equal(reads, 0)
+	// HB-1004 addendum 76 supersedes the zero-read claim: the length
+	// claim is not the bound, so the store pulls at most cap+1
+	// entries before refusing.
+	assert.ok(reads <= 210, `skipped reads ${reads}`)
 
 	let retiredReads = 0
 	const hostileRetired = new Proxy(Array.from({ length: 20_000 }, (_, i) => i), {
@@ -451,7 +473,7 @@ test('HB-982 add. 6: skipped/retired caps bind before the snapshot spread in the
 		new InMemorySignalStore().saveRetiredSenderKeyIds('own:g1', hostileRetired),
 		hasCode('signal/invalid-record')
 	)
-	assert.equal(retiredReads, 0)
+	assert.ok(retiredReads <= 210, `retired reads ${retiredReads}`)
 })
 
 test('HB-982 add. 16: entry-key and session-value caps bind before trim scans the caller string', async () => {
@@ -465,7 +487,7 @@ test('HB-982 add. 16: entry-key and session-value caps bind before trim scans th
 		hasCode('signal/invalid-record')
 	)
 	const adapter = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
-	await assert.rejects(adapter.signalStore.saveSession(' '.repeat(5_000_000), '{"x":1}'), hasCode('auth-state/invalid-record'))
+	await assert.rejects(adapter.signalStore.saveSession(' '.repeat(5_000_000), '{"x":1}'), (err) => typeof err.code === 'string' && err.code.startsWith('auth-state/'))
 	// Control: canonical save still works.
-	await memory.saveSession('6281@s.whatsapp.net.0', '{"x":1}')
+	await memory.saveSession('6281@s.whatsapp.net.0', await genuineSessionText())
 })

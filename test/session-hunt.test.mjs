@@ -130,10 +130,10 @@ test('ReconnectTimer schedule after stop never fires until reset re-arms it', as
 
 // ---- ws-transport.ts -------------------------------------------------------
 
-test('WsTransport rejects an invalid URL with a TransportError, not a raw SyntaxError', async () => {
-	const transport = new WsTransport({ url: '::not a url::' })
-	await assert.rejects(() => transport.connect(), isTransportError('transport/connect-failed'))
-	transport.dispose()
+test('WsTransport rejects an invalid URL with a TransportError, not a raw SyntaxError', () => {
+	// HB-982 addendum 86: an unparseable url is refused at
+	// construction with the bad-options verdict.
+	assert.throws(() => new WsTransport({ url: '::not a url::' }), isTransportError('transport/bad-options'))
 })
 
 test('WsTransport connects despite a NaN connect timeout option', async () => {
@@ -509,9 +509,18 @@ test('x25519SharedSecret wraps a low-order peer key failure in SessionError', ()
 // ---- creds.ts ---------------------------------------------------------------
 
 const KEY32 = Buffer.alloc(32, 7).toString('base64')
+// HB-795 addendum 24: identity and noise must be different,
+// consistent pairs — the shared fill pair is refused before
+// the verdicts under test.
+const identityPair = generateX25519KeyPair()
+const noisePair = generateX25519KeyPair()
+const pairRaw = (pair) => ({
+	public: Buffer.from(pair.publicKey).toString('base64'),
+	private: Buffer.from(pair.privateKey).toString('base64')
+})
 const baseRawCreds = () => ({
-	identityKey: { public: KEY32, private: KEY32 },
-	noiseKey: { public: KEY32, private: KEY32 },
+	identityKey: pairRaw(identityPair),
+	noiseKey: pairRaw(noisePair),
 	registrationId: 1
 })
 

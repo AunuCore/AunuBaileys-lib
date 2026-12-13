@@ -7,6 +7,8 @@ export declare class TypedBus<Events extends Record<string, unknown>> {
     /** Number of listener failures swallowed because no error hook was set. */
     listenerErrorCount: number;
     constructor(onListenerError?: BusErrorHook<Events> | undefined);
+    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+    private assertRegistration;
     get isDisposed(): boolean;
     /** Subscribe; returns an unsubscribe function. */
     on<K extends keyof Events>(event: K, handler: BusHandler<Events[K]>): () => void;

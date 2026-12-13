@@ -6,8 +6,15 @@ export declare class ClientEventBridge implements DomainService {
     private readonly clientBus;
     private readonly serviceBus;
     readonly name = "event-bridge";
-    private readonly offs;
+    /** Live unsubscribe handles by client event, committed atomically by start(). */
+    private readonly subs;
+    /** True only while start() has committed; handlers of a retained (leaked) subscription stay inert while false. */
+    private active;
     constructor(clientBus: TypedBus<ClientEventMap>, serviceBus: TypedBus<ServiceEventMap>);
+    /** Subscribe one client event through a pinned, guarded read of the bus slot. */
+    private subscribe;
+    /** Run one unsubscribe in isolation; true when it released. */
+    private release;
     start(): void;
     dispose(): void;
 }

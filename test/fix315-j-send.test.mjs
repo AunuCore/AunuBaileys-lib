@@ -114,7 +114,8 @@ test('HB-1018 add. 1: whitespace chat, messageId and group member are refused be
 			hasCode('messages/invalid-input')
 		)
 		assert.equal(h.sent.length, 1, 'no whitespace frame ever left')
-		assert.deepEqual(h.state.encryptPeers, ['628222'], 'only the control encrypted')
+		// HB-1045: encryption targets the per-device session slot.
+		assert.deepEqual(h.state.encryptPeers, ['628222.0'], 'only the control encrypted')
 		assert.deepEqual(h.state.upserts, [`${PEER}/C0`], 'only the control committed')
 		assert.equal(h.svc.deadLetters().length, 0)
 	} finally {

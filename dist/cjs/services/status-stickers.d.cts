@@ -1,4 +1,4 @@
-import type { MessageKeyInput } from './message-proto.js';
+import { type MessageKeyInput } from './message-proto.js';
 export declare const STICKER_CONSTRUCTOR_DEFERRED_REASON = "wire shape not recorded in recon-1481 (family D-1481-E); encoding would require inventing wire fields";
 export declare const MUSIC_ALLOWLIST_DEFERRED_REASON = "default music host allowlist contents not recorded in recon-1481 (family D-1481-E); the check is fail-closed without a caller-supplied allowlist";
 /** Bounded collections (invariant A): a caller-supplied allowlist carries an explicit cap like every other list in the tree. */

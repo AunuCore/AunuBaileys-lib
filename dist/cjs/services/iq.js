@@ -14,11 +14,14 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.isCleanIdentifier = exports.MAX_IDENTIFIER_LENGTH = exports.GROUP_SERVER_JID = exports.isServerJid = exports.SERVER_JID = void 0;
 exports.iterateChildren = iterateChildren;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
-/** The server JID most iq namespaces are addressed to (wire fact; inbound from decodes as '@s.whatsapp.net' — see isServerJid, HB-1029). */
-exports.SERVER_JID = 's.whatsapp.net';
-/** True for the bare server JID in either spelling ('@s.whatsapp.net' as decoded inbound, 's.whatsapp.net' as some callers/fixtures write it) — HB-1029. */
-const isServerJid = (value) => value === exports.SERVER_JID || value === '@s.whatsapp.net';
+const thenable_js_1 = require("../kernel/thenable.js");
+/** The server JID most iq namespaces are addressed to (wire fact: the recorded flow addresses server iqs to the JID-pair form '@s.whatsapp.net' — an empty user on the server domain — and inbound results decode `from` the same way. HB-1035 addendum 4: the bare spelling 's.whatsapp.net' encoded as a plain token instead of a JID pair, and the w:p ping addressed that way went unanswered in two field captures while JID-pair-addressed housekeeping resolved). */
+exports.SERVER_JID = '@s.whatsapp.net';
+/** True for the server JID in either spelling ('@s.whatsapp.net' canonical, 's.whatsapp.net' as some callers/fixtures still write it) — HB-1029. */
+const isServerJid = (value) => value === exports.SERVER_JID || value === 's.whatsapp.net';
 exports.isServerJid = isServerJid;
 /** The group server JID used by group-level iq addressing (wire fact). */
 exports.GROUP_SERVER_JID = '@g.us';
@@ -32,7 +35,7 @@ exports.GROUP_SERVER_JID = '@g.us';
 // most MAX_IDENTIFIER_LENGTH chars with no whitespace or control
 // byte anywhere. Display text keeps its trim-empty guard elsewhere.
 exports.MAX_IDENTIFIER_LENGTH = 256;
-const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f]/;
+const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const isCleanIdentifier = (value) => typeof value === 'string' &&
     value.length > 0 &&
     value.length <= exports.MAX_IDENTIFIER_LENGTH &&
@@ -53,17 +56,70 @@ function* iterateChildren(node) {
     if (!node) {
         return;
     }
-    const content = node.content;
+    // HB-1004 addenda 136/143: a throwing content/tag/iterator
+    // getter on a wire-shaped node reads as "no (further)
+    // children" — the guarded-access contract of this section —
+    // instead of escaping raw into the parser above.
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return;
+    }
     if (!Array.isArray(content)) {
         return;
     }
-    for (const entry of content) {
-        if (typeof entry !== 'object' || entry === null) {
+    let iterator;
+    try {
+        iterator = content[Symbol.iterator]();
+    }
+    catch {
+        return;
+    }
+    for (;;) {
+        // HB-1004 addendum 158: the step's own done/value reads
+        // sat outside the guard, so a host-assembled iterator
+        // answering null — or a step whose done/value getter
+        // throws — escaped raw past the "no (further)
+        // children" contract above. The reads share the
+        // next() guard, and a non-object step ends the walk.
+        let step;
+        try {
+            step = iterator.next();
+        }
+        catch {
+            return;
+        }
+        if (typeof step !== 'object' || step === null) {
+            return;
+        }
+        let entry;
+        try {
+            if (step.done) {
+                return;
+            }
+            entry = step.value;
+        }
+        catch {
+            return;
+        }
+        // HB-975 addendum 40: an array carrying node
+        // properties is no child node — it decrypted and
+        // committed as an <enc> entry.
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
             continue;
         }
-        const tag = entry.tag;
+        const child = entry;
+        let tag;
+        try {
+            tag = child.tag;
+        }
+        catch {
+            continue;
+        }
         if (typeof tag === 'string') {
-            yield { tag, node: entry };
+            yield { tag, node: child };
         }
     }
 }
@@ -116,7 +172,15 @@ const textOf = (node) => {
     }
     // HB-1004 addendum 60: snapshot content once — re-reading it per
     // branch let a flipping getter change the answer's type mid-check.
-    const content = node.content;
+    // HB-1004 addendum 143: a throwing content getter reads as no
+    // text payload, like an absent one.
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return undefined;
+    }
     if (typeof content === 'string') {
         return content;
     }
@@ -142,26 +206,60 @@ const participantIdOf = (node) => {
     // verbatim under the trim-only guard. A jid/lid must be a clean
     // identifier; a bare phone number may still carry formatting
     // spaces (digits are extracted) but never control bytes.
+    // HB-682 addendum 2: a participant identity is bound to
+    // the user domains — a channel/group/broadcast address in
+    // a participant slot names no participant, yet it used to
+    // be emitted and entered rosters as a ghost member. A
+    // wrong-domain value falls through to the next identity
+    // source instead of being returned.
+    // HB-849 addendum 6: the userpart's canonical spelling was
+    // never checked — a leading-zero participant
+    // ('00628111@s.whatsapp.net', '00123@lid') entered rosters
+    // verbatim as a ghost member no canonical lookup could
+    // match, and a device suffix split one member into two
+    // roster entries. A participant is a decimal userpart in
+    // canonical spelling, device-stripped; a non-canonical
+    // value falls through to the next identity source.
+    const canonicalUserAddress = (value) => {
+        const kind = (0, identity_js_1.classifyAddress)(value);
+        if (kind !== 'user-pn' && kind !== 'user-lid') {
+            return undefined;
+        }
+        const parsed = (0, jid_js_1.parseJid)(value);
+        if (parsed === undefined || !/^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user)) {
+            return undefined;
+        }
+        return `${parsed.user}@${parsed.server}`;
+    };
     const jid = (0, exports.attrOf)(node, 'jid');
     if ((0, exports.isCleanIdentifier)(jid)) {
-        return jid;
+        const canonical = canonicalUserAddress(jid);
+        if (canonical !== undefined) {
+            return canonical;
+        }
     }
     const phoneNumber = (0, exports.attrOf)(node, 'phone_number');
-    if (phoneNumber && phoneNumber.length <= exports.MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f]/.test(phoneNumber)) {
+    if (phoneNumber && phoneNumber.length <= exports.MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(phoneNumber)) {
         if (phoneNumber.includes('@')) {
             if ((0, exports.isCleanIdentifier)(phoneNumber)) {
-                return phoneNumber;
+                const canonical = canonicalUserAddress(phoneNumber);
+                if (canonical !== undefined) {
+                    return canonical;
+                }
             }
         }
         else {
             const digits = phoneNumber.replace(/\D/g, '');
-            if (digits.length > 0) {
+            if (/^(?:0|[1-9][0-9]{0,31})$/.test(digits)) {
                 return `${digits}@s.whatsapp.net`;
             }
         }
     }
     const lid = (0, exports.attrOf)(node, 'lid');
-    return (0, exports.isCleanIdentifier)(lid) ? lid : undefined;
+    if ((0, exports.isCleanIdentifier)(lid) && (0, identity_js_1.classifyAddress)(lid) === 'user-lid') {
+        return canonicalUserAddress(lid);
+    }
+    return undefined;
 };
 exports.participantIdOf = participantIdOf;
 /** Text payload of the first child with the given tag. */
@@ -171,7 +269,16 @@ const childText = (node, tag) => {
 exports.childText = childText;
 /** A string attribute, or undefined when absent/not a string. */
 const attrOf = (node, name) => {
-    const value = node?.attrs?.[name];
+    // HB-1004 addenda 136/143: a throwing attrs getter reads as
+    // an absent attribute — parsers above already refuse or omit
+    // on absence, structurally.
+    let value;
+    try {
+        value = node?.attrs?.[name];
+    }
+    catch {
+        return undefined;
+    }
     return typeof value === 'string' && value.length > 0 ? value : undefined;
 };
 exports.attrOf = attrOf;
@@ -247,7 +354,7 @@ class IqClient {
         // a raw TypeError (mirrors the HB-776/HB-785 service guards).
         // Every service that builds its client here (newsletter,
         // mex-transport, privacy, business, …) inherits the guard.
-        if (typeof port !== 'object' || port === null) {
+        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'IqClient requires a session port', {});
         }
     }
@@ -270,7 +377,7 @@ class IqClient {
             },
             ...(content.length > 0 ? { content } : {})
         };
-        const result = await this.port.query(node, request.timeoutMs);
+        const result = await (0, thenable_js_1.adoptThenable)(this.port.query(node, request.timeoutMs));
         return (0, exports.requireIqResult)(result, `${request.xmlns}:${request.type}`);
     }
     /**
@@ -295,7 +402,7 @@ class IqClient {
                 queryId
             });
         }
-        const result = await this.port.query({
+        const result = await (0, thenable_js_1.adoptThenable)(this.port.query({
             tag: 'iq',
             attrs: { type: 'get', to: exports.SERVER_JID, xmlns: 'w:mex' },
             content: [
@@ -305,7 +412,7 @@ class IqClient {
                     content: new TextEncoder().encode(body)
                 }
             ]
-        });
+        }));
         (0, exports.requireIqResult)(result, 'w:mex');
         const resultChild = (0, exports.childOf)(result, 'result');
         const raw = (0, exports.textOf)(resultChild);

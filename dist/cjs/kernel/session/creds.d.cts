@@ -21,6 +21,10 @@ export interface RawCredentials {
     pairingEphemeralKeyPair?: RawKeyPair;
     pairingCodeRef?: Uint8Array;
     pairingCodeGeneratedAt?: number;
+    /** HB-1035 addendum 6: epoch-seconds mark of the last account-sync the server reported dirty; the dirty-clean reply carries the previous mark. */
+    lastAccountSyncTimestamp?: number;
+    /** HB-1035 addendum 6: opaque props hash from the last props reply, echoed on the next props query. */
+    lastPropHash?: string;
 }
 export interface Credentials {
     identityKey: KeyPairBytes;
@@ -37,7 +41,18 @@ export interface Credentials {
     pairingEphemeralKeyPair?: KeyPairBytes;
     pairingCodeRef?: Buffer;
     pairingCodeGeneratedAt?: number;
+    /** HB-1035 addendum 6: see RawCredentials. */
+    lastAccountSyncTimestamp?: number;
+    /** HB-1035 addendum 6: see RawCredentials. */
+    lastPropHash?: string;
 }
+/**
+ * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing
+ * attempt count, shared by the machine's budget cap and
+ * every store that persists the window — a count past it
+ * is a corrupt record, not a spent budget.
+ */
+export declare const MAX_PAIRING_ATTEMPTS = 1000;
 /**
  * Normalize one piece of key material to a Buffer of exactly
  * `expectedLength` bytes. Accepts Buffer/Uint8Array or a base64 string;
@@ -54,6 +69,22 @@ export declare const normalizeKeyMaterial: (input: KeyMaterialInput, expectedLen
 export declare const normalizeCredentials: (raw: RawCredentials) => Credentials;
 /** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
 export declare const snapshotCredentials: (creds: Credentials) => Credentials;
+/**
+ * HB-924 addendum 2: full content equality over every field
+ * snapshotCredentials carries — identity fields, key material,
+ * provisional pairing fields, and the session-sync marks
+ * (lastAccountSyncTimestamp, lastPropHash) alike. The late-save
+ * repair used to judge a timed-out save by identity alone, so a
+ * stale snapshot that differed from live only in a mark was
+ * treated as already persisted and the store silently regressed
+ * to it. Compared by content because snapshots are copies. A
+ * side that cannot be read (a throwing accessor, an
+ * unmeasurable byte view) is equal to nothing: the repair then
+ * runs, and its save re-validates through snapshotCredentials
+ * and fails structured, best-effort, instead of the divergence
+ * being skipped in silence.
+ */
+export declare const sameCredentialsSnapshot: (a: Credentials, b: Credentials) => boolean;
 /** Persistence boundary for credentials. Implementations must store atomically. */
 export interface CredsStore {
     load(): Promise<Credentials | undefined>;

@@ -36,17 +36,43 @@
 //   spec Bagian 7 budget) and exhausted/permanent failures land in an
 //   observable bounded dead-letter list (Bagian 7).
 import { randomBytes } from 'node:crypto';
+import { ACK_DECLINED } from '../client/client.js';
 import { classifyAddress } from '../identity/identity.js';
-import { KernelError, SessionError, SignalError, TransportError } from '../kernel/errors.js';
+import { parseJid } from '../kernel/codec/jid.js';
+import { KernelError, safeStringify, SessionError, SignalError, TransportError } from '../kernel/errors.js';
+import { intrinsicByteLength, safeErrorCode, safeErrorContext } from '../kernel/safe-render.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { assertAddressable, buildOutgoing, kindStampsMessageSecret, MentionReconciler, snapshotPlainValue } from './content.js';
-import { isInteropJid } from './interop.js';
+import { isInteropJid, parseInteropJid } from './interop.js';
+import { stanzaErrorOf } from './iq.js';
 import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js';
 import { parseMsmsgBotMessage } from './meta-ai.js';
 import { buildSenderKeyDistributionProto, contentKindOf, parseMessageProto } from './message-proto.js';
+/**
+ * HB-1004 addenda 132/139/147: read one host-supplied value,
+ * converting a throwing getter (or a Proxy trap) into the
+ * structured invalid-input refusal instead of letting the raw
+ * host throw escape the constructor snapshot.
+ */
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        throw new KernelError('messages/invalid-input', 'a host-supplied value could not be read (its accessor threw)');
+    }
+};
 const MAX_CHATS_IN_STORE = 1_000;
 /** Caps on one receipt stanza's participant entries and one media-retry stanza's copied attributes (HB-982 addendum 1), mirroring the 1024 participant bound on the other stanza surfaces: past it the surplus is dropped, never announced. */
 const MAX_RECEIPT_PARTICIPANTS = 1024;
+/** HB-982 addendum 46: raw child entries examined per stanza scan — the child caps count usable object children, so non-object entries ahead of a valid child no longer force a whole-array walk; this separate budget keeps every scan bounded. */
+const MAX_NODE_CHILDREN_EXAMINED = 8192;
+/** Device-identity blob cap, mirroring the creds boundary (HB-614 addendum 14). */
+const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024;
 const MAX_MEDIA_RETRY_ATTRS = 1024;
 const MAX_MESSAGES_PER_CHAT = 1_000;
 /**
@@ -106,25 +132,65 @@ const stanzaByteSize = (node) => {
         }
         seen.add(current);
         const currentNode = current;
-        if (typeof currentNode.tag !== 'string') {
+        // HB-1004 addendum 81: a throwing getter on tag/attrs/
+        // content used to kill the stanza synchronously in
+        // enqueueReceive with no event at all. A node that cannot
+        // be read counts as absent; the walk continues.
+        let tag;
+        try {
+            tag = currentNode.tag;
+        }
+        catch {
             continue;
         }
-        size += currentNode.tag.length;
-        if (currentNode.attrs !== undefined && typeof currentNode.attrs === 'object') {
+        if (typeof tag !== 'string') {
+            continue;
+        }
+        size += tag.length;
+        let attrs;
+        try {
+            attrs = currentNode.attrs;
+        }
+        catch {
+            attrs = undefined;
+        }
+        if (attrs !== undefined && typeof attrs === 'object' && attrs !== null) {
             // HB-982 addendum 13: charge per attribute and stop
             // at the budget instead of materialising every entry
             // of a hostile attrs object first.
-            for (const key of Object.keys(currentNode.attrs)) {
-                const value = currentNode.attrs[key];
+            let keys = [];
+            try {
+                keys = Object.keys(attrs);
+            }
+            catch {
+                keys = [];
+            }
+            for (const key of keys) {
+                let value;
+                try {
+                    value = attrs[key];
+                }
+                catch {
+                    continue;
+                }
                 size += key.length + (typeof value === 'string' ? value.length : 0) + 32;
                 if (size > MAX_RECEIVE_QUEUE_BYTES) {
                     return size;
                 }
             }
         }
-        const content = currentNode.content;
+        let content;
+        try {
+            content = currentNode.content;
+        }
+        catch {
+            continue;
+        }
         if (content instanceof Uint8Array) {
-            size += content.byteLength;
+            // HB-1004 addendum 77: charge the intrinsic length — a
+            // shadowed claim under the budget let a multi-MiB
+            // stanza ride the receive queue uncharged.
+            size += actualByteLength(content);
         }
         else if (typeof content === 'string') {
             size += content.length;
@@ -134,12 +200,85 @@ const stanzaByteSize = (node) => {
             // check the budget DURING the push — 100,000 children
             // used to be read and stacked in full before the
             // budget check below ever ran.
-            for (const child of content) {
-                size += 128;
-                if (size > MAX_RECEIVE_QUEUE_BYTES) {
-                    return size;
+            // HB-982 addendum 46: the walk also stops at the
+            // examined budget — element reads past it are charged
+            // from the array length alone (reading the length
+            // invokes no element getter), so a 20.000-entry junk
+            // content is not walked whole by the estimator after
+            // the stanza scans already capped their reads.
+            try {
+                let examined = 0;
+                for (const child of content) {
+                    examined += 1;
+                    if (examined > MAX_NODE_CHILDREN_EXAMINED) {
+                        // HB-742 addendum 3: the flat per-child
+                        // tail charge let large bodies parked
+                        // past the examined bound ride the
+                        // receive queue uncharged — a stanza
+                        // with thousands of tiny children ahead
+                        // of fat tail bodies was admitted at a
+                        // fraction of its retained size. The
+                        // tail is now sampled (bounded reads,
+                        // the last child always among them):
+                        // sampled children join the walk like
+                        // examined ones, and every unsampled
+                        // tail child is charged at the largest
+                        // direct body the samples actually
+                        // carried, so a fat tail charges its
+                        // real weight against the budget.
+                        const tailStart = examined - 1;
+                        const remaining = content.length - tailStart;
+                        const step = Math.max(1, Math.floor(remaining / 64));
+                        let sampled = 0;
+                        let sampledMaxBody = 0;
+                        const sampleAt = (index) => {
+                            let tailChild;
+                            try {
+                                tailChild = content[index];
+                            }
+                            catch {
+                                return;
+                            }
+                            sampled += 1;
+                            if (tailChild !== null && typeof tailChild === 'object') {
+                                try {
+                                    const tailContent = tailChild.content;
+                                    if (tailContent instanceof Uint8Array) {
+                                        sampledMaxBody = Math.max(sampledMaxBody, actualByteLength(tailContent));
+                                    }
+                                    else if (typeof tailContent === 'string') {
+                                        sampledMaxBody = Math.max(sampledMaxBody, tailContent.length);
+                                    }
+                                }
+                                catch {
+                                    // An unreadable sampled body
+                                    // charges as overhead only;
+                                    // the walk below reads the
+                                    // child again under its own
+                                    // guards.
+                                }
+                            }
+                            stack.push(tailChild);
+                        };
+                        for (let index = tailStart; index < content.length; index += step) {
+                            sampleAt(index);
+                        }
+                        if ((content.length - 1 - tailStart) % step !== 0) {
+                            sampleAt(content.length - 1);
+                        }
+                        size += sampled * 128 + (remaining - sampled) * Math.max(128, sampledMaxBody);
+                        break;
+                    }
+                    size += 128;
+                    if (size > MAX_RECEIVE_QUEUE_BYTES) {
+                        return size;
+                    }
+                    stack.push(child);
                 }
-                stack.push(child);
+            }
+            catch {
+                // HB-1004 addendum 81: a hostile content iterator
+                // counts as no further children, never a throw.
             }
         }
         if (size > MAX_RECEIVE_QUEUE_BYTES) {
@@ -177,9 +316,53 @@ const MAX_RETRY_RECEIPTS_PER_PEER = 500;
  * shape) poisons the committed record the duplicate-id guard
  * and the retry paths read back.
  */
-const copyStoredValue = (value, seen = new Map()) => {
+// HB-982 addendum 83: the copy carries the status-store
+// copyContentValue discipline — depth/node/byte budgets and
+// guarded reads. Unbounded recursion turned a 200.000-level
+// content into a raw RangeError out of upsert/get, and Proxy
+// ownKeys/iterator traps plus `new Uint8Array(proxyView)`
+// escaped as raw TypeErrors.
+const MAX_STORED_DEPTH = 64;
+const MAX_STORED_NODES = 10_000;
+const MAX_STORED_BYTES = 1024 * 1024;
+const storedByteLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
+const storedSubarray = Uint8Array.prototype.subarray;
+const copyStoredValue = (value, seen = new Map(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
+    if (depth > MAX_STORED_DEPTH) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value nests deeper than the copy depth cap', {});
+    }
+    budget.nodes += 1;
+    if (budget.nodes > MAX_STORED_NODES) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more nodes than the copy breadth cap', {});
+    }
     if (value instanceof Uint8Array) {
-        return new Uint8Array(value);
+        // Measure and copy intrinsically: a Proxy-wrapped view
+        // throws on the byteLength accessor, and a shadowed
+        // length lies to the byte budget.
+        let byteLength = -1;
+        try {
+            byteLength = storedByteLengthGetter === undefined ? value.byteLength : storedByteLengthGetter.call(value);
+        }
+        catch {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value carries an unmeasurable byte field', {});
+        }
+        budget.bytes += byteLength;
+        if (budget.bytes > MAX_STORED_BYTES) {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more bytes than the copy breadth cap', {});
+        }
+        try {
+            return new Uint8Array(storedSubarray.call(value, 0, byteLength));
+        }
+        catch {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored byte field could not be copied', {});
+        }
+    }
+    if (typeof value === 'string') {
+        budget.bytes += value.length;
+        if (budget.bytes > MAX_STORED_BYTES) {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more bytes than the copy breadth cap', {});
+        }
+        return value;
     }
     if (value === null || typeof value !== 'object') {
         return value;
@@ -189,23 +372,129 @@ const copyStoredValue = (value, seen = new Map()) => {
         return existing;
     }
     if (Array.isArray(value)) {
+        let arrayLength = -1;
+        try {
+            arrayLength = value.length;
+        }
+        catch {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value could not be read (an accessor threw)', {});
+        }
+        if (arrayLength > MAX_STORED_NODES) {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more nodes than the copy breadth cap', {});
+        }
         const copy = [];
         seen.set(value, copy);
-        for (const entry of value) {
-            copy.push(copyStoredValue(entry, seen));
+        try {
+            for (const entry of value) {
+                copy.push(copyStoredValue(entry, seen, depth + 1, budget));
+            }
+        }
+        catch (error) {
+            if (error instanceof KernelError) {
+                throw error;
+            }
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value could not be read (an accessor threw)', {});
         }
         return copy;
     }
     const copy = {};
     seen.set(value, copy);
-    for (const [key, entry] of Object.entries(value)) {
-        copy[key] = copyStoredValue(entry, seen);
+    let storedKeys;
+    try {
+        storedKeys = Object.keys(value);
+    }
+    catch {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value could not be read (an accessor threw)', {});
+    }
+    for (const key of storedKeys) {
+        budget.bytes += key.length;
+        if (budget.bytes > MAX_STORED_BYTES) {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more bytes than the copy breadth cap', {});
+        }
+        let entry;
+        try {
+            entry = value[key];
+        }
+        catch {
+            throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value could not be read (an accessor threw)', {});
+        }
+        // HB-507 addendum 3: defineProperty, not assignment —
+        // an own '__proto__' key assigned with copy[key] =
+        // set the copy's prototype instead of landing as an
+        // own property, silently dropping the key.
+        Object.defineProperty(copy, key, {
+            value: copyStoredValue(entry, seen, depth + 1, budget),
+            enumerable: true,
+            writable: true,
+            configurable: true
+        });
     }
     return copy;
+};
+// HB-1015 addendum 12: the in-memory store validates its
+// boundary like the service paths that feed it — a null record
+// used to throw a raw TypeError, a numeric id was coerced into
+// the string key and read back under '42', and a whitespace
+// chat id stored a record no lookup could name.
+const STORE_ID_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const reqStoreIdentifier = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_CLEAN_ATTR_LENGTH || STORE_ID_FORBIDDEN.test(value)) {
+        throw new KernelError('messages/invalid-input', `MemoryMessageStore ${what} must be a non-empty identifier string`, { what });
+    }
+    return value;
+};
+/** HB-974 addendum 26: epoch-millisecond ceiling (year 2100), the domain every other store boundary already takes. */
+const MAX_STORED_TIMESTAMP_MS = 4_102_444_800_000;
+/**
+ * HB-1004 addendum 161: copy the record ONCE, then validate and
+ * file the copy. The old shape validated locals it then discarded
+ * while upsert re-read `message.fromMe`/`message.id` for the key
+ * and copyStoredValue read them a third time — a changing getter
+ * filed the record under an id that was never validated, carrying
+ * a third id inside. The returned snapshot is the only value the
+ * store key and the stored record are built from.
+ */
+const snapshotStoredMessage = (message, chatId) => {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore upsert requires a stored message record', {});
+    }
+    const snapshot = copyStoredValue(message);
+    const id = snapshot['id'];
+    const recordChatId = snapshot['chatId'];
+    const from = snapshot['from'];
+    const fromMe = snapshot['fromMe'];
+    const timestamp = snapshot['timestamp'];
+    const content = snapshot['content'];
+    reqStoreIdentifier(id, 'message id');
+    reqStoreIdentifier(recordChatId, 'message chatId');
+    reqStoreIdentifier(from, 'message from');
+    // HB-1015 addendum 18: the record's own chatId must name the
+    // chat it is filed under — both were validated as identifiers
+    // but never compared, so a record filed in chat A could claim
+    // chat B and be unfindable through the chat it names.
+    if (recordChatId !== chatId) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore message chatId must match the chat it is filed under', {});
+    }
+    if (typeof fromMe !== 'boolean') {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore message fromMe must be a boolean', {});
+    }
+    // HB-974 addendum 26: the timestamp takes the epoch-ms domain
+    // (safe integer within year 2100) — 1e308 and 1.5 used to be
+    // stored verbatim and poison every downstream ordering/age
+    // computation.
+    if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > MAX_STORED_TIMESTAMP_MS) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore message timestamp must be an epoch-millisecond safe integer', {});
+    }
+    if (!content || typeof content !== 'object' || Array.isArray(content)) {
+        throw new KernelError('messages/invalid-input', 'MemoryMessageStore message content must be an object', {});
+    }
+    return snapshot;
 };
 export class MemoryMessageStore {
     chats = new BoundedMap({ maxEntries: MAX_CHATS_IN_STORE });
     upsert(chatId, message) {
+        reqStoreIdentifier(chatId, 'chatId');
+        const snapshot = snapshotStoredMessage(message, chatId);
         let chat = this.chats.get(chatId);
         if (chat === undefined) {
             chat = new BoundedMap({ maxEntries: MAX_MESSAGES_PER_CHAT });
@@ -218,9 +507,11 @@ export class MemoryMessageStore {
         // a retry receipt for our message would then be answered
         // 'not-in-store' off the peer's record. One id therefore holds
         // one record per direction.
-        chat.set(`${message.fromMe ? 'out' : 'in'}:${message.id}`, copyStoredValue(message));
+        chat.set(`${snapshot.fromMe ? 'out' : 'in'}:${snapshot.id}`, snapshot);
     }
     get(chatId, id) {
+        reqStoreIdentifier(chatId, 'chatId');
+        reqStoreIdentifier(id, 'message id');
         const chat = this.chats.get(chatId);
         if (chat === undefined) {
             return undefined;
@@ -235,12 +526,18 @@ export class MemoryMessageStore {
     }
     /** The inbound record only — the committed-check reads this side explicitly (HB-910). */
     getInbound(chatId, id) {
+        reqStoreIdentifier(chatId, 'chatId');
+        reqStoreIdentifier(id, 'message id');
         const record = this.chats.get(chatId)?.get(`in:${id}`);
         return record === undefined ? undefined : copyStoredValue(record);
     }
 }
 const DEDUP_LIMIT = 10_000;
 const DEAD_LETTER_LIMIT = 500;
+/** Server ack rejections remembered (HB-1043): parked rejections awaiting their commit, and surfaced ones kept so a repeated ack never dead-letters twice. Both bounded; eviction only forgets a rejection whose message is long settled. */
+const MAX_ACK_REJECTIONS = 1_000;
+/** Bare-form mirror fallbacks remembered when a mirror commit fails (HB-737 addendum 7): the duplicate-id guard consults the remembered content key when the store cannot answer for the bare form. Bounded like the ack tables; eviction only forgets a long-settled commit. */
+const MAX_MIRROR_FALLBACKS = 1_000;
 /** Send retry budget (spec Bagian 7): 5 attempts, exponential backoff from 1 s, factor 2, capped at 30 s. */
 const MAX_SEND_ATTEMPTS = 5;
 const SEND_BACKOFF_BASE_MS = 1_000;
@@ -392,6 +689,81 @@ const pruneDistributionMembers = (members) => {
     }
 };
 /**
+ * Shape-validate a provider-returned holder snapshot
+ * (HB-1044 addendum 1): the provider is host-supplied, so the
+ * snapshot that becomes the departure-detection baseline is
+ * read once into bounded, deduplicated holder lists — a
+ * malformed answer is no baseline at all, never a partially
+ * trusted one. Returns undefined for anything malformed.
+ */
+const validatedHoldersSnapshot = (snapshot) => {
+    if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+        return undefined;
+    }
+    const record = snapshot;
+    let keyId;
+    let holdersRaw;
+    let previousRaw;
+    try {
+        keyId = record['keyId'];
+        holdersRaw = record['holders'];
+        previousRaw = record['previousHolders'];
+    }
+    catch {
+        return undefined;
+    }
+    if (typeof keyId !== 'number' || !Number.isInteger(keyId) || keyId < 0 || keyId > 0xffffffff) {
+        return undefined;
+    }
+    const list = (value) => {
+        if (!Array.isArray(value)) {
+            return undefined;
+        }
+        const out = [];
+        const seen = new Set();
+        let examined = 0;
+        try {
+            for (const entry of value) {
+                examined += 1;
+                if (examined > MAX_DISTRIBUTION_MEMBERS * 64) {
+                    return undefined;
+                }
+                if (typeof entry !== 'string' ||
+                    entry.length === 0 ||
+                    entry.length > 256 ||
+                    entry.trim().length === 0 ||
+                    /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(entry)) {
+                    return undefined;
+                }
+                if (seen.has(entry)) {
+                    continue;
+                }
+                if (out.length >= MAX_DISTRIBUTION_MEMBERS) {
+                    return undefined;
+                }
+                seen.add(entry);
+                out.push(entry);
+            }
+        }
+        catch {
+            return undefined;
+        }
+        return out;
+    };
+    const holders = list(holdersRaw);
+    if (holders === undefined) {
+        return undefined;
+    }
+    if (previousRaw !== undefined) {
+        const previousHolders = list(previousRaw);
+        if (previousHolders === undefined) {
+            return undefined;
+        }
+        return { keyId, holders, previousHolders };
+    }
+    return { keyId, holders };
+};
+/**
  * Cap on a caller-supplied group member list (HB-970): every
  * member costs one sequential 1:1 encryption plus one
  * distribution stanza — each with its own retry budget — inside
@@ -401,6 +773,13 @@ const pruneDistributionMembers = (members) => {
  * bound.
  */
 const MAX_GROUP_MEMBERS = 256;
+/**
+ * Cap on caller-supplied address/id strings (HB-982 addendum 28):
+ * a chat JID, a message id and a group member are short by
+ * construction — a 200.000-character value used to frame, encrypt
+ * and commit verbatim. 256 matches the member-list bound above.
+ */
+const MAX_CALLER_STRING_LENGTH = 256;
 /** Per-message cap on 1:1 retry-receipt re-sends: a peer that keeps asking beyond this is answered with 'retry-limit', not another copy. */
 const MAX_MESSAGE_RETRY_RESENDS = 5;
 /**
@@ -504,58 +883,91 @@ export const buildBizCompanionNode = (content, privacyModeTs) => {
  */
 const MAX_CANONICAL_DEPTH = 32;
 const canonicalContentKey = (value, depth = 0, ancestors = new Set()) => {
-    if (value instanceof Uint8Array) {
-        return `bytes:${Array.from(value).join(',')}`;
-    }
-    if (value === null || typeof value !== 'object') {
-        if (typeof value === 'bigint') {
-            return undefined;
-        }
-        return JSON.stringify(value) ?? 'undefined';
-    }
-    if (depth > MAX_CANONICAL_DEPTH || ancestors.has(value)) {
-        return undefined;
-    }
-    ancestors.add(value);
+    // HB-1004 addendum 169: keying never throws — a throwing
+    // getter, ownKeys trap or iterator in host content escaped
+    // raw out of dropDeadLetter's rollback and silenced the
+    // retry outcome it was unwinding. Unkeyable content is
+    // undefined, exactly like the cycle/BigInt cases below:
+    // equality cannot be proven, so callers treat it as
+    // different. Each key is also read exactly once — the
+    // filter-then-read shape read every getter twice.
     try {
-        if (Array.isArray(value)) {
-            const parts = [];
-            for (const entry of value) {
-                const key = canonicalContentKey(entry, depth + 1, ancestors);
-                if (key === undefined) {
-                    return undefined;
-                }
-                parts.push(key);
-            }
-            return `[${parts.join(',')}]`;
+        if (value instanceof Uint8Array) {
+            return `bytes:${Array.from(value).join(',')}`;
         }
-        const record = value;
-        const parts = [];
-        for (const key of Object.keys(record).filter((name) => record[name] !== undefined).sort()) {
-            const childKey = canonicalContentKey(record[key], depth + 1, ancestors);
-            if (childKey === undefined) {
+        if (value === null || typeof value !== 'object') {
+            if (typeof value === 'bigint') {
                 return undefined;
             }
-            parts.push(`${JSON.stringify(key)}:${childKey}`);
+            return JSON.stringify(value) ?? 'undefined';
         }
-        return `{${parts.join(',')}}`;
+        if (depth > MAX_CANONICAL_DEPTH || ancestors.has(value)) {
+            return undefined;
+        }
+        ancestors.add(value);
+        try {
+            if (Array.isArray(value)) {
+                const parts = [];
+                for (const entry of value) {
+                    const key = canonicalContentKey(entry, depth + 1, ancestors);
+                    if (key === undefined) {
+                        return undefined;
+                    }
+                    parts.push(key);
+                }
+                return `[${parts.join(',')}]`;
+            }
+            const record = value;
+            const parts = [];
+            for (const key of Object.keys(record).sort()) {
+                const entry = record[key];
+                if (entry === undefined) {
+                    continue;
+                }
+                const childKey = canonicalContentKey(entry, depth + 1, ancestors);
+                if (childKey === undefined) {
+                    return undefined;
+                }
+                parts.push(`${JSON.stringify(key)}:${childKey}`);
+            }
+            return `{${parts.join(',')}}`;
+        }
+        finally {
+            ancestors.delete(value);
+        }
     }
-    finally {
-        ancestors.delete(value);
+    catch {
+        return undefined;
     }
 };
 const errorCodeOf = (err) => {
+    // HB-1004 addenda 108/109: read the code defensively — a
+    // throwing code getter escaped this classifier raw and
+    // silenced the receipt-failed/commit-failed events it feeds.
     if (err instanceof KernelError) {
-        return err.code;
+        return safeErrorCode(err) ?? 'messages/unknown-error';
     }
     return 'messages/unknown-error';
 };
 const isPermanent = (err) => {
     if (err instanceof KernelError) {
-        return (err.code.startsWith('content/') ||
-            err.code === 'messages/no-session' ||
-            err.code === 'messages/lock-timeout' ||
-            err.code === 'messages/invalid-input' ||
+        // HB-1004 addendum 109: pin the code once, read safely —
+        // re-reading a flipping/throwing code getter classified
+        // one failure under several codes at once.
+        const code = safeErrorCode(err);
+        if (code === undefined) {
+            return false;
+        }
+        return (code.startsWith('content/') ||
+            code === 'messages/no-session' ||
+            // The credentials verdict (HB-790 addenda 3 + 6):
+            // unreadable host credentials do not recover inside
+            // one send's retry budget — retrying only re-reads
+            // the same broken credentials before the identical
+            // refusal. The host retries once they recover.
+            code === 'messages/no-credentials' ||
+            code === 'messages/lock-timeout' ||
+            code === 'messages/invalid-input' ||
             // A caller-supplied bundle that fails validation
             // (HB-932): the bundle is deterministic input — the
             // same bytes fail signature/shape validation on every
@@ -563,7 +975,7 @@ const isPermanent = (err) => {
             // (and, on the group path, re-verifies the same curve
             // signatures up to fifteen times) before producing
             // the identical refusal.
-            err.code === 'signal/invalid-bundle' ||
+            code === 'signal/invalid-bundle' ||
             // A builder refusal from the protobuf writer
             // (HB-960 + addendum 1): 'session/bad-protobuf-value'
             // is raised for caller-determined content only — an
@@ -572,7 +984,7 @@ const isPermanent = (err) => {
             // input fails identically on every attempt, so the
             // code is permanent here, not a transient session
             // failure to burn the whole retry budget on.
-            err.code === 'session/bad-protobuf-value');
+            code === 'session/bad-protobuf-value');
     }
     return false;
 };
@@ -608,7 +1020,8 @@ const isTransient = (err) => err instanceof TransportError || err instanceof Ses
  * a transient signal failure and must flow into the retry budgets
  * as itself, never be re-labelled 'messages/no-session' permanent.
  */
-const isNoSessionSignalError = (err) => err instanceof SignalError && (err.code.includes('no-session') || /no sessions?\b/i.test(err.message));
+const isNoSessionSignalError = (err) => err instanceof SignalError &&
+    ((safeErrorCode(err) ?? '').includes('no-session') || /no sessions?\b/i.test(safeErrorMessage(err)));
 /**
  * True for the deterministic load-phase session failure
  * (HB-636 addendum 14): a stored session record that fails the
@@ -622,7 +1035,7 @@ const isNoSessionSignalError = (err) => err instanceof SignalError && (err.code.
  * contract) and fail fast as 'messages/no-session' instead of
  * burning the whole send retry budget on an identical failure.
  */
-const isCorruptSessionSignalError = (err) => err instanceof SignalError && err.code === 'signal/corrupt-session';
+const isCorruptSessionSignalError = (err) => err instanceof SignalError && safeErrorCode(err) === 'signal/corrupt-session';
 /**
  * Failure codes of a retry-receipt re-send that prove no frame ever
  * left (HB-614 addendum 2): the lock was never acquired, the input
@@ -683,6 +1096,19 @@ const actualByteLength = (value) => {
         return -1;
     }
 };
+// HB-1004 addendum 82: stringifying a foreign error can itself
+// throw (a throwing message getter, a hostile toString) — inside a
+// failure-capture catch that raw throw replaced the structured
+// failure being recorded. Render defensively and cap the text.
+const safeErrorMessage = (error) => {
+    try {
+        const text = error instanceof Error ? error.message : String(error);
+        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+    }
+    catch {
+        return 'unknown error';
+    }
+};
 /** Read a big-endian byte array back into a number; undefined when it is not a byte array of 1..6 bytes. */
 const uintFromBytesBE = (value) => {
     if (!(value instanceof Uint8Array) || actualByteLength(value) === 0 || actualByteLength(value) > 6) {
@@ -721,16 +1147,27 @@ const prefixedKeyBytes = (value) => {
     if (!(value instanceof Uint8Array)) {
         return undefined;
     }
+    let out;
     if (actualByteLength(value) === 33 && value[0] === 5) {
-        return new Uint8Array(value);
+        out = new Uint8Array(value);
     }
-    if (actualByteLength(value) === 32) {
-        const out = new Uint8Array(33);
+    else if (actualByteLength(value) === 32) {
+        out = new Uint8Array(33);
         out[0] = 5;
         out.set(value, 1);
-        return out;
     }
-    return undefined;
+    if (out === undefined) {
+        return undefined;
+    }
+    // HB-614 addendum 17: the all-zero point is not a curve
+    // public key — the parser handed it to the engine, whose
+    // verification refusal burned counted injection budget
+    // and suppressed the stale-registration reset. Refuse
+    // it here, like every other public-key boundary.
+    if (out.subarray(1).every((byte) => byte === 0)) {
+        return undefined;
+    }
+    return out;
 };
 /** A key id that fits the retry-receipt 3-byte id form. Zero is not a key id (HB-614 addendum 13): the signal engine rejects signed/one-time pre-key id 0, so a parser that accepts it builds a bundle the engine will refuse — after the bundle has already suppressed the stale-registration reset and burned counted injection budget. Parser and engine ranges must agree. */
 const isKeyId = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0xff_ff_ff;
@@ -741,20 +1178,150 @@ const isKeyId = (value) => typeof value === 'number' && Number.isInteger(value) 
  * slice(0, cap) read every element getter for nothing.
  */
 const nodeChildrenBounded = (node, cap) => {
-    if (!Array.isArray(node.content)) {
+    // HB-1004 addendum 81: a throwing content/tag getter used to
+    // kill the stanza (receipt/mediaretry updates vanished with
+    // no event). An unreadable node or child counts as absent.
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return [];
+    }
+    if (!Array.isArray(content)) {
         return [];
     }
     const children = [];
-    for (const child of node.content) {
-        if (child !== null && typeof child === 'object') {
-            children.push(child);
-            if (children.length >= cap) {
+    // HB-982 addendum 46: count EVERY entry examined, non-objects
+    // included — the cap used to count only collected object
+    // children, so 200.000 null entries were walked whole before
+    // a valid child behind them was reached.
+    let examined = 0;
+    try {
+        for (const child of content) {
+            examined += 1;
+            if (examined > MAX_NODE_CHILDREN_EXAMINED) {
                 break;
+            }
+            if (child !== null && typeof child === 'object' && !Array.isArray(child)) {
+                try {
+                    void child.tag;
+                }
+                catch {
+                    continue;
+                }
+                children.push(child);
+                if (children.length >= cap) {
+                    break;
+                }
             }
         }
     }
+    catch {
+        // A hostile content iterator ends the walk with what was read.
+    }
     return children;
 };
+/**
+ * Children carrying one of the named tags (HB-982 addendum 59):
+ * the cap counts only tag-matching children — capping the raw
+ * child scan first let junk siblings shadow the <keys> or
+ * <registration> child behind them, so a valid bundle tail was
+ * never reached. The walk stops as soon as the cap fills, and
+ * a separate examined budget bounds how much junk it reads
+ * through (the bundle levels keep the tight budget the
+ * addendum-20 read bound established).
+ */
+const nodeChildrenByTag = (node, tags, cap, examinedCap = MAX_NODE_CHILDREN_EXAMINED) => {
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return [];
+    }
+    if (!Array.isArray(content)) {
+        return [];
+    }
+    const children = [];
+    let examined = 0;
+    try {
+        for (const child of content) {
+            examined += 1;
+            if (examined > examinedCap) {
+                break;
+            }
+            // HB-975 addendum 40/46: an array carrying node
+            // properties is no node — it decrypted and
+            // committed as an <enc> child and injected as a
+            // <keys> bundle child.
+            if (child === null || typeof child !== 'object' || Array.isArray(child)) {
+                continue;
+            }
+            let tag;
+            try {
+                tag = child.tag;
+            }
+            catch {
+                continue;
+            }
+            if (typeof tag === 'string' && tags.has(tag)) {
+                // HB-1004 addendum 168: hand back a pinned
+                // snapshot, never the live child — the bundle
+                // parser re-read tag and content past this
+                // filter (child.tag again in its candidate
+                // filters, signatureNode.content four times
+                // across instanceof/length/every/copy), so a
+                // getter flipping between reads validated one
+                // value and injected another: an all-zero
+                // signature the shape check had just refused
+                // was injected, and a valid <keys> whose tag
+                // flipped after the filter was dropped whole.
+                // Tag, attrs and content are each read exactly
+                // once here; a content or attrs getter that
+                // throws pins as absent, exactly as an
+                // unreadable child already counted.
+                let pinnedContent;
+                try {
+                    pinnedContent = child.content;
+                }
+                catch {
+                    pinnedContent = undefined;
+                }
+                let pinnedAttrs;
+                try {
+                    pinnedAttrs = child.attrs;
+                }
+                catch {
+                    pinnedAttrs = {};
+                }
+                children.push({
+                    tag,
+                    attrs: pinnedAttrs !== null && typeof pinnedAttrs === 'object' && !Array.isArray(pinnedAttrs) ? pinnedAttrs : {},
+                    ...(pinnedContent !== undefined ? { content: pinnedContent } : {})
+                });
+                if (children.length >= cap) {
+                    break;
+                }
+            }
+        }
+    }
+    catch {
+        // A hostile content iterator ends the walk with what was read.
+    }
+    return children;
+};
+/** Examined budget for one retry-bundle level (HB-982 addendum 59): twice the 64-child matching cap, so junk siblings cannot shadow a valid tail yet the scan stays tight. */
+const MAX_BUNDLE_CHILDREN_EXAMINED = 128;
+/** Examined budget for recovery-bundle one-time pre-key candidates (HB-982 addendum 76): the candidate walk tried every entry of a host list unbounded — 200.000 invalid candidates were read whole before the valid tail. Twice the bundle-level budget, so a broken head still cannot shadow a valid candidate near it. */
+const MAX_RECOVERY_PREKEYS_EXAMINED = 256;
+const PARTICIPANTS_TAGS = new Set(['participants']);
+const RMR_TAGS = new Set(['rmr']);
+const REGISTRATION_TAGS = new Set(['registration']);
+const BUNDLE_TAGS = new Set(['registration', 'keys']);
+const BUNDLE_KEYS_TAGS = new Set(['type', 'identity', 'skey', 'prekey', 'key']);
+const BUNDLE_SKEY_TAGS = new Set(['id', 'value', 'signature']);
+const BUNDLE_PREKEY_TAGS = new Set(['id', 'value']);
 /**
  * One stanza attribute, read exactly once and pinned
  * (HB-1004 addendum 63): the typeof-check-then-read pattern
@@ -773,10 +1340,47 @@ const attrString = (node, name) => {
         return undefined;
     }
 };
-/** attrString plus the identifier predicate: blank or whitespace/control-bearing is absent (HB-1018 addenda 21/27). */
+/**
+ * HB-1004 addendum 81: one guarded snapshot of a stanza's
+ * children — a throwing content getter (or hostile iterator)
+ * reads as no children, so the stanza reaches its structured
+ * no-enc-node verdict instead of dying silently.
+ */
+const safeNodeChildren = (node) => {
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return [];
+    }
+    if (!Array.isArray(content)) {
+        return [];
+    }
+    const children = [];
+    // HB-982 addendum 46: the snapshot walk is examined-capped —
+    // copying a 200.000-entry content array whole (every element
+    // getter read) fed the bot/enc scan behind it. Entries past
+    // the budget are not materialised; the scans that consume
+    // this snapshot cap their own work far below it.
+    try {
+        for (const child of content) {
+            if (children.length >= MAX_NODE_CHILDREN_EXAMINED) {
+                break;
+            }
+            children.push(child);
+        }
+    }
+    catch {
+        // Keep what was read before the iterator failed.
+    }
+    return children;
+};
+/** attrString plus the identifier predicate: blank or whitespace/control-bearing is absent (HB-1018 addenda 21/27). HB-982 addendum 32: overlong values are absent too — a 1.000.000-char receipt participant was forwarded whole. */
+const MAX_CLEAN_ATTR_LENGTH = 1024;
 const cleanAttrString = (node, name) => {
     const value = attrString(node, name);
-    return value !== undefined && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+    return value !== undefined && value.length <= MAX_CLEAN_ATTR_LENGTH && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) ? value : undefined;
 };
 /**
  * Shape validation for a caller-supplied group member list
@@ -796,18 +1400,22 @@ const cleanAttrString = (node, name) => {
  * the same structured encrypt-failed verdict as a missing one.
  */
 const validatedCiphertext = (result, allowedKinds) => {
-    if (!result || typeof result !== 'object') {
+    // HB-975 addendum 47: an array is not a ciphertext result
+    // record, even when it carries kind/body properties.
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
         throw new SignalError('encrypt-failed', 'encryption produced no result object');
     }
     const record = result;
     const kind = record['kind'];
     const body = record['body'];
     if (typeof kind !== 'string' || !allowedKinds.includes(kind)) {
-        throw new SignalError('encrypt-failed', `encryption produced an unrecorded ciphertext kind "${String(kind)}"`, {
-            kind: String(kind)
+        throw new SignalError('encrypt-failed', `encryption produced an unrecorded ciphertext kind "${safeStringify(kind)}"`, {
+            kind: safeStringify(kind)
         });
     }
-    if (!(body instanceof Uint8Array) || body.length === 0) {
+    // HB-1004 addendum 78: intrinsic length — a shadowed claim let
+    // an actually-empty body frame as an empty <enc> child.
+    if (!(body instanceof Uint8Array) || actualByteLength(body) === 0) {
         throw new SignalError('encrypt-failed', 'encryption produced an empty or non-byte ciphertext body', {
             kind: kind
         });
@@ -815,19 +1423,19 @@ const validatedCiphertext = (result, allowedKinds) => {
     return { kind: kind, body: new Uint8Array(body) };
 };
 const validatedGroupCiphertext = (result) => {
-    if (!(result instanceof Uint8Array) || result.length === 0) {
+    if (!(result instanceof Uint8Array) || actualByteLength(result) === 0) {
         throw new SignalError('encrypt-failed', 'group encryption produced an empty or non-byte ciphertext body');
     }
     return new Uint8Array(result);
 };
 const validatedGroupSession = (result) => {
-    if (!result || typeof result !== 'object') {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
         throw new SignalError('encrypt-failed', 'group session creation produced no result object');
     }
     const record = result;
     const distributionMessage = record['distributionMessage'];
     const keyId = record['keyId'];
-    if (!(distributionMessage instanceof Uint8Array) || distributionMessage.length === 0) {
+    if (!(distributionMessage instanceof Uint8Array) || actualByteLength(distributionMessage) === 0) {
         throw new SignalError('encrypt-failed', 'group session creation produced an empty or non-byte distribution message');
     }
     if (typeof keyId !== 'number' || !Number.isSafeInteger(keyId) || keyId < 0) {
@@ -835,31 +1443,217 @@ const validatedGroupSession = (result) => {
     }
     return { distributionMessage: new Uint8Array(distributionMessage), keyId };
 };
+/**
+ * Address-domain bindings (HB-688 addendum 1 family): classifyAddress
+ * names the domain, but every ghost-address fix in this batch also
+ * needs the user part's shape — a user address is decimal digits, a
+ * group id is digits (optionally the creator-timestamp pair), a
+ * channel id is digits, and the one named broadcast is `status`.
+ * Anything else is an address no session, store key or receipt may
+ * be minted for.
+ */
+const DIGIT_USER_PART = /^\d+$/;
+/**
+ * HB-849 addendum 12: the digit bindings below carried no
+ * length cap — a 200-digit userpart passed every binding
+ * and rode out verbatim as a receipt identity no
+ * canonical lookup could name (every sibling binding
+ * caps the segment at 32 digits). The cap counts
+ * significant digits: leading zeros strip first, exactly
+ * as canonicalReceiptAddress canonicalises at emit, so a
+ * leading-zero spelling still binds and emits canonical.
+ */
+const isCappedDigitSegment = (segment) => DIGIT_USER_PART.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+const isUserAddress = (jid) => {
+    const kind = classifyAddress(jid);
+    return kind === 'user-pn' || kind === 'user-lid';
+};
+const isDigitUserAddress = (jid) => {
+    if (!isUserAddress(jid)) {
+        return false;
+    }
+    const parsed = parseJid(jid);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+};
+const isKnownChatAddress = (jid) => classifyAddress(jid) !== 'other';
+/**
+ * The interop address form is a recorded chat domain of its own
+ * (spec/wire-codec.md section 9.4): classifyAddress folds it into
+ * 'other', but an interop peer holds a real session and its
+ * traffic commits through this same pipeline — the binding
+ * recognises the recorded shape (digit user under an integrator
+ * prefix) instead of refusing it with the foreign domains.
+ */
+const isInteropChatAddress = (jid) => {
+    const parsed = parseInteropJid(jid);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+};
+const isDigitChatAddress = (jid) => {
+    if (isInteropChatAddress(jid)) {
+        return true;
+    }
+    const parsed = parseJid(jid);
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (classifyAddress(jid)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
+        case 'broadcast':
+            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
+        default:
+            return false;
+    }
+};
+/**
+ * HB-795 addendum 37: the canonical chat address a
+ * readMessages caller names, or undefined when the
+ * spelling names no recorded chat. The lookup and the
+ * wire receipt used to key on the caller's verbatim
+ * spelling, so a leading-zero or device spelling of the
+ * same chat silently missed the record committed under
+ * its canonical id, and a ghost domain resolved as a
+ * silent 0. The binding mirrors the chats layer's chat
+ * binding: a recorded chat domain (user, group, channel,
+ * broadcast and interop forms) with a canonical decimal
+ * userpart — each segment canonicalises (device and
+ * leading zeros drop) and must then fit the 32-digit
+ * segment cap. A bare digit string keys as its
+ * phone-number chat.
+ */
+const canonicalReadChatSegment = (segment) => {
+    if (!DIGIT_USER_PART.test(segment)) {
+        return undefined;
+    }
+    const canonical = segment.replace(/^0+(?=\d)/, '');
+    return /^(?:0|[1-9][0-9]{0,31})$/.test(canonical) ? canonical : undefined;
+};
+const canonicalReadChatId = (value) => {
+    const interop = parseInteropJid(value);
+    if (interop !== undefined) {
+        const user = canonicalReadChatSegment(interop.user);
+        return user === undefined ? undefined : `${interop.integrator}-${user}@${interop.server}`;
+    }
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        const bare = canonicalReadChatSegment(value);
+        return bare === undefined ? undefined : `${bare}@s.whatsapp.net`;
+    }
+    const segments = parsed.user.split('-');
+    switch (classifyAddress(value)) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter': {
+            const user = segments.length === 1 ? canonicalReadChatSegment(segments[0]) : undefined;
+            return user === undefined ? undefined : `${user}@${parsed.server}`;
+        }
+        case 'group': {
+            if (segments.length > 2) {
+                return undefined;
+            }
+            const canonical = segments.map(canonicalReadChatSegment);
+            return canonical.some((segment) => segment === undefined) ? undefined : `${canonical.join('-')}@g.us`;
+        }
+        case 'broadcast': {
+            if (parsed.user === 'status') {
+                return 'status@broadcast';
+            }
+            const user = segments.length === 1 ? canonicalReadChatSegment(segments[0]) : undefined;
+            return user === undefined ? undefined : `${user}@broadcast`;
+        }
+        default:
+            return undefined;
+    }
+};
+/**
+ * HB-795 addendum 34: one receipt identity, several
+ * spellings (device suffix, leading zeros) — the receipt
+ * emit and its dedupe keyed on the verbatim string, so the
+ * same member twice spelled earned two receipts under
+ * ghost identities no canonical lookup could match. The
+ * canonical spelling drops the device and the leading
+ * zeros (per hyphen segment for group ids); the named
+ * broadcast keeps its name. Callers bind the address
+ * first (isDigitChatAddress / isDigitUserAddress), so the
+ * segments here are decimal or the one recorded name.
+ */
+const canonicalReceiptAddress = (jid) => {
+    const interop = parseInteropJid(jid);
+    if (interop !== undefined) {
+        return `${interop.integrator}-${interop.user.replace(/^0+(?=\d)/, '')}@${interop.server}`;
+    }
+    const parsed = parseJid(jid);
+    if (parsed === undefined) {
+        return jid;
+    }
+    if (parsed.user === 'status' && parsed.server === 'broadcast') {
+        return 'status@broadcast';
+    }
+    const user = parsed.user
+        .split('-')
+        .map((segment) => segment.replace(/^0+(?=\d)/, ''))
+        .join('-');
+    return `${user}@${parsed.server}`;
+};
+/** Receipt types the wire record carries (HB-723 addendum 1): an unrecorded type is omitted, never echoed verbatim. */
+const RECORDED_RECEIPT_TYPES = new Set(['read', 'read-self', 'played', 'played-self', 'sender', 'retry', 'mediaretry']);
 const assertValidGroupMembers = (members) => {
     if (!Array.isArray(members)) {
         throw new KernelError('messages/invalid-input', 'send option groupMembers must be an array of member JIDs when supplied', {
             groupMembersType: typeof members
         });
     }
-    let memberCount = 0;
+    // HB-982 addendum 60: the cap counts unique validated
+    // members — counting raw entries first refused a list of
+    // 257 copies of one member although the distribution set
+    // never grows. A separate examined budget keeps a lying
+    // iterator bounded (HB-970 addendum 1: the refusal still
+    // lands during the iteration, not after a full walk).
+    const seenMembers = new Set();
+    let examinedMembers = 0;
     for (const member of members) {
-        // HB-970 addendum 1: the cap is checked DURING the
-        // iteration — validating all 100,000 elements first and
-        // only then refusing read every getter for nothing.
-        memberCount++;
-        if (memberCount > MAX_GROUP_MEMBERS) {
+        examinedMembers++;
+        if (examinedMembers > MAX_GROUP_MEMBERS * 64) {
             throw new KernelError('messages/invalid-input', `send option groupMembers must contain at most ${MAX_GROUP_MEMBERS} members`, {
-                memberCount
+                memberCount: examinedMembers
             });
         }
         // HB-1018 addendum 1: a whitespace-bearing member is no
         // address either — the length-only guard distributed the
         // sender key to a ghost peer named ' '.
-        if (typeof member !== 'string' || member.length === 0 || /[\s\u0000-\u001f\u007f]/.test(member)) {
+        // HB-982 addendum 28: the member STRING is capped too, not
+        // only the list count.
+        if (typeof member !== 'string' || member.length === 0 || member.length > MAX_CALLER_STRING_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(member)) {
             throw new KernelError('messages/invalid-input', 'send option groupMembers must contain only non-empty string JIDs', {
                 memberType: typeof member
             });
         }
+        // HB-762 addendum 1: a member outside the user domains
+        // (a channel, the group itself, a foreign domain) still
+        // received the sender-key distribution — encrypted under
+        // the domain-stripped peer id, which collides with the
+        // session space of a real user carrying the same digits.
+        // Only a digit user address may be distributed to.
+        if (!isDigitUserAddress(member)) {
+            throw new KernelError('messages/invalid-input', 'send option groupMembers must contain only user JIDs', {
+                memberType: typeof member
+            });
+        }
+        if (seenMembers.has(member)) {
+            continue;
+        }
+        if (seenMembers.size >= MAX_GROUP_MEMBERS) {
+            throw new KernelError('messages/invalid-input', `send option groupMembers must contain at most ${MAX_GROUP_MEMBERS} members`, {
+                memberCount: seenMembers.size + 1
+            });
+        }
+        seenMembers.add(member);
     }
 };
 /** Content kinds whose slot carries a media descriptor (mirrors the media scope recorded in content.ts). */
@@ -890,14 +1684,29 @@ const assertMediaSlotSendable = (slot, kind) => {
     if (slot === null || typeof slot !== 'object') {
         return;
     }
+    // HB-1004 addendum 152: the slot reads are guarded and the
+    // byte gates read the intrinsic length — a Proxy-wrapped
+    // 1-byte mediaKey claiming 32 passed this HB-973 gate, so
+    // keyless media recorded the false success the gate exists
+    // to refuse, and a throwing mediaKey getter escaped raw
+    // from the send path. An unreadable field counts as
+    // absent, so the gate refuses below.
     const record = slot;
-    const mediaKey = record['mediaKey'];
-    if (mediaKey instanceof Uint8Array && mediaKey.length === 32) {
+    const read = (key) => {
+        try {
+            return record[key];
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const mediaKey = read('mediaKey');
+    if (mediaKey instanceof Uint8Array && intrinsicByteLength(mediaKey) === 32) {
         return;
     }
-    const plain = record['fileSha256'];
-    const enc = record['fileEncSha256'];
-    if (plain instanceof Uint8Array && enc instanceof Uint8Array && plain.length === 32 && enc.length === 32) {
+    const plain = read('fileSha256');
+    const enc = read('fileEncSha256');
+    if (plain instanceof Uint8Array && enc instanceof Uint8Array && intrinsicByteLength(plain) === 32 && intrinsicByteLength(enc) === 32) {
         let equal = true;
         for (let index = 0; index < 32; index += 1) {
             if (plain[index] !== enc[index]) {
@@ -936,8 +1745,21 @@ const assertSendableMediaAtDepth = (content, depth) => {
     }
     const kind = contentKindOf(content);
     const record = content;
+    // HB-1004 addendum 152: the walk's record reads are guarded
+    // — a throwing slot getter escaped raw from the send path
+    // before the gate could judge. An unreadable slot is left
+    // for the encoder's own structural verdicts, exactly like
+    // a slot that is not a readable record.
+    const read = (holder, key) => {
+        try {
+            return holder[key];
+        }
+        catch {
+            return undefined;
+        }
+    };
     if (SEND_MEDIA_KINDS.has(kind)) {
-        assertMediaSlotSendable(record[kind], kind);
+        assertMediaSlotSendable(read(record, kind), kind);
         return;
     }
     // HB-973 addendum 4: a forward encodes its inner content
@@ -945,9 +1767,9 @@ const assertSendableMediaAtDepth = (content, depth) => {
     // nested through further forwards or a composite kind) records
     // the same false success as a top-level slot.
     if (kind === 'forward') {
-        const forward = record['forward'];
+        const forward = read(record, 'forward');
         if (forward !== null && typeof forward === 'object' && !Array.isArray(forward)) {
-            const inner = forward['content'];
+            const inner = read(forward, 'content');
             if (inner !== null && typeof inner === 'object') {
                 assertSendableMediaAtDepth(inner, depth + 1);
             }
@@ -959,13 +1781,13 @@ const assertSendableMediaAtDepth = (content, depth) => {
     // hash pair) outside the media core, so the same keyless
     // non-plaintext verdict applies to the wallpaper slot itself.
     if (kind === 'chatTheme') {
-        const theme = record['chatTheme'];
+        const theme = read(record, 'chatTheme');
         if (theme !== null && typeof theme === 'object' && !Array.isArray(theme)) {
-            const wallpaper = theme['wallpaper'];
+            const wallpaper = read(theme, 'wallpaper');
             if (wallpaper !== null &&
                 typeof wallpaper === 'object' &&
                 !Array.isArray(wallpaper) &&
-                wallpaper['kind'] === 'customImage') {
+                read(wallpaper, 'kind') === 'customImage') {
                 assertMediaSlotSendable(wallpaper, 'chatTheme');
             }
         }
@@ -975,13 +1797,13 @@ const assertSendableMediaAtDepth = (content, depth) => {
     if (nested === undefined) {
         return;
     }
-    const composite = record[kind];
+    const composite = read(record, kind);
     if (composite === null || typeof composite !== 'object') {
         return;
     }
     const compositeRecord = composite;
     for (const [slotName, slotKind] of nested) {
-        assertMediaSlotSendable(compositeRecord[slotName], slotKind);
+        assertMediaSlotSendable(read(compositeRecord, slotName), slotKind);
     }
 };
 /**
@@ -993,7 +1815,16 @@ const assertSendableMediaAtDepth = (content, depth) => {
 export const assertSendableMedia = (content) => {
     assertSendableMediaAtDepth(content, 0);
 };
-/** The signal peer id for a JID: its user part, device-stripped. */
+/**
+ * The bare peer name for a JID: its user part, device-stripped.
+ * This is the cross-form bookkeeping identity (dedup keys, lock
+ * forms, queue keys, retry budgets): every spelling of one peer
+ * account — bare, device form, linked alternate — names the same
+ * account there, and splitting those keys per device would break
+ * the cross-form guarantees of HB-556 addendum 4, HB-627
+ * addendum 6 and HB-1042. Session addressing does NOT use this
+ * form; see sessionPeerIdFromJid (HB-1045).
+ */
 export const peerIdFromJid = (jid) => {
     const at = jid.lastIndexOf('@');
     const userPart = at > 0 ? jid.slice(0, at) : jid;
@@ -1001,12 +1832,78 @@ export const peerIdFromJid = (jid) => {
     return colon > 0 ? userPart.slice(0, colon) : userPart;
 };
 /**
+ * The device index a JID carries (HB-1045): the decimal suffix
+ * after the user part's colon, normalised through Number so
+ * ':05' and ':5' name one device. The bare form is the primary
+ * device, index 0 — the same device an explicit ':0' names, so
+ * the two spellings share one session slot. A suffix the signal
+ * layer cannot key (non-decimal, or past its 0..255 device
+ * range) answers undefined: no real device address carries one,
+ * and the session derivation below then keeps the legacy bare
+ * name instead of minting an address the provider must refuse.
+ */
+const deviceIndexOf = (jid) => {
+    const at = jid.lastIndexOf('@');
+    const userPart = at > 0 ? jid.slice(0, at) : jid;
+    const colon = userPart.lastIndexOf(':');
+    if (colon <= 0) {
+        return 0;
+    }
+    const deviceText = userPart.slice(colon + 1);
+    if (!/^\d+$/.test(deviceText)) {
+        return undefined;
+    }
+    const device = Number(deviceText);
+    return Number.isSafeInteger(device) && device <= 255 ? device : undefined;
+};
+/** One session peer id from a bare peer name and a device index (HB-1045); an unkeyable device keeps the legacy bare name. */
+const sessionPeerIdOfName = (name, device) => device === undefined ? name : `${name}.${device}`;
+/**
+ * The signal session peer id for a JID (HB-1045): `name.device`,
+ * preserving the device the bare peer name strips. Every device
+ * of a peer holds its own identity and session, and the provider
+ * keys sessions and identity pins per `name.device` — deriving
+ * the bare name here collapsed a companion device's pre-key
+ * message into the primary device's slot, where the trust check
+ * refused it, the failure counter escalated, and the recovery
+ * reset deleted the healthy primary session; the companion then
+ * pinned and the primary was refused in turn, so no session
+ * survived while both devices were active. The bare JID form is
+ * the primary device (`name.0`).
+ */
+export const sessionPeerIdFromJid = (jid) => sessionPeerIdOfName(peerIdFromJid(jid), deviceIndexOf(jid));
+/**
+ * The pre-HB-1045 session slot for a peer name: the bare name
+ * itself, which the provider reads as device 1. Sessions and
+ * sender-key state established before the per-device derivation
+ * sit in this slot, so the session lookups consult it as a
+ * last-resort candidate when the per-device slot holds no state
+ * — an in-flight chain keeps decrypting instead of being orphaned
+ * by the re-keying.
+ */
+const legacySessionPeerIdOfName = (name) => name;
+/** A JID re-spelled with another JID's device (HB-1045): the retry re-send targets the device that asked, under the stored chat's name and server. */
+const withDeviceOfJid = (jid, deviceSource) => {
+    const device = deviceIndexOf(deviceSource);
+    if (device === undefined || device === deviceIndexOf(jid)) {
+        return jid;
+    }
+    const at = jid.lastIndexOf('@');
+    if (at <= 0) {
+        return jid;
+    }
+    return device === 0 ? `${peerIdFromJid(jid)}@${jid.slice(at + 1)}` : `${peerIdFromJid(jid)}:${device}@${jid.slice(at + 1)}`;
+};
+/**
  * The device-stripped (bare) form of a JID, or undefined when the
  * JID carries no device part (HB-556 addendum 4): the identity map
- * stores its keys device-stripped and the signal layer keys peers
- * by the stripped id, so the bare form names the SAME peer as its
- * device form — a lock set that omits it lets a send to the device
- * form run concurrently with a send to the bare form.
+ * stores its keys device-stripped, so the bare form names the SAME
+ * peer account as its device form for lock, dedup and store
+ * bookkeeping — a lock set that omits it lets a send to the device
+ * form run concurrently with a send to the bare form. Session
+ * addressing is per device since HB-1045; the bare form's role
+ * here is the cross-form bookkeeping equivalence, not a session
+ * slot.
  */
 const deviceStrippedJid = (jid) => {
     const at = jid.lastIndexOf('@');
@@ -1044,15 +1941,39 @@ const stanzaTypeFor = (kind) => {
  * whatever its then() returns (HB-676 addendum 40): a foreign
  * then() may return a rejected promise, which Promise.resolve
  * assimilation alone discards as an unhandled rejection.
+ * HB-676 addendum 80: the local one-level isolation settled
+ * only the first returned thenable — a two-level thenable
+ * (its then() returning a thenable whose own then() returns a
+ * rejected promise) still orphaned the innermost rejection on
+ * the onContent and receipt handoff paths. Adoption through
+ * the kernel helper settles the return chain recursively;
+ * the trailing swallow keeps a throwing settlement callback
+ * from orphaning, exactly as the one-level shape did.
  */
 const settleThenable = (result, onFulfilled, onRejected) => {
-    const returned = result.then(onFulfilled, onRejected);
-    if (returned !== null &&
-        (typeof returned === 'object' || typeof returned === 'function') &&
-        typeof returned.then === 'function') {
-        void Promise.resolve(returned).then(undefined, () => { });
-    }
+    void adoptThenable(result).then(onFulfilled, onRejected).then(undefined, () => { });
 };
+/**
+ * Settle one host bus emit result (HB-676 addendum 80): emit
+ * is typed void, so an async host bus is type-legal — its
+ * rejected promise used to orphan at every busEmit site.
+ * Adoption settles the result and its return chain; plain
+ * (non-thenable) results settle trivially, and a throwing
+ * `then` getter rejects the adopted promise into the swallow
+ * instead of escaping the emit site raw.
+ */
+const settleEmitResult = (result) => {
+    void adoptThenable(result).then(undefined, () => { });
+};
+/**
+ * Wrap one bound signal method so its result is adopted
+ * (HB-676 addenda 53/59/60/66/67/73): every signal call this
+ * service awaits used to assimilate a foreign thenable natively,
+ * discarding whatever its then() returned — a then() handing
+ * back a rejected promise orphaned that rejection even when the
+ * signal operation itself succeeded.
+ */
+const adoptSignalMethod = (fn) => (...args) => adoptThenable(fn(...args));
 export class MessagesService {
     name = 'messages';
     /**
@@ -1077,10 +1998,25 @@ export class MessagesService {
     portSendNodeTracked;
     portIdentity;
     busOn;
+    busEmit;
+    // The same bound emit viewed with the service event map
+    // (HB-1004 addendum 154): service-map sites used to read a
+    // fresh `emit` off the bus per call, so a getter-backed
+    // host bus threw past a landed commit and swallowed the
+    // reaction announce and the content hook behind it.
+    serviceBusEmit;
     storeUpsertFn;
     storeGetFn;
     storeGetInboundFn;
     signal;
+    /**
+     * Whether the host provider really implements peerSessionInfo
+     * (HB-1039 addendum 1): the adopted stand-in answers undefined
+     * either way, and the alternate-form fallback gate must tell
+     * "the provider cannot introspect" from "no session stored" —
+     * only the second is evidence about a fallback slot.
+     */
+    peerSessionInfoAvailable;
     sleep;
     lockTimeoutMs;
     lockAbandonMs;
@@ -1104,6 +2040,14 @@ export class MessagesService {
         }
     });
     deadLetterList = [];
+    /** Error acks parked before their outbound commit landed (HB-1043): the ack handler parks first, then looks the record up, so a commit racing the ack either finds the parked rejection or leaves a record the lookup finds. Keyed by structured chat+id, one entry per address form. */
+    pendingAckRejections = new BoundedMap({ maxEntries: MAX_ACK_REJECTIONS });
+    /** Rejections already surfaced as event + dead letter (HB-1043), so a repeated ack for the same message never records twice. */
+    surfacedAckRejections = new BoundedMap({ maxEntries: MAX_ACK_REJECTIONS });
+    /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. */
+    distributionAckTracking = new BoundedMap({ maxEntries: MAX_ACK_REJECTIONS });
+    /** Content keys of commits whose bare-form mirror failed (HB-737 addendum 7), keyed by structured bare chat+id, so the duplicate-id guard stays able to judge a bare-form re-send the store cannot answer for. */
+    mirrorFallbacks = new BoundedMap({ maxEntries: MAX_MIRROR_FALLBACKS });
     /**
      * Per-stanza pinned attributes (HB-1004 addendum 63): the
      * enqueue gate and the handler each read attrs.from, so a
@@ -1127,12 +2071,16 @@ export class MessagesService {
     /**
      * Groups whose current sender-key distribution is known delivered,
      * per member peer id. Keyed by the sender-key id, the chain's
-     * stable identity (the distribution bytes themselves are a
-     * creation-time snapshot, so they are stable too). A group send
+     * stable identity (the distribution bytes encode the chain's
+     * running iteration since HB-1044, so the key id — not the
+     * bytes — is what stays stable across sends). A group send
      * consults this before distributing: members already recorded are
      * skipped, members that failed are retried on the next send, and a
      * rotated chain (a new key id) invalidates the record so everyone
-     * is re-supplied.
+     * is re-supplied. The record doubles as the membership memory
+     * for shrink detection (HB-1044): a recorded holder absent from
+     * a send's member list triggers a sender-key rotation before
+     * that send distributes.
      * `previousMembers` (HB-541 addendum 1) are members of the
      * previous chain who have not yet received the new one: after a
      * rotation they stay answerable to retry receipts, and each one
@@ -1144,7 +2092,17 @@ export class MessagesService {
      */
     distributionDelivered = new Map();
     /**
-     * Sender-key distributions currently in flight (HB-981): the
+     * Groups whose persisted holder snapshot (HB-1044 addendum
+     * 1) this service instance has already consulted: the
+     * snapshot hydrates the delivery record above on first
+     * group use after a restart, so departure detection
+     * compares against the holders recorded before the restart
+     * instead of a fresh baseline. Bounded like the record map.
+     */
+    holdersHydrated = new Set();
+    /**
+     * Sender-key distributions currently in flight, counted per
+     * group (HB-981, per-group since addendum 2): the
      * lock-abandon watchdog in send() consults this before
      * releasing a chat lock — a group send whose distribution
      * phase is still actively running must not lose its lock,
@@ -1153,8 +2111,34 @@ export class MessagesService {
      * the abandon horizon, and releasing the lock mid-distribution
      * lets the next send to the group interleave its frames ahead
      * of this one, breaking per-chat serialisation (invariant C).
+     * The count is keyed by group: a service-global counter let
+     * one group's distribution hold the abandon of an unrelated
+     * stuck chat. Entries are deleted when their count reaches
+     * zero, so the map is bounded by the distributions actually
+     * running.
      */
-    groupDistributionInFlight = 0;
+    groupDistributionInFlight = new Map();
+    noteGroupDistributionStart(groupId) {
+        this.groupDistributionInFlight.set(groupId, (this.groupDistributionInFlight.get(groupId) ?? 0) + 1);
+    }
+    noteGroupDistributionEnd(groupId) {
+        const remaining = (this.groupDistributionInFlight.get(groupId) ?? 0) - 1;
+        if (remaining <= 0) {
+            this.groupDistributionInFlight.delete(groupId);
+        }
+        else {
+            this.groupDistributionInFlight.set(groupId, remaining);
+        }
+    }
+    /** Whether a sender-key distribution for any of these address forms is in flight. */
+    groupDistributionInFlightFor(forms) {
+        for (const form of forms) {
+            if ((this.groupDistributionInFlight.get(form) ?? 0) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
     retryCountsEvicted = new BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
     retryCounts = new BoundedMap({
@@ -1219,6 +2203,38 @@ export class MessagesService {
      * swallowed by the dedup early-return. Same bound as the dedup map.
      */
     receipted = new BoundedMap({ maxEntries: DEDUP_LIMIT });
+    /**
+     * Bot payloads still pending per (chat, canonical sender,
+     * id) (HB-1038 addendum 1). The durable flag rides the
+     * store record, whose slot is keyed chat+id alone — in a
+     * group, a participant reusing another's id overwrites
+     * that record, so the flag alone cannot say WHOSE payload
+     * pends: one participant's redelivery consumed and
+     * cleared another's flag and the victim's payload was
+     * receipted away unannounced. This sender-namespaced map
+     * is the in-process authority; the durable flag still
+     * covers a restart, but only behind the sender-match
+     * gate in retryPendingBotMsmsg. Bounded oldest-first
+     * (invariant A): an evicted entry degrades to the
+     * sender-gated durable flag.
+     */
+    botPendingSenders = new BoundedMap({ maxEntries: DEDUP_LIMIT });
+    /**
+     * Dedup keys whose announce already left (HB-698
+     * addendum 33): the post-commit sites mark a key here
+     * as its upsert (or bot announce) goes out, so an owed
+     * entry is only ever recorded for a message the host
+     * was never told about. Same bound as the dedup map.
+     */
+    announcedKeys = new BoundedMap({ maxEntries: DEDUP_LIMIT });
+    /**
+     * Announces still owed after a dispose-before-restart
+     * commit (HB-698 addendum 33), one entry per dedup key
+     * form, discharged by the redelivery dedup catches.
+     * Bounded like the dedup map: an evicted entry degrades
+     * to the old receipt-only redelivery for that message.
+     */
+    announceOwed = new BoundedMap({ maxEntries: DEDUP_LIMIT });
     /**
      * Consecutive decrypt-failure counts per (chat, canonical peer)
      * pair (O-1470-A; keying per channel since HB-630 — a sender's
@@ -1315,6 +2331,7 @@ export class MessagesService {
     notificationUnsubscribe;
     unsubscribe;
     receiptUnsubscribe;
+    ackUnsubscribe;
     settingsUnsubscribe;
     disposed = false;
     started = false;
@@ -1382,7 +2399,28 @@ export class MessagesService {
         catch {
             return Date.now();
         }
-        return Number.isFinite(value) ? value : Date.now();
+        // HB-974 addendum 14: finite is not a timestamp — a
+        // negative or astronomical reading reached the wire
+        // as t="-5" / t="100000000000000000" and the store
+        // as a poisoned timestamp. The epoch domain is
+        // 0..MAX_WIRE_TIMESTAMP_SECONDS (in milliseconds);
+        // anything outside it degrades to the wall clock,
+        // like a non-finite reading.
+        return Number.isFinite(value) && value >= 0 && value <= MAX_WIRE_TIMESTAMP_SECONDS * 1000 ? value : Date.now();
+    }
+    /**
+     * The stanza's own `t` as a commit timestamp (HB-1019
+     * addendum 4), sanitised exactly like the newsletter
+     * path: a finite in-range epoch-seconds value scales to
+     * milliseconds; anything else degrades to receive time.
+     * The signal-path commit used receive time always, so an
+     * offline backlog message was stamped with its delivery
+     * moment and sorted after history it preceded.
+     */
+    stanzaTimestampMs(node) {
+        const tRaw = this.pinnedAttr(node, 't');
+        const tAttr = tRaw !== undefined ? Number(tRaw) : Number.NaN;
+        return Number.isFinite(tAttr) && tAttr > 0 && tAttr <= MAX_WIRE_TIMESTAMP_SECONDS ? Math.trunc(tAttr) * 1000 : this.safeNow();
     }
     /** Arm a service-owned timer; it unregisters itself when it fires and is cleared by dispose(). */
     setServiceTimer(callback, ms) {
@@ -1405,10 +2443,12 @@ export class MessagesService {
         // constructor; both are refused with the structured
         // invalid-input error instead. (The `= {}` default covers
         // only an omitted/undefined options argument, never null.)
-        if (port === null || port === undefined || typeof port !== 'object') {
+        // HB-975 addenda 22/28/33: an array is not a port, an
+        // options record, or a bus.
+        if (port === null || port === undefined || typeof port !== 'object' || Array.isArray(port)) {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port object');
         }
-        if (options === null || typeof options !== 'object') {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             throw new KernelError('messages/invalid-input', 'MessagesService options must be an object when supplied');
         }
         // Snapshot every host-supplied value exactly once, then
@@ -1419,15 +2459,45 @@ export class MessagesService {
         // became 'all', an injected clock/sleep silently turned into
         // a string, and port.onNode/bus.on threw a raw TypeError out
         // of start().
-        const busOn = bus?.on;
-        if (bus === null || bus === undefined || typeof bus !== 'object' || typeof busOn !== 'function') {
-            throw new KernelError('messages/invalid-input', 'MessagesService requires an event bus with an on() subscription method');
+        const busOn = hostRead(() => bus?.on);
+        // HB-1004 addendum 88: bus.emit joins the boundary — it
+        // was never validated or pinned, so a bus without emit
+        // passed construction and threw a raw TypeError out of
+        // the commit-failure path after the frame had left.
+        const busEmit = hostRead(() => bus?.emit);
+        if (bus === null ||
+            bus === undefined ||
+            typeof bus !== 'object' ||
+            Array.isArray(bus) ||
+            typeof busOn !== 'function' ||
+            typeof busEmit !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService requires an event bus with on() and emit() methods');
         }
-        const portOnNode = port.onNode;
-        const portCreds = port.creds;
-        const portSendNode = port.sendNode;
-        const portSendNodeTracked = port.sendNodeTracked;
-        const portIdentity = port.identity;
+        const portOnNode = hostRead(() => port.onNode);
+        const portCreds = hostRead(() => port.creds);
+        const portSendNode = hostRead(() => port.sendNode);
+        const portSendNodeTracked = hostRead(() => port.sendNodeTracked);
+        const portIdentity = hostRead(() => port.identity);
+        // HB-1004 addendum 88: the identity methods join the
+        // same snapshot — pnFor/lidFor/linkAltClaim were read
+        // live off the port object at every use, so a getter
+        // answering a function at construction and 42 later
+        // threw a raw TypeError out of the send path, and
+        // linkAltClaim was never validated at all.
+        const identityMethods = {
+            pnFor: hostRead(() => portIdentity?.pnFor),
+            lidFor: hostRead(() => portIdentity?.lidFor),
+            linkAltClaim: hostRead(() => portIdentity?.linkAltClaim)
+        };
+        if (portIdentity === null ||
+            portIdentity === undefined ||
+            typeof portIdentity !== 'object' ||
+            Array.isArray(portIdentity) ||
+            typeof identityMethods.pnFor !== 'function' ||
+            typeof identityMethods.lidFor !== 'function' ||
+            typeof identityMethods.linkAltClaim !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService requires a session port whose identity map implements pnFor(), lidFor() and linkAltClaim()');
+        }
         // The port's mandatory methods are validated at construction
         // too (HB-789 / HB-790): a port object without onNode used to
         // pass construction and throw a raw TypeError out of start()
@@ -1445,6 +2515,11 @@ export class MessagesService {
         if (typeof portOnNode !== 'function' || typeof portCreds !== 'function' || typeof portSendNode !== 'function') {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port with onNode(), creds() and sendNode() methods');
         }
+        // HB-975 addendum 22: a present-but-non-function tracked
+        // send silently degraded to the untracked path.
+        if (portSendNodeTracked !== undefined && typeof portSendNodeTracked !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService port sendNodeTracked must be a function when supplied');
+        }
         // The port's signal provider joins the same check
         // (HB-789 addendum 2, receive side addendum 3): SessionPort
         // declares it required, but it was never validated, so a port
@@ -1454,11 +2529,12 @@ export class MessagesService {
         // without decryptFromPeer turned every inbound stanza into
         // a 'messages/unknown-error' strike until escalation reset
         // a healthy session over a host programming error.
-        const signal = port.signal;
-        const signalMethods = {
+        const signal = hostRead(() => port.signal);
+        const signalMethods = hostRead(() => ({
             encryptForPeer: signal?.encryptForPeer,
             encryptForGroup: signal?.encryptForGroup,
             createGroupSession: signal?.createGroupSession,
+            rotateGroupSession: signal?.rotateGroupSession,
             processPeerBundle: signal?.processPeerBundle,
             decryptFromPeer: signal?.decryptFromPeer,
             decryptFromGroup: signal?.decryptFromGroup,
@@ -1467,11 +2543,14 @@ export class MessagesService {
             ownPreKeyBundle: signal?.ownPreKeyBundle,
             identityKeyPair: signal?.identityKeyPair,
             registrationId: signal?.registrationId,
-            peerSessionInfo: signal?.peerSessionInfo
-        };
+            peerSessionInfo: signal?.peerSessionInfo,
+            loadGroupSenderKeyHolders: signal?.loadGroupSenderKeyHolders,
+            saveGroupSenderKeyHolders: signal?.saveGroupSenderKeyHolders
+        }));
         if (signal === null ||
             signal === undefined ||
             typeof signal !== 'object' ||
+            Array.isArray(signal) ||
             typeof signalMethods.encryptForPeer !== 'function' ||
             typeof signalMethods.encryptForGroup !== 'function' ||
             typeof signalMethods.createGroupSession !== 'function' ||
@@ -1485,14 +2564,40 @@ export class MessagesService {
             typeof signalMethods.registrationId !== 'function') {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port whose signal provider implements the send and receive methods (encryptForPeer(), encryptForGroup(), createGroupSession(), processPeerBundle(), decryptFromPeer(), decryptFromGroup(), processGroupDistribution(), resetPeer(), ownPreKeyBundle(), identityKeyPair(), registrationId())');
         }
-        const optNow = options.now;
-        const optSleep = options.sleep;
-        const optStore = options.store;
-        const optLockTimeoutMs = options.lockTimeoutMs;
-        const optReadReceiptsPrivacy = options.readReceiptsPrivacy;
-        const optBotMessageSecret = options.botMessageSecret;
-        const optViewOnceResend = options.viewOnceResend;
-        const optHistorySyncProcessor = options.historySyncProcessor;
+        // HB-975 addendum 22: peerSessionInfo is optional, but a
+        // present non-function silently became "no session info".
+        if (signalMethods.peerSessionInfo !== undefined && typeof signalMethods.peerSessionInfo !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService signal peerSessionInfo must be a function when supplied');
+        }
+        // HB-1044: rotateGroupSession joins the same optional
+        // boundary — a host provider predating the rotation
+        // surface still constructs, but a present non-function
+        // is a host mistake, not a silent "cannot rotate". The
+        // bound fallback below fails closed when a membership
+        // shrink actually demands a rotation the provider
+        // cannot perform.
+        if (signalMethods.rotateGroupSession !== undefined && typeof signalMethods.rotateGroupSession !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService signal rotateGroupSession must be a function when supplied');
+        }
+        // HB-1044 addendum 1: the holder-snapshot surface joins
+        // the same optional boundary — absent means departure
+        // detection stays in service memory, present-but-not-a-
+        // function is a host mistake.
+        if (signalMethods.loadGroupSenderKeyHolders !== undefined && typeof signalMethods.loadGroupSenderKeyHolders !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService signal loadGroupSenderKeyHolders must be a function when supplied');
+        }
+        if (signalMethods.saveGroupSenderKeyHolders !== undefined && typeof signalMethods.saveGroupSenderKeyHolders !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService signal saveGroupSenderKeyHolders must be a function when supplied');
+        }
+        this.peerSessionInfoAvailable = typeof signalMethods.peerSessionInfo === 'function';
+        const optNow = hostRead(() => options.now);
+        const optSleep = hostRead(() => options.sleep);
+        const optStore = hostRead(() => options.store);
+        const optLockTimeoutMs = hostRead(() => options.lockTimeoutMs);
+        const optReadReceiptsPrivacy = hostRead(() => options.readReceiptsPrivacy);
+        const optBotMessageSecret = hostRead(() => options.botMessageSecret);
+        const optViewOnceResend = hostRead(() => options.viewOnceResend);
+        const optHistorySyncProcessor = hostRead(() => options.historySyncProcessor);
         // The injected clock/wait are validated like lockTimeoutMs
         // below (HB-676 addendum 2): a non-function now/sleep used
         // to pass construction and then throw a raw TypeError out
@@ -1514,16 +2619,26 @@ export class MessagesService {
         // handleNotification used to pass construction and fail
         // per-stanza with misleading codes — or silently disable
         // the feature they configure.
-        const storeCandidate = (optStore ?? new MemoryMessageStore());
-        const storeUpsert = storeCandidate?.upsert;
-        const storeGet = storeCandidate?.get;
-        const storeGetInbound = storeCandidate?.getInbound;
+        // HB-975 addenda 22/33: only an omitted store defaults —
+        // a present null/array store is a host mistake, and a
+        // present non-function getInbound silently disabled the
+        // inbound lookup.
+        const storeCandidate = (optStore === undefined ? new MemoryMessageStore() : optStore);
+        const storeUpsert = hostRead(() => storeCandidate?.upsert);
+        const storeGet = hostRead(() => storeCandidate?.get);
+        const storeGetInbound = hostRead(() => storeCandidate?.getInbound);
         if (storeCandidate === null ||
             typeof storeCandidate !== 'object' ||
+            Array.isArray(storeCandidate) ||
             typeof storeUpsert !== 'function' ||
             typeof storeGet !== 'function') {
             throw new KernelError('messages/invalid-input', 'MessagesService option store must be an object with upsert() and get() methods', {
                 storeType: typeof optStore
+            });
+        }
+        if (storeGetInbound !== undefined && typeof storeGetInbound !== 'function') {
+            throw new KernelError('messages/invalid-input', 'MessagesService option store getInbound must be a function when supplied', {
+                getInboundType: typeof storeGetInbound
             });
         }
         if (optBotMessageSecret !== undefined && typeof optBotMessageSecret !== 'function') {
@@ -1531,14 +2646,35 @@ export class MessagesService {
                 botMessageSecretType: typeof optBotMessageSecret
             });
         }
-        const historyHandleNotification = optHistorySyncProcessor !== null && typeof optHistorySyncProcessor === 'object'
+        const historyHandleNotification = hostRead(() => optHistorySyncProcessor !== null && typeof optHistorySyncProcessor === 'object'
             ? optHistorySyncProcessor.handleNotification
-            : undefined;
+            : undefined);
         if (optHistorySyncProcessor !== undefined &&
             (optHistorySyncProcessor === null ||
                 typeof optHistorySyncProcessor !== 'object' ||
+                Array.isArray(optHistorySyncProcessor) ||
                 typeof historyHandleNotification !== 'function')) {
             throw new KernelError('messages/invalid-input', 'MessagesService option historySyncProcessor must be an object with a handleNotification() method', { historySyncProcessorType: typeof optHistorySyncProcessor });
+        }
+        // HB-975 addendum 22: present-but-invalid scalar options
+        // silently became defaults/absent — a string lock timeout
+        // became 30 s, a numeric privacy became 'read', and a
+        // string view-once resend flag disabled resends.
+        if (optLockTimeoutMs !== undefined &&
+            (typeof optLockTimeoutMs !== 'number' || !Number.isFinite(optLockTimeoutMs) || optLockTimeoutMs <= 0)) {
+            throw new KernelError('messages/invalid-input', 'MessagesService option lockTimeoutMs must be a finite positive number when supplied', {
+                lockTimeoutMsType: typeof optLockTimeoutMs
+            });
+        }
+        if (optReadReceiptsPrivacy !== undefined && (typeof optReadReceiptsPrivacy !== 'string' || optReadReceiptsPrivacy.length === 0)) {
+            throw new KernelError('messages/invalid-input', 'MessagesService option readReceiptsPrivacy must be a non-empty string when supplied', {
+                readReceiptsPrivacyType: typeof optReadReceiptsPrivacy
+            });
+        }
+        if (optViewOnceResend !== undefined && typeof optViewOnceResend !== 'boolean') {
+            throw new KernelError('messages/invalid-input', 'MessagesService option viewOnceResend must be a boolean when supplied', {
+                viewOnceResendType: typeof optViewOnceResend
+            });
         }
         this.port = port;
         this.bus = bus;
@@ -1547,24 +2683,66 @@ export class MessagesService {
         this.portSendNode = portSendNode.bind(port);
         this.portSendNodeTracked =
             typeof portSendNodeTracked === 'function'
-                ? portSendNodeTracked.bind(port)
+                ? (node) => adoptThenable(portSendNodeTracked.call(port, node))
                 : undefined;
-        this.portIdentity = portIdentity;
+        this.portIdentity = {
+            pnFor: identityMethods.pnFor.bind(portIdentity),
+            lidFor: identityMethods.lidFor.bind(portIdentity),
+            linkAltClaim: identityMethods.linkAltClaim.bind(portIdentity)
+        };
         this.busOn = busOn.bind(bus);
+        const boundBusEmit = busEmit.bind(bus);
+        // HB-676 addendum 80: every emit through the bound
+        // snapshot settles whatever the host bus returns, so
+        // an async host emit cannot orphan its rejection.
+        // HB-676 addendum 92: a host emit that throws
+        // synchronously is isolated the same way — the
+        // event is lost, but the pipeline behind the emit
+        // (the decrypt-failure counter, the content hook)
+        // must still run.
+        this.busEmit = ((event, payload) => {
+            try {
+                settleEmitResult(boundBusEmit(event, payload));
+            }
+            catch {
+                // A throwing host bus loses this event only.
+            }
+        });
+        this.serviceBusEmit = boundBusEmit;
         this.signal = {
-            encryptForPeer: signalMethods.encryptForPeer.bind(signal),
-            encryptForGroup: signalMethods.encryptForGroup.bind(signal),
-            createGroupSession: signalMethods.createGroupSession.bind(signal),
-            processPeerBundle: signalMethods.processPeerBundle.bind(signal),
-            decryptFromPeer: signalMethods.decryptFromPeer.bind(signal),
-            decryptFromGroup: signalMethods.decryptFromGroup.bind(signal),
-            processGroupDistribution: signalMethods.processGroupDistribution.bind(signal),
-            resetPeer: signalMethods.resetPeer.bind(signal),
-            ownPreKeyBundle: signalMethods.ownPreKeyBundle.bind(signal),
-            identityKeyPair: signalMethods.identityKeyPair.bind(signal),
-            registrationId: signalMethods.registrationId.bind(signal),
+            encryptForPeer: adoptSignalMethod(signalMethods.encryptForPeer.bind(signal)),
+            encryptForGroup: adoptSignalMethod(signalMethods.encryptForGroup.bind(signal)),
+            createGroupSession: adoptSignalMethod(signalMethods.createGroupSession.bind(signal)),
+            // HB-1044: a provider without the rotation surface
+            // gets a fail-closed stand-in — encrypting under a
+            // chain a departed member still holds would leak
+            // the group silently, so the shrink-triggered
+            // rotation refuses the send instead.
+            rotateGroupSession: typeof signalMethods.rotateGroupSession === 'function'
+                ? adoptSignalMethod(signalMethods.rotateGroupSession.bind(signal))
+                : async () => {
+                    throw new KernelError('messages/sender-key-rotation-unsupported', 'the signal provider cannot rotate the group sender key, so the group send is refused rather than encrypted under a chain a departed member still holds');
+                },
+            processPeerBundle: adoptSignalMethod(signalMethods.processPeerBundle.bind(signal)),
+            decryptFromPeer: adoptSignalMethod(signalMethods.decryptFromPeer.bind(signal)),
+            decryptFromGroup: adoptSignalMethod(signalMethods.decryptFromGroup.bind(signal)),
+            processGroupDistribution: adoptSignalMethod(signalMethods.processGroupDistribution.bind(signal)),
+            resetPeer: adoptSignalMethod(signalMethods.resetPeer.bind(signal)),
+            ownPreKeyBundle: adoptSignalMethod(signalMethods.ownPreKeyBundle.bind(signal)),
+            identityKeyPair: adoptSignalMethod(signalMethods.identityKeyPair.bind(signal)),
+            registrationId: adoptSignalMethod(signalMethods.registrationId.bind(signal)),
             peerSessionInfo: typeof signalMethods.peerSessionInfo === 'function'
-                ? signalMethods.peerSessionInfo.bind(signal)
+                ? adoptSignalMethod(signalMethods.peerSessionInfo.bind(signal))
+                : async () => undefined,
+            // HB-1044 addendum 1: a provider without the holder
+            // surface gets no-op stand-ins — departure detection
+            // then lives in this service's memory only, exactly
+            // the pre-addendum behaviour.
+            loadGroupSenderKeyHolders: typeof signalMethods.loadGroupSenderKeyHolders === 'function'
+                ? adoptSignalMethod(signalMethods.loadGroupSenderKeyHolders.bind(signal))
+                : async () => undefined,
+            saveGroupSenderKeyHolders: typeof signalMethods.saveGroupSenderKeyHolders === 'function'
+                ? adoptSignalMethod(signalMethods.saveGroupSenderKeyHolders.bind(signal))
                 : async () => undefined
         };
         this.mentionReconciler = new MentionReconciler({ identity: this.portIdentity });
@@ -1645,12 +2823,15 @@ export class MessagesService {
     }
     pinnedCleanAttr(node, name) {
         const value = this.pinnedAttr(node, name);
-        return value !== undefined && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+        // HB-982 addendum 32: same length cap as cleanAttrString.
+        return value !== undefined && value.length <= MAX_CLEAN_ATTR_LENGTH && value.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) ? value : undefined;
     }
     selfJidOf() {
         try {
-            const id = this.portCreds()?.me?.id;
-            return typeof id === 'string' && id.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(id) ? id : undefined;
+            const creds = this.portCreds();
+            const me = creds !== null && typeof creds === 'object' && !Array.isArray(creds) ? creds.me : undefined;
+            const id = me !== null && typeof me === 'object' && !Array.isArray(me) ? me.id : undefined;
+            return typeof id === 'string' && id.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) ? id : undefined;
         }
         catch {
             return undefined;
@@ -1668,7 +2849,13 @@ export class MessagesService {
      * callers fall back to the JID they already hold.
      */
     identityFormOf(value) {
-        return typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+        // HB-1027 addendum 1: an identity form is a USER
+        // address in one of its two recorded forms — a
+        // pnFor/lidFor answer naming a group, channel or
+        // foreign domain passed the shape check and fed
+        // decryption and canonicalisation a ghost peer id.
+        // Only a digit user-pn/user-lid form widens anything.
+        return typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) && isDigitUserAddress(value) ? value : undefined;
     }
     deadLetters() {
         // Copies, not the live entries (HB-1004 addendum 3): a
@@ -1677,7 +2864,25 @@ export class MessagesService {
         return this.deadLetterList.map((entry) => this.copyDeadLetterEntry(entry));
     }
     copyDeadLetterEntry(entry) {
-        return { ...entry, content: copyStoredValue(entry.content) };
+        // HB-1004 addendum 169: copying an entry out never
+        // throws — a copy failure inside dropDeadLetter's
+        // retraction emit (or recordDeadLetter's landing emit)
+        // used to replace the outcome being recorded with a
+        // raw throw. Entries hold snapshot content, so the
+        // first copy is the ordinary path; the snapshot
+        // fallback and the empty-text floor only keep the
+        // event stream alive for content no copy can carry.
+        try {
+            return { ...entry, content: copyStoredValue(entry.content) };
+        }
+        catch {
+            try {
+                return { ...entry, content: snapshotPlainValue(entry.content) };
+            }
+            catch {
+                return { ...entry, content: { text: '' } };
+            }
+        }
     }
     /**
      * Invoke the content hook with full isolation (HB-676
@@ -1710,7 +2915,14 @@ export class MessagesService {
             return;
         }
         try {
-            unsubscribe();
+            // HB-676 addendum 46: an async unsubscribe's rejection
+            // must not orphan — settle whatever it returns.
+            const result = unsubscribe();
+            if (result !== null &&
+                (typeof result === 'object' || typeof result === 'function') &&
+                typeof result.then === 'function') {
+                settleThenable(result, undefined, () => { });
+            }
         }
         catch {
             // Teardown continues: the remaining subscriptions and the
@@ -1729,14 +2941,31 @@ export class MessagesService {
         // check only the `message` subscription, so a throw from a
         // later onNode/bus.on left the service half-subscribed and a
         // retry returned at the guard without ever subscribing the
-        // rest. Collect all four first; roll back on any throw so a
+        // rest. Collect all five first; roll back on any throw so a
         // retry starts clean.
         const installed = [];
+        // HB-899 addendum 6: a subscription whose unsubscribe is
+        // not a function can never be torn down — dispose() would
+        // swallow it (addendum 3) and a restart would register a
+        // second handler beside the leaked one. Refuse it here so
+        // the atomic rollback below unwinds the subscriptions
+        // that did install.
+        const install = (unsubscribe) => {
+            if (typeof unsubscribe !== 'function') {
+                throw new KernelError('messages/invalid-input', 'a subscription must return an unsubscribe function', {
+                    unsubscribeType: unsubscribe === null ? 'null' : typeof unsubscribe
+                });
+            }
+            installed.push(unsubscribe);
+        };
         try {
-            installed.push(this.portOnNode('message', (node) => {
-                this.enqueueReceive(node);
-            }));
-            installed.push(this.portOnNode('notification', (node) => {
+            install(
+            // HB-1035 addendum 8: return the processing promise so
+            // the core ack waits for decrypt/commit (bounded by
+            // the ack settle bound) instead of acking at enqueue;
+            // drops resolve ACK_DECLINED so the server redelivers.
+            this.portOnNode('message', (node) => this.enqueueReceive(node)));
+            install(this.portOnNode('notification', (node) => {
                 try {
                     this.handleViewOnceUnavailableNotice(node);
                 }
@@ -1746,7 +2975,7 @@ export class MessagesService {
                     // never escape into the stanza route.
                 }
             }));
-            installed.push(this.portOnNode('receipt', (node) => {
+            install(this.portOnNode('receipt', (node) => {
                 // Only retry receipts serialise on the chain (HB-614
                 // addendum 5): the cap's charge and refund must never
                 // interleave across RETRY receipts. Plain and mediaretry
@@ -1757,20 +2986,33 @@ export class MessagesService {
                 // bound (HB-885) — they are handled as they arrive. The
                 // handler's own disposed check (HB-698 addendum 8)
                 // still applies to them.
+                // HB-1035 addendum 10: return the processing
+                // promise so the core ack waits for the receipt
+                // to be handled (bounded by the ack settle
+                // bound); drops resolve ACK_DECLINED so the
+                // server redelivers the receipt.
                 if (this.pinnedAttr(node, 'type') !== 'retry') {
-                    this.handleRetryReceipt(node).catch(() => {
-                        // Nothing may escape as an orphaned rejection.
-                    });
-                    return;
+                    return this.handleRetryReceipt(node)
+                        .then(() => (this.disposed ? ACK_DECLINED : undefined))
+                        .catch(() => undefined);
                 }
-                this.enqueueRetryReceipt(node);
+                return this.enqueueRetryReceipt(node);
+            }));
+            install(this.portOnNode('ack', (node) => {
+                // HB-1043: a server ack is not ackable itself, so
+                // this subscription never joins the ack-after-
+                // commit settlement — it only surfaces error
+                // acks for committed outbound messages.
+                this.handleServerAck(node).catch(() => {
+                    // Nothing may escape as an orphaned rejection.
+                });
             }));
             // The host shares one bus across services: PrivacyService emits
             // 'settings.update' on that same bus, but the event is typed in
             // ServiceEventMap, not in this service's MessagesEventMap — hence
             // the typed view over the same bound subscription method.
             const sharedBusOn = this.busOn;
-            installed.push(sharedBusOn('settings.update', (payload) => {
+            install(sharedBusOn('settings.update', (payload) => {
                 if (payload.category === 'readreceipts' && typeof payload.value === 'string') {
                     this.readReceiptsPrivacy = payload.value;
                 }
@@ -1786,7 +3028,8 @@ export class MessagesService {
         this.unsubscribe = installed[0];
         this.notificationUnsubscribe = installed[1];
         this.receiptUnsubscribe = installed[2];
-        this.settingsUnsubscribe = installed[3];
+        this.ackUnsubscribe = installed[3];
+        this.settingsUnsubscribe = installed[4];
     }
     dispose() {
         this.disposed = true;
@@ -1808,10 +3051,11 @@ export class MessagesService {
         // before the other subscriptions and the cleanup below, and
         // left `unsubscribe` set so start() returned at its guard
         // with the old handlers still installed.
-        const unsubscribes = [this.unsubscribe, this.notificationUnsubscribe, this.receiptUnsubscribe, this.settingsUnsubscribe];
+        const unsubscribes = [this.unsubscribe, this.notificationUnsubscribe, this.receiptUnsubscribe, this.ackUnsubscribe, this.settingsUnsubscribe];
         this.unsubscribe = undefined;
         this.notificationUnsubscribe = undefined;
         this.receiptUnsubscribe = undefined;
+        this.ackUnsubscribe = undefined;
         this.settingsUnsubscribe = undefined;
         try {
             for (const unsubscribe of unsubscribes) {
@@ -1826,6 +3070,12 @@ export class MessagesService {
             this.locks.clear();
             this.receiveQueues.clear();
             this.overflowReceive = undefined;
+            // HB-698 addendum 27: the retry-receipt chains are
+            // detached with everything else — a restart starts
+            // from empty chains, and the generation stamps on
+            // the detached entries drop their queued receipts.
+            this.retryReceiptChains.clear();
+            this.overflowRetryChain = undefined;
         }
     }
     // ---- send ---------------------------------------------------------------
@@ -1842,15 +3092,33 @@ export class MessagesService {
         // the `= {}` default covers only an omitted/undefined
         // argument, and dereferencing null here used to throw a raw
         // TypeError before any lock or dead-letter existed.
-        if (opts === null || typeof opts !== 'object') {
+        if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
             throw new KernelError('messages/invalid-input', 'send options must be an object when supplied');
         }
         // HB-1018 addendum 1: whitespace anywhere in the target
         // is no address — the length-only guard framed, encrypted
         // for and committed a ghost peer (' @s.whatsapp.net', ' '),
         // the send-side mirror of the receive-path rejection.
-        if (typeof chatJid !== 'string' || chatJid.length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatJid)) {
-            throw new KernelError('messages/invalid-input', 'send requires a non-empty chat JID');
+        // HB-982 addendum 28: the target string is capped too — an
+        // unbounded JID framed and committed verbatim.
+        // HB-1018 addendum 77: a lone-surrogate target takes
+        // the invalid-target verdict below (its echo is
+        // sanitised at the error boundary), not this
+        // length/whitespace verdict — the digit-shape guard
+        // refuses it as no address at all.
+        if (typeof chatJid !== 'string' || chatJid.length === 0 || chatJid.length > MAX_CALLER_STRING_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/.test(chatJid)) {
+            throw new KernelError('messages/invalid-input', 'send requires a non-empty chat JID within the length cap');
+        }
+        // HB-746 addendum 3: a target outside the known chat
+        // domains — or inside one with a non-digit user part —
+        // used to fall into the 1:1 encrypt branch and frame,
+        // encrypt for and commit a ghost chat. The domain and
+        // digit shape are refused here, before any lock or
+        // dead-letter, like the broadcast/self refusals below.
+        if (!isDigitChatAddress(chatJid)) {
+            throw new KernelError('messages/invalid-target', 'send target must be a user, group, broadcast or newsletter address with a digit user part', {
+                chatId: chatJid
+            });
         }
         // Snapshot the caller's opts and content exactly once, at
         // the head (HB-1004 addenda 4/11/13): validation used to
@@ -1866,55 +3134,99 @@ export class MessagesService {
         // only these snapshots.
         const rawOpts = opts;
         const snapshotOpts = {};
-        for (const field of [
-            'messageId',
-            'retryResend',
-            'alternateAddress',
-            'allowLidWhenPnUnknown',
-            'viewOnce',
-            'aiLabel',
-            'ephemeral',
-            'legacyInteractive',
-            'mentionFormat',
-            'secureMetaServiceLabel'
-        ]) {
-            const value = rawOpts[field];
-            if (value !== undefined) {
-                ;
-                snapshotOpts[field] = value;
+        // HB-1004 addendum 126: the snapshot reads are guarded — a
+        // throwing opts getter escaped raw from send() instead of
+        // the structured invalid-input verdict.
+        try {
+            for (const field of [
+                'messageId',
+                'retryResend',
+                'alternateAddress',
+                'allowLidWhenPnUnknown',
+                'viewOnce',
+                'aiLabel',
+                'ephemeral',
+                'legacyInteractive',
+                'mentionFormat',
+                'secureMetaServiceLabel'
+            ]) {
+                const value = rawOpts[field];
+                if (value !== undefined) {
+                    ;
+                    snapshotOpts[field] = value;
+                }
             }
-        }
-        const suppliedSecret = rawOpts['messageSecret'];
-        if (suppliedSecret !== undefined) {
-            snapshotOpts.messageSecret =
-                suppliedSecret instanceof Uint8Array ? new Uint8Array(suppliedSecret) : suppliedSecret;
-        }
-        const peerBundle = rawOpts['peerBundle'];
-        if (peerBundle !== undefined) {
-            snapshotOpts.peerBundle = snapshotPlainValue(peerBundle);
-        }
-        const groupMembers = rawOpts['groupMembers'];
-        if (groupMembers !== undefined) {
-            // HB-970 addendum 1: bounded snapshot (cap+1) — the full
-            // spread materialised a 100,000-element list before the
-            // cap check in assertValidGroupMembers could refuse it.
-            if (Array.isArray(groupMembers)) {
-                const bounded = [];
-                for (const member of groupMembers) {
-                    bounded.push(member);
-                    if (bounded.length > MAX_GROUP_MEMBERS) {
-                        break;
+            const suppliedSecret = rawOpts['messageSecret'];
+            if (suppliedSecret !== undefined) {
+                snapshotOpts.messageSecret =
+                    suppliedSecret instanceof Uint8Array ? new Uint8Array(suppliedSecret) : suppliedSecret;
+            }
+            const peerBundle = rawOpts['peerBundle'];
+            if (peerBundle !== undefined) {
+                // HB-975 addendum 34: an array is not a bundle record.
+                if (peerBundle === null || typeof peerBundle !== 'object' || Array.isArray(peerBundle)) {
+                    throw new KernelError('messages/invalid-input', 'send option peerBundle must be a bundle object when supplied');
+                }
+                snapshotOpts.peerBundle = snapshotPlainValue(peerBundle);
+            }
+            const groupMembers = rawOpts['groupMembers'];
+            if (groupMembers !== undefined) {
+                // HB-970 addendum 1: bounded snapshot (cap+1) — the full
+                // spread materialised a 100,000-element list before the
+                // cap check in assertValidGroupMembers could refuse it.
+                // HB-982 addendum 60: the bound counts unique entries —
+                // truncating the raw list at cap+1 cut a distinct tail
+                // member behind 256 copies of one member before the
+                // deduplicated cap check could see it. A separate
+                // examined budget refuses a lying iterator.
+                if (Array.isArray(groupMembers)) {
+                    const bounded = [];
+                    const seenSnapshotMembers = new Set();
+                    let examinedSnapshotMembers = 0;
+                    for (const member of groupMembers) {
+                        examinedSnapshotMembers++;
+                        if (examinedSnapshotMembers > MAX_GROUP_MEMBERS * 64) {
+                            throw new KernelError('messages/invalid-input', `send option groupMembers must contain at most ${MAX_GROUP_MEMBERS} members`, {
+                                memberCount: examinedSnapshotMembers
+                            });
+                        }
+                        if (typeof member === 'string') {
+                            if (seenSnapshotMembers.has(member)) {
+                                continue;
+                            }
+                            seenSnapshotMembers.add(member);
+                        }
+                        bounded.push(member);
+                        if (bounded.length > MAX_GROUP_MEMBERS) {
+                            break;
+                        }
+                    }
+                    snapshotOpts.groupMembers = bounded;
+                }
+                else {
+                    snapshotOpts.groupMembers = groupMembers;
+                }
+            }
+            const groupPeerBundles = rawOpts['groupPeerBundles'];
+            if (groupPeerBundles !== undefined) {
+                // HB-975 addendum 34: neither the map nor a bundle
+                // value in it may be an array posing as a record.
+                if (groupPeerBundles === null || typeof groupPeerBundles !== 'object' || Array.isArray(groupPeerBundles)) {
+                    throw new KernelError('messages/invalid-input', 'send option groupPeerBundles must be a bundle map object when supplied');
+                }
+                const snappedBundles = snapshotPlainValue(groupPeerBundles);
+                for (const bundleValue of Object.values(snappedBundles)) {
+                    if (bundleValue === null || typeof bundleValue !== 'object' || Array.isArray(bundleValue)) {
+                        throw new KernelError('messages/invalid-input', 'send option groupPeerBundles values must be bundle objects');
                     }
                 }
-                snapshotOpts.groupMembers = bounded;
-            }
-            else {
-                snapshotOpts.groupMembers = groupMembers;
+                snapshotOpts.groupPeerBundles = snappedBundles;
             }
         }
-        const groupPeerBundles = rawOpts['groupPeerBundles'];
-        if (groupPeerBundles !== undefined) {
-            snapshotOpts.groupPeerBundles = snapshotPlainValue(groupPeerBundles);
+        catch (err) {
+            if (err instanceof KernelError)
+                throw err;
+            throw new KernelError('messages/invalid-input', 'send options could not be read');
         }
         opts = snapshotOpts;
         try {
@@ -1931,9 +3243,9 @@ export class MessagesService {
             // snapshot cap itself, its node-bound verdict, and
             // every other caller's 'content/invalid-shape' stand.
             if (err instanceof KernelError &&
-                err.code === 'content/invalid-shape' &&
-                err.context?.snapshotBound === 'bytes') {
-                throw new SessionError('bad-protobuf-value', err.message, { snapshotBound: 'bytes' });
+                safeErrorCode(err) === 'content/invalid-shape' &&
+                safeErrorContext(err)['snapshotBound'] === 'bytes') {
+                throw new SessionError('bad-protobuf-value', safeErrorMessage(err), { snapshotBound: 'bytes' });
             }
             throw err;
         }
@@ -1999,8 +3311,10 @@ export class MessagesService {
         // HB-1018 addendum 1: a whitespace-bearing id is refused
         // the same way — it framed and committed verbatim under a
         // store key no receipt could ever name.
-        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0 || /[\s\u0000-\u001f\u007f]/.test(opts.messageId))) {
-            throw new KernelError('messages/invalid-input', 'send option messageId must be a non-empty string when supplied', {
+        // HB-982 addendum 28: a caller id is capped too — a
+        // 200.000-character id framed verbatim under one store key.
+        if (opts.messageId !== undefined && (typeof opts.messageId !== 'string' || opts.messageId.length === 0 || opts.messageId.length > MAX_CALLER_STRING_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(opts.messageId))) {
+            throw new KernelError('messages/invalid-input', 'send option messageId must be a non-empty string within the length cap when supplied', {
                 messageIdType: typeof opts.messageId
             });
         }
@@ -2032,6 +3346,16 @@ export class MessagesService {
             lockKey = chatJid;
             resolvedTarget = undefined;
         }
+        // A key-bearing content names the message it acts on
+        // (HB-914 addendum 3): its key.chat used to be validated
+        // only as a string, never bound to the chat this send
+        // targets, so a reaction/delete/pin/vote/edit aimed at
+        // one chat's message could depart to another chat and
+        // commit under the target while its key named a third
+        // party's message. Refuse an unbound key chat here,
+        // before the lock and with no dead letter — a caller
+        // input error, like the group-members refusal below.
+        this.assertTargetBoundKeys(content, resolvedTarget ?? chatJid, chatJid, opts.groupMembers);
         // A group send without members is refused up front
         // (HB-809 addendum 2): the distribution path inside
         // sendOnce throws 'messages/group-members-required' before
@@ -2074,6 +3398,23 @@ export class MessagesService {
         // a linked alternate form is refused identically.
         const selfTarget = resolvedTarget ?? chatJid;
         if (classifyAddress(selfTarget) === 'user-pn' || classifyAddress(selfTarget) === 'user-lid') {
+            // HB-790 addendum 6: the self-exclusion below needs
+            // a readable self JID. With unreadable credentials
+            // isSelfAddress answers false for every target, so
+            // a self-send used to fall into the 1:1 encrypt
+            // branch and fail as a permanent no-session dead
+            // letter — a misleading diagnosis for a condition
+            // that is not a delivery failure. The send is not
+            // refused here, though: a peer send under the same
+            // unreadable credentials is a recorded degradation
+            // that still delivers (addenda 1 + 5), and only a
+            // target that cannot be proven not-self may be
+            // refused. A successful encryption is that proof —
+            // no session with ourselves can exist — so the
+            // refusal lands where the proof fails: sendWithRetry
+            // converts a no-session verdict under unreadable
+            // credentials into the credentials verdict, with
+            // no dead letter.
             if (this.isSelfAddress(selfTarget)) {
                 throw new KernelError('messages/self-send-unsupported', 'sending to our own address is not supported: no signal session with ourselves can ever be established on this send path', { chatId: chatJid });
             }
@@ -2226,14 +3567,18 @@ export class MessagesService {
         }
         // The device-stripped (bare) form of every form above joins
         // the set (HB-556 addendum 4): the identity map keys peers
-        // device-stripped and the signal layer strips the device
-        // part for its peer id, so a device form and its bare form
-        // are ONE peer — yet the enumeration above never produced
-        // the bare form of a device-spelled address, so a send to
-        // '628…:5@…' and a send to '628…@…' took different locks
-        // and encrypted concurrently for the same peer. The
-        // equivalence is computable locally from the string itself:
-        // no link needs to be learned and no window needs to pass.
+        // device-stripped, so a device form and its bare form are
+        // ONE peer account for locking — yet the enumeration above
+        // never produced the bare form of a device-spelled
+        // address, so a send to '628…:5@…' and a send to '628…@…'
+        // took different locks and encrypted concurrently for the
+        // same peer. The equivalence is computable locally from
+        // the string itself: no link needs to be learned and no
+        // window needs to pass. HB-1045 keeps the lock cross-form
+        // deliberately: sessions are per device now, but sends to
+        // two devices of one peer still serialise — they share
+        // the store mirror, the dedup namespace and the retry
+        // budgets, and per-device locks would race those.
         for (const form of [...lockForms]) {
             const bare = deviceStrippedJid(form);
             if (bare !== undefined) {
@@ -2404,17 +3749,27 @@ export class MessagesService {
                 // timeouts and the retry budgets, so the send still
                 // settles; the watchdog keeps watching and fires
                 // on the first horizon after the distribution ends.
+                // HB-981 addendum 2: only THIS lock's own group
+                // distribution re-arms the horizon. The counter
+                // used to be service-global, so any group's
+                // distribution held the abandon of an unrelated
+                // stuck chat — a 1:1 send whose transport died
+                // stayed locked while group traffic kept the
+                // global count above zero at every horizon. The
+                // locked forms name every spelling of this chat,
+                // so a distribution keyed under any of them is
+                // this chat's own.
                 let abandonTimer;
                 const armAbandon = () => {
                     abandonTimer = this.setServiceTimer(() => {
                         if (this.disposed) {
                             return;
                         }
-                        if (this.groupDistributionInFlight > 0) {
+                        if (this.groupDistributionInFlightFor(lockForms)) {
                             armAbandon();
                             return;
                         }
-                        this.bus.emit('messages.lock-abandoned', { chatId: lockKey, heldMs: this.safeNow() - lockAcquiredAt });
+                        this.busEmit('messages.lock-abandoned', { chatId: lockKey, heldMs: this.safeNow() - lockAcquiredAt });
                         lock.release();
                     }, this.lockAbandonMs);
                 };
@@ -2452,7 +3807,7 @@ export class MessagesService {
             // dead letter. Await whatever it returns, thenable or
             // not, so a failure enters retry/dead-letter exactly
             // like a synchronous throw.
-            await this.portSendNode(node);
+            await adoptThenable(this.portSendNode(node));
         }
     }
     /**
@@ -2479,7 +3834,7 @@ export class MessagesService {
                     // reject after dispose() — a dead service
                     // announces nothing on the shared bus.
                     if (!this.disposed) {
-                        this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                        this.busEmit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
                     }
                 });
                 return;
@@ -2487,7 +3842,7 @@ export class MessagesService {
         }
         catch (err) {
             if (!this.disposed) {
-                this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                this.busEmit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
             }
             return;
         }
@@ -2504,14 +3859,18 @@ export class MessagesService {
      */
     async sleepOrStructured(ms) {
         try {
-            await this.sleep(ms);
+            // HB-676 addendum 47: adopt the sleep result through
+            // the isolating pattern — bare await assimilation
+            // discards a rejected promise a foreign then()
+            // returns, orphaning it.
+            await adoptThenable(this.sleep(ms));
         }
         catch (err) {
             if (err instanceof KernelError) {
                 throw err;
             }
             throw new KernelError('messages/backoff-failed', 'the injected retry backoff sleep failed', {
-                cause: err instanceof Error ? err.message : String(err)
+                cause: safeErrorMessage(err)
             });
         }
     }
@@ -2607,6 +3966,25 @@ export class MessagesService {
                     });
                 }
             }
+            // HB-737 addendum 7: when the store cannot answer
+            // for this candidate because the bare-form mirror
+            // commit failed, the remembered content key judges
+            // the re-send instead — identical content stays the
+            // legitimate HB-533 re-send, anything else (or an
+            // unkeyable side) is refused exactly as a stored
+            // record would refuse it.
+            if (existing === undefined) {
+                const fallback = this.mirrorFallbacks.get(this.ackRejectionKey(candidate, messageId));
+                if (fallback !== undefined) {
+                    const newKey = canonicalContentKey(content);
+                    if (fallback.contentKey === undefined || newKey === undefined || fallback.contentKey !== newKey) {
+                        throw new KernelError('messages/duplicate-message-id', `message id ${messageId} is already committed for ${candidate} with different content`, {
+                            chatId: candidate,
+                            messageId
+                        });
+                    }
+                }
+            }
         }
     }
     async sendWithRetry(chatJid, content, opts, resolvedTarget, lockGenerations = [], lockForms, callerSuppliedMessageId, sendGeneration = this.generation) {
@@ -2632,6 +4010,26 @@ export class MessagesService {
                 return await this.sendOnce(chatJid, content, opts, attempts, resolvedTarget, lockGenerations, lockForms, callerSuppliedMessageId);
             }
             catch (err) {
+                // HB-790 addendum 6: a no-session verdict on a
+                // user-class send while the host credentials
+                // cannot be read does not prove the target is a
+                // peer — a self-send lands here identically,
+                // because no session with ourselves can exist
+                // and the unreadable credentials disabled the
+                // self-exclusion gate. Name the actionable
+                // condition instead: the credentials verdict,
+                // which the dead-letter exclusion below already
+                // keeps out of the dead-letter list, so the
+                // host retries once credentials recover and
+                // only then learns whether a session is truly
+                // missing. A send whose encryption succeeded
+                // never reaches this catch — that success is
+                // the proof the target is not ourselves.
+                if (errorCodeOf(err) === 'messages/no-session' &&
+                    (classifyAddress(chatJid) === 'user-pn' || classifyAddress(chatJid) === 'user-lid') &&
+                    this.selfJidOf() === undefined) {
+                    err = new KernelError('messages/no-credentials', 'the send cannot exclude our own address because the host credentials could not be read', { chatId: chatJid });
+                }
                 const retryable = !isPermanent(err) && isTransient(err) && attempts < MAX_SEND_ATTEMPTS;
                 if (retryable) {
                     try {
@@ -2740,6 +4138,8 @@ export class MessagesService {
         // that used to succeed, so a throwing shimmed build falls
         // back to the plain build, exactly as sendOnce did before the
         // hook; a fault in the plain build still throws as before.
+        // The one exception is a structured content/* refusal —
+        // see HB-960 addendum 5 in the catch below.
         const plainOptions = {
             ...(opts.messageSecret !== undefined ? { messageSecret: opts.messageSecret } : {}),
             ...(opts.viewOnce !== undefined ? { viewOnce: opts.viewOnce } : {}),
@@ -2757,7 +4157,19 @@ export class MessagesService {
                 ...(opts.mentionFormat !== undefined ? { mentionFormat: opts.mentionFormat } : {})
             });
         }
-        catch {
+        catch (error) {
+            // HB-960 addendum 5: a structured content/* refusal is
+            // a deterministic caller-input verdict (the legacy
+            // conversion rejecting a malformed legacy shape, say),
+            // not a shim fault — the plain fallback build is more
+            // lenient for legacy shapes and used to ship the very
+            // shape the conversion refused, on a send whose caller
+            // never asked for the legacy form. The refusal
+            // propagates; only non-structured host faults fall
+            // back to the plain build.
+            if (errorCodeOf(error).startsWith('content/')) {
+                throw error;
+            }
             built = buildOutgoing(content, plainOptions);
         }
         const id = opts.messageId ?? generateMessageId();
@@ -2779,7 +4191,14 @@ export class MessagesService {
             // so it works over plaintext exactly as over ciphertext.
             stanzaContent = [{ tag: 'plaintext', attrs: {}, content: built.protoBytes }];
             if (built.requiresBiz) {
-                stanzaContent.push(buildBizCompanionNode(content, `${Math.floor(this.safeNow() / 1000)}`));
+                // HB-743 addendum 1: the companion describes the
+                // EFFECTIVE content the proto was built from — a
+                // legacy buttons/list value converted inside
+                // buildOutgoing ships an interactive proto, and a
+                // biz read off the pre-conversion shape left that
+                // card accepted-but-unrendered (or stamped it with
+                // the legacy list child).
+                stanzaContent.push(buildBizCompanionNode(built.effectiveContent, `${Math.floor(this.safeNow() / 1000)}`));
             }
         }
         else if (isGroup) {
@@ -2815,7 +4234,11 @@ export class MessagesService {
             // are tried before the bundle path: a session
             // established pre-link under a non-canonical form is
             // still a live session for this peer.
-            let peerId = this.canonicalPeerId(target);
+            // HB-1045: the session slot carries the target's
+            // device — encrypting for a companion JID under the
+            // primary device's session produced ciphertext the
+            // addressed device could never open.
+            let peerId = this.canonicalSessionPeerId(target);
             try {
                 let encrypted;
                 try {
@@ -2825,13 +4248,39 @@ export class MessagesService {
                     if (!isNoSessionSignalError(firstErr)) {
                         throw firstErr;
                     }
-                    const candidates = new Set([peerIdFromJid(target)]);
+                    // The alternate candidates keep the target's
+                    // device (HB-1045): a session established
+                    // under the linked form sits in that form's
+                    // slot for THIS device, and the identity
+                    // map's bare alternate forms carry no device
+                    // of their own. The legacy bare-name slots
+                    // follow (HB-1045): a session established
+                    // before the per-device derivation sits
+                    // there, and encrypting under it keeps the
+                    // chain alive until the peer rebuilds.
+                    const targetDevice = deviceIndexOf(target);
+                    const candidates = new Set([sessionPeerIdFromJid(target)]);
                     for (const form of this.alternateFormsOf(target)) {
-                        candidates.add(peerIdFromJid(form));
+                        candidates.add(sessionPeerIdOfName(peerIdFromJid(form), targetDevice));
+                    }
+                    candidates.add(legacySessionPeerIdOfName(peerIdFromJid(target)));
+                    for (const form of this.alternateFormsOf(target)) {
+                        candidates.add(legacySessionPeerIdOfName(peerIdFromJid(form)));
                     }
                     candidates.delete(peerId);
                     let recovered = false;
                     for (const candidate of candidates) {
+                        // HB-698 addendum 28: a dispose+restart
+                        // landing inside the canonical encrypt
+                        // must stop the candidate loop — the
+                        // post-encrypt check refused the frame,
+                        // but the candidate encrypt had already
+                        // ratcheted the new generation's session.
+                        if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+                            throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+                                chatId: chatJid
+                            });
+                        }
                         try {
                             encrypted = await this.signal.encryptForPeer(candidate, built.protoBytes);
                             peerId = candidate;
@@ -2900,7 +4349,7 @@ export class MessagesService {
                         // is rethrown as itself, exactly like the
                         // first.
                         if (isNoSessionSignalError(secondErr)) {
-                            throw new KernelError('messages/no-session', `no signal session exists for ${target} even after the supplied peer bundle was processed`, { chatId: target, cause: secondErr.code });
+                            throw new KernelError('messages/no-session', `no signal session exists for ${target} even after the supplied peer bundle was processed`, { chatId: target, cause: errorCodeOf(secondErr) });
                         }
                         throw secondErr;
                     }
@@ -2929,10 +4378,10 @@ export class MessagesService {
                             chatId: chatJid
                         });
                     }
-                    throw new KernelError('messages/no-session', `the stored signal session for ${target} is corrupt and was reset; a fresh session must be established before sending`, { chatId: target, cause: err.code });
+                    throw new KernelError('messages/no-session', `the stored signal session for ${target} is corrupt and was reset; a fresh session must be established before sending`, { chatId: target, cause: errorCodeOf(err) });
                 }
                 else if (isNoSessionSignalError(err)) {
-                    throw new KernelError('messages/no-session', `no signal session exists for ${target} and no peer bundle was supplied`, { chatId: target, cause: err.code });
+                    throw new KernelError('messages/no-session', `no signal session exists for ${target} and no peer bundle was supplied`, { chatId: target, cause: errorCodeOf(err) });
                 }
                 else {
                     throw err;
@@ -2944,7 +4393,10 @@ export class MessagesService {
             if (built.requiresBiz) {
                 // The <biz> companion node (catalog 4.3): without it the server
                 // accepts an interactive stanza but the recipient never renders it.
-                stanzaContent.push(buildBizCompanionNode(content, `${Math.floor(this.safeNow() / 1000)}`));
+                // HB-743 addendum 1: built from the effective (post-conversion)
+                // content, exactly as on the newsletter branch — one shape
+                // source for proto and companion (invariant D).
+                stanzaContent.push(buildBizCompanionNode(built.effectiveContent, `${Math.floor(this.safeNow() / 1000)}`));
             }
         }
         const stanza = {
@@ -3004,6 +4456,19 @@ export class MessagesService {
         // dead-letter list) instead of being committed as sent. Ports
         // without a tracked send keep the synchronous handoff.
         await this.sendStanza(stanza);
+        // HB-1043: the flush moment bounds which parked ack
+        // rejections can name this send at the commit below.
+        const flushedAt = this.safeNow();
+        // HB-1043 addendum 1: a fresh frame under this chat+id
+        // retires the surfaced mark of any earlier frame — an
+        // identical re-send is legitimate (HB-533), and its own
+        // error ack must surface like the first frame's did
+        // instead of dying against the stale mark before it can
+        // even park. A repeated ack for THIS frame still finds
+        // the mark its own surfacing sets.
+        for (const form of new Set([...this.addressFormsOf(target), ...this.addressFormsOf(chatJid)])) {
+            this.surfacedAckRejections.delete(this.ackRejectionKey(form, id));
+        }
         // Disposal may have landed while the tracked send was in
         // flight (HB-698 addendum 18): the frame already left, but
         // a dead (or restarted) service must not commit the record
@@ -3034,7 +4499,14 @@ export class MessagesService {
             ...(opts.viewOnce !== undefined ? { viewOnce: opts.viewOnce } : {}),
             ...(opts.aiLabel !== undefined ? { aiLabel: opts.aiLabel } : {}),
             ...(opts.ephemeral !== undefined ? { ephemeral: opts.ephemeral } : {}),
-            ...(opts.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: opts.secureMetaServiceLabel } : {})
+            ...(opts.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: opts.secureMetaServiceLabel } : {}),
+            // HB-533 addendum 2: the addressing/shape/mention
+            // decisions ride the same envelope — the re-send
+            // replays them instead of rebuilding a different
+            // message from the content alone.
+            ...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
+            ...(opts.legacyInteractive !== undefined ? { legacyInteractive: opts.legacyInteractive } : {}),
+            ...(opts.mentionFormat !== undefined ? { mentionFormat: opts.mentionFormat } : {})
         };
         try {
             await this.storeUpsert(target, stored);
@@ -3050,11 +4522,26 @@ export class MessagesService {
             // service when disposal landed during the commit
             // await itself.
             if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
-                this.bus.emit('messages.commit-failed-after-send', {
+                this.busEmit('messages.commit-failed-after-send', {
                     chatId: target,
                     id,
-                    code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                    code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
                 });
+            }
+        }
+        // HB-1043: a server error ack may have arrived while
+        // the commit above was in flight, when no record
+        // existed for the ack handler to find — it parked the
+        // rejection, and the commit point consumes it here.
+        // The send still resolves with the committed record
+        // (the commit waits for the flush, never the ack);
+        // the rejection surfaces as event + dead letter. An
+        // ack arriving after this point finds the record and
+        // surfaces through the handler instead.
+        if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+            const parkedRejection = this.takePendingAckRejection(target, chatJid, id, flushedAt);
+            if (parkedRejection !== undefined) {
+                this.surfaceAckRejection(target, id, stored.content, parkedRejection);
             }
         }
         // Mirror the commit under the target's device-stripped
@@ -3080,14 +4567,39 @@ export class MessagesService {
         // resolves; only the mirror write is skipped.
         if (bareTarget !== undefined && !this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
             try {
-                await this.storeUpsert(bareTarget, stored);
+                // HB-1015 addendum 18: the store binds a record
+                // to the chat it is filed under, so the mirror
+                // carries the bare form as its chatId.
+                await this.storeUpsert(bareTarget, { ...stored, chatId: bareTarget });
+                // The mirror stands, so any fallback an earlier
+                // failed mirror left for this chat+id retires.
+                this.mirrorFallbacks.delete(this.ackRejectionKey(bareTarget, id));
             }
-            catch {
-                // The primary commit stands; the mirror is an
-                // index, not a second delivery record.
+            catch (err) {
+                // HB-737 addendum 7: the mirror is the only
+                // bridge making this record visible to the
+                // duplicate-id guard from the bare form, so its
+                // failure is neither silent nor unguarded — it
+                // surfaces on the commit-failed event like a
+                // primary failure, and the guard falls back to
+                // the remembered content key until a mirror
+                // lands. The primary commit stands either way.
+                const contentKey = canonicalContentKey(stored.content);
+                this.mirrorFallbacks.set(this.ackRejectionKey(bareTarget, id), {
+                    ...(contentKey !== undefined ? { contentKey } : {})
+                });
+                if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+                    this.busEmit('messages.commit-failed-after-send', {
+                        chatId: bareTarget,
+                        id,
+                        code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+                    });
+                }
             }
         }
-        this.dedupSet(`${target}|${stored.from}|out|${id}`);
+        // HB-1018 addendum 51: the outbound dedup key takes
+        // the same structured encoding as dedupKeysFor.
+        this.dedupSet(JSON.stringify([target, stored.from, 'out', id]));
         // A successful group send resets the retry-receipt cap
         // for every member it included (HB-555 facet 3, bounded
         // form): the cap rations BURSTS — receipts arriving with
@@ -3104,7 +4616,12 @@ export class MessagesService {
         if (isGroup && opts.groupMembers !== undefined) {
             for (const member of opts.groupMembers) {
                 try {
-                    this.deleteRetryCount(`${target}:${this.canonicalPeerId(member)}`);
+                    // The group retry counter is keyed
+                    // JSON.stringify([groupId, requesterId])
+                    // (HB-1018 addendum 50 structured keys);
+                    // the reset must name the same key or
+                    // the cap never resets.
+                    this.deleteRetryCount(JSON.stringify([target, this.canonicalPeerId(member)]));
                 }
                 catch {
                     // The frame already left; the reset is an index.
@@ -3176,16 +4693,19 @@ export class MessagesService {
         // per-member loop, so a create that stalled past the lock
         // abandon horizon still lost the per-chat lock mid-phase
         // and the next group send's frame left first.
-        this.groupDistributionInFlight += 1;
+        this.noteGroupDistributionStart(groupId);
         try {
             await this.ensureGroupDistributionLocked(groupId, opts, lockGenerations);
         }
         finally {
-            this.groupDistributionInFlight -= 1;
+            this.noteGroupDistributionEnd(groupId);
         }
     }
     async ensureGroupDistributionLocked(groupId, opts, lockGenerations = []) {
-        const members = opts.groupMembers === undefined ? undefined : opts.groupMembers.slice(0, MAX_GROUP_MEMBERS + 1);
+        // HB-982 addendum 60: no raw slice here — assertValidGroupMembers
+        // bounds the walk itself (unique cap + examined budget), and a
+        // raw cap+1 slice cut a distinct tail member behind duplicates.
+        const members = opts.groupMembers;
         if (members !== undefined) {
             // Second line of the HB-762 validation for callers that
             // reach distribution without passing send()'s gate.
@@ -3211,27 +4731,108 @@ export class MessagesService {
         if (selfJid === undefined) {
             throw new KernelError('messages/no-credentials', 'the group send cannot exclude our own JID from the sender-key distribution because the host credentials could not be read', { chatId: groupId });
         }
-        const { distributionMessage, keyId } = validatedGroupSession(await this.signal.createGroupSession(groupId));
+        let { distributionMessage, keyId } = validatedGroupSession(await this.signal.createGroupSession(groupId));
         let record = this.distributionDelivered.get(groupId);
+        if (!record) {
+            // HB-1044 addendum 1: after a restart the record is
+            // empty, but the persisted holder snapshot still
+            // names who held the chain before the restart —
+            // hydrate it so the shrink comparison below detects
+            // a departure that happened during downtime instead
+            // of taking the current member list as a fresh
+            // baseline.
+            record = await this.hydrateHoldersRecord(groupId, lockGenerations);
+        }
         if (record && record.keyId !== keyId) {
             // The sender key rotated: the record belongs to a different
             // chain, so every member needs the new distribution.
             this.distributionDelivered.delete(groupId);
             record = undefined;
         }
+        if (record) {
+            // HB-1044: the delivery record is also the membership
+            // memory this path can shrink-detect against. A
+            // recorded holder of the CURRENT chain who is absent
+            // from this send's member list has departed (or the
+            // caller stopped naming them): encrypting under the
+            // chain they still hold would keep every future
+            // message readable to them, so rotate first and let
+            // the fresh record below re-supply exactly the
+            // members still named. The comparison consults every
+            // address form of each named member (the HB-549
+            // addendum 5 form set), so a holder recorded before
+            // an address link was learned is not mistaken for a
+            // departure. Growth needs no rotation: a new member
+            // is handed the distribution at the chain's running
+            // iteration and cannot derive earlier message keys.
+            // Departure is per ACCOUNT, not per device: a holder
+            // device whose account is still named under any
+            // spelling belongs to the group (the server fans
+            // group ciphertext out to the account's linked
+            // devices), so the bare account names are consulted
+            // beside the per-device forms.
+            const currentForms = new Set();
+            const currentNames = new Set();
+            for (const member of members) {
+                currentForms.add(this.canonicalPeerId(member));
+                currentForms.add(peerIdFromJid(member));
+                // HB-1045: the record is keyed by session peer
+                // id, so the holder comparison consults the
+                // member's session forms as well — a holder
+                // recorded per device must not read as
+                // departed merely because the bare name is
+                // the only spelling compared.
+                currentForms.add(this.canonicalSessionPeerId(member));
+                currentForms.add(sessionPeerIdFromJid(member));
+                currentNames.add(this.canonicalPeerId(member));
+                currentNames.add(peerIdFromJid(member));
+                for (const alternate of this.alternateFormsOf(member)) {
+                    currentForms.add(peerIdFromJid(alternate));
+                    currentForms.add(sessionPeerIdOfName(peerIdFromJid(alternate), deviceIndexOf(member)));
+                    currentNames.add(peerIdFromJid(alternate));
+                }
+            }
+            const isCurrentHolder = (holder) => currentForms.has(holder) || currentNames.has(holder.replace(/\.\d+$/, ''));
+            const departedHolder = [...record.members].some((holder) => !isCurrentHolder(holder));
+            if (departedHolder) {
+                const rotated = validatedGroupSession(await this.signal.rotateGroupSession(groupId));
+                distributionMessage = rotated.distributionMessage;
+                keyId = rotated.keyId;
+                this.distributionDelivered.delete(groupId);
+                record = undefined;
+            }
+            else if (record.previousMembers !== undefined) {
+                // A previous-chain holder who departed needs no
+                // rotation (the current chain already excludes
+                // them), but their retry-receipt answerability
+                // must close with their departure: left in
+                // previousMembers, a receipt from them would be
+                // answered with the current chain.
+                for (const holder of [...record.previousMembers]) {
+                    if (!isCurrentHolder(holder)) {
+                        record.previousMembers.delete(holder);
+                    }
+                }
+            }
+        }
         const delivered = record?.members ?? new Set();
         // Duplicate members collapse to their first occurrence
         // (HB-955): the caller may name one peer twice — verbatim,
-        // or under two spellings (bare and device form, PN and
-        // linked LID) that canonicalise to the same peer id — and
-        // each duplicate used to draw a full extra distribution
-        // stanza plus 1:1 encryption for a sender key the peer
-        // already received in this same loop. Dedup is by canonical
-        // peer id, keeping first-seen order, mirroring the
-        // broadcast list validation.
+        // or under two spellings (PN and linked LID) that
+        // canonicalise to the same session peer id — and each
+        // duplicate used to draw a full extra distribution stanza
+        // plus 1:1 encryption for a sender key the peer already
+        // received in this same loop. Dedup is by canonical
+        // session peer id, keeping first-seen order, mirroring
+        // the broadcast list validation. HB-1045: the dedup is
+        // per device — a bare spelling and a companion spelling
+        // of one peer are two devices holding separate sender-key
+        // state, and collapsing them left the companion without
+        // the chain; the bare spelling still collapses with an
+        // explicit ':0' spelling, which names the same device.
         const seenPeerIds = new Set();
         const pending = members.filter((member) => {
-            const peerId = this.canonicalPeerId(member);
+            const peerId = this.canonicalSessionPeerId(member);
             if (seenPeerIds.has(peerId)) {
                 return false;
             }
@@ -3271,6 +4872,22 @@ export class MessagesService {
         // lost and the next send trusted the stale one. Returns
         // false when a newer chain's record stands and this
         // send's deliveries must not be recorded against it.
+        // HB-1044 addendum 1: every record write also schedules
+        // the holder-snapshot persist, so the departure baseline
+        // a restart hydrates from is the record this send
+        // leaves behind. The saves are awaited at the end of
+        // this method; a persistence failure fails the send
+        // closed rather than silently reopening the restart
+        // blind spot.
+        const holdersPersistPromises = [];
+        let holdersPersistError;
+        const scheduleHoldersPersist = () => {
+            holdersPersistPromises.push(this.persistHoldersSnapshot(groupId).catch((err) => {
+                if (holdersPersistError === undefined) {
+                    holdersPersistError = err;
+                }
+            }));
+        };
         const persistDelivered = () => {
             // HB-698 addendum 20: a distribution that finished in
             // a dead or stale generation records nothing — the
@@ -3289,6 +4906,7 @@ export class MessagesService {
                         current.members.add(member);
                     }
                     pruneDistributionMembers(current.members);
+                    scheduleHoldersPersist();
                     return true;
                 }
                 // A different (newer) chain: the current record
@@ -3306,6 +4924,7 @@ export class MessagesService {
             }
             pruneDistributionMembers(delivered);
             this.distributionDelivered.set(groupId, { keyId, members: delivered });
+            scheduleHoldersPersist();
             return true;
         };
         // Per-member isolation (HB-518 addendum 1): one member's
@@ -3326,7 +4945,7 @@ export class MessagesService {
         // first failure fails the send as before.
         let firstDistributionFailure;
         let distributionSucceeded = 0;
-        this.groupDistributionInFlight += 1;
+        this.noteGroupDistributionStart(groupId);
         try {
             for (const member of pending) {
                 try {
@@ -3349,7 +4968,7 @@ export class MessagesService {
                     // distribution must not emit into the new
                     // generation.
                     if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
-                        this.bus.emit('messages.distribution-failed', { chatId: groupId, member, code: errorCodeOf(err) });
+                        this.busEmit('messages.distribution-failed', { chatId: groupId, member, code: errorCodeOf(err) });
                     }
                     continue;
                 }
@@ -3358,18 +4977,22 @@ export class MessagesService {
                 // live record's member set, so the add itself is
                 // generation-guarded, not only the persist.
                 if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
-                    delivered.add(this.canonicalPeerId(member));
+                    delivered.add(this.canonicalSessionPeerId(member));
                 }
                 persistDelivered();
             }
         }
         finally {
-            this.groupDistributionInFlight -= 1;
+            this.noteGroupDistributionEnd(groupId);
         }
+        persistDelivered();
+        await Promise.all(holdersPersistPromises);
         if (pending.length > 0 && distributionSucceeded === 0 && delivered.size === 0 && firstDistributionFailure !== undefined) {
             throw firstDistributionFailure;
         }
-        persistDelivered();
+        if (holdersPersistError !== undefined) {
+            throw holdersPersistError;
+        }
     }
     /**
      * Encrypt one distribution for one member and send it, with its own
@@ -3385,8 +5008,11 @@ export class MessagesService {
         // must find the 1:1 session established under the canonical
         // form — looking the session up under the raw form threw
         // 'messages/no-session' and dead-lettered the group send
-        // while the canonical session was alive.
-        const peerId = this.canonicalPeerId(member);
+        // while the canonical session was alive. HB-1045: the slot
+        // carries the member's device — each device holds its own
+        // sender-key state, so the distribution must be encrypted
+        // under the addressed device's session, not the primary's.
+        const peerId = this.canonicalSessionPeerId(member);
         const protoBytes = buildSenderKeyDistributionProto(groupId, distributionMessage);
         let attempts = 0;
         for (;;) {
@@ -3422,52 +5048,125 @@ export class MessagesService {
                     // mapping it used to kill the whole group send on
                     // one member's stall.
                     if (isNoSessionSignalError(err)) {
-                        // The bundle lookup consults BOTH address forms
-                        // (HB-549 addendum 8): the option is documented
-                        // as keyed by the member's RAW peer id, so a
-                        // host that keys it by the LID form they hold
-                        // must find it even though the session lookup
-                        // above is canonical — consulting only the
-                        // canonical key missed the supplied bundle and
-                        // dead-lettered the group send as no-session.
-                        // The lookup ALSO consults the member's linked
-                        // alternate forms (HB-549 addendum 11): when
-                        // the member is named by the canonical form,
-                        // the canonical and raw keys above are the
-                        // SAME key, so a host that keyed the bundle by
-                        // the member's other (LID) form was never
-                        // consulted and the group send dead-lettered
-                        // as no-session over a valid supplied bundle.
-                        let bundle = bundles?.[peerId] ?? bundles?.[peerIdFromJid(member)];
-                        if (bundle === undefined && bundles !== undefined) {
-                            for (const form of this.alternateFormsOf(member)) {
-                                bundle = bundles[peerIdFromJid(form)];
-                                if (bundle !== undefined) {
-                                    break;
+                        // HB-1045: the per-device slot holds no
+                        // session, but a session established before
+                        // the per-device derivation sits in the
+                        // legacy bare-name slot — encrypt under it
+                        // before consuming a bundle or refusing,
+                        // so a member mid-migration keeps receiving
+                        // distributions. The generation guard
+                        // mirrors the bundle path's (HB-698
+                        // addendum 28): a dispose+restart inside
+                        // the first encrypt stops the legacy
+                        // encrypt from ratcheting a session for a
+                        // dead generation.
+                        if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+                            throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                                chatId: groupId
+                            });
+                        }
+                        const legacyCandidates = new Set([
+                            legacySessionPeerIdOfName(this.canonicalPeerId(member)),
+                            legacySessionPeerIdOfName(peerIdFromJid(member))
+                        ]);
+                        legacyCandidates.delete(peerId);
+                        for (const legacy of legacyCandidates) {
+                            try {
+                                encrypted = await this.signal.encryptForPeer(legacy, protoBytes);
+                                break;
+                            }
+                            catch (legacyErr) {
+                                if (!isNoSessionSignalError(legacyErr)) {
+                                    throw legacyErr;
                                 }
                             }
                         }
-                        if (bundle !== undefined) {
-                            await this.signal.processPeerBundle(peerId, bundle);
-                            try {
-                                encrypted = await this.signal.encryptForPeer(peerId, protoBytes);
-                            }
-                            catch (secondErr) {
-                                // The mapping covers the SECOND encrypt
-                                // too (HB-704 addendum 3, the mirror of
-                                // addendum 2 at this site): a bundle that
-                                // still yields no session is the same
-                                // permanent condition, not a transient
-                                // SignalError for this loop to retry
-                                // while re-processing the same bundle.
-                                if (isNoSessionSignalError(secondErr)) {
-                                    throw new KernelError('messages/no-session', `no signal session exists for group member ${member} even after the supplied bundle was processed`, { chatId: groupId, cause: secondErr.code });
-                                }
-                                throw secondErr;
-                            }
+                        if (encrypted !== undefined) {
+                            // The legacy slot supplied the session:
+                            // fall through to the shared validation
+                            // and send below.
                         }
                         else {
-                            throw new KernelError('messages/no-session', `no signal session exists for group member ${member} and no bundle was supplied`, { chatId: groupId, cause: err.code });
+                            // The bundle lookup consults BOTH address forms
+                            // (HB-549 addendum 8): the option is documented
+                            // as keyed by the member's RAW peer id, so a
+                            // host that keys it by the LID form they hold
+                            // must find it even though the session lookup
+                            // above is canonical — consulting only the
+                            // canonical key missed the supplied bundle and
+                            // dead-lettered the group send as no-session.
+                            // The lookup ALSO consults the member's linked
+                            // alternate forms (HB-549 addendum 11): when
+                            // the member is named by the canonical form,
+                            // the canonical and raw keys above are the
+                            // SAME key, so a host that keyed the bundle by
+                            // the member's other (LID) form was never
+                            // consulted and the group send dead-lettered
+                            // as no-session over a valid supplied bundle.
+                            // HB-1045: the keys are the session peer ids
+                            // (canonical, raw, alternate forms carrying
+                            // the member's device), and the bare peer
+                            // names a host keyed bundles by before the
+                            // per-device derivation stay honoured.
+                            const memberDevice = deviceIndexOf(member);
+                            const bundleKeys = [
+                                peerId,
+                                sessionPeerIdFromJid(member),
+                                ...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName(peerIdFromJid(form), memberDevice)),
+                                this.canonicalPeerId(member),
+                                peerIdFromJid(member),
+                                ...this.alternateFormsOf(member).map((form) => peerIdFromJid(form))
+                            ];
+                            let bundle;
+                            if (bundles !== undefined) {
+                                for (const key of bundleKeys) {
+                                    bundle = bundles[key];
+                                    if (bundle !== undefined) {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (bundle !== undefined) {
+                                // HB-698 addendum 28: a dispose+restart
+                                // landing inside the first encrypt must
+                                // stop the bundle processing and the
+                                // second encrypt — the frame was
+                                // refused afterwards, but the new
+                                // generation's session had already been
+                                // rebuilt and ratcheted (the 1:1 bundle
+                                // site's HB-698 add. 23 guard, at this
+                                // site).
+                                if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+                                    throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                                        chatId: groupId
+                                    });
+                                }
+                                await this.signal.processPeerBundle(peerId, bundle);
+                                if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+                                    throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                                        chatId: groupId
+                                    });
+                                }
+                                try {
+                                    encrypted = await this.signal.encryptForPeer(peerId, protoBytes);
+                                }
+                                catch (secondErr) {
+                                    // The mapping covers the SECOND encrypt
+                                    // too (HB-704 addendum 3, the mirror of
+                                    // addendum 2 at this site): a bundle that
+                                    // still yields no session is the same
+                                    // permanent condition, not a transient
+                                    // SignalError for this loop to retry
+                                    // while re-processing the same bundle.
+                                    if (isNoSessionSignalError(secondErr)) {
+                                        throw new KernelError('messages/no-session', `no signal session exists for group member ${member} even after the supplied bundle was processed`, { chatId: groupId, cause: errorCodeOf(secondErr) });
+                                    }
+                                    throw secondErr;
+                                }
+                            }
+                            else {
+                                throw new KernelError('messages/no-session', `no signal session exists for group member ${member} and no bundle was supplied`, { chatId: groupId, cause: errorCodeOf(err) });
+                            }
                         }
                     }
                     else if (isCorruptSessionSignalError(err)) {
@@ -3480,7 +5179,7 @@ export class MessagesService {
                         // send) budgets re-encrypting against the
                         // same broken record.
                         await this.resetCorruptPeer(peerId);
-                        throw new KernelError('messages/no-session', `the stored signal session for group member ${member} is corrupt and was reset; a fresh session must be established before distributing`, { chatId: groupId, cause: err.code });
+                        throw new KernelError('messages/no-session', `the stored signal session for group member ${member} is corrupt and was reset; a fresh session must be established before distributing`, { chatId: groupId, cause: errorCodeOf(err) });
                     }
                     else {
                         throw err;
@@ -3499,11 +5198,31 @@ export class MessagesService {
                 // HB-1011: a malformed distribution ciphertext fails
                 // this member's budget, never ships as delivered.
                 const validated = validatedCiphertext(encrypted, ['pkmsg', 'msg']);
-                await this.sendStanza({
-                    tag: 'message',
-                    attrs: { to: member, id: generateMessageId(), type: 'text' },
-                    content: [{ tag: 'enc', attrs: { v: '2', type: validated.kind }, content: validated.body }]
-                });
+                // HB-1043 addendum 2: the distribution frame
+                // commits no record, so its id is tracked
+                // before the frame leaves — a server error ack
+                // naming it must un-record the member and
+                // surface, instead of leaving a delivery record
+                // a tracked flush alone never proved. A send
+                // that never flushed retires its tracking; the
+                // retry budget mints a fresh id per attempt.
+                const distributionId = generateMessageId();
+                for (const form of this.addressFormsOf(member)) {
+                    this.distributionAckTracking.set(this.ackRejectionKey(form, distributionId), { groupId, member, peerId });
+                }
+                try {
+                    await this.sendStanza({
+                        tag: 'message',
+                        attrs: { to: member, id: distributionId, type: 'text' },
+                        content: [{ tag: 'enc', attrs: { v: '2', type: validated.kind }, content: validated.body }]
+                    });
+                }
+                catch (err) {
+                    for (const form of this.addressFormsOf(member)) {
+                        this.distributionAckTracking.delete(this.ackRejectionKey(form, distributionId));
+                    }
+                    throw err;
+                }
                 return;
             }
             catch (err) {
@@ -3536,7 +5255,11 @@ export class MessagesService {
      */
     receiveKeyOf(node) {
         const from = this.pinnedAttr(node, 'from') ?? '';
-        if (from.length === 0) {
+        // HB-982 addendum 53: an overlong sender shares the empty
+        // queue key instead of minting a per-ghost queue entry
+        // keyed by a 100.000-char string (handleIncoming refuses
+        // it with missing-address either way).
+        if (from.length === 0 || from.length > MAX_CLEAN_ATTR_LENGTH) {
             return '';
         }
         let sender = from;
@@ -3549,15 +5272,53 @@ export class MessagesService {
         const fromKind = classifyAddress(from);
         if (fromKind === 'group' || fromKind === 'broadcast') {
             const participant = this.pinnedAttr(node, 'participant') ?? '';
-            if (participant.length === 0) {
+            if (participant.length === 0 || participant.length > MAX_CLEAN_ATTR_LENGTH) {
                 return '';
             }
             sender = participant;
         }
+        // HB-688 addendum 1: a stanza handleIncoming will refuse
+        // for its chat/sender domain shares the empty queue key
+        // instead of minting a per-ghost queue entry.
+        if (!isDigitChatAddress(from) || ((fromKind === 'group' || fromKind === 'broadcast') && !isDigitUserAddress(sender))) {
+            return '';
+        }
         // Canonicalise through the identity map when the sender's other
         // address form is already linked, so a distribution arriving
         // under one form serialises with group traffic under the other.
-        return peerIdFromJid(this.canonicalJid(sender));
+        const canonical = this.canonicalJid(sender);
+        if (canonical !== sender) {
+            return peerIdFromJid(canonical);
+        }
+        // HB-1042: the link this stanza itself carries in
+        // participant_alt is learned only inside handleIncoming,
+        // after the queue key is chosen — a same-tick batch whose
+        // distribution stanza teaches the link therefore keyed
+        // the group ciphertext behind it under the sender's other
+        // form, and the ciphertext decrypted before the
+        // distribution landed. Consult the stanza's own pairing
+        // claim for the QUEUE KEY ONLY: a complementary
+        // phone<->lid pair keys on its phone form, exactly where
+        // the learned link would canonicalise both stanzas. The
+        // claim stays unverified — it never becomes a mapping
+        // here (linkAltClaim still judges it in handleIncoming),
+        // and the worst a false claim can do is serialise two
+        // senders behind one queue, which the watchdog bounds.
+        // A claim the identity map already contradicts never
+        // reaches this branch: the map's canonical form won
+        // above.
+        const alternate = this.pinnedCleanAttr(node, 'participant_alt');
+        if (alternate !== undefined && isDigitUserAddress(alternate)) {
+            const senderKind = classifyAddress(sender);
+            const alternateKind = classifyAddress(alternate);
+            if (senderKind === 'user-pn' && alternateKind === 'user-lid') {
+                return peerIdFromJid(sender);
+            }
+            if (senderKind === 'user-lid' && alternateKind === 'user-pn') {
+                return peerIdFromJid(alternate);
+            }
+        }
+        return peerIdFromJid(sender);
     }
     /**
      * Serialise handleIncoming per sender (HB-540, invariant C: receive
@@ -3578,6 +5339,10 @@ export class MessagesService {
      * generation's entry instead of running beside stanzas queued
      * on a new one, so the per-sender order survives a restart.
      */
+    // HB-1035 addendum 8: returns the stanza's processing promise —
+    // resolves after handleIncoming completes, ACK_DECLINED when the
+    // stanza is dropped uncommitted (overflow, disposed) so the core
+    // ack is declined and the server redelivers.
     enqueueReceive(node) {
         const key = this.receiveKeyOf(node);
         let entry = this.receiveQueues.get(key);
@@ -3599,10 +5364,15 @@ export class MessagesService {
             // drop observably, never silently — the stanza gets no
             // receipt, so the server redelivers it once the queue
             // drains.
-            const dropChatId = this.pinnedAttr(node, 'from') ?? '';
-            const dropId = this.pinnedAttr(node, 'id') ?? '';
-            this.bus.emit('messages.receive-queue-overflow', { chatId: dropChatId, id: dropId, code: 'messages/receive-queue-full' });
-            return;
+            // HB-982 addendum 53: the overflow signal carries only
+            // capped identifiers — an overlong chat/id is reported
+            // as absent, not echoed whole.
+            const dropChatId = this.pinnedCleanAttr(node, 'from') ?? '';
+            const dropId = this.pinnedCleanAttr(node, 'id') ?? '';
+            this.busEmit('messages.receive-queue-overflow', { chatId: dropChatId, id: dropId, code: 'messages/receive-queue-full' });
+            // HB-1035 addendum 8: decline the ack — an acked overflow
+            // drop would never be redelivered.
+            return Promise.resolve(ACK_DECLINED);
         }
         current.pending += 1;
         current.bytes += stanzaBytes;
@@ -3613,7 +5383,7 @@ export class MessagesService {
         });
         current.tail = previous.then(() => mine);
         const startedAt = this.safeNow();
-        void (async () => {
+        return (async () => {
             let timer;
             try {
                 await Promise.race([
@@ -3626,7 +5396,7 @@ export class MessagesService {
                         // second line for a timer already firing.
                         timer = this.setServiceTimer(() => {
                             if (!this.disposed) {
-                                this.bus.emit('messages.lock-watchdog', { chatId: key, waitedMs: this.safeNow() - startedAt });
+                                this.busEmit('messages.lock-watchdog', { chatId: key, waitedMs: this.safeNow() - startedAt });
                             }
                             resolve();
                         }, this.lockTimeoutMs);
@@ -3641,8 +5411,11 @@ export class MessagesService {
             try {
                 if (this.disposed) {
                     // Dropped: a disposed (not restarted) service
-                    // never handles a parked stanza — the server
-                    // redelivers it, exactly as before.
+                    // never handles a parked stanza — decline the
+                    // ack (HB-1035 addendum 8) so the server
+                    // redelivers it instead of treating the
+                    // enqueue-time ack as receipt.
+                    return ACK_DECLINED;
                 }
                 else if (current.generation !== this.generation || (!isOverflow && this.receiveQueues.get(key) !== current)) {
                     // Detached by dispose() (HB-698 addendum 4): the
@@ -3652,11 +5425,21 @@ export class MessagesService {
                     // new entry and break the per-sender order —
                     // queue it again on the current generation's
                     // entry instead, so it keeps its place behind
-                    // whatever arrived since.
-                    this.enqueueReceive(node);
+                    // whatever arrived since. The ack settlement
+                    // chains to the re-queued processing.
+                    return await this.enqueueReceive(node);
                 }
                 else {
                     await this.handleIncoming(node);
+                    // HB-1035 addendum 8: a dispose/restart landing
+                    // mid-processing abandons the stanza uncommitted
+                    // (handleIncoming's own disposed/generation
+                    // checks return early) — decline the ack so the
+                    // server redelivers; a stanza that did commit
+                    // before the dispose dedupes on redelivery.
+                    if (this.disposed || current.generation !== this.generation) {
+                        return ACK_DECLINED;
+                    }
                 }
             }
             catch {
@@ -3684,11 +5467,33 @@ export class MessagesService {
         // HB-1018: a whitespace-only from/id is no address at all —
         // length-only guards committed, decrypted and receipted a
         // ghost peer named ' '.
-        if (chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId) || /[\s\u0000-\u001f\u007f]/.test(id)) {
-            this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-address' });
+        // HB-982 addendum 53: an overlong chat/id is no address
+        // either — a 100.000-char id committed and was echoed
+        // whole in the receipt stanza (the pinnedCleanAttr cap
+        // the receipt paths already apply).
+        if (chatId.length > MAX_CLEAN_ATTR_LENGTH || id.length > MAX_CLEAN_ATTR_LENGTH || chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatId) || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
+            // HB-982 addendum 92: the emit carries capped
+            // identifiers, like the overflow signal — the
+            // overlong chat/id this gate just refused was
+            // echoed whole onto the bus.
+            this.busEmit('messages.decrypt-failure', {
+                chatId: this.pinnedCleanAttr(node, 'from') ?? '',
+                id: this.pinnedCleanAttr(node, 'id') ?? '',
+                code: 'messages/missing-address'
+            });
             return;
         }
         const chatKind = classifyAddress(chatId);
+        // HB-688 addendum 1: a chat outside the known domains —
+        // or inside one with a non-digit user part — is not a
+        // 1:1 peer either. It used to fall through to the peer
+        // branch and commit, decrypt and receipt under a ghost
+        // address; refuse it structurally, without a failure
+        // strike, exactly like the newsletter ciphertext below.
+        if (!isDigitChatAddress(chatId)) {
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
+            return;
+        }
         // A newsletter channel is not a 1:1 peer (HB-691): channel
         // posts do not arrive as signal ciphertext from a session the
         // channel never built with us, so decrypting under a ghost
@@ -3705,9 +5510,54 @@ export class MessagesService {
             // Decode it (the shared parser unwraps a deviceSentMessage
             // envelope), commit it and announce it; no receipt is sent
             // to a channel (no receipt shape is recorded for channels).
-            const plainChild = (Array.isArray(node.content) ? node.content : []).find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array);
-            if (plainChild !== undefined) {
-                const sender = this.pinnedCleanAttr(node, 'participant') ?? chatId;
+            // HB-609 addendum 46: iterate the plaintext
+            // candidates until one parses — the first
+            // bytes-carrying child used to shadow a valid
+            // second one, and its parse failure ended the
+            // stanza as a decrypt-failure with no upsert.
+            // HB-1004 addendum 163 + HB-975 addendum 55: one
+            // pinned, guarded pass, mirroring the main path's
+            // discipline (addenda 98/154). The bare filter read
+            // child.tag/content outside any try, so a throwing
+            // getter killed the stanza silently in the receive
+            // queue's catch — no upsert, no failure event, no
+            // receipt — and the parse loop then re-read
+            // plainChild.content fresh, so a flipping getter
+            // (sound bytes at filter time, garbage at parse
+            // time) killed a sound post as a parse failure. An
+            // array carrying node properties is no child node
+            // either (addendum 55, the main path's isNodeChild
+            // rule). An unreadable child counts as absent; the
+            // pinned bytes serve both the filter and the parse.
+            const plainBytesList = [];
+            for (const child of safeNodeChildren(node)) {
+                if (plainBytesList.length >= 1024) {
+                    break;
+                }
+                if (child === null || typeof child !== 'object' || Array.isArray(child)) {
+                    continue;
+                }
+                let tag;
+                let content;
+                try {
+                    tag = child.tag;
+                    content = child.content;
+                }
+                catch {
+                    continue;
+                }
+                if (tag === 'plaintext' && content instanceof Uint8Array) {
+                    plainBytesList.push(content);
+                }
+            }
+            if (plainBytesList.length > 0) {
+                // HB-688 addendum 1: a channel post's author is a
+                // user address or nobody — a participant naming
+                // another domain (a group, a foreign server) is
+                // not an author, so the post falls back to the
+                // channel itself, as for a missing participant.
+                const plainParticipant = this.pinnedCleanAttr(node, 'participant');
+                const sender = plainParticipant !== undefined && isDigitUserAddress(plainParticipant) ? plainParticipant : chatId;
                 // HB-1018 addendum 10: an internally-whitespaced
                 // server_id ('a b') passed the trim-only check and
                 // committed under a ghost id; fall back to the stanza
@@ -3715,6 +5565,11 @@ export class MessagesService {
                 const messageId = this.pinnedCleanAttr(node, 'server_id') ?? id;
                 const dedupKeys = this.dedupKeysFor(chatId, sender, sender, messageId);
                 if (dedupKeys.some((key) => this.dedupHas(key))) {
+                    // HB-698 addendum 33: a post committed while
+                    // disposed still owes its announce — this
+                    // redelivery discharges it instead of
+                    // swallowing the post a second time.
+                    await this.dischargeAnnounceOwed(dedupKeys, undefined, chatId);
                     return;
                 }
                 // HB-931 facet 1: the in-memory dedup tier is empty
@@ -3742,6 +5597,9 @@ export class MessagesService {
                     for (const key of dedupKeys) {
                         this.dedupSet(key);
                     }
+                    // HB-698 addendum 33: discharge an owed
+                    // announce the in-memory tier evicted.
+                    await this.dischargeAnnounceOwed(dedupKeys, undefined, chatId);
                     return;
                 }
                 // Disposal during the committed-check await (HB-698
@@ -3752,11 +5610,18 @@ export class MessagesService {
                     return;
                 }
                 let parsed;
-                try {
-                    parsed = parseMessageProto(plainChild.content);
+                let parseError;
+                for (const plainBytes of plainBytesList) {
+                    try {
+                        parsed = parseMessageProto(plainBytes);
+                        break;
+                    }
+                    catch (err) {
+                        parseError = err;
+                    }
                 }
-                catch (err) {
-                    this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
+                if (parsed === undefined) {
+                    this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(parseError) });
                     return;
                 }
                 const tRaw = this.pinnedAttr(node, 't');
@@ -3779,10 +5644,10 @@ export class MessagesService {
                     // await must not let a dead service announce the
                     // failure on the shared bus.
                     if (!this.disposed) {
-                        this.bus.emit('messages.commit-failed', {
+                        this.busEmit('messages.commit-failed', {
                             chatId,
                             id: messageId,
-                            code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                            code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
                         });
                     }
                     return;
@@ -3797,10 +5662,27 @@ export class MessagesService {
                 // good — the redelivery is deduped and never
                 // re-announced. A restarted service is alive and
                 // must finish announcing what it committed.
+                // HB-698 addendum 33: when disposal is still in
+                // force at this check, the announce is recorded
+                // as owed — the redelivery after the restart
+                // discharges it instead of swallowing the post.
                 if (this.disposed) {
+                    this.recordAnnounceOwed({
+                        kind: 'newsletter',
+                        stage: 'full',
+                        keys: dedupKeys,
+                        stored,
+                        parsed,
+                        sender,
+                        canonicalSender: sender,
+                        groupOrBroadcast: true,
+                        fromSelf: false,
+                        botAttempted: false
+                    });
                     return;
                 }
-                this.bus.emit('messages.upsert', { message: stored });
+                this.markAnnounced(dedupKeys);
+                this.busEmit('messages.upsert', { message: stored });
                 this.announceInteropMessages([stored]);
                 // The content hook fires for a committed channel post
                 // exactly as on the signal path (HB-1006): its contract
@@ -3810,7 +5692,7 @@ export class MessagesService {
                 this.invokeOnContent({ message: stored, parsed });
                 return;
             }
-            this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
             return;
         }
         const isGroup = chatKind === 'group';
@@ -3823,8 +5705,19 @@ export class MessagesService {
         const isBroadcast = chatKind === 'broadcast';
         const participant = this.pinnedAttr(node, 'participant');
         const sender = isGroup || isBroadcast ? (participant ?? '') : chatId;
-        if (sender.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(sender)) {
-            this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
+        // HB-982 addendum 53: an overlong sender names no author
+        // either (the chat/id cap above).
+        if (sender.length > MAX_CLEAN_ATTR_LENGTH || sender.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(sender)) {
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
+            return;
+        }
+        // HB-688 addendum 1: a group/broadcast participant
+        // outside the user domains (a channel, a group, a
+        // foreign server) named a ghost author whose stripped
+        // peer id collided with real users' session space. Only
+        // a digit user address may author group traffic.
+        if ((isGroup || isBroadcast) && !isDigitUserAddress(sender)) {
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/missing-participant' });
             return;
         }
         // Own-device echo (HB-684): a message we sent from another
@@ -3852,22 +5745,111 @@ export class MessagesService {
         // the length-only check and committed the echo under a
         // ghost chat; fall back to chatId, as for a missing one.
         const recipientAttr = this.pinnedCleanAttr(node, 'recipient');
-        const commitChatId = fromSelf && !isGroup && !isBroadcast && recipientAttr !== undefined ? recipientAttr : chatId;
-        const children = Array.isArray(node.content) ? node.content : [];
+        // HB-688 addendum 1: the echo's recipient names the
+        // commit chat, so it takes the same chat-domain binding
+        // as `from` — a foreign-domain recipient committed our
+        // own echo under a ghost chat.
+        // HB-688 addendum 2: the binding is the USER domains —
+        // this branch is a one-to-one echo (not group, not
+        // broadcast), so its recipient is the peer we sent to;
+        // a newsletter, group or status recipient passed the
+        // wider chat binding and committed the echo into a
+        // ghost channel/group/status chat. The recorded
+        // interop form stays a legitimate peer address.
+        const commitChatId = fromSelf &&
+            !isGroup &&
+            !isBroadcast &&
+            recipientAttr !== undefined &&
+            (isDigitUserAddress(recipientAttr) || isInteropChatAddress(recipientAttr))
+            ? recipientAttr
+            : chatId;
+        const children = safeNodeChildren(node);
         // Wire children are typed as nodes, but a malformed stanza can
         // carry null / non-object entries; reading `.tag` off one throws
         // a raw TypeError and the stanza then dies silently in the
         // handler's catch. Filter to real nodes first, so a malformed
         // child yields the structured 'messages/no-enc-node' event.
-        const isNodeChild = (child) => child !== null && typeof child === 'object';
-        // Bot msmsg payloads (D-1457-A) ride beside the signal ciphertext:
-        // either as their own `msmsg` child or as an `enc` child typed
-        // 'msmsg'. They are NOT signal ciphertext, so they are peeled off
-        // before the enc lookup and decrypted on their own key schedule;
-        // the ordinary enc flow below is untouched when one is present.
-        const botNode = children.find((child) => isNodeChild(child) && child.tag === 'msmsg') ??
-            children.find((child) => isNodeChild(child) && child.tag === 'enc' && attrString(child, 'type') === 'msmsg');
-        const encNode = children.find((child) => isNodeChild(child) && child.tag === 'enc' && child !== botNode);
+        // HB-975 addendum 40: an array carrying node
+        // properties is no child node.
+        const isNodeChild = (child) => child !== null && typeof child === 'object' && !Array.isArray(child);
+        const pinned = [];
+        for (const child of children) {
+            if (pinned.length >= 1024) {
+                break;
+            }
+            if (!isNodeChild(child)) {
+                continue;
+            }
+            let tag;
+            let content;
+            let attrs;
+            try {
+                tag = child.tag;
+                content = child.content;
+                attrs = child.attrs;
+            }
+            catch {
+                continue;
+            }
+            if (typeof tag !== 'string') {
+                continue;
+            }
+            // HB-1004 addendum 154: the attrs snapshot itself is
+            // guarded per key with an examined budget — the bare
+            // spread sat outside the tag/content/attrs try, so
+            // one throwing attrs getter killed the stanza
+            // silently (no decrypt, no upsert, no receipt, no
+            // event), and the spread read every key of a
+            // hostile attrs object unbounded. An unreadable key
+            // counts as absent; the readable keys stay pinned.
+            const snapshotAttrs = {};
+            if (attrs !== null && typeof attrs === 'object') {
+                let attrKeys = [];
+                try {
+                    attrKeys = Object.keys(attrs);
+                }
+                catch {
+                    attrKeys = [];
+                }
+                let examinedAttrs = 0;
+                for (const attrKey of attrKeys) {
+                    examinedAttrs += 1;
+                    if (examinedAttrs > MAX_NODE_CHILDREN_EXAMINED) {
+                        break;
+                    }
+                    let attrValue;
+                    try {
+                        attrValue = attrs[attrKey];
+                    }
+                    catch {
+                        continue;
+                    }
+                    if (typeof attrValue === 'string') {
+                        Object.defineProperty(snapshotAttrs, attrKey, {
+                            value: attrValue,
+                            enumerable: true,
+                            writable: true,
+                            configurable: true
+                        });
+                    }
+                }
+            }
+            const snapshot = content === undefined ? { tag, attrs: snapshotAttrs } : { tag, attrs: snapshotAttrs, content: content };
+            pinned.push({
+                node: snapshot,
+                tag,
+                content,
+                bytes: content instanceof Uint8Array && actualByteLength(content) > 0,
+                msmsgTyped: tag === 'enc' && attrString(snapshot, 'type') === 'msmsg'
+            });
+        }
+        const botPinned = pinned.find((entry) => entry.tag === 'msmsg' && entry.bytes) ??
+            pinned.find((entry) => entry.msmsgTyped && entry.bytes) ??
+            pinned.find((entry) => entry.tag === 'msmsg') ??
+            pinned.find((entry) => entry.msmsgTyped);
+        const botNode = botPinned?.node;
+        const encPinned = pinned.find((entry) => entry !== botPinned && entry.tag === 'enc' && entry.bytes);
+        const encNode = encPinned?.node;
         if (encNode === undefined || !(encNode.content instanceof Uint8Array)) {
             // Bot-only stanza (HB-580): the msmsg payload IS the
             // message, so it goes through the same locked order as any
@@ -3914,11 +5896,16 @@ export class MessagesService {
                     }
                 }
                 if (durableBotCommit || dedupKeys.some((key) => this.dedupHas(key))) {
+                    // HB-698 addendum 33: a payload committed
+                    // while disposed still owes its announce —
+                    // discharge it before the receipt-only
+                    // swallow below.
+                    const owedDischarged = await this.dischargeAnnounceOwed(dedupKeys, botNode, chatId);
                     // Already committed once: no re-announce, but a
                     // receipt that never left is still owed (HB-561).
                     // Own-device echoes are exempt (HB-684 addendum,
                     // run-1763): no receipt is ever owed to ourselves.
-                    if (!fromSelf && !dedupKeys.some((key) => this.receipted.has(key))) {
+                    if (!owedDischarged && !fromSelf && !dedupKeys.some((key) => this.receipted.has(key))) {
                         this.sendReceipt(chatId, id, sender, isGroup || isBroadcast, dedupKeys);
                     }
                     return;
@@ -3962,10 +5949,10 @@ export class MessagesService {
                         // HB-698 addendum 24: no commit-failed announce
                         // from a service disposed during the commit await.
                         if (!this.disposed) {
-                            this.bus.emit('messages.commit-failed', {
+                            this.busEmit('messages.commit-failed', {
                                 chatId,
                                 id,
-                                code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                                code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
                             });
                         }
                         return;
@@ -3976,9 +5963,33 @@ export class MessagesService {
                     // Disposal only, not generation: committed +
                     // deduped, so a dispose+restart must still
                     // announce (see the channel post-commit note).
+                    // HB-698 addendum 33: still disposed at the
+                    // check — record the announce as owed for
+                    // the redelivery.
                     if (this.disposed) {
+                        this.recordAnnounceOwed({
+                            kind: 'bot',
+                            stage: 'full',
+                            keys: dedupKeys,
+                            stored: {
+                                id,
+                                chatId,
+                                from: sender,
+                                fromMe: fromSelf,
+                                content: { text: botOutcome.text },
+                                timestamp: this.safeNow(),
+                                botMsmsg: true
+                            },
+                            sender,
+                            canonicalSender,
+                            groupOrBroadcast: isGroup || isBroadcast,
+                            fromSelf,
+                            botAttempted: true,
+                            botOutcome
+                        });
                         return;
                     }
+                    this.markAnnounced(dedupKeys);
                     // The fromSelf guard applies here exactly as on the
                     // signal path (HB-684 addendum, run-1763): an
                     // own-device msmsg echo is our own payload — it
@@ -3999,7 +6010,7 @@ export class MessagesService {
                     return;
                 }
             }
-            this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/no-enc-node' });
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/no-enc-node' });
             return;
         }
         // Canonicalise the sender BEFORE any decryption (HB-549):
@@ -4011,7 +6022,11 @@ export class MessagesService {
         // known before this stanza are used; the participant_alt link
         // below still runs after decryption, in spec order.
         const canonicalSenderJid = this.canonicalJid(sender);
-        let senderPeerId = peerIdFromJid(canonicalSenderJid);
+        // HB-1045: the decryption slot is the canonical name
+        // carrying the sender stanza's device — deriving it from
+        // canonicalSenderJid alone would lose the device, because
+        // the identity map answers bare forms.
+        let senderPeerId = this.canonicalSessionPeerId(sender);
         // Dedup BEFORE decrypt (HB-621 + HB-627): a redelivery of an
         // already-committed message can never survive a second
         // decrypt — the first decrypt consumed the one-time pre-key
@@ -4028,10 +6043,20 @@ export class MessagesService {
         const earlyCanonicalSender = this.canonicalJid(sender);
         const earlyDedupKeys = this.dedupKeysFor(commitChatId, sender, earlyCanonicalSender, id);
         if (earlyDedupKeys.some((key) => this.dedupHas(key))) {
+            // HB-698 addendum 33: a message committed while
+            // disposed still owes its announce — discharge
+            // it here instead of the receipt-only swallow.
+            const owedDischarged = await this.dischargeAnnounceOwed(earlyDedupKeys, botNode, chatId);
+            // HB-1038: a pending bot payload retries on this
+            // redelivery (and governs the receipt) instead of
+            // being swallowed here.
+            if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)) {
+                return;
+            }
             // An own-device echo gets no delivery receipt (HB-684):
             // the message is ours, there is no peer delivery to
             // acknowledge.
-            if (!fromSelf) {
+            if (!owedDischarged && !fromSelf) {
                 this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, earlyDedupKeys);
             }
             return;
@@ -4104,7 +6129,18 @@ export class MessagesService {
                 for (const key of earlyDedupKeys) {
                     this.dedupSet(key);
                 }
-                this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, earlyDedupKeys);
+                // HB-698 addendum 33: discharge an owed
+                // announce the in-memory tier evicted.
+                const owedDischarged = await this.dischargeAnnounceOwed(earlyDedupKeys, botNode, chatId);
+                // HB-1038: same pending-bot retry as the
+                // in-memory dedup branch (the durable flag is
+                // what survives the restart this branch serves).
+                if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)) {
+                    return;
+                }
+                if (!owedDischarged) {
+                    this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, earlyDedupKeys);
+                }
                 return;
             }
         }
@@ -4122,7 +6158,7 @@ export class MessagesService {
             try {
                 const candidate = parseMessageProto(encNode.content);
                 if ('senderKeyDistribution' in candidate.content) {
-                    this.bus.emit('messages.decrypt-failure', { chatId, id, code: 'messages/plaintext-distribution-rejected' });
+                    this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/plaintext-distribution-rejected' });
                     return;
                 }
             }
@@ -4149,6 +6185,18 @@ export class MessagesService {
             // exempt; an own-device echo stays silent, as on the
             // decrypt-failure path below.
             if (!isGroup && encTypeAttr === undefined) {
+                if (!fromSelf) {
+                    this.noteValidationFailure(chatId, id, 'signal/unsupported-kind');
+                }
+                return;
+            }
+            // HB-609 addendum 56: the group path ignored the
+            // enc type entirely — a bogus, missing, or 1:1
+            // ('pkmsg'/'msg') type on a group stanza decrypted
+            // as sender-key ciphertext. Group ciphertext is
+            // 'skmsg' by construction; anything else is the
+            // same pre-decrypt validation failure as above.
+            if (isGroup && encTypeAttr !== 'skmsg') {
                 if (!fromSelf) {
                     this.noteValidationFailure(chatId, id, 'signal/unsupported-kind');
                 }
@@ -4187,20 +6235,105 @@ export class MessagesService {
                     // the widened arm that message was lost and counted
                     // as an escalation strike against the healthy new
                     // chain.
+                    // HB-549 addendum 15: the gate also opens for
+                    // the load-phase/corrupt codes the form-split
+                    // premise itself produces. A healthy state
+                    // under the other form leaves the canonical
+                    // lookup absent ('signal/no-session') or its
+                    // record corrupt ('signal/corrupt-session',
+                    // group 'signal/corrupt-sender-key-state') —
+                    // all three are decided before any state is
+                    // touched, so the alternate-form attempt is
+                    // as safe as the arms above. Without them the
+                    // message the alternate session could open
+                    // was lost, or escalated into a reset of the
+                    // canonical peer. 'signal/missing-pre-key'
+                    // stays out: it names our own key material,
+                    // not a form-split peer state.
                     const firstCode = errorCodeOf(firstErr);
-                    const rawPeerId = peerIdFromJid(sender);
+                    const rawPeerId = sessionPeerIdFromJid(sender);
+                    // HB-1039 addendum 1: a 1:1 'signal/decrypt-failed'
+                    // from a PRE-KEY message no longer opens the
+                    // fallback. That verdict includes the canonical
+                    // slot's trust refusal — the envelope identity
+                    // disagrees with the pinned one — and the
+                    // alternate slot, holding no pin, answered it
+                    // with a fresh TOFU pin under the alternate form:
+                    // the refusal was bypassed and the new identity
+                    // planted in a slot whose binding to the peer
+                    // was never verified. The state-absent verdicts
+                    // (no-session, corrupt-session) still open it —
+                    // they are decided before any trust question —
+                    // and a RATCHET message keeps the decrypt-failed
+                    // arm, because a ratchet decrypt writes no pin:
+                    // it can only succeed against a session (and
+                    // pin) the alternate slot already holds. The
+                    // pre-key attempts below are additionally gated
+                    // on the slot already holding a session
+                    // (fallbackSlotMayDecrypt), so no fallback path
+                    // can mint a pin under an alternate form.
+                    const peerFallback = firstCode === 'signal/no-session' ||
+                        firstCode === 'signal/corrupt-session' ||
+                        (encType === 'msg' && firstCode === 'signal/decrypt-failed');
                     const fallbackApplies = rawPeerId !== senderPeerId &&
-                        ((!isGroup && firstCode === 'signal/decrypt-failed') ||
-                            (isGroup && (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed')));
+                        ((!isGroup && peerFallback) ||
+                            (isGroup &&
+                                (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed' || firstCode === 'signal/corrupt-sender-key-state')));
                     if (fallbackApplies) {
-                        plaintext = isGroup
-                            ? await this.signal.decryptFromGroup(chatId, rawPeerId, encNode.content)
-                            : await this.signal.decryptFromPeer(rawPeerId, encType, encNode.content);
-                        senderPeerId = rawPeerId;
+                        let rawErr;
+                        let rawAttempted = false;
+                        let recovered;
+                        if (isGroup || (await this.fallbackSlotMayDecrypt(rawPeerId, encType))) {
+                            rawAttempted = true;
+                            try {
+                                recovered = isGroup
+                                    ? await this.signal.decryptFromGroup(chatId, rawPeerId, encNode.content)
+                                    : await this.signal.decryptFromPeer(rawPeerId, encType, encNode.content);
+                                senderPeerId = rawPeerId;
+                            }
+                            catch (err) {
+                                rawErr = err;
+                            }
+                        }
+                        if (recovered !== undefined) {
+                            plaintext = recovered;
+                        }
+                        else {
+                            // HB-1045: both per-device slots proved
+                            // state-absent — a chain established
+                            // before the per-device derivation sits
+                            // in the legacy bare-name slot, and a
+                            // state-absent verdict is decided before
+                            // any state is touched (the HB-549
+                            // addendum 15 rationale), so consulting
+                            // it cannot consume key material twice.
+                            // Any other raw-form failure keeps this
+                            // branch's established propagation. A raw
+                            // slot the pin gate refused (HB-1039
+                            // addendum 1) consults the legacy slot
+                            // the same way, under the same gate.
+                            const legacyPeerId = legacySessionPeerIdOfName(peerIdFromJid(canonicalSenderJid));
+                            const legacyApplies = legacyPeerId !== rawPeerId &&
+                                legacyPeerId !== senderPeerId &&
+                                (!rawAttempted || errorCodeOf(rawErr) === (isGroup ? 'signal/no-sender-key' : 'signal/no-session'));
+                            if (!legacyApplies || (!isGroup && !(await this.fallbackSlotMayDecrypt(legacyPeerId, encType)))) {
+                                throw rawAttempted ? rawErr : firstErr;
+                            }
+                            try {
+                                plaintext = isGroup
+                                    ? await this.signal.decryptFromGroup(chatId, legacyPeerId, encNode.content)
+                                    : await this.signal.decryptFromPeer(legacyPeerId, encType, encNode.content);
+                                senderPeerId = legacyPeerId;
+                            }
+                            catch {
+                                throw rawAttempted ? rawErr : firstErr;
+                            }
+                        }
                     }
                     else if (rawPeerId === senderPeerId &&
-                        ((isGroup && (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed')) ||
-                            (!isGroup && firstCode === 'signal/decrypt-failed'))) {
+                        ((isGroup &&
+                            (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed' || firstCode === 'signal/corrupt-sender-key-state')) ||
+                            (!isGroup && peerFallback))) {
                         // HB-549 addendum 10: the stanza arrived under
                         // the CANONICAL form, so the raw-form fallback
                         // above can never open — but a sender-key
@@ -4226,9 +6359,42 @@ export class MessagesService {
                         // could have decrypted the same bytes.
                         let recovered;
                         let recoveredPeerId = senderPeerId;
+                        // HB-549 addendum 16: a liveness failure on an
+                        // alternate attempt is not "not this form" —
+                        // the operation timed out and may still be
+                        // running against that form's state, so the
+                        // outcome is the timeout, not the canonical
+                        // failure it hid behind. Swallowing it into
+                        // firstErr counted a strike against a session
+                        // whose only proven fault was slowness.
+                        let livenessErr;
+                        // HB-1045: alternate candidates carry the
+                        // sender stanza's device — the identity
+                        // map's alternate forms are bare, and a
+                        // session established under the alternate
+                        // form sits in that form's slot for THIS
+                        // device. The legacy bare-name slot
+                        // closes the list: a chain established
+                        // before the per-device derivation sits
+                        // there, and every code that opens this
+                        // branch is decided before state is
+                        // touched on the canonical slot, so the
+                        // extra attempt cannot consume key
+                        // material twice.
+                        const senderDevice = deviceIndexOf(sender);
+                        const alternateCandidates = new Set();
                         for (const form of this.alternateFormsOf(sender)) {
-                            const alternatePeerId = peerIdFromJid(form);
-                            if (alternatePeerId === senderPeerId) {
+                            alternateCandidates.add(sessionPeerIdOfName(peerIdFromJid(form), senderDevice));
+                        }
+                        alternateCandidates.add(legacySessionPeerIdOfName(peerIdFromJid(canonicalSenderJid)));
+                        alternateCandidates.delete(senderPeerId);
+                        for (const alternatePeerId of alternateCandidates) {
+                            // HB-1039 addendum 1: a pre-key attempt in
+                            // a slot holding no session would TOFU-pin
+                            // the envelope identity under this
+                            // alternate form — skip the slot instead;
+                            // the canonical failure stands.
+                            if (!isGroup && !(await this.fallbackSlotMayDecrypt(alternatePeerId, encType))) {
                                 continue;
                             }
                             try {
@@ -4238,12 +6404,15 @@ export class MessagesService {
                                 recoveredPeerId = alternatePeerId;
                                 break;
                             }
-                            catch {
+                            catch (alternateErr) {
+                                if (livenessErr === undefined && DECRYPT_LIVENESS_CODES.has(errorCodeOf(alternateErr))) {
+                                    livenessErr = alternateErr;
+                                }
                                 // Not this form either: try the next one.
                             }
                         }
                         if (recovered === undefined) {
-                            throw firstErr;
+                            throw livenessErr ?? firstErr;
                         }
                         plaintext = recovered;
                         senderPeerId = recoveredPeerId;
@@ -4282,12 +6451,22 @@ export class MessagesService {
                     // draws the bundled retry receipt, exactly like a
                     // load-phase failure (no strike, no reset); a
                     // parse-failed-only record still draws none.
+                    // HB-609 addendum 60: broadcast joins the peer
+                    // recovery path. A broadcast stanza decrypts
+                    // under the poster's peer ratchet (decryptFromPeer
+                    // above), not under sender-key state, so the
+                    // group rationale for excluding it — resetPeer
+                    // preserves group sender-key state — never
+                    // applied: a broadcast chat holds no sender-key
+                    // state to preserve, and excluding it left a
+                    // poster whose session died with no bundled
+                    // retry receipt, the only path that builds a
+                    // new session.
                     if (code === 'signal/replayed-message' &&
                         classifyAddress(chatId) !== 'group' &&
-                        classifyAddress(chatId) !== 'broadcast' &&
                         this.uncommittedRecoverableHas(chatId, sender, canonicalSenderJid, id)) {
                         this.noteValidationFailure(chatId, id, code);
-                        await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid);
+                        await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
                         return;
                     }
                     this.noteValidationFailure(chatId, id, code);
@@ -4315,11 +6494,13 @@ export class MessagesService {
                 // no strike and no reset — but the peer's only
                 // recovery is a bundled retry receipt, so one is
                 // sent for this message, without an escalation.
-                if (DECRYPT_LOAD_PHASE_RECEIPT_CODES.has(code) &&
-                    classifyAddress(chatId) !== 'group' &&
-                    classifyAddress(chatId) !== 'broadcast') {
+                // HB-609 addendum 60: the load-phase recovery
+                // receipt answers a broadcast poster exactly as
+                // a 1:1 peer — the session that is missing is
+                // the poster's peer session either way.
+                if (DECRYPT_LOAD_PHASE_RECEIPT_CODES.has(code) && classifyAddress(chatId) !== 'group') {
                     this.noteValidationFailure(chatId, id, code);
-                    await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid);
+                    await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
                     return;
                 }
                 // A redelivery of a message that already failed
@@ -4338,7 +6519,7 @@ export class MessagesService {
                     this.noteValidationFailure(chatId, id, code);
                     return;
                 }
-                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, code);
+                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code);
                 return;
             }
             // Disposal may have landed while the decrypt was in
@@ -4366,7 +6547,7 @@ export class MessagesService {
             // run is broken HERE, at the decrypt: what follows is
             // content parsing, whose failures are a different class
             // (HB-609 addendum 2, below).
-            this.deleteDecryptFailureCount(this.failureKeyOf(chatId, canonicalSenderJid));
+            this.deleteDecryptFailureCount(this.failureKeyOf(chatId, this.canonicalSessionPeerId(sender)));
             try {
                 parsed = parseMessageProto(plaintext);
             }
@@ -4390,14 +6571,18 @@ export class MessagesService {
         const alternate = this.pinnedAttr(node, 'participant_alt');
         if (alternate !== undefined) {
             try {
+                // HB-729 addendum 8: only a literal true accepts
+                // the claim — a truthy non-boolean answer (the
+                // string 'false' above all) announced a mapping
+                // the identity map never accepted.
                 if (classifyAddress(sender) === 'user-pn' && classifyAddress(alternate) === 'user-lid') {
-                    if (this.portIdentity.linkAltClaim(sender, alternate)) {
-                        this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: alternate, pn: sender }] });
+                    if (this.portIdentity.linkAltClaim(sender, alternate) === true) {
+                        this.emitService('lid-mapping.update', { mappings: [{ lid: alternate, pn: sender }] });
                     }
                 }
                 else if (classifyAddress(sender) === 'user-lid' && classifyAddress(alternate) === 'user-pn') {
-                    if (this.portIdentity.linkAltClaim(alternate, sender)) {
-                        this.serviceBus().emit('lid-mapping.update', { mappings: [{ lid: sender, pn: alternate }] });
+                    if (this.portIdentity.linkAltClaim(alternate, sender) === true) {
+                        this.emitService('lid-mapping.update', { mappings: [{ lid: sender, pn: alternate }] });
                     }
                 }
             }
@@ -4413,6 +6598,13 @@ export class MessagesService {
         // key would let a cross-form redelivery process twice.
         const dedupKeys = this.dedupKeysFor(commitChatId, sender, canonicalSender, id);
         if (dedupKeys.some((key) => this.dedupHas(key))) {
+            // HB-698 addendum 33: discharge an owed announce
+            // before the receipt-only swallow.
+            const owedDischarged = await this.dischargeAnnounceOwed(dedupKeys, botNode, chatId);
+            // HB-1038: a pending bot payload retries here too.
+            if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, dedupKeys)) {
+                return;
+            }
             // Already committed once: no reprocessing. But a committed
             // message whose receipt failed to leave is owed that
             // receipt (HB-561): the redelivery that dedup just caught
@@ -4420,7 +6612,7 @@ export class MessagesService {
             // returning instead of acknowledging nothing, forever.
             // Own-device echoes are exempt (HB-684): no receipt is
             // ever owed for our own message.
-            if (!fromSelf && !dedupKeys.some((key) => this.receipted.has(key))) {
+            if (!owedDischarged && !fromSelf && !dedupKeys.some((key) => this.receipted.has(key))) {
                 this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
             }
             return;
@@ -4432,7 +6624,14 @@ export class MessagesService {
         // rejected above and never passed to the provider — so `sender`
         // here is the authenticated 1:1 peer, never an unverified
         // participant attribute.
-        if ('senderKeyDistribution' in parsed.content) {
+        // HB-736 addendum 1: that claim was wrong for decrypted
+        // GROUP/BROADCAST plaintext — a distribution carried
+        // inside a group message was processed for the group
+        // named in its body, letting any member plant or
+        // overwrite sender-key chains in another group. The
+        // branch is gated to 1:1 stanzas; a group-carried
+        // distribution commits as ordinary content only.
+        if (!isGroup && !isBroadcast && 'senderKeyDistribution' in parsed.content) {
             const distribution = parsed.content
                 .senderKeyDistribution;
             try {
@@ -4453,7 +6652,7 @@ export class MessagesService {
                 // healthy 1:1 session over a group-state problem.
                 this.commitFailedSet(this.uncommittedRecordKeyOf(chatId, canonicalSenderJid, id));
                 if (!this.disposed && handlerGeneration === this.generation) {
-                    this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
+                    this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
                 }
                 return;
             }
@@ -4495,18 +6694,60 @@ export class MessagesService {
             // counted.
             let handled = false;
             try {
-                handled = await this.historyHandleNotification({ notification, fromMe: fromSelf });
+                // HB-729 addendum 8: only a literal true is a
+                // handled verdict — a truthy non-boolean answer
+                // recorded dedup and drew a delivery receipt
+                // for a notification the processor refused.
+                handled = (await adoptThenable(this.historyHandleNotification({ notification, fromMe: fromSelf }))) === true;
             }
             catch (err) {
                 this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id));
                 if (!this.disposed && handlerGeneration === this.generation) {
-                    this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
+                    this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
                 }
                 return;
             }
             if (handled) {
+                // HB-609 addendum 47: a handled notification used to
+                // record only in-memory dedup — no receipt left, so
+                // the server redelivered it, and after a restart the
+                // redelivery failed decryption on the consumed key
+                // and struck the failure counter over a notification
+                // that was already handled. The durable marker is
+                // the commit point (the botMsmsg pattern): dedup is
+                // recorded only after it lands, and the receipt
+                // leaves immediately after, so a handled stanza is
+                // acknowledged exactly like a committed message and
+                // its post-restart redelivery is recognised by the
+                // pre-decrypt durable check instead of failing.
+                try {
+                    await this.storeUpsert(commitChatId, {
+                        id,
+                        chatId: commitChatId,
+                        from: sender,
+                        fromMe: fromSelf,
+                        content: parsed.content,
+                        timestamp: this.stanzaTimestampMs(node),
+                        historySync: true,
+                        ...this.stanzaUsernames(node, isGroup || isBroadcast, fromSelf)
+                    });
+                }
+                catch (err) {
+                    this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id));
+                    if (!this.disposed) {
+                        this.busEmit('messages.commit-failed', {
+                            chatId: commitChatId,
+                            id,
+                            code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+                        });
+                    }
+                    return;
+                }
                 for (const key of dedupKeys) {
                     this.dedupSet(key);
+                }
+                if (!this.disposed && !fromSelf) {
+                    this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
                 }
             }
             else {
@@ -4522,7 +6763,7 @@ export class MessagesService {
             // other committed stanza is a peer's.
             fromMe: fromSelf,
             content: parsed.content,
-            timestamp: this.safeNow(),
+            timestamp: this.stanzaTimestampMs(node),
             // The envelope is part of the message: a retry receipt
             // answers from this record, and the re-send must rebuild
             // the same view-once wrapper / secret / label the peer
@@ -4535,6 +6776,37 @@ export class MessagesService {
             ...(parsed.secureMetaServiceLabel ? { secureMetaServiceLabel: true } : {}),
             ...this.stanzaUsernames(node, isGroup || isBroadcast, fromSelf)
         };
+        // HB-1038 addendum 1: this commit overwrites the
+        // chat+id store slot. When the record it replaces is
+        // another sender's with a bot payload still pending,
+        // that pending payload survives in the sender-
+        // namespaced map — the overwrite must not be what
+        // receipts it away. Best-effort like the flag itself:
+        // a store read that throws degrades to no preservation
+        // (the HB-703 precedent), never a failed commit.
+        if (botNode !== undefined && this.botMessageSecret !== undefined) {
+            try {
+                const replaced = await this.storeGetInbound(commitChatId, id);
+                if (replaced !== undefined &&
+                    replaced.botMsmsgPending === true &&
+                    typeof replaced.from === 'string' &&
+                    replaced.from.length > 0 &&
+                    !this.storedSenderMatches(replaced.from, sender, canonicalSender)) {
+                    this.botPendingSenders.set(this.botPendingKeyOf(commitChatId, this.canonicalJid(replaced.from), id), true);
+                }
+            }
+            catch {
+                // The commit below stands on its own.
+            }
+            if (this.disposed || handlerGeneration !== this.generation) {
+                // The decrypt already consumed the key
+                // material (HB-698 addendum 14): leave the
+                // never-committed record so the redelivery
+                // is recognised instead of counted.
+                this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id));
+                return;
+            }
+        }
         try {
             await this.storeUpsert(commitChatId, stored);
         }
@@ -4556,10 +6828,10 @@ export class MessagesService {
             // still stands for the redelivery, but a service disposed
             // during the commit await announces nothing.
             if (!this.disposed) {
-                this.bus.emit('messages.commit-failed', {
+                this.busEmit('messages.commit-failed', {
                     chatId: commitChatId,
                     id,
-                    code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+                    code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
                 });
             }
             return;
@@ -4570,15 +6842,22 @@ export class MessagesService {
         // commits under that spelling, and the bare form is the
         // one spelling every later lookup — the duplicate-id
         // guard's inbound-collision check, the restart-durable
-        // dedup consult above — can compute. Same record, shared
-        // not copied; best-effort like the send path's.
+        // dedup consult above — can compute. Best-effort like the
+        // send path's.
+        // HB-1038 addendum 3: the mirror restamps chatId with the
+        // bare form, exactly as the send path's mirror does —
+        // filing the device-form record verbatim under the bare
+        // chat broke the store's record-to-chat binding, the
+        // in-tree store refused the write, and the swallowed
+        // refusal left every bare-form lookup blind to the
+        // commit.
         const bareCommitChat = deviceStrippedJid(commitChatId);
         // HB-698 addendum 19: disposal during the primary commit
         // await must not let the mirror write land from a dead
         // service; the primary commit stands on its own.
         if (bareCommitChat !== undefined && !this.disposed) {
             try {
-                await this.storeUpsert(bareCommitChat, stored);
+                await this.storeUpsert(bareCommitChat, { ...stored, chatId: bareCommitChat });
             }
             catch {
                 // The primary commit stands.
@@ -4598,51 +6877,170 @@ export class MessagesService {
             // the dedup record would swallow the redelivery
             // without ever announcing — suppressing the receipt
             // and upsert would lose the message silently.
+            // HB-698 addendum 33: disposal still in force at
+            // this check (restart not yet landed) used to lose
+            // the announce for good — the redelivery dedup
+            // caught only receipted. Record the announce as
+            // owed; the redelivery discharges it.
+            this.recordAnnounceOwed({
+                kind: 'signal',
+                stage: 'full',
+                keys: dedupKeys,
+                stored,
+                parsed,
+                sender,
+                canonicalSender,
+                groupOrBroadcast: isGroup || isBroadcast,
+                fromSelf,
+                botAttempted: false
+            });
             return;
+        }
+        // A bot msmsg payload riding beside the ciphertext (HB-580)
+        // is decrypted only now — after dedup and commit — so a
+        // redelivery that dedup catches never announces the
+        // payload a second time, and the announcement never
+        // precedes the commit (Bagian 3 step 6).
+        // HB-1038: the receipt waits for the bot outcome. It
+        // used to leave before the payload was attempted, so a
+        // transiently absent or rotated secret lost the payload
+        // permanently — dedup swallowed the redelivery and the
+        // secret was never asked again. Now a failed bot
+        // outcome records botMsmsgPending on the committed
+        // record and withholds the receipt; the redelivery the
+        // missing receipt provokes retries the payload (see
+        // retryPendingBotMsmsg) and only then is receipted.
+        let botOutcome;
+        let botPending = false;
+        if (botNode !== undefined && botNode.content instanceof Uint8Array) {
+            botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender);
+            // HB-698 addendum 17: disposal during the secret
+            // resolution stops the announce and everything after
+            // it (reaction/delete/edit/hook) from a dead service.
+            // HB-698 addendum 33: the announce is owed to the
+            // redelivery, with the bot outcome already known.
+            if (this.disposed) {
+                this.recordAnnounceOwed({
+                    kind: 'signal',
+                    stage: 'full',
+                    keys: dedupKeys,
+                    stored,
+                    parsed,
+                    sender,
+                    canonicalSender,
+                    groupOrBroadcast: isGroup || isBroadcast,
+                    fromSelf,
+                    botAttempted: true,
+                    botOutcome
+                });
+                return;
+            }
+            botPending = this.botMessageSecret !== undefined && (botOutcome === undefined || botOutcome === 'failed');
+            if (botPending) {
+                // HB-1038 addendum 1: record the pending
+                // payload under this sender's own key too —
+                // the durable flag below rides a chat+id slot
+                // another participant's same-id message can
+                // overwrite.
+                this.botPendingSenders.set(this.botPendingKeyOf(commitChatId, canonicalSender, id), true);
+                try {
+                    await this.storeUpsert(commitChatId, { ...stored, botMsmsgPending: true });
+                    // HB-1038 addendum 3: the flag rides the
+                    // bare-form mirror slot too — a redelivery
+                    // in bare form consults that slot, and a
+                    // flag standing only in the device-form
+                    // slot left it to receipt the stanza and
+                    // lose the payload.
+                    if (bareCommitChat !== undefined) {
+                        await this.storeUpsert(bareCommitChat, { ...stored, chatId: bareCommitChat, botMsmsgPending: true });
+                    }
+                }
+                catch {
+                    // The flag is best-effort durability; the
+                    // withheld receipt below still provokes the
+                    // redelivery this process can retry from.
+                }
+                if (this.disposed) {
+                    // HB-698 addendum 33: owe the announce;
+                    // the pending bot payload stays with
+                    // retryPendingBotMsmsg on redelivery.
+                    this.recordAnnounceOwed({
+                        kind: 'signal',
+                        stage: 'full',
+                        keys: dedupKeys,
+                        stored,
+                        parsed,
+                        sender,
+                        canonicalSender,
+                        groupOrBroadcast: isGroup || isBroadcast,
+                        fromSelf,
+                        botAttempted: true,
+                        botOutcome
+                    });
+                    return;
+                }
+            }
         }
         // Receipt strictly after commit (Bagian 3 step 5). Success is
         // recorded against the dedup keys (HB-561): a failure leaves
         // them unmarked, so a redelivery re-sends the receipt from
         // the dedup branch above. Own-device echoes get no receipt
-        // (HB-684).
-        if (!fromSelf) {
+        // (HB-684). A bot-pending stanza gets none either until
+        // its payload lands (HB-1038).
+        if (!fromSelf && !botPending) {
             this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys);
         }
-        this.bus.emit('messages.upsert', { message: stored });
+        this.markAnnounced(dedupKeys);
+        this.busEmit('messages.upsert', { message: stored });
         this.announceInteropMessages([stored]);
-        // A bot msmsg payload riding beside the ciphertext (HB-580)
-        // is decrypted and announced only now — after dedup, commit
-        // and receipt — so a redelivery that dedup catches never
-        // announces the payload a second time, and the announcement
-        // never precedes the commit (Bagian 3 step 6).
-        if (botNode !== undefined && botNode.content instanceof Uint8Array) {
-            const botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender);
-            // HB-698 addendum 17: disposal during the secret
-            // resolution stops the announce and everything after
-            // it (reaction/delete/edit/hook) from a dead service.
-            if (this.disposed) {
-                return;
-            }
-            if (botOutcome !== undefined && botOutcome !== 'failed') {
-                this.announceBotMsmsg(botOutcome, chatId, id, sender);
-            }
+        // HB-684 addendum 4: the echo guard the bot-only branch
+        // carries applies here too — an own-device echo's bot
+        // payload is our own, never a peer meta-ai message, and
+        // the announce names the commit chat (the recipient),
+        // not the raw `from` form that named our own JID.
+        if (!fromSelf && botOutcome !== undefined && botOutcome !== 'failed') {
+            this.announceBotMsmsg(botOutcome, commitChatId, id, sender);
         }
         // Reaction and delete-for-everyone arrive as ordinary protocol
         // messages whose parsed content carries the target key; surface
         // them on their dedicated events as well, after the commit.
+        // HB-1034 addendum 1: the key is bound to this stanza
+        // before either event leaves — the raw payload key was
+        // emitted unchecked, so a group member could delete
+        // another member's message, name a target in another
+        // chat, or delete our own message as a peer.
         if ('reaction' in parsed.content) {
             const reaction = parsed.content.reaction;
-            this.serviceBus().emit('messages.reaction', { reactions: [{ key: reaction.key, text: reaction.text }] });
+            if (this.reactionKeyBound(reaction.key, commitChatId, sender, canonicalSender, isGroup || isBroadcast)) {
+                this.emitService('messages.reaction', { reactions: [{ key: reaction.key, text: reaction.text }] });
+            }
         }
         if ('delete' in parsed.content) {
             const deletion = parsed.content.delete;
-            this.serviceBus().emit('messages.delete', { keys: [deletion.key] });
+            if (this.deleteKeyBound(deletion.key, commitChatId, sender, canonicalSender, isGroup || isBroadcast, fromSelf)) {
+                this.emitService('messages.delete', { keys: [deletion.key] });
+            }
         }
         await this.processEncryptedEdit(parsed, stored, sender);
         // HB-698 add. 22: disposal during the edit resolution
         // stops the content hook from firing out of a dead
         // service, like the bot-msmsg branch above (add. 17).
+        // HB-698 addendum 33: the upsert already left, so
+        // only the content hook is owed to the redelivery.
         if (this.disposed) {
+            this.recordAnnounceOwed({
+                kind: 'signal',
+                stage: 'content',
+                keys: dedupKeys,
+                stored,
+                parsed,
+                sender,
+                canonicalSender,
+                groupOrBroadcast: isGroup || isBroadcast,
+                fromSelf,
+                botAttempted: true,
+                botOutcome
+            });
             return;
         }
         this.invokeOnContent({ message: stored, parsed });
@@ -4665,13 +7063,39 @@ export class MessagesService {
         }
         const chatId = this.pinnedAttr(node, 'from') ?? '';
         const id = this.pinnedAttr(node, 'id') ?? '';
-        if (chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId) || /[\s\u0000-\u001f\u007f]/.test(id)) {
+        // HB-982 addendum 53: overlong identifiers name no notice
+        // either (the receive guard's cap).
+        if (chatId.length > MAX_CLEAN_ATTR_LENGTH || id.length > MAX_CLEAN_ATTR_LENGTH || chatId.trim().length === 0 || id.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatId) || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
+            return;
+        }
+        // HB-723 addendum 2: the notice names a chat a
+        // view-once message lives in — a foreign-domain or
+        // channel sender, or a participant that is not a
+        // user address, used to emit verbatim and draw a
+        // retry receipt to the ghost address. The chat must
+        // be a known digit chat domain (never a channel:
+        // channel posts are not view-once chat messages),
+        // and a stated participant must be a digit user
+        // address; anything else is not a notice this
+        // surface reports or answers.
+        if (!isDigitChatAddress(chatId) || classifyAddress(chatId) === 'newsletter') {
             return;
         }
         const participant = this.pinnedAttr(node, 'participant');
         const key = { chatId, id };
-        if (participant !== undefined && participant.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(participant)) {
-            key.participant = participant;
+        // HB-723 addendum 6: a stated participant that fails
+        // the shape gate used to read as absent — the notice
+        // emitted and the retry receipt left without the
+        // member attribution the stanza claimed. Shape and
+        // domain are one gate now: a stated participant
+        // that is not a clean digit user address refuses
+        // the notice, exactly like the non-user domain did.
+        if (participant !== undefined) {
+            const cleanParticipant = this.pinnedCleanAttr(node, 'participant');
+            if (cleanParticipant === undefined || !isDigitUserAddress(cleanParticipant)) {
+                return;
+            }
+            key.participant = cleanParticipant;
         }
         const payload = { key };
         const tRaw = this.pinnedAttr(node, 't');
@@ -4683,10 +7107,10 @@ export class MessagesService {
         // HB-1018 addendum 27: pushName rode uncapped; a display
         // name past the cap, or carrying control characters, is
         // dropped like the username fields.
-        if (pushName !== undefined && pushName.length > 0 && pushName.length <= 256 && !/[\u0000-\u001f\u007f]/.test(pushName)) {
+        if (pushName !== undefined && pushName.length > 0 && pushName.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pushName)) {
             payload.pushName = pushName;
         }
-        this.bus.emit('messages.view-once-unavailable', payload);
+        this.busEmit('messages.view-once-unavailable', payload);
         if (!this.viewOnceResend) {
             return;
         }
@@ -4704,14 +7128,25 @@ export class MessagesService {
      * form did not break the other form's run, so non-consecutive
      * failures escalated into a reset of a healthy session, while
      * alternating-form failures never reached the threshold at
-     * all. Group and broadcast chats keep the chat verbatim: there
-     * the chat is not the sender.
+     * all. A broadcast chat takes the same canonical-poster key
+     * (HB-609 addendum 60): a broadcast stanza decrypts under
+     * the poster's peer ratchet, so its failures and successes
+     * belong to the poster's 1:1 run — keying them under
+     * `status@broadcast` split one session's run across two
+     * counters, so alternating failures never reached the
+     * threshold and a 1:1 success never broke a broadcast run.
+     * Only a group chat keeps the chat verbatim: there the
+     * sender-key chain really is a separate session. HB-1045:
+     * the sender component is the canonical session peer id, so
+     * the run is per device — one device's failure run neither
+     * escalates into a reset of the other device's healthy
+     * session nor is broken by the other device's successes.
      */
-    failureKeyOf(chatId, canonicalSenderJid) {
-        if (classifyAddress(chatId) !== 'group' && classifyAddress(chatId) !== 'broadcast') {
-            return `${canonicalSenderJid}\n${canonicalSenderJid}`;
+    failureKeyOf(chatId, senderPeerId) {
+        if (classifyAddress(chatId) !== 'group') {
+            return `${senderPeerId}\n${senderPeerId}`;
         }
-        return `${chatId}\n${canonicalSenderJid}`;
+        return `${chatId}\n${senderPeerId}`;
     }
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
@@ -4746,6 +7181,168 @@ export class MessagesService {
         }
         return forms;
     }
+    /**
+     * HB-914 addendum 3: every message key a key-bearing content
+     * carries (reaction/delete/pin key, pollVote pollKey,
+     * secretEncryptedMessage targetMessageKey, scheduledCallEdit
+     * key) must name a message in the chat this send targets.
+     * The key chat is bound when it falls in the target's
+     * address-form set (bare/device/linked-alternate forms of
+     * both the resolved target and the caller's spelling), or
+     * when its own form set meets that set — a device-form key
+     * chat for a bare-form target names the same chat. A
+     * non-string key chat is left to the builder's own refusal,
+     * exactly as before. Addendum 4: the collection walks through
+     * forward wrappers — the encoder encodes a forward's inner
+     * content recursively, so a key-bearing kind inside a forward
+     * names its key on the wire exactly like a top-level one and
+     * takes the same binding (including the pollVote and status
+     * reaction bindings below). The walk mirrors the encoder's
+     * 32-level nesting cap, so a cyclic forward chain stops here
+     * and takes the encoder's own depth verdict. Addendum 6:
+     * quoted references join the collection (their chat encodes
+     * as the context remoteJid), the walk covers every nested
+     * content the encoder recurses into, and a declared key
+     * participant binds to the authors this chat can hold.
+     */
+    assertTargetBoundKeys(content, target, callerTarget, groupMembers) {
+        const keyChats = [];
+        const collect = (what, holder) => {
+            if (holder !== null && typeof holder === 'object' && !Array.isArray(holder)) {
+                const key = holder;
+                keyChats.push({ what, chat: key['chat'], participant: key['participant'] });
+            }
+        };
+        // HB-914 addendum 6: the collection walks every nested
+        // content the encoder recurses into — forward wrappers,
+        // quoted stubs, view-once inners, album items — not only
+        // the forward chain, and it collects quoted references
+        // beside the message keys: a quoted chat encoded
+        // verbatim as the context remoteJid names a message
+        // exactly like a key chat does. The walk mirrors the
+        // encoder's 32-level nesting cap, visits each object
+        // once so a cyclic chain stops, and never descends
+        // into byte payloads.
+        const seen = new Set();
+        let walkBudget = 4_096;
+        const walk = (value, depth) => {
+            if (depth > 32 || walkBudget <= 0 || value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+                return;
+            }
+            if (seen.has(value)) {
+                return;
+            }
+            seen.add(value);
+            walkBudget -= 1;
+            if (Array.isArray(value)) {
+                for (const entry of value) {
+                    walk(entry, depth + 1);
+                }
+                return;
+            }
+            const holder = value;
+            const quoted = holder['quoted'];
+            if (quoted !== null && typeof quoted === 'object' && !Array.isArray(quoted)) {
+                keyChats.push({ what: 'quoted.chat', chat: quoted['chat'] });
+            }
+            const keyOf = (kind, field) => {
+                const inner = holder[kind];
+                return inner !== null && typeof inner === 'object' && !Array.isArray(inner) ? inner[field] : undefined;
+            };
+            collect('reaction.key.chat', keyOf('reaction', 'key'));
+            collect('delete.key.chat', keyOf('delete', 'key'));
+            collect('pin.key.chat', keyOf('pin', 'key'));
+            collect('pollVote.pollKey.chat', keyOf('pollVote', 'pollKey'));
+            collect('secretEncryptedMessage.targetMessageKey.chat', keyOf('secretEncryptedMessage', 'targetMessageKey'));
+            collect('scheduledCallEdit.key.chat', keyOf('scheduledCallEdit', 'key'));
+            for (const entry of Object.values(holder)) {
+                walk(entry, depth + 1);
+            }
+        };
+        walk(content, 0);
+        if (keyChats.length === 0) {
+            return;
+        }
+        const targetForms = new Set([...this.addressFormsOf(target), ...this.addressFormsOf(callerTarget)]);
+        // HB-914 addendum 6: a declared key participant names
+        // the target message's author, so it binds like the
+        // chat does — on a 1:1 target the author is the peer
+        // or ourselves, on a group target a named member or
+        // ourselves. An unreadable self JID leaves the binding
+        // to the no-credentials gates downstream, which refuse
+        // user and group sends before any frame leaves; other
+        // target classes keep the pollVote and status-reaction
+        // bindings below as their participant discipline.
+        let participantForms;
+        const selfJid = this.selfJidOf();
+        if (selfJid !== undefined) {
+            const targetKind = classifyAddress(target);
+            if (targetKind === 'user-pn' || targetKind === 'user-lid') {
+                participantForms = new Set([...targetForms, ...this.addressFormsOf(selfJid)]);
+            }
+            else if (targetKind === 'group' && groupMembers !== undefined && groupMembers.length > 0) {
+                participantForms = new Set(this.addressFormsOf(selfJid));
+                for (const member of groupMembers) {
+                    for (const form of this.addressFormsOf(member)) {
+                        participantForms.add(form);
+                    }
+                }
+            }
+        }
+        for (const { what, chat, participant } of keyChats) {
+            if (typeof chat !== 'string' || chat.length === 0) {
+                continue;
+            }
+            let bound = targetForms.has(chat) || [...this.addressFormsOf(chat)].some((form) => targetForms.has(form));
+            if (!bound && what === 'pollVote.pollKey.chat') {
+                // A poll vote travels 1:1 to the poll creator
+                // while its pollKey names the poll's home chat:
+                // a group poll's key chat is the group, never
+                // the send target. The vote binds when the key
+                // chat is a group (the poll's home) and the
+                // key's participant, when named, is the target
+                // (the creator the vote is encrypted to).
+                const chatServer = parseJid(chat)?.server;
+                bound =
+                    chatServer === 'g.us' &&
+                        (participant === undefined ||
+                            (typeof participant === 'string' &&
+                                (targetForms.has(participant) ||
+                                    [...this.addressFormsOf(participant)].some((form) => targetForms.has(form)))));
+            }
+            if (!bound && what === 'reaction.key.chat' && chat === 'status@broadcast' && typeof participant === 'string') {
+                // A status reaction keys the status chat itself and
+                // names the status author as participant: bound
+                // when that author is the send target.
+                bound =
+                    targetForms.has(participant) ||
+                        [...this.addressFormsOf(participant)].some((form) => targetForms.has(form));
+            }
+            if (!bound) {
+                throw new KernelError('messages/invalid-input', `${what} must name a message in the chat this send targets`, {
+                    what,
+                    chatId: callerTarget
+                });
+            }
+            // HB-914 addendum 6: the chat binding alone let a
+            // key name a third party as its author — a message
+            // that never existed in this chat, which the peer
+            // cannot match while the send resolves as success.
+            // A declared participant must be an author this
+            // chat can hold. A non-string participant stays
+            // the builder's own refusal, like the chat above.
+            if (participantForms !== undefined && typeof participant === 'string' && participant.length > 0) {
+                const participantBound = participantForms.has(participant) || [...this.addressFormsOf(participant)].some((form) => participantForms.has(form));
+                if (!participantBound) {
+                    const participantWhat = what.replace('.chat', '.participant');
+                    throw new KernelError('messages/invalid-input', `${participantWhat} must name a message author in the chat this send targets`, {
+                        what: participantWhat,
+                        chatId: callerTarget
+                    });
+                }
+            }
+        }
+    }
     /** The canonical (phone-number) form of a JID when the identity map already links its other form; the JID itself otherwise. */
     canonicalJid(jid) {
         try {
@@ -4755,9 +7352,28 @@ export class MessagesService {
             return jid;
         }
     }
-    /** The signal peer id of a JID's canonical form (HB-549 addenda 3–4): sessions are keyed under the canonical peer, never under a linked alternate form. */
+    /**
+     * The bare peer name of a JID's canonical form (HB-549
+     * addenda 3–4): cross-form bookkeeping (retry budgets, chain
+     * keys) is keyed under the canonical peer account, never
+     * under a linked alternate form. Session addressing uses
+     * canonicalSessionPeerId (HB-1045).
+     */
     canonicalPeerId(jid) {
         return peerIdFromJid(this.canonicalJid(jid));
+    }
+    /**
+     * The session peer id of a JID's canonical form (HB-1045):
+     * the canonical peer NAME (HB-549 — sessions live under the
+     * canonical form, never a linked alternate) carrying the
+     * device of the JID as addressed. The identity map answers
+     * bare forms, so canonicalising the whole JID first would
+     * strip the device a companion stanza arrived with; the
+     * device is read from the original JID and re-attached to
+     * the canonical name.
+     */
+    canonicalSessionPeerId(jid) {
+        return sessionPeerIdOfName(this.canonicalPeerId(jid), deviceIndexOf(jid));
     }
     /**
      * The OTHER linked address form of a JID, when the identity map
@@ -4815,14 +7431,21 @@ export class MessagesService {
      * A wrong-row answer is no record.
      */
     validatedStoredRecord(stored, chatId, id) {
-        if (stored === null || typeof stored !== 'object') {
+        if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) {
             return undefined;
         }
         try {
             const record = stored;
             const recordId = record['id'];
             const recordChatId = record['chatId'];
-            if (recordId !== id || typeof recordChatId !== 'string') {
+            const recordFromMe = record['fromMe'];
+            // HB-729 addendum 10: fromMe is read by truthiness
+            // downstream (the retry re-send gate, the
+            // committed-check) — a stored 'false' string is
+            // truthy, so an inbound record was re-sent to the
+            // peer as our own and the committed-check went
+            // blind. A non-boolean fromMe is no record.
+            if (recordId !== id || typeof recordChatId !== 'string' || typeof recordFromMe !== 'boolean') {
                 return undefined;
             }
             const forms = this.addressFormsOf(chatId);
@@ -4832,14 +7455,112 @@ export class MessagesService {
                 (recordBare === undefined || !forms.has(recordBare))) {
                 return undefined;
             }
-            return stored;
+            // HB-1004 addendum 154: return a snapshot of every
+            // field downstream reads, each read exactly once
+            // inside this try — the live host record used to
+            // escape validation, so a messageSecret getter
+            // throwing after the retry cap was charged burned
+            // the whole re-send budget without one frame
+            // leaving, and a fromMe flip between validation
+            // and the re-send gate answered 'not-in-store'
+            // over a valid outbound record. A field that
+            // cannot be read here is no record, answered
+            // before any charge.
+            const recordFrom = record['from'];
+            const recordContent = record['content'];
+            const recordTimestamp = record['timestamp'];
+            const recordSecret = record['messageSecret'];
+            const recordViewOnce = record['viewOnce'];
+            const recordAiLabel = record['aiLabel'];
+            const recordEphemeral = record['ephemeral'];
+            const recordSecureMeta = record['secureMetaServiceLabel'];
+            const recordAllowLid = record['allowLidWhenPnUnknown'];
+            const recordLegacyInteractive = record['legacyInteractive'];
+            const recordMentionFormat = record['mentionFormat'];
+            const recordBotMsmsg = record['botMsmsg'];
+            const recordBotPending = record['botMsmsgPending'];
+            const recordHistorySync = record['historySync'];
+            const recordRemoteUsername = record['remoteJidUsername'];
+            const recordParticipantUsername = record['participantUsername'];
+            // HB-1004 addendum 169: content is snapshotted, not
+            // aliased — the live host object escaped validation,
+            // so a content getter throwing downstream (the
+            // re-send's own snapshot, the dead-letter record,
+            // the rollback's canonical key) silenced every
+            // retry outcome for the record: no unresolvable, no
+            // receipt-failed, no dead letter, six receipts in a
+            // row. Content that cannot be read whole here is
+            // no record, answered before any charge exactly
+            // like the unreadable fields above. The shape floor
+            // mirrors the in-tree store's own boundary: a
+            // content is a non-array object, never bytes.
+            if (recordContent === null ||
+                typeof recordContent !== 'object' ||
+                Array.isArray(recordContent) ||
+                recordContent instanceof Uint8Array) {
+                return undefined;
+            }
+            let contentSnapshot;
+            try {
+                contentSnapshot = snapshotPlainValue(recordContent);
+            }
+            catch {
+                return undefined;
+            }
+            // HB-1004 addendum 169: a stated secret is a 32-byte
+            // Uint8Array or the record is no record — a string
+            // or short secret used to ride the cast into the
+            // re-send and the edit decrypt as if it were key
+            // material. The copy is taken from the intrinsic
+            // length, so a shadowed byteLength cannot claim 32
+            // for a shorter view.
+            // HB-533 addendum 2: the persisted resend decisions
+            // are guarded like the secret — a stated allowance or
+            // shape flag is a boolean and a stated mention format
+            // is one of its three recorded values, or the record
+            // is no record; a truthy string must never ride the
+            // cast into the re-send's option validation.
+            if ((recordAllowLid !== undefined && typeof recordAllowLid !== 'boolean') ||
+                (recordLegacyInteractive !== undefined && typeof recordLegacyInteractive !== 'boolean') ||
+                (recordMentionFormat !== undefined && recordMentionFormat !== 'pn' && recordMentionFormat !== 'lid' && recordMentionFormat !== 'keep')) {
+                return undefined;
+            }
+            let secretSnapshot;
+            if (recordSecret !== undefined) {
+                if (!(recordSecret instanceof Uint8Array) || actualByteLength(recordSecret) !== 32) {
+                    return undefined;
+                }
+                secretSnapshot = new Uint8Array(recordSecret);
+            }
+            const snapshot = {
+                id: recordId,
+                chatId: recordChatId,
+                from: recordFrom,
+                fromMe: recordFromMe,
+                content: contentSnapshot,
+                timestamp: recordTimestamp,
+                ...(secretSnapshot !== undefined ? { messageSecret: secretSnapshot } : {}),
+                ...(recordViewOnce !== undefined ? { viewOnce: recordViewOnce } : {}),
+                ...(recordAiLabel !== undefined ? { aiLabel: recordAiLabel } : {}),
+                ...(recordEphemeral !== undefined ? { ephemeral: recordEphemeral } : {}),
+                ...(recordSecureMeta !== undefined ? { secureMetaServiceLabel: recordSecureMeta } : {}),
+                ...(recordAllowLid !== undefined ? { allowLidWhenPnUnknown: recordAllowLid } : {}),
+                ...(recordLegacyInteractive !== undefined ? { legacyInteractive: recordLegacyInteractive } : {}),
+                ...(recordMentionFormat !== undefined ? { mentionFormat: recordMentionFormat } : {}),
+                ...(recordBotMsmsg !== undefined ? { botMsmsg: recordBotMsmsg } : {}),
+                ...(recordBotPending !== undefined ? { botMsmsgPending: recordBotPending } : {}),
+                ...(recordHistorySync !== undefined ? { historySync: recordHistorySync } : {}),
+                ...(recordRemoteUsername !== undefined ? { remoteJidUsername: recordRemoteUsername } : {}),
+                ...(recordParticipantUsername !== undefined ? { participantUsername: recordParticipantUsername } : {})
+            };
+            return snapshot;
         }
         catch {
             return undefined;
         }
     }
     async storeGet(chatId, id) {
-        const stored = await this.storeGetFn(chatId, id);
+        const stored = await adoptThenable(this.storeGetFn(chatId, id));
         return this.validatedStoredRecord(stored, chatId, id);
     }
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
@@ -4847,12 +7568,12 @@ export class MessagesService {
         if (this.storeGetInboundFn === undefined) {
             return this.storeGet(chatId, id);
         }
-        const stored = await this.storeGetInboundFn(chatId, id);
+        const stored = await adoptThenable(this.storeGetInboundFn(chatId, id));
         return this.validatedStoredRecord(stored, chatId, id);
     }
     /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
     async storeUpsert(chatId, message) {
-        await this.storeUpsertFn(chatId, message);
+        await adoptThenable(this.storeUpsertFn(chatId, message));
     }
     /**
      * Whether a stored record's author is this stanza's sender, in
@@ -4894,7 +7615,13 @@ export class MessagesService {
                 return undefined;
             }
             const trimmed = value.trim();
-            return trimmed.length > 0 && trimmed.length <= 64 && !/[\s\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : undefined;
+            // HB-1013 addendum 1: a username is a display label,
+            // never an address — a JID-shaped value ('victim@g.us')
+            // stored verbatim in the message key impersonated a
+            // chat/participant identity downstream.
+            return trimmed.length > 0 && trimmed.length <= 64 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(trimmed) && !trimmed.includes('@')
+                ? trimmed
+                : undefined;
         };
         if (isGroupOrBroadcast) {
             const participantUsername = clean('participant_username');
@@ -4936,10 +7663,26 @@ export class MessagesService {
         catch {
             // Same as above.
         }
-        if (chatId === sender || chatId === canonicalSender) {
-            return [...forms].map((form) => `${form}|${form}|in|${id}`);
+        // HB-627 addendum 6: every form also contributes its
+        // device-stripped spelling (addressFormsOf does the
+        // same) — a first delivery from 628222:5 recorded
+        // only device forms, so a bare-form redelivery missed
+        // dedup and decrypted a second time whenever the
+        // durable committed-check could not cover it.
+        for (const form of [...forms]) {
+            const bare = deviceStrippedJid(form);
+            if (bare !== undefined) {
+                forms.add(bare);
+            }
         }
-        return [...forms].map((form) => `${chatId}|${form}|in|${id}`);
+        // HB-1018 addendum 50: separator-joined keys collide
+        // when a component carries '|' — encode the tuple
+        // structurally so distinct (chat, sender, id) triples
+        // never alias into one dedup slot.
+        if (chatId === sender || chatId === canonicalSender) {
+            return [...forms].map((form) => JSON.stringify([form, form, 'in', id]));
+        }
+        return [...forms].map((form) => JSON.stringify([chatId, form, 'in', id]));
     }
     /**
      * Send the delivery receipt for a committed message and record
@@ -5001,9 +7744,24 @@ export class MessagesService {
             // HB-1018 addendum 10: a whitespace-bearing original id
             // is no id — it used to reach the store lookup verbatim
             // (storeGet(' ')); treat it as an unknown original.
+            // HB-982 addendum 84: an overlong original id is no
+            // id either — it reached the host store lookup
+            // verbatim at 200.000 characters; the receive
+            // identifier cap treats it as unknown, like the
+            // parse boundary now does.
+            // HB-910 addendum 3: the lookup is editor-direction
+            // aware. get() answers outbound-first, so our own
+            // record under a colliding id shadowed the peer
+            // author's inbound original and a legitimate peer
+            // edit died as edit-author-mismatch. A peer editor
+            // can only be editing a peer-authored (inbound)
+            // original; a self editor only our outbound one.
+            const editorIsSelf = stored.fromMe || this.isSelfAddress(editor);
             original =
-                typeof originalMsgId === 'string' && originalMsgId.trim().length > 0 && !/[\s\u0000-\u001f\u007f]/.test(originalMsgId)
-                    ? await this.storeGet(stored.chatId, originalMsgId)
+                typeof originalMsgId === 'string' && originalMsgId.length <= MAX_CLEAN_ATTR_LENGTH && originalMsgId.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(originalMsgId)
+                    ? editorIsSelf
+                        ? await this.storeGet(stored.chatId, originalMsgId)
+                        : await this.storeGetInbound(stored.chatId, originalMsgId)
                     : undefined;
         }
         catch {
@@ -5037,7 +7795,7 @@ export class MessagesService {
                     this.storedSenderMatches(original.from, targetParticipant, this.canonicalJid(targetParticipant)))) &&
             (targetFromMe === undefined || targetFromMe === original.fromMe);
         if (!authorMatches || original === undefined) {
-            this.bus.emit('messages.decrypt-failure', {
+            this.busEmit('messages.decrypt-failure', {
                 chatId: stored.chatId,
                 id: stored.id,
                 code: original === undefined ? 'messages/edit-unknown-original' : 'messages/edit-author-mismatch'
@@ -5052,15 +7810,15 @@ export class MessagesService {
                 editorJid: editor
             });
             if (decrypted.originalMsgId !== originalMsgId) {
-                this.bus.emit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: 'messages/edit-author-mismatch' });
+                this.busEmit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: 'messages/edit-author-mismatch' });
                 return;
             }
-            this.serviceBus().emit('messages.update', {
+            this.emitService('messages.update', {
                 updates: [{ key: { chatId: stored.chatId, id: decrypted.originalMsgId }, message: decrypted.message.content }]
             });
         }
         catch (err) {
-            this.bus.emit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: errorCodeOf(err) });
+            this.busEmit('messages.decrypt-failure', { chatId: stored.chatId, id: stored.id, code: errorCodeOf(err) });
         }
     }
     /**
@@ -5078,7 +7836,7 @@ export class MessagesService {
      * candidate targets are the account's own ids (its phone-number
      * form and, when the identity map links one, its LID form).
      */
-    async decryptBotMsmsg(node, chatId, id, sender) {
+    async decryptBotMsmsg(node, chatId, id, sender, generation) {
         if (this.botMessageSecret === undefined || !(node.content instanceof Uint8Array)) {
             return undefined;
         }
@@ -5090,7 +7848,7 @@ export class MessagesService {
             // with an unhandled rejection behind it, so a legitimate
             // async resolver could never open a payload. A rejection
             // degrades exactly like a synchronous throw: no secret.
-            const resolved = await this.botMessageSecret({ chatId, id, sender });
+            const resolved = await adoptThenable(this.botMessageSecret({ chatId, id, sender }));
             secret = resolved instanceof Uint8Array ? resolved : undefined;
         }
         catch {
@@ -5105,7 +7863,10 @@ export class MessagesService {
         // the callers only checked after this returned. 'failed'
         // without the emit: the payload stays unopened and
         // unannounced, exactly as a refused decrypt.
-        if (this.disposed) {
+        // HB-698 addendum 32: a caller that snapshots its
+        // generation (the pending retry) gets the same stop
+        // across a restart, when `disposed` is false again.
+        if (this.disposed || (generation !== undefined && generation !== this.generation)) {
             return 'failed';
         }
         const attr = (name) => this.pinnedCleanAttr(node, name);
@@ -5134,7 +7895,7 @@ export class MessagesService {
             });
         }
         catch (err) {
-            this.bus.emit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) });
             return 'failed';
         }
     }
@@ -5151,7 +7912,7 @@ export class MessagesService {
             if (hits.length === 0) {
                 return;
             }
-            this.serviceBus().emit('interop', {
+            this.emitService('interop', {
                 type: 'message',
                 payload: hits.length === 1 ? hits[0] : hits
             });
@@ -5160,9 +7921,249 @@ export class MessagesService {
             // Recognition failure is not a message-handling failure.
         }
     }
+    /**
+     * HB-1038: a redelivery of a committed stanza whose bot
+     * payload is still pending retries the payload instead of
+     * being swallowed by dedup. Returns true when a pending
+     * payload governed this delivery (the caller returns
+     * either way): on success the pending flag clears, the
+     * withheld receipt leaves, and the payload is announced;
+     * on failure the receipt stays withheld so the server
+     * redelivers again. False when no pending payload stands
+     * — the ordinary dedup behaviour applies.
+     */
+    /** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
+    botPendingKeyOf(commitChatId, canonicalSender, id) {
+        // HB-1038 addendum 3: the key names the chat in its
+        // device-stripped form — the one spelling both address
+        // forms of a redelivery compute — so a payload pended
+        // under the device form is found by the bare-form
+        // redelivery (and the reverse).
+        return JSON.stringify([deviceStrippedJid(commitChatId) ?? commitChatId, canonicalSender, id]);
+    }
+    async retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, groupLike, dedupKeys) {
+        if (botNode === undefined || !(botNode.content instanceof Uint8Array) || this.botMessageSecret === undefined) {
+            return false;
+        }
+        // HB-698 addendum 32: snapshot the generation at the
+        // head — checking `disposed` alone let a
+        // dispose+restart landing during the secret-resolver
+        // await revive this frame inside the new generation,
+        // where it announced and receipted a payload the
+        // restarted service had already landed from the
+        // redelivery. A stale frame stops whole: no upsert,
+        // no receipt, no announce, and the pending witnesses
+        // stay standing for the redelivery the declined ack
+        // provokes.
+        const generation = this.generation;
+        const stale = () => this.disposed || this.generation !== generation;
+        const canonicalSender = this.canonicalJid(sender);
+        const pendingKey = this.botPendingKeyOf(commitChatId, canonicalSender, id);
+        // HB-1038 addendum 3: the pending witnesses are
+        // consulted in every address form this redelivery can
+        // compute — its own commit form and the bare form the
+        // commit mirrors under. Consulting only the arriving
+        // form left a device-form pending payload invisible to
+        // the bare-form redelivery, which then receipted the
+        // stanza and lost the payload.
+        const bareChat = deviceStrippedJid(commitChatId);
+        const candidateChats = bareChat === undefined ? [commitChatId] : [commitChatId, bareChat];
+        let storeReadFailed = false;
+        const flaggedSlots = [];
+        const readFlaggedSlots = async () => {
+            for (const chat of candidateChats) {
+                try {
+                    const record = await this.storeGetInbound(chat, id);
+                    // HB-1038 addendum 1: the durable flag is
+                    // consumed only when the record carrying
+                    // it is THIS sender's. The store slot is
+                    // chat+id, so in a group the record under
+                    // this id may be another participant's —
+                    // their flag is not this stanza's pending
+                    // payload, and clearing it would receipt
+                    // their payload away.
+                    if (record !== undefined && record.botMsmsgPending === true && this.storedSenderMatches(record.from, sender, canonicalSender)) {
+                        flaggedSlots.push({ chat, record });
+                    }
+                }
+                catch {
+                    // HB-1038 addendum 2: a store throw is not
+                    // proof that no payload is pending —
+                    // answering false here let the dedup branch
+                    // receipt the stanza and lose the payload
+                    // the map still witnessed. The
+                    // sender-namespaced map is consulted below
+                    // exactly as on a readable miss.
+                    storeReadFailed = true;
+                }
+            }
+        };
+        await readFlaggedSlots();
+        if (stale()) {
+            return true;
+        }
+        // The sender-namespaced map is the second witness: it
+        // survives the overwrite that replaced the record.
+        const durablePending = flaggedSlots.length > 0;
+        if (!durablePending && !this.botPendingSenders.has(pendingKey)) {
+            return false;
+        }
+        const outcome = await this.decryptBotMsmsg(botNode, chatId, id, sender, generation);
+        if (stale()) {
+            return true;
+        }
+        if (outcome === undefined || outcome === 'failed') {
+            return true;
+        }
+        this.botPendingSenders.delete(pendingKey);
+        if (durablePending) {
+            // Clear the flag in every slot that carried it, so
+            // no address form of a later redelivery announces
+            // the payload a second time.
+            for (const slot of flaggedSlots) {
+                try {
+                    const cleared = { ...slot.record, chatId: slot.chat };
+                    delete cleared.botMsmsgPending;
+                    await this.storeUpsert(slot.chat, cleared);
+                }
+                catch {
+                    // Clearing is best-effort; the announce below is
+                    // the outcome the flag existed to reach.
+                }
+            }
+        }
+        else if (storeReadFailed) {
+            // HB-1038 addendum 2: the map governed this retry,
+            // so the durable flag may still stand behind the
+            // failed read — re-read once and clear it when the
+            // store answers, so a later redelivery does not
+            // announce the payload a second time. Best-effort
+            // like the clear above.
+            flaggedSlots.length = 0;
+            await readFlaggedSlots();
+            if (!stale()) {
+                for (const slot of flaggedSlots) {
+                    try {
+                        const cleared = { ...slot.record, chatId: slot.chat };
+                        delete cleared.botMsmsgPending;
+                        await this.storeUpsert(slot.chat, cleared);
+                    }
+                    catch {
+                        // The announce below is still the outcome.
+                    }
+                }
+            }
+        }
+        if (stale()) {
+            // The witnesses were consumed above but this frame
+            // may no longer announce: re-arm the map witness
+            // so the redelivery the declined ack provokes
+            // retries the payload instead of receipting it
+            // away as ordinary dedup.
+            this.botPendingSenders.set(pendingKey, true);
+            return true;
+        }
+        if (!fromSelf) {
+            this.sendReceipt(commitChatId, id, sender, groupLike, dedupKeys);
+            // HB-684 addendum 4: a pending echo payload retried
+            // here is still our own — the announce takes the
+            // same fromSelf guard as the receipt, and names
+            // the commit chat, not the raw `from` form.
+            this.announceBotMsmsg(outcome, commitChatId, id, sender);
+        }
+        return true;
+    }
+    /** Whether a payload key's chat names this stanza's chat, in any linked/device form (HB-1034 addendum 1). */
+    payloadKeyChatBound(keyChat, commitChatId) {
+        if (typeof keyChat !== 'string' || keyChat.length === 0) {
+            return false;
+        }
+        const forms = this.addressFormsOf(commitChatId);
+        if (forms.has(keyChat)) {
+            return true;
+        }
+        const bare = deviceStrippedJid(keyChat);
+        return bare !== undefined && forms.has(bare);
+    }
+    /**
+     * HB-1034 addendum 2: a key participant, when present, is
+     * the target message's author — a digit user address (or
+     * the recorded interop author form), never garbage
+     * emitted verbatim for a host to trust as attribution.
+     * In a 1:1 chat the only possible authors are the stanza
+     * sender and ourselves, so a third party named there is
+     * a false attribution the peer crafted. In a group or
+     * broadcast any digit author binds (anyone may react to
+     * anyone's message); the delete gate narrows further.
+     * An absent participant binds as before — the wire omits
+     * it for targets whose author the chat already names.
+     */
+    payloadKeyParticipantBound(key, commitChatId, sender, canonicalSender, groupLike) {
+        const participant = key.participant;
+        if (participant === undefined) {
+            return true;
+        }
+        if (typeof participant !== 'string' ||
+            participant.length === 0 ||
+            participant.length > MAX_CLEAN_ATTR_LENGTH ||
+            (!isDigitUserAddress(participant) && !isInteropChatAddress(participant))) {
+            return false;
+        }
+        if (groupLike) {
+            return true;
+        }
+        return (this.storedSenderMatches(participant, sender, canonicalSender) ||
+            this.isSelfAddress(participant) ||
+            this.storedSenderMatches(participant, commitChatId, this.canonicalJid(commitChatId)));
+    }
+    /**
+     * HB-1034 addendum 1 (reaction half): anyone may react to
+     * anyone's message, so the binding is the chat — a
+     * reaction key naming another chat is not this stanza's
+     * to announce. The id takes the receive identifier cap
+     * (HB-982 addendum 84) and the participant the author
+     * binding (HB-1034 addendum 2).
+     */
+    reactionKeyBound(key, commitChatId, sender, canonicalSender, groupLike) {
+        return (!!key &&
+            typeof key === 'object' &&
+            typeof key.id === 'string' &&
+            key.id.length > 0 &&
+            key.id.length <= MAX_CLEAN_ATTR_LENGTH &&
+            this.payloadKeyChatBound(key.chat, commitChatId) &&
+            this.payloadKeyParticipantBound(key, commitChatId, sender, canonicalSender, groupLike));
+    }
+    /**
+     * HB-1034 addendum 1 (delete half): delete-for-everyone
+     * is the author's act — the key must name this chat, a
+     * fromMe target only from our own stanza, and in a group
+     * the key's participant must be the decrypted sender.
+     */
+    deleteKeyBound(key, commitChatId, sender, canonicalSender, groupLike, fromSelf) {
+        // HB-982 addendum 84: the id takes the receive
+        // identifier cap — an overlong id names no bound
+        // target, exactly as at the parse boundary.
+        if (!key || typeof key !== 'object' || typeof key.id !== 'string' || key.id.length === 0 || key.id.length > MAX_CLEAN_ATTR_LENGTH) {
+            return false;
+        }
+        if (!this.payloadKeyChatBound(key.chat, commitChatId)) {
+            return false;
+        }
+        if (key.fromMe === true && !fromSelf) {
+            return false;
+        }
+        if (groupLike && !fromSelf) {
+            return this.storedSenderMatches(key.participant, sender, canonicalSender);
+        }
+        // HB-1034 addendum 2: outside the group author check
+        // above, a stated participant still has to be a
+        // possible author — in a 1:1 chat only the sender or
+        // ourselves, never a third party or a non-address.
+        return this.payloadKeyParticipantBound(key, commitChatId, sender, canonicalSender, groupLike);
+    }
     /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */
     announceBotMsmsg(outcome, chatId, id, sender) {
-        this.serviceBus().emit('messages.meta-ai', {
+        this.emitService('messages.meta-ai', {
             payload: {
                 chatId,
                 id,
@@ -5207,21 +8208,21 @@ export class MessagesService {
      * this peer's stanzas, so no later stanza from the peer is
      * decrypted against a half-reset session.
      */
-    async noteDecryptFailure(chatId, id, canonicalSenderJid, code) {
+    async noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code) {
         // A failure landing after disposal (HB-698 addendum 7) is
         // dropped whole: no event on the shared bus, no counter, no
         // escalation, no session reset from a dead service.
         if (this.disposed) {
             return;
         }
-        this.bus.emit('messages.decrypt-failure', { chatId, id, code });
+        this.busEmit('messages.decrypt-failure', { chatId, id, code });
         // The counter is keyed per (chat, sender) channel (HB-630):
         // the 1:1 ratchet session and a group sender-key chain are
         // independent sessions, so a group failure run must neither
         // consume the 1:1 recovery arming nor trigger a premature 1:1
         // reset — keying by sender alone mixed the two channels into
         // one count and did both.
-        const failureKey = this.failureKeyOf(chatId, canonicalSenderJid);
+        const failureKey = this.failureKeyOf(chatId, senderPeerId);
         const failures = this.decryptFailureCountOf(failureKey) + 1;
         this.setDecryptFailureCount(failureKey, failures);
         // Deterministic corrupt-key load failures (HB-609 addendum
@@ -5232,16 +8233,19 @@ export class MessagesService {
         if (failures < threshold) {
             return;
         }
-        this.bus.emit('messages.decrypt-failure-escalation', {
+        this.busEmit('messages.decrypt-failure-escalation', {
             chatId,
-            peerId: peerIdFromJid(canonicalSenderJid),
+            peerId: senderPeerId,
             failures,
             code
         });
-        if (failures % threshold === 0 &&
-            classifyAddress(chatId) !== 'group' &&
-            classifyAddress(chatId) !== 'broadcast') {
-            await this.recoverPeerSession(chatId, id, canonicalSenderJid, failures);
+        // HB-609 addendum 60: the threshold recovery runs for
+        // a broadcast poster too — resetting the poster's peer
+        // session rebuilds exactly the ratchet the broadcast
+        // stanza decrypts under. Only the group sender-key
+        // channel still stops at the escalation.
+        if (failures % threshold === 0 && classifyAddress(chatId) !== 'group') {
+            await this.recoverPeerSession(chatId, id, canonicalSenderJid, senderPeerId, failures);
         }
     }
     /**
@@ -5266,7 +8270,7 @@ export class MessagesService {
         // be recognised as this same unreadable message — not as a
         // strike against the healthy session.
         this.parseFailedSet(this.uncommittedRecordKeyOf(chatId, canonicalSenderJid, id));
-        this.bus.emit('messages.decrypt-failure', { chatId, id, code });
+        this.busEmit('messages.decrypt-failure', { chatId, id, code });
     }
     /** The record key for one never-committed message: chat + canonical sender + id (HB-609 addendum 4, HB-700). */
     uncommittedMessageKeyOf(chatId, canonicalSenderJid, id) {
@@ -5358,7 +8362,7 @@ export class MessagesService {
         if (this.disposed) {
             return;
         }
-        this.bus.emit('messages.decrypt-failure', { chatId, id, code });
+        this.busEmit('messages.decrypt-failure', { chatId, id, code });
     }
     /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
@@ -5396,7 +8400,7 @@ export class MessagesService {
      * surfaces on 'messages.receipt-failed', like every other
      * receipt send.
      */
-    async recoverPeerSession(chatId, id, canonicalSenderJid, failures) {
+    async recoverPeerSession(chatId, id, canonicalSenderJid, senderPeerId, failures) {
         // Never reset a session or send a retry receipt from a
         // disposed service (HB-698 addendum 7). The head check is
         // not enough (addendum 15): disposal landing during the
@@ -5407,13 +8411,18 @@ export class MessagesService {
             return;
         }
         const generation = this.generation;
-        const peerId = peerIdFromJid(canonicalSenderJid);
+        // HB-1045: the reset names the failing device's slot —
+        // resetting the bare peer name deleted the primary
+        // device's healthy session when a companion's run
+        // escalated (and the reverse), which is the flip-flop
+        // this fix removes.
+        const peerId = senderPeerId;
         const content = await this.buildRecoveryReceiptContent(id, failures, peerId);
         if (this.disposed || generation !== this.generation) {
             return;
         }
         if (content === undefined) {
-            this.bus.emit('messages.session-reset-failed', { chatId, peerId, code: 'messages/recovery-bundle-unavailable' });
+            this.busEmit('messages.session-reset-failed', { chatId, peerId, code: 'messages/recovery-bundle-unavailable' });
             return;
         }
         try {
@@ -5421,14 +8430,14 @@ export class MessagesService {
         }
         catch (err) {
             if (!this.disposed && generation === this.generation) {
-                this.bus.emit('messages.session-reset-failed', { chatId, peerId, code: errorCodeOf(err) });
+                this.busEmit('messages.session-reset-failed', { chatId, peerId, code: errorCodeOf(err) });
             }
             return;
         }
         if (this.disposed || generation !== this.generation) {
             return;
         }
-        this.sendRetryReceipt(chatId, id, content);
+        this.sendRetryReceipt(chatId, id, content, classifyAddress(chatId) === 'broadcast' ? canonicalSenderJid : undefined);
     }
     /**
      * Recovery for a LOAD-PHASE failure (HB-609 addenda 27, 29,
@@ -5440,7 +8449,7 @@ export class MessagesService {
      * on the same observable event the threshold recovery uses;
      * the peer's next message retries the whole answer.
      */
-    async sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid) {
+    async sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId) {
         if (this.disposed) {
             return;
         }
@@ -5448,22 +8457,32 @@ export class MessagesService {
         // addendum 15): a dead service sends no receipt and emits
         // no failure.
         const generation = this.generation;
-        const peerId = peerIdFromJid(canonicalSenderJid);
+        // HB-1045: the receipt's bundle re-offer binds to the
+        // requesting device's slot (HB-980), not the bare peer.
+        const peerId = senderPeerId;
         const content = await this.buildRecoveryReceiptContent(id, 1, peerId);
         if (this.disposed || generation !== this.generation) {
             return;
         }
         if (content === undefined) {
-            this.bus.emit('messages.session-reset-failed', { chatId, peerId, code: 'messages/recovery-bundle-unavailable' });
+            this.busEmit('messages.session-reset-failed', { chatId, peerId, code: 'messages/recovery-bundle-unavailable' });
             return;
         }
-        this.sendRetryReceipt(chatId, id, content);
+        this.sendRetryReceipt(chatId, id, content, classifyAddress(chatId) === 'broadcast' ? canonicalSenderJid : undefined);
     }
-    /** Publish one retry receipt, surfacing a failed send on its own event. */
-    sendRetryReceipt(chatId, id, content) {
+    /**
+     * Publish one retry receipt, surfacing a failed send on its
+     * own event. A broadcast recovery names the poster in
+     * `participant` (HB-609 addendum 60), mirroring the
+     * broadcast delivery receipt (HB-696 addenda 1/2): the
+     * receipt is addressed to the broadcast chat, and without
+     * the participant the server cannot attribute the recovery
+     * ask to the poster whose session it rebuilds.
+     */
+    sendRetryReceipt(chatId, id, content, participant) {
         this.sendReceiptNode({
             tag: 'receipt',
-            attrs: { id, to: chatId, type: 'retry' },
+            attrs: { id, to: chatId, type: 'retry', ...(participant !== undefined ? { participant } : {}) },
             content
         }, chatId, id);
     }
@@ -5502,28 +8521,78 @@ export class MessagesService {
             });
             const identity = await this.signal.identityKeyPair();
             const registrationId = await this.signal.registrationId();
-            if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 0xff_ff_ff_ff) {
+            // HB-614 addendum 14: mirror the parser/engine
+            // domain — this builder stamped ids up to
+            // 0xffffffff that its own bundle parser (and the
+            // engine) refuse past 16383, so the recovery
+            // receipt carried a bundle no peer could use.
+            // HB-974 addendum 8: the shared domain is
+            // 1..16383 — 0 is the no-registration sentinel
+            // every consumer treats as no evidence, so a
+            // stamped 0 built a bundle that could never
+            // prove anything.
+            if (!Number.isInteger(registrationId) || registrationId < 1 || registrationId > 16383) {
                 return undefined;
             }
-            const identityRaw = rawKeyBytes(identity?.publicKey);
-            const signed = bundle?.signedPreKey;
-            const signedRaw = rawKeyBytes(signed?.keyPair?.publicKey);
-            const signature = signed?.signature;
-            const oneTime = Array.isArray(bundle?.preKeys) ? bundle.preKeys[0] : undefined;
-            const oneTimeRaw = rawKeyBytes(oneTime?.keyPair?.publicKey);
-            // Snapshot the key ids once (HB-1004 addendum 33):
-            // validating one getter read and encoding a later one let
-            // an out-of-range id reach uintBytesBE, which truncates
-            // silently — the recovery receipt named the wrong key.
-            const signedKeyId = signed?.keyId;
-            const oneTimeKeyId = oneTime?.keyId;
+            // HB-975 addenda 40/46: the bundle, identity and their
+            // sub-objects must be records — an array carrying the
+            // fields as properties is not session material.
+            const isRec = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+            if (!isRec(bundle) || !isRec(identity)) {
+                return undefined;
+            }
+            const identityRaw = rawKeyBytes(identity['publicKey']);
+            const signed = bundle['signedPreKey'];
+            if (!isRec(signed) || !isRec(signed['keyPair'])) {
+                return undefined;
+            }
+            const signedRaw = rawKeyBytes(signed['keyPair']['publicKey']);
+            const signature = signed['signature'];
+            // HB-614 addendum 16: pre-key candidates are tried in
+            // order until one passes the shape guards — a broken
+            // preKeys[0] used to shadow a valid preKeys[1] and
+            // the recovery receipt went out bundle-less.
+            const preKeys = bundle['preKeys'];
+            let oneTimeRaw;
+            let oneTimeKeyId;
+            if (Array.isArray(preKeys)) {
+                // HB-982 addendum 76: count every candidate
+                // examined — the walk used to read a host list
+                // of any length whole before giving up.
+                let examinedPreKeys = 0;
+                for (const candidate of preKeys) {
+                    examinedPreKeys += 1;
+                    if (examinedPreKeys > MAX_RECOVERY_PREKEYS_EXAMINED) {
+                        break;
+                    }
+                    // Pin the key pair read once: validating one
+                    // getter read and encoding a later one read
+                    // the host candidate twice per step.
+                    const candidatePair = isRec(candidate) ? candidate['keyPair'] : undefined;
+                    if (!isRec(candidate) || !isRec(candidatePair)) {
+                        continue;
+                    }
+                    const candidateRaw = rawKeyBytes(candidatePair['publicKey']);
+                    // Snapshot the key id once (HB-1004 addendum 33):
+                    // validating one getter read and encoding a later
+                    // one let an out-of-range id reach uintBytesBE,
+                    // which truncates silently — the recovery receipt
+                    // named the wrong key.
+                    const candidateKeyId = candidate['keyId'];
+                    if (candidateRaw !== undefined && isKeyId(candidateKeyId)) {
+                        oneTimeRaw = candidateRaw;
+                        oneTimeKeyId = candidateKeyId;
+                        break;
+                    }
+                }
+            }
+            const signedKeyId = signed['keyId'];
             if (identityRaw === undefined ||
-                signed === undefined ||
                 !isKeyId(signedKeyId) ||
                 signedRaw === undefined ||
                 !(signature instanceof Uint8Array) ||
-                signature.byteLength !== 64 ||
-                oneTime === undefined ||
+                // HB-1004 addendum 77: intrinsic length (see stanzaByteSize).
+                actualByteLength(signature) !== 64 ||
                 !isKeyId(oneTimeKeyId) ||
                 oneTimeRaw === undefined) {
                 return undefined;
@@ -5550,8 +8619,20 @@ export class MessagesService {
                 }
             ];
             const accountDetails = this.portCreds()?.accountDetails;
-            if (accountDetails instanceof Uint8Array && accountDetails.byteLength > 0) {
-                keysChildren.push({ tag: 'device-identity', attrs: {}, content: new Uint8Array(accountDetails) });
+            // HB-614 addendum 14: the device-identity blob
+            // takes the creds boundary's own cap (1 MiB, judged
+            // intrinsically) — an over-cap blob claiming a
+            // small shadow length used to be copied whole
+            // into the receipt. Outside the domain the stamp
+            // is omitted, like an absent blob.
+            if (accountDetails instanceof Uint8Array &&
+                actualByteLength(accountDetails) > 0 &&
+                actualByteLength(accountDetails) <= MAX_ACCOUNT_DETAILS_BYTES) {
+                keysChildren.push({
+                    tag: 'device-identity',
+                    attrs: {},
+                    content: new Uint8Array(accountDetails.subarray(0, actualByteLength(accountDetails)))
+                });
             }
             return [
                 {
@@ -5600,9 +8681,24 @@ export class MessagesService {
      * (HB-614). A receipt of type 'mediaretry' is not answered here
      * at all — it is surfaced as 'messages.media-update' (HB-623).
      */
-    /** The shared service bus viewed with the service event map (see start()). */
-    serviceBus() {
-        return this.bus;
+    /**
+     * Emit on the shared service bus through the bound snapshot
+     * (HB-1004 addendum 154), settling the host result like
+     * busEmit (HB-676 addendum 80): reading a fresh `emit` off
+     * the bus per call let a throwing getter swallow announces
+     * behind a landed commit, and an async host emit orphaned
+     * its rejection here too.
+     */
+    emitService(event, payload) {
+        // HB-676 addendum 92: same synchronous-throw
+        // isolation as busEmit — a throwing host bus loses
+        // this event, never the pipeline behind it.
+        try {
+            settleEmitResult(this.serviceBusEmit(event, payload));
+        }
+        catch {
+            // A throwing host bus loses this event only.
+        }
     }
     /**
      * Surface a non-retry receipt stanza as 'message-receipt.update'.
@@ -5612,11 +8708,39 @@ export class MessagesService {
      */
     emitReceiptUpdate(node) {
         const attr = (name) => this.pinnedCleanAttr(node, name);
-        const chatId = attr('from') ?? attr('to');
+        // HB-723 addendum 5: the chat derivation prefers the
+        // group and takes the first candidate that passes
+        // the binding, mirroring emitMediaRetryUpdate
+        // (addendum 4) — the raw `from ?? to` named the
+        // member as chat on the direct group form (group in
+        // `to`, member in `from`), and a ghost `from`
+        // cancelled the update although `to` carried a
+        // valid group.
+        const fromAttr = attr('from');
+        const toAttr = attr('to');
+        const groupAttr = [toAttr, fromAttr].find((jid) => jid !== undefined && classifyAddress(jid) === 'group' && isDigitChatAddress(jid));
+        // HB-849 addendum 12: a stanza naming a group that
+        // fails the digit binding (a 200-digit group id)
+        // states its chat as that ghost group — falling
+        // back to the other address re-attributed the
+        // receipt to the account's own user chat. A group
+        // candidate that earns no binding earns no chat.
+        const hasGroupCandidate = [toAttr, fromAttr].some((jid) => jid !== undefined && classifyAddress(jid) === 'group');
+        const chatId = groupAttr ??
+            (hasGroupCandidate ? undefined : [fromAttr, toAttr].find((jid) => jid !== undefined && isDigitChatAddress(jid)));
+        // HB-723 addendum 1: the update names a chat, its
+        // participants and a receipt type to the host verbatim —
+        // a foreign-domain chat, a non-user participant or an
+        // unrecorded type announced delivery state for a ghost.
         if (chatId === undefined) {
             return;
         }
-        const type = attr('type');
+        // HB-795 addendum 34: the emit and the dedupe below
+        // carry the canonical spelling (see
+        // canonicalReceiptAddress).
+        const receiptChatId = canonicalReceiptAddress(chatId);
+        const rawType = attr('type');
+        const type = rawType !== undefined && RECORDED_RECEIPT_TYPES.has(rawType) ? rawType : undefined;
         // A group receipt can carry one delivery state per member
         // (HB-723): a `<participants>` child whose entries name the
         // member in `key` and the message in `message_id`. The
@@ -5627,24 +8751,58 @@ export class MessagesService {
         // missing or non-string attribute are dropped, never
         // dereferenced. Without the child the stanza-level receipt
         // below is the whole update, exactly as before.
-        const participantsNode = nodeChildrenBounded(node, MAX_RECEIPT_PARTICIPANTS).find((child) => child.tag === 'participants');
-        if (participantsNode !== undefined) {
+        // HB-609 addendum 46: <participants> candidates are
+        // tried in order until one yields receipts — a first
+        // candidate with no well-formed entry used to shadow
+        // a valid second one and the stanza fell back to the
+        // single stanza-level receipt.
+        for (const participantsNode of nodeChildrenByTag(node, PARTICIPANTS_TAGS, MAX_RECEIPT_PARTICIPANTS)) {
             const receipts = [];
-            for (const entry of nodeChildrenBounded(participantsNode, MAX_RECEIPT_PARTICIPANTS)) {
+            // HB-982 addendum 59: the cap counts entries that pass
+            // validation, deduplicated — capping the raw child scan
+            // first let 1024 junk (or duplicate) entries shadow the
+            // one valid receipt behind them, and duplicates under
+            // the cap were announced once per copy. The examined
+            // budget inside nodeChildrenBounded bounds the scan.
+            const seenReceipts = new Set();
+            for (const entry of nodeChildrenBounded(participantsNode, MAX_NODE_CHILDREN_EXAMINED)) {
+                // HB-723 addendum 3: only a <participant> entry
+                // names a member — any other child carrying
+                // key/message_id attributes (an <enc> sibling,
+                // say) used to emit a receipt of its own.
+                let entryTag;
+                try {
+                    entryTag = entry.tag;
+                }
+                catch {
+                    continue;
+                }
+                if (entryTag !== 'participant') {
+                    continue;
+                }
                 const entryAttr = (name) => cleanAttrString(entry, name);
                 const entryMessageId = entryAttr('message_id');
                 const entryParticipant = entryAttr('key');
-                if (entryMessageId === undefined || entryParticipant === undefined) {
+                if (entryMessageId === undefined || entryParticipant === undefined || !isDigitUserAddress(entryParticipant)) {
                     continue;
                 }
-                const receipt = { chatId, messageId: entryMessageId, participant: entryParticipant };
+                const canonicalParticipant = canonicalReceiptAddress(entryParticipant);
+                const dedupeKey = `${entryMessageId}\u0000${canonicalParticipant}`;
+                if (seenReceipts.has(dedupeKey)) {
+                    continue;
+                }
+                seenReceipts.add(dedupeKey);
+                const receipt = { chatId: receiptChatId, messageId: entryMessageId, participant: canonicalParticipant };
                 if (type !== undefined) {
                     receipt['type'] = type;
                 }
                 receipts.push(receipt);
+                if (receipts.length >= MAX_RECEIPT_PARTICIPANTS) {
+                    break;
+                }
             }
             if (receipts.length > 0) {
-                this.serviceBus().emit('message-receipt.update', { receipts });
+                this.emitService('message-receipt.update', { receipts });
                 return;
             }
         }
@@ -5652,15 +8810,15 @@ export class MessagesService {
         if (messageId === undefined) {
             return;
         }
-        const receipt = { chatId, messageId };
+        const receipt = { chatId: receiptChatId, messageId };
         if (type !== undefined) {
             receipt['type'] = type;
         }
         const participant = attr('participant');
-        if (participant !== undefined) {
-            receipt['participant'] = participant;
+        if (participant !== undefined && isDigitUserAddress(participant)) {
+            receipt['participant'] = canonicalReceiptAddress(participant);
         }
-        this.serviceBus().emit('message-receipt.update', { receipts: [receipt] });
+        this.emitService('message-receipt.update', { receipts: [receipt] });
     }
     /**
      * Surface a `mediaretry` receipt as 'messages.media-update'
@@ -5678,26 +8836,76 @@ export class MessagesService {
     emitMediaRetryUpdate(node) {
         const attr = (name) => this.pinnedCleanAttr(node, name);
         const messageId = attr('id');
-        const chatId = attr('from') ?? attr('to');
+        // HB-723 addendum 4: the chat derivation prefers the
+        // group and takes the first candidate that passes
+        // the binding, mirroring retryChainKeyOf — the raw
+        // `from ?? to` named the member as chat on the
+        // direct group form (group in `to`, member in
+        // `from`), and a ghost `from` cancelled the update
+        // although `to` carried a valid group.
+        const fromAttr = attr('from');
+        const toAttr = attr('to');
+        const groupAttr = [toAttr, fromAttr].find((jid) => jid !== undefined && classifyAddress(jid) === 'group' && isDigitChatAddress(jid));
+        // HB-849 addendum 12: a group candidate that earns
+        // no binding earns no chat (mirrors the receipt
+        // update above) — the fallback re-attributed the
+        // signal to the account's own user chat.
+        const hasGroupCandidate = [toAttr, fromAttr].some((jid) => jid !== undefined && classifyAddress(jid) === 'group');
+        const chatId = groupAttr ??
+            (hasGroupCandidate ? undefined : [fromAttr, toAttr].find((jid) => jid !== undefined && isDigitChatAddress(jid)));
+        // HB-723 addendum 1: same chat/participant binding as
+        // the receipt update above — a media-retry signal for
+        // a ghost chat asks the host to re-upload for nobody.
         if (messageId === undefined || chatId === undefined) {
             return;
         }
-        const update = { id: messageId, chatId };
+        // HB-795 addendum 34: the media-retry update names
+        // the same chat/participant identities as the
+        // receipt update above — canonical spelling, not
+        // the verbatim ghost.
+        const update = { id: messageId, chatId: canonicalReceiptAddress(chatId) };
         const participant = attr('participant');
-        if (participant !== undefined) {
-            update['participant'] = participant;
+        if (participant !== undefined && isDigitUserAddress(participant)) {
+            update['participant'] = canonicalReceiptAddress(participant);
         }
-        const rmr = nodeChildrenBounded(node, MAX_MEDIA_RETRY_ATTRS).find((child) => child.tag === 'rmr');
-        if (rmr !== undefined) {
-            const rmrAttrs = rmr.attrs ?? {};
+        // HB-609 addendum 46: <rmr> candidates are tried in
+        // order until one contributes attributes or data — a
+        // first candidate carrying neither used to shadow a
+        // valid second one and the update went out bare.
+        for (const rmr of nodeChildrenByTag(node, RMR_TAGS, MAX_MEDIA_RETRY_ATTRS)) {
+            const contributedBefore = Object.keys(update).length;
+            // HB-1004 addendum 81: a throwing attrs getter on the
+            // rmr child used to drop the whole mediaretry update.
+            let rmrAttrs = {};
+            try {
+                const rawRmrAttrs = rmr.attrs;
+                rmrAttrs =
+                    rawRmrAttrs !== null && typeof rawRmrAttrs === 'object' && !Array.isArray(rawRmrAttrs)
+                        ? rawRmrAttrs
+                        : {};
+            }
+            catch {
+                rmrAttrs = {};
+            }
             let copiedAttrs = 0;
             let examinedAttrs = 0;
             // HB-982 addendum 13: iterate keys with an examined
             // cap — Object.entries materialised (and read) all
             // 100,000 attributes before the copied cap could break.
-            for (const key of Object.keys(rmrAttrs)) {
+            let rmrKeys = [];
+            try {
+                rmrKeys = Object.keys(rmrAttrs);
+            }
+            catch {
+                rmrKeys = [];
+            }
+            for (const key of rmrKeys) {
                 examinedAttrs++;
-                if (copiedAttrs >= MAX_MEDIA_RETRY_ATTRS || examinedAttrs > MAX_MEDIA_RETRY_ATTRS) {
+                // HB-982 addendum 59: the examined budget is separate
+                // from the copied cap — breaking at 1024 examined
+                // attributes dropped a valid tail attribute behind
+                // 1024 invalid ones although nothing had been copied.
+                if (copiedAttrs >= MAX_MEDIA_RETRY_ATTRS || examinedAttrs > MAX_NODE_CHILDREN_EXAMINED) {
                     break;
                 }
                 let value;
@@ -5710,22 +8918,66 @@ export class MessagesService {
                 // HB-1018 addendum 10: a whitespace-bearing key or
                 // value (' ' / 'a b') is no attribute at all — the
                 // trim-only value check copied both into the update.
+                // HB-982 addendum 32: cap copied key/value lengths —
+                // a 1.000.000-char note was forwarded whole.
                 if (typeof value === 'string' &&
+                    value.length <= MAX_CLEAN_ATTR_LENGTH &&
+                    key.length <= MAX_CLEAN_ATTR_LENGTH &&
                     value.trim().length > 0 &&
-                    !/[\s\u0000-\u001f\u007f]/.test(value) &&
+                    !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) &&
                     key.trim().length > 0 &&
-                    !/[\s\u0000-\u001f\u007f]/.test(key) &&
-                    !(key in update) &&
-                    key !== 'rmrData') {
-                    update[key] = value;
+                    !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(key) &&
+                    // HB-507 addendum 3: own-property test, not
+                    // `in` — the inherited names (__proto__,
+                    // constructor, toString) read as already
+                    // present and their attributes were dropped.
+                    !Object.prototype.hasOwnProperty.call(update, key) &&
+                    key !== 'rmrData' &&
+                    // HB-723 addendum 7: a copied participant is
+                    // an identity claim like the node's own —
+                    // it takes the same digit-user binding and
+                    // canonical spelling, and a ghost one is
+                    // not copied (nor counted as a
+                    // contribution) instead of riding verbatim
+                    // past the binding the node attribute took.
+                    (key !== 'participant' || isDigitUserAddress(value))) {
+                    // defineProperty: a '__proto__' attribute
+                    // assigned plainly would set the update's
+                    // prototype instead of landing as data.
+                    Object.defineProperty(update, key, {
+                        value: key === 'participant' ? canonicalReceiptAddress(value) : value,
+                        enumerable: true,
+                        writable: true,
+                        configurable: true
+                    });
                     copiedAttrs += 1;
                 }
             }
-            if (rmr.content instanceof Uint8Array && rmr.content.byteLength > 0) {
-                update['rmrData'] = new Uint8Array(rmr.content);
+            // HB-1004 addendum 77: intrinsic length — a shadowed 0
+            // dropped real rmrData, a shadowed claim stamped an
+            // empty one.
+            // HB-982 addendum 32: cap the copied bytes at 64 KiB —
+            // a 9.4 MB rmrData was copied whole into the update.
+            // HB-1004 addendum 81: a throwing content getter drops
+            // only the data, never the update.
+            let rmrContent;
+            try {
+                rmrContent = rmr.content;
+            }
+            catch {
+                rmrContent = undefined;
+            }
+            if (rmrContent instanceof Uint8Array) {
+                const rmrLength = actualByteLength(rmrContent);
+                if (rmrLength > 0 && rmrLength <= 64 * 1024) {
+                    update['rmrData'] = new Uint8Array(rmrContent);
+                }
+            }
+            if (Object.keys(update).length > contributedBefore) {
+                break;
             }
         }
-        this.serviceBus().emit('messages.media-update', { updates: [update] });
+        this.emitService('messages.media-update', { updates: [update] });
     }
     /**
      * The chain key of one retry receipt (HB-885 addendum 1): the
@@ -5775,18 +9027,29 @@ export class MessagesService {
      * overflow chain itself is capped at the same depth, with the
      * same observable drop (HB-885 addendum 2).
      */
+    // HB-1035 addendum 10: returns the receipt's processing
+    // promise — ACK_DECLINED on overflow/disposed/generation
+    // drops so the core ack is declined and the server redelivers.
     enqueueRetryReceipt(node) {
         const key = this.retryChainKeyOf(node);
         let entry = key !== undefined ? this.retryReceiptChains.get(key) : undefined;
         let isOverflow = false;
+        // HB-698 addendum 27: an entry minted by an older
+        // generation is detached — receipts still queued on
+        // it are dropped by the generation check below, and
+        // a fresh receipt takes a fresh entry instead of
+        // queueing behind the stale tail.
+        if (entry !== undefined && entry.generation !== this.generation) {
+            entry = undefined;
+        }
         if (entry === undefined) {
             if (key !== undefined && this.retryReceiptChains.size < MAX_RETRY_RECEIPT_CHAINS) {
-                entry = { tail: Promise.resolve(), pending: 0 };
+                entry = { tail: Promise.resolve(), pending: 0, generation: this.generation };
                 this.retryReceiptChains.set(key, entry);
             }
             else {
-                if (this.overflowRetryChain === undefined) {
-                    this.overflowRetryChain = { tail: Promise.resolve(), pending: 0 };
+                if (this.overflowRetryChain === undefined || this.overflowRetryChain.generation !== this.generation) {
+                    this.overflowRetryChain = { tail: Promise.resolve(), pending: 0, generation: this.generation };
                 }
                 entry = this.overflowRetryChain;
                 isOverflow = true;
@@ -5800,35 +9063,41 @@ export class MessagesService {
         // without a signal. The receive path's overflow queue
         // (HB-742) caps its overflow the same way; this mirrors it.
         if (entry.pending >= MAX_RETRY_RECEIPTS_PER_PEER) {
-            const chatId = this.pinnedAttr(node, 'from') ?? '';
-            const id = this.pinnedAttr(node, 'id') ?? '';
-            this.bus.emit('messages.retry-receipt-overflow', { chatId, id, code: 'messages/retry-receipt-queue-full' });
-            return;
+            // HB-982 addendum 53: capped identifiers only (the
+            // receive-queue overflow shape above).
+            const chatId = this.pinnedCleanAttr(node, 'from') ?? '';
+            const id = this.pinnedCleanAttr(node, 'id') ?? '';
+            this.busEmit('messages.retry-receipt-overflow', { chatId, id, code: 'messages/retry-receipt-queue-full' });
+            return Promise.resolve(ACK_DECLINED);
         }
         const chainEntry = entry;
         chainEntry.pending += 1;
-        chainEntry.tail = chainEntry.tail
-            .then(() => {
+        const processed = chainEntry.tail
+            .then(async () => {
             // HB-698 addendum 8: a receipt queued before
             // dispose() must not run its handler afterwards —
             // the handler emits on the shared bus, so a dead
             // service would announce receipt outcomes it no
             // longer owns. The head check inside
             // handleRetryReceipt is the second line.
-            if (this.disposed) {
-                return;
+            // HB-698 addendum 27: after a dispose+RESTART
+            // `disposed` is false again, so the entry's
+            // generation is what tells a stale queued
+            // receipt from a live one.
+            if (this.disposed || chainEntry.generation !== this.generation) {
+                return ACK_DECLINED;
             }
-            return this.handleRetryReceipt(node);
+            await this.handleRetryReceipt(node);
+            return this.disposed || chainEntry.generation !== this.generation ? ACK_DECLINED : undefined;
         })
-            .catch(() => {
-            // Nothing may escape as an orphaned rejection.
-        })
-            .then(() => {
+            .catch(() => undefined);
+        chainEntry.tail = processed.then(() => {
             chainEntry.pending -= 1;
             if (!isOverflow && chainEntry.pending <= 0 && key !== undefined && this.retryReceiptChains.get(key) === chainEntry) {
                 this.retryReceiptChains.delete(key);
             }
         });
+        return processed;
     }
     async handleRetryReceipt(node) {
         const handlerGeneration = this.generation;
@@ -5873,6 +9142,20 @@ export class MessagesService {
         // otherwise miss the store and be answered not-in-store.
         const peerChat = fromAttr === undefined ? undefined : this.canonicalJid(fromAttr);
         const messageId = this.pinnedCleanAttr(node, 'id');
+        // HB-614 addendum 15: the 1:1 branch is for user peers
+        // only. A retry receipt naming a channel, a broadcast
+        // or a foreign domain fell into it and injected its
+        // bundle under the domain-stripped ghost peer id before
+        // the store lookup could miss. Drop it observably,
+        // with no injection and no re-send.
+        if (fromAttr !== undefined && !isDigitUserAddress(fromAttr) && !isInteropChatAddress(fromAttr)) {
+            this.busEmit('messages.retry-not-found', {
+                chatId: peerChat ?? fromAttr,
+                messageId: messageId ?? '',
+                reason: 'not-in-store'
+            });
+            return;
+        }
         if (peerChat === undefined) {
             // HB-1018: a blank or whitespace/control-bearing
             // `from` names no chat at all, so the receipt surfaces
@@ -5888,7 +9171,7 @@ export class MessagesService {
             // id from a real peer used to return silently — no
             // frame, no event. The drop is observable like every
             // other unanswerable retry receipt, under that peer.
-            this.bus.emit('messages.retry-not-found', {
+            this.busEmit('messages.retry-not-found', {
                 chatId: peerChat,
                 messageId: '',
                 reason: 'not-in-store'
@@ -5934,6 +9217,14 @@ export class MessagesService {
         // service lifetime either.
         const bundle = this.parseRetryReceiptBundle(node);
         const bundlePeerKey = peerIdFromJid(peerChat);
+        // HB-1045: the injection budget stays keyed by the bare
+        // peer name (a flood bound per peer account), but the
+        // bundle itself rebuilds the REQUESTING device's session
+        // — injecting it under the bare name rebuilt the primary
+        // device's slot while the re-send below encrypted for
+        // the device that asked. The device is read from the
+        // receipt's `from`, which canonicalisation stripped.
+        const bundleSessionPeerId = this.canonicalSessionPeerId(fromAttr ?? peerChat);
         let bundleInjected = false;
         let bundleCounted = false;
         const injectBundle = async (counted) => {
@@ -5950,7 +9241,7 @@ export class MessagesService {
                 return;
             }
             try {
-                await this.signal.processPeerBundle(bundlePeerKey, bundle);
+                await this.signal.processPeerBundle(bundleSessionPeerId, bundle);
                 bundleInjected = true;
                 bundleCounted = counted;
             }
@@ -6020,9 +9311,17 @@ export class MessagesService {
         catch (err) {
             // HB-698 addendum 24: disposal during the lookup await
             // must not let a dead service announce the store failure.
-            if (!this.disposed) {
-                this.bus.emit('messages.retry-store-failed', { chatId: peerChat, messageId, code: errorCodeOf(err) });
+            if (!this.disposed && handlerGeneration === this.generation) {
+                this.busEmit('messages.retry-store-failed', { chatId: peerChat, messageId, code: errorCodeOf(err) });
             }
+            return;
+        }
+        // HB-698 addendum 27: a dispose+restart during the
+        // lookup leaves `disposed` false again — only the
+        // generation snapshot tells this handler it belongs
+        // to a dead generation. Nothing past here (cap
+        // charge, injection, re-send, emits) may run for it.
+        if (this.disposed || handlerGeneration !== this.generation) {
             return;
         }
         if (stored === undefined || !stored.fromMe) {
@@ -6054,13 +9353,15 @@ export class MessagesService {
             // Disposal may have landed during the injection
             // (HB-698 addendum 13): a dead service does not
             // announce receipt outcomes on the shared bus.
-            if (this.disposed) {
+            if (this.disposed || handlerGeneration !== this.generation) {
                 return;
             }
-            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'not-in-store' });
+            this.busEmit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'not-in-store' });
             return;
         }
-        const retryKey = `${peerChat}:${messageId}`;
+        // HB-1018 addendum 50: structured retry key, like the
+        // dedup keys — ':' inside a component must not alias.
+        const retryKey = JSON.stringify([peerChat, messageId]);
         const retryCountBefore = this.retryCountOf(retryKey);
         const retryCount = retryCountBefore + 1;
         this.setRetryCount(retryKey, retryCount);
@@ -6074,14 +9375,21 @@ export class MessagesService {
             // re-sends with 'no-session' — v3 never fetches a
             // bundle on the send path — so the reset waits for
             // the cap; see the note above the snapshot call.)
-            await this.resetPeerOnStaleBaseKey(retryKey, bundlePeerKey);
+            await this.resetPeerOnStaleBaseKey(retryKey, bundleSessionPeerId, handlerGeneration);
             // Disposal during the reset await (HB-698 addendum 15):
             // this was the one branch of the handler whose emit had
             // no post-await check.
             if (this.disposed || handlerGeneration !== this.generation) {
+                // HB-698 addendum 30: the charge above is
+                // restored on every disposed/generation return
+                // past it — the rollback used to run only in
+                // the re-send catch, so a disposal in this
+                // window stranded the charge exactly like the
+                // pre-frame failures the rollback exists for.
+                this.restoreRetryCount(retryKey, retryCountBefore);
                 return;
             }
-            this.bus.emit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
+            this.busEmit('messages.retry-not-found', { chatId: peerChat, messageId, reason: 'retry-limit' });
             return;
         }
         // Session-staleness checks that must run BEFORE the
@@ -6103,14 +9411,17 @@ export class MessagesService {
         // is over anyway, so the NEXT message to this peer
         // starts from a fresh session instead of the diverged
         // ratchet.
-        await this.resetPeerOnStaleRegistration(node, bundle, bundlePeerKey);
-        await this.snapshotRetryBaseKey(retryKey, retryCount, bundlePeerKey);
+        await this.resetPeerOnStaleRegistration(node, bundle, bundleSessionPeerId, handlerGeneration);
+        await this.snapshotRetryBaseKey(retryKey, retryCount, bundleSessionPeerId, handlerGeneration);
         // Disposal may have landed during the staleness checks
         // (HB-698 addendum 13): the head check alone cannot see
         // it, and the handler must not run its remaining awaits —
         // above all the re-send and its failure emits — from a
         // dead service.
-        if (this.disposed) {
+        if (this.disposed || handlerGeneration !== this.generation) {
+            // HB-698 addendum 30: restore the cap charge —
+            // no frame left, so this attempt spent nothing.
+            this.restoreRetryCount(retryKey, retryCountBefore);
             return;
         }
         // The receipt will be answered: inject its bundle now, so
@@ -6119,7 +9430,14 @@ export class MessagesService {
         // budget does not refuse a legitimate recovery
         // (HB-614 addendum 8).
         await injectBundle(this.bundleInjectionCountOf(bundlePeerKey) < MAX_RETRY_BUNDLE_INJECTIONS);
-        if (this.disposed) {
+        if (this.disposed || handlerGeneration !== this.generation) {
+            // HB-698 addendum 30: restore the cap charge and
+            // refund a counted injection the dead generation
+            // can no longer put to work.
+            this.restoreRetryCount(retryKey, retryCountBefore);
+            if (bundleInjected && bundleCounted) {
+                this.refundBundleInjection(bundlePeerKey);
+            }
             return;
         }
         // The re-send goes through send(), not sendWithRetry directly:
@@ -6138,14 +9456,26 @@ export class MessagesService {
         // A failed re-send is still reported on the bus, never an
         // orphaned rejection.
         let resendSucceeded = false;
-        await this.send(storedChat, stored.content, {
+        // HB-1045: the re-send is encrypted for the device that
+        // asked — the stored chat keeps the spelling the
+        // original send used, so a retry from a companion device
+        // re-spells the target with that device, and the
+        // re-send encrypts under the session the injected
+        // bundle just rebuilt instead of the primary's.
+        const resendTarget = withDeviceOfJid(storedChat, fromAttr ?? storedChat);
+        await this.send(resendTarget, stored.content, {
             messageId,
             retryResend: true,
             ...(stored.messageSecret !== undefined ? { messageSecret: stored.messageSecret } : {}),
             ...(stored.viewOnce !== undefined ? { viewOnce: stored.viewOnce } : {}),
             ...(stored.aiLabel !== undefined ? { aiLabel: stored.aiLabel } : {}),
             ...(stored.ephemeral !== undefined ? { ephemeral: stored.ephemeral } : {}),
-            ...(stored.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: stored.secureMetaServiceLabel } : {})
+            ...(stored.secureMetaServiceLabel !== undefined ? { secureMetaServiceLabel: stored.secureMetaServiceLabel } : {}),
+            // HB-533 addendum 2: replay the persisted addressing,
+            // shape and mention decisions with the envelope.
+            ...(stored.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: stored.allowLidWhenPnUnknown } : {}),
+            ...(stored.legacyInteractive !== undefined ? { legacyInteractive: stored.legacyInteractive } : {}),
+            ...(stored.mentionFormat !== undefined ? { mentionFormat: stored.mentionFormat } : {})
         })
             .then(() => {
             resendSucceeded = true;
@@ -6177,7 +9507,7 @@ export class MessagesService {
                 // flight (HB-698 addendum 13): the rollback above is
                 // internal bookkeeping, but a dead service announces
                 // nothing on the shared bus.
-                if (this.disposed) {
+                if (this.disposed || handlerGeneration !== this.generation) {
                     return;
                 }
                 if (code === 'messages/no-session' && !bundleInjected) {
@@ -6186,14 +9516,14 @@ export class MessagesService {
                     // receipt carrying a bundle can still be
                     // answered — and the unresolvable state is
                     // surfaced instead of a send failure.
-                    this.bus.emit('messages.retry-unresolvable', { chatId: peerChat, messageId, peerId: peerIdFromJid(peerChat) });
+                    this.busEmit('messages.retry-unresolvable', { chatId: peerChat, messageId, peerId: bundleSessionPeerId });
                     return;
                 }
-                this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
+                this.busEmit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
                 return;
             }
-            if (!this.disposed) {
-                this.bus.emit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
+            if (!this.disposed && handlerGeneration === this.generation) {
+                this.busEmit('messages.receipt-failed', { chatId: peerChat, id: messageId, code });
             }
         });
         if (resendSucceeded && bundleInjected && bundleCounted) {
@@ -6219,6 +9549,154 @@ export class MessagesService {
     dedupSet(key) {
         this.dedupEvicted.delete(key);
         this.dedup.set(key, true);
+    }
+    /** Mark dedup keys announced (HB-698 addendum 33): their upsert (or bot announce) has left. */
+    markAnnounced(keys) {
+        for (const key of keys) {
+            this.announcedKeys.set(key, true);
+        }
+    }
+    /**
+     * Record an announce a post-commit dispose check is
+     * about to skip (HB-698 addendum 33). A full announce
+     * already marked announced is never re-owed; a
+     * content-stage entry (upsert gone, hook skipped) is.
+     */
+    recordAnnounceOwed(entry) {
+        if (entry.stage === 'full' && entry.keys.some((key) => this.announcedKeys.has(key))) {
+            return;
+        }
+        for (const key of entry.keys) {
+            this.announceOwed.set(key, entry);
+        }
+    }
+    /**
+     * Discharge an owed announce on the redelivery dedup
+     * caught (HB-698 addendum 33): the committed record is
+     * announced exactly as the original delivery would
+     * have — receipt (when still owed), upsert, interop,
+     * bot payload, reaction/delete, edit, content hook —
+     * instead of the receipt-only swallow that lost the
+     * message for the host. Returns true when an owed
+     * entry governed this delivery. A bot payload already
+     * attempted and still pending is left to
+     * retryPendingBotMsmsg, which owns its receipt.
+     */
+    async dischargeAnnounceOwed(keys, botNode, botChatId) {
+        let entry;
+        for (const key of keys) {
+            entry = this.announceOwed.get(key);
+            if (entry !== undefined) {
+                break;
+            }
+        }
+        if (entry === undefined) {
+            return false;
+        }
+        for (const key of entry.keys) {
+            this.announceOwed.delete(key);
+        }
+        if (this.disposed) {
+            this.recordAnnounceOwed(entry);
+            return true;
+        }
+        const stored = entry.stored;
+        const parsed = entry.parsed ?? { content: stored.content };
+        if (entry.stage === 'content') {
+            this.invokeOnContent({ message: stored, parsed });
+            return true;
+        }
+        if (entry.kind === 'newsletter') {
+            this.markAnnounced(entry.keys);
+            this.busEmit('messages.upsert', { message: stored });
+            this.announceInteropMessages([stored]);
+            this.invokeOnContent({ message: stored, parsed });
+            return true;
+        }
+        if (entry.kind === 'bot') {
+            this.markAnnounced(entry.keys);
+            if (!entry.fromSelf) {
+                if (!entry.keys.some((key) => this.receipted.has(key))) {
+                    this.sendReceipt(stored.chatId, stored.id, entry.sender, entry.groupOrBroadcast, entry.keys);
+                }
+                if (entry.botOutcome !== undefined && entry.botOutcome !== 'failed') {
+                    this.announceBotMsmsg(entry.botOutcome, stored.chatId, stored.id, entry.sender);
+                }
+            }
+            return true;
+        }
+        let botOutcome = entry.botOutcome;
+        let botPending = false;
+        let botDeferred = false;
+        if (botNode !== undefined && botNode.content instanceof Uint8Array) {
+            if (!entry.botAttempted) {
+                botOutcome = await this.decryptBotMsmsg(botNode, botChatId, stored.id, entry.sender);
+                if (this.disposed) {
+                    this.recordAnnounceOwed({ ...entry, botAttempted: true, botOutcome });
+                    return true;
+                }
+                botPending = this.botMessageSecret !== undefined && (botOutcome === undefined || botOutcome === 'failed');
+                if (botPending) {
+                    this.botPendingSenders.set(this.botPendingKeyOf(stored.chatId, entry.canonicalSender, stored.id), true);
+                    try {
+                        await this.storeUpsert(stored.chatId, { ...stored, botMsmsgPending: true });
+                        // HB-1038 addendum 3: the flag rides the
+                        // bare-form mirror slot too, as on the
+                        // original delivery, so a bare-form
+                        // redelivery finds the pending payload.
+                        const bareStoredChat = deviceStrippedJid(stored.chatId);
+                        if (bareStoredChat !== undefined) {
+                            await this.storeUpsert(bareStoredChat, { ...stored, chatId: bareStoredChat, botMsmsgPending: true });
+                        }
+                    }
+                    catch {
+                        // The flag is best-effort durability, as
+                        // on the original delivery.
+                    }
+                    if (this.disposed) {
+                        this.recordAnnounceOwed({ ...entry, botAttempted: true, botOutcome });
+                        return true;
+                    }
+                }
+            }
+            else {
+                botPending = this.botMessageSecret !== undefined && (botOutcome === undefined || botOutcome === 'failed');
+                botDeferred = botPending;
+            }
+        }
+        this.markAnnounced(entry.keys);
+        if (!entry.fromSelf && !botPending && !entry.keys.some((key) => this.receipted.has(key))) {
+            this.sendReceipt(stored.chatId, stored.id, entry.sender, entry.groupOrBroadcast, entry.keys);
+        }
+        this.busEmit('messages.upsert', { message: stored });
+        this.announceInteropMessages([stored]);
+        // HB-684 addendum 4: the signal-kind discharge takes
+        // the bot kind's fromSelf guard — an owed echo announce
+        // upserts our own message but never announces its bot
+        // payload as a peer's, and the announce names the
+        // stored commit chat, not the redelivery's raw form.
+        if (!entry.fromSelf && !botDeferred && botOutcome !== undefined && botOutcome !== 'failed') {
+            this.announceBotMsmsg(botOutcome, stored.chatId, stored.id, entry.sender);
+        }
+        if ('reaction' in parsed.content) {
+            const reaction = parsed.content.reaction;
+            if (this.reactionKeyBound(reaction.key, stored.chatId, entry.sender, entry.canonicalSender, entry.groupOrBroadcast)) {
+                this.emitService('messages.reaction', { reactions: [{ key: reaction.key, text: reaction.text }] });
+            }
+        }
+        if ('delete' in parsed.content) {
+            const deletion = parsed.content.delete;
+            if (this.deleteKeyBound(deletion.key, stored.chatId, entry.sender, entry.canonicalSender, entry.groupOrBroadcast, entry.fromSelf)) {
+                this.emitService('messages.delete', { keys: [deletion.key] });
+            }
+        }
+        await this.processEncryptedEdit(parsed, stored, entry.sender);
+        if (this.disposed) {
+            this.recordAnnounceOwed({ ...entry, stage: 'content', botAttempted: true, botOutcome });
+            return true;
+        }
+        this.invokeOnContent({ message: stored, parsed });
+        return true;
     }
     /** Parse-failure record membership across both tiers (HB-609 addendum 9). */
     parseFailedHas(key) {
@@ -6320,7 +9798,7 @@ export class MessagesService {
         if (used >= MAX_RETRY_BUNDLE_INJECTIONS) {
             if (!this.bundleBudgetExhaustedNotified.has(peerKey)) {
                 this.bundleBudgetExhaustedNotified.set(peerKey, true);
-                this.bus.emit('messages.retry-bundle-budget-exhausted', { peerId: peerKey });
+                this.busEmit('messages.retry-bundle-budget-exhausted', { peerId: peerKey });
             }
             return false;
         }
@@ -6345,15 +9823,143 @@ export class MessagesService {
      */
     parseRetryReceiptRegistrationId(node) {
         try {
-            const registrationNode = nodeChildrenBounded(node, 64).find((child) => child.tag === 'registration');
-            if (registrationNode === undefined) {
-                return undefined;
+            // HB-609 addendum 53: <registration> candidates are
+            // tried in order until one lands in the domain — an
+            // empty or malformed first candidate used to shadow
+            // a valid second one and the stale session the
+            // receipt proved was never reset.
+            for (const registrationNode of nodeChildrenByTag(node, REGISTRATION_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED)) {
+                // HB-974 addendum 8: the bare registration takes
+                // the shared 1..16383 domain — a wider wire value
+                // read as positive evidence of staleness and
+                // reset a healthy session.
+                const candidate = uintFromBytesBE(registrationNode.content);
+                if (candidate !== undefined && candidate >= 1 && candidate <= 16383) {
+                    return candidate;
+                }
             }
-            return uintFromBytesBE(registrationNode.content);
+            return undefined;
         }
         catch {
             return undefined;
         }
+    }
+    /**
+     * Persist the group's delivery record as the provider's
+     * holder snapshot (HB-1044 addendum 1): the record is the
+     * departure-detection baseline, and keeping it only in
+     * service memory meant a restart forgot every holder — a
+     * member who left while the service was down was never
+     * detected and kept decrypting under the unrotated chain.
+     * The snapshot carries the chain key id, the current
+     * holders and the previous chain's owed set, exactly the
+     * record's shape. A provider without the surface resolves
+     * through the no-op stand-in; a real persistence failure
+     * propagates structured so the caller can fail closed.
+     */
+    async persistHoldersSnapshot(groupId) {
+        const record = this.distributionDelivered.get(groupId);
+        if (record === undefined) {
+            return;
+        }
+        await this.signal.saveGroupSenderKeyHolders?.(groupId, {
+            keyId: record.keyId,
+            holders: [...record.members],
+            ...(record.previousMembers !== undefined ? { previousHolders: [...record.previousMembers] } : {})
+        });
+    }
+    /**
+     * Hydrate the group's delivery record from the persisted
+     * holder snapshot on first group use (HB-1044 addendum 1):
+     * after a restart the in-memory record is empty, and the
+     * snapshot is the only memory of who held the chain before
+     * the restart — without it the shrink comparison in
+     * ensureGroupDistributionLocked has no baseline and a
+     * departure during downtime never rotates. The snapshot is
+     * shape-validated here (the provider is host-supplied): a
+     * malformed snapshot is a structured refusal, never a
+     * silently trusted baseline. A transient load failure
+     * answers no record and leaves the group unhydrated, so
+     * the next group use retries the load.
+     */
+    async hydrateHoldersRecord(groupId, generations) {
+        if (this.holdersHydrated.has(groupId)) {
+            return this.distributionDelivered.get(groupId);
+        }
+        this.holdersHydrated.add(groupId);
+        while (this.holdersHydrated.size > MAX_DISTRIBUTION_GROUPS) {
+            const oldest = this.holdersHydrated.values().next().value;
+            if (oldest === undefined || oldest === groupId) {
+                break;
+            }
+            this.holdersHydrated.delete(oldest);
+        }
+        let snapshot;
+        try {
+            snapshot = await this.signal.loadGroupSenderKeyHolders?.(groupId);
+        }
+        catch (err) {
+            if (errorCodeOf(err).startsWith('signal/corrupt')) {
+                throw err;
+            }
+            this.holdersHydrated.delete(groupId);
+            return undefined;
+        }
+        if (snapshot === undefined) {
+            return undefined;
+        }
+        // A dispose+restart during the load must not let the
+        // stale generation plant its baseline in the new one
+        // (the HB-698 addendum 20 discipline at this site).
+        if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+            this.holdersHydrated.delete(groupId);
+            return undefined;
+        }
+        const validated = validatedHoldersSnapshot(snapshot);
+        if (validated === undefined) {
+            throw new KernelError('messages/invalid-holders-snapshot', 'the signal provider returned a malformed group holder snapshot; refusing to trust it as the departure-detection baseline', { chatId: groupId });
+        }
+        if (this.distributionDelivered.size >= MAX_DISTRIBUTION_GROUPS && !this.distributionDelivered.has(groupId)) {
+            const oldest = this.distributionDelivered.keys().next().value;
+            if (oldest !== undefined) {
+                this.distributionDelivered.delete(oldest);
+            }
+        }
+        const record = {
+            keyId: validated.keyId,
+            members: new Set(validated.holders),
+            ...(validated.previousHolders !== undefined ? { previousMembers: new Set(validated.previousHolders) } : {})
+        };
+        pruneDistributionMembers(record.members);
+        if (record.previousMembers !== undefined) {
+            pruneDistributionMembers(record.previousMembers);
+        }
+        this.distributionDelivered.set(groupId, record);
+        return record;
+    }
+    /**
+     * Whether an alternate-form fallback slot may attempt a 1:1
+     * decrypt (HB-1039 addendum 1): a pre-key message succeeding
+     * in a slot that holds no session can only do so by
+     * building a fresh session and TOFU-pinning the envelope
+     * identity under that alternate form — exactly the
+     * unverified pin write the fallback must never perform, and
+     * the bypass that let a new identity slip past the
+     * canonical slot's trust refusal. A slot that already holds
+     * a session carries its own pin, so its trust check speaks
+     * for the attempt and no new pin is written. Ratchet
+     * messages never stage a pin, so they are ungated. Without
+     * the introspection surface the slot's state cannot be
+     * proven, and a pre-key fallback is refused outright.
+     */
+    async fallbackSlotMayDecrypt(peerId, encType) {
+        if (encType !== 'pkmsg') {
+            return true;
+        }
+        if (!this.peerSessionInfoAvailable) {
+            return false;
+        }
+        return (await this.peerSessionInfoGuarded(peerId)) !== undefined;
     }
     /**
      * Read the stored session's introspection facts for a peer,
@@ -6374,14 +9980,26 @@ export class MessagesService {
             // non-evidence, against this guard's own positive-
             // evidence-only contract. Anything malformed is no
             // evidence.
-            if (info === null || typeof info !== 'object') {
+            if (info === null || typeof info !== 'object' || Array.isArray(info)) {
                 return undefined;
             }
             const { registrationId, baseKey } = info;
-            if (!Number.isInteger(registrationId) || registrationId < 0) {
+            // HB-974 addendum 8: the shared registration domain
+            // is 1..16383 — an uncapped id (999999999) used to
+            // pass as positive evidence and reset a healthy
+            // session, and 0 is the no-evidence sentinel.
+            if (!Number.isInteger(registrationId) || registrationId < 1 || registrationId > 16383) {
                 return undefined;
             }
-            if (typeof baseKey !== 'string' || baseKey.length === 0) {
+            // HB-982 addendum 76: the base key is retained in
+            // the bounded retry snapshot map, so its length is
+            // capped like every other retained identifier — a
+            // multi-megabyte host string was accepted as
+            // session evidence and held per snapshot entry.
+            // The in-tree engine reports a 44-character base64
+            // key; the shared identifier cap leaves every
+            // honest encoding room.
+            if (typeof baseKey !== 'string' || baseKey.length === 0 || baseKey.length > MAX_CLEAN_ATTR_LENGTH) {
                 return undefined;
             }
             return { registrationId: registrationId, baseKey };
@@ -6417,7 +10035,7 @@ export class MessagesService {
      * answered by injecting that bundle and re-sending under the
      * rebuilt session.
      */
-    async resetPeerOnStaleRegistration(node, bundle, peerKey) {
+    async resetPeerOnStaleRegistration(node, bundle, peerKey, handlerGeneration) {
         if (bundle !== undefined) {
             return;
         }
@@ -6425,18 +10043,67 @@ export class MessagesService {
         if (receiptRegistrationId === undefined || receiptRegistrationId === 0) {
             return;
         }
-        const info = await this.peerSessionInfoGuarded(peerKey);
-        if (info === undefined || info.registrationId === 0 || info.registrationId === receiptRegistrationId) {
+        // HB-1045: the registration-change evidence condemns the
+        // peer's session identity as a whole, not one slot — a
+        // pre-fix store may hold the session only under the
+        // legacy bare-name candidate, and resetting just the
+        // per-device slot would let the encrypt fallback
+        // resurrect the stale legacy session for the re-send
+        // (HB-614 addendum 13: no re-send under the stale
+        // session). When any candidate's stored registration
+        // disagrees with the receipt, every candidate is reset
+        // (resetting a slot with no session is a no-op delete).
+        // HB-1045 addendum 1: the candidate set also covers the
+        // peer's alternate address forms at the receipt sender's
+        // device — a session established under the linked LID
+        // form sat outside the canonical+legacy pair, so the
+        // reset proved staleness from the canonical slot (or
+        // missed it entirely) while the stale alternate-form
+        // session survived and kept serving the re-send. The
+        // requester is named the way the group branch names it
+        // (participant, else from); other devices of the account
+        // keep their own registration evidence and are not
+        // condemned by this device's receipt.
+        const candidateSet = new Set([peerKey, peerKey.replace(/\.\d+$/, '')]);
+        const requesterJid = this.pinnedCleanAttr(node, 'participant') ?? this.pinnedCleanAttr(node, 'from');
+        if (requesterJid !== undefined) {
+            const requesterDevice = deviceIndexOf(requesterJid);
+            const formNames = new Set([peerIdFromJid(requesterJid), this.canonicalPeerId(requesterJid)]);
+            for (const form of this.alternateFormsOf(requesterJid)) {
+                formNames.add(peerIdFromJid(form));
+            }
+            for (const name of formNames) {
+                candidateSet.add(sessionPeerIdOfName(name, requesterDevice));
+                candidateSet.add(legacySessionPeerIdOfName(name));
+            }
+        }
+        const candidates = [...candidateSet];
+        let stale = false;
+        for (const candidate of candidates) {
+            const info = await this.peerSessionInfoGuarded(candidate);
+            if (info !== undefined && info.registrationId !== 0 && info.registrationId !== receiptRegistrationId) {
+                stale = true;
+            }
+        }
+        if (!stale) {
             return;
         }
-        if (this.disposed) {
+        // HB-698 addendum 30: the staleness helpers take the
+        // handler's generation snapshot — checking `disposed`
+        // alone let a dispose+restart landing during the
+        // session-info await revive the check, so a handler
+        // from a dead generation started resetPeer (and the
+        // base-key snapshot below) inside the new generation.
+        if (this.disposed || handlerGeneration !== this.generation) {
             return;
         }
-        try {
-            await this.signal.resetPeer(peerKey);
-        }
-        catch {
-            // Best-effort, per the contract above.
+        for (const candidate of candidates) {
+            try {
+                await this.signal.resetPeer(candidate);
+            }
+            catch {
+                // Best-effort, per the contract above.
+            }
         }
     }
     /**
@@ -6464,15 +10131,36 @@ export class MessagesService {
      * compare. A missing session reads as "no evidence" and
      * snapshots nothing; this never throws.
      */
-    async snapshotRetryBaseKey(retryKey, retryCount, peerKey) {
+    async snapshotRetryBaseKey(retryKey, retryCount, peerKey, handlerGeneration) {
         if (retryCount !== BASE_KEY_CHECK_RETRY) {
             return;
         }
-        const info = await this.peerSessionInfoGuarded(peerKey);
-        if (info === undefined) {
+        // HB-1045: snapshot every session candidate (per-device
+        // slot + legacy bare name) — a pre-fix store may hold
+        // the session only under the legacy candidate, and
+        // snapshotting just the per-device slot would leave
+        // the stuck-ratchet evidence unobserved.
+        const legacyPeerKey = peerKey.replace(/\.\d+$/, '');
+        const candidates = legacyPeerKey === peerKey ? [peerKey] : [peerKey, legacyPeerKey];
+        const snapshots = [];
+        for (const candidate of candidates) {
+            const info = await this.peerSessionInfoGuarded(candidate);
+            if (info !== undefined) {
+                snapshots.push([candidate, info.baseKey]);
+            }
+        }
+        if (snapshots.length === 0) {
             return;
         }
-        this.retryBaseKeySnapshots.set(retryKey, info.baseKey);
+        // HB-698 addendum 30: a snapshot taken by a dead
+        // generation would arm the new generation's limit
+        // branch on evidence it never gathered.
+        if (this.disposed || handlerGeneration !== this.generation) {
+            return;
+        }
+        for (const [candidate, baseKey] of snapshots) {
+            this.retryBaseKeySnapshots.set(`${retryKey}\n${candidate}`, baseKey);
+        }
     }
     /**
      * Reset a session whose stored base key never changed across
@@ -6488,24 +10176,43 @@ export class MessagesService {
      * Best-effort: a reset that throws leaves the session as
      * it was.
      */
-    async resetPeerOnStaleBaseKey(retryKey, peerKey) {
-        const snapshot = this.retryBaseKeySnapshots.get(retryKey);
-        this.retryBaseKeySnapshots.delete(retryKey);
-        if (snapshot === undefined) {
+    async resetPeerOnStaleBaseKey(retryKey, peerKey, handlerGeneration) {
+        // HB-698 addendum 30: a dead generation neither resets
+        // nor consumes the snapshot — deleting it here would
+        // spend the evidence the live generation's limit
+        // branch still needs.
+        if (this.disposed || handlerGeneration !== this.generation) {
             return;
         }
-        const info = await this.peerSessionInfoGuarded(peerKey);
-        if (info === undefined || info.baseKey !== snapshot) {
+        // HB-1045: each candidate's snapshot is spent either
+        // way; a candidate whose base key never moved is reset.
+        const legacyPeerKey = peerKey.replace(/\.\d+$/, '');
+        const candidates = legacyPeerKey === peerKey ? [peerKey] : [peerKey, legacyPeerKey];
+        const stuck = [];
+        for (const candidate of candidates) {
+            const snapshot = this.retryBaseKeySnapshots.get(`${retryKey}\n${candidate}`);
+            this.retryBaseKeySnapshots.delete(`${retryKey}\n${candidate}`);
+            if (snapshot === undefined) {
+                continue;
+            }
+            const info = await this.peerSessionInfoGuarded(candidate);
+            if (info !== undefined && info.baseKey === snapshot) {
+                stuck.push(candidate);
+            }
+        }
+        if (stuck.length === 0) {
             return;
         }
-        if (this.disposed) {
+        if (this.disposed || handlerGeneration !== this.generation) {
             return;
         }
-        try {
-            await this.signal.resetPeer(peerKey);
-        }
-        catch {
-            // Best-effort: the loop is over either way.
+        for (const candidate of stuck) {
+            try {
+                await this.signal.resetPeer(candidate);
+            }
+            catch {
+                // Best-effort: the loop is over either way.
+            }
         }
     }
     /**
@@ -6521,71 +10228,161 @@ export class MessagesService {
      */
     parseRetryReceiptBundle(node) {
         try {
-            const children = nodeChildrenBounded(node, 64);
-            const keysNode = children.find((child) => child.tag === 'keys');
-            const registrationNode = children.find((child) => child.tag === 'registration');
-            if (keysNode === undefined || registrationNode === undefined) {
-                return undefined;
-            }
-            const registrationId = uintFromBytesBE(registrationNode.content);
-            // HB-614 addendum 13: the engine caps registration ids
-            // at 16383; a wider wire value parsed here built a
-            // bundle the engine refused only after it had
-            // suppressed the stale-registration reset and burned
-            // injection budget. Reject at parse time so the
-            // receipt is treated as bundle-less, exactly like a
-            // bare registration mismatch.
-            if (registrationId === undefined || registrationId > 16383) {
-                return undefined;
-            }
-            const keysChildren = nodeChildrenBounded(keysNode, 64);
-            const typeNode = keysChildren.find((child) => child.tag === 'type');
-            if (typeNode !== undefined &&
-                typeNode.content instanceof Uint8Array &&
-                actualByteLength(typeNode.content) > 0 &&
-                typeNode.content[0] !== 5) {
-                return undefined;
-            }
-            const identityNode = keysChildren.find((child) => child.tag === 'identity');
-            const identityKey = prefixedKeyBytes(identityNode?.content);
-            if (identityKey === undefined) {
-                return undefined;
-            }
-            const skeyNode = keysChildren.find((child) => child.tag === 'skey');
-            if (skeyNode === undefined) {
-                return undefined;
-            }
-            const skeyChildren = nodeChildrenBounded(skeyNode, 64);
-            const skeyId = uintFromBytesBE(skeyChildren.find((child) => child.tag === 'id')?.content);
-            const skeyPublic = prefixedKeyBytes(skeyChildren.find((child) => child.tag === 'value')?.content);
-            const skeySignature = skeyChildren.find((child) => child.tag === 'signature')?.content;
-            if (skeyId === undefined ||
-                !isKeyId(skeyId) ||
-                skeyPublic === undefined ||
-                !(skeySignature instanceof Uint8Array) ||
-                actualByteLength(skeySignature) !== 64) {
-                return undefined;
-            }
-            const bundle = {
-                registrationId,
-                identityKey,
-                signedPreKey: { keyId: skeyId, publicKey: skeyPublic, signature: new Uint8Array(skeySignature) }
-            };
-            const prekeyNode = keysChildren.find((child) => child.tag === 'prekey') ?? keysChildren.find((child) => child.tag === 'key');
-            if (prekeyNode !== undefined) {
-                const prekeyChildren = nodeChildrenBounded(prekeyNode, 64);
-                const prekeyId = uintFromBytesBE(prekeyChildren.find((child) => child.tag === 'id')?.content);
-                const prekeyPublic = prefixedKeyBytes(prekeyChildren.find((child) => child.tag === 'value')?.content);
-                if (prekeyId === undefined || !isKeyId(prekeyId) || prekeyPublic === undefined) {
-                    return undefined;
+            const children = nodeChildrenByTag(node, BUNDLE_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED);
+            // HB-609 addendum 46: same-tag candidates are tried
+            // in order until one parses whole — a malformed
+            // first <keys> (or <registration>, <identity>,
+            // <skey>, <prekey>) used to shadow a valid second
+            // one and the receipt fell through bundle-less.
+            const registrationId = (() => {
+                for (const registrationNode of children.filter((child) => child.tag === 'registration')) {
+                    const candidate = uintFromBytesBE(registrationNode.content);
+                    // HB-614 addendum 13: the engine caps
+                    // registration ids at 16383; a wider wire
+                    // value parsed here built a bundle the
+                    // engine refused only after it had
+                    // suppressed the stale-registration reset
+                    // and burned injection budget. Reject at
+                    // parse time so the receipt is treated as
+                    // bundle-less, exactly like a bare
+                    // registration mismatch.
+                    // HB-974 addendum 8: the shared domain is
+                    // 1..16383 — a 0 registration built a
+                    // bundle that injected a session under
+                    // the no-registration sentinel.
+                    if (candidate !== undefined && candidate >= 1 && candidate <= 16383) {
+                        return candidate;
+                    }
                 }
-                bundle.oneTimePreKey = { keyId: prekeyId, publicKey: prekeyPublic };
+                return undefined;
+            })();
+            if (registrationId === undefined) {
+                return undefined;
             }
-            return bundle;
+            for (const keysNode of children.filter((child) => child.tag === 'keys')) {
+                const bundle = this.parseRetryReceiptKeys(keysNode, registrationId);
+                if (bundle !== undefined) {
+                    return bundle;
+                }
+            }
+            return undefined;
         }
         catch {
             return undefined;
         }
+    }
+    /** One <keys> candidate of a retry-receipt bundle; undefined when this candidate does not parse whole (HB-609 addendum 46). */
+    parseRetryReceiptKeys(keysNode, registrationId) {
+        const keysChildren = nodeChildrenByTag(keysNode, BUNDLE_KEYS_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED);
+        // HB-614 addendum 17: the type must be stated as
+        // exactly [5] — an empty or non-bytes <type> stated
+        // nothing and was ignored, and a multi-byte value
+        // starting with 5 passed on its first byte; both
+        // built bundles the engine refused after the
+        // injection budget was spent. A candidate stating
+        // exactly [5] validates the bundle (same-tag
+        // candidate discipline); no such candidate, no bundle.
+        const typeOk = keysChildren.some((child) => child.tag === 'type' && child.content instanceof Uint8Array && actualByteLength(child.content) === 1 && child.content[0] === 5);
+        if (!typeOk) {
+            return undefined;
+        }
+        let identityKey;
+        for (const identityNode of keysChildren.filter((child) => child.tag === 'identity')) {
+            identityKey = prefixedKeyBytes(identityNode.content);
+            if (identityKey !== undefined) {
+                break;
+            }
+        }
+        if (identityKey === undefined) {
+            return undefined;
+        }
+        // HB-609 addendum 50: the same-tag discipline reaches
+        // INSIDE an <skey>/<prekey> candidate — its id/value/
+        // signature children are tried in order until one of
+        // each passes shape, so a malformed first <id> no
+        // longer shadows a valid second one.
+        const firstValidId = (children) => {
+            for (const idNode of children.filter((child) => child.tag === 'id')) {
+                const candidate = uintFromBytesBE(idNode.content);
+                if (candidate !== undefined && isKeyId(candidate)) {
+                    return candidate;
+                }
+            }
+            return undefined;
+        };
+        const firstValidKeyValue = (children) => {
+            for (const valueNode of children.filter((child) => child.tag === 'value')) {
+                const candidate = prefixedKeyBytes(valueNode.content);
+                if (candidate !== undefined) {
+                    return candidate;
+                }
+            }
+            return undefined;
+        };
+        let signedPreKey;
+        for (const skeyNode of keysChildren.filter((child) => child.tag === 'skey')) {
+            const skeyChildren = nodeChildrenByTag(skeyNode, BUNDLE_SKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED);
+            const skeyId = firstValidId(skeyChildren);
+            const skeyPublic = firstValidKeyValue(skeyChildren);
+            let skeySignature;
+            for (const signatureNode of skeyChildren.filter((child) => child.tag === 'signature')) {
+                // HB-1004 addendum 168: pin the pinned content
+                // once and validate the copy that will be
+                // injected — the shape check and the injected
+                // bytes must be the same bytes.
+                const signatureContent = signatureNode.content;
+                if (!(signatureContent instanceof Uint8Array) || actualByteLength(signatureContent) !== 64) {
+                    continue;
+                }
+                let signatureCopy;
+                try {
+                    signatureCopy = new Uint8Array(signatureContent);
+                }
+                catch {
+                    continue;
+                }
+                // HB-614 addendum 17: an all-zero signature
+                // verifies under no identity — refuse the
+                // candidate here instead of spending the
+                // injection budget on the engine's refusal.
+                if (!signatureCopy.every((byte) => byte === 0)) {
+                    skeySignature = signatureCopy;
+                    break;
+                }
+            }
+            if (skeyId !== undefined && skeyPublic !== undefined && skeySignature !== undefined) {
+                signedPreKey = { keyId: skeyId, publicKey: skeyPublic, signature: new Uint8Array(skeySignature) };
+                break;
+            }
+        }
+        if (signedPreKey === undefined) {
+            return undefined;
+        }
+        const bundle = { registrationId, identityKey, signedPreKey };
+        const prekeyCandidates = [
+            ...keysChildren.filter((child) => child.tag === 'prekey'),
+            ...keysChildren.filter((child) => child.tag === 'key')
+        ];
+        if (prekeyCandidates.length > 0) {
+            let oneTimePreKey;
+            for (const prekeyNode of prekeyCandidates) {
+                const prekeyChildren = nodeChildrenByTag(prekeyNode, BUNDLE_PREKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED);
+                const prekeyId = firstValidId(prekeyChildren);
+                const prekeyPublic = firstValidKeyValue(prekeyChildren);
+                if (prekeyId !== undefined && prekeyPublic !== undefined) {
+                    oneTimePreKey = { keyId: prekeyId, publicKey: prekeyPublic };
+                    break;
+                }
+            }
+            // HB-609 addendum 50: the one-time pre-key is
+            // OPTIONAL bundle material — a malformed <prekey>
+            // is skipped, never allowed to kill the whole
+            // bundle the receipt carried.
+            if (oneTimePreKey !== undefined) {
+                bundle.oneTimePreKey = oneTimePreKey;
+            }
+        }
+        return bundle;
     }
     /** Remove the most recent dead-letter record matching a chat, content reference and error code (HB-614 rollback). */
     dropDeadLetter(chatId, content, errorCode) {
@@ -6606,7 +10403,7 @@ export class MessagesService {
                 // the event stream and the list never disagree — a
                 // host correlating the two must not chase an entry
                 // the rollback removed.
-                this.bus.emit('messages.dead-letter-retracted', { entry: this.copyDeadLetterEntry(entry) });
+                this.busEmit('messages.dead-letter-retracted', { entry: this.copyDeadLetterEntry(entry) });
                 return;
             }
         }
@@ -6635,7 +10432,7 @@ export class MessagesService {
         // when neither names a requester the drop is observable.
         const requester = this.pinnedCleanAttr(node, 'participant') ?? this.pinnedCleanAttr(node, 'from') ?? '';
         if (requester.length === 0) {
-            this.bus.emit('messages.retry-not-found', {
+            this.busEmit('messages.retry-not-found', {
                 chatId: groupId,
                 messageId: this.pinnedCleanAttr(node, 'id') ?? '',
                 reason: 'distribution-record-missing'
@@ -6662,9 +10459,27 @@ export class MessagesService {
         // bundle is ignored.
         const bundle = this.parseRetryReceiptBundle(node);
         const bundlePeerKey = this.canonicalPeerId(requester);
+        // HB-1045: as on the 1:1 branch, the budget key stays
+        // the bare peer name while the bundle rebuilds the
+        // requesting device's session slot.
+        const bundleSessionPeerId = this.canonicalSessionPeerId(requester);
         let bundleInjected = false;
         let bundleCounted = false;
-        const record = this.distributionDelivered.get(groupId);
+        let record = this.distributionDelivered.get(groupId);
+        if (!record) {
+            // HB-1044 addendum 1: the persisted holder snapshot
+            // is the record's restart memory — hydrate it so a
+            // holder's retry receipt is still answerable after
+            // a restart instead of reading as record-missing. A
+            // hydration failure degrades to the same observable
+            // record-missing drop below.
+            try {
+                record = await this.hydrateHoldersRecord(groupId, handlerGenerations);
+            }
+            catch {
+                record = undefined;
+            }
+        }
         // The gate compares CANONICAL peer ids (HB-549 addendum 3),
         // exactly like the 1:1 branch canonicalises its peer chat:
         // the delivery record is keyed by the canonical peer, so a
@@ -6672,13 +10487,25 @@ export class MessagesService {
         // address form missed the gate and their receipt was dropped
         // in silence while they held no current chain.
         const requesterId = this.canonicalPeerId(requester);
+        const requesterSessionId = bundleSessionPeerId;
         // The gate consults BOTH address forms of the requester
         // (HB-549 addendum 5): a distribution delivered before the
         // LID<->PN link was learned recorded the member under the
         // form in use then, so a canonical-only gate drops that
         // member's receipt in silence once the link lands.
-        const requesterForms = new Set([requesterId, peerIdFromJid(requester)]);
+        // HB-1045: the delivery record is keyed by session peer
+        // id, so the gate consults the requester's session forms
+        // (canonical, raw, alternates carrying the requester's
+        // device) alongside the bare names.
+        const requesterDevice = deviceIndexOf(requester);
+        const requesterForms = new Set([
+            requesterSessionId,
+            sessionPeerIdFromJid(requester),
+            requesterId,
+            peerIdFromJid(requester)
+        ]);
         for (const alternate of this.alternateFormsOf(requester)) {
+            requesterForms.add(sessionPeerIdOfName(peerIdFromJid(alternate), requesterDevice));
             requesterForms.add(peerIdFromJid(alternate));
         }
         const isRecordedMember = (members) => members !== undefined && [...requesterForms].some((form) => members.has(form));
@@ -6700,7 +10527,7 @@ export class MessagesService {
             // answers the equivalent case with 'retry-not-found'.
             // The group branch answers the same way, with the
             // reason naming the missing record.
-            this.bus.emit('messages.retry-not-found', {
+            this.busEmit('messages.retry-not-found', {
                 chatId: groupId,
                 messageId: messageId ?? '',
                 reason: 'distribution-record-missing'
@@ -6718,12 +10545,12 @@ export class MessagesService {
         // group. Past the cap the answer is the same structured
         // 'retry-limit' event the 1:1 branch emits (with an empty id
         // when the receipt carried none).
-        const retryKey = `${groupId}:${requesterId}`;
+        const retryKey = JSON.stringify([groupId, requesterId]);
         const retryCountBefore = this.retryCountOf(retryKey);
         const retryCount = retryCountBefore + 1;
         this.setRetryCount(retryKey, retryCount);
         if (retryCount > MAX_MESSAGE_RETRY_RESENDS) {
-            this.bus.emit('messages.retry-not-found', { chatId: groupId, messageId: messageId ?? '', reason: 'retry-limit' });
+            this.busEmit('messages.retry-not-found', { chatId: groupId, messageId: messageId ?? '', reason: 'retry-limit' });
             return;
         }
         // The same bare-registration staleness check as the 1:1
@@ -6735,11 +10562,18 @@ export class MessagesService {
         // diagnosis (and the cap charge is rolled back by the
         // existing catch) instead of silently re-supplying an
         // unusable chain.
-        await this.resetPeerOnStaleRegistration(node, bundle, bundlePeerKey);
+        await this.resetPeerOnStaleRegistration(node, bundle, bundleSessionPeerId, handlerGenerations[0] ?? -1);
         // Disposal may have landed during the staleness check
         // (HB-698 addendum 13): no injection, no distribution and
         // no event from a dead service past this point.
-        if (this.disposed) {
+        // HB-698 addendum 27: the generation snapshot joins
+        // the check — a restart in the same window revives
+        // `disposed` but not this handler.
+        if (this.disposed || handlerGenerations[0] !== this.generation) {
+            // HB-698 addendum 30: restore the group cap
+            // charge, exactly as the 1:1 branch does — no
+            // distribution frame left.
+            this.restoreRetryCount(retryKey, retryCountBefore);
             return;
         }
         // The receipt will be answered: inject its bundle now, so
@@ -6751,7 +10585,7 @@ export class MessagesService {
             bundleCounted = this.bundleInjectionCountOf(bundlePeerKey) < MAX_RETRY_BUNDLE_INJECTIONS;
             if (!bundleCounted || this.tryConsumeBundleInjection(bundlePeerKey)) {
                 try {
-                    await this.signal.processPeerBundle(bundlePeerKey, bundle);
+                    await this.signal.processPeerBundle(bundleSessionPeerId, bundle);
                     bundleInjected = true;
                 }
                 catch {
@@ -6759,15 +10593,40 @@ export class MessagesService {
                 }
             }
         }
-        if (this.disposed) {
+        if (this.disposed || handlerGenerations[0] !== this.generation) {
+            // HB-698 addendum 30: restore the charge and
+            // refund a counted injection, as on the 1:1 side.
+            this.restoreRetryCount(retryKey, retryCountBefore);
+            if (bundleInjected && bundleCounted) {
+                this.refundBundleInjection(bundlePeerKey);
+            }
             return;
         }
         try {
             const { distributionMessage, keyId } = validatedGroupSession(await this.signal.createGroupSession(groupId));
-            if (this.disposed) {
+            if (this.disposed || handlerGenerations[0] !== this.generation) {
+                // HB-698 addendum 30: the session was created
+                // but no distribution frame left — the charge
+                // and a counted injection come back.
+                this.restoreRetryCount(retryKey, retryCountBefore);
+                if (bundleInjected && bundleCounted) {
+                    this.refundBundleInjection(bundlePeerKey);
+                }
                 return;
             }
             await this.sendDistributionToMember(groupId, requester, distributionMessage, undefined, handlerGenerations);
+            // HB-698 addendum 31: the distribution await is a
+            // generation boundary too — a dispose+restart landing
+            // while it was in flight means the record write and the
+            // budget refund below would land in a generation this
+            // handler no longer belongs to (the addendum 20 rule at
+            // the send site). The frame already left, so nothing is
+            // rolled back; the new generation simply records
+            // nothing for a distribution it did not make.
+            const stillCurrent = !this.disposed && handlerGenerations[0] === this.generation;
+            if (!stillCurrent) {
+                return;
+            }
             if (record.keyId !== keyId) {
                 // The sender key rotated since the record was made: the
                 // re-send carried the new chain to the requester, and
@@ -6786,11 +10645,16 @@ export class MessagesService {
                 // the next group send would skip them yet resolve —
                 // silent non-delivery.
                 const previousMembers = new Set([...record.members, ...(record.previousMembers ?? [])]);
-                previousMembers.delete(requesterId);
+                // HB-1045: the requester is recorded under its
+                // session peer id, and every form it may have
+                // been carried under leaves the owed set.
+                for (const form of requesterForms) {
+                    previousMembers.delete(form);
+                }
                 pruneDistributionMembers(previousMembers);
-                this.distributionDelivered.set(groupId, { keyId, members: new Set([requesterId]), previousMembers });
+                this.distributionDelivered.set(groupId, { keyId, members: new Set([requesterSessionId]), previousMembers });
             }
-            else if (record.previousMembers?.has(requesterId)) {
+            else if (isRecordedMember(record.previousMembers)) {
                 // A member owed the new chain from an earlier rotation
                 // has now received it via this retry: promote them into
                 // the current holders, so the next group send does not
@@ -6799,11 +10663,17 @@ export class MessagesService {
                 // flight, and mutating a detached copy would be lost.
                 const current = this.distributionDelivered.get(groupId);
                 if (current && current.keyId === keyId) {
-                    current.previousMembers?.delete(requesterId);
-                    current.members.add(requesterId);
+                    for (const form of requesterForms) {
+                        current.previousMembers?.delete(form);
+                    }
+                    current.members.add(requesterSessionId);
                     pruneDistributionMembers(current.members);
                 }
             }
+            // HB-1044 addendum 1: the record write above is also
+            // the restart baseline — persist it so the next
+            // restart hydrates the same holders.
+            await this.persistHoldersSnapshot(groupId);
             if (bundleInjected && bundleCounted) {
                 // The distribution re-send the injection enabled
                 // succeeded (HB-614 addendum 7): return its budget
@@ -6839,8 +10709,13 @@ export class MessagesService {
             // A failure settling after disposal is not announced
             // (HB-698 addendum 13): the rollback above stands, the
             // event does not leave a dead service.
-            if (!this.disposed) {
-                this.bus.emit('messages.distribution-failed', { chatId: groupId, member: requester, code: errorCodeOf(err) });
+            // HB-698 addendum 31: the generation snapshot joins
+            // the check — a restart in the distribution window
+            // revives `disposed` but not this handler, and its
+            // failure must not be announced into the new
+            // generation's bus.
+            if (!this.disposed && handlerGenerations[0] === this.generation) {
+                this.busEmit('messages.distribution-failed', { chatId: groupId, member: requester, code: errorCodeOf(err) });
             }
         }
     }
@@ -6881,8 +10756,25 @@ export class MessagesService {
         // the wire addressed to ' ', and whitespace-bearing ids
         // passed the length-only check the same way. Both take the
         // structured invalid-input refusal, like an empty id.
-        if (typeof chatId !== 'string' || chatId.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(chatId)) {
+        // HB-982 addendum 33: the chat id and each message id are
+        // length-capped like send()'s identifiers (addendum 28
+        // capped the send path; this receipt path still framed
+        // and stored 100,000-character ids verbatim).
+        if (typeof chatId !== 'string' || chatId.length > MAX_CALLER_STRING_LENGTH || chatId.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatId)) {
             throw new KernelError('messages/invalid-input', 'readMessages requires a non-empty chat id without whitespace', {
+                chatIdType: typeof chatId
+            });
+        }
+        // HB-795 addendum 37: the chat id is canonicalised
+        // and bound here — the store lookup, the wire
+        // receipt and every event below carry the
+        // canonical form, so a leading-zero or device
+        // spelling finds the record committed under the
+        // canonical id instead of resolving as a silent
+        // 0, and a ghost domain refuses at the boundary.
+        const boundChatId = canonicalReadChatId(chatId);
+        if (boundChatId === undefined) {
+            throw new KernelError('messages/invalid-input', 'readMessages requires a recorded chat address with a canonical decimal userpart', {
                 chatIdType: typeof chatId
             });
         }
@@ -6893,29 +10785,56 @@ export class MessagesService {
         // HB-982 addendum 13: bounded snapshot — a 20,000-id
         // batch sent 20,000 receipt stanzas. The batch cap
         // mirrors the receipt-participants bound.
+        // HB-982 addendum 65: validation and dedupe run during
+        // the snapshot walk and the cap counts unique validated
+        // ids — capping the raw snapshot first refused 1025
+        // copies of one id, and duplicates under the cap each
+        // drew their own receipt stanza. A separate examined
+        // budget keeps a lying iterator bounded.
         const snapshotIds = [];
-        for (const entry of ids) {
-            snapshotIds.push(entry);
-            if (snapshotIds.length > MAX_RECEIPT_PARTICIPANTS) {
-                throw new KernelError('messages/invalid-input', `readMessages ids must contain at most ${MAX_RECEIPT_PARTICIPANTS} ids`, {
-                    idCount: snapshotIds.length
-                });
+        const seenIds = new Set();
+        let examinedIds = 0;
+        try {
+            for (const entry of ids) {
+                examinedIds++;
+                if (examinedIds > MAX_RECEIPT_PARTICIPANTS * 64) {
+                    throw new KernelError('messages/invalid-input', `readMessages ids must contain at most ${MAX_RECEIPT_PARTICIPANTS} ids`, {
+                        idCount: examinedIds
+                    });
+                }
+                if (typeof entry !== 'string' || entry.length > MAX_CALLER_STRING_LENGTH || entry.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(entry)) {
+                    throw new KernelError('messages/invalid-input', 'readMessages ids must contain only non-empty strings within the length cap', {
+                        idType: typeof entry
+                    });
+                }
+                if (seenIds.has(entry)) {
+                    continue;
+                }
+                if (snapshotIds.length >= MAX_RECEIPT_PARTICIPANTS) {
+                    throw new KernelError('messages/invalid-input', `readMessages ids must contain at most ${MAX_RECEIPT_PARTICIPANTS} ids`, {
+                        idCount: snapshotIds.length + 1
+                    });
+                }
+                seenIds.add(entry);
+                snapshotIds.push(entry);
             }
         }
-        for (const entry of snapshotIds) {
-            if (typeof entry !== 'string' || entry.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(entry)) {
-                throw new KernelError('messages/invalid-input', 'readMessages ids must contain only non-empty strings', {
-                    idType: typeof entry
-                });
+        catch (error) {
+            // HB-1004 addendum 132: a throwing element/iterator
+            // getter on the caller's id list takes the same
+            // structured refusal as a malformed id.
+            if (error instanceof KernelError) {
+                throw error;
             }
+            throw new KernelError('messages/invalid-input', 'readMessages ids could not be read (an accessor threw)');
         }
         // The receipt type follows the 'readreceipts' privacy setting:
         // anything other than 'all' means the peer must not learn the
         // messages were read, so the self-only form is sent instead.
         // Until the setting is known the default stays 'read'.
         const type = this.readReceiptsPrivacy !== undefined && this.readReceiptsPrivacy !== 'all' ? 'read-self' : 'read';
-        const isGroupChat = classifyAddress(chatId) === 'group';
-        const isBroadcastChat = classifyAddress(chatId) === 'broadcast';
+        const isGroupChat = classifyAddress(boundChatId) === 'group';
+        const isBroadcastChat = classifyAddress(boundChatId) === 'broadcast';
         const sendOne = (id, stored) => {
             // A group read receipt names the message's author in
             // `participant` (HB-696) — one receipt stanza carries one
@@ -6930,8 +10849,12 @@ export class MessagesService {
             // `isGroup || isBroadcast`), so a status read receipt
             // without the participant left the poster unmarked
             // while its own delivery receipt had carried it.
-            const attrs = { id, to: chatId, type, t: `${Math.floor(this.safeNow() / 1000)}` };
-            if ((isGroupChat || isBroadcastChat) && !stored.fromMe && typeof stored.from === 'string' && stored.from.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(stored.from)) {
+            const attrs = { id, to: boundChatId, type, t: `${Math.floor(this.safeNow() / 1000)}` };
+            // HB-982 addendum 77: the echoed participant takes the
+            // same clean-attr length cap as the neighbouring
+            // receipt attrs — an overlong stored author is left
+            // unstamped instead of riding the wire verbatim.
+            if ((isGroupChat || isBroadcastChat) && !stored.fromMe && typeof stored.from === 'string' && stored.from.length > 0 && stored.from.length <= MAX_CLEAN_ATTR_LENGTH && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(stored.from)) {
                 attrs['participant'] = stored.from;
             }
             let result;
@@ -6947,12 +10870,12 @@ export class MessagesService {
                     (typeof result === 'object' || typeof result === 'function') &&
                     typeof result.then === 'function') {
                     settleThenable(result, undefined, (err) => {
-                        this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                        this.busEmit('messages.receipt-failed', { chatId: boundChatId, id, code: errorCodeOf(err) });
                     });
                 }
             }
             catch (err) {
-                this.bus.emit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) });
+                this.busEmit('messages.receipt-failed', { chatId: boundChatId, id, code: errorCodeOf(err) });
                 return false;
             }
             return true;
@@ -6970,6 +10893,15 @@ export class MessagesService {
                 return false;
             }
         };
+        // HB-696 addendum 3: read receipts answer for INBOUND
+        // records only. The lookup read get() — outbound-wins
+        // (HB-910) — so our own outbound record drew a read
+        // receipt to the peer, and a group id collision lost
+        // the inbound author the participant stamp needs.
+        // Prefer the inbound side explicitly; stores without
+        // getInbound fall back to get() with the fromMe skip
+        // in sendOne's callers below.
+        const lookupFn = this.storeGetInboundFn ?? this.storeGetFn;
         let sent = 0;
         for (let index = 0; index < snapshotIds.length; index++) {
             const id = snapshotIds[index];
@@ -6981,10 +10913,10 @@ export class MessagesService {
             // continues with the next id.
             let stored;
             try {
-                stored = this.storeGetFn(chatId, id);
+                stored = lookupFn(boundChatId, id);
             }
             catch (err) {
-                this.bus.emit('messages.read-store-failed', { chatId, id, code: errorCodeOf(err) });
+                this.busEmit('messages.read-store-failed', { chatId: boundChatId, id, code: errorCodeOf(err) });
                 continue;
             }
             if (isThenable(stored)) {
@@ -6999,11 +10931,11 @@ export class MessagesService {
                         const restId = snapshotIds[rest];
                         let record;
                         try {
-                            const settled = rest === firstIndex ? await firstPending : await this.storeGet(chatId, restId);
-                            record = this.validatedStoredRecord(settled, chatId, restId);
+                            const settled = rest === firstIndex ? await adoptThenable(firstPending) : await this.storeGetInbound(boundChatId, restId);
+                            record = this.validatedStoredRecord(settled, boundChatId, restId);
                         }
                         catch (err) {
-                            this.bus.emit('messages.read-store-failed', { chatId, id: restId, code: errorCodeOf(err) });
+                            this.busEmit('messages.read-store-failed', { chatId: boundChatId, id: restId, code: errorCodeOf(err) });
                             continue;
                         }
                         // HB-698 addendum 17: disposal during the
@@ -7012,26 +10944,215 @@ export class MessagesService {
                         if (this.disposed) {
                             return total;
                         }
-                        if (record !== undefined && sendOne(restId, record)) {
+                        if (record !== undefined && record.fromMe === false && sendOne(restId, record)) {
                             total += 1;
                         }
                     }
                     return total;
                 })();
             }
-            const record = this.validatedStoredRecord(stored, chatId, id);
-            if (record !== undefined && sendOne(id, record)) {
+            const record = this.validatedStoredRecord(stored, boundChatId, id);
+            if (record !== undefined && record.fromMe === false && sendOne(id, record)) {
                 sent += 1;
             }
         }
         return sent;
     }
     // ---- internals -----------------------------------------------------------------
+    /** Structured chat+id key for the ack-rejection tables (HB-1043), the retry-key discipline: a separator join would let one chat+id pair alias another. */
+    ackRejectionKey(chatId, id) {
+        return JSON.stringify([chatId, id]);
+    }
+    /**
+     * Surface one server ack rejection (HB-1043): the dead letter
+     * lands first, then the event, so a host hearing the event
+     * already finds the entry in deadLetters(). A rejection
+     * surfaces once per chat+id — a repeated ack finds the
+     * surfaced mark and records nothing twice. The stored
+     * record itself stands: it is the host's resend source,
+     * and only the server's verdict is new information.
+     */
+    surfaceAckRejection(chatId, id, content, rejection) {
+        const key = this.ackRejectionKey(chatId, id);
+        if (this.surfacedAckRejections.has(key)) {
+            return;
+        }
+        this.surfacedAckRejections.set(key, true);
+        for (const form of this.addressFormsOf(chatId)) {
+            this.pendingAckRejections.delete(this.ackRejectionKey(form, id));
+        }
+        const err = new KernelError('messages/server-rejected', `the server rejected outbound message ${id} after its frame was flushed; no peer received it`, {
+            chatId,
+            id,
+            ...(rejection.stanzaCode !== undefined ? { stanzaCode: rejection.stanzaCode } : {}),
+            ...(rejection.stanzaText !== undefined ? { stanzaText: rejection.stanzaText } : {})
+        });
+        this.recordDeadLetter(chatId, content, err, 1);
+        this.busEmit('messages.send-rejected', {
+            chatId,
+            id,
+            code: 'messages/server-rejected',
+            ...(rejection.stanzaCode !== undefined ? { stanzaCode: rejection.stanzaCode } : {})
+        });
+    }
+    /**
+     * Consume a parked ack rejection at the outbound commit
+     * (HB-1043): the ack may have arrived while the commit was
+     * still in flight, before any record existed for the ack
+     * handler's lookup to find. Only a rejection parked at or
+     * after this frame's flush can name this send — an earlier
+     * one belongs to a previous message under the same id and
+     * is dropped, never charged to this commit.
+     */
+    takePendingAckRejection(target, callerTarget, id, flushedAt) {
+        const forms = new Set([...this.addressFormsOf(target), ...this.addressFormsOf(callerTarget)]);
+        let found;
+        for (const form of forms) {
+            const key = this.ackRejectionKey(form, id);
+            const parked = this.pendingAckRejections.get(key);
+            if (parked === undefined) {
+                continue;
+            }
+            this.pendingAckRejections.delete(key);
+            if (parked.at >= flushedAt && found === undefined) {
+                found = parked;
+            }
+        }
+        return found;
+    }
+    /**
+     * A server ack stanza (HB-1043): only an error ack of
+     * class=message naming a committed outbound message is
+     * this service's business — every other ack (a clean ack,
+     * another class, an id we never committed) is left exactly
+     * as silent as before. The rejection is parked BEFORE the
+     * store lookup, so a commit racing this ack either finds
+     * the parked rejection at its commit point or has already
+     * landed the record this lookup finds; no interleaving
+     * loses it. A store failure keeps the parked rejection
+     * for the commit point instead of guessing.
+     */
+    async handleServerAck(node) {
+        if (this.disposed || this.pinnedAttr(node, 'class') !== 'message') {
+            return;
+        }
+        const generation = this.generation;
+        const info = stanzaErrorOf(node);
+        if (info === undefined) {
+            return;
+        }
+        const id = this.pinnedCleanAttr(node, 'id');
+        if (id === undefined) {
+            return;
+        }
+        const candidates = new Set();
+        for (const name of ['from', 'to', 'recipient']) {
+            const candidate = this.pinnedCleanAttr(node, name);
+            if (candidate !== undefined) {
+                candidates.add(candidate);
+            }
+        }
+        if (candidates.size === 0) {
+            return;
+        }
+        const rejection = {
+            at: this.safeNow(),
+            ...(info.code !== undefined && info.code.length > 0 ? { stanzaCode: info.code.slice(0, 32) } : {}),
+            ...(info.text !== undefined && info.text.length > 0 ? { stanzaText: info.text.slice(0, 512) } : {})
+        };
+        const lookupChats = new Set();
+        for (const candidate of candidates) {
+            for (const form of this.addressFormsOf(candidate)) {
+                lookupChats.add(form);
+            }
+        }
+        for (const chat of lookupChats) {
+            if (this.surfacedAckRejections.has(this.ackRejectionKey(chat, id))) {
+                return;
+            }
+        }
+        for (const chat of lookupChats) {
+            this.pendingAckRejections.set(this.ackRejectionKey(chat, id), rejection);
+        }
+        // HB-1043 addendum 2: an error ack naming a tracked
+        // distribution frame is this service's business even
+        // though no record was ever committed for it — the
+        // tracked flush proved the frame left, never that the
+        // server accepted it. The member leaves the delivery
+        // record so the next group send re-distributes, and
+        // the failure surfaces on the distribution event. The
+        // parked copies retire with it: no commit will ever
+        // consume them.
+        let distribution;
+        for (const chat of lookupChats) {
+            const found = this.distributionAckTracking.get(this.ackRejectionKey(chat, id));
+            if (found !== undefined) {
+                distribution = found;
+                break;
+            }
+        }
+        if (distribution !== undefined) {
+            for (const form of this.addressFormsOf(distribution.member)) {
+                this.distributionAckTracking.delete(this.ackRejectionKey(form, id));
+            }
+            for (const chat of lookupChats) {
+                this.pendingAckRejections.delete(this.ackRejectionKey(chat, id));
+            }
+            const record = this.distributionDelivered.get(distribution.groupId);
+            if (record !== undefined) {
+                record.members.delete(distribution.peerId);
+                record.previousMembers?.delete(distribution.peerId);
+                // HB-1044 addendum 1: keep the persisted baseline
+                // in step with the removal; a persistence failure
+                // here is healed by the next group send's persist,
+                // which rewrites the snapshot from the record.
+                await this.persistHoldersSnapshot(distribution.groupId).catch(() => undefined);
+            }
+            this.busEmit('messages.distribution-failed', {
+                chatId: distribution.groupId,
+                member: distribution.member,
+                code: 'messages/server-rejected'
+            });
+            return;
+        }
+        let stored;
+        try {
+            for (const chat of lookupChats) {
+                const found = await this.storeGet(chat, id);
+                if (found !== undefined && found.fromMe) {
+                    stored = found;
+                    break;
+                }
+            }
+        }
+        catch {
+            // The parked rejection stands for the commit point;
+            // a store failure here proves nothing either way.
+            return;
+        }
+        if (stored === undefined || this.disposed || generation !== this.generation) {
+            return;
+        }
+        this.surfaceAckRejection(stored.chatId, id, stored.content, rejection);
+    }
     recordDeadLetter(chatId, content, err, attempts) {
+        // HB-1004 addendum 169: recording the failure never
+        // throws over the content it records — a snapshot
+        // refusal here used to escape the send failure path
+        // and silence the outcome. Unreadable content records
+        // an empty-text floor; the errorCode still names the
+        // real failure.
+        let contentSnapshot;
+        try {
+            // HB-1004 addendum 4: a copy, not the caller's live content.
+            contentSnapshot = snapshotPlainValue(content);
+        }
+        catch {
+            contentSnapshot = { text: '' };
+        }
         const entry = {
             chatId,
-            // HB-1004 addendum 4: a copy, not the caller's live content.
-            content: snapshotPlainValue(content),
+            content: contentSnapshot,
             errorCode: errorCodeOf(err),
             attempts,
             at: this.safeNow()
@@ -7045,10 +11166,10 @@ export class MessagesService {
             // and its eviction is recorded here).
             const evicted = this.deadLetterList.shift();
             if (evicted !== undefined) {
-                this.bus.emit('messages.dead-letter-evicted', { entry: this.copyDeadLetterEntry(evicted) });
+                this.busEmit('messages.dead-letter-evicted', { entry: this.copyDeadLetterEntry(evicted) });
             }
         }
-        this.bus.emit('messages.dead-letter', { entry: this.copyDeadLetterEntry(entry) });
+        this.busEmit('messages.dead-letter', { entry: this.copyDeadLetterEntry(entry) });
     }
     /**
      * Per-chat mutex with a bounded wait AND a bounded hold (Bagian 6).
@@ -7113,7 +11234,7 @@ export class MessagesService {
                             if (this.disposed) {
                                 return;
                             }
-                            this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.safeNow() - startedAt });
+                            this.busEmit('messages.lock-watchdog', { chatId, waitedMs: this.safeNow() - startedAt });
                             reject(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was not acquired within ${waitTimeoutMs}ms`, {
                                 chatId,
                                 timeoutMs: waitTimeoutMs
@@ -7172,7 +11293,7 @@ export class MessagesService {
                     if (this.disposed) {
                         return;
                     }
-                    this.bus.emit('messages.lock-watchdog', { chatId, waitedMs: this.safeNow() - acquiredAt });
+                    this.busEmit('messages.lock-watchdog', { chatId, waitedMs: this.safeNow() - acquiredAt });
                     rejectHold?.(new KernelError('messages/lock-timeout', `per-chat lock for ${chatId} was held longer than ${this.lockTimeoutMs}ms`, {
                         chatId,
                         timeoutMs: this.lockTimeoutMs

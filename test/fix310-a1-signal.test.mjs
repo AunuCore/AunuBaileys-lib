@@ -219,8 +219,17 @@ test('HB-609 add. 27: msg with no session record at all fails as signal/no-sessi
 })
 
 test('HB-609 add. 33: msg against a session record holding no sessions fails as signal/no-session', async () => {
-	const { b, bStore, msgBody } = await genuineBodies()
-	await bStore.saveSession(`${A_PEER}.1`, JSON.stringify({ _sessions: {} }))
+	const { bStore, msgBody } = await genuineBodies()
+	// HB-625 addendum 19: saveSession refuses the empty record,
+	// so the load-phase shape is injected at the store port.
+	const emptyStore = new Proxy(bStore, {
+		get(target, prop) {
+			if (prop === 'loadSession') return async () => JSON.stringify({ _sessions: {} })
+			const value = target[prop]
+			return typeof value === 'function' ? value.bind(target) : value
+		}
+	})
+	const b = new EngineSignalProvider(emptyStore)
 	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', msgBody)), 'signal/no-session')
 })
 
@@ -301,20 +310,24 @@ test('HB-609 add. 31: delayed msg decrypted under a closed session after the pin
 	await isInvalid(() => b.decryptFromPeer(A_PEER, 'msg', held.body))
 })
 
-test('HB-609 add. 31 control: trust refusal against an OPEN session stays signal/decrypt-failed', async () => {
+test('HB-609 add. 31 control: trust refusal against an OPEN session is the corrupt-session diagnosis', async () => {
 	const { a, b, bStore } = await pairedPeers()
 	const pk = await a.encryptForPeer(B_PEER, enc.encode('first'))
 	await b.decryptFromPeer(A_PEER, pk.kind, pk.body)
 	const reply = await b.encryptForPeer(A_PEER, enc.encode('reply'))
 	await a.decryptFromPeer(B_PEER, reply.kind, reply.body)
 	// The pin is replaced by a third key while the session is open
-	// and current: the refusal is a genuine trust verdict on the
-	// live session and keeps the HB-660 add. 5 classification.
+	// and current: the open entry no longer speaks for the pinned
+	// identity. HB-800 addendum 3 diagnoses that at load as
+	// corrupt-session (the service escalates it at the first
+	// failure, HB-609 addendum 37 — the reset that admits the
+	// new identity), superseding the HB-660 add. 5 decrypt-failed
+	// classification for this state.
 	const third = new EngineSignalProvider(new InMemorySignalStore())
 	const thirdIdentity = await third.identityKeyPair()
 	await bStore.savePeerIdentity(`${A_PEER}.1`, thirdIdentity.publicKey)
 	const msg = await a.encryptForPeer(B_PEER, enc.encode('second'))
-	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', msg.body)), 'signal/decrypt-failed')
+	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', msg.body)), 'signal/corrupt-session')
 })
 
 // ---- HB-609 addendum 36: by-design pin ------------------------------------------------

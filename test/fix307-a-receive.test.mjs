@@ -26,6 +26,10 @@ import { MessagesService } from '../dist/esm/services/messages.js'
 const SELF = '628111@s.whatsapp.net'
 const B_JID = '628222@s.whatsapp.net'
 const B_PEER = '628222'
+// HB-1045: session-addressed surfaces (escalation peerId, reset,
+// bundle injection) name the per-device slot; the bare name
+// remains the budget key.
+const B_SESSION_PEER = '628222.0'
 
 const instantSleep = () => Promise.resolve()
 const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -396,8 +400,8 @@ test('HB-609 add. 9: decrypt-failure strikes survive a 1000-peer failure flood',
 
 	port.inject(incomingNode(B_JID, 'S-3'))
 	await waitFor(() => events.escalations.length === 1, 'the third strike from B escalated — its earlier strikes survived', FLOOD_ATTEMPTS)
-	assert.equal(events.escalations[0].peerId, B_PEER)
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'the escalation reset exactly B')
+	assert.equal(events.escalations[0].peerId, B_SESSION_PEER)
+	assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER], 'the escalation reset exactly B')
 	service.dispose()
 })
 
@@ -409,7 +413,7 @@ test('HB-614 add. 10: a spent bundle budget stays spent after 1000 other peers e
 		port.inject(bundleReceiptNode(B_JID, `DRAIN-${i}`))
 	}
 
-	await waitFor(() => signal.bundlePeerIds.filter((id) => id === B_PEER).length === 5, 'the budget drained')
+	await waitFor(() => signal.bundlePeerIds.filter((id) => id === B_SESSION_PEER).length === 5, 'the budget drained')
 
 	for (let i = 0; i < 1000; i++) {
 		port.inject(bundleReceiptNode(`628${20000 + i}@s.whatsapp.net`, `OTHER-${i}`))
@@ -418,7 +422,7 @@ test('HB-614 add. 10: a spent bundle budget stays spent after 1000 other peers e
 	await waitFor(() => events.retryNotFound.length === 1005, 'every receipt was answered', FLOOD_ATTEMPTS)
 	port.inject(bundleReceiptNode(B_JID, 'DRAIN-6'))
 	await waitFor(() => events.retryNotFound.length === 1006, 'the sixth drain receipt was answered', FLOOD_ATTEMPTS)
-	assert.equal(signal.bundlePeerIds.filter((id) => id === B_PEER).length, 5, 'no sixth injection — the spent budget survived eviction')
+	assert.equal(signal.bundlePeerIds.filter((id) => id === B_SESSION_PEER).length, 5, 'no sixth injection — the spent budget survived eviction')
 	assert.equal(events.budgetExhausted.filter((event) => event.peerId === B_PEER).length, 1, 'exhaustion was announced once for B')
 	service.dispose()
 })
