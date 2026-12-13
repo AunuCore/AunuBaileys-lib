@@ -281,7 +281,18 @@ test('HB-545: participantsUpdate drops a jid-less response entry instead of fabr
 	bus.on('group-participants.update', (payload) => events.push(payload))
 	const groups = new GroupsService(port, bus)
 	const outcomes = await groups.participantsUpdate('12345@g.us', ['111@s.whatsapp.net', '222@s.whatsapp.net'], 'add')
-	assert.deepEqual(outcomes, [{ jid: '111@s.whatsapp.net', status: '403' }], 'no { jid: \'\', status: \'200\' } may appear in the return value')
+	// 3.0.21 (G_groups): a requested participant the server did not
+	// name earns an explicit 'missing' outcome instead of vanishing
+	// — still no fabricated '200', and the jid-less entry itself
+	// contributes nothing.
+	assert.deepEqual(
+		outcomes,
+		[
+			{ jid: '111@s.whatsapp.net', status: '403' },
+			{ jid: '222@s.whatsapp.net', status: 'missing' }
+		],
+		'no fabricated status 200 may appear in the return value'
+	)
 	// HB-852 add. 2 (3.0.10) supersedes this test's original emit
 	// expectation ("server-rejected jids are carried"): the only
 	// named participant here was rejected with 403, so nothing was

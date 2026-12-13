@@ -28,6 +28,19 @@ const helloResponse = () => ({
 })
 
 test('HB-948 add. 5: dispose waits per save, not against one total bound', async () => {
+	// The manager's save-race timers are unref'd by design and the
+	// gates below are bare promises, so without a ref'd handle the
+	// event loop can drain mid-test and the runner cancels it
+	// (observed in CI). Keep one interval alive for the test.
+	const keepAlive = setInterval(() => {}, 50)
+	try {
+		await runDisposePerSave()
+	} finally {
+		clearInterval(keepAlive)
+	}
+})
+
+const runDisposePerSave = async () => {
 	let current = baseCreds()
 	const landed = []
 	let saveCalls = 0
@@ -93,4 +106,4 @@ test('HB-948 add. 5: dispose waits per save, not against one total bound', async
 	landed.push(successor)
 	await sleep(600)
 	assert.equal(landed.at(-1).registrationId, 3333, 'no predecessor save may land over the successor')
-})
+}
