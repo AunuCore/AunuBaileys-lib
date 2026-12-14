@@ -96,7 +96,7 @@ test('HB-1035 add. 14: the login payload declares a full-sync companion (hybrid 
 		const payload = decodeClientPayload(rig.clientPayloads[0])
 		assert.equal(payload.passive, true, 'login passive')
 		assert.equal(payload.pull, true, 'login pull')
-		assert.equal(payload.webInfo?.webSubPlatform, 3, 'WIN_HYBRID under the full-sync default')
+		assert.equal(payload.webInfo?.webSubPlatform, 0, 'WEB_BROWSER default matches the registered companion platform (HB-1035 add. 21)')
 		assert.equal(payload.pushName, undefined, 'the stored name is not a payload source')
 		assert.equal(payload.userAgent?.localeCountryIso31661Alpha2, undefined, 'no invented locale country')
 		assert.equal(payload.userAgent?.localeLanguageIso6391, 'en')
@@ -142,7 +142,7 @@ test('HB-1035 add. 14: an explicit webSubPlatform pin wins over the syncFullHist
 	}
 })
 
-test('HB-1035 add. 14: the registration payload carries requireFullSync and the raw 32-byte pairing keys', async () => {
+test('HB-1035 add. 20: the registration payload carries requireFullSync and the 33-byte prefixed pairing keys', async () => {
 	const { rig, client } = await startClient(baseCreds())
 	try {
 		await client.connect()
@@ -151,14 +151,16 @@ test('HB-1035 add. 14: the registration payload carries requireFullSync and the 
 		const payload = decodeClientPayload(rig.clientPayloads[0])
 		assert.equal(payload.passive, false, 'registration passive')
 		assert.equal(payload.pull, false, 'registration pull')
-		assert.equal(payload.webInfo?.webSubPlatform, 3, 'WIN_HYBRID under the full-sync default')
+		assert.equal(payload.webInfo?.webSubPlatform, 0, 'WEB_BROWSER default matches the registered companion platform (HB-1035 add. 21)')
 		const pairing = payload.devicePairingData
 		assert.ok(pairing, 'a registration payload carries devicePairingData')
 		assert.equal(pairing.deviceProps.requireFullSync, true, 'the companion declares full sync at pairing')
 		assert.equal(pairing.deviceProps.os, 'Chrome')
 		assert.equal(pairing.deviceProps.platformType, 1)
-		assert.equal(pairing.eSkeyVal.length, 32, 'eSkeyVal is the raw 32-byte key, not the prefixed form')
-		assert.equal(pairing.eIdent.length, 32, 'eIdent is the raw 32-byte key')
+		assert.equal(pairing.eSkeyVal.length, 33, 'eSkeyVal is the 33-byte type-prefixed key')
+		assert.equal(pairing.eSkeyVal[0], 0x05, 'eSkeyVal carries the 0x05 type prefix')
+		assert.equal(pairing.eIdent.length, 33, 'eIdent is the 33-byte type-prefixed key')
+		assert.equal(pairing.eIdent[0], 0x05, 'eIdent carries the 0x05 type prefix')
 		assert.deepEqual([...pairing.eRegid], [0, 0, 0x10, 0x92], 'eRegid is the registration id big-endian')
 		assert.deepEqual([...pairing.eKeytype], [5], 'eKeytype is the 0x05 type byte')
 		assert.equal(pairing.eSkeyId.length, 3, 'eSkeyId is 3-byte big-endian')
@@ -200,14 +202,26 @@ const normalizedCreds = () => {
 	return { identityKey: pair(), noiseKey: pair(), registrationId: 4242 }
 }
 
-test('HB-1035 add. 14: the composer normalizes a 33-byte prefixed signed pre-key to the raw 32-byte eSkeyVal', () => {
+test('HB-1035 add. 20: the composer keeps the 33-byte prefixed signed pre-key verbatim and prefixes a raw 32-byte key', () => {
 	const creds = normalizedCreds()
 	const prefixed = Buffer.concat([Buffer.from([0x05]), Buffer.alloc(32, 0x22)])
 	const payload = composeClientPayload(creds, {}, {
 		signedPreKey: { keyId: 987654, publicKey: prefixed, signature: Buffer.alloc(64, 0x33) }
 	})
-	assert.equal(payload.devicePairingData.eSkeyVal.length, 32)
-	assert.deepEqual(Buffer.from(payload.devicePairingData.eSkeyVal), Buffer.alloc(32, 0x22), 'the type prefix is stripped')
+	assert.equal(payload.devicePairingData.eSkeyVal.length, 33)
+	assert.deepEqual(Buffer.from(payload.devicePairingData.eSkeyVal), prefixed, 'the prefixed form rides verbatim')
+	const rawPayload = composeClientPayload(creds, {}, {
+		signedPreKey: { keyId: 987654, publicKey: Buffer.alloc(32, 0x22), signature: Buffer.alloc(64, 0x33) }
+	})
+	assert.deepEqual(Buffer.from(rawPayload.devicePairingData.eSkeyVal), prefixed, 'a raw 32-byte key gains the 0x05 prefix')
+	assert.throws(
+		() =>
+			composeClientPayload(creds, {}, {
+				signedPreKey: { keyId: 987654, publicKey: Buffer.concat([Buffer.from([0x06]), Buffer.alloc(32, 0x22)]), signature: Buffer.alloc(64, 0x33) }
+			}),
+		/0x05 type prefix/,
+		'a 33-byte key without the 0x05 prefix is refused'
+	)
 	assert.equal(payload.devicePairingData.deviceProps.requireFullSync, true)
 })
 

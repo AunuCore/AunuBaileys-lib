@@ -246,6 +246,9 @@ test('HB-1026: registered housekeeping sends unified session, passive, presence 
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
+		// HB-1035 add. 22: housekeeping launches behind the
+		// server success stanza.
+		await pushNode(rig, { tag: 'success', attrs: { t: '1700000000' }, content: [] })
 		await waitFor(
 			() =>
 				rig.receivedNodes.some(
@@ -323,6 +326,7 @@ test('HB-1026: pre-key upload uses the recorded sibling shape with raw key value
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))
 	try {
 		await client.connect()
+		await pushNode(rig, { tag: 'success', attrs: { t: '1700000000' }, content: [] })
 		// Connect + digest + bundle generation legitimately
 		// take seconds under load; the wait only bounds a
 		// wedged flow.

@@ -273,8 +273,11 @@ test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encode
 	const { uploads, sent, upload, sender } = makePorts()
 	const sticker = vp8lWebP(32, 32)
 	const audio = oggAudio
+	// HB-1041 addendum 6 (batch 3.0.23 item 49): the claim must
+	// sit in the probed rounding band — the 6-second audio takes
+	// seconds:6, not the former below-floor 3.
 	const result = await sendSoundSticker(sender, '628111@s.whatsapp.net', sticker, audio, upload, {
-		seconds: 3,
+		seconds: 6,
 		ptt: true,
 		mentions: ['628333@s.whatsapp.net']
 	})
@@ -318,7 +321,7 @@ test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encode
 				directPath: '/m/abc',
 				fileLength: audio.length,
 				mediaKeyTimestamp: 1700000000,
-				seconds: 3,
+				seconds: 6,
 				ptt: true
 			},
 			soundSha256: hash,
@@ -397,6 +400,9 @@ test('sound sticker validation rejects bad options and media before any upload',
 	// (6s) both satisfy passes validation (HB-1041 addendum 4:
 	// maxSeconds binds the probed duration too, so the cap
 	// here is 6, not 5).
-	const built = await buildSoundSticker(upload, sticker, audio, { seconds: 5, maxSeconds: 6 })
-	assert.equal(built.audio.seconds, 5)
+	// HB-1041 addendum 6: seconds:5 on the 6-second audio is
+	// below the probed floor and now refused; the in-band
+	// claim is 6.
+	const built = await buildSoundSticker(upload, sticker, audio, { seconds: 6, maxSeconds: 6 })
+	assert.equal(built.audio.seconds, 6)
 })

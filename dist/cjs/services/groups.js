@@ -36,6 +36,55 @@ exports.GROUP_BOT_PRODUCTS = [
     '3p_Agent'
 ];
 const GROUP_BOT_PRODUCT_SET = new Set(exports.GROUP_BOT_PRODUCTS);
+// HB-1004 addendum 216: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecordValue = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * HB-1004 addendum 207: the catch-block KernelError
+ * classification ran `instanceof` on the caught value
+ * itself — a revoked-proxy error made the classification
+ * throw raw inside the catch, discarding the structured
+ * verdict (and, at the participantsUpdate site, the
+ * HB-866 partial-outcomes wrapper). A value that cannot
+ * answer its own prototype is not a KernelError; the
+ * site's structured fallback speaks instead. The
+ * liveness twin judges callable slots the same way: a
+ * revoked callable answers typeof 'function' while its
+ * bind throws raw.
+ */
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * HB-974 addendum 17: the per-participant outcome status.
  * An ABSENT error attribute is the recorded success ('200');
@@ -114,8 +163,12 @@ const pnAddressOf = (value) => {
     // A bare phone_number is the same identity source
     // participantIdOf accepts: canonical digits qualify as the
     // PN address, a leading-zero spelling does not.
-    const digits = value.replace(/\D/g, '');
-    return /^(?:0|[1-9][0-9]{0,31})$/.test(digits) ? `${digits}@s.whatsapp.net` : undefined;
+    // HB-849 addendum 20: the bare form takes the shared
+    // phone-format alphabet — letters mined digits into
+    // a fabricated PN here while the field gate beside
+    // it refused the spaced form the identity source
+    // accepts, splitting one person into two slots.
+    return (0, iq_js_1.barePhonePnAddressOf)(value);
 };
 const lidAddressOf = (value) => canonicalUserAddressOf(value, ['user-lid']);
 /**
@@ -132,6 +185,58 @@ const canonicalParticipantSpelling = (value) => {
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
     return `${user}@${parsed.server}`;
+};
+/**
+ * HB-1004 addendum 208 + HB-852 addenda 5/6: the identity
+ * forms one outcome entry states. Each identity attribute is
+ * read exactly once into a snapshot, and the participant
+ * chain plus the raw-jid fallback both resolve from that
+ * snapshot — the fallback used to re-read attrs.jid, so a
+ * flipping getter retargeted the outcome at a participant
+ * the first read never named. Every valid form the entry
+ * states is a match candidate, mirroring the roster's
+ * identities list: the chain identity (or the raw jid's
+ * canonical spelling when the chain names nobody, so a
+ * leading-zero answer still names its participant), plus
+ * the cross-domain phone_number/lid pairing. A LID-era
+ * answer naming the requested participant only through its
+ * pairing field used to be dropped, and the fill reported
+ * 'missing' for an explicit server verdict. A same-domain
+ * pairing field naming a different userpart names someone
+ * else and is omitted (HB-849 addendum 16, as in the
+ * roster).
+ */
+const outcomeIdentitiesOf = (entry) => {
+    const rawJid = (0, iq_js_1.attrOf)(entry, 'jid');
+    const rawPhoneNumber = (0, iq_js_1.attrOf)(entry, 'phone_number');
+    const rawLid = (0, iq_js_1.attrOf)(entry, 'lid');
+    const snapshotAttrs = {};
+    if (rawJid !== undefined) {
+        snapshotAttrs['jid'] = rawJid;
+    }
+    if (rawPhoneNumber !== undefined) {
+        snapshotAttrs['phone_number'] = rawPhoneNumber;
+    }
+    if (rawLid !== undefined) {
+        snapshotAttrs['lid'] = rawLid;
+    }
+    const chainId = userAddressOf((0, iq_js_1.participantIdOf)({ tag: 'participant', attrs: snapshotAttrs }));
+    const primary = chainId ?? (rawJid !== undefined ? canonicalParticipantSpelling(rawJid) : undefined);
+    if (primary === undefined) {
+        return [];
+    }
+    const primaryKind = (0, identity_js_1.classifyAddress)(primary);
+    if (primaryKind !== 'user-pn' && primaryKind !== 'user-lid') {
+        return [primary];
+    }
+    const primaryUser = primary.split('@')[0];
+    const primaryIsLid = primaryKind === 'user-lid';
+    const phoneCandidate = pnAddressOf(nonBlankId(rawPhoneNumber));
+    const phoneNumber = phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate;
+    const lidCandidate = lidAddressOf(nonBlankId(rawLid));
+    const lid = lidCandidate !== undefined && primaryIsLid && lidCandidate.split('@')[0] !== primaryUser ? undefined : lidCandidate;
+    const identities = [primary, phoneNumber, lid].filter((identity) => identity !== undefined);
+    return [...new Set(identities)];
 };
 /**
  * HB-849 addendum 11: an outbound participant is a user
@@ -298,7 +403,7 @@ const copyGroupMetadata = (metadata) => {
         };
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('groups/invalid-response', 'group metadata could not be read (an accessor threw)', {});
@@ -499,7 +604,12 @@ const usableEncryptionKeysOf = (node) => {
     };
 };
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
-const parseGroupNode = (group, participantBudget = MAX_PARTICIPANTS, pinnedId) => {
+const parseGroupNode = (group, participantBudget = MAX_PARTICIPANTS, pinnedId, 
+// HB-982 addendum 111: a caller scanning several
+// containers hands one examined budget through —
+// each container used to restart its own, so junk
+// multiplied across containers without bound.
+examinedBudget) => {
     if (!group) {
         throw new errors_js_1.KernelError('groups/invalid-response', 'group response carried no group node', {});
     }
@@ -585,6 +695,12 @@ const parseGroupNode = (group, participantBudget = MAX_PARTICIPANTS, pinnedId) =
         if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
             break;
         }
+        if (examinedBudget !== undefined) {
+            examinedBudget.remaining -= 1;
+            if (examinedBudget.remaining < 0) {
+                break;
+            }
+        }
         if (tag !== 'participant') {
             seenTags.add(tag);
             if (tag === 'description') {
@@ -669,7 +785,13 @@ const parseGroupNode = (group, participantBudget = MAX_PARTICIPANTS, pinnedId) =
                 // never locks onto the ghost pairing. A
                 // cross-domain field is the legitimate
                 // PN<->LID pairing and stands.
-                const phoneCandidate = pnAddressOf(nonBlankId((0, iq_js_1.attrOf)(entry, 'phone_number')));
+                // HB-849 addendum 20: the field gate takes
+                // the raw attribute — nonBlankId refused
+                // the spaced bare form the identity source
+                // accepts, so the pairing field vanished
+                // and the person rostered twice. pnAddressOf
+                // binds both forms itself.
+                const phoneCandidate = pnAddressOf((0, iq_js_1.attrOf)(entry, 'phone_number'));
                 const phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
                 const lidCandidate = lidAddressOf(nonBlankId((0, iq_js_1.attrOf)(entry, 'lid')));
                 const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
@@ -840,9 +962,17 @@ const parseMetadataResponse = (result, requested) => {
     // junk children ahead of the group answer used to be walked
     // (and each group candidate fully parsed) without bound.
     let childrenExamined = 0;
+    // HB-982 addendum 111: one examined budget spans the
+    // scan and every candidate parse — junk inside a
+    // foreign candidate used to be free for the next.
+    const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
     for (const { tag, node } of (0, iq_js_1.iterateChildren)(result)) {
         childrenExamined += 1;
         if (childrenExamined > MAX_RESPONSE_CHILD_EXAMINE) {
+            break;
+        }
+        examinedBudget.remaining -= 1;
+        if (examinedBudget.remaining < 0) {
             break;
         }
         if (tag !== 'group') {
@@ -850,7 +980,7 @@ const parseMetadataResponse = (result, requested) => {
         }
         let metadata;
         try {
-            metadata = (0, exports.parseGroupNode)(node);
+            metadata = (0, exports.parseGroupNode)(node, MAX_PARTICIPANTS, undefined, examinedBudget);
         }
         catch (error) {
             firstError ??= error;
@@ -919,14 +1049,30 @@ class GroupsService {
      * counter, never a per-key +1 — a per-key sequence reset to 1
      * after eviction and aliased a bulk snapshot taken at 1, so
      * the guard waved a pre-fetch record over the refetched
-     * entry. The epoch moves whenever a tombstone is pruned:
-     * pruning returns a key to "no sequence", which would alias
-     * a snapshot that also read none, so the bulk guard compares
-     * epoch + sequence.
+     * entry. Pruning returns a key to "no sequence", which
+     * would alias a snapshot that also read none, so the bulk
+     * guard compares epoch + sequence + the per-key prune
+     * marks (addendum 47).
      */
     metadataCacheSeq = new Map();
     metadataSeqCounter = 0;
     metadataCacheEpoch = 0;
+    /**
+     * HB-795 addendum 47: per-key prune marks. Eviction
+     * used to delete the evicted key's sequence, so the
+     * bulk guard read "sequence gone" as "a newer write
+     * landed" and dropped a fresh bulk record whose only
+     * sin was being evicted by a sibling record in the
+     * same pass; and a tombstone prune moved the global
+     * epoch, staling every uncached record in flight.
+     * Eviction now keeps the sequence as a tombstone
+     * (bounded by the same prune budget), and a prune
+     * records its key here instead of moving the epoch —
+     * the guard stales only the pruned key. The epoch
+     * remains the dispose/overflow fallback.
+     */
+    metadataPrunedSeq = new Map();
+    metadataPruneCounter = 0;
     /** HB-631 add. 1: set by dispose(), cleared by start() — cache writes are refused while disposed, so an in-flight create resolving after dispose() cannot resurrect a cache entry the dispose cleared. */
     disposedFlag = false;
     /** HB-912: unsubscribe handle for the groups.update merge listener. */
@@ -954,7 +1100,9 @@ class GroupsService {
         // options record — property-carrying arrays used to pass
         // every typeof guard and construct a service whose first
         // emit died raw after the write had landed.
-        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+        // HB-1004 addendum 216: the record probe is guarded — a
+        // revoked proxy takes this same refusal.
+        if (!isRecordValue(port)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService requires a session port', {});
         }
         // HB-975 addendum 54: the required port slot was
@@ -973,7 +1121,7 @@ class GroupsService {
             throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService port.query must be a function', {});
         }
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (!isRecordValue(bus)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService bus must be an event bus with on() and emit() methods', {});
             }
             let onSlot;
@@ -985,12 +1133,27 @@ class GroupsService {
             catch {
                 throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService bus slots could not be read', {});
             }
-            if (typeof onSlot !== 'function' || typeof emitSlot !== 'function') {
+            // HB-1004 addendum 207: typeof answers
+            // 'function' for a revoked callable, whose
+            // bind then threw a raw TypeError out of the
+            // constructor. The slot verdict probes
+            // liveness, and the bind itself is guarded
+            // into the same structured refusal.
+            if (typeof onSlot !== 'function' || !isLiveCallable(onSlot) || typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService bus must be an event bus with on() and emit() methods', {});
             }
-            this.busEmit = emitSlot.bind(bus);
+            try {
+                this.busEmit = emitSlot.bind(bus);
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService bus.emit could not be bound', {});
+            }
         }
-        if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+        // The record verdict spelled out (not isRecordValue):
+        // the Record guard widened the metadataCacheSize read
+        // below to unknown. A revoked options proxy passes
+        // this probe and takes the guarded read's refusal.
+        if (options !== undefined && (typeof options !== 'object' || options === null || isArrayValue(options))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService options must be an object when supplied', {});
         }
         // HB-1004 addendum 123: a throwing options getter is the
@@ -1077,7 +1240,7 @@ class GroupsService {
             return onSlot.call(bus, event, handler);
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService bus on() threw when subscribing', {});
@@ -1104,7 +1267,11 @@ class GroupsService {
                 catch {
                     return;
                 }
-                if (!Array.isArray(groups)) {
+                // HB-1004 addendum 207: the array probe sat
+                // outside the guarded read above — a
+                // revoked groups proxy threw raw out of
+                // the listener instead of merging nothing.
+                if (!isArrayValue(groups)) {
                     return;
                 }
                 // HB-1004 addendum 204: the for-of walked
@@ -1230,6 +1397,7 @@ class GroupsService {
         this.metadataInFlight.clear();
         this.metadataFetchTicket.clear();
         this.metadataCacheSeq.clear();
+        this.metadataPrunedSeq.clear();
         // HB-795 addendum 45: clearing every sequence returns
         // keys to "no sequence" — the epoch move keeps a bulk
         // snapshot from before the dispose from aliasing it.
@@ -1250,23 +1418,38 @@ class GroupsService {
     bumpCacheSeq(key) {
         this.metadataSeqCounter += 1;
         this.metadataCacheSeq.set(key, this.metadataSeqCounter);
-        if (!this.metadataCache.has(key) && this.metadataCacheSeq.size > MAX_SEQ_TOMBSTONES) {
-            let pruned = false;
-            for (const candidate of this.metadataCacheSeq.keys()) {
-                if (this.metadataCacheSeq.size <= MAX_SEQ_TOMBSTONES) {
-                    break;
-                }
-                if (!this.metadataCache.has(candidate)) {
-                    this.metadataCacheSeq.delete(candidate);
-                    pruned = true;
-                }
+        this.pruneSeqTombstones();
+    }
+    /**
+     * HB-795 addendum 47: bound the tombstones (sequences
+     * of keys the cache does not hold) at the tombstone
+     * budget, oldest first. A pruned key records its
+     * prune mark so a bulk snapshot spanning the prune
+     * stales that key alone; only a prune-mark overflow
+     * (the marks themselves outnumbering the budget)
+     * falls back to moving the epoch.
+     */
+    pruneSeqTombstones() {
+        let tombstones = this.metadataCacheSeq.size - this.metadataCache.size;
+        if (tombstones <= MAX_SEQ_TOMBSTONES) {
+            return;
+        }
+        for (const candidate of this.metadataCacheSeq.keys()) {
+            if (tombstones <= MAX_SEQ_TOMBSTONES) {
+                break;
             }
-            // HB-795 addendum 45: a pruned tombstone reads as
-            // "no sequence" again — move the epoch so a bulk
-            // snapshot from before the prune cannot alias it.
-            if (pruned) {
-                this.metadataCacheEpoch += 1;
+            if (this.metadataCache.has(candidate)) {
+                continue;
             }
+            this.metadataCacheSeq.delete(candidate);
+            this.metadataPruneCounter += 1;
+            this.metadataPrunedSeq.set(candidate, this.metadataPruneCounter);
+            tombstones -= 1;
+        }
+        while (this.metadataPrunedSeq.size > MAX_SEQ_TOMBSTONES) {
+            const oldest = this.metadataPrunedSeq.keys().next().value;
+            this.metadataPrunedSeq.delete(oldest);
+            this.metadataCacheEpoch += 1;
         }
     }
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
@@ -1343,8 +1526,14 @@ class GroupsService {
         while (this.metadataCache.size > this.metadataCacheSize) {
             const oldest = this.metadataCache.keys().next().value;
             this.metadataCache.delete(oldest);
-            this.metadataCacheSeq.delete(oldest);
+            // HB-795 addendum 47: the evicted key's
+            // sequence stays as a tombstone — deleting
+            // it made the bulk guard read the eviction
+            // as a newer write and drop the evicted
+            // key's fresh bulk record from the return.
+            // The tombstone budget bounds the residue.
         }
+        this.pruneSeqTombstones();
     }
     /**
      * HB-912: merge one partial groups.update into the cached entry.
@@ -1362,7 +1551,11 @@ class GroupsService {
      * the merged state.
      */
     mergeGroupUpdate(update) {
-        if (typeof update !== 'object' || update === null || Array.isArray(update)) {
+        // HB-1004 addendum 207: the record probe itself
+        // threw raw on a revoked update proxy, escaping
+        // the bus listener; an unreadable update merges
+        // nothing.
+        if (!isRecordValue(update)) {
             return;
         }
         const record = update;
@@ -1399,7 +1592,7 @@ class GroupsService {
         catch {
             return;
         }
-        if (Array.isArray(participants)) {
+        if (isArrayValue(participants)) {
             return;
         }
         if (typeof id !== 'string') {
@@ -1572,7 +1765,7 @@ class GroupsService {
         // HB-975 addenda 19/30: options must be a record, and a
         // present fresh must be a boolean — the string 'false'
         // used to read as a cache request the caller never made.
-        if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+        if (options !== undefined && (typeof options !== 'object' || options === null || isArrayValue(options))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'getGroupMetadata options must be an object when supplied', {});
         }
         // Snapshot once (HB-1004 addendum 25): a getter-backed options
@@ -1665,7 +1858,7 @@ class GroupsService {
         // carries a length too) used to pass the cap check below and
         // then throw a raw TypeError from .map; a null value threw
         // on the length read itself.
-        if (!Array.isArray(participants)) {
+        if (!isArrayValue(participants)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'createGroup requires an array of participant jids', {});
         }
         // HB-1004 add. 30: snapshot the elements once, before
@@ -1738,7 +1931,7 @@ class GroupsService {
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/invalid-request', 'createGroup participants could not be read (an accessor threw)', {});
@@ -1916,8 +2109,14 @@ class GroupsService {
         // HB-912 addendum 7: a set emit pairs the body with
         // the id issued above; a delete issues no id and
         // states none, so no stale pairing survives it.
+        // HB-912 addendum 11: the delete emit stated only
+        // the id — the merge read no field and host stores
+        // kept the deleted body paired with its deletion
+        // forever (the community mirror already states
+        // description: null). The delete states the null
+        // the merge (addendum 9) already applies.
         this.emitEvent('groups.update', {
-            groups: [{ id, ...(description ? { description, descriptionId } : {}) }]
+            groups: [{ id, ...(description ? { description, descriptionId } : { description: null }) }]
         });
     }
     async participantsUpdate(jid, participants, action) {
@@ -1932,7 +2131,7 @@ class GroupsService {
         // outside any guard — a throwing length getter
         // escaped raw without a code. The read takes the
         // structured refusal.
-        if (Array.isArray(participants)) {
+        if (isArrayValue(participants)) {
             let claimedUpdateLength;
             try {
                 claimedUpdateLength = participants.length;
@@ -1953,7 +2152,7 @@ class GroupsService {
         // await, so a mutation mid-flight sent unvalidated elements
         // (or silently dropped validated ones), and an element
         // getter could flip between validation and the wire.
-        if (!Array.isArray(participants)) {
+        if (!isArrayValue(participants)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'participantsUpdate requires at least one participant', {});
         }
         const participantList = [];
@@ -2008,7 +2207,7 @@ class GroupsService {
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/invalid-request', 'participantsUpdate participants could not be read (an accessor threw)', {});
@@ -2075,6 +2274,12 @@ class GroupsService {
                 // children ahead of the action container
                 // used to walk without bound.
                 let candidatesExamined = 0;
+                // HB-982 addendum 111: the outcome examined
+                // budget spans every action container in
+                // the response — it used to restart per
+                // container, so junk multiplied across
+                // containers without bound.
+                let outcomesExamined = 0;
                 for (const { tag: candidateTag, node } of (0, iq_js_1.iterateChildren)(result)) {
                     candidatesExamined += 1;
                     if (candidatesExamined > MAX_RESPONSE_CHILD_EXAMINE) {
@@ -2106,7 +2311,6 @@ class GroupsService {
                     // raw scan first let 1024 unrequested entries shadow
                     // the one valid outcome behind them. A separate
                     // examined budget bounds the scan.
-                    let outcomesExamined = 0;
                     for (const { tag: entryTag, node: entry } of (0, iq_js_1.iterateChildren)(node)) {
                         // HB-982 addendum 108: junk-tag
                         // children spend the budget too —
@@ -2130,10 +2334,18 @@ class GroupsService {
                         // The raw jid remains the fallback when
                         // the chain names nobody, so a
                         // non-canonical jid spelling still
-                        // matches its requested participant
-                        // through the canonicalisation below.
-                        const entryJid = (0, iq_js_1.participantIdOf)(entry) ?? (0, iq_js_1.attrOf)(entry, 'jid');
-                        if (!entryJid) {
+                        // matches its requested participant.
+                        // HB-1004 addendum 208 + HB-852
+                        // addendum 6: the chain and the
+                        // fallback resolve from one snapshot
+                        // read, and every valid identity form
+                        // the entry states is matched — a
+                        // cross-form (PN<->LID) answer naming
+                        // the requested participant only
+                        // through its pairing field used to be
+                        // dropped as 'missing'.
+                        const identities = outcomeIdentitiesOf(entry);
+                        if (identities.length === 0) {
                             continue;
                         }
                         // HB-795 addendum 29: matching keys on
@@ -2141,21 +2353,32 @@ class GroupsService {
                         // device-suffixed or leading-zero answer
                         // names the requested participant, and
                         // two spellings of one answer earn one
-                        // outcome.
-                        const canonicalEntryJid = canonicalParticipantSpelling(entryJid);
-                        const bareMatch = (canonicalEntryJid.endsWith('@s.whatsapp.net') || canonicalEntryJid.endsWith('@lid')) &&
-                            requestedBare.has(canonicalEntryJid.split('@')[0] ?? '');
-                        if (!requested.has(canonicalEntryJid) && !bareMatch) {
+                        // outcome. HB-852 addendum 6: the
+                        // outcome names the requested form that
+                        // matched, so the fill and the emit
+                        // credit the participant the host asked
+                        // about, in the form it asked.
+                        let matchedRequested;
+                        for (const identity of identities) {
+                            if (requested.has(identity)) {
+                                matchedRequested = identity;
+                                break;
+                            }
+                            const bareUser = identity.endsWith('@s.whatsapp.net') || identity.endsWith('@lid') ? identity.split('@')[0] : undefined;
+                            if (bareUser !== undefined && requestedBare.has(bareUser)) {
+                                matchedRequested = bareUser;
+                                break;
+                            }
+                        }
+                        if (matchedRequested === undefined) {
                             continue;
                         }
                         // HB-795 add. 26: one bare requested id
                         // answered in both address forms (PN and
                         // LID) earned two outcomes for one
                         // participant. The dedupe key is the
-                        // matched requested identity — the bare
-                        // id for a bare match, the full jid
-                        // otherwise.
-                        const outcomeKey = bareMatch ? `bare:${canonicalEntryJid.split('@')[0] ?? ''}` : `jid:${canonicalEntryJid}`;
+                        // matched requested identity.
+                        const outcomeKey = `req:${matchedRequested}`;
                         if (seenOutcomeJids.has(outcomeKey)) {
                             continue;
                         }
@@ -2164,7 +2387,7 @@ class GroupsService {
                             continue;
                         }
                         seenOutcomeJids.add(outcomeKey);
-                        batchOutcomes.push({ jid: canonicalEntryJid, status });
+                        batchOutcomes.push({ jid: matchedRequested, status });
                     }
                     // HB-609 addendum 70: stop only when the
                     // merged outcomes answer every requested
@@ -2224,7 +2447,7 @@ class GroupsService {
             // let the outcomes those batches earned ride the error's
             // context instead of vanishing with the throw.
             this.invalidateGroupMetadata(jid);
-            if (outcomes.length > 0 && error instanceof errors_js_1.KernelError) {
+            if (outcomes.length > 0 && isKernelError(error)) {
                 throw new errors_js_1.KernelError((0, safe_render_js_1.safeErrorCode)(error) ?? 'groups/participants-update-failed', (0, errors_js_1.safeErrorMessage)(error), {
                     ...(0, safe_render_js_1.safeErrorContext)(error),
                     partialOutcomes: [...outcomes]
@@ -2436,7 +2659,7 @@ class GroupsService {
         // opposite wire value ('false' -> announcement, 0 -> unlocked).
         // Refuse it at the boundary instead of sending a command that
         // contradicts the caller's intent.
-        if (typeof setting !== 'object' || setting === null || Array.isArray(setting)) {
+        if (!isRecordValue(setting)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'group settingUpdate requires a setting object', {});
         }
         // HB-729 addendum 12: an unrecognised key (a typo'd
@@ -2652,6 +2875,11 @@ class GroupsService {
         // arrival returns keys to "no sequence", and the
         // epoch is what tells that apart from a snapshot
         // that also read none.
+        // HB-795 addendum 47: the per-key prune marks ride
+        // it too — a prune between send and arrival stales
+        // only its own key, where the epoch move staled
+        // every record the cache did not hold.
+        const prunedAtSend = new Map(this.metadataPrunedSeq);
         const epochAtSend = this.metadataCacheEpoch;
         const result = await this.iq.queryIq({
             to: iq_js_1.GROUP_SERVER_JID,
@@ -2770,7 +2998,9 @@ class GroupsService {
                     // return, cache and emit gave two answers. The
                     // return carries the fresher cached copy, or no
                     // record when the cache holds none.
-                    if (this.metadataCacheEpoch !== epochAtSend || this.metadataCacheSeq.get(meta.id) !== seqAtSend.get(meta.id)) {
+                    if (this.metadataCacheEpoch !== epochAtSend ||
+                        this.metadataCacheSeq.get(meta.id) !== seqAtSend.get(meta.id) ||
+                        this.metadataPrunedSeq.get(meta.id) !== prunedAtSend.get(meta.id)) {
                         staleIds.add(meta.id);
                         const fresh = this.metadataCache.get(meta.id);
                         if (fresh !== undefined) {

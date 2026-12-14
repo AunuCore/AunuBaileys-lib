@@ -84,7 +84,7 @@ test('payload: a single userAgent option composes over the wire defaults (HB-715
 		// HB-1035 addendum 14: no locale country unless stated.
 	})
 	// HB-1035 addendum 14: full-sync default declares WIN_HYBRID (3).
-	assert.deepEqual(payload.webInfo, { webSubPlatform: 3 })
+	assert.deepEqual(payload.webInfo, { webSubPlatform: 0 }, 'WEB_BROWSER default (HB-1035 add. 21)')
 	const roundTripped = decodeClientPayload(encodeClientPayload(payload))
 	assert.deepEqual(roundTripped, payload)
 })

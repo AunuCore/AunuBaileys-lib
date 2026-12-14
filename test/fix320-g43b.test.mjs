@@ -285,12 +285,15 @@ test('HB-1037 addendum 2: the canvas walk validates the whole WebP container (fi
 	assert.equal(state.uploads, 0)
 	assert.equal(state.sends.length, 0)
 
-	// Controls: the plain image, a VP8X-first mismatch (already
-	// refused), and a VP8X after the image that AGREES with it.
+	// Controls: the plain image and a VP8X-first mismatch
+	// (already refused). HB-1037 addendum 7 (batch 3.0.23
+	// item 73) amended the third control: a VP8X after the
+	// image is out of order even when it agrees with the
+	// canvas, so the analysis is now undefined.
 	assert.deepEqual(webpCanvasSize(WEBP), { width: 10, height: 12 })
 	assert.equal(isWebp(WEBP), true)
 	assert.equal(webpCanvasSize(webpOf([vp8x(99, 99), vp8l(10, 12)])), undefined)
-	assert.deepEqual(webpCanvasSize(webpOf([vp8l(10, 12), vp8x(10, 12)])), { width: 10, height: 12 })
+	assert.equal(webpCanvasSize(webpOf([vp8l(10, 12), vp8x(10, 12)])), undefined)
 	assert.deepEqual(inspectStickerWebp(WEBP), { width: 10, height: 12, isAnimated: false })
 })
 

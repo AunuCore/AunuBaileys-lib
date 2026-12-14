@@ -8,6 +8,18 @@
 // pairing-code channels plug into the awaiting states later.
 import { safeStringify, SessionError } from '../errors.js';
 import { MAX_PAIRING_ATTEMPTS } from './creds.js';
+// HB-1004 addendum 219: `Array.isArray` runs a revoked
+// proxy's getPrototypeOf trap and throws a raw TypeError;
+// a value that cannot answer its own shape is not an
+// array, so the structured config refusal speaks instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
 export const PAIRING_STATES = [
@@ -138,7 +150,7 @@ export class PairingMachine {
     constructor(options = {}) {
         // HB-975 addendum 29: an array is not an options record,
         // and a present null field is not an omitted one.
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             // The `= {}` default only covers undefined; a null options
             // object from a JS host must fail with the same structured
             // config error as any other bad pairing config (S-1850).
@@ -251,8 +263,8 @@ export class PairingMachine {
         let attempts;
         let windowStartedAt;
         try {
-            attempts = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot.attempts : undefined;
-            windowStartedAt = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot.windowStartedAt : undefined;
+            attempts = snapshot && typeof snapshot === 'object' && !isArrayValue(snapshot) ? snapshot.attempts : undefined;
+            windowStartedAt = snapshot && typeof snapshot === 'object' && !isArrayValue(snapshot) ? snapshot.windowStartedAt : undefined;
         }
         catch {
             throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot could not be read (an accessor threw)');
@@ -265,7 +277,7 @@ export class PairingMachine {
         // an epoch-millisecond safe integer.
         if (!snapshot ||
             typeof snapshot !== 'object' ||
-            Array.isArray(snapshot) ||
+            isArrayValue(snapshot) ||
             !Number.isSafeInteger(attempts) ||
             attempts < 0 ||
             attempts > MAX_PAIRING_ATTEMPTS ||

@@ -248,7 +248,11 @@ const audioPacket = (n) => new Uint8Array([8, n, n + 1, n + 2])
 const oggStream = ({ bosGranule = 0, audioGranule = 1272, lastGranule = 2232, headVersion = 1, channels = 1, vendorLen = 0, reservedBits = 0, audioPackets = 2 } = {}) => {
 	const pages = [oggPage(0x02 | reservedBits, bosGranule, 42, 0, opusHead(headVersion, channels)), oggPage(0x00, 0, 42, 1, opusTags(vendorLen))]
 	for (let i = 0; i < audioPackets; i++) {
-		const granule = i === audioPackets - 1 ? lastGranule : audioGranule * (i + 1)
+		// HB-1041 addendum 5 (batch 3.0.23 item 48): intermediate
+		// granules must equal preSkip + cumulative exactly, so
+		// the fixture advances from the first granule by one
+		// packet (960 samples) per page instead of multiplying.
+		const granule = i === audioPackets - 1 ? lastGranule : audioGranule + 960 * i
 		pages.push(oggPage(i === audioPackets - 1 ? 0x04 : 0x00, granule, 42, 2 + i, audioPacket(i + 1)))
 	}
 
@@ -692,7 +696,7 @@ test('HB-1041 add. 2: sound-sticker audio is probed before it is stamped opus', 
 	assert.equal(built.audio.mimetype, 'audio/ogg; codecs=opus')
 	assert.equal(built.audio.seconds, 1)
 
-	const longAudio = oggStream({ audioPackets: 100, audioGranule: 960, lastGranule: 96000 })
+	const longAudio = oggStream({ audioPackets: 100, audioGranule: 1272, lastGranule: 96312 })
 	const built2 = await buildSoundSticker(up, WEBP, longAudio, { seconds: 2 })
 	assert.equal(built2.audio.seconds, 2)
 })

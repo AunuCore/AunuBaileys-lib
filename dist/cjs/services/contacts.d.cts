@@ -37,6 +37,27 @@ export declare class ContactsService implements DomainService {
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
     start(): void;
     dispose(): void;
+    /**
+     * HB-1004 addendum 209: the patcher is a host
+     * injection — its applyPatch was evaluated as
+     * adoptThenable's argument, so a synchronous throw
+     * (or a slot flipped hostile after construction)
+     * escaped raw before adoption ever saw a result
+     * (the chats mirror wraps this since addendum 200).
+     * The call itself is wrapped: a structured failure
+     * passes through, anything else is the app-state
+     * provider verdict.
+     */
+    private applyPatch;
+    /**
+     * HB-1004 addendum 209: forward one event through
+     * the bound snapshot, isolated — a host emit that
+     * throws synchronously (or returns a rejecting
+     * thenable) loses this event only; it must never
+     * fail a call whose query or patch already landed
+     * (the group-service shape).
+     */
+    private emitEvent;
     /** Run one single-protocol USync query and return the <list> node. */
     private usync;
     fetchStatus(jid: string): Promise<ContactStatus>;

@@ -42,6 +42,14 @@ export declare class NotificationsService implements DomainService {
     private readonly bus?;
     readonly name = "notifications";
     private readonly offs;
+    /**
+     * HB-899 addendum 11: set by dispose() before any release is
+     * attempted — a subscription whose unsubscribe cannot run
+     * (a handle revoked after start) stays registered at the
+     * port, and this flag is what keeps it inert. start()
+     * clears it only on a fresh commit.
+     */
+    private stopped;
     private readonly options;
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
@@ -51,6 +59,13 @@ export declare class NotificationsService implements DomainService {
      * raw mid-stanza and dropped the children behind it.
      */
     private readonly busEmit;
+    /**
+     * HB-1004 addendum 211: the port.onNode slot,
+     * snapshotted and bound at construction — start()
+     * read it live off the port, so a getter flipping
+     * after construction threw raw at subscribe time.
+     */
+    private readonly portOnNode;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: NotificationsOptions);
     /**
      * HB-676 add. 27: host callbacks may be async (the option types
@@ -61,6 +76,16 @@ export declare class NotificationsService implements DomainService {
      * synchronous throw is isolated the same way so one bad callback
      * cannot drop the stanza's remaining children.
      */
+    /**
+     * HB-1004 addendum 209: forward one event through
+     * the bound snapshot, isolated per emit — a host
+     * emit that throws synchronously (or returns a
+     * rejecting thenable) loses this event only; it
+     * must never abort the stanza's remaining children
+     * or throw out of the parse path (the invokeCallback
+     * isolation, applied to the bus side).
+     */
+    private emitEvent;
     private invokeCallback;
     start(): void;
     dispose(): void;

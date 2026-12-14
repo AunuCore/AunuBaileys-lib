@@ -495,10 +495,10 @@ test('HB-945 add. 1: a 33-byte public key without the 0x05 prefix is refused at 
 		(err) => err.code === 'session/bad-credentials'
 	)
 	const composed = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: good, signature: Buffer.alloc(64, 2) } })
-	// HB-1035 add. 14: the composed eSkeyVal is the raw
-	// 32-byte key — the 0x05 prefix is stripped, not carried.
-	assert.equal(composed.devicePairingData.eSkeyVal.length, 32)
-	assert.deepEqual([...composed.devicePairingData.eSkeyVal], [...Buffer.alloc(32, 9)])
+	// HB-1035 add. 20: the composed eSkeyVal carries the
+	// 0x05 prefix — the 33-byte form the server validates.
+	assert.equal(composed.devicePairingData.eSkeyVal.length, 33)
+	assert.deepEqual([...composed.devicePairingData.eSkeyVal], [5, ...Buffer.alloc(32, 9)])
 	assert.ok(composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: Buffer.alloc(32, 9), signature: Buffer.alloc(64, 2) } }))
 
 	for (const [key, expectBundleFailure] of [

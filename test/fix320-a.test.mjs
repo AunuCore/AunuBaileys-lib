@@ -119,8 +119,11 @@ test('HB-1004 add. 72: shadow length is refused at the payload, ephemeral, and e
 		(err) => codeOf(err) === 'session/bad-credentials'
 	)
 	const built = composeClientPayload(creds(identityPair.publicKey), {}, registration)
-	assert.equal(built.devicePairingData.eIdent.length, 32)
-	assert.deepEqual([...built.devicePairingData.eIdent], [...identityPair.publicKey])
+	// HB-1035 addendum 20 (3.0.23): eIdent rides the wire as the
+	// 33-byte 0x05-prefixed form — the raw 32-byte normalization
+	// made the server close the session before success.
+	assert.equal(built.devicePairingData.eIdent.length, 33)
+	assert.deepEqual([...built.devicePairingData.eIdent], [0x05, ...identityPair.publicKey])
 
 	assert.throws(
 		() =>

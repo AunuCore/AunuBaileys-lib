@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 
 import { ConfigError, SignalError } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
 import { settleThenable } from '../kernel/thenable.js'
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js'
 import {
@@ -58,6 +59,50 @@ const MAX_DISTRIBUTION_MESSAGE_LENGTH = 4096
 
 const copy = (bytes: Uint8Array): Uint8Array => new Uint8Array(bytes)
 
+// HB-1004 addenda 229/230: shape probes and catch-block
+// classifications must survive a revoked Proxy — `Array.isArray`
+// and `instanceof` run the proxy's getPrototypeOf trap, which
+// throws a raw TypeError once the proxy is revoked. A value that
+// cannot answer its own shape is simply not that shape: false
+// here lets every site's structured refusal speak instead of
+// the raw throw, exactly like the provider's guarded predicates.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isSignalError = (error: unknown): error is SignalError => {
+	try {
+		return error instanceof SignalError
+	} catch {
+		return false
+	}
+}
+
+const isByteArray = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 220: typeof answers 'function' for a
+// revoked callable, yet every call throws — a dead
+// eviction hook must fail the construction verdict, not
+// silently swallow every eviction notice.
+const isLiveCallable = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addenda 135/142: read one host-supplied record field,
 // converting a throwing getter into the structured invalid-record
 // refusal instead of letting the raw host throw escape the copy.
@@ -65,7 +110,7 @@ const hostRead = <T>(read: () => T): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof SignalError) {
+		if (isSignalError(error)) {
 			throw error
 		}
 
@@ -98,7 +143,7 @@ const hostRead = <T>(read: () => T): T => {
  * field this guard covers is ever legitimately empty.
  */
 const reqBytes = (value: unknown, what: string, exactLength?: number, maxLength?: number): Uint8Array => {
-	if (!(value instanceof Uint8Array)) {
+	if (!isByteArray(value)) {
 		throw new SignalError('invalid-record', `${what} must be a byte array`, { what })
 	}
 
@@ -242,9 +287,9 @@ const copyPreKey = (record: PreKeyRecord): PreKeyRecord => {
 	// local. Re-reading `record.keyPair` for the guard, the public
 	// key and the private key let a changing getter store a
 	// mismatched pair (public from one pair, private from another).
-	const keyId: unknown = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.keyId : undefined))
-	const keyPair: unknown = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.keyPair : undefined))
-	if (!keyPair || typeof keyPair !== 'object' || Array.isArray(keyPair)) {
+	const keyId: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.keyId : undefined))
+	const keyPair: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.keyPair : undefined))
+	if (!keyPair || typeof keyPair !== 'object' || isArrayValue(keyPair)) {
 		throw new SignalError('invalid-record', 'a pre-key record needs a keyPair object')
 	}
 	const publicKey: unknown = hostRead(() => (keyPair as { publicKey?: unknown }).publicKey)
@@ -266,7 +311,7 @@ const copyPreKey = (record: PreKeyRecord): PreKeyRecord => {
 }
 
 const copySignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecord => {
-	const signature: unknown = hostRead(() => (record && typeof record === 'object' && !Array.isArray(record) ? record.signature : undefined))
+	const signature: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.signature : undefined))
 	return {
 		...copyPreKey(record),
 		signature: copy(reqBytes(signature, 'signed pre-key signature', 64))
@@ -274,7 +319,7 @@ const copySignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecord => {
 }
 
 const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
-	if (!state || typeof state !== 'object' || Array.isArray(state)) {
+	if (!state || typeof state !== 'object' || isArrayValue(state)) {
 		throw new SignalError('invalid-record', 'a sender-key state must be an object')
 	}
 
@@ -293,7 +338,7 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	const distributionMessage: unknown = hostRead(() => state.distributionMessage)
 	const skippedEvictedThrough: unknown = hostRead(() => state.skippedEvictedThrough)
 	const skippedRaw: unknown = hostRead(() => state.skippedMessageKeys)
-	if (!Array.isArray(skippedRaw)) {
+	if (!isArrayValue(skippedRaw)) {
 		throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
 	}
 	// HB-982 addendum 12: the cap binds BEFORE the snapshot spread
@@ -323,7 +368,7 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 			}
 		}
 	} catch (error) {
-		if (error instanceof SignalError) {
+		if (isSignalError(error)) {
 			throw error
 		}
 
@@ -341,7 +386,7 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 			// persisting a state no load will accept.
 			const seen = new Set<number>()
 			return skippedEntries.map((entry) => {
-				if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+				if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
 					throw new SignalError('invalid-record', 'a skipped message key entry must be an object')
 				}
 				const entryIteration: unknown = hostRead(() => (entry as { iteration?: unknown }).iteration)
@@ -401,6 +446,40 @@ const setBounded = <K, V>(map: Map<K, V>, cap: number, key: K, value: V): Array<
 		const evictedValue = map.get(evictedKey) as V
 		map.delete(evictedKey)
 		evicted.push({ key: evictedKey, value: evictedValue })
+	}
+	return evicted
+}
+
+/**
+ * HB-1046 addendum 5: the numeric collections (pre-keys,
+ * signed pre-keys) evict by ascending id, not insertion
+ * order. Ids are minted monotonically, so the smallest id is
+ * the oldest generation — and the highest id is the current
+ * signed pre-key loadSignedPreKey answers. Insertion-order
+ * eviction let a bulk save that wrote the current key before
+ * lower ids (a restore/import) evict that current key first
+ * while the auth-state adapter's post-restart trim kept it:
+ * one contract, two policies. The just-inserted entry is
+ * never its own save's victim (the adapter's protected-key
+ * rule), so re-saving the smallest id at the cap evicts the
+ * next-smallest instead of the record just written.
+ */
+const setBoundedById = <V>(map: Map<number, V>, cap: number, key: number, value: V): Array<{ key: number; value: V }> => {
+	map.delete(key)
+	map.set(key, value)
+	const evicted: Array<{ key: number; value: V }> = []
+	while (map.size > cap) {
+		let smallest: number | undefined
+		for (const candidate of map.keys()) {
+			if (candidate !== key && (smallest === undefined || candidate < smallest)) {
+				smallest = candidate
+			}
+		}
+
+		if (smallest === undefined) break
+		const evictedValue = map.get(smallest) as V
+		map.delete(smallest)
+		evicted.push({ key: smallest, value: evictedValue })
 	}
 	return evicted
 }
@@ -495,7 +574,18 @@ export class InMemorySignalStore implements SignalStore {
 		// HB-774: the default parameter only covers `undefined`; a
 		// null (or otherwise non-object) options value would deref
 		// into a raw TypeError below, before the onEvict guard runs.
-		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+		// HB-1004 addendum 214: an options value that cannot
+		// answer its own shape (a revoked Proxy) is an
+		// invalid-options verdict here, not a hook verdict from
+		// the read below.
+		let optionsIsArray: boolean | undefined
+		try {
+			optionsIsArray = Array.isArray(options)
+		} catch {
+			optionsIsArray = undefined
+		}
+
+		if (options === null || typeof options !== 'object' || optionsIsArray !== false) {
 			throw new ConfigError('invalid-options', 'InMemorySignalStore options must be an object', {
 				received: options === null ? 'null' : typeof options
 			})
@@ -512,7 +602,7 @@ export class InMemorySignalStore implements SignalStore {
 		} catch {
 			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict could not be read')
 		}
-		if (onEvict !== undefined && typeof onEvict !== 'function') {
+		if (onEvict !== undefined && (typeof onEvict !== 'function' || !isLiveCallable(onEvict))) {
 			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict must be a function', {
 				received: typeof onEvict
 			})
@@ -633,7 +723,7 @@ export class InMemorySignalStore implements SignalStore {
 		// on a string silently yields a zero-length array, so an
 		// unguarded copy would overwrite a valid stored identity with
 		// empty bytes instead of failing.
-		if (!identity || typeof identity !== 'object' || Array.isArray(identity)) {
+		if (!identity || typeof identity !== 'object' || isArrayValue(identity)) {
 			throw new SignalError('invalid-record', 'an identity key pair must be an object')
 		}
 
@@ -683,7 +773,7 @@ export class InMemorySignalStore implements SignalStore {
 		// Validate/copy first: a malformed record must fail with the
 		// structured error before anything dereferences its fields.
 		const copied = copyPreKey(record)
-		this.noteEvictions('preKey', copied.keyId, copied, setBounded(this.preKeys, MAX_PRE_KEYS, copied.keyId, copied))
+		this.noteEvictions('preKey', copied.keyId, copied, setBoundedById(this.preKeys, MAX_PRE_KEYS, copied.keyId, copied))
 	}
 
 	async removePreKey(keyId: number): Promise<void> {
@@ -759,7 +849,7 @@ export class InMemorySignalStore implements SignalStore {
 			this.signedPreKeyIdentityStamps.set(copied.keyId, valueFingerprint(this.identity.publicKey))
 		}
 
-		const evicted = setBounded(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied)
+		const evicted = setBoundedById(this.signedPreKeys, MAX_SIGNED_PRE_KEYS, copied.keyId, copied)
 		for (const { key } of evicted) {
 			this.signedPreKeyIdentityStamps.delete(key)
 		}
@@ -857,6 +947,14 @@ export class InMemorySignalStore implements SignalStore {
 			parsedSession = JSON.parse(serialized)
 		} catch {
 			throw new SignalError('invalid-record', 'a session record must be a serialized session object')
+		}
+
+		// HB-1015 addendum 25 (batch 3.0.23 adjudication): the
+		// auth-state store refuses duplicate-key record text;
+		// this store mirrors it so a duplicate-key session text
+		// cannot enter through the signal save boundary either.
+		if (storedJsonHasDuplicateKeys(serialized)) {
+			throw new SignalError('invalid-record', 'a session record must not carry a duplicate JSON key')
 		}
 
 		const sessions =
@@ -976,7 +1074,7 @@ export class InMemorySignalStore implements SignalStore {
 		// Addendum 11: over-cap state keys too (reqEntryKey).
 		const validStateKey = reqEntryKey(stateKey, 'a retired sender-key state key')
 
-		if (!Array.isArray(keyIds)) {
+		if (!isArrayValue(keyIds)) {
 			throw new SignalError('invalid-record', 'retired sender-key ids must be an array')
 		}
 
@@ -1018,7 +1116,7 @@ export class InMemorySignalStore implements SignalStore {
 				copied.push(id)
 			}
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('invalid-record', 'retired sender-key ids could not be read')
 		}
 		// HB-788 add. 1: the eviction hook rides along, exactly as
@@ -1055,7 +1153,7 @@ export class InMemorySignalStore implements SignalStore {
 
 	async saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void> {
 		const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key')
-		if (holders === null || typeof holders !== 'object' || Array.isArray(holders)) {
+		if (holders === null || typeof holders !== 'object' || isArrayValue(holders)) {
 			throw new SignalError('invalid-record', 'group sender-key holders must be an object')
 		}
 		// One-read snapshot (HB-1004 addendum 43): the validated
@@ -1068,7 +1166,7 @@ export class InMemorySignalStore implements SignalStore {
 		// HB-982 addendum 38 discipline), with a separate examined
 		// budget for a lying iterator.
 		const validateList = (raw: unknown, what: string): string[] => {
-			if (!Array.isArray(raw)) {
+			if (!isArrayValue(raw)) {
 				throw new SignalError('invalid-record', `${what} must be an array`)
 			}
 			const copied: string[] = []
@@ -1107,7 +1205,7 @@ export class InMemorySignalStore implements SignalStore {
 					copied.push(holder)
 				}
 			} catch (err) {
-				if (err instanceof SignalError) throw err
+				if (isSignalError(err)) throw err
 				throw new SignalError('invalid-record', `${what} could not be read`)
 			}
 			return copied
@@ -1141,7 +1239,7 @@ export class InMemorySignalStore implements SignalStore {
 
 	async saveSessionPruneTombstones(address: string, tombstones: SessionPruneTombstone[]): Promise<void> {
 		const validAddress = reqEntryKey(address, 'a session prune tombstone address')
-		if (!Array.isArray(tombstones)) {
+		if (!isArrayValue(tombstones)) {
 			throw new SignalError('invalid-record', 'session prune tombstones must be an array')
 		}
 
@@ -1158,7 +1256,7 @@ export class InMemorySignalStore implements SignalStore {
 					)
 				}
 
-				if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+				if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
 					throw new SignalError('invalid-record', 'a session prune tombstone must be an object')
 				}
 
@@ -1191,7 +1289,7 @@ export class InMemorySignalStore implements SignalStore {
 				copied.push({ chainId, evictedThrough: validCounter, wholeChain })
 			}
 		} catch (err) {
-			if (err instanceof SignalError) throw err
+			if (isSignalError(err)) throw err
 			throw new SignalError('invalid-record', 'session prune tombstones could not be read')
 		}
 		this.noteEvictions(

@@ -47,6 +47,64 @@ import {
 
 const FAR_FUTURE = 4_102_444_800 // 2100-01-01, test certificates do not expire mid-test
 
+// HB-1035 add. 22: a login ClientPayload carries the username
+// varint (field 1); a registration payload does not. Walk the
+// top-level fields minimally (varint + length-delimited only,
+// the shapes this payload uses) and report field 1.
+const payloadIsLogin = (bytes) => {
+	if (!(bytes instanceof Uint8Array)) {
+		return false
+	}
+
+	let offset = 0
+	const readVarint = () => {
+		let value = 0
+		let shift = 0
+		while (offset < bytes.length && shift < 35) {
+			const byte = bytes[offset]
+			offset += 1
+			value += (byte & 0x7f) * 2 ** shift
+			if ((byte & 0x80) === 0) {
+				return value
+			}
+
+			shift += 7
+		}
+
+		return undefined
+	}
+
+	while (offset < bytes.length) {
+		const tag = readVarint()
+		if (tag === undefined) {
+			return false
+		}
+
+		const field = Math.floor(tag / 8)
+		const wire = tag % 8
+		if (field === 1 && wire === 0) {
+			return true
+		}
+
+		if (wire === 0) {
+			if (readVarint() === undefined) {
+				return false
+			}
+		} else if (wire === 2) {
+			const length = readVarint()
+			if (length === undefined) {
+				return false
+			}
+
+			offset += length
+		} else {
+			return false
+		}
+	}
+
+	return false
+}
+
 const buildChain = (rootPair, serverIdentity) => {
 	const intermediatePair = generateX25519KeyPair()
 	const intermediateDetails = encodeCertificateDetails({
@@ -162,6 +220,23 @@ export const startFakeServer = async (options = {}) => {
 						connection.clientPayload = finish.clientPayload
 						clientPayloads.push(finish.clientPayload)
 						cipher = responder.transport()
+						// HB-1035 add. 22: the recorded wire flow
+						// answers a login payload with the success
+						// stanza, and post-login housekeeping
+						// launches behind it. A registration
+						// payload (no username field 1) gets no
+						// success here — pair-success drives that
+						// flow. Minimal top-level field walk: a
+						// varint field 1 marks the login payload.
+						// Scripted rigs drive the client facade,
+						// which gates housekeeping on success;
+						// raw echo rigs (no script) keep the
+						// bare protocol surface.
+						if ((script !== undefined || onStanza !== undefined) && payloadIsLogin(finish.clientPayload)) {
+							socket.send(
+								frameMessage(cipher.encrypt(encodeNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })))
+							)
+						}
 						if (onHandshake !== undefined) {
 							try {
 								onHandshake(connection)

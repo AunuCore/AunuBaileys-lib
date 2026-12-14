@@ -58,8 +58,19 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`scheduled/${code}`, message, context)
 }
 
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+	typeof value === 'object' && value !== null && !isArrayValue(value)
 
 const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 	if (!isRecord(value)) {
@@ -233,7 +244,7 @@ const countScheduledMediaAtDepth = (content: ContentInput, depth: number): numbe
 			throw new KernelError('content/invalid-shape', 'album content must be an object', { what: 'album' })
 		}
 
-		if (Array.isArray(album['items'])) {
+		if (isArrayValue(album['items'])) {
 			return (album['items'] as unknown[]).length
 		}
 

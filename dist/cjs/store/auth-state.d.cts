@@ -286,12 +286,26 @@ export declare class MongoKeyValueStore implements AuthKeyValueStore {
     list(prefix: string): Promise<string[]>;
 }
 export declare const useMongoAuthState: (collection: MongoAuthCollection, options?: AuthStateOptions) => AuthState;
-/** Minimal redis client the host injects: the four commands the backend performs. */
+/** Minimal redis client the host injects: the commands the backend performs. */
 export interface RedisAuthClient {
     get(key: string): Promise<string | null>;
     set(key: string, value: string): Promise<unknown>;
     del(key: string): Promise<unknown>;
     keys(pattern: string): Promise<string[]>;
+    /**
+     * HB-982 addendum 110: optional cursor walk for list().
+     * KEYS scans the server's whole keyspace synchronously and
+     * blocks its single thread for the duration — and list()
+     * runs after every collection save (enforceCap), so the
+     * blocking scan rode the hottest path. When the host
+     * supplies scan, list() walks it instead: call with the
+     * cursor from the previous answer ('0' starts and ends
+     * the walk), the same MATCH pattern keys() would take,
+     * and a COUNT hint; answer [nextCursor, keys]. The
+     * { cursor, keys } object form is accepted too. Clients
+     * without scan keep the keys() path unchanged.
+     */
+    scan?(cursor: string, pattern: string, count: number): Promise<readonly [string, readonly string[]]>;
 }
 export interface RedisAuthStateOptions extends AuthStateOptions {
     /** Prefix prepended to every redis key, before the namespace. Default `auth:`. No glob characters. */
@@ -302,12 +316,15 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     private readonly setCommand;
     private readonly delCommand;
     private readonly keysCommand;
+    private readonly scanCommand;
     private readonly keyPrefix;
     constructor(client: RedisAuthClient, keyPrefix?: string);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
+    /** HB-982 addendum 110: the SCAN cursor walk behind list() — see there. */
+    private scanKeys;
 }
 export declare const useRedisAuthState: (client: RedisAuthClient, options?: RedisAuthStateOptions) => AuthState;
 export {};

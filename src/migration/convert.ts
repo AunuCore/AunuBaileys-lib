@@ -1797,6 +1797,13 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	const loadPairingWindow = readTarget(() => (credsStore as CredsStore & Partial<PairingWindowStore>).loadPairingWindow)
 	const loadRetiredSenderKeyIds = readTarget(() => signalStore.loadRetiredSenderKeyIds)
 	const loadGroupSenderKeyHolders = readTarget(() => signalStore.loadGroupSenderKeyHolders)
+	// HB-975 addendum 65: the session prune tombstone slot
+	// joins the derived slots above — both bundled stores
+	// persist it per session address (HB-627 addendum 9), and
+	// a leftover tombstone classifies the migrated identity's
+	// messages against the previous account's eviction
+	// watermark.
+	const loadSessionPruneTombstones = readTarget(() => signalStore.loadSessionPruneTombstones)
 	const linkIdentity = readTarget(() =>
 		identityMapRaw && typeof identityMapRaw === 'object' && !Array.isArray(identityMapRaw) ? identityMapRaw.link : undefined
 	)
@@ -1823,6 +1830,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		(loadPairingWindow !== undefined && typeof loadPairingWindow !== 'function') ||
 		(loadRetiredSenderKeyIds !== undefined && typeof loadRetiredSenderKeyIds !== 'function') ||
 		(loadGroupSenderKeyHolders !== undefined && typeof loadGroupSenderKeyHolders !== 'function') ||
+		(loadSessionPruneTombstones !== undefined && typeof loadSessionPruneTombstones !== 'function') ||
 		(identityMapRaw !== undefined && typeof linkIdentity !== 'function')
 	) {
 		badTargets()
@@ -2343,9 +2351,36 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	}
 	const probeTarget = async <T>(slot: string, read: () => Promise<T>): Promise<T> => {
 		try {
-			return await read()
+			const result = await read()
+			// Returning the raw answer from this async
+			// function re-assimilates it outside the try: a
+			// target answer revoked after its read crossed
+			// the promise boundary threw a raw TypeError out
+			// of that second `then` read instead of the
+			// could-not-be-read refusal. Probe readability
+			// inside the wrap (the callBackend discipline).
+			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+				try {
+					void (result as { then?: unknown }).then
+					Object.getPrototypeOf(result)
+				} catch {
+					return nonEmptyTarget(`${slot} could not be read to prove it empty`)
+				}
+			}
+
+			return result
 		} catch (error) {
-			if (error instanceof KernelError && error.code === 'migration/bad-targets') {
+			// The classification itself must survive a revoked
+			// throw: instanceof runs the proxy's getPrototypeOf
+			// trap, which throws raw once revoked.
+			let isBadTargets = false
+			try {
+				isBadTargets = error instanceof KernelError && error.code === 'migration/bad-targets'
+			} catch {
+				isBadTargets = false
+			}
+
+			if (isBadTargets) {
 				throw error
 			}
 
@@ -2498,6 +2533,34 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		for (const groupId of migratedGroups) {
 			if ((await probeTarget('group sender-key holders', () => loadGroupSenderKeyHolders.call(signalStore, groupId))) !== undefined) {
 				nonEmptyTarget('group sender-key holders')
+			}
+		}
+	}
+
+	// HB-975 addendum 65: the tombstone slot is keyed by
+	// session address, and the migrated addresses are known
+	// exactly — probe each one, mirroring the retired-ids
+	// probe above. A non-empty leftover refuses before the
+	// first write; an absent slot (or an empty list, which
+	// classifies nothing) is no residue.
+	if (loadSessionPruneTombstones !== undefined) {
+		const migratedAddresses = [...new Set(sessions.map((session) => session.address))]
+		for (const address of migratedAddresses) {
+			const tombstoneResidue = await probeTarget('session prune tombstones', async (): Promise<boolean> => {
+				const tombstones: unknown = await loadSessionPruneTombstones.call(signalStore, address)
+				if (tombstones === undefined) {
+					return false
+				}
+
+				if (!Array.isArray(tombstones)) {
+					return true
+				}
+
+				const count: unknown = (tombstones as unknown[]).length
+				return typeof count !== 'number' || count > 0
+			})
+			if (tombstoneResidue) {
+				nonEmptyTarget('session prune tombstones')
 			}
 		}
 	}

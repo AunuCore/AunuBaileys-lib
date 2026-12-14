@@ -116,12 +116,31 @@ test('HB-1044 (c): a holder of the pre-rotation chain cannot decrypt post-rotati
 		'the departed member must not decrypt post-rotation ciphertext'
 	)
 
-	// A delayed copy of the retired distribution cannot resurrect
-	// the old chain on a receiver that already rotated.
+	// A delayed copy of the replaced distribution cannot
+	// resurrect the old chain as the live one on a receiver
+	// that already rotated. HB-695 addendum 8: the first
+	// replacement retains the old chain as a decryptable
+	// fallback (its delayed copy promotes it back, and the
+	// live chain keeps decrypting from the fallback slot);
+	// the second replacement retires it for good.
 	const rotated = await sender.createGroupSession(GROUP)
 	const remaining = mkProvider()
 	await remaining.processGroupDistribution(GROUP, SENDER_ID, first.distributionMessage)
 	await remaining.processGroupDistribution(GROUP, SENDER_ID, rotated.distributionMessage)
+	await remaining.processGroupDistribution(GROUP, SENDER_ID, first.distributionMessage)
+	const stillLive = await sender.encryptForGroup(GROUP, enc('still-live'))
+	assert.equal(
+		dec(await remaining.decryptFromGroup(GROUP, SENDER_ID, stillLive)),
+		'still-live',
+		'the live chain keeps decrypting after the delayed copy promotes the fallback'
+	)
+	// The live chain's redistribution promotes it back to
+	// current, and the next rotation pushes the old chain
+	// out of the fallback slot into retirement.
+	const redistributed = await sender.createGroupSession(GROUP)
+	await remaining.processGroupDistribution(GROUP, SENDER_ID, redistributed.distributionMessage)
+	const rotatedAgain = await sender.rotateGroupSession(GROUP)
+	await remaining.processGroupDistribution(GROUP, SENDER_ID, rotatedAgain.distributionMessage)
 	await assert.rejects(
 		remaining.processGroupDistribution(GROUP, SENDER_ID, first.distributionMessage),
 		(err) => err instanceof SignalError && err.code === 'signal/distribution-stale',

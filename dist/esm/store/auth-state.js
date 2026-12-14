@@ -18,12 +18,71 @@ import { chmod, link, mkdir, open, readdir, readFile, rename, stat, unlink } fro
 import { basename, dirname, join } from 'node:path';
 import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { isFarFuturePairingWindowStart, MAX_PAIRING_ATTEMPTS, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
 import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength, isLowOrderCurvePoint } from '../signal/signal-store.js';
 // ---- errors, guards ---------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`auth-state/${code}`, message, context);
+};
+/**
+ * HB-1004 addendum 214: shape probes must survive a revoked
+ * Proxy — `Array.isArray`, `instanceof` and `typeof`-only
+ * function verdicts run the proxy's traps, which throw a raw
+ * TypeError once the proxy is revoked (or, for typeof, answer
+ * 'function' for a callable that can never run again). A
+ * value that cannot answer its own shape is refused with the
+ * site's structured verdict instead of leaking the raw throw:
+ * probeIsArray answers undefined for an unprobeable value so
+ * each site refuses in its own vocabulary (a must-be-array
+ * site and a must-not-be-array site both refuse it), and the
+ * boolean helpers answer false so downstream structured
+ * refusals speak.
+ */
+const probeIsArray = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return undefined;
+    }
+};
+const isKernelError = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isByteArrayValue = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * HB-1004 addendum 215: a revoked callable Proxy keeps a
+ * function's typeof while every call on it throws — a hook
+ * accepted on typeof alone is dead on arrival and its
+ * notifications vanish silently. The liveness probe beside
+ * the typeof verdict refuses it like a non-function; a live
+ * Proxy wrapping a function passes.
+ */
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
 };
 /**
  * HB-676 addendum 91: one wrap for every host-backend call. A
@@ -41,16 +100,37 @@ const fail = (code, message, context) => {
  */
 const callBackend = async (operation, invoke) => {
     try {
-        return (await adoptThenable(invoke()));
+        const result = (await adoptThenable(invoke()));
+        // HB-1004 addendum 214: returning the raw result from
+        // this async function re-assimilates it — the return
+        // resolution reads the value's `then` again, outside
+        // this try. A backend answer revoked after adoption
+        // (its `then` read cleanly while live) threw a raw
+        // TypeError out of that second read, past the
+        // backend-failed verdict below. Probe the answer's
+        // readability here, inside the wrap: an answer that
+        // cannot answer its own `then`/prototype is a failed
+        // backend answer, and one revoked only after this
+        // probe still meets the callers' shape probes.
+        if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+            try {
+                void result.then;
+                Object.getPrototypeOf(result);
+            }
+            catch {
+                return fail('backend-failed', `the auth-state backend ${operation} answered an unreadable value`, { operation });
+            }
+        }
+        return result;
     }
     catch (err) {
-        if (err instanceof KernelError) {
+        if (isKernelError(err)) {
             throw err;
         }
         return fail('backend-failed', `the auth-state backend ${operation} failed: ${safeErrorMessage(err)}`, { operation });
     }
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isRecord = (value) => typeof value === 'object' && value !== null && probeIsArray(value) === false;
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
 /** HB-974 addenda 7 + 19: epoch-millisecond ceiling (year 2100), mirroring the creds boundary. */
 const MAX_EPOCH_MS = 4_102_444_800_000;
@@ -141,6 +221,9 @@ const parseJsonRecord = (text, what) => {
     }
     catch {
         fail('corrupt-record', `${what} is not valid JSON in the store`, { what });
+    }
+    if (storedJsonHasDuplicateKeys(text)) {
+        fail('corrupt-record', `${what} carries a duplicate JSON key in the store`, { what });
     }
     if (!isRecord(parsed)) {
         fail('corrupt-record', `${what} must be a JSON object in the store`, { what });
@@ -265,7 +348,10 @@ const checkBackendValue = (value, what) => {
  * undeletable key instead of wedging on it.
  */
 const snapshotBackendKeys = (value, what) => {
-    if (!Array.isArray(value)) {
+    // HB-1004 addendum 214: the shape probe is guarded — a
+    // revoked Proxy answer threw a raw TypeError here instead
+    // of the corrupt-record verdict.
+    if (probeIsArray(value) !== true) {
         fail('corrupt-record', `${what} must be an array of key strings`, { what });
     }
     const keys = [];
@@ -298,7 +384,7 @@ const snapshotBackendKeys = (value, what) => {
             entry = step.value;
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
@@ -372,7 +458,7 @@ const credHostRead = (read) => {
         return read();
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return fail('invalid-credentials', 'credentials could not be read (an accessor threw)');
@@ -388,12 +474,15 @@ const credentialsToRawView = (creds) => {
     // a throwing identityKey/ephemeral getter escaped raw.
     const identityKey = credHostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.identityKey : undefined));
     const noiseKey = credHostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.noiseKey : undefined));
+    // HB-1004 addendum 214: the pair shape probes are guarded
+    // — a revoked Proxy pair threw a raw TypeError here
+    // instead of the invalid-credentials verdict.
     if (!identityKey ||
         typeof identityKey !== 'object' ||
-        Array.isArray(identityKey) ||
+        probeIsArray(identityKey) !== false ||
         !noiseKey ||
         typeof noiseKey !== 'object' ||
-        Array.isArray(noiseKey)) {
+        probeIsArray(noiseKey) !== false) {
         fail('invalid-credentials', 'cannot save credentials without identityKey and noiseKey pairs');
     }
     const identity = identityKey;
@@ -579,7 +668,8 @@ const decodeCredentials = (text) => {
     return normalizeCredentials(raw);
 };
 const encodePair = (pair) => {
-    if (!pair || typeof pair !== 'object' || Array.isArray(pair)) {
+    // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+    if (!pair || typeof pair !== 'object' || probeIsArray(pair) !== false) {
         fail('invalid-record', 'an identity key pair needs byte-array public and private keys');
     }
     // HB-1004 add. 39: read each key once, so the stored pair is
@@ -629,7 +719,10 @@ const decodePair = (text, what) => {
  * meant, and the identity boundary in this same file rejects them.
  */
 const reqKeyBytes = (value, what, exactLength, publicKey = false, maxLength) => {
-    if (!(value instanceof Uint8Array)) {
+    // HB-1004 addendum 214: the instanceof probe is guarded —
+    // a revoked Proxy threw a raw TypeError here instead of
+    // the invalid-record verdict.
+    if (!isByteArrayValue(value)) {
         fail('invalid-record', `${what} must be a byte array`, { what });
     }
     // Zero-length key material is rejected at the same boundary
@@ -755,7 +848,9 @@ const decodePreKey = (text, expectedId, signed) => {
 };
 const encodeSenderKeyState = (state) => {
     // HB-975 addendum 32: an array is not a sender-key state record.
-    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    // HB-1004 addendum 214: the probe is guarded — a revoked
+    // Proxy state threw a raw TypeError here.
+    if (!state || typeof state !== 'object' || probeIsArray(state) !== false) {
         fail('invalid-record', 'a sender-key state must be an object');
     }
     // HB-1004 add. 27/39: snapshot every field exactly once, then
@@ -787,7 +882,7 @@ const encodeSenderKeyState = (state) => {
     catch {
         fail('invalid-record', 'a sender-key state could not be read');
     }
-    if (!Array.isArray(skippedMessageKeys)) {
+    if (probeIsArray(skippedMessageKeys) !== true) {
         fail('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
     }
     // HB-625 addendum 8: the skipped-key cap the in-memory store
@@ -817,7 +912,7 @@ const encodeSenderKeyState = (state) => {
         }
     }
     catch (err) {
-        if (err instanceof KernelError)
+        if (isKernelError(err))
             throw err;
         fail('invalid-record', 'a sender-key state skippedMessageKeys could not be read');
     }
@@ -1027,7 +1122,7 @@ const checkStoreShape = (store) => {
                     settleThenable(dispose.call(store));
                 }
                 catch (err) {
-                    if (err instanceof KernelError) {
+                    if (isKernelError(err)) {
                         throw err;
                     }
                     fail('backend-failed', `the auth-state backend dispose failed: ${safeErrorMessage(err)}`, { operation: 'dispose' });
@@ -1051,7 +1146,10 @@ const checkStoreShape = (store) => {
  */
 const checkOptionsShape = (options) => {
     // HB-975 addendum 21: an array is not an options record.
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    // HB-1004 addendum 214: the probe is guarded — a revoked
+    // Proxy options value threw a raw TypeError here instead
+    // of the invalid-options verdict.
+    if (!options || typeof options !== 'object' || probeIsArray(options) !== false) {
         throw new ConfigError('invalid-options', 'auth-state options must be an object when supplied', {
             received: options === null ? 'null' : typeof options
         });
@@ -1087,7 +1185,11 @@ const buildAuthState = (store, options, ownsStore) => {
     catch {
         throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read');
     }
-    if (onEvict !== undefined && typeof onEvict !== 'function') {
+    // HB-1004 addendum 215: the verdict probes liveness — a
+    // revoked callable Proxy hook was accepted here and every
+    // eviction notice then vanished into its throw at notify
+    // time, counted but never delivered.
+    if (onEvict !== undefined && !isLiveFunction(onEvict)) {
         throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
     }
     const evictionCountsByKind = new Map();
@@ -1294,22 +1396,25 @@ const buildAuthState = (store, options, ownsStore) => {
     // implementations must not diverge in how much state they retain.
     // Eviction policy: after each save, while a collection exceeds
     // its cap the excess keys are deleted through the KV contract's
-    // own list + delete. Victims are chosen oldest-written first,
-    // mirroring the in-memory store's oldest-inserted eviction: keys
-    // already present at this instance's FIRST trim of the collection
-    // (pre-existing backend state — the KV contract carries no
-    // insertion order to consult for them) go first, then keys in
-    // the order this instance wrote them. A key that only APPEARS
-    // after that first trim was written by a sibling instance
-    // sharing the backend while this instance lives (HB-725
-    // addendum 2): it is treated as freshly written, never as a
-    // pre-existing leftover, so a live sibling's just-saved record
-    // is not the first victim of this instance's trim.
-    // Among keys of equal write age the order is deterministic —
-    // numeric-aware ascending for the id-keyed collections (pre-keys,
-    // signed pre-keys), so the SMALLEST ids are evicted first, and
-    // plain lexicographic order for the address/key-string
-    // collections (sessions, sender-key states, peer identities).
+    // own list + delete. The address/key-string collections choose
+    // victims oldest-written first, mirroring the in-memory store's
+    // oldest-inserted eviction: keys already present at this
+    // instance's FIRST trim of the collection (pre-existing backend
+    // state — the KV contract carries no insertion order to consult
+    // for them) go first, then keys in the order this instance
+    // wrote them. A key that only APPEARS after that first trim was
+    // written by a sibling instance sharing the backend while this
+    // instance lives (HB-725 addendum 2): it is treated as freshly
+    // written, never as a pre-existing leftover, so a live
+    // sibling's just-saved record is not the first victim of this
+    // instance's trim. Among keys of equal write age the order is
+    // plain lexicographic.
+    // The id-keyed collections (pre-keys, signed pre-keys) evict
+    // by ascending id instead (HB-1046 addendum 5): ids are minted
+    // monotonically, so the smallest id is the oldest generation
+    // and the highest id — the current signed pre-key — is evicted
+    // last, in this instance and after a restart alike. Write age
+    // breaks only (impossible) id ties there.
     const MAX_ADAPTER_PRE_KEYS = 10_000;
     const MAX_ADAPTER_SIGNED_PRE_KEYS = 1_000;
     const MAX_ADAPTER_SESSIONS = 2_000;
@@ -1475,31 +1580,40 @@ const buildAuthState = (store, options, ownsStore) => {
                 evictionNoticeSuppressed = false;
             }
             const prefixLength = fullPrefix.length;
+            const writeAge = (candidate) => writeOrder.get(candidate) ?? (baseline.has(candidate) ? 0 : writeSequence);
+            // HB-1046 addendum 5: for the numeric collections
+            // (pre-keys, signed pre-keys) ascending id order IS
+            // the victim order — write age only breaks ties.
+            // The stable write-age sort below used to override
+            // the numeric order, so a bulk save that wrote the
+            // current signed pre-key (the highest id, the one
+            // loadSignedPreKey answers) before lower ids
+            // evicted that current key first, while the same
+            // collection after a restart trimmed by id — one
+            // store, two policies. Ids are minted
+            // monotonically, so the smallest id is the oldest
+            // generation and the highest id (the current key)
+            // is evicted last; the just-saved key stays
+            // protected by the victim filter below either way.
             const sorted = [...validKeys].sort((a, b) => {
                 if (numericIds) {
-                    const aNum = Number(a.slice(prefixLength));
-                    const bNum = Number(b.slice(prefixLength));
-                    const aNumeric = Number.isSafeInteger(aNum) && /^\d+$/.test(a.slice(prefixLength));
-                    const bNumeric = Number.isSafeInteger(bNum) && /^\d+$/.test(b.slice(prefixLength));
-                    if (aNumeric && bNumeric) {
-                        return aNum - bNum;
-                    }
-                    if (aNumeric !== bNumeric) {
-                        return aNumeric ? -1 : 1;
-                    }
+                    const byId = Number(a.slice(prefixLength)) - Number(b.slice(prefixLength));
+                    return byId !== 0 ? byId : writeAge(a) - writeAge(b);
                 }
                 return a < b ? -1 : a > b ? 1 : 0;
             });
-            // Oldest-written first: Array.prototype.sort is stable,
-            // so this reorders the deterministic key order above by
-            // write age while keeping key order among keys of equal
-            // age (in particular among baseline keys, age 0). A key
-            // in neither map appeared after this instance's baseline
-            // — a sibling instance's fresh write (HB-725 addendum
-            // 2) — so it ages as the newest, behind every key this
-            // instance wrote itself.
-            const writeAge = (candidate) => writeOrder.get(candidate) ?? (baseline.has(candidate) ? 0 : writeSequence);
-            sorted.sort((a, b) => writeAge(a) - writeAge(b));
+            if (!numericIds) {
+                // Oldest-written first: Array.prototype.sort is
+                // stable, so this reorders the deterministic key
+                // order above by write age while keeping key
+                // order among keys of equal age (in particular
+                // among baseline keys, age 0). A key in neither
+                // map appeared after this instance's baseline —
+                // a sibling instance's fresh write (HB-725
+                // addendum 2) — so it ages as the newest, behind
+                // every key this instance wrote itself.
+                sorted.sort((a, b) => writeAge(a) - writeAge(b));
+            }
             const excess = validKeys.length - cap;
             const victims = sorted.filter((candidate) => candidate !== protectedFullKey).slice(0, excess);
             // HB-759 addendum 4: read each victim's stored bytes
@@ -1814,7 +1928,9 @@ const buildAuthState = (store, options, ownsStore) => {
             catch {
                 fail('invalid-record', 'an identity key pair could not be read (an accessor threw)');
             }
-            if (!(publicKey instanceof Uint8Array) || !(privateKey instanceof Uint8Array)) {
+            // HB-1004 addendum 214: guarded instanceof probes
+            // (see isByteArrayValue).
+            if (!isByteArrayValue(publicKey) || !isByteArrayValue(privateKey)) {
                 fail('invalid-record', 'an identity key pair needs byte-array public and private keys');
             }
             const encoded = encodePair({ publicKey: publicKey, privateKey: privateKey });
@@ -1875,7 +1991,9 @@ const buildAuthState = (store, options, ownsStore) => {
             // wait, so a mutation (or changing getter) stored a body
             // whose keyId did not match its store key.
             // HB-975 addendum 32: an array is not a pre-key record.
-            if (!record || typeof record !== 'object' || Array.isArray(record)) {
+            // HB-1004 addendum 214: the probe is guarded — a
+            // revoked Proxy record threw a raw TypeError here.
+            if (!record || typeof record !== 'object' || probeIsArray(record) !== false) {
                 fail('invalid-record', 'a pre-key record must be an object');
             }
             // HB-1004 addendum 153: the record reads are
@@ -1958,8 +2076,9 @@ const buildAuthState = (store, options, ownsStore) => {
         },
         async saveSignedPreKey(record) {
             // HB-1004 add. 2/22: snapshot + encode at the head, like
-            // savePreKey above.
-            if (!record || typeof record !== 'object' || Array.isArray(record)) {
+            // savePreKey above. HB-1004 addendum 214: guarded
+            // shape probe (see probeIsArray).
+            if (!record || typeof record !== 'object' || probeIsArray(record) !== false) {
                 fail('invalid-record', 'a signed pre-key record must be an object');
             }
             // HB-1004 addendum 153: the record reads are
@@ -2046,6 +2165,13 @@ const buildAuthState = (store, options, ownsStore) => {
                 catch {
                     fail('corrupt-record', 'a stored session record is not a serialized session object');
                 }
+                // HB-1015 addendum 25: a duplicate JSON key in
+                // the stored session text is corruption (see
+                // storedJsonHasDuplicateKeys) — the serialized
+                // form the engine writes never carries one.
+                if (storedJsonHasDuplicateKeys(text)) {
+                    fail('corrupt-record', 'a stored session record carries a duplicate JSON key');
+                }
                 const sessions = parsedSession !== null && typeof parsedSession === 'object' && !Array.isArray(parsedSession)
                     ? parsedSession['_sessions']
                     : undefined;
@@ -2097,6 +2223,14 @@ const buildAuthState = (store, options, ownsStore) => {
             }
             catch {
                 fail('invalid-record', 'a session record must be a serialized session object');
+            }
+            // HB-1015 addendum 25: the save boundary refuses a
+            // duplicate JSON key the load side would refuse as
+            // corruption — accepting it here would store a
+            // record this same store then reports corrupt on
+            // every load.
+            if (storedJsonHasDuplicateKeys(serialized)) {
+                fail('invalid-record', 'a session record carries a duplicate JSON key');
             }
             const sessions = parsedSession !== null && typeof parsedSession === 'object' && !Array.isArray(parsedSession)
                 ? parsedSession['_sessions']
@@ -2328,6 +2462,12 @@ const buildAuthState = (store, options, ownsStore) => {
             catch {
                 fail('corrupt-record', 'a stored retired sender-key id list is not valid JSON');
             }
+            // HB-1015 addendum 25: duplicate JSON keys refuse
+            // like every other stored parse (see
+            // storedJsonHasDuplicateKeys).
+            if (storedJsonHasDuplicateKeys(text)) {
+                fail('corrupt-record', 'a stored retired sender-key id list carries a duplicate JSON key');
+            }
             if (!Array.isArray(parsed)) {
                 fail('corrupt-record', 'a stored retired sender-key id list must be a JSON array of ids');
             }
@@ -2379,7 +2519,8 @@ const buildAuthState = (store, options, ownsStore) => {
             if (typeof stateKey !== 'string' || stateKey.length > entryCapFor('retired-sender-key-ids:') || stateKey.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(stateKey)) {
                 fail('invalid-id', `a retired sender-key state key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('retired-sender-key-ids:')}-character entry cap for this namespace`);
             }
-            if (!Array.isArray(keyIds)) {
+            // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+            if (probeIsArray(keyIds) !== true) {
                 fail('invalid-record', 'retired sender-key ids must be an array');
             }
             // HB-625 addendum 8: the per-state retired-id cap the
@@ -2412,7 +2553,7 @@ const buildAuthState = (store, options, ownsStore) => {
                 }
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 fail('invalid-record', 'retired sender-key ids could not be read (an accessor threw)');
@@ -2498,7 +2639,8 @@ const buildAuthState = (store, options, ownsStore) => {
             if (typeof groupId !== 'string' || groupId.length > entryCapFor('group-sender-key-holders:') || groupId.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(groupId)) {
                 fail('invalid-id', `a group sender-key holders key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('group-sender-key-holders:')}-character entry cap for this namespace`);
             }
-            if (holders === null || typeof holders !== 'object' || Array.isArray(holders)) {
+            // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+            if (holders === null || typeof holders !== 'object' || probeIsArray(holders) !== false) {
                 fail('invalid-record', 'group sender-key holders must be an object');
             }
             let keyIdRaw;
@@ -2514,7 +2656,7 @@ const buildAuthState = (store, options, ownsStore) => {
             }
             const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff);
             const validateList = (raw, what) => {
-                if (!Array.isArray(raw)) {
+                if (probeIsArray(raw) !== true) {
                     fail('invalid-record', `${what} must be an array`);
                 }
                 const copied = [];
@@ -2544,7 +2686,7 @@ const buildAuthState = (store, options, ownsStore) => {
                     }
                 }
                 catch (error) {
-                    if (error instanceof KernelError) {
+                    if (isKernelError(error)) {
                         throw error;
                     }
                     fail('invalid-record', `${what} could not be read (an accessor threw)`);
@@ -2579,6 +2721,12 @@ const buildAuthState = (store, options, ownsStore) => {
             }
             catch {
                 fail('corrupt-record', 'a stored session prune tombstone list is not valid JSON');
+            }
+            // HB-1015 addendum 25: duplicate JSON keys refuse
+            // like every other stored parse (see
+            // storedJsonHasDuplicateKeys).
+            if (storedJsonHasDuplicateKeys(text)) {
+                fail('corrupt-record', 'a stored session prune tombstone list carries a duplicate JSON key');
             }
             if (!Array.isArray(parsed)) {
                 fail('corrupt-record', 'a stored session prune tombstone list must be a JSON array');
@@ -2621,7 +2769,8 @@ const buildAuthState = (store, options, ownsStore) => {
             if (typeof address !== 'string' || address.length > entryCapFor('session-prune-tombstones:') || address.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(address)) {
                 fail('invalid-id', `a session prune tombstone address must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('session-prune-tombstones:')}-character entry cap for this namespace`);
             }
-            if (!Array.isArray(tombstones)) {
+            // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+            if (probeIsArray(tombstones) !== true) {
                 fail('invalid-record', 'session prune tombstones must be an array');
             }
             const entries = [];
@@ -2667,7 +2816,7 @@ const buildAuthState = (store, options, ownsStore) => {
                 }
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 fail('invalid-record', 'session prune tombstones could not be read (an accessor threw)');
@@ -2759,7 +2908,8 @@ const buildAuthState = (store, options, ownsStore) => {
                 }
                 const listed = await storeMethods.list(prefix);
                 assertOpen();
-                if (!Array.isArray(listed)) {
+                // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+                if (probeIsArray(listed) !== true) {
                     fail('corrupt-record', 'a backend key list must be an array of key strings');
                 }
                 let enumerated = 0;
@@ -2934,7 +3084,10 @@ export class SingleFileKeyValueStore {
             throw new ConfigError('invalid-auth-path', 'useSingleFileAuthState needs a non-empty file path');
         }
         this.path = path;
-        if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+        // HB-1004 addendum 214: the probe is guarded — a
+        // revoked Proxy options value threw a raw TypeError
+        // here instead of the invalid-options verdict.
+        if (options !== undefined && (typeof options !== 'object' || options === null || probeIsArray(options) !== false)) {
             throw new ConfigError('invalid-options', 'single-file auth-state options must be an object when supplied', {
                 received: options === null ? 'null' : typeof options
             });
@@ -3177,6 +3330,15 @@ export class SingleFileKeyValueStore {
                 }
                 catch {
                     fail('corrupt-file', 'the single-file auth store is not valid JSON', { path: this.path });
+                }
+                // HB-1015 addendum 25: a duplicate JSON key in
+                // the file (a repeated entry name above all)
+                // resolved last-wins and dropped the first
+                // entry silently — this store's writer emits
+                // each key once, so a duplicate is a corrupt
+                // file, never a loadable one.
+                if (storedJsonHasDuplicateKeys(text)) {
+                    fail('corrupt-file', 'the single-file auth store carries a duplicate JSON key', { path: this.path });
                 }
                 if (!isRecord(parsed) || parsed['version'] !== FILE_FORMAT_VERSION || !isRecord(parsed['entries'])) {
                     fail('corrupt-file', 'the single-file auth store has an unexpected shape or version', { path: this.path });
@@ -3710,7 +3872,24 @@ export class SqlKeyValueStore {
     }
     ensureTable() {
         if (!this.ready) {
-            const columns = this.dialect === 'mysql' ? '(k VARCHAR(512) PRIMARY KEY, v LONGTEXT NOT NULL)' : '(k TEXT PRIMARY KEY, v TEXT NOT NULL)';
+            // HB-1015 addendum 24: the MySQL key column carries
+            // a binary collation. The server default
+            // (utf8mb4_0900_ai_ci / *_general_ci) compares the
+            // primary key case-insensitively, so two namespaces
+            // differing only in capitalization ('Prod' /
+            // 'prod', both legal) shared one row: the later
+            // save overwrote the earlier namespace's record
+            // and its loads then adopted the neighbour's
+            // credentials, while every other backend compares
+            // keys case-sensitively. utf8mb4_bin makes the
+            // key comparison byte-exact like the rest. A
+            // table created before this fix keeps its old
+            // collation — CREATE TABLE IF NOT EXISTS does not
+            // alter it — so a host with an existing table
+            // must ALTER it to the binary collation itself.
+            const columns = this.dialect === 'mysql'
+                ? '(k VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY, v LONGTEXT NOT NULL)'
+                : '(k TEXT PRIMARY KEY, v TEXT NOT NULL)';
             // HB-1015 addendum 1: a host execute() returning a
             // non-promise (undefined) used to throw a raw TypeError
             // on pending.catch and leave this.ready undefined.
@@ -3738,22 +3917,55 @@ export class SqlKeyValueStore {
         // row or a non-string v used to leak verbatim (or throw a
         // raw TypeError) instead of the structured corrupt-record
         // refusal every other decode path gives.
-        if (!Array.isArray(rows)) {
+        // HB-1004 addendum 214: the shape probe is guarded — a
+        // revoked Proxy answer threw a raw TypeError here.
+        if (probeIsArray(rows) !== true) {
             fail('corrupt-record', 'a SQL auth-state query must answer an array of rows');
         }
         // HB-1015 addendum 7: k is the primary key, so a second
         // row for one key is a corrupt answer — reading rows[0]
         // silently picked one of two records.
+        // HB-1004 addendum 206: the row count is WALKED, never
+        // read off the length claim — an array Proxy answering
+        // length 1 with a two-row iterator passed the length
+        // gate and its first row was returned as the single
+        // answer. Pull at most two rows through the iterator;
+        // a second row is the corrupt answer addendum 7 names.
         // HB-1004 addendum 146: row field reads are guarded — a
         // throwing k/v getter is the corrupt-record verdict.
         let row;
         let rowCount = 0;
+        let rowIterator;
         try {
-            rowCount = rows.length;
-            row = rows[0];
+            rowIterator = rows[Symbol.iterator]();
         }
         catch {
-            fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
+            return fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
+        }
+        for (;;) {
+            let step = { done: true, value: undefined };
+            try {
+                step = rowIterator.next();
+                if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                    fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
+                }
+                if (step.done === true) {
+                    break;
+                }
+                rowCount += 1;
+                if (rowCount === 1) {
+                    row = step.value;
+                }
+            }
+            catch (error) {
+                if (isKernelError(error)) {
+                    throw error;
+                }
+                fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
+            }
+            if (rowCount > 1) {
+                break;
+            }
         }
         if (rowCount > 1) {
             fail('corrupt-record', 'a SQL auth-state query answered more than one row for one key');
@@ -3826,7 +4038,8 @@ export class SqlKeyValueStore {
         const rows = await this.client.query(`SELECT k AS k FROM ${this.table} WHERE k LIKE ${this.placeholder(1)} ${escapeClause}`, [likePattern]);
         // HB-1015: validate each row's shape (see get) — a null
         // row used to throw a raw TypeError out of the map.
-        if (!Array.isArray(rows)) {
+        // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+        if (probeIsArray(rows) !== true) {
             fail('corrupt-record', 'a SQL auth-state query must answer an array of rows');
         }
         const keys = [];
@@ -3855,7 +4068,7 @@ export class SqlKeyValueStore {
                 row = step.value;
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
@@ -4006,6 +4219,13 @@ export class MongoKeyValueStore {
         if (ack === null) {
             fail('write-failed', 'a document auth-state write answered no acknowledgement');
         }
+        // HB-1004 addendum 214: an acknowledgement that cannot
+        // answer its own shape (a revoked Proxy) is unreadable,
+        // not a void ack — accepting it would resolve a write
+        // whose landing was never confirmed.
+        if (typeof ack === 'object' && ack !== null && probeIsArray(ack) === undefined) {
+            fail('write-failed', 'a document auth-state write acknowledgement could not be read (an accessor threw)');
+        }
         if (isRecord(ack)) {
             let acknowledged;
             let matched;
@@ -4035,6 +4255,11 @@ export class MongoKeyValueStore {
         // ack stays accepted.
         if (ack === null) {
             fail('write-failed', 'a document auth-state delete answered no acknowledgement');
+        }
+        // HB-1004 addendum 214: an unprobeable acknowledgement
+        // is unreadable, not a void ack (see set()).
+        if (typeof ack === 'object' && ack !== null && probeIsArray(ack) === undefined) {
+            fail('write-failed', 'a document auth-state delete acknowledgement could not be read (an accessor threw)');
         }
         if (isRecord(ack)) {
             let acknowledged;
@@ -4069,7 +4294,7 @@ export class MongoKeyValueStore {
             cursor = this.find(filter, { projection: { _id: 1 } });
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             fail('backend-failed', `the auth-state backend find failed: ${safeErrorMessage(err)}`, { operation: 'find' });
@@ -4090,7 +4315,8 @@ export class MongoKeyValueStore {
         const docs = await callBackend('find', () => toArray.call(cursor));
         // HB-1015: a null document (or non-string _id) used to
         // throw a raw TypeError out of the map.
-        if (!Array.isArray(docs)) {
+        // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+        if (probeIsArray(docs) !== true) {
             fail('corrupt-record', 'a document auth-state query must answer an array of documents');
         }
         const keys = [];
@@ -4119,7 +4345,7 @@ export class MongoKeyValueStore {
                 doc = step.value;
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
@@ -4165,11 +4391,14 @@ export const useMongoAuthState = (collection, options = {}) => {
     return buildAuthState(new MongoKeyValueStore(collection), options, true);
 };
 const REDIS_PREFIX_SHAPE = /^[^\s*?[\]\\\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]{1,64}$/;
+/** HB-982 addendum 110: COUNT hint handed to each SCAN step of a redis list walk. */
+const REDIS_SCAN_COUNT = 1000;
 export class RedisKeyValueStore {
     getCommand;
     setCommand;
     delCommand;
     keysCommand;
+    scanCommand;
     keyPrefix;
     constructor(client, keyPrefix = 'auth:') {
         // HB-1004 add. 39: read each method once, validate the
@@ -4180,17 +4409,25 @@ export class RedisKeyValueStore {
         let set;
         let del;
         let keys;
+        let scan;
         try {
             get = client && typeof client === 'object' && !Array.isArray(client) ? client.get : undefined;
             set = client && typeof client === 'object' && !Array.isArray(client) ? client.set : undefined;
             del = client && typeof client === 'object' && !Array.isArray(client) ? client.del : undefined;
             keys = client && typeof client === 'object' && !Array.isArray(client) ? client.keys : undefined;
+            scan = client && typeof client === 'object' && !Array.isArray(client) ? client.scan : undefined;
         }
         catch {
             throw new ConfigError('invalid-redis-client', 'useRedisAuthState RedisAuthClient methods could not be read');
         }
         if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof keys !== 'function') {
             throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs a RedisAuthClient with get/set/del/keys methods');
+        }
+        // HB-982 addendum 110: scan is optional, but a present
+        // non-function scan is a config mistake, not a request
+        // for the KEYS fallback (the HB-975 addendum 27 rule).
+        if (scan !== undefined && typeof scan !== 'function') {
+            throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs RedisAuthClient.scan to be a function when present');
         }
         // HB-1018 addendum 40: a lone surrogate cannot ride in
         // the negated shape class without also refusing valid
@@ -4206,6 +4443,8 @@ export class RedisKeyValueStore {
         this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value));
         this.delCommand = (key) => callBackend('del', () => del.call(client, key));
         this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern));
+        this.scanCommand =
+            typeof scan === 'function' ? (cursor, pattern, count) => callBackend('scan', () => scan.call(client, cursor, pattern, count)) : undefined;
         this.keyPrefix = keyPrefix;
     }
     async get(key) {
@@ -4250,15 +4489,113 @@ export class RedisKeyValueStore {
         // the answer to the literal prefix as well, so a prefix
         // carrying `*`/`?`/`[...]` can never list another namespace.
         const escaped = prefix.replace(/[*?[\]\\]/g, '\\$&');
+        const pattern = `${this.keyPrefix}${escaped}*`;
+        // HB-982 addendum 110: walk SCAN when the client offers
+        // it — KEYS materialises the whole keyspace match in
+        // one blocking server-side pass, and this list runs
+        // after every collection save. The walk takes the same
+        // MATCH pattern and the same enumeration cap as the
+        // KEYS path (snapshotBackendKeys), dedupes across
+        // batches (a scan may repeat a key while the table
+        // rehashes), and is bounded in batches so a cursor
+        // that never returns to '0' refuses instead of
+        // walking forever. Clients without scan keep KEYS.
+        const keys = this.scanCommand !== undefined
+            ? await this.scanKeys(pattern)
+            : snapshotBackendKeys(await this.keysCommand(pattern), 'a redis key list');
         // HB-1015: a non-string key in the answer used to throw a
         // raw TypeError out of the startsWith filter below.
         // HB-1015 addendum 3: narrow to this namespace first, then
         // cap-check with the redis prefix counted in the allowance
         // — a foreign over-cap key must not refuse the list, an
         // own one is a corrupt record.
-        const keys = snapshotBackendKeys(await this.keysCommand(`${this.keyPrefix}${escaped}*`), 'a redis key list');
         const own = keys.filter((entry) => entry.startsWith(this.keyPrefix) && entry.slice(this.keyPrefix.length).startsWith(prefix));
         return assertBackendKeyCaps(own, 'a redis key list', MAX_KEY_LENGTH + this.keyPrefix.length).map((entry) => entry.slice(this.keyPrefix.length));
+    }
+    /** HB-982 addendum 110: the SCAN cursor walk behind list() — see there. */
+    async scanKeys(pattern) {
+        const scan = this.scanCommand;
+        const collected = [];
+        const seen = new Set();
+        let examined = 0;
+        let batches = 0;
+        let cursor = '0';
+        for (;;) {
+            batches += 1;
+            if (batches > MAX_BACKEND_KEY_ENUMERATION) {
+                fail('corrupt-record', `a redis key list scan walks more than ${MAX_BACKEND_KEY_ENUMERATION} batches`);
+            }
+            const answer = await scan(cursor, pattern, REDIS_SCAN_COUNT);
+            let nextCursorRaw;
+            let batchRaw;
+            try {
+                if (probeIsArray(answer) === true) {
+                    nextCursorRaw = answer[0];
+                    batchRaw = answer[1];
+                }
+                else if (isRecord(answer)) {
+                    nextCursorRaw = answer['cursor'];
+                    batchRaw = answer['keys'];
+                }
+            }
+            catch {
+                fail('corrupt-record', 'a redis scan answer could not be read (an accessor threw)');
+            }
+            const nextCursor = typeof nextCursorRaw === 'string'
+                ? nextCursorRaw
+                : typeof nextCursorRaw === 'number' && Number.isSafeInteger(nextCursorRaw) && nextCursorRaw >= 0
+                    ? String(nextCursorRaw)
+                    : undefined;
+            if (nextCursor === undefined || probeIsArray(batchRaw) !== true) {
+                fail('corrupt-record', 'a redis scan answer must carry a cursor and a key list');
+            }
+            // Walk the batch through its iterator under the
+            // same examined cap snapshotBackendKeys enforces
+            // on the KEYS answer — a length claim is not the
+            // bound (HB-1004 addendum 206).
+            let batchIterator;
+            try {
+                batchIterator = batchRaw[Symbol.iterator]();
+            }
+            catch {
+                return fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
+            }
+            for (;;) {
+                let step = { done: true, value: undefined };
+                let entry;
+                try {
+                    step = batchIterator.next();
+                    if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                        fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
+                    }
+                    if (step.done === true) {
+                        break;
+                    }
+                    entry = step.value;
+                }
+                catch (error) {
+                    if (isKernelError(error)) {
+                        throw error;
+                    }
+                    fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
+                }
+                examined += 1;
+                if (examined > MAX_BACKEND_KEY_ENUMERATION) {
+                    fail('corrupt-record', `a redis key list enumerates more than ${MAX_BACKEND_KEY_ENUMERATION} keys`);
+                }
+                if (typeof entry !== 'string') {
+                    fail('corrupt-record', 'a redis key list must be an array of key strings');
+                }
+                if (!seen.has(entry)) {
+                    seen.add(entry);
+                    collected.push(entry);
+                }
+            }
+            cursor = nextCursor;
+            if (cursor === '0') {
+                return collected;
+            }
+        }
     }
 }
 export const useRedisAuthState = (client, options = {}) => {

@@ -186,8 +186,12 @@ test('rich depth: nested carousels of 10 still parse (control)', () => {
 	assert.equal(contentKindOf(parsed.content), 'interactive')
 })
 
-test('rich depth: quoted-stub nesting of 33 fails with the structured depth error', () => {
-	assert.throws(() => parseMessageProto(deepStubBytes(33)), isContentError('content/depth-exceeded'))
+test('rich depth: quoted-stub nesting of 33 degrades the stub and the parent parses', () => {
+	// HB-609 add. 77 (batch 3.0.23): a quoted stub is a
+	// preview — an over-deep stub degrades to absent instead
+	// of failing the whole message parse.
+	const parsed = parseMessageProto(deepStubBytes(33))
+	assert.equal(contentKindOf(parsed.content), 'extendedText')
 })
 
 test('rich depth: quoted-stub nesting of 32 parses (cap boundary, control)', () => {

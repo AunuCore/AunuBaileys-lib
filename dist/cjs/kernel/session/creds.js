@@ -72,6 +72,36 @@ const intrinsicByteLength = (bytes) => {
 // getter on a genuine view threw raw out of every copy.
 const typedArraySubarray = Uint8Array.prototype.subarray;
 const copyBytes = (bytes) => Buffer.from(typedArraySubarray.call(bytes, 0, intrinsicByteLength(bytes)));
+// HB-1004 addendum 219: shape probes must survive a revoked
+// Proxy — `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once the
+// proxy is revoked. A value that cannot answer its own shape
+// is simply not that shape: false here lets every site's
+// structured refusal speak instead of the raw throw.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isSessionError = (value) => {
+    try {
+        return value instanceof errors_js_1.SessionError;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 146: read one host-supplied credentials field,
 // converting a throwing getter into the structured refusal.
 const hostRead = (read) => {
@@ -79,7 +109,7 @@ const hostRead = (read) => {
         return read();
     }
     catch (error) {
-        if (error instanceof errors_js_1.SessionError) {
+        if (isSessionError(error)) {
             throw error;
         }
         throw new errors_js_1.SessionError('bad-credentials', 'credentials could not be read (an accessor threw)');
@@ -146,14 +176,14 @@ const requireCanonicalBase64 = (value, label, minBytes, maxBytes) => {
 };
 /** HB-1035 addendum 14: validate and copy the app-state sync key records. */
 const normalizeAppStateSyncKeys = (raw) => {
-    if (!Array.isArray(raw) || raw.length > exports.MAX_APP_STATE_SYNC_KEYS) {
+    if (!isArrayValue(raw) || raw.length > exports.MAX_APP_STATE_SYNC_KEYS) {
         throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${exports.MAX_APP_STATE_SYNC_KEYS} key records`);
     }
     const seenKeyIds = new Set();
     const keys = [];
     for (let index = 0; index < raw.length; index += 1) {
         const entry = hostRead(() => raw[index]);
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] must be a key record`);
         }
         const keyId = requireCanonicalBase64(hostRead(() => entry.keyId), `appStateSyncKeys[${index}].keyId`, 1, MAX_APP_STATE_KEY_ID_BYTES);
@@ -180,7 +210,7 @@ const normalizeAppStateSyncKeys = (raw) => {
 };
 /** HB-1035 addendum 14: validate and copy the app-state collection records. */
 const normalizeAppStateCollections = (raw) => {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (!raw || typeof raw !== 'object' || isArrayValue(raw)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.appStateCollections must be a record of collection states');
     }
     const names = hostRead(() => Object.keys(raw));
@@ -193,7 +223,7 @@ const normalizeAppStateCollections = (raw) => {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.appStateCollections keys must be collection names');
         }
         const value = hostRead(() => raw[name]);
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        if (!value || typeof value !== 'object' || isArrayValue(value)) {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateCollections.${name} must be a collection record`);
         }
         const version = hostRead(() => value.version);
@@ -202,7 +232,7 @@ const normalizeAppStateCollections = (raw) => {
         }
         const hash = requireCanonicalBase64(hostRead(() => value.hash), `appStateCollections.${name}.hash`, APP_STATE_HASH_BYTES, APP_STATE_HASH_BYTES);
         const mapRaw = hostRead(() => value.indexValueMap);
-        if (!mapRaw || typeof mapRaw !== 'object' || Array.isArray(mapRaw)) {
+        if (!mapRaw || typeof mapRaw !== 'object' || isArrayValue(mapRaw)) {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap must be a record`);
         }
         const mapKeys = hostRead(() => Object.keys(mapRaw));
@@ -284,7 +314,7 @@ const normalizeKeyMaterial = (input, expectedLength, label) => {
             });
         }
     }
-    else if (input instanceof Uint8Array) {
+    else if (isByteArray(input)) {
         // HB-982 addendum 15: exact-length verdict before the copy.
         // HB-1004 addendum 69: judged on the intrinsic length, never
         // a shadowed own-property claim.
@@ -317,7 +347,7 @@ const normalizePair = (pair, label) => {
     // HB-975 addendum 32: an array is not a record — a
     // property-carrying array used to pass the typeof guard and
     // normalize as a key pair.
-    if (!pair || typeof pair !== 'object' || Array.isArray(pair)) {
+    if (!pair || typeof pair !== 'object' || isArrayValue(pair)) {
         throw new errors_js_1.SessionError('bad-credentials', `credentials are missing the ${label} key pair`);
     }
     // HB-1004 add. 18: read each field once; a getter changing
@@ -377,7 +407,7 @@ const samePublicKey = (a, b) => {
  * inside the handshake.
  */
 const normalizeCredentials = (raw) => {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (!raw || typeof raw !== 'object' || isArrayValue(raw)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials are missing or not an object');
     }
     // HB-1004 add. 18: snapshot every field exactly once into a
@@ -420,7 +450,7 @@ const normalizeCredentials = (raw) => {
         // HB-975 addenda 15/32: a present me must be a record — a
         // falsy non-object (or a property-carrying array) used to
         // be skipped or read as an identity.
-        if (!meRaw || typeof meRaw !== 'object' || Array.isArray(meRaw)) {
+        if (!meRaw || typeof meRaw !== 'object' || isArrayValue(meRaw)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part');
         }
         const meId = hostRead(() => meRaw.id);
@@ -449,7 +479,7 @@ const normalizeCredentials = (raw) => {
         // string the adapter load path refuses as corrupt, so a
         // save here could never be read back. Reject it at this
         // boundary, like pairingCodeRef below.
-        if (!(accountDetailsRaw instanceof Uint8Array) || intrinsicByteLength(accountDetailsRaw) === 0) {
+        if (!isByteArray(accountDetailsRaw) || intrinsicByteLength(accountDetailsRaw) === 0) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes');
         }
         // HB-1004 addendum 69: intrinsic length — a shadowed claim
@@ -477,7 +507,7 @@ const normalizeCredentials = (raw) => {
         creds.pairingEphemeralKeyPair = pairingEphemeralKeyPair;
     }
     if (pairingCodeRefRaw !== undefined) {
-        if (!(pairingCodeRefRaw instanceof Uint8Array) ||
+        if (!isByteArray(pairingCodeRefRaw) ||
             intrinsicByteLength(pairingCodeRefRaw) === 0 ||
             intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
@@ -526,13 +556,13 @@ const requirePairShape = (pair, label) => {
     // normalizePair's — a throwing key getter escaped raw
     // from snapshotCredentials instead of the structured
     // bad-credentials refusal.
-    const publicKey = hostRead(() => (pair && typeof pair === 'object' && !Array.isArray(pair) ? pair.publicKey : undefined));
-    const privateKey = hostRead(() => (pair && typeof pair === 'object' && !Array.isArray(pair) ? pair.privateKey : undefined));
+    const publicKey = hostRead(() => (pair && typeof pair === 'object' && !isArrayValue(pair) ? pair.publicKey : undefined));
+    const privateKey = hostRead(() => (pair && typeof pair === 'object' && !isArrayValue(pair) ? pair.privateKey : undefined));
     // HB-975 add. 4: length is part of the shape — a 1-byte key
     // used to snapshot cleanly and only fail deep in the handshake.
-    if (!(publicKey instanceof Uint8Array) ||
+    if (!isByteArray(publicKey) ||
         intrinsicByteLength(publicKey) !== 32 ||
-        !(privateKey instanceof Uint8Array) ||
+        !isByteArray(privateKey) ||
         intrinsicByteLength(privateKey) !== 32) {
         throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} must be a key pair of 32-byte arrays`);
     }
@@ -550,7 +580,7 @@ const snapshotCredentials = (creds) => {
     // object from a JS host may not be: dereferencing it blindly would
     // leak a raw TypeError, and Buffer.from on a string field would
     // silently re-encode it as UTF-8 key material.
-    if (!creds || typeof creds !== 'object' || Array.isArray(creds)) {
+    if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
         throw new errors_js_1.SessionError('bad-credentials', 'cannot snapshot missing or non-object credentials');
     }
     // HB-1004 add. 18/27: snapshot every field exactly once, then
@@ -591,11 +621,11 @@ const snapshotCredentials = (creds) => {
     if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
         throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${(0, errors_js_1.safeStringify)(registrationId)}`);
     }
-    if (advSecretKeyRaw !== undefined && (!(advSecretKeyRaw instanceof Uint8Array) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
+    if (advSecretKeyRaw !== undefined && (!isByteArray(advSecretKeyRaw) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.advSecretKey must be 32 bytes');
     }
     if (accountDetailsRaw !== undefined &&
-        (!(accountDetailsRaw instanceof Uint8Array) ||
+        (!isByteArray(accountDetailsRaw) ||
             intrinsicByteLength(accountDetailsRaw) === 0 ||
             intrinsicByteLength(accountDetailsRaw) > MAX_ACCOUNT_DETAILS_BYTES)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes within the size cap');
@@ -612,7 +642,7 @@ const snapshotCredentials = (creds) => {
         registrationId
     };
     if (meRaw !== undefined) {
-        if (!meRaw || typeof meRaw !== 'object' || Array.isArray(meRaw)) {
+        if (!meRaw || typeof meRaw !== 'object' || isArrayValue(meRaw)) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.me.id must be a non-empty string');
         }
         const meId = hostRead(() => meRaw.id);
@@ -659,7 +689,7 @@ const snapshotCredentials = (creds) => {
         };
     }
     if (pairingCodeRefRaw !== undefined) {
-        if (!(pairingCodeRefRaw instanceof Uint8Array) ||
+        if (!isByteArray(pairingCodeRefRaw) ||
             intrinsicByteLength(pairingCodeRefRaw) === 0 ||
             intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
@@ -707,7 +737,7 @@ const sameByteField = (a, b) => {
     if (a === undefined || b === undefined) {
         return a === b;
     }
-    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
+    if (!isByteArray(a) || !isByteArray(b)) {
         return false;
     }
     const length = intrinsicByteLength(a);
@@ -727,7 +757,7 @@ const sameAppStateSyncKeys = (a, b) => {
     if (a === undefined || b === undefined) {
         return a === b;
     }
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    if (!isArrayValue(a) || !isArrayValue(b) || a.length !== b.length) {
         return false;
     }
     for (let index = 0; index < a.length; index += 1) {
@@ -749,7 +779,7 @@ const sameAppStateCollections = (a, b) => {
     if (a === undefined || b === undefined) {
         return a === b;
     }
-    if (!a || typeof a !== 'object' || Array.isArray(a) || !b || typeof b !== 'object' || Array.isArray(b)) {
+    if (!a || typeof a !== 'object' || isArrayValue(a) || !b || typeof b !== 'object' || isArrayValue(b)) {
         return false;
     }
     const aNames = Object.keys(a);
@@ -796,7 +826,7 @@ const sameAppStateCollections = (a, b) => {
  */
 const sameCredentialsSnapshot = (a, b) => {
     try {
-        if (!a || typeof a !== 'object' || Array.isArray(a) || !b || typeof b !== 'object' || Array.isArray(b)) {
+        if (!a || typeof a !== 'object' || isArrayValue(a) || !b || typeof b !== 'object' || isArrayValue(b)) {
             return false;
         }
         // HB-924 addendum 3: pin every compared field exactly
@@ -876,8 +906,8 @@ const assertPairingWindowShape = (window) => {
     let attempts;
     let windowStartedAt;
     try {
-        attempts = window && typeof window === 'object' && !Array.isArray(window) ? window.attempts : undefined;
-        windowStartedAt = window && typeof window === 'object' && !Array.isArray(window) ? window.windowStartedAt : undefined;
+        attempts = window && typeof window === 'object' && !isArrayValue(window) ? window.attempts : undefined;
+        windowStartedAt = window && typeof window === 'object' && !isArrayValue(window) ? window.windowStartedAt : undefined;
     }
     catch {
         throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window could not be read');
@@ -943,14 +973,14 @@ class MemoryCredsStore {
         // guarded like normalizeCredentials' — a throwing
         // identityKey/me/ephemeral getter escaped raw from
         // this save instead of the bad-credentials refusal.
-        const identityKey = hostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.identityKey : undefined));
-        const noiseKey = hostRead(() => (creds && typeof creds === 'object' && !Array.isArray(creds) ? creds.noiseKey : undefined));
+        const identityKey = hostRead(() => (creds && typeof creds === 'object' && !isArrayValue(creds) ? creds.identityKey : undefined));
+        const noiseKey = hostRead(() => (creds && typeof creds === 'object' && !isArrayValue(creds) ? creds.noiseKey : undefined));
         if (!identityKey ||
             typeof identityKey !== 'object' ||
-            Array.isArray(identityKey) ||
+            isArrayValue(identityKey) ||
             !noiseKey ||
             typeof noiseKey !== 'object' ||
-            Array.isArray(noiseKey)) {
+            isArrayValue(noiseKey)) {
             throw new errors_js_1.SessionError('bad-credentials', 'cannot save credentials without identityKey and noiseKey pairs');
         }
         const identityPublic = hostRead(() => identityKey.publicKey);
@@ -987,7 +1017,7 @@ class MemoryCredsStore {
         // present non-record ephemeral before its fields are
         // read, with snapshotCredentials' own verdict.
         if (pairingEphemeralKeyPair !== undefined &&
-            (!pairingEphemeralKeyPair || typeof pairingEphemeralKeyPair !== 'object' || Array.isArray(pairingEphemeralKeyPair))) {
+            (!pairingEphemeralKeyPair || typeof pairingEphemeralKeyPair !== 'object' || isArrayValue(pairingEphemeralKeyPair))) {
             throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingEphemeralKeyPair must be a key pair of 32-byte arrays');
         }
         const ephemeralPublic = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined));

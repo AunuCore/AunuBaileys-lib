@@ -214,9 +214,9 @@ const requireStringField = (value, label, maxLength = MAX_PAYLOAD_STRING_LENGTH)
     return value;
 };
 /**
- * Key material has exact wire lengths (HB-945): the identity public
- * key is 32 bytes, the signed pre-key public key is 32 bytes (33 with
- * its type prefix), and the signed pre-key signature is 64 bytes —
+ * Key material has exact wire lengths (HB-945): both public keys
+ * ride the login payload in the 33-byte type-prefixed form
+ * (HB-1035 addendum 20), and the signed pre-key signature is 64 bytes —
  * the same lengths the store-load boundary and the client's own
  * pre-key bundle validation enforce. A hand-assembled credentials
  * object with a wrong-length key used to compose a payload the
@@ -271,9 +271,26 @@ const requireKeyBytes = (value, label, lengths) => {
  * than the one the signature covers. Normalize the prefixed
  * form to its 32 raw bytes here, at the one composition point.
  */
-const requireRawPublicKey = (value, label) => {
+// HB-1035 addendum 20: the login wire form of both public keys is
+// the 33-byte type-prefixed form (0x05 || raw32) — the form the
+// recorded healthy flow carries and the form libsignal expects
+// ("Expected pubkey of length 33"). Stripping the prefix to raw32
+// (addendum 15) made the server close the session 0.3s after open,
+// before any success stanza (diag.7 field capture, Dec 14 2026),
+// while the 33-byte form had drawn success in every earlier diag.
+// Accept either provider form and always emit the prefixed form.
+const requirePrefixedPublicKey = (value, label) => {
     const key = requireKeyBytes(value, label, [32, 33]);
-    return key.length === 33 ? key.subarray(1) : key;
+    if (key.length === 33) {
+        if (key[0] !== 0x05) {
+            throw new errors_js_1.SessionError('bad-credentials', `${label} carries a 33-byte public key without the 0x05 type prefix`);
+        }
+        return key;
+    }
+    const prefixed = new Uint8Array(33);
+    prefixed[0] = 0x05;
+    prefixed.set(key, 1);
+    return prefixed;
 };
 /**
  * The numeric user part of an identity id: the substring before the first
@@ -520,11 +537,20 @@ const composeClientPayload = (creds, options = {}, registration) => {
         passive: passive ?? registeredMe !== undefined,
         userAgent,
         webInfo: {
+            // HB-1035 addendum 21: webSubPlatform rides every login
+            // payload, registered ones included. Presenting
+            // WIN_HYBRID (3) for a companion the server holds as a
+            // web companion closed the session 0.3s after open,
+            // before any success stanza (diag.7 + diag.8 field
+            // captures, Dec 14 2026); the WEB_BROWSER (0) form had
+            // drawn success in every earlier diag. The sub-platform
+            // must match the companion's registered platform, so
+            // the default is WEB_BROWSER and a hybrid-registered
+            // companion pins 3 explicitly. fullSync still drives
+            // requireFullSync at pairing below.
             webSubPlatform: opts.webSubPlatform !== undefined
                 ? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform')
-                : fullSync
-                    ? WEB_SUB_PLATFORM_WIN_HYBRID
-                    : WEB_SUB_PLATFORM_WEB_BROWSER
+                : WEB_SUB_PLATFORM_WEB_BROWSER
         },
         connectType: opts.connectType !== undefined ? requireNonNegativeInt(opts.connectType, 'connectType') : DEFAULT_CONNECT_TYPE,
         connectReason: opts.connectReason !== undefined ? requireNonNegativeInt(opts.connectReason, 'connectReason') : DEFAULT_CONNECT_REASON
@@ -568,9 +594,9 @@ const composeClientPayload = (creds, options = {}, registration) => {
     payload.devicePairingData = {
         eRegid: encodeBigEndian(registrationId, 4, 'registrationId'),
         eKeytype: Uint8Array.of(KEY_TYPE_BYTE),
-        eIdent: requireRawPublicKey(identityPublicKey, 'identityKey.publicKey'),
+        eIdent: requirePrefixedPublicKey(identityPublicKey, 'identityKey.publicKey'),
         eSkeyId: encodeBigEndian(signedPreKey.keyId, 3, 'signedPreKey.keyId'),
-        eSkeyVal: requireRawPublicKey(signedPreKey.publicKey, 'signedPreKey.publicKey'),
+        eSkeyVal: requirePrefixedPublicKey(signedPreKey.publicKey, 'signedPreKey.publicKey'),
         eSkeySig: requireKeyBytes(signedPreKey.signature, 'signedPreKey.signature', [64]),
         buildHash: (0, node_crypto_1.createHash)('md5').update(versionString).digest(),
         deviceProps: composeDeviceProps(opts, fullSync)

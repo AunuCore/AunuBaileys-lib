@@ -20,6 +20,7 @@
 // Every test fails without its fix. Offline rigs only.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import test, { after } from 'node:test'
 
 import { WebSocketServer } from 'ws'
@@ -138,6 +139,9 @@ class FakeTransport {
 				const finish = this.responder.acceptClientFinish(frame)
 				this.rig.payloads.push(decodeClientPayload(finish.clientPayload))
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 			decodeNode(this.cipher.decrypt(frame))

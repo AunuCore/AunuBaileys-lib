@@ -182,6 +182,27 @@ class IdentityMap {
         return `${parsed.user}@${parsed.server}`;
     }
     /**
+     * HB-1039 addendum 2: the map key canonicalises the
+     * server — 'hosted' and 's.whatsapp.net' are one PN
+     * class, 'hosted.lid' and 'lid' one LID class, but
+     * the verbatim key split them: a hosted pair was
+     * invisible to the plain-form lookups in-tree
+     * consumers guess, and a hosted claim beside a plain
+     * pair minted a second, divergent mapping for the
+     * same digits. Keys ride the plain server; the form
+     * a link stated is kept beside the pair and answers
+     * lookups, so a hosted peer still answers in its
+     * hosted form.
+     */
+    canonicalKey(jid) {
+        const parsed = (0, jid_js_1.parseJid)(jid);
+        if (!parsed) {
+            return jid;
+        }
+        const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
+        return `${parsed.user}@${server}`;
+    }
+    /**
      * The PN currently mapped to `lid`, or undefined. The index entry
      * is trusted only while the primary still holds the same pair —
      * a stale index entry (its pair evicted without a delivered
@@ -243,8 +264,10 @@ class IdentityMap {
         if (!USER_PART_PATTERN.test(pnUser) || !USER_PART_PATTERN.test(lidUser)) {
             throw new errors_js_1.KernelError('identity/invalid-link', 'link requires decimal user parts on both addresses');
         }
-        const pn = this.stripDevice(pnJid);
-        const lid = this.stripDevice(lidJid);
+        const pn = this.canonicalKey(pnJid);
+        const lid = this.canonicalKey(lidJid);
+        const pnForm = this.stripDevice(pnJid);
+        const lidForm = this.stripDevice(lidJid);
         const existingPair = this.pairs.get(pn);
         const existingPn = this.pnMappedTo(lid);
         if (!verified) {
@@ -276,13 +299,13 @@ class IdentityMap {
         if (existingPn !== undefined && existingPn !== pn) {
             this.pairs.delete(existingPn);
         }
-        this.pairs.set(pn, { lid, verified });
+        this.pairs.set(pn, { lid, verified, pnForm, lidForm });
         this.byLid.set(lid, pn);
         this.pruneIndex();
         return true;
     }
     lidFor(pnJid) {
-        const pn = this.stripDevice(pnJid);
+        const pn = this.canonicalKey(pnJid);
         const pair = this.pairs.get(pn);
         if (pair === undefined) {
             return undefined;
@@ -294,11 +317,15 @@ class IdentityMap {
             this.pairs.delete(pn);
             return undefined;
         }
-        return pair.lid;
+        return pair.lidForm;
     }
     pnFor(lidJid) {
-        const lid = this.stripDevice(lidJid);
-        return this.pnMappedTo(lid);
+        const lid = this.canonicalKey(lidJid);
+        const pn = this.pnMappedTo(lid);
+        if (pn === undefined) {
+            return undefined;
+        }
+        return this.pairs.get(pn)?.pnForm;
     }
     get size() {
         return this.pairs.size;

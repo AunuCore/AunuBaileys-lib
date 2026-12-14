@@ -565,8 +565,11 @@ test('HB-657 add. 4: newsletter participant payload fields are bound to their do
 			{ tag: 'participant', attrs: { action: 'add', jid: '123456@g.us', role: 'ADMIN' } }
 		])
 	)
+	// HB-849 addendum 24 (batch 3.0.23): the role is judged
+	// case-insensitively and now emitted in the canonical
+	// lowercase form the recorded set names.
 	assert.deepEqual(events, [
-		['newsletter-participants.update', { jid: '120363111@newsletter', action: 'add', new_role: 'ADMIN', author: SELF }]
+		['newsletter-participants.update', { jid: '120363111@newsletter', action: 'add', new_role: 'admin', author: SELF }]
 	])
 	events.length = 0
 	await fire(
@@ -575,7 +578,7 @@ test('HB-657 add. 4: newsletter participant payload fields are bound to their do
 		])
 	)
 	assert.deepEqual(events, [
-		['newsletter-participants.update', { jid: '120363111@newsletter', action: 'add', user: PEER, new_role: 'ADMIN', author: SELF }]
+		['newsletter-participants.update', { jid: '120363111@newsletter', action: 'add', user: PEER, new_role: 'admin', author: SELF }]
 	])
 })
 

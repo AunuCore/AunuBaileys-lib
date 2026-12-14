@@ -51,6 +51,26 @@ const deferred = (kind) => {
     });
 };
 // ---- input guards ----------------------------------------------------------------
+// HB-1004 addenda 217/236: the shape probes themselves throw
+// on a revoked proxy — a value that cannot answer its own
+// shape is simply not that shape, so the caller's structured
+// verdict speaks instead of the raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 const isRecord = (value) => {
     // HB-1004 addendum 175: Array.isArray on a revoked
     // proxy throws — an unreadable value is not a record.
@@ -276,7 +296,7 @@ export const buildMusicAllowlist = (hosts) => {
         }
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return fail('music-invalid-allowlist', 'a music allowlist could not be read', { count: -1 });
@@ -403,7 +423,7 @@ export const buildMusicMessage = (input, options = {}) => {
     // HB-817: the options argument is validated at the boundary —
     // null used to throw a raw TypeError reading .allowedHosts
     // (the default only covers undefined).
-    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    if (options === null || typeof options !== 'object' || isArrayValue(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
     validateMusicTrack(input, kind, 'music', field(options, 'allowedHosts', kind, 'options.allowedHosts'));
@@ -412,7 +432,7 @@ export const buildMusicMessage = (input, options = {}) => {
 export const buildMusicSticker = (input, options = {}) => {
     const kind = 'music-sticker';
     // HB-817: same options guard as buildMusicMessage.
-    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    if (options === null || typeof options !== 'object' || isArrayValue(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
     const record = reqRecord(input, kind, 'musicSticker');

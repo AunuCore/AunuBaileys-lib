@@ -105,21 +105,191 @@ const canonicalPresenceTarget = (jid, allowGroup) => {
     return `${canonicalSegments.join('-')}@${parsed.server}`;
 };
 /**
- * Map one chatstate child to a presence type. Only the first child with
- * a recognised tag counts; anything else (unknown tags, non-node
- * entries) is ignored so a malformed stanza stays silent.
+ * Map one chatstate child to a presence type from its pinned tag.
+ * Only the first child with a recognised tag counts; anything else
+ * (unknown tags, non-node entries) is ignored so a malformed stanza
+ * stays silent.
  */
-const chatstatePresence = (child) => {
-    if (typeof child !== 'object' || child === null) {
-        return undefined;
-    }
-    if (child.tag === 'paused') {
+const chatstatePresenceOf = (tag, child) => {
+    if (tag === 'paused') {
         return 'paused';
     }
-    if (child.tag !== 'composing') {
+    if (tag !== 'composing') {
         return undefined;
     }
-    return child.attrs?.media === 'audio' ? 'recording' : 'composing';
+    // HB-1004 addendum 210: the media read is guarded like the tag
+    // pin — a composing child whose attrs cannot be read drops
+    // itself, never the children behind it.
+    let media;
+    try {
+        media = child.attrs?.media;
+    }
+    catch {
+        return undefined;
+    }
+    return media === 'audio' ? 'recording' : 'composing';
+};
+/**
+ * HB-1004 addendum 210: the first recognised chatstate in a stanza,
+ * walking the children under the iterateChildren contract — each
+ * child's tag is read exactly once and pinned, and a hostile child
+ * (a throwing/flipping tag getter, a revoked entry) drops only
+ * itself while the children behind it still count. The raw loop
+ * this replaces re-read child.tag per branch, so one hostile first
+ * child threw out of the walk and the valid child behind it never
+ * emitted. The walk reproduces the contract locally because
+ * iterateChildren's own content/entry Array.isArray probes throw
+ * on a revoked proxy, which would end its generator mid-stanza;
+ * here every probe is guarded per entry.
+ */
+/** HB-982 addendum 111: steps the chatstate walk examines before giving up (the sibling examined-budget shape). */
+const MAX_CHATSTATE_EXAMINED = 8192;
+const firstChatstatePresence = (node) => {
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        return undefined;
+    }
+    let contentIsArray;
+    try {
+        contentIsArray = Array.isArray(content);
+    }
+    catch {
+        return undefined;
+    }
+    if (!contentIsArray) {
+        return undefined;
+    }
+    let iterator;
+    try {
+        iterator = content[Symbol.iterator]();
+    }
+    catch {
+        return undefined;
+    }
+    // HB-982 addendum 111: the walk had no examined
+    // budget — a hostile iterator yielding junk entries
+    // spun it without bound. Every step spends the
+    // budget; a recognised chatstate behind a bounded
+    // junk prefix still counts.
+    let steps = 0;
+    for (;;) {
+        steps += 1;
+        if (steps > MAX_CHATSTATE_EXAMINED) {
+            return undefined;
+        }
+        let step;
+        try {
+            step = iterator.next();
+        }
+        catch {
+            return undefined;
+        }
+        if (typeof step !== 'object' || step === null) {
+            return undefined;
+        }
+        let entry;
+        try {
+            if (step.done) {
+                return undefined;
+            }
+            entry = step.value;
+        }
+        catch {
+            return undefined;
+        }
+        if (typeof entry !== 'object' || entry === null) {
+            continue;
+        }
+        let entryIsArray;
+        try {
+            entryIsArray = Array.isArray(entry);
+        }
+        catch {
+            continue;
+        }
+        if (entryIsArray) {
+            continue;
+        }
+        const child = entry;
+        let tag;
+        try {
+            tag = child.tag;
+        }
+        catch {
+            continue;
+        }
+        if (typeof tag !== 'string') {
+            continue;
+        }
+        const mapped = chatstatePresenceOf(tag, child);
+        if (mapped !== undefined) {
+            return mapped;
+        }
+    }
+};
+/** Longest announced presence name (the creds me.name bound). */
+const MAX_PRESENCE_NAME_LENGTH = 1024;
+// HB-914 addendum 11: control, C1, bidi and zero-width characters
+// are not display-name content (the creds me.name class) — a
+// custom port whose creds() bypasses the creds boundary could
+// otherwise announce them verbatim.
+const PRESENCE_NAME_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/**
+ * HB-914 addendum 11: the announced name is the '@'-stripped form,
+ * and it rides the stanza only when something remains — a name
+ * that strips to empty (or to whitespace, or past the length cap,
+ * or carrying forbidden bytes) is the unnamed session HB-1035
+ * addendum 14 announces without the attribute, never name="".
+ */
+const announcedPresenceName = (name) => {
+    if (typeof name !== 'string') {
+        return undefined;
+    }
+    const stripped = name.replace(/@/g, '');
+    if (stripped.trim().length === 0 || stripped.length > MAX_PRESENCE_NAME_LENGTH || PRESENCE_NAME_FORBIDDEN.test(stripped)) {
+        return undefined;
+    }
+    return stripped;
+};
+/**
+ * HB-899 addendum 11: a typeof verdict accepts a revoked callable
+ * as a live unsubscribe handle — every call then throws, so the
+ * subscription can never be released. A live function answers
+ * getPrototypeOf; a revoked one throws. Liveness is part of the
+ * handle verdict at start.
+ */
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+/** HB-1004 addendum 211: Array.isArray itself throws on a revoked proxy; an unreadable value is not an array. */
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+/** HB-1004 addendum 211: a revoked-proxy error makes the catch-block instanceof throw raw; an unprobeable value is not a KernelError. */
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
 };
 export class PresenceService {
     port;
@@ -135,13 +305,24 @@ export class PresenceService {
      * had already departed.
      */
     busEmit;
+    /**
+     * HB-1004 addendum 211: the port slots, snapshotted
+     * and bound at construction (the busEmit shape) —
+     * the constructor validated onNode/sendNode/creds
+     * once and every call site then read them live off
+     * the port, so a getter flipping after construction
+     * threw raw mid-send.
+     */
+    portOnNode;
+    portSendNode;
+    portCreds;
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
         // HB-814: refuse a missing port at construction with a
         // structured error instead of letting start() throw a raw
         // TypeError (mirrors the HB-776/HB-785 service guards).
-        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+        if (typeof port !== 'object' || port === null || isArrayValue(port)) {
             throw new KernelError('service/invalid-request', 'PresenceService requires a session port', {});
         }
         // HB-975 addendum 54: the required port slots
@@ -150,6 +331,7 @@ export class PresenceService {
         // sendPresenceUpdate died raw after the stanza
         // had departed. HB-1004 addendum 158: the slot
         // reads are pinned under a guard.
+        const boundSlots = new Map();
         for (const slot of ['onNode', 'sendNode', 'creds']) {
             let slotValue;
             try {
@@ -158,12 +340,21 @@ export class PresenceService {
             catch {
                 throw new KernelError('service/invalid-request', `PresenceService port.${slot} could not be read`, {});
             }
-            if (typeof slotValue !== 'function') {
+            if (!isLiveFunction(slotValue)) {
                 throw new KernelError('service/invalid-request', `PresenceService port.${slot} must be a function`, {});
             }
+            try {
+                boundSlots.set(slot, slotValue.bind(port));
+            }
+            catch {
+                throw new KernelError('service/invalid-request', `PresenceService port.${slot} could not be bound`, {});
+            }
         }
+        this.portOnNode = boundSlots.get('onNode');
+        this.portSendNode = boundSlots.get('sendNode');
+        this.portCreds = boundSlots.get('creds');
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
                 throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {});
             }
             let emitSlot;
@@ -173,10 +364,54 @@ export class PresenceService {
             catch {
                 throw new KernelError('service/invalid-request', 'PresenceService bus.emit could not be read', {});
             }
-            if (typeof emitSlot !== 'function') {
+            if (!isLiveFunction(emitSlot)) {
                 throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {});
             }
-            this.busEmit = emitSlot.bind(bus);
+            try {
+                this.busEmit = emitSlot.bind(bus);
+            }
+            catch {
+                throw new KernelError('service/invalid-request', 'PresenceService bus.emit could not be bound', {});
+            }
+        }
+    }
+    /**
+     * HB-1004 addendum 211: subscribe through the bound
+     * slot, wrapped — a host onNode throwing
+     * synchronously escaped start() raw instead of the
+     * structured refusal its handle verdicts take.
+     */
+    subscribePresence(tag, handler) {
+        let unsubscribe;
+        try {
+            unsubscribe = this.portOnNode(tag, handler);
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
+            }
+            throw new KernelError('service/invalid-request', 'PresenceService port onNode threw when subscribing', {});
+        }
+        if (!isLiveFunction(unsubscribe)) {
+            throw new KernelError('service/invalid-request', 'PresenceService port onNode must return an unsubscribe function', {});
+        }
+        return unsubscribe;
+    }
+    /**
+     * HB-1004 addendum 211: send through the bound slot,
+     * wrapped — a host sendNode throwing synchronously
+     * escaped raw; a structured failure passes through,
+     * anything else is the send verdict.
+     */
+    sendPresenceNode(node) {
+        try {
+            this.portSendNode(node);
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
+            }
+            throw new KernelError('service/send-failed', 'the session port threw when a presence stanza was sent', {});
         }
     }
     start() {
@@ -190,7 +425,15 @@ export class PresenceService {
         // started and a retry returned normally without ever
         // subscribing chatstate. On failure the first subscription
         // is rolled back and a retry starts from zero.
-        const presenceUnsubscribe = this.port.onNode('presence', (node) => {
+        const presenceUnsubscribe = this.subscribePresence('presence', (node) => {
+            // HB-899 addendum 11: a subscription whose handle
+            // was refused at start (or already released by
+            // dispose) stays registered at a port that handed
+            // back a dead handle — it must stay inert, never
+            // emit for a service that is not started.
+            if (this.presenceUnsubscribe === undefined) {
+                return;
+            }
             try {
                 this.handlePresence(node);
             }
@@ -199,17 +442,12 @@ export class PresenceService {
                 // that cannot be read is dropped, not thrown.
             }
         });
-        // HB-899 addendum 8: a non-function unsubscribe handle
-        // stored verbatim left dispose() unable to release the
-        // subscription — and a second start() subscribed again
-        // on top. Refuse it at start, before anything is
-        // committed, so a retry starts from zero.
-        if (typeof presenceUnsubscribe !== 'function') {
-            throw new KernelError('service/invalid-request', 'PresenceService port onNode must return an unsubscribe function', {});
-        }
         let chatstateUnsubscribe;
         try {
-            chatstateUnsubscribe = this.port.onNode('chatstate', (node) => {
+            chatstateUnsubscribe = this.subscribePresence('chatstate', (node) => {
+                if (this.chatstateUnsubscribe === undefined) {
+                    return;
+                }
                 try {
                     this.handleChatstate(node);
                 }
@@ -217,9 +455,6 @@ export class PresenceService {
                     // See above.
                 }
             });
-            if (typeof chatstateUnsubscribe !== 'function') {
-                throw new KernelError('service/invalid-request', 'PresenceService port onNode must return an unsubscribe function', {});
-            }
         }
         catch (error) {
             try {
@@ -290,7 +525,7 @@ export class PresenceService {
     }
     handleChatstate(node) {
         const from = peerId(node);
-        if (from === undefined || !Array.isArray(node.content)) {
+        if (from === undefined) {
             return;
         }
         // A group chatstate is addressed from the group JID, but the
@@ -317,12 +552,11 @@ export class PresenceService {
         // HB-795 addendum 29: the emitted actor is the
         // canonical spelling, like the presence sender.
         const actor = isGroupAddress(from) && hasParticipant ? canonicalSpelling(participant) : from;
-        for (const child of node.content) {
-            const mapped = chatstatePresence(child);
-            if (mapped !== undefined) {
-                this.emitPresence(actor, mapped);
-                return;
-            }
+        // HB-1004 addendum 210: the guarded walk pins each
+        // child's tag once and drops only the hostile child.
+        const mapped = firstChatstatePresence(node);
+        if (mapped !== undefined) {
+            this.emitPresence(actor, mapped);
         }
     }
     /**
@@ -336,23 +570,43 @@ export class PresenceService {
         let meId;
         let name;
         try {
-            const me = this.port.creds()?.me;
+            const me = this.portCreds()?.me;
             meId = me?.id;
             name = me?.name;
         }
         catch {
             throw new KernelError('service/not-authenticated', `cannot send a ${what} before the session identity is known`, {});
         }
-        if (!isNonBlankId(meId)) {
+        // HB-849 addendum 23: the outbound identity binds like
+        // the inbound sender — a group/newsletter/bare-domain
+        // me.id from a custom port departed as the chatstate
+        // `from` and keyed the self-echo under a ghost. A
+        // device or leading-zero spelling still binds (the
+        // emit canonicalises it); anything outside the user
+        // domains is an identity not known.
+        if (!isNonBlankId(meId) || !isUserAddress(meId)) {
             throw new KernelError('service/not-authenticated', `cannot send a ${what} before the session identity is known`, {});
         }
         return { id: meId, name };
     }
     emitPresence(id, lastKnownPresence) {
-        this.busEmit?.('presence.update', {
-            id,
-            presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
-        });
+        // HB-1004 addendum 209: a host emit that throws
+        // synchronously (or returns a rejecting
+        // thenable) loses this event only — it used to
+        // escape raw after the stanza had departed,
+        // failing a send that already landed.
+        if (this.busEmit === undefined) {
+            return;
+        }
+        try {
+            settleThenable(this.busEmit('presence.update', {
+                id,
+                presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
+            }));
+        }
+        catch {
+            // A throwing host bus loses this event only.
+        }
     }
     async sendPresenceUpdate(type, jid) {
         if (type === 'available' || type === 'unavailable') {
@@ -366,9 +620,13 @@ export class PresenceService {
             // the phantom empty-id presence.update HB-686 prevents
             // (and a non-string name would throw raw on replace).
             const { id: meId, name } = this.snapshotIdentity('presence update');
-            this.port.sendNode({
+            // HB-914 addendum 11: strip first, then judge —
+            // a name of '@' used to depart as name="" present
+            // but empty.
+            const announcedName = announcedPresenceName(name);
+            this.sendPresenceNode({
                 tag: 'presence',
-                attrs: { type, ...(typeof name === 'string' && name ? { name: name.replace(/@/g, '') } : {}) }
+                attrs: { type, ...(announcedName !== undefined ? { name: announcedName } : {}) }
             });
             // HB-795 addendum 38: the self-echo rode the creds
             // id verbatim — a device-form own id keyed the
@@ -401,7 +659,7 @@ export class PresenceService {
         // address departed as a chatstate target.
         const target = canonicalPresenceTarget(jid, true);
         const { id: meId } = this.snapshotIdentity('chatstate');
-        this.port.sendNode({
+        this.sendPresenceNode({
             tag: 'chatstate',
             // HB-795 addendum 42: the target and the self-echo
             // depart canonical, but `from` rode verbatim — a
@@ -430,7 +688,7 @@ export class PresenceService {
         // canonical spelling instead of departing
         // verbatim to a group or ghost address.
         const target = canonicalPresenceTarget(jid, false);
-        this.port.sendNode({
+        this.sendPresenceNode({
             tag: 'presence',
             attrs: { to: target, type: 'subscribe' }
         });

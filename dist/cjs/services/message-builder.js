@@ -78,7 +78,36 @@ const buildForBuilder = (holder, content, deferred) => {
     return built;
 };
 // ---- input guards --------------------------------------------------------------
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 const reqText = (value, what, max = MAX_BUILDER_TEXT_LENGTH) => {
     // HB-1018 add. 6: a whitespace-only label/id/code (or body)
     // passed the length-only guard and encoded as a ghost
@@ -182,7 +211,7 @@ const sendVia = async (sender, jidInput, built) => {
     // fix, rich/sticker): a non-object sender, or one without a
     // send() method, would otherwise throw a raw TypeError out of
     // every builder's send().
-    if (typeof sender !== 'object' || sender === null || Array.isArray(sender)) {
+    if (typeof sender !== 'object' || sender === null || isArrayValue(sender)) {
         return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
     }
     // HB-1004 addendum 64: read sender.send exactly once and pin
@@ -261,11 +290,11 @@ class AIRichBuilder {
         // rewrite a built message.
         let copied;
         try {
-            if (!Array.isArray(rows)) {
+            if (!isArrayValue(rows)) {
                 fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
             }
             copied = rows.map((row) => {
-                if (!Array.isArray(row)) {
+                if (!isArrayValue(row)) {
                     return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
                 }
                 return [...row].map((cell) => {
@@ -277,7 +306,7 @@ class AIRichBuilder {
             });
         }
         catch (err) {
-            if (err instanceof errors_js_1.KernelError) {
+            if (isKernelErrorValue(err)) {
                 throw err;
             }
             return fail('builder-invalid-input', 'table rows could not be read (an accessor threw)', { what: 'rows' });
@@ -292,7 +321,7 @@ class AIRichBuilder {
         // refused at build() time.
         let copied;
         try {
-            if (!Array.isArray(suggestions)) {
+            if (!isArrayValue(suggestions)) {
                 fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' });
             }
             copied = [...suggestions].map((suggestion) => {
@@ -303,7 +332,7 @@ class AIRichBuilder {
             });
         }
         catch (err) {
-            if (err instanceof errors_js_1.KernelError) {
+            if (isKernelErrorValue(err)) {
                 throw err;
             }
             return fail('builder-invalid-input', 'suggestions could not be read (an accessor threw)', { what: 'suggestions' });
@@ -544,7 +573,7 @@ class CarouselBuilder {
         // caller's array and then spreading it let a getter
         // element answer a real card at validation and null
         // at the spread, so build() died with a raw TypeError.
-        if (!Array.isArray(cards)) {
+        if (!isArrayValue(cards)) {
             fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' });
         }
         // HB-982 addendum 14: bounded snapshot — the cap is
@@ -580,7 +609,7 @@ class CarouselBuilder {
                 fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
             }
             const rawDeferred = record['deferred'];
-            if (!Array.isArray(rawDeferred)) {
+            if (!isArrayValue(rawDeferred)) {
                 fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' });
             }
             // HB-982 addendum 14: deferred facets per card are a

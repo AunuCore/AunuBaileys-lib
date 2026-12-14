@@ -65,6 +65,20 @@ export declare class IdentityMap {
     constructor(maxEntries?: number);
     private stripDevice;
     /**
+     * HB-1039 addendum 2: the map key canonicalises the
+     * server — 'hosted' and 's.whatsapp.net' are one PN
+     * class, 'hosted.lid' and 'lid' one LID class, but
+     * the verbatim key split them: a hosted pair was
+     * invisible to the plain-form lookups in-tree
+     * consumers guess, and a hosted claim beside a plain
+     * pair minted a second, divergent mapping for the
+     * same digits. Keys ride the plain server; the form
+     * a link stated is kept beside the pair and answers
+     * lookups, so a hosted peer still answers in its
+     * hosted form.
+     */
+    private canonicalKey;
+    /**
      * The PN currently mapped to `lid`, or undefined. The index entry
      * is trusted only while the primary still holds the same pair —
      * a stale index entry (its pair evicted without a delivered

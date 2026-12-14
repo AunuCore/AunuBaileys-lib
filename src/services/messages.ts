@@ -54,13 +54,14 @@ import type { BuildOutgoingResult, MentionFormat } from './content.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { isInteropJid, parseInteropJid } from './interop.js'
-import { stanzaErrorOf } from './iq.js'
+import { requireIqResult, SERVER_JID, stanzaErrorOf } from './iq.js'
 import { decryptMessageEdit, isEncryptedMessageEdit } from './message-edit.js'
 import { parseMsmsgBotMessage, type MsmsgBotMessageResult } from './meta-ai.js'
 import {
 	buildSenderKeyDistributionProto,
 	contentKindOf,
 	parseMessageProto,
+	wrapDeviceSentMessageBytes,
 	type AppStateSyncKeyShareInput,
 	type ContentInput,
 	type DeleteInput,
@@ -119,6 +120,10 @@ export interface StoredMessage {
 	allowLidWhenPnUnknown?: boolean
 	legacyInteractive?: boolean
 	mentionFormat?: MentionFormat
+	/** Fan-out decisions of the original send (HB-1057), replayed by a retry-receipt re-send so it reaches the same devices and status audience. */
+	peerDevices?: string[]
+	ownDevices?: string[]
+	statusAudience?: string[]
 	/** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
 	botMsmsg?: boolean
 	/** Receive-side only (HB-1038): the stanza carried a bot msmsg payload beside its ciphertext whose decryption has not succeeded yet (secret transiently absent or rotated). The delivery receipt is withheld while this stands, and a redelivery retries the payload instead of being swallowed by dedup. Cleared when the payload decrypts and is announced. */
@@ -173,11 +178,54 @@ export interface MessageStore {
  * structured invalid-input refusal instead of letting the raw
  * host throw escape the constructor snapshot.
  */
+/**
+ * HB-1004 addendum 222: `Array.isArray` itself throws on a
+ * revoked proxy, so the bare shape probes at the constructor
+ * boundary leaked a raw TypeError where every other verdict
+ * there is the structured invalid-input refusal. A value
+ * that cannot answer IsArray is not an array: false lets
+ * the site's structured refusal (or the hostRead behind it)
+ * speak instead.
+ */
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+/**
+ * HB-1004 addendum 223: `typeof fn === 'function'` accepts a
+ * revoked callable proxy — the verdict passes, then the
+ * `.bind` that pins the snapshot throws raw out of the
+ * constructor (or a seam is silently dead from
+ * construction). A live function answers getPrototypeOf; a
+ * revoked one throws. Liveness is part of the function
+ * verdict at this boundary.
+ */
+const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 const hostRead = <T>(read: () => T): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		// HB-1004 addendum 224: the caught value itself may
+		// be a revoked proxy a host getter threw — asking
+		// `instanceof` about it throws afresh and replaces
+		// this structured refusal with a raw TypeError.
+		if (isKernelErrorValue(error)) {
 			throw error
 		}
 
@@ -567,7 +615,7 @@ const copyStoredValue = (
 				copy.push(copyStoredValue(entry, seen, depth + 1, budget))
 			}
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelErrorValue(error)) {
 				throw error
 			}
 
@@ -888,6 +936,21 @@ export type MessagesEventMap = {
 		timestamp?: number
 		pushName?: string
 	}
+	/**
+	 * A peer bundle fetch for send-time session establishment
+	 * failed (HB-1056): the send falls back to the permanent
+	 * no-session verdict, and this event names the fetch as
+	 * the reason instead of leaving the host to guess why a
+	 * first send to a reachable peer dead-lettered.
+	 */
+	'messages.bundle-fetch-failed': { chatId: string; peerId: string; code: string }
+	/**
+	 * One device of a per-device fan-out could not be encrypted
+	 * for (HB-1057): the stanza still left for the devices that
+	 * succeeded, and this event names the skipped device —
+	 * its copy recovers through the retry-receipt path.
+	 */
+	'messages.fanout-failed': { chatId: string; device: string; code: string }
 }
 
 export interface SendOptions {
@@ -930,6 +993,32 @@ export interface SendOptions {
 	groupMembers?: string[]
 	/** Pre-key bundles for group members without an established 1:1 session, keyed by session peer id (sessionPeerIdFromJid(member)); bare peer-name keys (peerIdFromJid(member)) are still honoured (HB-1045). */
 	groupPeerBundles?: Record<string, PeerPreKeyBundle>
+	/**
+	 * Device JIDs of the 1:1 peer's account to fan this send out
+	 * to (HB-1057): one `<participants>` entry per device, each
+	 * encrypted under that device's own session. Entries naming
+	 * another account are refused. When absent, the service's
+	 * device roster (noteDevices / the deviceRoster option)
+	 * supplies the list; with no roster the send keeps the
+	 * single-device shape addressed to the target as before.
+	 */
+	peerDevices?: string[]
+	/**
+	 * Our own other device JIDs to receive a deviceSentMessage
+	 * copy of this send (HB-1057), so the sent message appears
+	 * on our companion devices. Entries naming another account
+	 * are refused; the sending device itself is skipped. When
+	 * absent, the device roster supplies the list.
+	 */
+	ownDevices?: string[]
+	/**
+	 * Recipient JIDs for a status post (target
+	 * `status@broadcast`, HB-1057): the status stanza fans out
+	 * per recipient device through the same participants path
+	 * as a 1:1 send. A status send without an audience is
+	 * refused — there is nobody to encrypt for.
+	 */
+	statusAudience?: string[]
 }
 
 export interface MessagesServiceOptions {
@@ -976,6 +1065,15 @@ export interface MessagesServiceOptions {
 	historySyncProcessor?: {
 		handleNotification(input: { notification: HistorySyncNotificationInput; fromMe: boolean }): Promise<boolean>
 	}
+	/**
+	 * Host-supplied device roster (HB-1057): answers the device
+	 * JIDs of one account (a peer's, or our own) for per-device
+	 * fan-out. Consulted when a send names no explicit device
+	 * list and the service's noted roster (noteDevices) holds
+	 * none. A failing or malformed answer degrades to the
+	 * single-device send, never a raw escape.
+	 */
+	deviceRoster?: (jid: string) => string[] | undefined | Promise<string[] | undefined>
 }
 
 const DEDUP_LIMIT = 10_000
@@ -1201,6 +1299,18 @@ const MAX_DISTRIBUTION_GROUPS = 1_000
  * re-distribution, which is always safe.
  */
 const MAX_DISTRIBUTION_MEMBERS = 1_024
+/** Devices one 1:1 fan-out encrypts for (HB-1057): a peer account's linked devices are a handful in practice; the cap bounds the per-send encrypt/fetch work one roster answer can demand. */
+const MAX_FANOUT_DEVICES = 64
+/** Status audience accounts one post fans out to (HB-1057), mirroring the group-member bound. */
+const MAX_STATUS_AUDIENCE = 256
+/** Accounts whose device roster noteDevices remembers (HB-1057); oldest-first eviction — an evicted roster only costs the single-device fallback until the next devices notice. */
+const MAX_DEVICE_ROSTERS = 1_000
+/** Failed bundle fetches remembered (HB-1056): within the TTL a peer slot's fetch is not retried, so a send retry loop cannot hammer the encrypt iq for a peer the server just refused. */
+const MAX_BUNDLE_FETCH_FAILURES = 1_000
+const BUNDLE_FETCH_FAILURE_TTL_MS = 30_000
+/** Timeout for one peer bundle fetch iq (HB-1056); the query port's own default applies when it is shorter. */
+const BUNDLE_FETCH_TIMEOUT_MS = 15_000
+
 const pruneDistributionMembers = (members: Set<string>): void => {
 	while (members.size > MAX_DISTRIBUTION_MEMBERS) {
 		const oldest = members.values().next().value
@@ -1307,16 +1417,21 @@ const validatedHoldersSnapshot = (
  * member costs one sequential 1:1 encryption plus one
  * distribution stanza — each with its own retry budget — inside
  * the single per-chat lock, so an unbounded list is unbounded
- * crypto and network work per send(). The broadcast path already
- * caps its recipient list at 256; the group path takes the same
- * bound.
+ * crypto and network work per send(). HB-970 addendum 2: the
+ * bound aligns with the recorded roster ceiling
+ * (MAX_PARTICIPANTS in the group service) — the earlier 256,
+ * borrowed from the broadcast recipient cap, made every
+ * legitimate group above 256 members unsendable, and naming a
+ * subset instead would starve the members outside it of the
+ * sender-key distribution. The list stays bounded by the
+ * roster ceiling itself.
  */
-const MAX_GROUP_MEMBERS = 256
+const MAX_GROUP_MEMBERS = 1024
 /**
  * Cap on caller-supplied address/id strings (HB-982 addendum 28):
  * a chat JID, a message id and a group member are short by
  * construction — a 200.000-character value used to frame, encrypt
- * and commit verbatim. 256 matches the member-list bound above.
+ * and commit verbatim.
  */
 const MAX_CALLER_STRING_LENGTH = 256
 /** Per-message cap on 1:1 retry-receipt re-sends: a peer that keeps asking beyond this is answered with 'retry-limit', not another copy. */
@@ -1494,11 +1609,75 @@ const canonicalContentKey = (value: unknown, depth = 0, ancestors = new Set<obje
 	}
 }
 
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// value, which throws afresh on a revoked proxy — inside a
+// catch or classifier that exists to produce the structured
+// verdict, the raw TypeError replaced it.
+const isKernelErrorValue = (err: unknown): err is KernelError => {
+	try {
+		return err instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 224: the same revoked-value guard for the
+// SignalError and transient-family questions the send/receive
+// classifiers ask — a host provider throwing a revoked proxy
+// made `instanceof` throw afresh inside the classification,
+// replacing the structured verdict it exists to produce.
+const isSignalErrorValue = (err: unknown): err is SignalError => {
+	try {
+		return err instanceof SignalError
+	} catch {
+		return false
+	}
+}
+
+const isTransientErrorValue = (err: unknown): boolean => {
+	try {
+		return err instanceof TransportError || err instanceof SessionError || err instanceof SignalError
+	} catch {
+		return false
+	}
+}
+
+/**
+ * A MAC failure the provider classified into the validation
+ * family (HB-609 addendum 79): the in-tree provider maps a
+ * MAC failure on a known or fresh receiving chain, a pre-key
+ * envelope's inner MAC, and a group ciphertext that does not
+ * decrypt under its derived message key onto
+ * 'signal/invalid-ciphertext' (addenda 35/40/41 and the
+ * group arm of addendum 28). The code alone does not name
+ * the MAC class — the same code carries the closed-chain,
+ * version-byte and envelope-shape verdicts (addenda 22/30/80)
+ * that must never escalate — so the provider's MAC wording
+ * is the discriminator, the same evidence style
+ * isNoSessionSignalError already relies on. A single MAC
+ * failure is indistinguishable from transit corruption; a
+ * consecutive run of them is the signature of a stored
+ * chain that has diverged from the peer's, which the
+ * validation branch used to wedge forever.
+ */
+const isMacValidationFailure = (err: unknown): boolean => {
+	if (errorCodeOf(err) !== 'signal/invalid-ciphertext') {
+		return false
+	}
+
+	const message = safeErrorMessage(err)
+	return (
+		message.includes('fails its MAC') ||
+		message.includes('fails its inner MAC') ||
+		message.includes('does not decrypt under the derived message key')
+	)
+}
+
 const errorCodeOf = (err: unknown): string => {
 	// HB-1004 addenda 108/109: read the code defensively — a
 	// throwing code getter escaped this classifier raw and
 	// silenced the receipt-failed/commit-failed events it feeds.
-	if (err instanceof KernelError) {
+	if (isKernelErrorValue(err)) {
 		return safeErrorCode(err) ?? 'messages/unknown-error'
 	}
 
@@ -1506,7 +1685,7 @@ const errorCodeOf = (err: unknown): string => {
 }
 
 const isPermanent = (err: unknown): boolean => {
-	if (err instanceof KernelError) {
+	if (isKernelErrorValue(err)) {
 		// HB-1004 addendum 109: pin the code once, read safely —
 		// re-reading a flipping/throwing code getter classified
 		// one failure under several codes at once.
@@ -1583,8 +1762,7 @@ const isCallerInputPreFrameError = (err: unknown): boolean => {
 	)
 }
 
-const isTransient = (err: unknown): boolean =>
-	err instanceof TransportError || err instanceof SessionError || err instanceof SignalError
+const isTransient = (err: unknown): boolean => isTransientErrorValue(err)
 
 /**
  * True only for a SignalError that genuinely means "no session
@@ -1597,7 +1775,7 @@ const isTransient = (err: unknown): boolean =>
  * as itself, never be re-labelled 'messages/no-session' permanent.
  */
 const isNoSessionSignalError = (err: unknown): err is SignalError =>
-	err instanceof SignalError &&
+	isSignalErrorValue(err) &&
 	((safeErrorCode(err) ?? '').includes('no-session') || /no sessions?\b/i.test(safeErrorMessage(err)))
 
 /**
@@ -1614,7 +1792,7 @@ const isNoSessionSignalError = (err: unknown): err is SignalError =>
  * burning the whole send retry budget on an identical failure.
  */
 const isCorruptSessionSignalError = (err: unknown): err is SignalError =>
-	err instanceof SignalError && safeErrorCode(err) === 'signal/corrupt-session'
+	isSignalErrorValue(err) && safeErrorCode(err) === 'signal/corrupt-session'
 
 /**
  * Failure codes of a retry-receipt re-send that prove no frame ever
@@ -2256,7 +2434,7 @@ const canonicalReceiptAddress = (jid: string): string => {
 const RECORDED_RECEIPT_TYPES: ReadonlySet<string> = new Set(['read', 'read-self', 'played', 'played-self', 'sender', 'retry', 'mediaretry'])
 
 const assertValidGroupMembers = (members: unknown): void => {
-	if (!Array.isArray(members)) {
+	if (!isArrayValue(members)) {
 		throw new KernelError('messages/invalid-input', 'send option groupMembers must be an array of member JIDs when supplied', {
 			groupMembersType: typeof members
 		})
@@ -2808,6 +2986,14 @@ export class MessagesService implements DomainService {
 	private readonly portCredsFn: SessionPort['creds']
 	private readonly portSendNode: SessionPort['sendNode']
 	private readonly portSendNodeTracked: ((node: BinaryNode) => Promise<void>) | undefined
+	/** The port's iq query, snapshotted when offered (HB-1056): peer bundle fetches ride it. Absent on a port without query — session establishment then stays caller/receipt driven, exactly as before. */
+	private readonly portQuery: ((node: BinaryNode, timeoutMs?: number) => Promise<BinaryNode>) | undefined
+	/** Host device roster (HB-1057), snapshotted at construction like every other host callback. */
+	private readonly deviceRosterFn: MessagesServiceOptions['deviceRoster']
+	/** Device rosters noted through noteDevices (HB-1057), keyed by canonical peer name; bounded oldest-first. */
+	private readonly deviceRosters = new BoundedMap<string, string[]>({ maxEntries: MAX_DEVICE_ROSTERS })
+	/** Peer slots whose last bundle fetch failed, with the failure time (HB-1056): the fetch is not retried inside the TTL. */
+	private readonly bundleFetchFailures = new BoundedMap<string, number>({ maxEntries: MAX_BUNDLE_FETCH_FAILURES })
 	/** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
 	private readonly portNoteAppStateSyncKeyShare: SessionPort['noteAppStateSyncKeyShare']
 	private readonly portNoteHistorySyncCommitted: SessionPort['noteHistorySyncCommitted']
@@ -3183,6 +3369,21 @@ export class MessagesService implements DomainService {
 		}
 	})
 	/**
+	 * Consecutive MAC-failure counts per (chat, canonical
+	 * peer) channel (HB-609 addendum 79): the persistence
+	 * accounting for the validation-class MAC failures the
+	 * strike counter above never sees. Keyed and tiered
+	 * exactly like the strike counts, and reset by the same
+	 * successful decrypt.
+	 */
+	private readonly macFailuresEvicted = new BoundedMap<string, number>({ maxEntries: RETRY_COUNT_LIMIT })
+	private readonly macFailures = new BoundedMap<string, number>({
+		maxEntries: RETRY_COUNT_LIMIT,
+		onEvict: (key, value) => {
+			this.macFailuresEvicted.set(key, value)
+		}
+	})
+	/**
 	 * Ids of messages that DECRYPTED but failed to parse (HB-609
 	 * addendum 4), keyed chat + canonical sender + id. A parse
 	 * failure is never committed and draws no receipt, so the
@@ -3384,11 +3585,11 @@ export class MessagesService implements DomainService {
 		// only an omitted/undefined options argument, never null.)
 		// HB-975 addenda 22/28/33: an array is not a port, an
 		// options record, or a bus.
-		if (port === null || port === undefined || typeof port !== 'object' || Array.isArray(port)) {
+		if (port === null || port === undefined || typeof port !== 'object' || isArrayValue(port)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService requires a session port object')
 		}
 
-		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+		if (options === null || typeof options !== 'object' || isArrayValue(options)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService options must be an object when supplied')
 		}
 
@@ -3410,9 +3611,9 @@ export class MessagesService implements DomainService {
 			bus === null ||
 			bus === undefined ||
 			typeof bus !== 'object' ||
-			Array.isArray(bus) ||
-			typeof busOn !== 'function' ||
-			typeof busEmit !== 'function'
+			isArrayValue(bus) ||
+			!isLiveFunction(busOn) ||
+			!isLiveFunction(busEmit)
 		) {
 			throw new KernelError('messages/invalid-input', 'MessagesService requires an event bus with on() and emit() methods')
 		}
@@ -3421,6 +3622,7 @@ export class MessagesService implements DomainService {
 		const portCreds: unknown = hostRead(() => port.creds)
 		const portSendNode: unknown = hostRead(() => port.sendNode)
 		const portSendNodeTracked: unknown = hostRead(() => (port as SessionPort & TrackedSendPort).sendNodeTracked)
+		const portQuery: unknown = hostRead(() => port.query)
 		const portNoteAppStateSyncKeyShare: unknown = hostRead(() => port.noteAppStateSyncKeyShare)
 		const portNoteHistorySyncCommitted: unknown = hostRead(() => port.noteHistorySyncCommitted)
 		const portIdentity: unknown = hostRead(() => port.identity)
@@ -3439,10 +3641,10 @@ export class MessagesService implements DomainService {
 			portIdentity === null ||
 			portIdentity === undefined ||
 			typeof portIdentity !== 'object' ||
-			Array.isArray(portIdentity) ||
-			typeof identityMethods.pnFor !== 'function' ||
-			typeof identityMethods.lidFor !== 'function' ||
-			typeof identityMethods.linkAltClaim !== 'function'
+			isArrayValue(portIdentity) ||
+			!isLiveFunction(identityMethods.pnFor) ||
+			!isLiveFunction(identityMethods.lidFor) ||
+			!isLiveFunction(identityMethods.linkAltClaim)
 		) {
 			throw new KernelError(
 				'messages/invalid-input',
@@ -3463,7 +3665,7 @@ export class MessagesService implements DomainService {
 		// degradation all dereference it — and a port without it used
 		// to pass construction, then throw a raw TypeError out of the
 		// first send() and dead-letter as messages/unknown-error.
-		if (typeof portOnNode !== 'function' || typeof portCreds !== 'function' || typeof portSendNode !== 'function') {
+		if (!isLiveFunction(portOnNode) || !isLiveFunction(portCreds) || !isLiveFunction(portSendNode)) {
 			throw new KernelError(
 				'messages/invalid-input',
 				'MessagesService requires a session port with onNode(), creds() and sendNode() methods'
@@ -3472,17 +3674,25 @@ export class MessagesService implements DomainService {
 
 		// HB-975 addendum 22: a present-but-non-function tracked
 		// send silently degraded to the untracked path.
-		if (portSendNodeTracked !== undefined && typeof portSendNodeTracked !== 'function') {
+		if (portSendNodeTracked !== undefined && !isLiveFunction(portSendNodeTracked)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService port sendNodeTracked must be a function when supplied')
+		}
+
+		// HB-1056: the iq query joins the same optional boundary
+		// — absent means bundle fetches stay unavailable (the
+		// pre-existing caller/receipt-driven establishment),
+		// present-but-not-a-function is a host mistake.
+		if (portQuery !== undefined && !isLiveFunction(portQuery)) {
+			throw new KernelError('messages/invalid-input', 'MessagesService port query must be a function when supplied')
 		}
 
 		// HB-1035 addendum 14: the optional app-state ports take
 		// the same present-but-non-function refusal.
-		if (portNoteAppStateSyncKeyShare !== undefined && typeof portNoteAppStateSyncKeyShare !== 'function') {
+		if (portNoteAppStateSyncKeyShare !== undefined && !isLiveFunction(portNoteAppStateSyncKeyShare)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService port noteAppStateSyncKeyShare must be a function when supplied')
 		}
 
-		if (portNoteHistorySyncCommitted !== undefined && typeof portNoteHistorySyncCommitted !== 'function') {
+		if (portNoteHistorySyncCommitted !== undefined && !isLiveFunction(portNoteHistorySyncCommitted)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService port noteHistorySyncCommitted must be a function when supplied')
 		}
 
@@ -3517,18 +3727,18 @@ export class MessagesService implements DomainService {
 			signal === null ||
 			signal === undefined ||
 			typeof signal !== 'object' ||
-			Array.isArray(signal) ||
-			typeof signalMethods.encryptForPeer !== 'function' ||
-			typeof signalMethods.encryptForGroup !== 'function' ||
-			typeof signalMethods.createGroupSession !== 'function' ||
-			typeof signalMethods.processPeerBundle !== 'function' ||
-			typeof signalMethods.decryptFromPeer !== 'function' ||
-			typeof signalMethods.decryptFromGroup !== 'function' ||
-			typeof signalMethods.processGroupDistribution !== 'function' ||
-			typeof signalMethods.resetPeer !== 'function' ||
-			typeof signalMethods.ownPreKeyBundle !== 'function' ||
-			typeof signalMethods.identityKeyPair !== 'function' ||
-			typeof signalMethods.registrationId !== 'function'
+			isArrayValue(signal) ||
+			!isLiveFunction(signalMethods.encryptForPeer) ||
+			!isLiveFunction(signalMethods.encryptForGroup) ||
+			!isLiveFunction(signalMethods.createGroupSession) ||
+			!isLiveFunction(signalMethods.processPeerBundle) ||
+			!isLiveFunction(signalMethods.decryptFromPeer) ||
+			!isLiveFunction(signalMethods.decryptFromGroup) ||
+			!isLiveFunction(signalMethods.processGroupDistribution) ||
+			!isLiveFunction(signalMethods.resetPeer) ||
+			!isLiveFunction(signalMethods.ownPreKeyBundle) ||
+			!isLiveFunction(signalMethods.identityKeyPair) ||
+			!isLiveFunction(signalMethods.registrationId)
 		) {
 			throw new KernelError(
 				'messages/invalid-input',
@@ -3538,7 +3748,7 @@ export class MessagesService implements DomainService {
 
 		// HB-975 addendum 22: peerSessionInfo is optional, but a
 		// present non-function silently became "no session info".
-		if (signalMethods.peerSessionInfo !== undefined && typeof signalMethods.peerSessionInfo !== 'function') {
+		if (signalMethods.peerSessionInfo !== undefined && !isLiveFunction(signalMethods.peerSessionInfo)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService signal peerSessionInfo must be a function when supplied')
 		}
 
@@ -3549,7 +3759,7 @@ export class MessagesService implements DomainService {
 		// bound fallback below fails closed when a membership
 		// shrink actually demands a rotation the provider
 		// cannot perform.
-		if (signalMethods.rotateGroupSession !== undefined && typeof signalMethods.rotateGroupSession !== 'function') {
+		if (signalMethods.rotateGroupSession !== undefined && !isLiveFunction(signalMethods.rotateGroupSession)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService signal rotateGroupSession must be a function when supplied')
 		}
 
@@ -3557,15 +3767,15 @@ export class MessagesService implements DomainService {
 		// the same optional boundary — absent means departure
 		// detection stays in service memory, present-but-not-a-
 		// function is a host mistake.
-		if (signalMethods.loadGroupSenderKeyHolders !== undefined && typeof signalMethods.loadGroupSenderKeyHolders !== 'function') {
+		if (signalMethods.loadGroupSenderKeyHolders !== undefined && !isLiveFunction(signalMethods.loadGroupSenderKeyHolders)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService signal loadGroupSenderKeyHolders must be a function when supplied')
 		}
 
-		if (signalMethods.saveGroupSenderKeyHolders !== undefined && typeof signalMethods.saveGroupSenderKeyHolders !== 'function') {
+		if (signalMethods.saveGroupSenderKeyHolders !== undefined && !isLiveFunction(signalMethods.saveGroupSenderKeyHolders)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService signal saveGroupSenderKeyHolders must be a function when supplied')
 		}
 
-		this.peerSessionInfoAvailable = typeof signalMethods.peerSessionInfo === 'function'
+		this.peerSessionInfoAvailable = isLiveFunction(signalMethods.peerSessionInfo)
 
 		const optNow: unknown = hostRead(() => options.now)
 		const optSleep: unknown = hostRead(() => options.sleep)
@@ -3575,18 +3785,19 @@ export class MessagesService implements DomainService {
 		const optBotMessageSecret: unknown = hostRead(() => options.botMessageSecret)
 		const optViewOnceResend: unknown = hostRead(() => options.viewOnceResend)
 		const optHistorySyncProcessor: unknown = hostRead(() => options.historySyncProcessor)
+		const optDeviceRoster: unknown = hostRead(() => options.deviceRoster)
 		// The injected clock/wait are validated like lockTimeoutMs
 		// below (HB-676 addendum 2): a non-function now/sleep used
 		// to pass construction and then throw a raw TypeError out
 		// of public methods — and, on the receive path, wedge a
 		// sender's queue behind its watchdog with the stanza lost.
-		if (optNow !== undefined && typeof optNow !== 'function') {
+		if (optNow !== undefined && !isLiveFunction(optNow)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService option now must be a function when supplied', {
 				nowType: typeof optNow
 			})
 		}
 
-		if (optSleep !== undefined && typeof optSleep !== 'function') {
+		if (optSleep !== undefined && !isLiveFunction(optSleep)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService option sleep must be a function when supplied', {
 				sleepType: typeof optSleep
 			})
@@ -3609,22 +3820,22 @@ export class MessagesService implements DomainService {
 		if (
 			storeCandidate === null ||
 			typeof storeCandidate !== 'object' ||
-			Array.isArray(storeCandidate) ||
-			typeof storeUpsert !== 'function' ||
-			typeof storeGet !== 'function'
+			isArrayValue(storeCandidate) ||
+			!isLiveFunction(storeUpsert) ||
+			!isLiveFunction(storeGet)
 		) {
 			throw new KernelError('messages/invalid-input', 'MessagesService option store must be an object with upsert() and get() methods', {
 				storeType: typeof optStore
 			})
 		}
 
-		if (storeGetInbound !== undefined && typeof storeGetInbound !== 'function') {
+		if (storeGetInbound !== undefined && !isLiveFunction(storeGetInbound)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService option store getInbound must be a function when supplied', {
 				getInboundType: typeof storeGetInbound
 			})
 		}
 
-		if (optBotMessageSecret !== undefined && typeof optBotMessageSecret !== 'function') {
+		if (optBotMessageSecret !== undefined && !isLiveFunction(optBotMessageSecret)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService option botMessageSecret must be a function when supplied', {
 				botMessageSecretType: typeof optBotMessageSecret
 			})
@@ -3639,8 +3850,8 @@ export class MessagesService implements DomainService {
 			optHistorySyncProcessor !== undefined &&
 			(optHistorySyncProcessor === null ||
 				typeof optHistorySyncProcessor !== 'object' ||
-				Array.isArray(optHistorySyncProcessor) ||
-				typeof historyHandleNotification !== 'function')
+				isArrayValue(optHistorySyncProcessor) ||
+				!isLiveFunction(historyHandleNotification))
 		) {
 			throw new KernelError(
 				'messages/invalid-input',
@@ -3668,6 +3879,12 @@ export class MessagesService implements DomainService {
 			})
 		}
 
+		if (optDeviceRoster !== undefined && !isLiveFunction(optDeviceRoster)) {
+			throw new KernelError('messages/invalid-input', 'MessagesService option deviceRoster must be a function when supplied', {
+				deviceRosterType: typeof optDeviceRoster
+			})
+		}
+
 		if (optViewOnceResend !== undefined && typeof optViewOnceResend !== 'boolean') {
 			throw new KernelError('messages/invalid-input', 'MessagesService option viewOnceResend must be a boolean when supplied', {
 				viewOnceResendType: typeof optViewOnceResend
@@ -3680,15 +3897,19 @@ export class MessagesService implements DomainService {
 		this.portCredsFn = (portCreds as SessionPort['creds']).bind(port)
 		this.portSendNode = (portSendNode as SessionPort['sendNode']).bind(port)
 		this.portSendNodeTracked =
-			typeof portSendNodeTracked === 'function'
+			isLiveFunction(portSendNodeTracked)
 				? (node: BinaryNode) => adoptThenable((portSendNodeTracked as (node: BinaryNode) => Promise<void>).call(port, node))
 				: undefined
+		this.portQuery =
+			isLiveFunction(portQuery)
+				? (node: BinaryNode, timeoutMs?: number) => adoptThenable((portQuery as SessionPort['query']).call(port, node, timeoutMs))
+				: undefined
 		this.portNoteAppStateSyncKeyShare =
-			typeof portNoteAppStateSyncKeyShare === 'function'
+			isLiveFunction(portNoteAppStateSyncKeyShare)
 				? (keys) => adoptThenable((portNoteAppStateSyncKeyShare as NonNullable<SessionPort['noteAppStateSyncKeyShare']>).call(port, keys))
 				: undefined
 		this.portNoteHistorySyncCommitted =
-			typeof portNoteHistorySyncCommitted === 'function'
+			isLiveFunction(portNoteHistorySyncCommitted)
 				? () => (portNoteHistorySyncCommitted as NonNullable<SessionPort['noteHistorySyncCommitted']>).call(port)
 				: undefined
 		this.portIdentity = {
@@ -3724,7 +3945,7 @@ export class MessagesService implements DomainService {
 			// the group silently, so the shrink-triggered
 			// rotation refuses the send instead.
 			rotateGroupSession:
-				typeof signalMethods.rotateGroupSession === 'function'
+				isLiveFunction(signalMethods.rotateGroupSession)
 					? adoptSignalMethod((signalMethods.rotateGroupSession as SignalProvider['rotateGroupSession']).bind(signal))
 					: async () => {
 							throw new KernelError(
@@ -3741,7 +3962,7 @@ export class MessagesService implements DomainService {
 			identityKeyPair: adoptSignalMethod((signalMethods.identityKeyPair as SignalProvider['identityKeyPair']).bind(signal)),
 			registrationId: adoptSignalMethod((signalMethods.registrationId as SignalProvider['registrationId']).bind(signal)),
 			peerSessionInfo:
-				typeof signalMethods.peerSessionInfo === 'function'
+				isLiveFunction(signalMethods.peerSessionInfo)
 					? adoptSignalMethod((signalMethods.peerSessionInfo as SignalProvider['peerSessionInfo']).bind(signal))
 					: async () => undefined,
 			// HB-1044 addendum 1: a provider without the holder
@@ -3749,13 +3970,13 @@ export class MessagesService implements DomainService {
 			// then lives in this service's memory only, exactly
 			// the pre-addendum behaviour.
 			loadGroupSenderKeyHolders:
-				typeof signalMethods.loadGroupSenderKeyHolders === 'function'
+				isLiveFunction(signalMethods.loadGroupSenderKeyHolders)
 					? adoptSignalMethod(
 							(signalMethods.loadGroupSenderKeyHolders as NonNullable<SignalProvider['loadGroupSenderKeyHolders']>).bind(signal)
 						)
 					: async () => undefined,
 			saveGroupSenderKeyHolders:
-				typeof signalMethods.saveGroupSenderKeyHolders === 'function'
+				isLiveFunction(signalMethods.saveGroupSenderKeyHolders)
 					? adoptSignalMethod(
 							(signalMethods.saveGroupSenderKeyHolders as NonNullable<SignalProvider['saveGroupSenderKeyHolders']>).bind(signal)
 						)
@@ -3766,7 +3987,7 @@ export class MessagesService implements DomainService {
 		this.storeUpsertFn = (storeUpsert as MessageStore['upsert']).bind(storeCandidate)
 		this.storeGetFn = (storeGet as MessageStore['get']).bind(storeCandidate)
 		this.storeGetInboundFn =
-			typeof storeGetInbound === 'function' ? (storeGetInbound as NonNullable<MessageStore['getInbound']>).bind(storeCandidate) : undefined
+			isLiveFunction(storeGetInbound) ? (storeGetInbound as NonNullable<MessageStore['getInbound']>).bind(storeCandidate) : undefined
 		this.sleep = (optSleep as MessagesServiceOptions['sleep']) ?? defaultSleep
 		this.lockTimeoutMs =
 			typeof optLockTimeoutMs === 'number' && Number.isFinite(optLockTimeoutMs) && optLockTimeoutMs > 0
@@ -3784,8 +4005,12 @@ export class MessagesService implements DomainService {
 		this.botMessageSecret = optBotMessageSecret as MessagesServiceOptions['botMessageSecret']
 		this.viewOnceResend = optViewOnceResend === true
 		this.historySyncProcessor = optHistorySyncProcessor as MessagesServiceOptions['historySyncProcessor']
+		this.deviceRosterFn =
+			isLiveFunction(optDeviceRoster)
+				? (jid: string) => adoptThenable((optDeviceRoster as NonNullable<MessagesServiceOptions['deviceRoster']>).call(options, jid))
+				: undefined
 		this.historyHandleNotification =
-			typeof historyHandleNotification === 'function'
+			isLiveFunction(historyHandleNotification)
 				? (historyHandleNotification as NonNullable<MessagesService['historyHandleNotification']>).bind(optHistorySyncProcessor)
 				: undefined
 	}
@@ -4002,10 +4227,13 @@ export class MessagesService implements DomainService {
 					try {
 						this.handleViewOnceUnavailableNotice(node)
 					} catch {
-						// The notice handler guards every field it reads; this
-						// catch is the last line so a malformed notice can
-						// never escape into the stanza route.
+						// HB-1035 addendum 17: a failed notice declines
+						// the ack so the server redelivers, instead of
+						// the failure vanishing behind a clean ack.
+						return ACK_DECLINED
 					}
+
+					return undefined
 				})
 			)
 			install(
@@ -4028,7 +4256,10 @@ export class MessagesService implements DomainService {
 					if (this.pinnedAttr(node, 'type') !== 'retry') {
 						return this.handleRetryReceipt(node)
 							.then(() => (this.disposed ? ACK_DECLINED : undefined))
-							.catch(() => undefined)
+							// HB-1035 addendum 17: a failed receipt declines
+							// the ack (server redelivers) instead of the
+							// failure being acked away unobserved.
+							.catch(() => ACK_DECLINED)
 					}
 
 					return this.enqueueRetryReceipt(node)
@@ -4040,9 +4271,10 @@ export class MessagesService implements DomainService {
 					// this subscription never joins the ack-after-
 					// commit settlement — it only surfaces error
 					// acks for committed outbound messages.
-					this.handleServerAck(node).catch(() => {
-						// Nothing may escape as an orphaned rejection.
-					})
+					// HB-1035 addendum 17: return the promise so a
+					// failure reaches the core handler-failure report
+					// instead of being swallowed here.
+					return this.handleServerAck(node)
 				})
 			)
 			// The host shares one bus across services: PrivacyService emits
@@ -4137,7 +4369,7 @@ export class MessagesService implements DomainService {
 		// the `= {}` default covers only an omitted/undefined
 		// argument, and dereferencing null here used to throw a raw
 		// TypeError before any lock or dead-letter existed.
-		if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
+		if (opts === null || typeof opts !== 'object' || isArrayValue(opts)) {
 			throw new KernelError('messages/invalid-input', 'send options must be an object when supplied')
 		}
 
@@ -4213,7 +4445,7 @@ export class MessagesService implements DomainService {
 			const peerBundle = rawOpts['peerBundle']
 			if (peerBundle !== undefined) {
 				// HB-975 addendum 34: an array is not a bundle record.
-				if (peerBundle === null || typeof peerBundle !== 'object' || Array.isArray(peerBundle)) {
+				if (peerBundle === null || typeof peerBundle !== 'object' || isArrayValue(peerBundle)) {
 					throw new KernelError('messages/invalid-input', 'send option peerBundle must be a bundle object when supplied')
 				}
 
@@ -4227,10 +4459,10 @@ export class MessagesService implements DomainService {
 			// cap check in assertValidGroupMembers could refuse it.
 			// HB-982 addendum 60: the bound counts unique entries —
 			// truncating the raw list at cap+1 cut a distinct tail
-			// member behind 256 copies of one member before the
+			// member behind cap-many copies of one member before the
 			// deduplicated cap check could see it. A separate
 			// examined budget refuses a lying iterator.
-			if (Array.isArray(groupMembers)) {
+			if (isArrayValue(groupMembers)) {
 				const bounded: unknown[] = []
 				const seenSnapshotMembers = new Set<string>()
 				let examinedSnapshotMembers = 0
@@ -4266,18 +4498,67 @@ export class MessagesService implements DomainService {
 			if (groupPeerBundles !== undefined) {
 				// HB-975 addendum 34: neither the map nor a bundle
 				// value in it may be an array posing as a record.
-				if (groupPeerBundles === null || typeof groupPeerBundles !== 'object' || Array.isArray(groupPeerBundles)) {
+				if (groupPeerBundles === null || typeof groupPeerBundles !== 'object' || isArrayValue(groupPeerBundles)) {
 					throw new KernelError('messages/invalid-input', 'send option groupPeerBundles must be a bundle map object when supplied')
 				}
 
 				const snappedBundles = snapshotPlainValue(groupPeerBundles) as Record<string, unknown>
 				for (const bundleValue of Object.values(snappedBundles)) {
-					if (bundleValue === null || typeof bundleValue !== 'object' || Array.isArray(bundleValue)) {
+					if (bundleValue === null || typeof bundleValue !== 'object' || isArrayValue(bundleValue)) {
 						throw new KernelError('messages/invalid-input', 'send option groupPeerBundles values must be bundle objects')
 					}
 				}
 
 				snapshotOpts.groupPeerBundles = snappedBundles as NonNullable<SendOptions['groupPeerBundles']>
+			}
+
+			// HB-1057: the fan-out lists take the same bounded
+			// snapshot as groupMembers — validation and dedupe
+			// run during the walk, the cap counts unique string
+			// entries, and a separate examined budget refuses a
+			// lying iterator. A non-array value rides through to
+			// the up-front shape refusal below, exactly like
+			// groupMembers.
+			for (const [field, cap] of [
+				['peerDevices', MAX_FANOUT_DEVICES],
+				['ownDevices', MAX_FANOUT_DEVICES],
+				['statusAudience', MAX_STATUS_AUDIENCE]
+			] as const) {
+				const list = rawOpts[field]
+				if (list === undefined) {
+					continue
+				}
+
+				if (isArrayValue(list)) {
+					const bounded: unknown[] = []
+					const seenEntries = new Set<string>()
+					let examinedEntries = 0
+					for (const entry of list as unknown[]) {
+						examinedEntries++
+						if (examinedEntries > cap * 64) {
+							throw new KernelError('messages/invalid-input', `send option ${field} must contain at most ${cap} entries`, {
+								entryCount: examinedEntries
+							})
+						}
+
+						if (typeof entry === 'string') {
+							if (seenEntries.has(entry)) {
+								continue
+							}
+
+							seenEntries.add(entry)
+						}
+
+						bounded.push(entry)
+						if (bounded.length > cap) {
+							break
+						}
+					}
+
+					snapshotOpts[field] = bounded as string[]
+				} else {
+					snapshotOpts[field] = list as string[]
+				}
 			}
 		} catch (err) {
 			if (err instanceof KernelError) throw err
@@ -4357,6 +4638,30 @@ export class MessagesService implements DomainService {
 			assertValidGroupMembers(opts.groupMembers)
 		}
 
+		// HB-1057: the fan-out lists are shape-validated up
+		// front on the same terms — a non-array list or a
+		// non-string entry is a caller input error, refused
+		// before the lock with no dead letter. The account
+		// binding (peerDevices naming the target account,
+		// ownDevices naming ours) is judged in sendOnce,
+		// where the resolved target and self JID are known.
+		for (const [field, cap] of [
+			['peerDevices', MAX_FANOUT_DEVICES],
+			['ownDevices', MAX_FANOUT_DEVICES],
+			['statusAudience', MAX_STATUS_AUDIENCE]
+		] as const) {
+			const list = opts[field]
+			if (list === undefined) {
+				continue
+			}
+
+			if (!isArrayValue(list) || list.length > cap || list.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+				throw new KernelError('messages/invalid-input', `send option ${field} must be an array of at most ${cap} non-empty string JIDs`, {
+					chatId: chatJid
+				})
+			}
+		}
+
 		// A newsletter channel is not a 1:1 peer (HB-746), but it is
 		// no longer refused here (D-1768-A): channels never build a
 		// Signal session with a follower (the receive path's HB-691
@@ -4425,6 +4730,37 @@ export class MessagesService implements DomainService {
 		// input error, like the group-members refusal below.
 		this.assertTargetBoundKeys(content, resolvedTarget ?? chatJid, chatJid, opts.groupMembers)
 
+		// HB-1057: the fan-out lists' account binding is also
+		// judged here, before the lock — sendOnce re-checks it
+		// as the second line, but a caller naming another
+		// account's device (or a ghost audience entry) is a
+		// caller input error, and dead-lettering it as a
+		// delivery failure would misname the condition
+		// (the HB-746 pattern).
+		if (opts.peerDevices !== undefined && opts.peerDevices.length > 0) {
+			const boundTarget = resolvedTarget ?? chatJid
+			if (this.validatedDeviceEntries(opts.peerDevices, boundTarget) === undefined) {
+				throw new KernelError('messages/invalid-input', 'send option peerDevices must name devices of the target account', {
+					chatId: chatJid
+				})
+			}
+		}
+
+		if (opts.ownDevices !== undefined && opts.ownDevices.length > 0) {
+			const selfJid = this.selfJidOf()
+			if (selfJid !== undefined && this.validatedDeviceEntries(opts.ownDevices, selfJid) === undefined) {
+				throw new KernelError('messages/invalid-input', 'send option ownDevices must name devices of our own account', {
+					chatId: chatJid
+				})
+			}
+		}
+
+		if (opts.statusAudience !== undefined && opts.statusAudience.some((entry) => !isDigitUserAddress(entry))) {
+			throw new KernelError('messages/invalid-input', 'send option statusAudience must name user addresses', {
+				chatId: chatJid
+			})
+		}
+
 		// A group send without members is refused up front
 		// (HB-809 addendum 2): the distribution path inside
 		// sendOnce throws 'messages/group-members-required' before
@@ -4457,11 +4793,23 @@ export class MessagesService implements DomainService {
 		// here, before the lock and with no dead letter, mirrors
 		// the group-members refusal above.
 		if (classifyAddress(resolvedTarget ?? chatJid) === 'broadcast') {
-			throw new KernelError(
-				'messages/broadcast-unsupported',
-				'sending to a broadcast address is not supported: broadcast delivery needs per-recipient encryption that this send path does not build',
-				{ chatId: chatJid }
-			)
+			// HB-1057: the status surface is the one broadcast
+			// address this path now builds — a status post fans
+			// out per audience device through the participants
+			// path in sendOnce. It still needs its audience:
+			// without one there is nobody to encrypt for, and
+			// every other broadcast list keeps the refusal
+			// (the BroadcastRelay surface owns list delivery).
+			const isStatusPost = (resolvedTarget ?? chatJid) === 'status@broadcast'
+			if (!isStatusPost || opts.statusAudience === undefined || opts.statusAudience.length === 0) {
+				throw new KernelError(
+					'messages/broadcast-unsupported',
+					isStatusPost
+						? 'a status post needs a statusAudience: the status stanza is encrypted per audience device and an empty audience has no recipient'
+						: 'sending to a broadcast address is not supported: broadcast delivery needs per-recipient encryption that this send path does not build',
+					{ chatId: chatJid }
+				)
+			}
 		}
 
 		// A send to OUR OWN address is refused up front too
@@ -4933,7 +5281,12 @@ export class MessagesService implements DomainService {
 		try {
 			return await call()
 		} catch (err) {
-			if (err instanceof KernelError) {
+			// HB-1004 addendum 224: a provider throwing a
+			// revoked proxy made the instanceof question
+			// throw afresh, so the wrap below never ran
+			// and send() rejected raw instead of with the
+			// operation's structured code.
+			if (isKernelErrorValue(err)) {
 				throw err
 			}
 
@@ -4953,7 +5306,7 @@ export class MessagesService implements DomainService {
 			// A foreign rejection is the canonical transient
 			// transport failure: wrap it coded so the budgets
 			// run; structured errors keep their own code.
-			if (err instanceof KernelError) {
+			if (isKernelErrorValue(err)) {
 				throw err
 			}
 
@@ -5040,7 +5393,11 @@ export class MessagesService implements DomainService {
 			// returns, orphaning it.
 			await adoptThenable(this.sleep(ms) as PromiseLike<unknown>)
 		} catch (err) {
-			if (err instanceof KernelError) {
+			// HB-1004 addendum 224: a sleep that throws a
+			// revoked proxy made the instanceof question
+			// itself throw, replacing the backoff-failed
+			// verdict below with a raw TypeError.
+			if (isKernelErrorValue(err)) {
 				throw err
 			}
 
@@ -5439,188 +5796,164 @@ export class MessagesService implements DomainService {
 			}
 			ciphertext = validatedGroupCiphertext(await this.signalCall('group-encrypt-failed', 'failed to encrypt for group', () => this.signal.encryptForGroup(target, built.protoBytes)))
 			encType = 'skmsg'
-		} else {
-			// The 1:1 encrypt lookup is canonicalised (HB-549
-			// addendum 13), mirroring the group site's addendum 4
-			// fix: sessions are established under the canonical
-			// peer, so encrypting under the caller's raw form —
-			// the LID spelling they hold, say — threw
-			// 'messages/no-session' while the session sat alive
-			// under the linked PN form. When the canonical form
-			// has no session, the raw and linked alternate forms
-			// are tried before the bundle path: a session
-			// established pre-link under a non-canonical form is
-			// still a live session for this peer.
-			// HB-1045: the session slot carries the target's
-			// device — encrypting for a companion JID under the
-			// primary device's session produced ciphertext the
-			// addressed device could never open.
-			let peerId = this.canonicalSessionPeerId(target)
-			try {
-				let encrypted: Awaited<ReturnType<SessionPort['signal']['encryptForPeer']>> | undefined
-				try {
-					encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, built.protoBytes))
-				} catch (firstErr) {
-					if (!isNoSessionSignalError(firstErr)) {
-						throw firstErr
-					}
+		} else if (target === 'status@broadcast') {
+			// Status post (HB-1057): the stanza fans out per
+			// audience device through the same participants
+			// path as a 1:1 send — one `<to>` entry per
+			// device, each encrypted under that device's own
+			// session (established from a fetched bundle when
+			// none exists, HB-1056). An audience account with
+			// a known roster expands to its devices; without
+			// one it is addressed as the single device named.
+			// Per-device failures are isolated and announced;
+			// only a post no device could take fails the send.
+			const audience = opts.statusAudience ?? []
+			if (audience.length === 0) {
+				throw new KernelError(
+					'messages/broadcast-unsupported',
+					'a status post needs a statusAudience: the status stanza is encrypted per audience device and an empty audience has no recipient',
+					{ chatId: chatJid }
+				)
+			}
 
-					// The alternate candidates keep the target's
-					// device (HB-1045): a session established
-					// under the linked form sits in that form's
-					// slot for THIS device, and the identity
-					// map's bare alternate forms carry no device
-					// of their own. The legacy bare-name slots
-					// follow (HB-1045): a session established
-					// before the per-device derivation sits
-					// there, and encrypting under it keeps the
-					// chain alive until the peer rebuilds.
-					const targetDevice = deviceIndexOf(target)
-					const candidates = new Set<string>([sessionPeerIdFromJid(target)])
-					for (const form of this.alternateFormsOf(target)) {
-						candidates.add(sessionPeerIdOfName(peerIdFromJid(form), targetDevice))
-					}
-
-					candidates.add(legacySessionPeerIdOfName(peerIdFromJid(target)))
-					for (const form of this.alternateFormsOf(target)) {
-						candidates.add(legacySessionPeerIdOfName(peerIdFromJid(form)))
-					}
-
-					candidates.delete(peerId)
-					let recovered = false
-					for (const candidate of candidates) {
-						// HB-698 addendum 28: a dispose+restart
-						// landing inside the canonical encrypt
-						// must stop the candidate loop — the
-						// post-encrypt check refused the frame,
-						// but the candidate encrypt had already
-						// ratcheted the new generation's session.
-						if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
-							throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
-								chatId: chatJid
-							})
-						}
-
-						try {
-							encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(candidate, built.protoBytes))
-							peerId = candidate
-							recovered = true
-							break
-						} catch (candidateErr) {
-							if (!isNoSessionSignalError(candidateErr)) {
-								throw candidateErr
-							}
-						}
-					}
-
-					if (!recovered) {
-						throw firstErr
-					}
+			const entries: BinaryNode[] = []
+			let firstFailure: unknown
+			const seenSlots = new Set<string>()
+			for (const member of audience) {
+				if (!isDigitUserAddress(member)) {
+					throw new KernelError('messages/invalid-input', 'send option statusAudience must name user addresses', {
+						chatId: chatJid
+					})
 				}
 
-				if (encrypted === undefined) {
-					// Unreachable by construction (every path above
-					// either assigns or throws); kept as a guard so
-					// the compiler's flow analysis agrees.
-					throw new SignalError('encrypt-failed', 'encryption produced no result')
-				}
-
-				// HB-1011: validate the provider result shape before it ships.
-				const validated = validatedCiphertext(encrypted, ['pkmsg', 'msg'])
-				encType = validated.kind
-				ciphertext = validated.body
-			} catch (err) {
-				// Only a genuine no-session failure is mapped to the
-				// permanent 'messages/no-session' (HB-704): a supplied
-				// bundle is processed for exactly that failure, and
-				// every other SignalError (lock-timeout,
-				// corrupt-session, a transient encrypt failure) is
-				// rethrown AS a SignalError so sendWithRetry's budget
-				// sees a transient failure — mapping them all used to
-				// kill the send permanently on the first stall and
-				// record a dead letter claiming no session existed.
-				if (isNoSessionSignalError(err) && opts.peerBundle !== undefined) {
-					const suppliedBundle = opts.peerBundle
-					await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
-					// HB-698 add. 23: disposal (or a
-					// dispose+restart) landing during bundle
-					// processing must stop the second encrypt
-					// from running for a dead or stale
-					// generation, exactly as at the
-					// duplicate-check site above.
-					if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
-						throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
-							chatId: chatJid
-						})
+				for (const device of await this.resolvePeerDevices(member, undefined)) {
+					const slot = sessionPeerIdFromJid(device)
+					if (seenSlots.has(slot)) {
+						continue
 					}
+
+					seenSlots.add(slot)
 					try {
-						const validated = validatedCiphertext(await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, built.protoBytes)), ['pkmsg', 'msg'])
-						encType = validated.kind
-						ciphertext = validated.body
-					} catch (secondErr) {
-						// The mapping covers the SECOND encrypt too
-						// (HB-704 addendum 2): a bundle that still
-						// yields no session is the same permanent
-						// condition, so it becomes
-						// 'messages/no-session' here instead of
-						// escaping as a raw SignalError that
-						// sendWithRetry reads as transient and
-						// burns the whole budget re-processing the
-						// same bundle on. Any other second failure
-						// is rethrown as itself, exactly like the
-						// first.
-						if (isNoSessionSignalError(secondErr)) {
-							throw new KernelError(
-								'messages/no-session',
-								`no signal session exists for ${target} even after the supplied peer bundle was processed`,
-								{ chatId: target, cause: errorCodeOf(secondErr) }
-							)
+						const encrypted = await this.encryptForPeerDevice(device, built.protoBytes, undefined, lockGenerations, chatJid)
+						entries.push({
+							tag: 'to',
+							attrs: { jid: device },
+							content: [{ tag: 'enc', attrs: { v: '2', type: encrypted.kind }, content: encrypted.body }]
+						})
+					} catch (err) {
+						if (errorCodeOf(err) === 'messages/disposed') {
+							throw err
 						}
 
-						throw secondErr
+						firstFailure ??= err
+						this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
 					}
-				} else if (isCorruptSessionSignalError(err)) {
-					// HB-636 addendum 14: a corrupt stored session
-					// fails deterministically on every encrypt, so
-					// the send fails fast instead of burning its
-					// whole retry budget: the peer is reset (the
-					// record is unusable; group sender-key state
-					// survives by the resetPeer contract) and the
-					// caller gets the permanent no-session refusal —
-					// a fresh session must be established first,
-					// exactly as if none existed.
-					await this.resetCorruptPeer(peerId)
-					// HB-698 add. 23: the reset is an await too —
-					// disposal (or a dispose+restart) landing
-					// during it means this send belongs to a
-					// dead or stale generation, so it refuses
-					// as disposed (no dead letter, retryable
-					// under a fresh lock) instead of reporting
-					// the permanent no-session verdict from a
-					// service that no longer owns the send.
-					if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
-						throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
-							chatId: chatJid
-						})
-					}
-					throw new KernelError(
-						'messages/no-session',
-						`the stored signal session for ${target} is corrupt and was reset; a fresh session must be established before sending`,
-						{ chatId: target, cause: errorCodeOf(err) }
-					)
-				} else if (isNoSessionSignalError(err)) {
-					throw new KernelError(
-						'messages/no-session',
-						`no signal session exists for ${target} and no peer bundle was supplied`,
-						{ chatId: target, cause: errorCodeOf(err) }
-					)
-				} else {
-					throw err
 				}
 			}
-		}
 
-		if (!isNewsletter) {
+			if (entries.length === 0) {
+				throw firstFailure ?? new KernelError('messages/no-session', 'no status audience device could be encrypted for', { chatId: target })
+			}
+
+			stanzaContent = [{ tag: 'participants', attrs: {}, content: entries }]
+			if (built.requiresBiz) {
+				stanzaContent.push(buildBizCompanionNode(built.effectiveContent, `${Math.floor(this.safeNow() / 1000)}`))
+			}
+		} else {
+			// 1:1 send with per-device fan-out (HB-1057) and
+			// send-time session establishment (HB-1056): every
+			// device of the peer account gets its own
+			// ciphertext under its own session slot (HB-1045),
+			// established from a supplied or fetched bundle
+			// when none exists. The addressed device leads and
+			// its failure is the send's failure when no device
+			// could take the message; companion failures are
+			// isolated and announced, never silently dropped
+			// and never fatal to the devices that succeeded.
+			// Our own other devices receive a deviceSentMessage
+			// copy in the same participants list. With exactly
+			// one entry overall the stanza keeps the recorded
+			// single-<enc> shape.
+			const devices = await this.resolvePeerDevices(target, opts.peerDevices)
+			const entries: BinaryNode[] = []
+			let primaryFailure: unknown
+			for (const [index, device] of devices.entries()) {
+				try {
+					const encrypted = await this.encryptForPeerDevice(
+						device,
+						built.protoBytes,
+						index === 0 ? opts.peerBundle : undefined,
+						lockGenerations,
+						chatJid
+					)
+					entries.push({
+						tag: 'to',
+						attrs: { jid: device },
+						content: [{ tag: 'enc', attrs: { v: '2', type: encrypted.kind }, content: encrypted.body }]
+					})
+					if (index === 0) {
+						encType = encrypted.kind
+						ciphertext = encrypted.body
+					}
+				} catch (err) {
+					if (errorCodeOf(err) === 'messages/disposed') {
+						throw err
+					}
+
+					if (index === 0) {
+						primaryFailure = err
+					}
+
+					this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
+				}
+			}
+
+			if (entries.length === 0) {
+				throw primaryFailure ?? new KernelError('messages/no-session', `no signal session exists for ${target}`, { chatId: target })
+			}
+
+			// Own-device copies (HB-1057): the same message,
+			// wrapped as a deviceSentMessage naming this chat,
+			// encrypted under each own device's session. A
+			// copy that cannot be built or encrypted is
+			// announced and skipped — the peer copy already
+			// stands on its own.
+			const ownDevices = await this.resolveOwnDevices(opts.ownDevices)
+			for (const ownDevice of ownDevices) {
+				try {
+					const copyBytes = wrapDeviceSentMessageBytes(built.protoBytes, target)
+					const encrypted = await this.encryptForPeerDevice(ownDevice, copyBytes, undefined, lockGenerations, chatJid)
+					entries.push({
+						tag: 'to',
+						attrs: { jid: ownDevice },
+						content: [{ tag: 'enc', attrs: { v: '2', type: encrypted.kind }, content: encrypted.body }]
+					})
+				} catch (err) {
+					if (errorCodeOf(err) === 'messages/disposed') {
+						throw err
+					}
+
+					this.busEmit('messages.fanout-failed', { chatId: target, device: ownDevice, code: errorCodeOf(err) })
+				}
+			}
+
+			if (entries.length === 1 && primaryFailure === undefined) {
+				// Single-device send: the recorded bare <enc>
+				// shape, exactly as before fan-out existed.
+				stanzaContent = [{ tag: 'enc', attrs: { v: '2', type: encType }, content: ciphertext }]
+			} else {
+				stanzaContent = [{ tag: 'participants', attrs: {}, content: entries }]
+			}
+
+			if (built.requiresBiz) {
+				stanzaContent.push(buildBizCompanionNode(built.effectiveContent, `${Math.floor(this.safeNow() / 1000)}`))
+			}
+		}
+		// The group branch assembles its single <enc> here; the
+		// 1:1 and status branches already built their stanza
+		// content (bare <enc> or <participants>, HB-1057), and
+		// the newsletter branch built its <plaintext>.
+		if (isGroup) {
 			stanzaContent = [{ tag: 'enc', attrs: { v: '2', type: encType }, content: ciphertext }]
 			if (built.requiresBiz) {
 				// The <biz> companion node (catalog 4.3): without it the server
@@ -5779,7 +6112,13 @@ export class MessagesService implements DomainService {
 			// message from the content alone.
 			...(opts.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: opts.allowLidWhenPnUnknown } : {}),
 			...(opts.legacyInteractive !== undefined ? { legacyInteractive: opts.legacyInteractive } : {}),
-			...(opts.mentionFormat !== undefined ? { mentionFormat: opts.mentionFormat } : {})
+			...(opts.mentionFormat !== undefined ? { mentionFormat: opts.mentionFormat } : {}),
+			// HB-1057: the fan-out decisions ride the envelope
+			// so a retry-receipt re-send reaches the same
+			// devices and status audience.
+			...(opts.peerDevices !== undefined ? { peerDevices: [...opts.peerDevices] } : {}),
+			...(opts.ownDevices !== undefined ? { ownDevices: [...opts.ownDevices] } : {}),
+			...(opts.statusAudience !== undefined ? { statusAudience: [...opts.statusAudience] } : {})
 		}
 		try {
 			await this.storeUpsert(target, stored)
@@ -5797,7 +6136,12 @@ export class MessagesService implements DomainService {
 				this.busEmit('messages.commit-failed-after-send', {
 					chatId: target,
 					id,
-					code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+					// HB-1004 addendum 226: instanceof on a revoked
+					// thrown value throws afresh inside this catch
+					// and replaced the HB-700 verdict (resolve +
+					// commit-failed event) with a raw TypeError and
+					// a false dead letter over a delivered frame.
+					code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 				})
 			}
 		}
@@ -5869,7 +6213,7 @@ export class MessagesService implements DomainService {
 					this.busEmit('messages.commit-failed-after-send', {
 						chatId: bareTarget,
 						id,
-						code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+						code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 					})
 				}
 			}
@@ -5942,6 +6286,497 @@ export class MessagesService implements DomainService {
 	 * corrupt record stays wedged, but the send still fails fast
 	 * and the next inbound-driven recovery can retry the reset.
 	 */
+
+	/**
+	 * Record one account's device roster (HB-1057): the
+	 * notifications surface reports device lists through its
+	 * onDevicesUpdate callback, and the host feeds them here
+	 * (or answers the deviceRoster option) so sends can fan
+	 * out per device. Entries are shape-guarded and bounded
+	 * like every other collection; a malformed roster is
+	 * ignored whole, never partially trusted.
+	 */
+	noteDevices(userJid: string, devices: string[]): void {
+		if (typeof userJid !== 'string' || !isDigitUserAddress(userJid) || !isArrayValue(devices)) {
+			return
+		}
+
+		const roster = this.validatedDeviceEntries(devices, userJid)
+		if (roster === undefined || roster.length === 0) {
+			return
+		}
+
+		this.deviceRosters.set(this.canonicalPeerId(userJid), roster)
+	}
+
+	/**
+	 * Fetch one peer device's pre-key bundle from the server
+	 * (HB-1056): an iq in the recorded encrypt namespace
+	 * naming the device JID, answered by the bundle shape the
+	 * retry-receipt parser already reads (registration +
+	 * type/identity/skey/key material). The bundle is parsed
+	 * and shape-guarded, never processed — pair it with the
+	 * send's peerBundle option, or let the send path fetch
+	 * and establish on its own when no session exists.
+	 * Failures are the structured 'messages/bundle-fetch-failed'.
+	 */
+	async fetchPeerBundle(jid: string): Promise<PeerPreKeyBundle> {
+		if (typeof jid !== 'string' || !isDigitUserAddress(jid)) {
+			throw new KernelError('messages/invalid-input', 'fetchPeerBundle needs a user address with a digit user part', {
+				chatId: typeof jid === 'string' ? jid : ''
+			})
+		}
+
+		if (this.disposed) {
+			throw new KernelError('messages/disposed', 'the messages service was disposed before fetchPeerBundle ran', { chatId: jid })
+		}
+
+		const bundle = await this.fetchBundleForDevice(jid, jid)
+		if (bundle === undefined) {
+			throw new KernelError(
+				'messages/bundle-fetch-failed',
+				this.portQuery === undefined
+					? 'the session port offers no iq query, so no peer bundle can be fetched'
+					: `no usable pre-key bundle could be fetched for ${jid}`,
+				{ chatId: jid }
+			)
+		}
+
+		return bundle
+	}
+
+	/** Whether two addresses name the same account under any linked form (HB-1057 device binding). */
+	private sameAccount(a: string, b: string): boolean {
+		const namesOf = (jid: string): Set<string> => {
+			const names = new Set<string>([peerIdFromJid(jid), this.canonicalPeerId(jid)])
+			for (const form of this.alternateFormsOf(jid)) {
+				names.add(peerIdFromJid(form))
+			}
+
+			return names
+		}
+
+		const aNames = namesOf(a)
+		return [...namesOf(b)].some((name) => aNames.has(name))
+	}
+
+	/**
+	 * Validate a device list against its account (HB-1057):
+	 * every entry a digit user address of THAT account,
+	 * deduplicated by session slot, capped. Answers undefined
+	 * for a malformed list; the send path turns an explicit
+	 * list's malformation into the structured refusal, while
+	 * roster answers degrade to no roster.
+	 */
+	private validatedDeviceEntries(entries: readonly string[], accountJid: string): string[] | undefined {
+		const devices: string[] = []
+		const seenSlots = new Set<string>()
+		let examined = 0
+		for (const entry of entries) {
+			examined += 1
+			if (examined > MAX_FANOUT_DEVICES * 64) {
+				return undefined
+			}
+
+			if (typeof entry !== 'string' || !isDigitUserAddress(entry) || !this.sameAccount(entry, accountJid)) {
+				return undefined
+			}
+
+			const slot = sessionPeerIdFromJid(entry)
+			if (seenSlots.has(slot)) {
+				continue
+			}
+
+			seenSlots.add(slot)
+			devices.push(entry)
+			if (devices.length > MAX_FANOUT_DEVICES) {
+				return undefined
+			}
+		}
+
+		return devices
+	}
+
+	/**
+	 * The device JIDs one account's sends fan out to
+	 * (HB-1057): the send's explicit list when supplied
+	 * (refused structurally when it names another account),
+	 * else the noted roster, else the host roster option,
+	 * else the addressed JID alone — the pre-fan-out shape.
+	 * The addressed device always leads, so the primary copy
+	 * is the one the caller addressed.
+	 */
+	private async resolvePeerDevices(target: string, explicit: string[] | undefined): Promise<string[]> {
+		let devices: string[] | undefined
+		if (explicit !== undefined) {
+			devices = this.validatedDeviceEntries(explicit, target)
+			if (devices === undefined) {
+				throw new KernelError('messages/invalid-input', 'send option peerDevices must name devices of the target account', {
+					chatId: target
+				})
+			}
+		} else {
+			devices = this.deviceRosters.get(this.canonicalPeerId(target))
+			if (devices === undefined && this.deviceRosterFn !== undefined) {
+				try {
+					const answered: unknown = await this.deviceRosterFn(target)
+					if (Array.isArray(answered)) {
+						devices = this.validatedDeviceEntries(answered as string[], target)
+					}
+				} catch {
+					// A failing roster degrades to the single-device send.
+					devices = undefined
+				}
+			}
+		}
+
+		const ordered: string[] = [target]
+		const seenSlots = new Set<string>([sessionPeerIdFromJid(target)])
+		for (const device of devices ?? []) {
+			const slot = sessionPeerIdFromJid(device)
+			if (!seenSlots.has(slot)) {
+				seenSlots.add(slot)
+				ordered.push(device)
+			}
+		}
+
+		return ordered
+	}
+
+	/** Our own other devices for deviceSentMessage copies (HB-1057); the sending device itself is always excluded. */
+	private async resolveOwnDevices(explicit: string[] | undefined): Promise<string[]> {
+		const selfJid = this.selfJidOf()
+		if (selfJid === undefined) {
+			return []
+		}
+
+		let devices: string[] | undefined
+		if (explicit !== undefined) {
+			devices = this.validatedDeviceEntries(explicit, selfJid)
+			if (devices === undefined) {
+				throw new KernelError('messages/invalid-input', 'send option ownDevices must name devices of our own account', {
+					chatId: selfJid
+				})
+			}
+		} else {
+			devices = this.deviceRosters.get(this.canonicalPeerId(selfJid))
+			if (devices === undefined && this.deviceRosterFn !== undefined) {
+				try {
+					const answered: unknown = await this.deviceRosterFn(selfJid)
+					if (Array.isArray(answered)) {
+						devices = this.validatedDeviceEntries(answered as string[], selfJid)
+					}
+				} catch {
+					devices = undefined
+				}
+			}
+		}
+
+		const selfSlot = sessionPeerIdFromJid(selfJid)
+		return (devices ?? []).filter((device) => sessionPeerIdFromJid(device) !== selfSlot)
+	}
+
+	/**
+	 * Parse a fetched-bundle iq reply (HB-1056): the reply
+	 * carries the bundle under a `<list><user>` (or bare
+	 * `<user>`) entry for the device, in the same key-material
+	 * shape the retry-receipt bundle parser reads — a
+	 * `<registration>` sibling plus type/identity/skey/key
+	 * material, either under a `<keys>` child or as direct
+	 * siblings (the upload shape). Every field is
+	 * shape-guarded by the shared parser; anything malformed
+	 * answers undefined, never a throw on wire data.
+	 */
+	private parseFetchedBundle(reply: BinaryNode, deviceJid: string): PeerPreKeyBundle | undefined {
+		try {
+			const userCandidates: BinaryNode[] = []
+			for (const listNode of nodeChildrenByTag(reply, new Set(['list']), 64, MAX_BUNDLE_CHILDREN_EXAMINED)) {
+				userCandidates.push(...nodeChildrenByTag(listNode, new Set(['user']), 64, MAX_BUNDLE_CHILDREN_EXAMINED))
+			}
+
+			userCandidates.push(...nodeChildrenByTag(reply, new Set(['user']), 64, MAX_BUNDLE_CHILDREN_EXAMINED))
+			const ordered =
+				userCandidates.length > 0
+					? [
+							...userCandidates.filter((candidate) => {
+								const jid = cleanAttrString(candidate, 'jid')
+								return jid !== undefined && this.sameAccount(jid, deviceJid) && deviceIndexOf(jid) === deviceIndexOf(deviceJid)
+							}),
+							...userCandidates
+						]
+					: [reply]
+			for (const candidate of ordered) {
+				const bundle = this.parseBundleCandidate(candidate)
+				if (bundle !== undefined) {
+					return bundle
+				}
+			}
+
+			return undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	/** One bundle candidate node (HB-1056): registration plus key material, parsed by the retry-receipt bundle machinery. */
+	private parseBundleCandidate(node: BinaryNode): PeerPreKeyBundle | undefined {
+		const children = nodeChildrenByTag(node, new Set(['registration', 'keys']), 64, MAX_BUNDLE_CHILDREN_EXAMINED)
+		let registrationId: number | undefined
+		for (const registrationNode of children.filter((child) => child.tag === 'registration')) {
+			const candidate = uintFromBytesBE(registrationNode.content)
+			if (candidate !== undefined && candidate >= 1 && candidate <= 16383) {
+				registrationId = candidate
+				break
+			}
+		}
+
+		if (registrationId === undefined) {
+			return undefined
+		}
+
+		for (const keysNode of children.filter((child) => child.tag === 'keys')) {
+			const bundle = this.parseRetryReceiptKeys(keysNode, registrationId)
+			if (bundle !== undefined) {
+				return bundle
+			}
+		}
+
+		// The direct-sibling shape (the recorded upload layout):
+		// the candidate itself carries the key material.
+		return this.parseRetryReceiptKeys(node, registrationId)
+	}
+
+	/**
+	 * Fetch one device's bundle over the port query
+	 * (HB-1056). Answers undefined on every failure —
+	 * no query surface, a refused iq, an unparseable reply —
+	 * recording the failure against the peer slot so the
+	 * send retry loop does not hammer the iq inside the TTL,
+	 * and announcing it on 'messages.bundle-fetch-failed'.
+	 */
+	private async fetchBundleForDevice(deviceJid: string, chatId: string): Promise<PeerPreKeyBundle | undefined> {
+		if (this.portQuery === undefined) {
+			return undefined
+		}
+
+		const peerId = this.canonicalSessionPeerId(deviceJid)
+		const failedAt = this.bundleFetchFailures.get(peerId)
+		if (failedAt !== undefined && this.safeNow() - failedAt < BUNDLE_FETCH_FAILURE_TTL_MS) {
+			return undefined
+		}
+
+		const failFetch = (code: string): undefined => {
+			this.bundleFetchFailures.set(peerId, this.safeNow())
+			if (!this.disposed) {
+				this.busEmit('messages.bundle-fetch-failed', { chatId, peerId, code })
+			}
+
+			return undefined
+		}
+
+		let reply: BinaryNode
+		try {
+			reply = await this.portQuery(
+				{
+					tag: 'iq',
+					attrs: { to: SERVER_JID, type: 'get', xmlns: 'encrypt' },
+					content: [{ tag: 'key', attrs: { jid: deviceJid } }]
+				},
+				BUNDLE_FETCH_TIMEOUT_MS
+			)
+			requireIqResult(reply, 'peer-bundle-fetch')
+		} catch (err) {
+			return failFetch(errorCodeOf(err))
+		}
+
+		const bundle = this.parseFetchedBundle(reply, deviceJid)
+		if (bundle === undefined) {
+			return failFetch('messages/bundle-fetch-failed')
+		}
+
+		this.bundleFetchFailures.delete(peerId)
+		return bundle
+	}
+
+	/**
+	 * Establish a session from a fetched bundle (HB-1056):
+	 * fetch, process, report. 'unavailable' when the port
+	 * offers no query (establishment stays caller/receipt
+	 * driven, as before); 'failed' when a fetch ran and did
+	 * not establish. Disposal mid-flight refuses as disposed,
+	 * exactly like the supplied-bundle path.
+	 */
+	private async establishFromFetchedBundle(
+		deviceJid: string,
+		peerId: string,
+		generations: readonly number[],
+		chatId: string
+	): Promise<'established' | 'unavailable' | 'failed'> {
+		if (this.portQuery === undefined) {
+			return 'unavailable'
+		}
+
+		const bundle = await this.fetchBundleForDevice(deviceJid, chatId)
+		if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+			throw new KernelError('messages/disposed', 'the messages service was disposed during send', { chatId })
+		}
+
+		if (bundle === undefined) {
+			return 'failed'
+		}
+
+		try {
+			await this.signalCall('session-init-failed', 'failed to process the fetched peer bundle', () => this.signal.processPeerBundle(peerId, bundle))
+		} catch {
+			return 'failed'
+		}
+
+		if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+			throw new KernelError('messages/disposed', 'the messages service was disposed during send', { chatId })
+		}
+
+		return 'established'
+	}
+
+	/**
+	 * Encrypt for one peer device, establishing the session
+	 * when none exists (HB-1056): the canonical slot, the
+	 * alternate/legacy slots, a caller-supplied bundle, then
+	 * a fetched bundle — in that order — before the permanent
+	 * 'messages/no-session' verdict. A corrupt stored session
+	 * resets and re-establishes from a fetched bundle when
+	 * one can be had. Every other failure keeps the HB-704
+	 * classification: only a genuine no-session becomes the
+	 * permanent verdict.
+	 */
+	private async encryptForPeerDevice(
+		deviceJid: string,
+		protoBytes: Uint8Array,
+		suppliedBundle: PeerPreKeyBundle | undefined,
+		generations: readonly number[],
+		chatId: string
+	): Promise<{ kind: CiphertextKind; body: Uint8Array }> {
+		let peerId = this.canonicalSessionPeerId(deviceJid)
+		const encryptOnce = async (slot: string): Promise<{ kind: CiphertextKind; body: Uint8Array }> =>
+			validatedCiphertext(await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(slot, protoBytes)), ['pkmsg', 'msg'])
+		const disposedCheck = (): void => {
+			if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+				throw new KernelError('messages/disposed', 'the messages service was disposed during send', { chatId })
+			}
+		}
+
+		const tryEncrypt = async (): Promise<{ kind: CiphertextKind; body: Uint8Array }> => {
+			try {
+				return await encryptOnce(peerId)
+			} catch (firstErr) {
+				if (!isNoSessionSignalError(firstErr)) {
+					throw firstErr
+				}
+
+				const targetDevice = deviceIndexOf(deviceJid)
+				const candidates = new Set<string>([sessionPeerIdFromJid(deviceJid)])
+				for (const form of this.alternateFormsOf(deviceJid)) {
+					candidates.add(sessionPeerIdOfName(peerIdFromJid(form), targetDevice))
+				}
+
+				// The legacy bare-name slot is read by the
+				// provider as device 1: it can hold this
+				// device's pre-HB-1045 session only when the
+				// device is the primary (whose old sends used
+				// the bare name) or device 1 itself. For any
+				// other companion it names device 1's session,
+				// and encrypting under it would hand this
+				// device a ciphertext it cannot open (HB-1057).
+				if (targetDevice === undefined || targetDevice <= 1) {
+					candidates.add(legacySessionPeerIdOfName(peerIdFromJid(deviceJid)))
+					for (const form of this.alternateFormsOf(deviceJid)) {
+						candidates.add(legacySessionPeerIdOfName(peerIdFromJid(form)))
+					}
+				}
+
+				candidates.delete(peerId)
+				for (const candidate of candidates) {
+					disposedCheck()
+					try {
+						const encrypted = await encryptOnce(candidate)
+						peerId = candidate
+						return encrypted
+					} catch (candidateErr) {
+						if (!isNoSessionSignalError(candidateErr)) {
+							throw candidateErr
+						}
+					}
+				}
+
+				throw firstErr
+			}
+		}
+
+		try {
+			return await tryEncrypt()
+		} catch (err) {
+			if (isCorruptSessionSignalError(err)) {
+				await this.resetCorruptPeer(peerId)
+				disposedCheck()
+				const established = await this.establishFromFetchedBundle(deviceJid, peerId, generations, chatId)
+				if (established === 'established') {
+					try {
+						return await encryptOnce(peerId)
+					} catch (secondErr) {
+						if (!isNoSessionSignalError(secondErr)) {
+							throw secondErr
+						}
+					}
+				}
+
+				throw new KernelError(
+					'messages/no-session',
+					`the stored signal session for ${deviceJid} is corrupt and was reset; a fresh session must be established before sending`,
+					{ chatId: deviceJid, cause: errorCodeOf(err) }
+				)
+			}
+
+			if (!isNoSessionSignalError(err)) {
+				throw err
+			}
+
+			let suppliedTried = false
+			if (suppliedBundle !== undefined) {
+				suppliedTried = true
+				await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
+				disposedCheck()
+				try {
+					return await encryptOnce(peerId)
+				} catch (secondErr) {
+					if (!isNoSessionSignalError(secondErr)) {
+						throw secondErr
+					}
+				}
+			}
+
+			const established = await this.establishFromFetchedBundle(deviceJid, peerId, generations, chatId)
+			if (established === 'established') {
+				try {
+					return await encryptOnce(peerId)
+				} catch (secondErr) {
+					if (!isNoSessionSignalError(secondErr)) {
+						throw secondErr
+					}
+				}
+			}
+
+			throw new KernelError(
+				'messages/no-session',
+				suppliedTried
+					? `no signal session exists for ${deviceJid} even after the supplied peer bundle was processed`
+					: established === 'failed'
+						? `no signal session exists for ${deviceJid} and fetching a peer bundle did not establish one`
+						: `no signal session exists for ${deviceJid} and no peer bundle was supplied`,
+				{ chatId: deviceJid, cause: errorCodeOf(err) }
+			)
+		}
+	}
+
 	private async resetCorruptPeer(peerId: string): Promise<void> {
 		try {
 			await this.signal.resetPeer(peerId)
@@ -6393,10 +7228,21 @@ export class MessagesService implements DomainService {
 							})
 						}
 
-						const legacyCandidates = new Set<string>([
-							legacySessionPeerIdOfName(this.canonicalPeerId(member)),
-							legacySessionPeerIdOfName(peerIdFromJid(member))
-						])
+						// The legacy bare-name slot is read by the
+						// provider as device 1, so it can hold
+						// this member device's pre-HB-1045
+						// session only for the primary device or
+						// device 1; for another companion it
+						// would encrypt under device 1's session
+						// (HB-1057).
+						const memberDeviceIndex = deviceIndexOf(member)
+						const legacyCandidates =
+							memberDeviceIndex === undefined || memberDeviceIndex <= 1
+								? new Set<string>([
+										legacySessionPeerIdOfName(this.canonicalPeerId(member)),
+										legacySessionPeerIdOfName(peerIdFromJid(member))
+									])
+								: new Set<string>()
 						legacyCandidates.delete(peerId)
 						for (const legacy of legacyCandidates) {
 							try {
@@ -6498,11 +7344,31 @@ export class MessagesService implements DomainService {
 								throw secondErr
 							}
 						} else {
-							throw new KernelError(
-								'messages/no-session',
-								`no signal session exists for group member ${member} and no bundle was supplied`,
-								{ chatId: groupId, cause: errorCodeOf(err) }
-							)
+							// HB-1056: no supplied bundle — fetch the
+							// member device's bundle from the server
+							// and establish before refusing. Only a
+							// fetch that also fails earns the
+							// permanent verdict.
+							const established = await this.establishFromFetchedBundle(member, peerId, generations, groupId)
+							if (established === 'established') {
+								try {
+									encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, protoBytes))
+								} catch (secondErr) {
+									if (!isNoSessionSignalError(secondErr)) {
+										throw secondErr
+									}
+								}
+							}
+
+							if (encrypted === undefined) {
+								throw new KernelError(
+									'messages/no-session',
+									established === 'failed'
+										? `no signal session exists for group member ${member} and fetching a peer bundle did not establish one`
+										: `no signal session exists for group member ${member} and no bundle was supplied`,
+									{ chatId: groupId, cause: errorCodeOf(err) }
+								)
+							}
 						}
 						}
 					} else if (isCorruptSessionSignalError(err)) {
@@ -6515,11 +7381,28 @@ export class MessagesService implements DomainService {
 						// send) budgets re-encrypting against the
 						// same broken record.
 						await this.resetCorruptPeer(peerId)
-						throw new KernelError(
-							'messages/no-session',
-							`the stored signal session for group member ${member} is corrupt and was reset; a fresh session must be established before distributing`,
-							{ chatId: groupId, cause: errorCodeOf(err) }
-						)
+						// HB-1056: the reset cleared the way for a
+						// fresh establishment — fetch the member's
+						// bundle and distribute under the rebuilt
+						// session when one can be had.
+						const established = await this.establishFromFetchedBundle(member, peerId, generations, groupId)
+						if (established === 'established') {
+							try {
+								encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, protoBytes))
+							} catch (secondErr) {
+								if (!isNoSessionSignalError(secondErr)) {
+									throw secondErr
+								}
+							}
+						}
+
+						if (encrypted === undefined) {
+							throw new KernelError(
+								'messages/no-session',
+								`the stored signal session for group member ${member} is corrupt and was reset; a fresh session must be established before distributing`,
+								{ chatId: groupId, cause: errorCodeOf(err) }
+							)
+						}
 					} else {
 						throw err
 					}
@@ -7028,7 +7911,7 @@ export class MessagesService implements DomainService {
 						this.busEmit('messages.commit-failed', {
 							chatId,
 							id: messageId,
-							code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+							code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 						})
 					}
 
@@ -7402,7 +8285,7 @@ export class MessagesService implements DomainService {
 							this.busEmit('messages.commit-failed', {
 								chatId: commitChatId,
 								id,
-								code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+								code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 							})
 						}
 
@@ -7975,6 +8858,17 @@ export class MessagesService implements DomainService {
 						return
 					}
 
+					// HB-609 addendum 79: a MAC failure takes
+					// the persistence accounting instead of
+					// the plain validation surface — below
+					// the threshold it behaves exactly like
+					// one, at the threshold it escalates and
+					// recovers like a strike crossing.
+					if (isMacValidationFailure(err)) {
+						await this.noteMacValidationFailure(chatId, id, canonicalSenderJid, senderPeerId, code)
+						return
+					}
+
 					this.noteValidationFailure(chatId, id, code)
 					// HB-540 addendum 1: a watchdog-proceed stanza
 					// whose absent state is order-dependent (the
@@ -8090,6 +8984,11 @@ export class MessagesService implements DomainService {
 			// canonical at this stanza's arrival.
 			for (const key of this.failureKeysFor(chatId, canonicalSenderJid, this.canonicalSessionPeerId(sender))) {
 				this.deleteDecryptFailureCount(key)
+				// HB-609 addendum 79: the success breaks the
+				// MAC-persistence run on the same channel —
+				// transit corruption interleaved with
+				// successes is not a diverged chain.
+				this.deleteMacFailureCount(key)
 			}
 
 			// HB-609 addendum 69: the message decrypted, so its
@@ -8269,7 +9168,7 @@ export class MessagesService implements DomainService {
 					this.busEmit('messages.commit-failed', {
 						chatId: commitChatId,
 						id,
-						code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+						code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 					})
 				}
 
@@ -8301,7 +9200,7 @@ export class MessagesService implements DomainService {
 					this.busEmit('messages.commit-failed', {
 						chatId: commitChatId,
 						id,
-						code: err instanceof KernelError ? err.code : 'messages/commit-failed'
+						code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 					})
 				}
 
@@ -8378,7 +9277,7 @@ export class MessagesService implements DomainService {
 						this.busEmit('messages.commit-failed', {
 							chatId: commitChatId,
 							id,
-							code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+							code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 						})
 					}
 
@@ -8485,7 +9384,7 @@ export class MessagesService implements DomainService {
 				this.busEmit('messages.commit-failed', {
 					chatId: commitChatId,
 					id,
-					code: err instanceof KernelError ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
+					code: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'messages/commit-failed') : 'messages/commit-failed'
 				})
 			}
 
@@ -8951,6 +9850,28 @@ export class MessagesService implements DomainService {
 		this.setDecryptFailureCount(canonicalKey, failures)
 	}
 
+	/** The channel's consecutive MAC-failure count across every linked form (HB-609 addendum 79). */
+	private macFailureRunOf(chatId: string, canonicalSenderJid: string, senderPeerId: string): number {
+		let run = 0
+		for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+			run = Math.max(run, this.macFailureCountOf(key))
+		}
+
+		return run
+	}
+
+	/** Write the MAC run onto the canonical key, canonicalising the other forms away like the strike run. */
+	private setMacFailureRun(chatId: string, canonicalSenderJid: string, senderPeerId: string, failures: number): void {
+		const canonicalKey = this.failureKeyOf(chatId, senderPeerId)
+		for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+			if (key !== canonicalKey) {
+				this.deleteMacFailureCount(key)
+			}
+		}
+
+		this.setMacFailureCount(canonicalKey, failures)
+	}
+
 	/**
 	 * Every address form of one JID known RIGHT NOW (HB-556
 	 * addenda 1 + 4 + 5): the JID itself, the identity map's
@@ -9054,6 +9975,13 @@ export class MessagesService implements DomainService {
 			const quoted = holder['quoted']
 			if (quoted !== null && typeof quoted === 'object' && !Array.isArray(quoted)) {
 				keyChats.push({ what: 'quoted.chat', chat: (quoted as Record<string, unknown>)['chat'] })
+				// HB-914 addendum 9: the quoted sender encodes as
+				// the context participant — a third party who
+				// never wrote in this chat rode through the
+				// chat binding alone and the peer received a
+				// false quote attribution. It binds like a key
+				// participant below.
+				keyChats.push({ what: 'quoted.sender', chat: (quoted as Record<string, unknown>)['chat'], participant: (quoted as Record<string, unknown>)['sender'] })
 			}
 
 			const keyOf = (kind: string, field: string): unknown => {
@@ -9157,6 +10085,16 @@ export class MessagesService implements DomainService {
 						chatId: callerTarget
 					})
 				}
+			} else if (what === 'quoted.sender' && typeof participant === 'string' && participant.length > 0 && !isDigitUserAddress(participant)) {
+				// HB-914 addendum 9: where no author set can be
+				// proven (a group send without a member list, an
+				// unreadable self JID), the quoted sender at
+				// least takes the encoder's user-address shape —
+				// a ghost sender names no author anywhere.
+				throw new KernelError('messages/invalid-input', 'quoted.sender must name a message author in the chat this send targets', {
+					what: 'quoted.sender',
+					chatId: callerTarget
+				})
 			}
 		}
 	}
@@ -10413,6 +11351,54 @@ export class MessagesService implements DomainService {
 		}
 
 		this.busEmit('messages.decrypt-failure', { chatId, id, code })
+	}
+
+	/**
+	 * A validation-class MAC failure (HB-609 addendum 79):
+	 * surfaced like a validation failure, but counted for
+	 * PERSISTENCE on its own per-channel run. One MAC failure
+	 * is a content failure (transit corruption, a buggy
+	 * sender) and must never strike — that is the addendum 35
+	 * premise this accounting preserves. A stored chain that
+	 * has diverged from the peer's fails the MAC of EVERY
+	 * following genuine message, though, and the validation
+	 * branch alone wedged that channel forever: no strike, no
+	 * escalation, no receipt, no recovery signal. At the
+	 * escalation threshold of consecutive MAC failures the
+	 * run therefore joins the strike path's outcome — the
+	 * escalation event fires, and a 1:1 (or broadcast poster)
+	 * channel runs the same bundle-first recovery as a
+	 * strike crossing, re-arming at every multiple of the
+	 * threshold. A group channel stops at the escalation,
+	 * exactly like a group strike run: resetPeer preserves
+	 * sender-key state by contract, so the escalation event
+	 * is the host's recovery surface for the diverged
+	 * sender-key chain. A successful decrypt breaks the run
+	 * (the success site deletes the count beside the strike
+	 * count), so transit corruption interleaved with
+	 * successes never reaches the threshold.
+	 */
+	private async noteMacValidationFailure(chatId: string, id: string, canonicalSenderJid: string, senderPeerId: string, code: string): Promise<void> {
+		if (this.disposed) {
+			return
+		}
+
+		this.busEmit('messages.decrypt-failure', { chatId, id, code })
+		const failures = this.macFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1
+		this.setMacFailureRun(chatId, canonicalSenderJid, senderPeerId, failures)
+		if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD !== 0) {
+			return
+		}
+
+		this.busEmit('messages.decrypt-failure-escalation', {
+			chatId,
+			peerId: senderPeerId,
+			failures,
+			code
+		})
+		if (classifyAddress(chatId) !== 'group') {
+			await this.recoverPeerSession(chatId, id, canonicalSenderJid, senderPeerId, failures)
+		}
 	}
 
 	/**
@@ -11695,7 +12681,12 @@ export class MessagesService implements DomainService {
 			// shape and mention decisions with the envelope.
 			...(stored.allowLidWhenPnUnknown !== undefined ? { allowLidWhenPnUnknown: stored.allowLidWhenPnUnknown } : {}),
 			...(stored.legacyInteractive !== undefined ? { legacyInteractive: stored.legacyInteractive } : {}),
-			...(stored.mentionFormat !== undefined ? { mentionFormat: stored.mentionFormat } : {})
+			...(stored.mentionFormat !== undefined ? { mentionFormat: stored.mentionFormat } : {}),
+			// HB-1057: replay the fan-out decisions so the
+			// re-send reaches the same devices and audience.
+			...(stored.peerDevices !== undefined ? { peerDevices: stored.peerDevices } : {}),
+			...(stored.ownDevices !== undefined ? { ownDevices: stored.ownDevices } : {}),
+			...(stored.statusAudience !== undefined ? { statusAudience: stored.statusAudience } : {})
 		})
 			.then(() => {
 				resendSucceeded = true
@@ -11999,6 +12990,21 @@ export class MessagesService implements DomainService {
 	private deleteDecryptFailureCount(failureKey: string): void {
 		this.decryptFailures.delete(failureKey)
 		this.decryptFailuresEvicted.delete(failureKey)
+	}
+
+	/** MAC-failure persistence count across both tiers (HB-609 addendum 79). */
+	private macFailureCountOf(failureKey: string): number {
+		return this.macFailures.get(failureKey) ?? this.macFailuresEvicted.get(failureKey) ?? 0
+	}
+
+	private setMacFailureCount(failureKey: string, failures: number): void {
+		this.macFailuresEvicted.delete(failureKey)
+		this.macFailures.set(failureKey, failures)
+	}
+
+	private deleteMacFailureCount(failureKey: string): void {
+		this.macFailures.delete(failureKey)
+		this.macFailuresEvicted.delete(failureKey)
 	}
 
 	/** Retry re-send count across both tiers (HB-825). */
@@ -12918,8 +13924,26 @@ export class MessagesService implements DomainService {
 			requesterForms.add(peerIdFromJid(alternate))
 		}
 
+		// HB-1045 addendum 4: membership is per ACCOUNT, like
+		// the departure detection in ensureGroupDistribution —
+		// the record holds the device the distribution was
+		// encrypted for, but the server fans group ciphertext
+		// out to every device of a holder account, so a
+		// companion device's retry receipt names a holder the
+		// exact-device comparison refused as
+		// distribution-record-missing. A holder entry matches
+		// when its account name (device stripped) is one of
+		// the requester's names, canonical or alternate; the
+		// re-supply below still encrypts for the requesting
+		// device's own slot and records that device.
+		const requesterNames = new Set<string>([requesterId, peerIdFromJid(requester)])
+		for (const alternate of this.alternateFormsOf(requester)) {
+			requesterNames.add(peerIdFromJid(alternate))
+		}
+
 		const isRecordedMember = (members: Set<string> | undefined): boolean =>
-			members !== undefined && [...requesterForms].some((form) => members.has(form))
+			members !== undefined &&
+			[...members].some((holder) => requesterForms.has(holder) || requesterNames.has(holder.replace(/\.\d+$/, '')))
 		// HB-1018 addendum 10: a whitespace-bearing id is no id,
 		// exactly as the 1:1 branch already treats it — the
 		// length-only check emitted it as a ghost messageId.
@@ -13074,6 +14098,20 @@ export class MessagesService implements DomainService {
 
 				pruneDistributionMembers(previousMembers)
 				this.distributionDelivered.set(groupId, { keyId, members: new Set([requesterSessionId]), previousMembers })
+			} else if (isRecordedMember(record.members)) {
+				// HB-1045 addendum 4: the requesting device now
+				// holds the chain itself — record its slot, so
+				// the next group send's per-device pending
+				// filter supplies it directly instead of
+				// leaving it to another retry receipt. The
+				// record is re-read first, like the promotion
+				// branch below: it may have been replaced
+				// while the send was in flight.
+				const current = this.distributionDelivered.get(groupId)
+				if (current && current.keyId === keyId) {
+					current.members.add(requesterSessionId)
+					pruneDistributionMembers(current.members)
+				}
 			} else if (isRecordedMember(record.previousMembers)) {
 				// A member owed the new chain from an earlier rotation
 				// has now received it via this retry: promote them into

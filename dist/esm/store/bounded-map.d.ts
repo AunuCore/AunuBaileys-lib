@@ -21,11 +21,6 @@ export interface BoundedMapOptions<K, V> {
      */
     onEvict?: (key: K, value: V) => void;
 }
-/**
- * A Map with a hard size cap, LRU eviction, and optional TTL. Iteration
- * order is insertion order refreshed on access (standard Map semantics
- * plus delete+set on get).
- */
 export declare class BoundedMap<K, V> {
     private readonly entries;
     private readonly now;

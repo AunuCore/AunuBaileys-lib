@@ -24,6 +24,28 @@ const native_flow_js_1 = require("./native-flow.js");
 // used to switch off the <biz>/messageSecret obligation.
 const BIZ_REQUIRED_KINDS_INTERNAL = new Set(['interactive', 'a2ui', 'buttons', 'list']);
 exports.BIZ_REQUIRED_KINDS = new Set(BIZ_REQUIRED_KINDS_INTERNAL);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probe is guarded so a revoked host value takes
+// the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * Deep snapshot of plain caller data (HB-1004 addenda 4/11/13/28):
  * every field and element is read exactly once and byte fields are
@@ -47,6 +69,26 @@ const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 // guards below require). The prototype getter reports the view's
 // real length; copies taken from it carry no shadow.
 const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')?.get;
+// HB-1004 addenda 234/236: the shape probes themselves throw
+// on a revoked proxy — a value that cannot answer its own
+// shape is simply not that shape, so the snapshot's structured
+// verdict speaks instead of the raw TypeError.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 const trueByteLength = (value) => {
     // HB-1004 addendum 144: the intrinsic getter throws on a
     // Proxy-wrapped view; report -1 so the secret/snapshot
@@ -73,7 +115,7 @@ const chargeSnapshot = (budget, nodes, bytes) => {
 };
 const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
     chargeSnapshot(budget, 1, typeof value === 'string' ? value.length : 0);
-    if (value instanceof Uint8Array) {
+    if (isBytes(value)) {
         const byteLength = trueByteLength(value);
         if (byteLength < 0) {
             throw new errors_js_1.KernelError('content/invalid-shape', 'content carries an unmeasurable byte field', {});
@@ -96,7 +138,7 @@ const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = { nodes
     if (existing !== undefined) {
         return existing;
     }
-    if (Array.isArray(value)) {
+    if (isArrayValue(value)) {
         const copy = [];
         seen.set(value, copy);
         // HB-1004 addendum 148: a throwing element/iterator
@@ -107,7 +149,7 @@ const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = { nodes
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {});
@@ -208,9 +250,9 @@ const buildOutgoing = (content, options = {}) => {
     // The `= {}` default only covers undefined: a null (or otherwise
     // non-object) options value from a JS host would dereference
     // into a raw TypeError below (sweep fix, rich).
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    if (!options || typeof options !== 'object' || isArrayValue(options)) {
         throw new errors_js_1.KernelError('content/invalid-options', 'buildOutgoing options must be an object when supplied', {
-            received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+            received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
     // Snapshot every option exactly once (HB-1004 addendum 28 /
@@ -272,7 +314,7 @@ const buildOutgoing = (content, options = {}) => {
             // swallowing it shipped mentions in a form the caller
             // never asked for. It propagates; host faults below
             // stay fail-open.
-            if (error instanceof errors_js_1.KernelError && error.code === 'content/invalid-mention-format') {
+            if (isKernelErrorValue(error) && error.code === 'content/invalid-mention-format') {
                 throw error;
             }
             // Fail-open: a reconciler fault must never fail a send — the
@@ -313,9 +355,9 @@ exports.buildOutgoing = buildOutgoing;
  */
 const relayOutgoing = (existingProtoBytes, options = {}) => {
     // Same options guard as buildOutgoing (sweep fix, rich).
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    if (!options || typeof options !== 'object' || isArrayValue(options)) {
         throw new errors_js_1.KernelError('content/invalid-options', 'relayOutgoing options must be an object when supplied', {
-            received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+            received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
     const parsed = (0, message_proto_js_1.parseMessageProto)(existingProtoBytes);
@@ -529,9 +571,9 @@ exports.groupStatusOf = groupStatusOf;
  */
 const assertAddressable = (contentKind, address, options = {}) => {
     // Same options guard as buildOutgoing (sweep fix, rich).
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    if (!options || typeof options !== 'object' || isArrayValue(options)) {
         throw new errors_js_1.KernelError('content/invalid-options', 'assertAddressable options must be an object when supplied', {
-            received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+            received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
     let alternate;
@@ -548,7 +590,7 @@ const assertAddressable = (contentKind, address, options = {}) => {
         allowLidWhenPnUnknown = options.allowLidWhenPnUnknown;
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('content/invalid-options', 'assertAddressable options could not be read (an accessor threw)', {});
@@ -577,7 +619,14 @@ const MAX_MENTION_RECONCILE_DEPTH = 4;
 const MAX_RECONCILE_MENTIONS = 256;
 /** Digits written as @digits with no other information: long digit strings are LIDs, short ones phone numbers. */
 const guessJidFromDigits = (digits) => `${digits}@${digits.length >= 14 ? 'lid' : 's.whatsapp.net'}`;
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const stripMentionDevice = (jid) => {
     const parsed = (0, jid_js_1.parseJid)(jid);
     if (parsed === undefined) {
@@ -610,7 +659,7 @@ const reqIdentity = (identity) => {
     catch {
         throw new errors_js_1.KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor');
     }
-    if (typeof identity !== 'object' || identity === null || Array.isArray(identity) || typeof pnFor !== 'function' || typeof lidFor !== 'function') {
+    if (typeof identity !== 'object' || identity === null || isArrayValue(identity) || typeof pnFor !== 'function' || typeof lidFor !== 'function') {
         throw new errors_js_1.KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor');
     }
     return identity;
@@ -709,7 +758,7 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
     // examined budget keeps a lying iterator bounded; a
     // non-string entry still marks the list unclean below.
     let mentionsSnapshot;
-    if (Array.isArray(mentionsRaw)) {
+    if (isArrayValue(mentionsRaw)) {
         if (mentionsRaw.length > MAX_RECONCILE_MENTIONS * 64) {
             throw new errors_js_1.KernelError('content/invalid-mentions', `mentions carries at most ${MAX_RECONCILE_MENTIONS} entries`, { what: 'mentions', count: mentionsRaw.length });
         }
@@ -945,7 +994,7 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
         // must be compared against the RAW list, or the
         // duplicates ship unchanged.
         const originalList = mentionsSnapshot ?? [];
-        const rawLength = Array.isArray(mentionsRaw) ? mentionsRaw.length : originalList.length;
+        const rawLength = isArrayValue(mentionsRaw) ? mentionsRaw.length : originalList.length;
         if (deduped.length !== rawLength || deduped.some((value, index) => value !== originalList[index])) {
             newInner['mentions'] = deduped;
             changed = true;
@@ -997,7 +1046,7 @@ class MentionReconciler {
     lastRefresh;
     disposedFlag = false;
     constructor(options) {
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'MentionReconciler needs an options object with an identity map');
         }
         // Snapshot each option once: a getter-backed options object

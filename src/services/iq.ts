@@ -18,6 +18,42 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import { adoptThenable } from '../kernel/thenable.js'
 
+// HB-1004 addendum 231: `Array.isArray` runs a revoked
+// proxy's getPrototypeOf trap and throws a raw TypeError;
+// a value that cannot answer its own shape is not an
+// array, so the structured refusal (or the walk's
+// no-children verdict) speaks instead of the raw throw.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 231: a revoked port object answers
+// typeof 'object' and is not an array, so the shape
+// verdict alone would accept a port whose every read
+// throws. Liveness (the prototype read a revoked proxy
+// cannot answer) is part of the port verdict.
+const isLiveValue = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
+	}
+}
+
+/** HB-1004 addendum 211: a revoked-proxy error makes the catch-block instanceof throw raw; an unprobeable value is not a KernelError. */
+const isKernelErrorValue = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
 /**
  * The server address most iq namespaces are addressed to.
  * HB-1035 addendum 14: the canonical spelling is the bare
@@ -74,6 +110,19 @@ export const isCleanIdentifier = (value: unknown): value is string =>
  * filled. iterateChildren yields each guarded entry with its tag
  * read exactly once, for single-pass parsers.
  */
+/**
+ * HB-982 addendum 111: junk entries were free — a
+ * non-object entry (or a wrong-tag child in the
+ * scanners below) never counted against any budget, so
+ * a hostile iterator could spin the walk without bound
+ * and a target buried behind junk was reached only
+ * after unbounded work. Every step of the walk now
+ * counts: the iterator itself is bounded, and the
+ * tag scanners share an examined budget.
+ */
+const MAX_CHILD_STEPS = 131_072
+const MAX_CHILD_EXAMINED = 8192
+
 export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag: string; node: BinaryNode }> {
 	if (!node) {
 		return
@@ -90,7 +139,7 @@ export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag:
 		return
 	}
 
-	if (!Array.isArray(content)) {
+	if (!isArrayValue(content)) {
 		return
 	}
 
@@ -101,7 +150,13 @@ export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag:
 		return
 	}
 
+	let steps = 0
 	for (;;) {
+		steps += 1
+		if (steps > MAX_CHILD_STEPS) {
+			return
+		}
+
 		// HB-1004 addendum 158: the step's own done/value reads
 		// sat outside the guard, so a host-assembled iterator
 		// answering null — or a step whose done/value getter
@@ -132,7 +187,7 @@ export function* iterateChildren(node: BinaryNode | undefined): Generator<{ tag:
 		// HB-975 addendum 40: an array carrying node
 		// properties is no child node — it decrypted and
 		// committed as an <enc> entry.
-		if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+		if (typeof entry !== 'object' || entry === null || isArrayValue(entry)) {
 			continue
 		}
 
@@ -167,9 +222,15 @@ export const childrenOf = (node: BinaryNode | undefined, cap = Number.POSITIVE_I
 	return children
 }
 
-/** First child with the given tag, guarded; stops at the match. */
+/** First child with the given tag, guarded; stops at the match. HB-982 addendum 111: every examined child counts — wrong-tag junk ahead of the target is bounded work, not free. */
 export const childOf = (node: BinaryNode | undefined, tag: string): BinaryNode | undefined => {
+	let examined = 0
 	for (const entry of iterateChildren(node)) {
+		examined += 1
+		if (examined > MAX_CHILD_EXAMINED) {
+			break
+		}
+
 		if (entry.tag === tag) {
 			return entry.node
 		}
@@ -178,14 +239,21 @@ export const childOf = (node: BinaryNode | undefined, tag: string): BinaryNode |
 	return undefined
 }
 
-/** All children with the given tag (at most cap), guarded. */
+/** All children with the given tag (at most cap), guarded. HB-982 addendum 111: the examined budget scales with the cap so a small cap still scans past a bounded junk prefix. */
 export const childrenNamed = (node: BinaryNode | undefined, tag: string, cap = Number.POSITIVE_INFINITY): BinaryNode[] => {
 	const children: BinaryNode[] = []
 	if (cap <= 0) {
 		return children
 	}
 
+	const examinedBudget = Number.isFinite(cap) ? Math.max(cap, Math.min(cap * 32, MAX_CHILD_EXAMINED)) : MAX_CHILD_EXAMINED
+	let examined = 0
 	for (const entry of iterateChildren(node)) {
+		examined += 1
+		if (examined > examinedBudget) {
+			break
+		}
+
 		if (entry.tag === tag) {
 			children.push(entry.node)
 			if (children.length >= cap) {
@@ -230,6 +298,30 @@ export const textOf = (node: BinaryNode | undefined): string | undefined => {
 	}
 
 	return undefined
+}
+
+/**
+ * HB-849 addendum 20: a bare phone_number is a formatted
+ * number, not a digit mine — extracting every digit from
+ * 'abc123def' fabricated the PN 123@s.whatsapp.net (and
+ * the LID slot beside it locked onto the same ghost).
+ * The bare form takes the phone-format alphabet only:
+ * digits with an optional leading '+' and space/dot/
+ * dash/parenthesis grouping; a letter anywhere refuses
+ * the value. The extracted digits then take the same
+ * canonical cap as every roster identity (a leading-zero
+ * spelling does not qualify). This one predicate is the
+ * identity source and the roster field gate alike, so a
+ * spaced number the source accepts is the number the
+ * field surfaces — one person, one roster slot.
+ */
+export const barePhonePnAddressOf = (value: string | undefined): string | undefined => {
+	if (value === undefined || value.length > MAX_IDENTIFIER_LENGTH || !/^\+?[0-9(][0-9 .()-]*$/.test(value)) {
+		return undefined
+	}
+
+	const digits = value.replace(/\D/g, '')
+	return /^(?:0|[1-9][0-9]{0,31})$/.test(digits) ? `${digits}@s.whatsapp.net` : undefined
 }
 
 /**
@@ -293,9 +385,12 @@ export const participantIdOf = (node: BinaryNode | undefined): string | undefine
 				}
 			}
 		} else {
-			const digits = phoneNumber.replace(/\D/g, '')
-			if (/^(?:0|[1-9][0-9]{0,31})$/.test(digits)) {
-				return `${digits}@s.whatsapp.net`
+			// HB-849 addendum 20: the bare branch takes
+			// the phone-format alphabet — letters no
+			// longer mine digits into a fabricated PN.
+			const bare = barePhonePnAddressOf(phoneNumber)
+			if (bare !== undefined) {
+				return bare
 			}
 		}
 	}
@@ -357,6 +452,31 @@ export interface StanzaErrorInfo {
 	text?: string
 }
 
+/**
+ * HB-1018 addendum 95: the stanza error code/text rode
+ * verbatim into the KernelError message and context — a
+ * newline-bearing 5000-char text injected log lines into
+ * every host surface printing the error and bloated its
+ * context without bound (the HB-1032 token class). The
+ * code passes only as a short plain token; the text is
+ * control-stripped and capped before it enters any error.
+ */
+const MAX_ERROR_CODE_LENGTH = 64
+const MAX_ERROR_TEXT_LENGTH = 256
+const ERROR_TEXT_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g
+
+const sanitizeErrorCode = (value: string | undefined): string | undefined =>
+	value !== undefined && value.length <= MAX_ERROR_CODE_LENGTH && /^[A-Za-z0-9_.:-]+$/.test(value) ? value : undefined
+
+const sanitizeErrorText = (value: string | undefined): string | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	const cleaned = value.replace(ERROR_TEXT_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_LENGTH).trim()
+	return cleaned.length > 0 ? cleaned : undefined
+}
+
 /** Extract the <error> child of a stanza, if it carries one. */
 export const stanzaErrorOf = (node: BinaryNode | undefined): StanzaErrorInfo | undefined => {
 	if (!node) {
@@ -381,12 +501,12 @@ export const stanzaErrorOf = (node: BinaryNode | undefined): StanzaErrorInfo | u
 
 	const source = errorNode ?? node
 	const info: StanzaErrorInfo = {}
-	const code = attrOf(source, 'code')
+	const code = sanitizeErrorCode(attrOf(source, 'code'))
 	if (code !== undefined) {
 		info.code = code
 	}
 
-	const text = attrOf(source, 'text')
+	const text = sanitizeErrorText(attrOf(source, 'text'))
 	if (text !== undefined) {
 		info.text = text
 	}
@@ -438,15 +558,67 @@ export interface IqRequest {
 }
 
 export class IqClient {
+	/**
+	 * HB-1004 addendum 211: the port.query slot,
+	 * snapshotted and bound at construction — every
+	 * query read it live off the port, so a getter
+	 * flipping after construction (or a mutated shared
+	 * port) threw raw out of queryIq/queryMex.
+	 */
+	private readonly queryPort: SessionPort['query']
+
 	constructor(private readonly port: SessionPort) {
 		// HB-850: refuse a missing port at construction with a
 		// structured error instead of letting the first query throw
 		// a raw TypeError (mirrors the HB-776/HB-785 service guards).
 		// Every service that builds its client here (newsletter,
 		// mex-transport, privacy, business, …) inherits the guard.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		if (typeof port !== 'object' || port === null || isArrayValue(port) || !isLiveValue(port)) {
 			throw new KernelError('service/invalid-request', 'IqClient requires a session port', {})
 		}
+
+		let querySlot: unknown
+		try {
+			querySlot = (port as { query?: unknown }).query
+		} catch {
+			throw new KernelError('service/invalid-request', 'IqClient port.query could not be read', {})
+		}
+
+		if (typeof querySlot !== 'function' || !isLiveValue(querySlot)) {
+			throw new KernelError('service/invalid-request', 'IqClient port.query must be a function', {})
+		}
+
+		try {
+			this.queryPort = (querySlot as SessionPort['query']).bind(port)
+		} catch {
+			throw new KernelError('service/invalid-request', 'IqClient port.query could not be bound', {})
+		}
+	}
+
+	/**
+	 * HB-1004 addendum 211: run the bound query slot
+	 * wrapped — a host query throwing synchronously at
+	 * call time escaped raw; a structured failure passes
+	 * through, anything else is the iq query verdict. A
+	 * rejection of the returned promise is the query's
+	 * own failure and travels as-is: the domain layers
+	 * above wrap it with their context (partial
+	 * outcomes, the original error), and re-wrapping it
+	 * here would replace both.
+	 */
+	private async runQuery(node: BinaryNode, timeoutMs?: number): Promise<BinaryNode> {
+		let result: Promise<BinaryNode>
+		try {
+			result = this.queryPort(node, timeoutMs)
+		} catch (error) {
+			if (isKernelErrorValue(error)) {
+				throw error
+			}
+
+			throw new KernelError('iq/query-failed', 'the session port threw when an iq query was sent', {})
+		}
+
+		return adoptThenable(result)
 	}
 
 	/** Build one iq stanza, send it through the port, and validate the reply. */
@@ -468,7 +640,7 @@ export class IqClient {
 			},
 			...(content.length > 0 ? { content } : {})
 		}
-		const result = await adoptThenable(this.port.query(node, request.timeoutMs))
+		const result = await this.runQuery(node, request.timeoutMs)
 		return requireIqResult(result, `${request.xmlns}:${request.type}`)
 	}
 
@@ -494,7 +666,7 @@ export class IqClient {
 			})
 		}
 
-		const result = await adoptThenable(this.port.query({
+		const result = await this.runQuery({
 			tag: 'iq',
 			attrs: { type: 'get', to: SERVER_JID, xmlns: 'w:mex' },
 			content: [
@@ -504,7 +676,7 @@ export class IqClient {
 					content: new TextEncoder().encode(body)
 				}
 			]
-		}))
+		})
 		requireIqResult(result, 'w:mex')
 		const resultChild = childOf(result, 'result')
 		const raw = textOf(resultChild)
@@ -526,10 +698,16 @@ export class IqClient {
 		const envelope = parsed as { errors?: unknown; data?: unknown }
 		if (Array.isArray(envelope.errors) && envelope.errors.length > 0) {
 			const first = envelope.errors[0]
+			// HB-1018 addendum 95: the mex error message is
+			// wire text like the stanza error text — it
+			// takes the same control-strip and cap before
+			// it enters the error message.
 			const message =
-				first && typeof first === 'object' && typeof (first as { message?: unknown }).message === 'string'
-					? (first as { message: string }).message
-					: 'unknown mex error'
+				sanitizeErrorText(
+					first && typeof first === 'object' && typeof (first as { message?: unknown }).message === 'string'
+						? (first as { message: string }).message
+						: undefined
+				) ?? 'unknown mex error'
 			throw new KernelError('iq/error', `mex query failed: ${message}`, { dataPath, queryId })
 		}
 

@@ -110,9 +110,11 @@ test('HB-1004 add. 53: composeClientPayload copies the caller key bytes', () => 
 	identityPublic[0] = expectedIdent ^ 0xff
 	signedPublic[0] = 239
 	signature[0] = 240
+	// HB-1035 add. 20: eIdent/eSkeyVal carry the 0x05 prefix;
+	// the copied key bytes sit behind it.
 	assert.deepEqual(
-		[payload.devicePairingData.eIdent[0], payload.devicePairingData.eSkeyVal[0], payload.devicePairingData.eSkeySig[0]],
-		[expectedIdent, 8, 9]
+		[payload.devicePairingData.eIdent[0], payload.devicePairingData.eIdent[1], payload.devicePairingData.eSkeyVal[0], payload.devicePairingData.eSkeyVal[1], payload.devicePairingData.eSkeySig[0]],
+		[5, expectedIdent, 5, 8, 9]
 	)
-	assert.notEqual(payload.devicePairingData.eIdent[0], identityPublic[0], 'the composed copy is not the caller view')
+	assert.notEqual(payload.devicePairingData.eIdent[1], identityPublic[0], 'the composed copy is not the caller view')
 })

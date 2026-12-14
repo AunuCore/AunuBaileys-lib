@@ -153,7 +153,9 @@ test('HB-851 addendum 4: updateDescription refuses whitespace and declares the e
 	const deleteNode = descriptionSets().at(-1).content[0]
 	assert.equal(deleteNode.attrs.delete, 'true')
 	assert.equal(deleteNode.content, undefined, 'a delete carries no body')
-	assert.deepEqual(events.at(-1), { groups: [{ id: GROUP }] }, 'the delete emit names no description')
+	// HB-912 addendum 11 (batch 3.0.23): the delete emit now
+	// states description: null, the merge's delete form.
+	assert.deepEqual(events.at(-1), { groups: [{ id: GROUP, description: null }] }, 'the delete emit states description: null')
 
 	// Controls: a real description still sets, undefined still deletes.
 	await groups.updateDescription(GROUP, 'Baru')
@@ -164,7 +166,7 @@ test('HB-851 addendum 4: updateDescription refuses whitespace and declares the e
 	assert.deepEqual(events.at(-1), { groups: [{ id: GROUP, description: 'Baru', descriptionId: setNode.attrs.id }] })
 	await groups.updateDescription(GROUP, undefined)
 	assert.equal(descriptionSets().at(-1).content[0].attrs.delete, 'true')
-	assert.deepEqual(events.at(-1), { groups: [{ id: GROUP }] })
+	assert.deepEqual(events.at(-1), { groups: [{ id: GROUP, description: null }] })
 	groups.dispose()
 })
 

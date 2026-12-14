@@ -15,6 +15,8 @@ const MAX_BOUNDED_TTL_MS = 365 * 24 * 60 * 60 * 1000;
  * order is insertion order refreshed on access (standard Map semantics
  * plus delete+set on get).
  */
+// HB-974 addendum 40: the epoch-ms domain the media clocks share.
+const MAX_EPOCH_MS = 4_102_444_800_000;
 class BoundedMap {
     entries = new Map();
     now;
@@ -44,7 +46,17 @@ class BoundedMap {
     evictionNoticeSuppressed = false;
     lastNotifiedEvicted = new Map();
     constructor(options) {
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        // HB-1004 addendum 212: Array.isArray itself throws on
+        // a revoked proxy — an unprobeable options value takes
+        // the same structured refusal as a non-object one.
+        let optionsIsArray = false;
+        try {
+            optionsIsArray = Array.isArray(options);
+        }
+        catch {
+            optionsIsArray = true;
+        }
+        if (!options || typeof options !== 'object' || optionsIsArray) {
             throw new errors_js_1.ConfigError('invalid-options', 'BoundedMap requires an options object', {
                 received: options === null ? 'null' : typeof options
             });
@@ -91,12 +103,32 @@ class BoundedMap {
                 ttlMs
             });
         }
-        if (now !== undefined && typeof now !== 'function') {
+        // HB-1004 addendum 215: the function verdicts probe
+        // liveness beside typeof — a revoked callable Proxy
+        // answers 'function' yet throws on every call, so the
+        // clock/hook it named was dead on arrival: eviction
+        // notices vanished into it silently. A callable that
+        // cannot answer its own prototype takes the same
+        // structured refusal as a non-function; a live Proxy
+        // wrapping a function passes.
+        const isLiveFunction = (value) => {
+            if (typeof value !== 'function') {
+                return false;
+            }
+            try {
+                Object.getPrototypeOf(value);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        };
+        if (now !== undefined && !isLiveFunction(now)) {
             throw new errors_js_1.ConfigError('invalid-clock', 'BoundedMap now must be a function returning milliseconds', {
                 received: typeof now
             });
         }
-        if (onEvict !== undefined && typeof onEvict !== 'function') {
+        if (onEvict !== undefined && !isLiveFunction(onEvict)) {
             throw new errors_js_1.ConfigError('invalid-eviction-hook', 'BoundedMap onEvict must be a function', {
                 received: typeof onEvict
             });
@@ -284,7 +316,12 @@ class BoundedMap {
                 reason: (0, errors_js_1.safeErrorMessage)(error)
             });
         }
-        return Number.isFinite(raw) ? raw : undefined;
+        // HB-974 addendum 40: a finite reading outside the
+        // epoch-ms domain computed an expiry no recovered
+        // wall clock could reach — report it unreadable like
+        // a non-finite reading, so entries expire instead of
+        // pinning.
+        return Number.isFinite(raw) && raw >= 0 && raw <= MAX_EPOCH_MS ? raw : undefined;
     }
     isExpired(entry) {
         if (entry.expiresAt === undefined) {

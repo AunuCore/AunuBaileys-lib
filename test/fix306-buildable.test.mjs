@@ -256,7 +256,11 @@ const code0Stream = (frames) =>
 	concatAll([
 		testPage(0x02, 0, SERIAL, 0, opusHead),
 		testPage(0x00, 0, SERIAL, 1, opusTags),
-		...frames.map((frame, i) => testPage(i === frames.length - 1 ? 0x04 : 0x00, 960 * (i + 1), SERIAL, 2 + i, frame))
+		// HB-1041 addendum 5 (batch 3.0.23 item 48): intermediate
+		// granules must equal preSkip + cumulative exactly — the
+		// fixture now stamps them that way (it previously omitted
+		// the pre-skip, which only the final-page judgement let by).
+		...frames.map((frame, i) => testPage(i === frames.length - 1 ? 0x04 : 0x00, PRE_SKIP + 960 * (i + 1), SERIAL, 2 + i, frame))
 	])
 
 const walkPages = (bytes) => {

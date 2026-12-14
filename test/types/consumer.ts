@@ -54,4 +54,5 @@ void snapshot
 recorder.dispose()
 
 const migration: Promise<MigrationResult> = convertLegacyAuthState('/nonexistent')
+void migration.catch(() => undefined)
 void migration

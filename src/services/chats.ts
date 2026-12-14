@@ -18,7 +18,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes } from '../kernel/safe-render.js'
-import { adoptThenable } from '../kernel/thenable.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD, boolAction, type AppStatePatchSpec } from './appstate.js'
 import { parseInteropJid } from './interop.js'
@@ -26,6 +26,41 @@ import { buildMessageProto, type ChatThemeInput, type ChatThemeWallpaperInput, t
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { isCleanIdentifier, unsupportedError } from './iq.js'
+
+// HB-1004 addenda 232/233: function verdicts and
+// catch-block classifications must survive a revoked
+// Proxy — `instanceof` runs the proxy's getPrototypeOf
+// trap, which throws a raw TypeError once the proxy is
+// revoked, and typeof answers 'function' for a revoked
+// callable whose bind then throws raw. A value that
+// cannot answer its own shape is simply not that shape:
+// false here lets every site's structured refusal speak
+// instead of the raw throw. (The Array.isArray twin is
+// isArrayValue below, addendum 216.)
+const isByteArray = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+const isLiveCallable = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
+	}
+}
 
 export interface ChatModification {
 	archive?: boolean
@@ -39,6 +74,25 @@ export interface ChatModification {
 }
 
 const textEncoder = new TextEncoder()
+
+// HB-1004 addendum 216: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isRecordValue = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !isArrayValue(value)
+	} catch {
+		return false
+	}
+}
 
 /**
  * HB-795 addendum 29: one chat identity, several spellings
@@ -193,6 +247,15 @@ const MAX_FAVORITES_TOTAL = MAX_FAVORITES_PER_PATCH * 16
 const MAX_MUTE_DURATION_SECONDS = 31_622_400
 
 /**
+ * HB-897 addendum 7: a mute end is an epoch-seconds stamp,
+ * and the emit carries it as muteEnd — a safe integer past
+ * the representable Date range (8,640,000,000,000 seconds)
+ * departed on the wire and surfaced as a mute end no host
+ * Date can hold. The stamp takes the tree's epoch ceiling.
+ */
+const MAX_MUTE_END_SECONDS = 8_640_000_000_000
+
+/**
  * HB-1004 add. 49: snapshot the theme input field by field, each
  * read exactly once, before validation — the validated content
  * used to alias the caller's object, so mutating the input after
@@ -201,12 +264,53 @@ const MAX_MUTE_DURATION_SECONDS = 31_622_400
  * copied. A malformed shape passes through untouched so the shared
  * builder still raises its own structured error for it.
  */
+/**
+ * HB-729 addendum 15: an unrecognised theme key (a
+ * typo'd 'colourSchemeId') was dropped by the snapshot
+ * below while the recognised fields built and the call
+ * resolved as a success — the addendum 11/13 typo class
+ * on the theme surface. Refuse keys outside the recorded
+ * theme/wallpaper sets up front, before any build.
+ */
+const CHAT_THEME_KEYS: ReadonlySet<string> = new Set(['settingTimestampMs', 'clearTheme', 'colorSchemeId', 'wallpaper'])
+const CHAT_THEME_WALLPAPER_KEYS: ReadonlySet<string> = new Set([
+	'kind',
+	'isDoodleEnabled',
+	'backgroundLightArgb',
+	'backgroundDarkArgb',
+	'doodleLightArgb',
+	'doodleDarkArgb',
+	'stockImageId',
+	'animatedWallpaperId',
+	'dimLevel',
+	'directPath',
+	'mediaKey',
+	'fileEncSha256',
+	'fileSha256'
+])
+
+const rejectUnknownThemeKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		throw new KernelError('service/invalid-request', `${what} could not be read`, {})
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
 const copyChatThemeInput = (input: ChatThemeInput): ChatThemeInput => {
 	if (typeof input !== 'object' || input === null) {
 		return input
 	}
 
 	const record = input as Record<string, unknown>
+	rejectUnknownThemeKeys(record, CHAT_THEME_KEYS, 'chat theme input')
 	// HB-1004 addendum 123: a throwing theme getter is the
 	// structured invalid-request verdict, never a raw escape.
 	let settingTimestampMs: unknown
@@ -235,16 +339,14 @@ const copyChatThemeInput = (input: ChatThemeInput): ChatThemeInput => {
 	}
 
 	if (wallpaperRaw !== undefined) {
-		snapshot['wallpaper'] =
-			typeof wallpaperRaw === 'object' && wallpaperRaw !== null && !Array.isArray(wallpaperRaw)
-				? copyChatThemeWallpaper(wallpaperRaw as Record<string, unknown>)
-				: wallpaperRaw
+		snapshot['wallpaper'] = isRecordValue(wallpaperRaw) ? copyChatThemeWallpaper(wallpaperRaw) : wallpaperRaw
 	}
 
 	return snapshot as ChatThemeInput
 }
 
 const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallpaperInput => {
+	rejectUnknownThemeKeys(record, CHAT_THEME_WALLPAPER_KEYS, 'chat theme wallpaper')
 	const snapshot: Record<string, unknown> = {}
 	for (const field of [
 		'kind',
@@ -285,7 +387,7 @@ const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallp
 			// The intrinsic copy measures the view itself
 			// (an unmeasurable view copies as empty, which
 			// the shared builder then refuses structurally).
-			snapshot[field] = value instanceof Uint8Array ? copyIntrinsicBytes(value) : value
+			snapshot[field] = isByteArray(value) ? copyIntrinsicBytes(value) : value
 		}
 	}
 
@@ -312,7 +414,9 @@ export class ChatsService implements DomainService {
 		// HB-975 addendum 25: the constructor validated nothing —
 		// an array port/bus/patcher constructed cleanly and the
 		// first patch applied, then the emit died raw.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		// HB-1004 addendum 216: the record probe is guarded — a
+		// revoked proxy takes this same refusal.
+		if (!isRecordValue(port)) {
 			throw new KernelError('service/invalid-request', 'ChatsService requires a session port', {})
 		}
 
@@ -320,7 +424,7 @@ export class ChatsService implements DomainService {
 		// under a guard — a throwing emit/applyPatch
 		// getter used to escape construction raw.
 		if (bus !== undefined) {
-			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+			if (!isRecordValue(bus)) {
 				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
 			}
 
@@ -331,7 +435,7 @@ export class ChatsService implements DomainService {
 				throw new KernelError('service/invalid-request', 'ChatsService bus.emit could not be read', {})
 			}
 
-			if (typeof emitSlot !== 'function') {
+			if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
 			}
 
@@ -339,7 +443,7 @@ export class ChatsService implements DomainService {
 		}
 
 		if (patcher !== undefined) {
-			if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
+			if (!isRecordValue(patcher)) {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
 			}
 
@@ -350,7 +454,7 @@ export class ChatsService implements DomainService {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher.applyPatch could not be read', {})
 			}
 
-			if (typeof applyPatchSlot !== 'function') {
+			if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
 			}
 		}
@@ -372,7 +476,7 @@ export class ChatsService implements DomainService {
 		try {
 			result = this.patcher.applyPatch(spec)
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -380,6 +484,27 @@ export class ChatsService implements DomainService {
 		}
 
 		await adoptThenable(result)
+	}
+
+	/**
+	 * HB-1004 addendum 209: forward one event through
+	 * the bound snapshot, isolated — a host emit that
+	 * throws synchronously (or returns a rejecting
+	 * thenable) loses this event only; it must never
+	 * fail a call whose patch already landed, nor skip
+	 * the modifications behind it in the same call (the
+	 * group-service shape).
+	 */
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+		if (this.busEmit === undefined) {
+			return
+		}
+
+		try {
+			settleThenable(this.busEmit(event, payload))
+		} catch {
+			// A throwing host bus loses this event only.
+		}
 	}
 
 	/** Apply one chat modification: every key present is applied, in the order below. */
@@ -407,7 +532,11 @@ export class ChatsService implements DomainService {
 		// before any patch is built.
 		const chatId = canonicalChatId(jid)
 
-		if (!mod || typeof mod !== 'object' || Array.isArray(mod)) {
+		// The record verdict spelled out (not isRecordValue):
+		// the Record<string, unknown> guard widened every
+		// field read below to unknown, losing the typed
+		// snapshot this method validates against.
+		if (!mod || typeof mod !== 'object' || isArrayValue(mod)) {
 			throw new KernelError('service/invalid-request', 'chatModify requires a modification object', {})
 		}
 
@@ -477,10 +606,13 @@ export class ChatsService implements DomainService {
 			// explicit undefined never reaches here (the gate above),
 			// so it can no longer masquerade as an unmute.
 			const mute = muteRaw
-			if (mute !== null && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
+			if (
+				mute !== null &&
+				(typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0 || mute > MAX_MUTE_END_SECONDS)
+			) {
 				throw new KernelError(
 					'service/invalid-request',
-					'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds',
+					'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds within the epoch ceiling',
 					{}
 				)
 			}
@@ -498,7 +630,7 @@ export class ChatsService implements DomainService {
 			// as an unstar, and a wrong-typed truthy `fromMe` claimed
 			// the message was sent by the account owner.
 			const rawStar = starRaw
-			if (typeof rawStar !== 'object' || rawStar === null || Array.isArray(rawStar)) {
+			if (!isRecordValue(rawStar)) {
 				throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {})
 			}
 
@@ -583,7 +715,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.archive,
 				actionInner: boolAction(archive)
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId, archived: archive }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId, archived: archive }] })
 			applied = true
 		}
 
@@ -596,7 +728,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.pin,
 				actionInner: boolAction(pin)
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId, pinned: pin }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId, pinned: pin }] })
 			applied = true
 		}
 
@@ -615,7 +747,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.mute,
 				actionInner: writer.finish()
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
 			applied = true
 		}
 
@@ -628,7 +760,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.markRead,
 				actionInner: boolAction(markRead)
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId, markRead }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId, markRead }] })
 			applied = true
 		}
 
@@ -648,7 +780,7 @@ export class ChatsService implements DomainService {
 				})
 				// The deleteChat patch is the recorded wire path for a chat
 				// leaving the list: announce it as a deletion, not an update.
-				this.busEmit?.('chats.delete', { ids: [chatId] })
+				this.emitEvent('chats.delete', { ids: [chatId] })
 			}
 			applied = true
 		}
@@ -666,7 +798,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.clearChat,
 				actionInner: new Uint8Array(0)
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId, cleared: true }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId, cleared: true }] })
 			applied = true
 		}
 
@@ -679,7 +811,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.star,
 				actionInner: boolAction(star.starred)
 			})
-			this.busEmit?.('chats.update', { chats: [{ id: chatId }] })
+			this.emitEvent('chats.update', { chats: [{ id: chatId }] })
 			applied = true
 		}
 
@@ -779,7 +911,7 @@ export class ChatsService implements DomainService {
 		// verdict for an unreadable list.
 		const jidList: string[] = []
 		try {
-			if (Array.isArray(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
+			if (isArrayValue(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
 				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
 					count: jids.length,
 					max: MAX_FAVORITES_TOTAL
@@ -791,7 +923,7 @@ export class ChatsService implements DomainService {
 			// after each await, so a mid-flight mutation sent
 			// unvalidated ids or dropped validated ones, and an element
 			// getter could flip between validation and the patch.
-			if (!Array.isArray(jids)) {
+			if (!isArrayValue(jids)) {
 				throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {})
 			}
 
@@ -837,7 +969,7 @@ export class ChatsService implements DomainService {
 				jidList.push(chatId)
 			}
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -874,7 +1006,7 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.favorites,
 				actionInner: writer.finish()
 			})
-			this.busEmit?.('chats.update', { chats: batch.map((id) => ({ id })) })
+			this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) })
 		}
 	}
 
@@ -890,7 +1022,7 @@ export class ChatsService implements DomainService {
 		// HB-975 addendum 30: an array is not a theme record —
 		// the snapshot copy used to launder it into an object the
 		// builder accepted.
-		if (Array.isArray(input)) {
+		if (isArrayValue(input)) {
 			throw new KernelError('service/invalid-request', 'buildDirectChatThemeContent requires a theme object', {})
 		}
 

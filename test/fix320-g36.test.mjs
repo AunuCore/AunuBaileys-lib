@@ -379,7 +379,12 @@ test('HB-823 addendum 2: a synchronous view-once download port throw is wrapped 
 
 	const revoked = Proxy.revocable(function () {}, {})
 	revoked.revoke()
-	await assert.rejects(() => new ViewOnceDownloader(revoked.proxy).downloadViewOnce(voMessage()), hasCode('runtime/view-once-download-failed'))
+	// HB-1004 addendum 235 (batch 3.0.23 item 100) amended this
+	// expectation: a revoked callable now takes the same
+	// structured verdict as a non-function at the verdict site
+	// (construction), instead of passing typeof and failing as
+	// a wrapped download failure.
+	assert.throws(() => new ViewOnceDownloader(revoked.proxy), hasCode('runtime/view-once-invalid-options'))
 
 	// Control: an async rejection keeps the same wrapped code.
 	const asyncThrower = async () => {
@@ -414,10 +419,13 @@ test('HB-676 addendum 86: sendSticker/sendSoundSticker wrap sender failures (fix
 	await assert.rejects(() => sendSoundSticker(syncSender, USER_JID, vp8lWebp(), oggStream(), upload), hasCode('service/sound-sticker-send-failed'))
 	await assert.rejects(() => sendSoundSticker(asyncSender, USER_JID, vp8lWebp(), oggStream(), upload), hasCode('service/sound-sticker-send-failed'))
 
-	// A revoked send function is the same wrapped failure.
+	// HB-1004 addendum 218 (batch 3.0.23 item 72) amended this
+	// expectation: a revoked send function now takes the
+	// non-function sender verdict at the pin site instead of
+	// passing typeof and failing as a wrapped send failure.
 	const revoked = Proxy.revocable(function () {}, {})
 	revoked.revoke()
-	await assert.rejects(() => sendSticker({ send: revoked.proxy }, USER_JID, vp8lWebp(), upload), hasCode('service/sticker-send-failed'))
+	await assert.rejects(() => sendSticker({ send: revoked.proxy }, USER_JID, vp8lWebp(), upload), hasCode('service/sticker-no-sender'))
 
 	// A structured sender failure keeps its own code.
 	const structuredSender = {

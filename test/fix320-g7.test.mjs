@@ -299,12 +299,16 @@ test('HB-982 add. 60: a broadcast list of duplicates plus one distinct JID valid
 })
 
 test('HB-982 add. 60: groupMembers of 257 copies of one member sends', async () => {
+	// HB-970 addendum 2 (batch 3.0.23): the groupMembers cap
+	// aligned with the 1024 roster ceiling, so the copy and
+	// distinct counts move to cap+1 to keep proving the cap
+	// counts unique validated members, not raw entries.
 	const h = makeMessagesService()
 	try {
-		await h.svc.send(GROUP, { text: 'x' }, { groupMembers: Array(257).fill(PEER) })
+		await h.svc.send(GROUP, { text: 'x' }, { groupMembers: Array(1025).fill(PEER) })
 		assert.ok(h.sent.length > 0)
 		await assert.rejects(
-			() => h.svc.send(GROUP, { text: 'x' }, { groupMembers: Array.from({ length: 257 }, (_, i) => `628${100000 + i}@s.whatsapp.net`) }),
+			() => h.svc.send(GROUP, { text: 'x' }, { groupMembers: Array.from({ length: 1025 }, (_, i) => `628${100000 + i}@s.whatsapp.net`) }),
 			hasCode('messages/invalid-input')
 		)
 	} finally {

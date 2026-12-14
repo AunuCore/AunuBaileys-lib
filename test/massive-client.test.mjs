@@ -8,6 +8,7 @@
 // server side is the real NoiseResponder, fully offline.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import test from 'node:test'
 
 import { composeClientPayload, createClient } from '../dist/esm/client/index.js'
@@ -105,8 +106,11 @@ class FakeTransport {
 					continue
 				}
 
-				this.responder.acceptClientFinish(frame)
+				const finish323 = this.responder.acceptClientFinish(frame)
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish323.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 

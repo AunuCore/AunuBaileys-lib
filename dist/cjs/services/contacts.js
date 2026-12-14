@@ -19,6 +19,40 @@ const appstate_js_1 = require("./appstate.js");
 const iq_js_1 = require("./iq.js");
 const media_js_1 = require("./media.js");
 const usync_protocols_js_1 = require("./usync-protocols.js");
+// HB-1004 addenda 231/232/233: shape probes, function
+// verdicts and catch-block classifications must survive a
+// revoked Proxy — `Array.isArray` and `instanceof` run the
+// proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, and typeof answers
+// 'function' for a revoked callable whose bind/call then
+// throws raw. A value that cannot answer its own shape
+// is simply not that shape: false here lets every site's
+// structured refusal speak instead of the raw throw.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * HB-1018 addendum 13: a whitespace-only identifier names nobody,
  * yet the length-only guards below let ' ' depart as a query target,
@@ -61,6 +95,27 @@ const canonicalUserJid = (value) => {
     return `${user}@${parsed.server}`;
 };
 /**
+ * HB-849 addendum 21: the single-user USync paths took the
+ * canonical spelling verbatim — a group/newsletter address
+ * departed as a USync <user> and its answer was accepted
+ * as that user's fact, and a non-digit or 100-digit
+ * userpart rode along unbound. The requested jid binds
+ * like the blocklist target (addendum 17): a user-pn or
+ * user-lid address whose canonical userpart is decimal
+ * within the 32-digit cap; anything else names no USync
+ * user and refuses before the query departs.
+ */
+const bindUsyncTarget = (jid, what) => {
+    const canonical = canonicalUserJid(jid);
+    const parsed = (0, jid_js_1.parseJid)(canonical);
+    if (((0, identity_js_1.classifyAddress)(canonical) !== 'user-pn' && (0, identity_js_1.classifyAddress)(canonical) !== 'user-lid') ||
+        parsed === undefined ||
+        !/^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user)) {
+        throw new errors_js_1.KernelError('service/invalid-request', `${what} requires a user jid`, {});
+    }
+    return canonical;
+};
+/**
  * HB-795 addendum 32: one phone number, several spellings
  * (leading zeros, formatting, a device suffix) — the
  * dedupe, the query, the answer matching and the fallback
@@ -96,9 +151,15 @@ const canonicalPictureTarget = (value) => {
     }
     const kind = (0, identity_js_1.classifyAddress)(value);
     const segments = parsed.user.split('-').map((segment) => (/^\d+$/.test(segment) ? segment.replace(/^0+(?=\d)/, '') : segment));
+    // HB-849 addendum 22: a group userpart is one or two
+    // hyphen-joined decimal segments (the legacy
+    // creator-timestamp form) — a three-segment target
+    // departed as a ghost picture owner while every sibling
+    // group-id gate refused it. The segment count binds
+    // like the group choke point.
     if ((kind !== 'user-pn' && kind !== 'user-lid' && kind !== 'group' && kind !== 'newsletter') ||
         segments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment)) ||
-        (kind !== 'group' && segments.length !== 1)) {
+        segments.length > (kind === 'group' ? 2 : 1)) {
         throw new errors_js_1.KernelError('service/invalid-request', 'profilePictureUrl requires a user, group or newsletter jid', {});
     }
     return `${segments.join('-')}@${parsed.server}`;
@@ -123,12 +184,14 @@ const selectReturnedUser = (list, jid, operation) => {
     // budget; the match returns at once.
     let usersExamined = 0;
     for (const { tag: userTag, node: user } of (0, iq_js_1.iterateChildren)(list)) {
-        if (userTag !== 'user') {
-            continue;
-        }
+        // HB-982 addendum 111: every child examined spends
+        // the budget — junk-tag children used to be free.
         usersExamined += 1;
         if (usersExamined > MAX_USYNC_USERS * 32) {
             break;
+        }
+        if (userTag !== 'user') {
+            continue;
         }
         const returnedJid = (0, iq_js_1.attrOf)(user, 'jid');
         if (returnedJid === undefined) {
@@ -227,11 +290,11 @@ class ContactsService {
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService port.query could not be read', {});
         }
-        if (typeof querySlot !== 'function') {
+        if (typeof querySlot !== 'function' || !isLiveCallable(querySlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService port.query must be a function', {});
         }
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {});
             }
             let emitSlot;
@@ -241,13 +304,16 @@ class ContactsService {
             catch {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService bus.emit could not be read', {});
             }
-            if (typeof emitSlot !== 'function') {
+            // HB-1004 addendum 232: the liveness probe runs
+            // before the bind — binding a revoked callable
+            // threw a raw TypeError out of construction.
+            if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {});
             }
             this.busEmit = emitSlot.bind(bus);
         }
         if (patcher !== undefined) {
-            if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
+            if (typeof patcher !== 'object' || patcher === null || isArrayValue(patcher)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
             let applyPatchSlot;
@@ -257,7 +323,7 @@ class ContactsService {
             catch {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher.applyPatch could not be read', {});
             }
-            if (typeof applyPatchSlot !== 'function') {
+            if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
         }
@@ -265,6 +331,49 @@ class ContactsService {
     }
     start() { }
     dispose() { }
+    /**
+     * HB-1004 addendum 209: the patcher is a host
+     * injection — its applyPatch was evaluated as
+     * adoptThenable's argument, so a synchronous throw
+     * (or a slot flipped hostile after construction)
+     * escaped raw before adoption ever saw a result
+     * (the chats mirror wraps this since addendum 200).
+     * The call itself is wrapped: a structured failure
+     * passes through, anything else is the app-state
+     * provider verdict.
+     */
+    async applyPatch(spec) {
+        let result;
+        try {
+            result = this.patcher.applyPatch(spec);
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
+            }
+            throw new errors_js_1.KernelError('service/app-state-provider-failed', 'the app-state patcher threw when a patch was applied', {});
+        }
+        await (0, thenable_js_1.adoptThenable)(result);
+    }
+    /**
+     * HB-1004 addendum 209: forward one event through
+     * the bound snapshot, isolated — a host emit that
+     * throws synchronously (or returns a rejecting
+     * thenable) loses this event only; it must never
+     * fail a call whose query or patch already landed
+     * (the group-service shape).
+     */
+    emitEvent(event, payload) {
+        if (this.busEmit === undefined) {
+            return;
+        }
+        try {
+            (0, thenable_js_1.settleThenable)(this.busEmit(event, payload));
+        }
+        catch {
+            // A throwing host bus loses this event only.
+        }
+    }
     /** Run one single-protocol USync query and return the <list> node. */
     async usync(protocol, queryElement, users) {
         const result = await this.iq.queryIq({
@@ -303,7 +412,7 @@ class ContactsService {
         // carry the canonical spelling — a bare or
         // device-suffixed request used to fail against its
         // own canonical answer, permanently.
-        const requestedJid = canonicalUserJid(jid);
+        const requestedJid = bindUsyncTarget(jid, 'fetchStatus');
         const list = await this.usync('status', { tag: 'status', attrs: {} }, [{ tag: 'user', attrs: { jid: requestedJid } }]);
         const user = selectReturnedUser(list, requestedJid, 'status');
         // HB-609 addendum 58: the first <status> child used
@@ -317,7 +426,15 @@ class ContactsService {
         let statusNode;
         let rawStatus;
         if (user) {
+            // HB-982 addendum 111: the status scan had no
+            // examined budget — junk children ahead of the
+            // status were walked without bound.
+            let statusExamined = 0;
             for (const { tag: statusTag, node: candidate } of (0, iq_js_1.iterateChildren)(user)) {
+                statusExamined += 1;
+                if (statusExamined > MAX_USYNC_USERS * 32) {
+                    break;
+                }
                 if (statusTag !== 'status') {
                     continue;
                 }
@@ -350,7 +467,7 @@ class ContactsService {
     async onWhatsApp(numbers) {
         // HB-822: the argument shape is validated at the boundary —
         // a non-array used to throw a raw TypeError out of .filter.
-        if (!Array.isArray(numbers)) {
+        if (!isArrayValue(numbers)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'onWhatsApp requires an array of phone numbers', {});
         }
         // HB-982 addendum 73: no length gate or total cap
@@ -390,7 +507,7 @@ class ContactsService {
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/invalid-request', 'onWhatsApp numbers could not be read (an accessor threw)', {});
@@ -481,12 +598,14 @@ class ContactsService {
             // already bound what is kept.
             let examinedUsers = 0;
             for (const { tag: userTag, node: user } of (0, iq_js_1.iterateChildren)(list)) {
-                if (userTag !== 'user') {
-                    continue;
-                }
+                // HB-982 addendum 111: junk-tag children
+                // spend the budget too.
                 examinedUsers++;
                 if (examinedUsers > MAX_USYNC_USERS * 32) {
                     break;
+                }
+                if (userTag !== 'user') {
+                    continue;
                 }
                 const contactNode = (0, iq_js_1.childOf)(user, 'contact');
                 const jid = (0, iq_js_1.attrOf)(user, 'jid');
@@ -534,8 +653,22 @@ class ContactsService {
                     continue;
                 }
                 answered.add(answerJid);
+                // HB-591 addendum 11: the contact digits were
+                // credited as answered unconditionally — an
+                // answer naming requested number A while its
+                // contact text carried requested number B's
+                // digits marked B answered, so B's own verdict
+                // (and its fallback) vanished from the results.
+                // The contact digits earn credit only when
+                // they do not contradict a different requested
+                // phone jid the answer itself names (a LID
+                // answer still credits the phone digits it
+                // pairs with).
                 if (contactDigits.length > 0) {
-                    answered.add(`${contactDigits}@s.whatsapp.net`);
+                    const contactJid = `${contactDigits}@s.whatsapp.net`;
+                    if (!(requestedJids.has(answerJid) && contactJid !== answerJid)) {
+                        answered.add(contactJid);
+                    }
                 }
                 results.push({ jid: answerJid, exists: contactType === 'in' });
             }
@@ -573,7 +706,7 @@ class ContactsService {
     async fetchBusinessInfo(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid');
-        const requestedJid = canonicalUserJid(jid);
+        const requestedJid = bindUsyncTarget(jid, 'fetchBusinessInfo');
         const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid: requestedJid })]);
         const user = selectReturnedUser(list, requestedJid, 'business');
         return (0, usync_protocols_js_1.parseBusinessUser)(user);
@@ -582,7 +715,7 @@ class ContactsService {
     async fetchSidelistInfo(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid');
-        const requestedJid = canonicalUserJid(jid);
+        const requestedJid = bindUsyncTarget(jid, 'fetchSidelistInfo');
         const list = await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [{ tag: 'user', attrs: { jid: requestedJid } }]);
         const user = selectReturnedUser(list, requestedJid, 'sidelist');
         return (0, usync_protocols_js_1.parseSidelistUser)(user);
@@ -600,14 +733,14 @@ class ContactsService {
         // HB-795 addendum 32: the delete carried the raw
         // jid while the read beside it canonicalised —
         // a bare number deleted nobody's entry.
-        const requestedJid = canonicalUserJid(jid);
+        const requestedJid = bindUsyncTarget(jid, 'deleteSidelistEntry');
         await this.usync('sidelist', (0, usync_protocols_js_1.buildSidelistQueryElement)(), [(0, usync_protocols_js_1.buildSidelistDeleteUserElement)(requestedJid)]);
     }
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     async fetchDeviceFeatures(jid) {
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid');
-        const requestedJid = canonicalUserJid(jid);
+        const requestedJid = bindUsyncTarget(jid, 'fetchDeviceFeatures');
         const list = await this.usync('feature', (0, usync_protocols_js_1.buildFeatureQueryElement)(), [{ tag: 'user', attrs: { jid: requestedJid } }]);
         const user = selectReturnedUser(list, requestedJid, 'feature');
         return (0, usync_protocols_js_1.parseFeatureUser)(user);
@@ -685,12 +818,14 @@ class ContactsService {
         const seenBlocked = new Set();
         let examinedBlocked = 0;
         for (const { tag: itemTag, node: entry } of (0, iq_js_1.iterateChildren)(listNode)) {
-            if (itemTag !== 'item') {
-                continue;
-            }
+            // HB-982 addendum 111: junk-tag children spend
+            // the budget too.
             examinedBlocked++;
             if (examinedBlocked > MAX_BLOCKLIST_ENTRIES * 8) {
                 break;
+            }
+            if (itemTag !== 'item') {
+                continue;
             }
             const jid = (0, iq_js_1.attrOf)(entry, 'jid');
             // HB-1018 addendum 13: a blank item jid names nobody and
@@ -728,7 +863,7 @@ class ContactsService {
         // share one array instance, so a synchronous listener
         // mutating the payload rewrote the caller's result.
         // The emit carries its own copy.
-        this.busEmit?.('blocklist.set', { blocklist: [...blocklist] });
+        this.emitEvent('blocklist.set', { blocklist: [...blocklist] });
         return blocklist;
     }
     async updateBlockStatus(jid, action) {
@@ -770,7 +905,7 @@ class ContactsService {
             type: 'set',
             child: { tag: 'item', attrs: { action, jid: canonicalJid } }
         });
-        this.busEmit?.('blocklist.update', { blocklist: [canonicalJid], action });
+        this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action });
     }
     async addOrEditContact(jid, contact) {
         // HB-951: only fullName was validated — an empty-string jid
@@ -788,15 +923,24 @@ class ContactsService {
         let fullNameRaw;
         let firstName;
         try {
-            fullNameRaw = contact && typeof contact === 'object' && !Array.isArray(contact) ? contact.fullName : undefined;
-            firstName = contact && typeof contact === 'object' && !Array.isArray(contact) ? contact.firstName : undefined;
+            fullNameRaw = contact && typeof contact === 'object' && !isArrayValue(contact) ? contact.fullName : undefined;
+            firstName = contact && typeof contact === 'object' && !isArrayValue(contact) ? contact.firstName : undefined;
         }
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact contact could not be read (an accessor threw)', {});
         }
         const fullName = reqNonBlank(fullNameRaw, 'addOrEditContact requires a fullName');
-        if (firstName !== undefined && (typeof firstName !== 'string' || firstName.length > MAX_CONTACT_NAME_LENGTH || (0, safe_render_js_1.hasLoneSurrogate)(firstName))) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact firstName must be a string within the length cap when present', {});
+        // HB-1018 addendum 94: a whitespace-only firstName
+        // was patched and emitted as a stated name — the
+        // fullName gate refuses trim-empty, the firstName
+        // gate did not. A present firstName that trims to
+        // nothing names nobody and refuses like fullName.
+        if (firstName !== undefined &&
+            (typeof firstName !== 'string' ||
+                firstName.length > MAX_CONTACT_NAME_LENGTH ||
+                firstName.trim().length === 0 ||
+                (0, safe_render_js_1.hasLoneSurrogate)(firstName))) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact firstName must be a non-blank string within the length cap when present', {});
         }
         // HB-795 addendum 32: the patch index, the proto
         // field and the emit carry the canonical user
@@ -818,15 +962,15 @@ class ContactsService {
         // injection — a foreign thenable's returned
         // rejection orphaned under native assimilation.
         // Adopt it like the chats mirror does.
-        await (0, thenable_js_1.adoptThenable)(this.patcher.applyPatch({
+        await this.applyPatch({
             collection: 'critical_unblock_low',
             index: ['contact', contactJid],
             apiVersion: 2,
             operation: 'SET',
             actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
             actionInner: writer.finish()
-        }));
-        this.busEmit?.('contacts.upsert', {
+        });
+        this.emitEvent('contacts.upsert', {
             contacts: [{ jid: contactJid, name: fullName, ...(firstName ? { firstName } : {}) }]
         });
     }
@@ -847,14 +991,14 @@ class ContactsService {
         }
         // HB-676 addendum 82: adopt the patcher result,
         // like addOrEditContact above.
-        await (0, thenable_js_1.adoptThenable)(this.patcher.applyPatch({
+        await this.applyPatch({
             collection: 'critical_unblock_low',
             index: ['contact', contactJid],
             apiVersion: 2,
             operation: 'REMOVE',
             actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
             actionInner: new Uint8Array(0)
-        }));
+        });
     }
 }
 exports.ContactsService = ContactsService;

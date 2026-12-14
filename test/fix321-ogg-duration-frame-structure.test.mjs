@@ -220,11 +220,12 @@ test('item 14: the granule must agree with preSkip + TOC samples', () => {
 	// A granule far past the TOC total.
 	assert.equal(oggOpusDurationSamples(streamOf([CODE0], [PRESKIP + 999999])), undefined)
 
-	// The final granule is the binding one: a mid-stream
-	// granule off its cumulative position cannot raise the
-	// duration past the final granule's playable count.
+	// Batch 3.0.23 item 48: an intermediate granule off its
+	// cumulative position marks the stream corrupt — the
+	// duration probe refuses it instead of trusting the
+	// final granule alone.
 	const three = [CODE0, CODE0, CODE0]
-	assert.equal(oggOpusDurationSamples(streamOf(three, [PRESKIP + 960, PRESKIP + 1500, PRESKIP + 2880])), 2880)
+	assert.equal(oggOpusDurationSamples(streamOf(three, [PRESKIP + 960, PRESKIP + 1500, PRESKIP + 2880])), undefined)
 
 	// Control: exact agreement across pages.
 	assert.equal(oggOpusDurationSamples(streamOf(three, [PRESKIP + 960, PRESKIP + 1920, PRESKIP + 2880])), 2880)

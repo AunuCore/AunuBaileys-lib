@@ -22,11 +22,12 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
+import { APP_STATE_COLLECTIONS } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import { copyGroupMetadata, parseGroupNode } from './groups.js'
 import { parseInteropJid } from './interop.js'
 import type { DomainService } from './host.js'
-import { SERVER_JID, isCleanIdentifier, isServerJid, attrOf, iterateChildren, participantIdOf, textOf } from './iq.js'
+import { MAX_IDENTIFIER_LENGTH, SERVER_JID, isCleanIdentifier, isServerJid, attrOf, iterateChildren, participantIdOf, textOf } from './iq.js'
 
 export interface NotificationsOptions {
 	/** Called with the collection name when an app-state sync mark reports it dirty. */
@@ -49,8 +50,21 @@ export interface NotificationsOptions {
 
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024
+
+/**
+ * HB-657 addendum 9: a dirty mark names one of the
+ * recorded app-state collections — a ghost name
+ * ('ghost_collection') reached the host callback,
+ * burning its collection budget and refetching a
+ * collection that does not exist. The name binds to
+ * APP_STATE_COLLECTIONS at this boundary; anything
+ * else states no dirty collection.
+ */
+const APP_STATE_COLLECTION_SET: ReadonlySet<string> = new Set(APP_STATE_COLLECTIONS)
 /** HB-982 addendum 24: ceiling on a Mex notification payload before JSON.parse. */
 const MAX_MEX_NOTIFICATION_CHARS = 65_536
+/** HB-982 addendum 111: JSON.parse attempts one Mex stanza may spend. */
+const MAX_MEX_PARSE_ATTEMPTS = 16
 
 // HB-676 addendum 77: the local one-level settle that lived here
 // discarded whatever the settled then() returned, so a
@@ -61,6 +75,25 @@ const MAX_PARTICIPANTS = 1024
 
 /** HB-982 addendum 41: participant/item entries examined per stanza branch — the caps count valid unique entries, so invalid/duplicate entries ahead of a valid one no longer spend them; this separate budget keeps each scan bounded. */
 const MAX_ENTRY_EXAMINE = 8192
+
+/**
+ * HB-982 addendum 111: one examined budget per stanza
+ * parse, shared by every nested scan — each loop used
+ * to restart its own counter (and several counted only
+ * after the tag filter), so junk multiplied across
+ * containers and branches without bound. Spending
+ * returns false once the stanza's budget is gone; a
+ * valid entry behind a bounded junk prefix, in any
+ * container, still counts.
+ */
+interface ExaminedBudget {
+	remaining: number
+}
+
+const spendExamined = (budget: ExaminedBudget): boolean => {
+	budget.remaining -= 1
+	return budget.remaining >= 0
+}
 
 /**
  * HB-982 addendum 73: the stanza-level child cap counted raw
@@ -120,8 +153,54 @@ const MIN_PREKEY_COUNT = 5
 /** Longest disappearing-message duration the server offers (90 days). */
 const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
 
-/** HB-859 addendum 1: ceiling for a stated epoch stamp (the contacts status-t bound) — a t beyond it is not a stated stamp. */
-const MAX_EPOCH_SECONDS = 8_640_000_000_000
+/**
+ * HB-859 addendum 1: ceiling for a stated epoch stamp — a t beyond
+ * it is not a stated stamp. HB-974 addendum 44: the ceiling is the
+ * tree's one wire-epoch bound (2100-01-01, the groups/messages
+ * bound), not the contacts Date-domain bound — this branch
+ * forwards raw seconds to the host callback, so a t in the year
+ * 275760 stated nothing.
+ */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+
+// HB-1004 addendum 216: Array.isArray itself throws on a revoked
+// proxy; the shape probe is guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isRecordValue = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+/** HB-1004 addendum 211: a revoked-proxy error makes the catch-block instanceof throw raw; an unprobeable value is not a KernelError. */
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+/**
+ * HB-899 addendum 11: a typeof verdict accepts a revoked callable
+ * as a live unsubscribe handle — every call then throws, so the
+ * subscription can never be released. A live function answers
+ * getPrototypeOf; a revoked one throws.
+ */
+const isLiveFunction = (value: unknown): value is () => void => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
 
 /**
  * HB-657: a group notification is only meaningful from the group it
@@ -164,16 +243,19 @@ const isNonBlankText = (value: unknown): value is string =>
  * among a node's named field children — a blank first
  * field used to shadow the stated value behind it.
  */
-const firstUsableFieldText = (node: BinaryNode, tag: string): string | undefined => {
+const firstUsableFieldText = (node: BinaryNode, tag: string, budget?: ExaminedBudget): string | undefined => {
 	let examined = 0
 	for (const { tag: fieldTag, node: field } of iterateChildren(node)) {
-		if (fieldTag !== tag) {
-			continue
+		// HB-982 addendum 111: every child examined spends
+		// the budget — junk-tag children used to be free,
+		// and the caller's stanza budget is shared.
+		examined += 1
+		if (examined > MAX_ENTRY_EXAMINE || (budget !== undefined && !spendExamined(budget))) {
+			break
 		}
 
-		examined += 1
-		if (examined > MAX_ENTRY_EXAMINE) {
-			break
+		if (fieldTag !== tag) {
+			continue
 		}
 
 		const text = textOf(field)
@@ -290,6 +372,55 @@ const canonicalChatAddressOf = (value: unknown): string | undefined => {
 const canonicalPictureSenderOf = (value: unknown): string | undefined =>
 	canonicalUserAddressOf(value, ['user-pn', 'user-lid']) ?? canonicalGroupAddressOf(value) ?? canonicalNewsletterAddressOf(value)
 
+/**
+ * HB-795 addendum 48: every identity form one participant entry
+ * carries, primary first — the roster's cross-form dedupe
+ * (addendum 44) mirrored for the notification participant lists.
+ * The single participantIdOf key emitted one person twice when
+ * the stanza named them once by LID (with their phone number
+ * alongside) and once by phone number. An identity field in the
+ * primary's own domain naming a different userpart names someone
+ * else and is omitted (the roster's HB-849 addendum 16 guard),
+ * so the dedupe never locks onto a ghost pairing.
+ */
+const participantIdentitiesOf = (entry: BinaryNode): string[] | undefined => {
+	const primary = participantIdOf(entry)
+	if (primary === undefined) {
+		return undefined
+	}
+
+	const primaryUser = primary.split('@')[0] as string
+	const primaryIsLid = primary.endsWith('@lid')
+	const phoneRaw = attrOf(entry, 'phone_number')
+	let phoneCandidate = canonicalUserAddressOf(phoneRaw, ['user-pn'])
+	if (phoneCandidate === undefined && phoneRaw !== undefined && !phoneRaw.includes('@')) {
+		// A bare phone_number is the same identity source
+		// participantIdOf accepts: formatting is stripped to
+		// digits under its length/control guard, and only the
+		// canonical capped spelling qualifies.
+		if (phoneRaw.length <= MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(phoneRaw)) {
+			const digits = phoneRaw.replace(/\D/g, '')
+			if (/^(?:0|[1-9][0-9]{0,31})$/.test(digits)) {
+				phoneCandidate = `${digits}@s.whatsapp.net`
+			}
+		}
+	}
+
+	const phoneNumber =
+		phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate
+	const lidCandidate = canonicalUserAddressOf(attrOf(entry, 'lid'), ['user-lid'])
+	const lid = lidCandidate !== undefined && primaryIsLid && lidCandidate.split('@')[0] !== primaryUser ? undefined : lidCandidate
+	const jidForm = canonicalUserAddressOf(attrOf(entry, 'jid'), ['user-pn', 'user-lid'])
+	const identities: string[] = []
+	for (const identity of [primary, phoneNumber, lid, jidForm]) {
+		if (identity !== undefined && !identities.includes(identity)) {
+			identities.push(identity)
+		}
+	}
+
+	return identities
+}
+
 /** HB-657 addendum 4: the recorded newsletter participant actions (the participant-action vocabulary plus join). */
 const NEWSLETTER_PARTICIPANT_ACTIONS: ReadonlySet<string> = new Set(['add', 'remove', 'promote', 'demote', 'leave', 'join'])
 
@@ -383,7 +514,16 @@ export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): 
 	// decide — an unparseable first count shadowed a
 	// usable second one. The first count that parses
 	// strictly states the count; only a low one fires.
+	// HB-982 addendum 111: the scan had no examined
+	// budget — junk children ahead of the count were
+	// walked without bound.
+	let examined = 0
 	for (const { tag, node: countNode } of iterateChildren(node)) {
+		examined += 1
+		if (examined > MAX_ENTRY_EXAMINE) {
+			break
+		}
+
 		if (tag !== 'count') {
 			continue
 		}
@@ -400,6 +540,14 @@ export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): 
 export class NotificationsService implements DomainService {
 	readonly name = 'notifications'
 	private readonly offs: Array<() => void> = []
+	/**
+	 * HB-899 addendum 11: set by dispose() before any release is
+	 * attempted — a subscription whose unsubscribe cannot run
+	 * (a handle revoked after start) stays registered at the
+	 * port, and this flag is what keeps it inert. start()
+	 * clears it only on a fresh commit.
+	 */
+	private stopped = true
 	private readonly options: NotificationsOptions
 	/**
 	 * HB-1004 addendum 200: the bus emit slot, snapshotted
@@ -409,6 +557,13 @@ export class NotificationsService implements DomainService {
 	 * raw mid-stanza and dropped the children behind it.
 	 */
 	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
+	/**
+	 * HB-1004 addendum 211: the port.onNode slot,
+	 * snapshotted and bound at construction — start()
+	 * read it live off the port, so a getter flipping
+	 * after construction threw raw at subscribe time.
+	 */
+	private readonly portOnNode: SessionPort['onNode']
 
 	constructor(
 		private readonly port: SessionPort,
@@ -420,8 +575,9 @@ export class NotificationsService implements DomainService {
 		// refuse it at construction with a structured error instead
 		// (mirrors HB-776 GroupsService).
 		// HB-975 addendum 25: an array is not a port, a bus, or an
-		// options record.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		// options record. HB-1004 addendum 216: the record probe
+		// is guarded — a revoked proxy takes this same refusal.
+		if (!isRecordValue(port)) {
 			throw new KernelError('service/invalid-request', 'NotificationsService requires a session port', {})
 		}
 
@@ -437,12 +593,18 @@ export class NotificationsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'NotificationsService port.onNode could not be read', {})
 		}
 
-		if (typeof onNodeSlot !== 'function') {
+		if (!isLiveFunction(onNodeSlot)) {
 			throw new KernelError('service/invalid-request', 'NotificationsService port.onNode must be a function', {})
 		}
 
+		try {
+			this.portOnNode = (onNodeSlot as unknown as SessionPort['onNode']).bind(port)
+		} catch {
+			throw new KernelError('service/invalid-request', 'NotificationsService port.onNode could not be bound', {})
+		}
+
 		if (bus !== undefined) {
-			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+			if (!isRecordValue(bus)) {
 				throw new KernelError('service/invalid-request', 'NotificationsService bus must be an event bus with an emit() method', {})
 			}
 
@@ -453,11 +615,15 @@ export class NotificationsService implements DomainService {
 				throw new KernelError('service/invalid-request', 'NotificationsService bus.emit could not be read', {})
 			}
 
-			if (typeof emitSlot !== 'function') {
+			if (!isLiveFunction(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'NotificationsService bus must be an event bus with an emit() method', {})
 			}
 
-			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			try {
+				this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			} catch {
+				throw new KernelError('service/invalid-request', 'NotificationsService bus.emit could not be bound', {})
+			}
 		}
 
 		// HB-775: a null options object used to be stored verbatim
@@ -465,7 +631,7 @@ export class NotificationsService implements DomainService {
 		// deref threw a raw TypeError that handle() swallowed while
 		// still acking the stanza — the host's callbacks vanished
 		// silently. Refuse it at construction instead.
-		if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+		if (!isRecordValue(options)) {
 			throw new KernelError('service/invalid-request', 'NotificationsService options must be an object when provided', {})
 		}
 
@@ -486,7 +652,7 @@ export class NotificationsService implements DomainService {
 			} catch {
 				throw new KernelError('service/invalid-request', `NotificationsService options.${field} could not be read`, { field })
 			}
-			if (callback !== undefined && typeof callback !== 'function') {
+			if (callback !== undefined && !isLiveFunction(callback)) {
 				throw new KernelError('service/invalid-request', `NotificationsService options.${field} must be a function when provided`, { field })
 			}
 
@@ -507,6 +673,27 @@ export class NotificationsService implements DomainService {
 	 * synchronous throw is isolated the same way so one bad callback
 	 * cannot drop the stanza's remaining children.
 	 */
+	/**
+	 * HB-1004 addendum 209: forward one event through
+	 * the bound snapshot, isolated per emit — a host
+	 * emit that throws synchronously (or returns a
+	 * rejecting thenable) loses this event only; it
+	 * must never abort the stanza's remaining children
+	 * or throw out of the parse path (the invokeCallback
+	 * isolation, applied to the bus side).
+	 */
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+		if (this.busEmit === undefined) {
+			return
+		}
+
+		try {
+			settleThenable(this.busEmit(event, payload))
+		} catch {
+			// A throwing host bus loses this event only.
+		}
+	}
+
 	private invokeCallback<Args extends unknown[]>(callback: ((...args: Args) => unknown) | undefined, ...args: Args): void {
 		if (callback === undefined) {
 			return
@@ -527,29 +714,67 @@ export class NotificationsService implements DomainService {
 	}
 
 	start(): void {
-		if (this.offs.length > 0) {
+		if (this.offs.length > 0 && !this.stopped) {
 			return
 		}
 
-		const off = this.port.onNode('notification', (node) => {
-			void this.handle(node).catch(() => {
-				// handle() guards its whole body; this catch is the
-				// last line against an orphaned rejection escaping
-				// into the receive loop.
+		if (this.offs.length > 0) {
+			// HB-899 addendum 11: a dispose() whose release
+			// failed left its handle for this retry — release
+			// it before subscribing again, or refuse rather
+			// than stack a second live subscription.
+			this.dispose()
+			if (this.offs.length > 0) {
+				throw new KernelError('service/invalid-request', 'NotificationsService previous subscription could not be released', {})
+			}
+		}
+
+		// HB-1004 addendum 211: subscribe through the
+		// bound slot, wrapped — a host onNode throwing
+		// synchronously escaped start() raw.
+		let off: unknown
+		try {
+			off = this.portOnNode('notification', (node) => {
+				// HB-899 addendum 11: a subscription that was
+				// refused at start or already disposed stays
+				// inert even when its dead handle left it
+				// registered at the port.
+				if (this.stopped || this.offs.length === 0) {
+					return
+				}
+
+				void this.handle(node).catch(() => {
+					// handle() guards its whole body; this catch is the
+					// last line against an orphaned rejection escaping
+					// into the receive loop.
+				})
 			})
-		})
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/invalid-request', 'NotificationsService port onNode threw when subscribing', {})
+		}
 		// HB-899 addendum 8: a non-function handle pushed
 		// verbatim made dispose() throw raw (or silently keep
 		// the subscription) and the offs-length guard then read
 		// the half-started service as started. Refuse it at
-		// start, before the handle is committed.
-		if (typeof off !== 'function') {
+		// start, before the handle is committed. HB-899
+		// addendum 11: a revoked callable takes the same
+		// refusal — typeof alone accepted it as live.
+		if (!isLiveFunction(off)) {
 			throw new KernelError('service/invalid-request', 'NotificationsService port onNode must return an unsubscribe function', {})
 		}
 		this.offs.push(off)
+		this.stopped = false
 	}
 
 	dispose(): void {
+		// HB-899 addendum 11: stop processing first — a release
+		// that cannot run must not leave a disposed service
+		// emitting.
+		this.stopped = true
 		// HB-899 addendum 4: do not splice-consume the handles up
 		// front — an off() that throws synchronously (or a
 		// non-function handle) used to lose its entry, so a retry
@@ -640,7 +865,7 @@ export class NotificationsService implements DomainService {
 			// exist.
 			const chatId = canonicalChatAddressOf(from)
 			if (chatId !== undefined) {
-				this.busEmit?.('chats.update', { chats: [{ id: chatId }] })
+				this.emitEvent('chats.update', { chats: [{ id: chatId }] })
 			}
 		} else if (type === 'account_sync') {
 			// HB-657 add. 1: sender authority per type, like the
@@ -736,16 +961,18 @@ export class NotificationsService implements DomainService {
 		// stanza. Participant ids (and create-roster entries) share
 		// one total budget for the stanza.
 		let participantBudget = MAX_TOTAL_PARTICIPANTS
+		// HB-982 addendum 111: one examined budget for the
+		// whole stanza — the outer scan and every branch
+		// scan below spend it together, junk included.
+		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
 		// HB-1004 addendum 97: iterateChildren reads each child's
 		// tag exactly once; that pinned tag drives every branch
 		// check and every emitted action below — re-reading the
 		// tag let a flipping getter validate one action and
 		// emit the opposite.
-		let childrenExamined = 0
 		let childrenHandled = 0
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			childrenExamined += 1
-			if (childrenExamined > MAX_ENTRY_EXAMINE) {
+			if (!spendExamined(budget)) {
 				break
 			}
 			// HB-1007 addendum 5: a server-sent w:gp2 names no group
@@ -770,21 +997,27 @@ export class NotificationsService implements DomainService {
 				// 1024 invalid entries shadow a valid one, and
 				// duplicates were emitted verbatim. A separate
 				// examined budget bounds the scan.
+				// HB-795 addendum 48: uniqueness is cross-form —
+				// every identity form an entry carries keys the
+				// same slot, so one person named by LID and by
+				// phone number in one stanza emits once.
 				const participants: string[] = []
-				const seenParticipants = new Set<string>()
-				let participantsExamined = 0
+				const seenIdentities = new Set<string>()
 				for (const { tag: entryTag, node: entry } of iterateChildren(child)) {
+					if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
+						break
+					}
+
 					if (entryTag !== 'participant') {
 						continue
 					}
-					participantsExamined += 1
-					if (participantsExamined > MAX_ENTRY_EXAMINE || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
-						break
-					}
-					const participantId = participantIdOf(entry)
-					if (participantId && !seenParticipants.has(participantId)) {
-						seenParticipants.add(participantId)
-						participants.push(participantId)
+					const identities = participantIdentitiesOf(entry)
+					if (identities !== undefined && !identities.some((identity) => seenIdentities.has(identity))) {
+						for (const identity of identities) {
+							seenIdentities.add(identity)
+						}
+
+						participants.push(identities[0] as string)
 					}
 				}
 
@@ -793,28 +1026,31 @@ export class NotificationsService implements DomainService {
 				// a change with nobody in it (same guard as HB-682).
 				participantBudget -= participants.length
 				if (participants.length > 0) {
-					this.busEmit?.('group-participants.update', { id: from, participants, action: childTag, ...actorFields })
+					this.emitEvent('group-participants.update', { id: from, participants, action: childTag, ...actorFields })
 				}
 			} else if (childTag === 'modify') {
 				// A participant changed number: same payload shape as the
 				// participant-action branch, with 'modify' as the action.
 				// HB-982 addendum 41: same valid-unique cap as the
 				// participant-action branch above.
+				// HB-795 addendum 48: same cross-form dedupe.
 				const participants: string[] = []
-				const seenParticipants = new Set<string>()
-				let participantsExamined = 0
+				const seenIdentities = new Set<string>()
 				for (const { tag: entryTag, node: entry } of iterateChildren(child)) {
+					if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
+						break
+					}
+
 					if (entryTag !== 'participant') {
 						continue
 					}
-					participantsExamined += 1
-					if (participantsExamined > MAX_ENTRY_EXAMINE || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
-						break
-					}
-					const participantId = participantIdOf(entry)
-					if (participantId && !seenParticipants.has(participantId)) {
-						seenParticipants.add(participantId)
-						participants.push(participantId)
+					const identities = participantIdentitiesOf(entry)
+					if (identities !== undefined && !identities.some((identity) => seenIdentities.has(identity))) {
+						for (const identity of identities) {
+							seenIdentities.add(identity)
+						}
+
+						participants.push(identities[0] as string)
 					}
 				}
 
@@ -822,7 +1058,7 @@ export class NotificationsService implements DomainService {
 				// participant-action branch above.
 				participantBudget -= participants.length
 				if (participants.length > 0) {
-					this.busEmit?.('group-participants.update', { id: from, participants, action: 'modify', ...actorFields })
+					this.emitEvent('group-participants.update', { id: from, participants, action: 'modify', ...actorFields })
 				}
 			} else if (childTag === 'create') {
 				// The <group> child carries the new group's metadata in
@@ -842,10 +1078,8 @@ export class NotificationsService implements DomainService {
 				// the valid group used to multiply that work
 				// without the examined budget sibling branches
 				// carry.
-				let groupCandidatesExamined = 0
 				for (const { tag: groupTag, node: groupNode } of iterateChildren(child)) {
-					groupCandidatesExamined += 1
-					if (groupCandidatesExamined > MAX_ENTRY_EXAMINE) {
+					if (!spendExamined(budget)) {
 						break
 					}
 
@@ -854,7 +1088,7 @@ export class NotificationsService implements DomainService {
 					}
 
 					try {
-						const metadata = parseGroupNode(groupNode, participantBudget)
+						const metadata = parseGroupNode(groupNode, participantBudget, undefined, budget)
 						// HB-1007 addendum 2: the embedded <group> id
 						// was upserted unchecked — a create stanza
 						// from group A could plant group B's metadata
@@ -875,8 +1109,8 @@ export class NotificationsService implements DomainService {
 						const chatId = metadata.id
 						const chatName = metadata.subject
 						const chatCreation = metadata.creation
-						this.busEmit?.('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
-						this.busEmit?.('chats.upsert', {
+						this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+						this.emitEvent('chats.upsert', {
 							chats: [
 								{
 									id: chatId,
@@ -894,7 +1128,7 @@ export class NotificationsService implements DomainService {
 			} else if (childTag === 'subject') {
 				const subject = attrOf(child, 'subject')
 				if (isNonBlankText(subject)) {
-					this.busEmit?.('groups.update', { groups: [{ id: from, subject, ...actorFields }] })
+					this.emitEvent('groups.update', { groups: [{ id: from, subject, ...actorFields }] })
 				}
 			} else if (childTag === 'description') {
 				// HB-609 addendum 63: the first <body> used to
@@ -905,15 +1139,13 @@ export class NotificationsService implements DomainService {
 				// body candidates in order, then the node's
 				// own text, then the desc attribute.
 				let rawDescription: string | undefined
-				let bodiesExamined = 0
 				for (const { tag: bodyTag, node: body } of iterateChildren(child)) {
-					if (bodyTag !== 'body') {
-						continue
+					if (!spendExamined(budget)) {
+						break
 					}
 
-					bodiesExamined += 1
-					if (bodiesExamined > MAX_ENTRY_EXAMINE) {
-						break
+					if (bodyTag !== 'body') {
+						continue
 					}
 
 					const candidate = textOf(body)
@@ -943,8 +1175,29 @@ export class NotificationsService implements DomainService {
 				// paired the new body with the superseded id, and
 				// the next own edit chained from a stale prev.
 				const descriptionId = attrOf(child, 'id')
-				if (description !== undefined) {
-					this.busEmit?.('groups.update', {
+				// HB-912 addendum 11: a delete statement
+				// (delete="true", the form this tree's own
+				// encoders send) states the description is
+				// gone — the branch read only bodies, so the
+				// delete emitted nothing and the cache kept
+				// the deleted body+id without bound, the
+				// next edit chaining its prev from the
+				// deleted id. The delete states
+				// description: null, the merge's delete
+				// form, and wins over any body beside it.
+				if (attrOf(child, 'delete') === 'true') {
+					this.emitEvent('groups.update', {
+						groups: [
+							{
+								id: from,
+								description: null,
+								...(isNonBlankId(descriptionId) ? { descriptionId } : {}),
+								...actorFields
+							}
+						]
+					})
+				} else if (description !== undefined) {
+					this.emitEvent('groups.update', {
 						groups: [
 							{
 								id: from,
@@ -972,15 +1225,13 @@ export class NotificationsService implements DomainService {
 				// names a participant.
 				let participant = participantIdOf(child)
 				if (participant === undefined) {
-					let participantsExamined = 0
 					for (const { tag: participantTag, node: participantNode } of iterateChildren(child)) {
-						if (participantTag !== 'participant') {
-							continue
+						if (!spendExamined(budget)) {
+							break
 						}
 
-						participantsExamined += 1
-						if (participantsExamined > MAX_ENTRY_EXAMINE) {
-							break
+						if (participantTag !== 'participant') {
+							continue
 						}
 
 						participant = participantIdOf(participantNode)
@@ -990,7 +1241,7 @@ export class NotificationsService implements DomainService {
 					}
 				}
 				if (participant) {
-					this.busEmit?.('group.join-request', {
+					this.emitEvent('group.join-request', {
 						id: from,
 						participant,
 						action: childTag,
@@ -1021,14 +1272,14 @@ export class NotificationsService implements DomainService {
 				}
 
 				if (!codeUnreadable && (rawCode === undefined || isNonBlankId(rawCode))) {
-					this.busEmit?.('groups.update', {
+					this.emitEvent('groups.update', {
 						groups: [{ id: from, inviteCode: isNonBlankId(rawCode) ? rawCode : null, ...actorFields }]
 					})
 				}
 			} else if (childTag === 'announcement' || childTag === 'not_announcement') {
-				this.busEmit?.('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] })
+				this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] })
 			} else if (childTag === 'locked' || childTag === 'unlocked') {
-				this.busEmit?.('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] })
+				this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] })
 			} else if (childTag === 'ephemeral') {
 				// Without an expiration attribute the stanza states no
 				// duration; reporting 0 would fabricate "ephemeral off".
@@ -1043,11 +1294,11 @@ export class NotificationsService implements DomainService {
 					// not a stated duration — the cache merge refuses
 					// it, so emitting it made event and cache disagree.
 					if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS) {
-						this.busEmit?.('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] })
+						this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] })
 					}
 				}
 			} else if (childTag === 'not_ephemeral') {
-				this.busEmit?.('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] })
+				this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] })
 			} else if (childTag === 'member_add_mode') {
 				// HB-914: only the two recorded texts state a mode —
 				// any other present text used to fall through to
@@ -1057,7 +1308,7 @@ export class NotificationsService implements DomainService {
 				// branch above.
 				const mode = textOf(child)
 				if (mode === 'all_member_add' || mode === 'admin_add') {
-					this.busEmit?.('groups.update', {
+					this.emitEvent('groups.update', {
 						groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
 					})
 				}
@@ -1072,15 +1323,13 @@ export class NotificationsService implements DomainService {
 				// shadowed the stated mode behind it. The
 				// first recorded state wins.
 				let state: string | undefined
-				let joinsExamined = 0
 				for (const { tag: joinTag, node: joinNode } of iterateChildren(child)) {
-					if (joinTag !== 'group_join') {
-						continue
+					if (!spendExamined(budget)) {
+						break
 					}
 
-					joinsExamined += 1
-					if (joinsExamined > MAX_ENTRY_EXAMINE) {
-						break
+					if (joinTag !== 'group_join') {
+						continue
 					}
 
 					const candidate = attrOf(joinNode, 'state')
@@ -1090,7 +1339,7 @@ export class NotificationsService implements DomainService {
 					}
 				}
 				if (state === 'on' || state === 'off') {
-					this.busEmit?.('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] })
+					this.emitEvent('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] })
 				}
 			} else if (childTag === 'member_tag') {
 				// HB-682: same guard as the join-request branch — a tag
@@ -1100,15 +1349,13 @@ export class NotificationsService implements DomainService {
 				// mirror) — candidates are tried in order
 				// until one names a participant.
 				let participant: string | undefined
-				let participantsExamined = 0
 				for (const { tag: participantTag, node: participantNode } of iterateChildren(child)) {
-					if (participantTag !== 'participant') {
-						continue
+					if (!spendExamined(budget)) {
+						break
 					}
 
-					participantsExamined += 1
-					if (participantsExamined > MAX_ENTRY_EXAMINE) {
-						break
+					if (participantTag !== 'participant') {
+						continue
 					}
 
 					participant = participantIdOf(participantNode)
@@ -1119,7 +1366,7 @@ export class NotificationsService implements DomainService {
 
 				participant ??= participantIdOf(child)
 				if (participant) {
-					this.busEmit?.('group.member-tag.update', {
+					this.emitEvent('group.member-tag.update', {
 						id: from,
 						participant
 					})
@@ -1139,11 +1386,13 @@ export class NotificationsService implements DomainService {
 		// within the stanza — first copy wins.
 		const seenDirty = new Set<string>()
 		const seenBlocklistDeltas = new Set<string>()
-		let childrenExamined = 0
+		// HB-982 addendum 111: one examined budget for the
+		// stanza — the outer scan and the blocklist item
+		// scans spend it together.
+		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
 		let childrenHandled = 0
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			childrenExamined += 1
-			if (childrenExamined > MAX_ENTRY_EXAMINE) {
+			if (!spendExamined(budget)) {
 				break
 			}
 			// HB-982 addendum 80: the handled cap counted
@@ -1165,7 +1414,7 @@ export class NotificationsService implements DomainService {
 				}
 
 				const name = attrOf(child, 'name')
-				if (isNonBlankId(name) && !seenDirty.has(name)) {
+				if (isNonBlankId(name) && APP_STATE_COLLECTION_SET.has(name) && !seenDirty.has(name)) {
 					if (childrenHandled >= MAX_CHILDREN) {
 						break
 					}
@@ -1205,7 +1454,7 @@ export class NotificationsService implements DomainService {
 				// branch — a duration past the server maximum is
 				// not a stated default, so nothing is announced.
 				if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined && t <= MAX_EPOCH_SECONDS) {
-					this.busEmit?.('creds.update', { changed: ['defaultDisappearingMode'] })
+					this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] })
 					this.invokeCallback(this.options.onDisappearingMode, duration, t)
 				}
 			} else if (childTag === 'blocklist') {
@@ -1216,15 +1465,14 @@ export class NotificationsService implements DomainService {
 				// first let blank entries spend the whole budget
 				// ahead of a valid one. A separate examined
 				// budget bounds the scan.
-				let itemsExamined = 0
 				let itemsEmitted = 0
 				for (const { tag: itemTag, node: item } of iterateChildren(child)) {
+					if (!spendExamined(budget) || itemBudget <= 0 || itemsEmitted >= MAX_PARTICIPANTS) {
+						break
+					}
+
 					if (itemTag !== 'item') {
 						continue
-					}
-					itemsExamined += 1
-					if (itemsExamined > MAX_ENTRY_EXAMINE || itemBudget <= 0 || itemsEmitted >= MAX_PARTICIPANTS) {
-						break
 					}
 					const jid = attrOf(item, 'jid')
 					// HB-657 addendum 3: a blocklist entry names a
@@ -1272,7 +1520,7 @@ export class NotificationsService implements DomainService {
 					seenBlocklistDeltas.add(deltaKey)
 					itemBudget -= 1
 					itemsEmitted += 1
-					this.busEmit?.('blocklist.update', {
+					this.emitEvent('blocklist.update', {
 						blocklist: [canonicalJid],
 						action
 					})
@@ -1293,17 +1541,20 @@ export class NotificationsService implements DomainService {
 		const seenDirty = new Set<string>()
 		let collectionsExamined = 0
 		for (const { tag: collectionTag, node: collection } of iterateChildren(node)) {
-			if (collectionTag !== 'collection') {
-				continue
-			}
-
+			// HB-982 addendum 111: every child examined
+			// spends the budget — junk-tag children used
+			// to be free.
 			collectionsExamined += 1
 			if (collectionsExamined > MAX_ENTRY_EXAMINE || seenDirty.size >= MAX_CHILDREN) {
 				break
 			}
 
+			if (collectionTag !== 'collection') {
+				continue
+			}
+
 			const name = attrOf(collection, 'name')
-			if (isNonBlankId(name) && !seenDirty.has(name)) {
+			if (isNonBlankId(name) && APP_STATE_COLLECTION_SET.has(name) && !seenDirty.has(name)) {
 				seenDirty.add(name)
 				this.invokeCallback(this.options.onAppStateDirty, name)
 			}
@@ -1352,7 +1603,7 @@ export class NotificationsService implements DomainService {
 			return
 		}
 
-		this.busEmit?.('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] })
+		this.emitEvent('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] })
 		if (from.endsWith('@g.us')) {
 			// HB-672 add. 5: a picture delete (or a set carrying no
 			// id) has no group field to report — emitting a bare
@@ -1360,18 +1611,20 @@ export class NotificationsService implements DomainService {
 			// it and still bumps the metadata cache sequence. The
 			// contacts.update above already carries the removal.
 			if (pictureId !== undefined) {
-				this.busEmit?.('groups.update', { groups: [{ id: from, pictureId }] })
+				this.emitEvent('groups.update', { groups: [{ id: from, pictureId }] })
 			}
 		}
 	}
 
 	/** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
 	private parseNewsletterNotification(node: BinaryNode, from: string): void {
-		let childrenExamined = 0
+		// HB-982 addendum 111: one examined budget for the
+		// stanza — the outer scan, the reaction/settings
+		// scans, and the field reads spend it together.
+		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
 		let childrenHandled = 0
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			childrenExamined += 1
-			if (childrenExamined > MAX_ENTRY_EXAMINE) {
+			if (!spendExamined(budget)) {
 				break
 			}
 			if (NEWSLETTER_CHILD_TAGS.has(childTag)) {
@@ -1389,15 +1642,13 @@ export class NotificationsService implements DomainService {
 				// states a usable code (its code attribute,
 				// else its text).
 				let code: string | undefined
-				let reactionsExamined = 0
 				for (const { tag: reactionTag, node: reactionNode } of iterateChildren(child)) {
-					if (reactionTag !== 'reaction') {
-						continue
+					if (!spendExamined(budget)) {
+						break
 					}
 
-					reactionsExamined += 1
-					if (reactionsExamined > MAX_ENTRY_EXAMINE) {
-						break
+					if (reactionTag !== 'reaction') {
+						continue
 					}
 
 					const attrCode = attrOf(reactionNode, 'code')
@@ -1417,7 +1668,7 @@ export class NotificationsService implements DomainService {
 				if (!messageId && !code) {
 					continue
 				}
-				this.busEmit?.('newsletter.reaction', {
+				this.emitEvent('newsletter.reaction', {
 					jid: from,
 					...(messageId ? { messageId } : {}),
 					...(code ? { reaction: code } : {})
@@ -1429,7 +1680,7 @@ export class NotificationsService implements DomainService {
 				// is not a real non-negative number.
 				const countText = textOf(child)
 				const count = countText !== undefined ? strictNonNegativeInt(countText) : undefined
-				this.busEmit?.('newsletter.view', {
+				this.emitEvent('newsletter.view', {
 					jid: from,
 					...(count !== undefined ? { count } : {})
 				})
@@ -1453,7 +1704,13 @@ export class NotificationsService implements DomainService {
 				// device-suffixed user/author is omitted.
 				const user = canonicalUserAddressOf(rawUser, ['user-pn', 'user-lid'])
 				const rawRole = attrOf(child, 'role')
-				const role = isNonBlankId(rawRole) && NEWSLETTER_ROLES.has(rawRole.toLowerCase()) ? rawRole : undefined
+				// HB-849 addendum 24: the role was judged
+				// case-insensitively but emitted verbatim —
+				// 'ADMIN' reached hosts matching the
+				// canonical lowercase set as an unknown
+				// role, and the change was lost. The emit
+				// carries the canonical form the set names.
+				const role = isNonBlankId(rawRole) && NEWSLETTER_ROLES.has(rawRole.toLowerCase()) ? rawRole.toLowerCase() : undefined
 				const rawAuthor = attrOf(node, 'participant')
 				const author = canonicalUserAddressOf(rawAuthor, ['user-pn', 'user-lid'])
 				// HB-672 add. 4: a bare <participant/> names no action,
@@ -1463,7 +1720,7 @@ export class NotificationsService implements DomainService {
 				if (!action && !user && !role && !author) {
 					continue
 				}
-				this.busEmit?.('newsletter-participants.update', {
+				this.emitEvent('newsletter-participants.update', {
 					jid: from,
 					...(action ? { action } : {}),
 					...(user ? { user } : {}),
@@ -1479,29 +1736,27 @@ export class NotificationsService implements DomainService {
 				// Each field takes the first usable text
 				// across the settings candidates in order.
 				const settings: Record<string, unknown> = {}
-				let settingsExamined = 0
 				for (const { tag: settingsTag, node: settingsNode } of iterateChildren(child)) {
-					if (settingsTag !== 'settings') {
-						continue
+					if (!spendExamined(budget)) {
+						break
 					}
 
-					settingsExamined += 1
-					if (settingsExamined > MAX_ENTRY_EXAMINE) {
-						break
+					if (settingsTag !== 'settings') {
+						continue
 					}
 
 					// HB-1018 add. 14: blank settings text states
 					// nothing — it used to be stored as the name /
 					// description fact ' '.
 					if (settings['name'] === undefined) {
-						const name = firstUsableFieldText(settingsNode, 'name')
+						const name = firstUsableFieldText(settingsNode, 'name', budget)
 						if (name !== undefined) {
 							settings['name'] = name
 						}
 					}
 
 					if (settings['description'] === undefined) {
-						const description = firstUsableFieldText(settingsNode, 'description')
+						const description = firstUsableFieldText(settingsNode, 'description', budget)
 						if (description !== undefined) {
 							settings['description'] = description
 						}
@@ -1517,7 +1772,7 @@ export class NotificationsService implements DomainService {
 				// empty settings object would report a change that
 				// never happened.
 				if (Object.keys(settings).length > 0) {
-					this.busEmit?.('newsletter-settings.update', { jid: from, settings })
+					this.emitEvent('newsletter-settings.update', { jid: from, settings })
 				}
 			}
 			// A <message> child carries proto-encoded channel content:
@@ -1537,6 +1792,14 @@ export class NotificationsService implements DomainService {
 		// HB-982 addendum 98: the scan counts every child
 		// examined, like the sibling stanza branches.
 		let updatesExamined = 0
+		// HB-982 addendum 111: every matching update paid
+		// a full JSON.parse of up to 65536 chars, and the
+		// examined budget bounded children, not parses —
+		// 8192 padded candidates cost 8192 parses. The
+		// parse attempts themselves are capped; a valid
+		// capping update behind a bounded run of
+		// unparseable candidates still wins.
+		let parseAttempts = 0
 		for (const { tag, node: update } of iterateChildren(node)) {
 			updatesExamined += 1
 			if (updatesExamined > MAX_ENTRY_EXAMINE) {
@@ -1545,6 +1808,11 @@ export class NotificationsService implements DomainService {
 
 			if (tag !== 'update' || attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
 				continue
+			}
+
+			parseAttempts += 1
+			if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
+				break
 			}
 
 			if (this.emitMexCappingUpdate(update)) {
@@ -1600,11 +1868,11 @@ export class NotificationsService implements DomainService {
 				return false
 			}
 
-			this.busEmit?.('message-capping.update', { cap })
+			this.emitEvent('message-capping.update', { cap })
 			return true
 		}
 
-		this.busEmit?.('message-capping.update', {})
+		this.emitEvent('message-capping.update', {})
 		return true
 	}
 
@@ -1640,10 +1908,13 @@ export class NotificationsService implements DomainService {
 		// tag is pinned at its single read (HB-1004 addendum
 		// 97), so the action check and the callback payload
 		// name the same tag.
-		let candidatesExamined = 0
+		// HB-982 addendum 111: one examined budget for the
+		// stanza — the candidate scan and every device
+		// scan spend it together (the device budget used
+		// to restart per candidate).
+		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
 		for (const { tag: changeTag, node: change } of iterateChildren(node)) {
-			candidatesExamined += 1
-			if (candidatesExamined > MAX_ENTRY_EXAMINE) {
+			if (!spendExamined(budget)) {
 				break
 			}
 
@@ -1657,14 +1928,13 @@ export class NotificationsService implements DomainService {
 			// scan first let blank entries shadow a valid device
 			// behind them. A separate examined budget bounds the scan.
 			const seenDevices = new Set<string>()
-			let devicesExamined = 0
 			for (const { tag: deviceTag, node: device } of iterateChildren(change)) {
+				if (!spendExamined(budget) || devices.length >= MAX_PARTICIPANTS) {
+					break
+				}
+
 				if (deviceTag !== 'device') {
 					continue
-				}
-				devicesExamined += 1
-				if (devicesExamined > MAX_ENTRY_EXAMINE || devices.length >= MAX_PARTICIPANTS) {
-					break
 				}
 				const jid = attrOf(device, 'jid')
 				// HB-795 addendum 29: device 05 and device 5 are

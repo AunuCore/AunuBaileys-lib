@@ -65,7 +65,18 @@ const canonicalPollAddress = (value) => {
         .join('-');
     return `${user}@${parsed.server}`;
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => typeof value === 'object' && value !== null && !isArrayValue(value);
 /**
  * HB-1004 addendum 155: a host accessor that throws while a
  * poll boundary reads its snapshot takes that boundary's
@@ -87,7 +98,7 @@ const hostReadPoll = (read, message) => {
  * full before the encoder's cap can bite.
  */
 const snapshotPollOptions = (options, boundary) => {
-    if (!Array.isArray(options)) {
+    if (!isArrayValue(options)) {
         throw new KernelError('messages/invalid-poll', `${boundary} requires a non-empty options array`);
     }
     const snapshot = [];
@@ -115,7 +126,7 @@ const snapshotPollOptions = (options, boundary) => {
 };
 /** Bounded option-hash snapshot: exactly one 64-hex hash per option, stored lowercase. */
 const snapshotOptionHashes = (raw, expected) => {
-    if (!Array.isArray(raw)) {
+    if (!isArrayValue(raw)) {
         throw new KernelError('messages/invalid-poll', 'registerPoll optionHashes must be an array with one hash per option');
     }
     const snapshot = [];
@@ -482,7 +493,7 @@ export class PollManager {
      * the voter's selection and surface in the results' unknown bucket.
      */
     ingestDecodedVote(input) {
-        if (!input || typeof input.pollId !== 'string' || typeof input.voter !== 'string' || !Array.isArray(input.selectedHashes)) {
+        if (!input || typeof input.pollId !== 'string' || typeof input.voter !== 'string' || !isArrayValue(input.selectedHashes)) {
             throw new KernelError('messages/invalid-vote', 'ingestDecodedVote requires pollId, voter and a selectedHashes array');
         }
         // HB-950 addendum 3: the voter is a user address, not
@@ -698,7 +709,7 @@ export class PollManager {
         // straight into the HMAC and a non-array selectedHashes
         // into the vote builder — raw TypeErrors both. Guard the
         // boundary with the module's structured vote error.
-        if (!Array.isArray(selectedHashes)) {
+        if (!isArrayValue(selectedHashes)) {
             throw new KernelError('messages/invalid-vote', 'encryptVote requires a selectedHashes array');
         }
         // HB-982 addendum 77 + HB-795 addendum 31: the selection
@@ -816,7 +827,7 @@ export class PollManager {
     }
     /** Map selected option NAMES to their recorded hashes; unknown or malformed names are structured refusals, duplicates collapse. */
     hashesForOptions(poll, selectedOptions) {
-        if (!Array.isArray(selectedOptions)) {
+        if (!isArrayValue(selectedOptions)) {
             throw new KernelError('messages/invalid-vote', 'selectedOptions must be an array of option names');
         }
         const hashes = [];

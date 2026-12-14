@@ -18,6 +18,27 @@ const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../kernel/errors.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const iq_js_1 = require("./iq.js");
+/**
+ * Box a body operation's result for bodyWithTimeout. A native
+ * promise's fulfilment value reaches the .then handler without
+ * a thenable check, so even a revoked-proxy answer rides the
+ * box to the caller's shape guard; a foreign thenable goes
+ * through adoptThenable so whatever its then() returns is
+ * settled instead of orphaned.
+ */
+const boxOperationResult = (result) => {
+    let native = false;
+    try {
+        native = result instanceof Promise;
+    }
+    catch {
+        native = false;
+    }
+    if (native) {
+        return result.then((value) => ({ value }));
+    }
+    return (0, thenable_js_1.adoptThenable)(result).then((value) => ({ value }));
+};
 /** HKDF info fragments per media type (wire facts). */
 const HKDF_INFO = {
     image: 'Image',
@@ -284,11 +305,67 @@ const trueByteLength = (value) => {
         return -1;
     }
 };
+// HB-1004 addenda 212/217/234/236: the shape probes themselves
+// throw on a revoked proxy — a value that cannot answer its own
+// shape is simply not that shape, so the caller's structured
+// verdict speaks instead of the raw TypeError.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addenda 218/235: typeof answers 'function' for a
+// revoked callable, yet every call throws — a dead port must
+// fail the construction verdict, not the first use.
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayBufferValue = (value) => {
+    try {
+        return value instanceof ArrayBuffer;
+    }
+    catch {
+        return false;
+    }
+};
+const isErrorValue = (value) => {
+    try {
+        return value instanceof Error;
+    }
+    catch {
+        return false;
+    }
+};
 const resolveUploadMediaKey = (provided) => {
     if (provided === undefined) {
         return new Uint8Array((0, node_crypto_1.randomBytes)(32));
     }
-    if (!(provided instanceof Uint8Array) || trueByteLength(provided) !== 32) {
+    if (!isBytes(provided) || trueByteLength(provided) !== 32) {
         throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia requires a 32-byte media key', {});
     }
     return new Uint8Array(provided);
@@ -403,7 +480,7 @@ const sanitizeCustomUploadHosts = (value) => {
         }
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('service/invalid-request', 'customUploadHosts could not be read', {});
@@ -454,7 +531,7 @@ const advertisedLimitIn = (hosts, hostname) => {
  * invalid request) never fail over.
  */
 const isDownloadFailoverError = (error) => {
-    if (!(error instanceof errors_js_1.KernelError)) {
+    if (!(isKernelError(error))) {
         return true;
     }
     return error.code === 'service/download-failed' || error.code === 'service/media-timeout';
@@ -468,7 +545,7 @@ const isDownloadFailoverError = (error) => {
  * verdict limit; the caller falls back to the requested host.
  */
 const mediaTooLargeLimit = (error) => {
-    if (!(error instanceof errors_js_1.KernelError) || error.code !== 'service/media-too-large') {
+    if (!(isKernelError(error)) || error.code !== 'service/media-too-large') {
         return undefined;
     }
     const limit = error.context?.limit;
@@ -576,8 +653,8 @@ const snapshotMediaConn = (info) => ({
 const isPlaintextDownload = (request) => {
     const plain = request.fileSha256;
     const enc = request.fileEncSha256;
-    return (plain instanceof Uint8Array &&
-        enc instanceof Uint8Array &&
+    return (isBytes(plain) &&
+        isBytes(enc) &&
         trueByteLength(plain) === 32 &&
         trueByteLength(enc) === 32 &&
         (0, node_crypto_1.timingSafeEqual)(Buffer.from(plain), Buffer.from(enc)));
@@ -739,7 +816,12 @@ class MediaService {
         // reads below have been guarded since addendum 124).
         let portUsable = false;
         try {
-            portUsable = !!port && !Array.isArray(port) && typeof port.query === 'function';
+            // HB-1004 addendum 235: the query port is judged
+            // live at construction — a revoked callable
+            // answered typeof 'function' here and then threw
+            // raw out of the first media_conn refresh.
+            const query = port ? port.query : undefined;
+            portUsable = !!port && !isArrayValue(port) && typeof query === 'function' && isLiveCallable(query);
         }
         catch {
             portUsable = false;
@@ -750,8 +832,9 @@ class MediaService {
         let busUsable = bus === undefined;
         if (!busUsable) {
             try {
+                const emit = bus.emit;
                 busUsable =
-                    typeof bus === 'object' && bus !== null && !Array.isArray(bus) && typeof bus.emit === 'function';
+                    typeof bus === 'object' && bus !== null && !isArrayValue(bus) && typeof emit === 'function' && isLiveCallable(emit);
             }
             catch {
                 busUsable = false;
@@ -764,7 +847,7 @@ class MediaService {
         // otherwise non-object) options value would be dereferenced
         // below into a raw TypeError from a public constructor
         // (HB-769).
-        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        if (options === null || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {});
         }
         // HB-1004 addendum 17: snapshot every option exactly once,
@@ -800,7 +883,7 @@ class MediaService {
         // surfacing as misleading host-failure codes
         // ('service/download-failed' / 'service/upload-failed')
         // indistinguishable from a real outage.
-        if (fetchOption !== undefined && typeof fetchOption !== 'function') {
+        if (fetchOption !== undefined && (typeof fetchOption !== 'function' || !isLiveCallable(fetchOption))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'MediaService fetch must be a function when supplied', {
                 received: typeof fetchOption
             });
@@ -980,7 +1063,7 @@ class MediaService {
         }
         catch (error) {
             finish();
-            if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+            if (controller.signal.aborted || (isErrorValue(error) && error.name === 'AbortError')) {
                 throw mediaTimeoutError(this.timeoutMs);
             }
             throw error;
@@ -1037,7 +1120,7 @@ class MediaService {
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch response metadata could not be read', {});
@@ -1213,11 +1296,16 @@ class MediaService {
      * on its own; its late rejection is swallowed by the race, never
      * an orphaned rejection.
      */
+    // HB-1004 addendum 234: the result rides in a plain box all
+    // the way to the caller — a promise cannot fulfil with an
+    // already-revoked proxy (the resolution thenable check
+    // rejects raw), so returning the bare value here would
+    // reject before the caller's shape guard could judge it.
     async bodyWithTimeout(signal, operation) {
         if (signal.aborted) {
             throw mediaTimeoutError(this.timeoutMs);
         }
-        return new Promise((resolve, reject) => {
+        const boxed = await new Promise((resolve, reject) => {
             const onAbort = () => {
                 reject(mediaTimeoutError(this.timeoutMs));
             };
@@ -1229,7 +1317,21 @@ class MediaService {
             // `.then`, which the upload path then reported as a host
             // failure indistinguishable from a real outage and the
             // download path burned through its whole resume budget.
-            (0, thenable_js_1.adoptThenable)(operation()).then((value) => {
+            // HB-1004 addendum 234: the fulfilment value rides in
+            // a plain box — resolving a promise directly with a
+            // revoked proxy answer rejects raw during the
+            // thenable check, before the caller's shape guard can
+            // judge it, and the download path read that raw
+            // rejection as a mid-stream failure worth resuming.
+            // A native promise fulfilment rides the box through
+            // a plain .then — the handler receives even a
+            // revoked-proxy value without a thenable check, so
+            // the caller's shape guard judges it (addendum 234).
+            // A foreign thenable is adopted instead: native
+            // assimilation would discard whatever its then()
+            // returns, orphaning a returned rejection
+            // (HB-676 addendum 71).
+            boxOperationResult(operation()).then((value) => {
                 signal.removeEventListener('abort', onAbort);
                 resolve(value);
             }, (error) => {
@@ -1237,6 +1339,7 @@ class MediaService {
                 reject(signal.aborted ? mediaTimeoutError(this.timeoutMs) : error);
             });
         });
+        return boxed;
     }
     /**
      * Upload hosts in attempt order: caller-supplied hosts first, then
@@ -1443,7 +1546,7 @@ class MediaService {
         const generation = this.generation;
         // HB-1004 addendum 75: the intrinsic length, like the media-key
         // gate above — a shadowed claim let an empty upload through.
-        if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) <= 0) {
+        if (!isBytes(bytes) || trueByteLength(bytes) <= 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia requires non-empty bytes', {});
         }
         // HB-982 addendum 109: the upload side had no
@@ -1454,7 +1557,7 @@ class MediaService {
         if (trueByteLength(bytes) > this.maxUploadBytes) {
             throw new errors_js_1.KernelError('service/media-too-large', `media upload exceeded the limit of ${this.maxUploadBytes} bytes`, { limit: this.maxUploadBytes });
         }
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {});
         }
         // Own-key lookup only, matching the download path's HKDF_INFO
@@ -1633,7 +1736,7 @@ class MediaService {
                         responseStatus = statusRaw;
                     }
                     catch (error) {
-                        if (error instanceof errors_js_1.KernelError) {
+                        if (isKernelError(error)) {
                             throw error;
                         }
                         throw new errors_js_1.KernelError('service/upload-failed', 'media upload response metadata could not be read', {});
@@ -1795,7 +1898,7 @@ class MediaService {
                 // is a property of the response in the same way
                 // (HB-714): retrying it across hosts only masks the
                 // real verdict behind the generic failure.
-                if (error instanceof errors_js_1.KernelError &&
+                if (isKernelError(error) &&
                     (error.code === 'service/media-too-large' || error.code === 'service/invalid-response' || error.code === 'service/disposed')) {
                     throw error;
                 }
@@ -1844,7 +1947,7 @@ class MediaService {
         if (!attempted && skippedForLimit) {
             throw new errors_js_1.KernelError('service/media-too-large', `media upload of ${encBytes.byteLength} bytes exceeds the advertised limit of every upload host`, { size: encBytes.byteLength });
         }
-        if (lastError instanceof errors_js_1.KernelError && lastError.code === 'service/media-timeout') {
+        if (isKernelError(lastError) && lastError.code === 'service/media-timeout') {
             throw lastError;
         }
         throw new errors_js_1.KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost });
@@ -1855,7 +1958,7 @@ class MediaService {
         // without the latch it ran in full from a dead service.
         this.assertNotDisposed();
         const generation = this.generation;
-        if (!callerRequest || typeof callerRequest !== 'object' || Array.isArray(callerRequest)) {
+        if (!callerRequest || typeof callerRequest !== 'object' || isArrayValue(callerRequest)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a download request', {});
         }
         // HB-1004 addenda 1 + 17: snapshot the request exactly
@@ -1868,7 +1971,7 @@ class MediaService {
         // blob's digest accepted the substitution, and a
         // directPath flipping to '@evil…' after validation
         // steered the fetch past the host allowlist.
-        const copyBytes = (value) => (value instanceof Uint8Array ? new Uint8Array(value) : value);
+        const copyBytes = (value) => (isBytes(value) ? new Uint8Array(value) : value);
         // HB-1004 addendum 124: the snapshot reads are guarded — a
         // throwing request getter escaped raw instead of the
         // structured invalid-request verdict.
@@ -1900,7 +2003,7 @@ class MediaService {
         // real 32-byte digests before any equality verdict is trusted.
         for (const field of ['fileSha256', 'fileEncSha256']) {
             const value = request[field];
-            if (value !== undefined && (!(value instanceof Uint8Array) || trueByteLength(value) !== 32)) {
+            if (value !== undefined && (!isBytes(value) || trueByteLength(value) !== 32)) {
                 throw new errors_js_1.KernelError('service/invalid-request', `downloadMedia requires ${field} to be a 32-byte digest when supplied`, {
                     field
                 });
@@ -1909,7 +2012,7 @@ class MediaService {
         // HB-724: unencrypted media (enc hash == plain hash) needs no
         // media key at all; every other download still requires the
         // exact 32-byte key its decryption is derived from.
-        if (!isPlaintextDownload(request) && (!(request.mediaKey instanceof Uint8Array) || trueByteLength(request.mediaKey) !== 32)) {
+        if (!isPlaintextDownload(request) && (!isBytes(request.mediaKey) || trueByteLength(request.mediaKey) !== 32)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {});
         }
         // HB-1004 addendum 152: a non-string mediaType (a hostile
@@ -1963,7 +2066,7 @@ class MediaService {
         }
         catch (error) {
             const verdictLimit = mediaTooLargeLimit(error);
-            if (!(error instanceof errors_js_1.KernelError) ||
+            if (!(isKernelError(error)) ||
                 error.code !== 'service/media-too-large' ||
                 verdictLimit === undefined ||
                 verdictLimit >= this.maxDownloadBytes) {
@@ -2058,11 +2161,11 @@ class MediaService {
             // that is the host's misreport, and it fails
             // over like one instead of condemning the blob.
             if (untrustedTotal &&
-                error instanceof errors_js_1.KernelError &&
+                isKernelError(error) &&
                 (error.code === 'service/media-hash-mismatch' || error.code === 'service/media-mac-mismatch')) {
                 throw new errors_js_1.KernelError('service/download-failed', 'media download body failed integrity under an unusable advertised total', {});
             }
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new errors_js_1.KernelError('service/download-failed', 'media download body failed', {});
@@ -2122,7 +2225,7 @@ class MediaService {
                 });
             }
             catch (error) {
-                if (error instanceof errors_js_1.KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 throw new errors_js_1.KernelError('service/download-failed', 'media download fetch failed', {});
@@ -2175,7 +2278,7 @@ class MediaService {
                     }
                 }
                 catch (error) {
-                    if (error instanceof errors_js_1.KernelError) {
+                    if (isKernelError(error)) {
                         throw error;
                     }
                     throw new errors_js_1.KernelError('service/download-failed', 'media download response metadata could not be read', {});
@@ -2364,7 +2467,7 @@ class MediaService {
                     segment = await this.readBoundedBody(response, timed.signal, segmentLimit, 'media download', partial);
                 }
                 catch (error) {
-                    if (error instanceof errors_js_1.KernelError) {
+                    if (isKernelError(error)) {
                         // HB-876 addendum 2: an oversize verdict
                         // from the body read is charged against
                         // this attempt's limit — the serving
@@ -2584,7 +2687,7 @@ class MediaService {
                 const verdictLimit = mediaTooLargeLimit(error);
                 const hostLimit = advertisedLimitIn(conn?.hosts, host);
                 const failoverable = isDownloadFailoverError(error) ||
-                    (error instanceof errors_js_1.KernelError &&
+                    (isKernelError(error) &&
                         error.code === 'service/media-too-large' &&
                         (verdictLimit !== undefined
                             ? verdictLimit < this.maxDownloadBytes
@@ -2616,7 +2719,7 @@ class MediaService {
                 }
             }
         }
-        if (lastError instanceof errors_js_1.KernelError && (lastError.code === 'service/media-timeout' || lastError.code === 'service/media-too-large')) {
+        if (isKernelError(lastError) && (lastError.code === 'service/media-timeout' || lastError.code === 'service/media-too-large')) {
             throw lastError;
         }
         throw new errors_js_1.KernelError('service/download-failed', `media download failed on every host (last tried: ${lastHost})`, { host: lastHost });
@@ -2848,14 +2951,14 @@ class MediaService {
                     // shape above, refused at once instead of
                     // resuming against it. An asynchronously
                     // rejecting read keeps the resume discipline.
-                    const readResult = await this.bodyWithTimeout(signal, () => {
+                    const readResult = (await this.bodyWithTimeout(signal, () => {
                         try {
                             return readMethod.call(reader);
                         }
                         catch {
                             throw new errors_js_1.KernelError('service/invalid-response', `${label} stream reader read threw synchronously`, {});
                         }
-                    });
+                    })).value;
                     // HB-676 addendum 52: a null read result used
                     // to throw a raw TypeError on the destructure
                     // and burn the whole download resume budget
@@ -2889,6 +2992,16 @@ class MediaService {
                     // structured refusal the unreadable-result
                     // case already takes, at once.
                     if (done === true) {
+                        // HB-676 addendum 102: the reader contract
+                        // answers no value with done:true — a chunk
+                        // riding along was discarded silently, the
+                        // short body read as truncated, and the
+                        // resume loop burned its whole budget on a
+                        // malformed result. Refuse it at once like
+                        // the other malformed results above.
+                        if (value !== undefined) {
+                            throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream read result carried a value with done`, {});
+                        }
                         break;
                     }
                     if (done !== false) {
@@ -2904,7 +3017,7 @@ class MediaService {
                         // string chunk used to be copied as zero
                         // bytes and surface only as a misleading
                         // hash mismatch downstream.
-                        if (!(value instanceof Uint8Array)) {
+                        if (!isBytes(value)) {
                             throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded a non-binary chunk`, {});
                         }
                         // HB-1004 addendum 86: charge the cap and
@@ -2988,15 +3101,15 @@ class MediaService {
         // burning the download resume budget (or masquerading
         // as a per-host upload failure). An asynchronously
         // rejecting call keeps the resume discipline.
-        const rawBuffered = await this.bodyWithTimeout(signal, () => {
+        const rawBuffered = (await this.bodyWithTimeout(signal, () => {
             try {
                 return arrayBufferMethod.call(response);
             }
             catch {
                 throw new errors_js_1.KernelError('service/invalid-response', `${label} response arrayBuffer threw synchronously`, {});
             }
-        });
-        if (!(rawBuffered instanceof ArrayBuffer)) {
+        })).value;
+        if (!isArrayBufferValue(rawBuffered)) {
             throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer did not answer an ArrayBuffer`, {});
         }
         // HB-676 addendum 96: a detached ArrayBuffer still

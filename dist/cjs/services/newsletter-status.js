@@ -42,7 +42,63 @@ const messages_js_1 = require("./messages.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`newsletter-status/${code}`, message, context);
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 227: a typeof verdict accepts a revoked
+// callable as a live port method; the failure then surfaces
+// as a raw TypeError at first use instead of the structured
+// invalid-port refusal a non-function earns at construction.
+// A function that cannot answer its own prototype is not a
+// live callable.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+/** Read one port method exactly once under guard; an unreadable port answers undefined (HB-1004 addenda 225/227). */
+const readPortMethod = (port, name) => {
+    try {
+        return port !== null && typeof port === 'object' && !isArrayValue(port) ? port[name] : undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
 /** Wire epoch bound for stanza timestamps (2100-01-01), the receive pipeline's MAX_WIRE_TIMESTAMP_SECONDS. */
 const MAX_STATUS_TIMESTAMP_SECONDS = 4_102_444_800;
 // HB-676 addendum 93: render a foreign handoff failure
@@ -65,7 +121,7 @@ const hostRead = (read, code) => {
         return read();
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return fail(code, 'newsletter status input could not be read (an accessor threw)');
@@ -235,7 +291,7 @@ const parseChannelStatusNode = (node) => {
         return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id');
     }
     const contentRaw = hostRead(() => statusNode.content, 'invalid-status-node');
-    const children = Array.isArray(contentRaw) ? contentRaw : [];
+    const children = isArrayValue(contentRaw) ? contentRaw : [];
     const plain = hostRead(() => children.find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array), 'invalid-status-node');
     if (plain === undefined) {
         return fail('invalid-status-node', 'a channel status stanza carries no <plaintext> message payload');
@@ -338,7 +394,7 @@ class ChannelStatusReceiver {
         // structured error instead of letting start() throw a raw
         // TypeError (mirrors the guarded makeNewsletterStatusSender
         // in this same module).
-        if (!port || typeof port !== 'object' || Array.isArray(port) || typeof port.onNode !== 'function') {
+        if (!isLiveFunction(readPortMethod(port, 'onNode'))) {
             fail('invalid-port', 'ChannelStatusReceiver requires a session port with onNode');
         }
     }
@@ -439,10 +495,10 @@ class ChannelStatusService {
         // module): refuse an unusable port or metadata fetch at
         // construction with a structured error instead of failing
         // later with a raw TypeError on first use.
-        if (!port || typeof port !== 'object' || Array.isArray(port) || typeof port.sendNode !== 'function') {
+        if (!isLiveFunction(readPortMethod(port, 'sendNode'))) {
             fail('invalid-port', 'ChannelStatusService requires a session port with sendNode');
         }
-        if (typeof fetchMetadata !== 'function') {
+        if (!isLiveFunction(fetchMetadata)) {
             fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function');
         }
     }
@@ -481,7 +537,24 @@ class ChannelStatusService {
         // non-plaintext media gate must run here too — otherwise
         // undecryptable media posts as a false success.
         (0, messages_js_1.assertSendableMedia)(content);
-        const metadata = await (0, thenable_js_1.adoptThenable)(this.fetchMetadata(jid));
+        // HB-1004 addendum 227: the metadata handoff sits
+        // outside the sendNode wrap below — a fetch that
+        // throws (or answers through a revoked callable)
+        // takes this surface's structured verdict instead of
+        // escaping raw.
+        let metadata;
+        try {
+            metadata = await (0, thenable_js_1.adoptThenable)(this.fetchMetadata(jid));
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            return fail('metadata-failed', 'the channel metadata fetch failed', {
+                jid,
+                reason: safeErrorMessage(error)
+            });
+        }
         // HB-1007 addendum 7: the role below authorises posting
         // to THIS channel, so the metadata must be this
         // channel's — another channel's OWNER metadata (or a
@@ -518,10 +591,10 @@ class ChannelStatusService {
             await (0, thenable_js_1.adoptThenable)(this.port.sendNode(node));
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelErrorValue(error)) {
                 throw error;
             }
-            return fail('send-failed', 'the channel status handoff to the session port failed', {
+            return fail('send-failed', `the channel status handoff to the session port failed: ${safeErrorMessage(error)}`, {
                 jid,
                 reason: safeErrorMessage(error)
             });
@@ -598,9 +671,29 @@ const assertStatusContentSendable = (input) => {
     }
 };
 const makeNewsletterStatusSender = (port) => {
-    if (!port || typeof port !== 'object' || Array.isArray(port) || typeof port.sendNode !== 'function' || typeof port.query !== 'function') {
+    if (!isLiveFunction(readPortMethod(port, 'sendNode')) || !isLiveFunction(readPortMethod(port, 'query'))) {
         fail('invalid-port', 'makeNewsletterStatusSender requires a session port with sendNode and query');
     }
+    // HB-676 addendum 104: every factory handoff takes the
+    // postStatus wrap — a port failure keeps its structured
+    // code when it has one and otherwise becomes this
+    // surface's send-failed verdict, never the port's raw
+    // throw. The KernelError check is guarded (HB-1004
+    // addendum 226) so a revoked thrown value cannot explode
+    // inside the catch.
+    const handoff = async (run) => {
+        try {
+            return await (0, thenable_js_1.adoptThenable)(run());
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            return fail('send-failed', `the newsletter status handoff to the session port failed: ${safeErrorMessage(error)}`, {
+                reason: safeErrorMessage(error)
+            });
+        }
+    };
     // HB-676 addendum 83: sendNode is typed void, so an async host
     // implementation is type-legal — discarding its result orphaned
     // the rejection and returned the node as if sent. Every handoff
@@ -612,24 +705,24 @@ const makeNewsletterStatusSender = (port) => {
         async sendStatus(input) {
             assertStatusContentSendable(input);
             const node = (0, exports.buildNewsletterStatusNode)(input);
-            await (0, thenable_js_1.adoptThenable)(port.sendNode(node));
+            await handoff(() => port.sendNode(node));
             return node;
         },
         async reactToStatus(input) {
             const node = (0, exports.buildNewsletterStatusReactionNode)(input);
-            const result = await (0, thenable_js_1.adoptThenable)(port.query(node));
+            const result = await handoff(() => port.query(node));
             (0, iq_js_1.assertIqOk)(result, 'newsletter-status:reaction');
             return (0, exports.parseNewsletterStatusAck)(result);
         },
         async revokeStatus(input) {
             const node = (0, exports.buildNewsletterStatusRevokeNode)(input);
-            await (0, thenable_js_1.adoptThenable)(port.sendNode(node));
+            await handoff(() => port.sendNode(node));
             return node;
         },
         async publishChannelStatus(input) {
             assertStatusContentSendable(input);
             const node = (0, exports.buildChannelStatusPublishNode)(input);
-            await (0, thenable_js_1.adoptThenable)(port.sendNode(node));
+            await handoff(() => port.sendNode(node));
             return node;
         }
     };

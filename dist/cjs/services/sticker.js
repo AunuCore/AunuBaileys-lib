@@ -44,6 +44,46 @@ const isRecord = (value) => {
         return false;
     }
 };
+// HB-1004 addenda 217/234/236: the shape probes themselves
+// throw on a revoked proxy — a value that cannot answer its own
+// shape is simply not that shape, so the caller's structured
+// verdict speaks instead of the raw TypeError.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 218: typeof answers 'function' for a revoked
+// callable, yet every call throws — a dead port must fail the
+// construction verdict, not the first use.
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /** Cap on the raw sticker bytes the helper accepts, matching the recorded sound-sticker sticker cap. */
 exports.STICKER_MAX_BYTES = 5 * 1024 * 1024;
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
@@ -52,6 +92,8 @@ const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202
 // HB-982 addendum 11: mentions take the encoder's 256 bound,
 // checked before any copy of the caller's array is made.
 const MAX_MENTIONS = 256;
+// HB-974 addendum 41: the encoder's epoch-seconds ceiling.
+const MAX_EPOCH_SECONDS = 4_102_444_800;
 /**
  * Probes raw sticker bytes: the input must be a WebP image whose
  * canvas size can be determined from its headers. Throws a structured
@@ -64,7 +106,7 @@ const inspectStickerWebp = (input) => {
     // shadowed length claim could refuse real bytes as empty
     // or wave an over-cap buffer past the gate, and a
     // Proxy-wrapped view reports -1 here instead of throwing.
-    if (!(input instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(input) <= 0) {
+    if (!isBytes(input) || (0, safe_render_js_1.intrinsicByteLength)(input) <= 0) {
         return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array');
     }
     if ((0, safe_render_js_1.intrinsicByteLength)(input) > exports.STICKER_MAX_BYTES) {
@@ -126,7 +168,7 @@ const resolveBuildStickerOptions = (input) => {
     }
     const mentions = read('mentions');
     if (mentions !== undefined) {
-        if (!Array.isArray(mentions)) {
+        if (!isArrayValue(mentions)) {
             return invalid('sticker.mentions must be an array of JID strings');
         }
         let mentionLength;
@@ -209,7 +251,7 @@ const sanitizeAllowedUploadHosts = (value) => {
         hostList = value;
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return invalid('sticker uploadOptions.allowedUploadHosts could not be read');
@@ -264,7 +306,7 @@ const sanitizeAllowedUploadHosts = (value) => {
         }
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return invalid('sticker uploadOptions.allowedUploadHosts could not be read');
@@ -317,7 +359,7 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     // the ordinary length read, then threw raw from the copy
     // below (or padded into a false success). An unmeasurable
     // view reports -1 and is refused here, before any copy.
-    if (!(fileSha256 instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(fileSha256) !== 32) {
+    if (!isBytes(fileSha256) || (0, safe_render_js_1.intrinsicByteLength)(fileSha256) !== 32) {
         return invalid('the sticker upload port must answer a descriptor with 32-byte fileSha256 bytes');
     }
     const descriptor = {
@@ -344,13 +386,13 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
         return invalid('the sticker upload port answered a descriptor whose fileSha256 does not match the uploaded bytes');
     }
     if (fileEncSha256 !== undefined) {
-        if (!(fileEncSha256 instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(fileEncSha256) !== 32) {
+        if (!isBytes(fileEncSha256) || (0, safe_render_js_1.intrinsicByteLength)(fileEncSha256) !== 32) {
             return invalid('the sticker upload port answered a descriptor with a fileEncSha256 that is not 32 bytes');
         }
         descriptor.fileEncSha256 = (0, safe_render_js_1.copyIntrinsicBytes)(fileEncSha256);
     }
     if (mediaKey !== undefined) {
-        if (!(mediaKey instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(mediaKey) !== 32) {
+        if (!isBytes(mediaKey) || (0, safe_render_js_1.intrinsicByteLength)(mediaKey) !== 32) {
             return invalid('the sticker upload port answered a descriptor with a mediaKey that is not 32 bytes');
         }
         descriptor.mediaKey = (0, safe_render_js_1.copyIntrinsicBytes)(mediaKey);
@@ -419,7 +461,14 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
         // count shape (a non-negative safe integer) — a
         // negative or fractional value used to pass here and
         // fail only in the encoder, after the upload.
-        if (typeof mediaKeyTimestamp !== 'number' || !Number.isSafeInteger(mediaKeyTimestamp) || mediaKeyTimestamp < 0) {
+        // HB-974 addendum 41: the guard takes the encoder's
+        // whole domain, ceiling included — a timestamp past
+        // it used to pass here, land the upload, and fail
+        // only in the encoder with a content verdict.
+        if (typeof mediaKeyTimestamp !== 'number' ||
+            !Number.isSafeInteger(mediaKeyTimestamp) ||
+            mediaKeyTimestamp < 0 ||
+            mediaKeyTimestamp > MAX_EPOCH_SECONDS) {
             return invalid('the sticker upload port answered a descriptor with an invalid mediaKeyTimestamp');
         }
         descriptor.mediaKeyTimestamp = mediaKeyTimestamp;
@@ -435,7 +484,7 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
  * stamped on it.
  */
 const buildSticker = async (upload, bytesInput, optionsInput, uploadOptions) => {
-    if (typeof upload !== 'function') {
+    if (typeof upload !== 'function' || !isLiveCallable(upload)) {
         return fail('sticker-no-upload', 'buildSticker requires an upload port function');
     }
     const options = resolveBuildStickerOptions(optionsInput);
@@ -581,7 +630,7 @@ const sendSticker = async (sender, jidInput, bytesInput, upload, optionsInput) =
     catch {
         send = undefined;
     }
-    if (typeof send !== 'function') {
+    if (typeof send !== 'function' || !isLiveCallable(send)) {
         return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method');
     }
     if (typeof jidInput !== 'string' || jidInput.length === 0 || CONTROL_OR_SPACE.test(jidInput)) {
@@ -608,7 +657,7 @@ const sendSticker = async (sender, jidInput, bytesInput, upload, optionsInput) =
         await (0, thenable_js_1.adoptThenable)(send.call(sender, jidInput, built.content));
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return fail('sticker-send-failed', 'the sticker sender port failed', {

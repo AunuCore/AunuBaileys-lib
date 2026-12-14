@@ -21,6 +21,17 @@
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 
+// HB-1004 addendum 217: the shape probe itself throws on a
+// revoked proxy — a value that cannot answer its own shape is
+// simply not bytes, so the structured verdict speaks.
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`media/${code}`, message, context)
 }
@@ -262,7 +273,7 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 	// boundary — null/undefined used to throw a raw TypeError
 	// reading .length (mirrors the instanceof guard in
 	// repacketizeOggOpusToCode3 below).
-	if (!(input instanceof Uint8Array) || intrinsicByteLength(input) < 0) {
+	if (!isBytes(input) || intrinsicByteLength(input) < 0) {
 		fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {})
 	}
 
@@ -587,11 +598,32 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 	// duration past the final granule this check binds.
 	let durationSamples: number | undefined
 	if (complete && audioStructureOk && packets.length >= 3 && audioGranuleChecks.length > 0) {
-		const last = audioGranuleChecks[audioGranuleChecks.length - 1] as (typeof audioGranuleChecks)[number]
-		const expected = BigInt(preSkip + last.cumulative)
-		if (last.granule <= expected && last.granule > expected - BigInt(last.lastPacketSamples)) {
-			const playable = Number(last.granule - BigInt(preSkip))
-			durationSamples = playable > 0 ? playable : undefined
+		// HB-1041 addendum 5: every intermediate granule is
+		// judged, not only the last — a granule is the end
+		// position of the last packet completed on its page,
+		// so mid-stream it must equal preSkip + cumulative
+		// exactly (end trimming is lawful only inside the
+		// final packet). An overshoot or undershoot that
+		// later pages merely carry monotonically used to
+		// pass as a complete stream with a proven duration.
+		let granulesAgree = true
+		for (let i = 0; i < audioGranuleChecks.length - 1; i++) {
+			const check = audioGranuleChecks[i] as (typeof audioGranuleChecks)[number]
+			if (check.granule !== BigInt(preSkip + check.cumulative)) {
+				granulesAgree = false
+				break
+			}
+		}
+
+		if (!granulesAgree) {
+			complete = false
+		} else {
+			const last = audioGranuleChecks[audioGranuleChecks.length - 1] as (typeof audioGranuleChecks)[number]
+			const expected = BigInt(preSkip + last.cumulative)
+			if (last.granule <= expected && last.granule > expected - BigInt(last.lastPacketSamples)) {
+				const playable = Number(last.granule - BigInt(preSkip))
+				durationSamples = playable > 0 ? playable : undefined
+			}
 		}
 	}
 
@@ -763,7 +795,7 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 		})
 	}
 
-	if (!(input instanceof Uint8Array) || intrinsicByteLength(input) < 4 || !startsWithAscii(copyIntrinsicBytes(input), 0, 'OggS')) {
+	if (!isBytes(input) || intrinsicByteLength(input) < 4 || !startsWithAscii(copyIntrinsicBytes(input), 0, 'OggS')) {
 		return input
 	}
 

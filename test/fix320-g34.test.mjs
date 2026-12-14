@@ -13,6 +13,7 @@
 // offline against the fake-transport rig.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import test from 'node:test'
 
 import { composeClientPayload, createClient } from '../dist/esm/client/index.js'
@@ -79,7 +80,7 @@ test('fix320-provisional-pairing-reconnect-payload (HB-1040): provisional me com
 	assert.equal(payload.pull, false, 'a provisional identity must not pull like a login')
 	assert.equal(payload.passive, false, 'a provisional identity defaults passive off like a registration')
 	assert.ok(payload.devicePairingData, 'a provisional identity carries the device pairing data')
-	assert.equal(payload.devicePairingData.eIdent.length, 32)
+	assert.equal(payload.devicePairingData.eIdent.length, 33, 'eIdent carries the 0x05 prefix (HB-1035 add. 20)')
 	assert.equal(payload.username, undefined, 'the provisional username is not a server-acknowledged login identity')
 	assert.equal(payload.device, undefined)
 	assert.equal(payload.pushName, undefined, 'the provisional name must not ride out as a login pushName')
@@ -234,6 +235,9 @@ class FakeTransport {
 				const finish = this.responder.acceptClientFinish(frame)
 				this.rig.payloads.push(decodeClientPayload(finish.clientPayload))
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 

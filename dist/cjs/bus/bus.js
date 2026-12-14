@@ -9,6 +9,29 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.TypedBus = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const thenable_js_1 = require("../kernel/thenable.js");
+/**
+ * HB-1004 addendum 215: `typeof` alone answers 'function' for a
+ * revoked callable Proxy, yet every call on it throws — the
+ * verdict accepted a dead listener/hook as live, exactly what
+ * HB-975 addendum 11 refuses. A function that cannot answer
+ * its own prototype is not callable in any usable sense, so
+ * the liveness probe runs beside the typeof verdict: revoked
+ * (and otherwise unprobeable) callables take the same
+ * structured refusal as non-functions, while a live Proxy
+ * wrapping a function passes.
+ */
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 class TypedBus {
     onListenerError;
     handlers = new Map();
@@ -20,8 +43,11 @@ class TypedBus {
         // HB-975 addendum 11: a non-function error hook used to
         // be accepted silently and every listener failure then
         // vanished into a dead hook. Refuse it at construction,
-        // like the other host hooks in this tree.
-        if (onListenerError !== undefined && typeof onListenerError !== 'function') {
+        // like the other host hooks in this tree. HB-1004
+        // addendum 215: the verdict probes liveness too — a
+        // revoked callable Proxy is a dead hook wearing a
+        // function's typeof.
+        if (onListenerError !== undefined && !isLiveFunction(onListenerError)) {
             throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus onListenerError must be a function when supplied', {
                 received: onListenerError === null ? 'null' : typeof onListenerError
             });
@@ -41,10 +67,10 @@ class TypedBus {
             });
         }
     }
-    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. HB-1004 addendum 215: the handler verdict probes liveness — a revoked callable Proxy registered as a listener that never ran while listenerCount reported it live. */
     assertRegistration(event, handler) {
         this.assertEvent(event);
-        if (typeof handler !== 'function') {
+        if (!isLiveFunction(handler)) {
             throw new errors_js_1.KernelError('bus/invalid-argument', 'TypedBus handler must be a function', {
                 received: handler === null ? 'null' : typeof handler
             });
@@ -118,12 +144,21 @@ class TypedBus {
         if (!set) {
             return;
         }
+        // HB-795 addendum 50: off() removes ONE subscription
+        // instance, like removeListener — the shared record's
+        // refcount (addendum 39) drops by one and the record
+        // leaves only at zero. Deleting the record outright
+        // killed the second owner's live subscription, whose
+        // handle had never unsubscribed.
         for (const registration of [...set]) {
             if (registration.handler === handler) {
-                set.delete(registration);
+                registration.refs -= 1;
+                if (registration.refs <= 0) {
+                    set.delete(registration);
+                }
             }
         }
-        if (set.size === 0) {
+        if (set.size === 0 && this.handlers.get(event) === set) {
             this.handlers.delete(event);
         }
     }

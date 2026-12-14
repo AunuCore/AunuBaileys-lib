@@ -296,7 +296,10 @@ test('HB-848 control: undefined (and the empty string) still delete explicitly',
 	const descriptionNode = childOf(descriptionQuery, 'description')
 	assert.equal(descriptionNode.attrs.delete, 'true')
 	assert.equal(childOf(descriptionNode, 'body'), undefined, 'a delete carries no body')
-	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GID }] } }], 'the delete emit names no description')
+	// HB-912 addendum 11 (batch 3.0.23): the delete emit now
+	// states description: null — a bare { id } left the deleted
+	// body standing in every host store merging the emit.
+	assert.deepEqual(events, [{ name: 'groups.update', payload: { groups: [{ id: GID, description: null }] } }], 'the delete emit states description: null')
 
 	const second = makeService()
 	await second.groups.updateDescription(GID, '')

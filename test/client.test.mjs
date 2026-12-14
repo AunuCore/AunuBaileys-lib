@@ -4,6 +4,7 @@
 // offline pattern as test/session.test.mjs, without sockets.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import test from 'node:test'
 
 import { createClient, composeClientPayload } from '../dist/esm/client/index.js'
@@ -110,8 +111,11 @@ class FakeTransport {
 					continue
 				}
 
-				this.responder.acceptClientFinish(frame)
+				const finish323 = this.responder.acceptClientFinish(frame)
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish323.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 
@@ -345,8 +349,9 @@ test('payload composer without me composes a registration payload with the wire 
 	// the composer withholds (a payload without them decoded empty).
 	assert.equal(payload.userAgent.platform, 14)
 	assert.deepEqual(payload.userAgent.appVersion, { primary: 2, secondary: 3000, tertiary: 1056665813 })
-	// HB-1035 addendum 14: full-sync default declares WIN_HYBRID (3).
-	assert.deepEqual(payload.webInfo, { webSubPlatform: 3 })
+	// HB-1035 addendum 21: the default sub-platform is
+	// WEB_BROWSER (0); hybrid is an explicit host pin.
+	assert.deepEqual(payload.webInfo, { webSubPlatform: 0 })
 	assert.equal(payload.passive, false)
 	assert.equal(payload.pull, false)
 	assert.ok(payload.devicePairingData, 'a registration payload carries the device pairing data')

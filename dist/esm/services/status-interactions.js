@@ -39,7 +39,36 @@ import { STATUS_BROADCAST_JID } from './status-store.js';
 const fail = (code, message, context) => {
     throw new KernelError(`status-interactions/${code}`, message, context);
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 143: read one host-supplied field, converting a
 // throwing getter into the structured invalid-input refusal.
 const hostRead = (read) => {
@@ -47,7 +76,7 @@ const hostRead = (read) => {
         return read();
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return fail('invalid-input', 'status interaction input could not be read (an accessor threw)');
@@ -136,8 +165,11 @@ export const buildStatusViewReceiptNode = (input) => {
     let timestampSeconds = Math.floor(Date.now() / 1000);
     const rawTimestamp = hostRead(() => record['timestampSeconds']);
     if (rawTimestamp !== undefined) {
-        if (typeof rawTimestamp !== 'number' || !Number.isSafeInteger(rawTimestamp) || rawTimestamp < 0) {
-            fail('invalid-input', 'status view timestampSeconds must be a non-negative integer number of seconds');
+        // HB-974 addendum 43: the wire epoch domain the receive
+        // side enforces (2100-01-01) bounds the send side too —
+        // an absurd epoch second departed verbatim in `t`.
+        if (typeof rawTimestamp !== 'number' || !Number.isSafeInteger(rawTimestamp) || rawTimestamp < 0 || rawTimestamp > 4_102_444_800) {
+            fail('invalid-input', 'status view timestampSeconds must be a non-negative integer number of seconds within the wire epoch domain');
         }
         timestampSeconds = rawTimestamp;
     }
@@ -209,7 +241,7 @@ export const makeUserStatusInteractor = (port) => {
     // flipping getter split the verdict from the handoff.
     let sendNode;
     try {
-        sendNode = port && typeof port === 'object' && !Array.isArray(port) ? port.sendNode : undefined;
+        sendNode = port && typeof port === 'object' && !isArrayValue(port) ? port.sendNode : undefined;
     }
     catch {
         sendNode = undefined;
@@ -232,7 +264,7 @@ export const makeUserStatusInteractor = (port) => {
                 await adoptThenable(pinnedSendNode.call(port, node));
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelErrorValue(error)) {
                     throw error;
                 }
                 return fail('send-failed', 'the status view handoff to the session port failed', {

@@ -57,6 +57,19 @@ const MEDIA_KEYS = [
 const LOCATION_KEYS = ['locationMessage', 'liveLocationMessage', 'location'];
 const VIEW_ONCE_STUB_PATTERN = /view[_ -]?once[_ -]?unavailable/i;
 const ABSENT_STUB_PATTERN = /message absent from node/i;
+// HB-1004 addendum 217: the byte probe is judged per field —
+// a revoked-proxy media key used to throw inside the guarded
+// outer catch and degrade the whole inspection to a generic
+// absent verdict, discarding the specific missing-key reason
+// and the media type the readable fields already proved.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 const isRecord = (value) => {
     // HB-1004 addendum 182: the shape probe itself is guarded —
     // Array.isArray / instanceof on a revoked proxy throws, and
@@ -511,7 +524,7 @@ const extractMedia = (record, mediaType) => {
     // downloader rejects any other length and the upload path is
     // equally strict, so a shorter or longer byte key classifies as
     // missing instead of earning a 'ready' verdict it cannot fulfil.
-    const hasKey = key instanceof Uint8Array && trueByteLength(key) === 32;
+    const hasKey = isBytes(key) && trueByteLength(key) === 32;
     if (hasKey) {
         media.mediaKey = new Uint8Array(key);
     }
@@ -560,10 +573,10 @@ const extractMedia = (record, mediaType) => {
     // shorter or longer digest would earn a 'ready' verdict the
     // returned media cannot fulfil — a wrong-length hash is not
     // returned, like the string key in HB-633 proper.
-    if (fileSha256Input instanceof Uint8Array && trueByteLength(fileSha256Input) === 32) {
+    if (isBytes(fileSha256Input) && trueByteLength(fileSha256Input) === 32) {
         media.fileSha256 = new Uint8Array(fileSha256Input);
     }
-    if (fileEncSha256Input instanceof Uint8Array && trueByteLength(fileEncSha256Input) === 32) {
+    if (isBytes(fileEncSha256Input) && trueByteLength(fileEncSha256Input) === 32) {
         media.fileEncSha256 = new Uint8Array(fileEncSha256Input);
     }
     // HB-974 addendum 18: a file length is a byte count —

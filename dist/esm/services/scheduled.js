@@ -49,7 +49,18 @@ const MAX_REGISTRY_CHATS = 1_000;
 const fail = (code, message, context) => {
     throw new KernelError(`scheduled/${code}`, message, context);
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => typeof value === 'object' && value !== null && !isArrayValue(value);
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('invalid-input', `${what} must be an object`, { what });
@@ -185,7 +196,7 @@ const countScheduledMediaAtDepth = (content, depth) => {
         if (!isRecord(album)) {
             throw new KernelError('content/invalid-shape', 'album content must be an object', { what: 'album' });
         }
-        if (Array.isArray(album['items'])) {
+        if (isArrayValue(album['items'])) {
             return album['items'].length;
         }
         const images = typeof album['expectedImageCount'] === 'number' ? album['expectedImageCount'] : 0;

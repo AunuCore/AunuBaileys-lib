@@ -102,6 +102,21 @@ export declare class EngineSignalProvider implements SignalProvider {
     /** Addresses whose tombstones have been hydrated from the store's durable slot. */
     private readonly tombstonesHydrated;
     /**
+     * HB-627 addendum 10: the tail of each address's tombstone
+     * persist chain. Persists are fire-and-forget behind the
+     * in-memory merge, and two unserialised writes could land
+     * out of order — a slow earlier write overwriting the
+     * newer list and regressing a slot's evictedThrough, so a
+     * restart read a pruned message as replayed instead of
+     * corrupt-skipped-key. Each persist queues behind the
+     * address's previous one and snapshots the map only when
+     * its turn runs, so durable writes are monotonic in the
+     * order the merges happened. An entry removes itself when
+     * its chain settles, keeping the map inside the address
+     * budget of the tombstone maps it serves.
+     */
+    private readonly tombstonePersistChains;
+    /**
      * Recorded holders of our own group sender-key chains
      * (HB-1044 addendum 1), cached per group and persisted
      * through the store's optional holders slot whenever the
@@ -588,6 +603,15 @@ export declare class EngineSignalProvider implements SignalProvider {
     private restoreNonWinningSessions;
     private ownSenderKeyId;
     private peerSenderKeyId;
+    /**
+     * HB-695 addendum 8: the fallback slot for a peer's sender-key
+     * chain — the chain a rotation replaced, retained beside the
+     * current one (the 1:1 multi-session mirror). Distributions
+     * and ciphertexts of the two chains can arrive in either
+     * order, so the replaced chain stays decryptable until a
+     * second replacement retires it for good.
+     */
+    private previousPeerSenderKeyId;
     private encodeDistribution;
     private decodeDistribution;
     createGroupSession(groupId: string): Promise<{
@@ -651,7 +675,41 @@ export declare class EngineSignalProvider implements SignalProvider {
      * structured `signal/store-failed`, never a raw host error.
      */
     private loadSenderKeyStateWrapped;
+    /** Persist a sender-key state with the same HB-702 wrapping as the load above. */
+    private saveSenderKeyStateWrapped;
+    /**
+     * HB-695 addendum 8: load the fallback chain retained beside
+     * the current one. A corrupt fallback never blocks the paths
+     * that do not need it — a distribution heals it by
+     * overwriting the slot, and a ciphertext for the current
+     * chain never reads it — so corruption is reported as a
+     * peeked key id plus the load verdict, for the caller to
+     * surface only when the artefact in hand names that chain.
+     * A store failure still propagates: the store itself is
+     * failing, not one slot's shape.
+     */
+    private loadPreviousSenderKeyState;
+    /**
+     * HB-695 addenda 7/8: retire a sender-key id whose chain has
+     * left both slots, now that the replacement is durable. One
+     * retry; a still-failing retirement is surfaced on the host
+     * seam, never thrown — the distribution itself was accepted
+     * and stored, and failing it here would misreport a landed
+     * rotation.
+     */
+    private retireReplacedSenderKeyId;
     processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
+    /**
+     * Merge a re-delivered distribution into the stored chain it
+     * names (same key id): the signing identity must match, the
+     * iteration must not roll back, and the (iteration, chainKey)
+     * pair must be consistent with the stored chain — the merged
+     * skipped keys and eviction watermark land on `state`, ready
+     * to persist. Shared by the current-chain redelivery and the
+     * HB-695 addendum 8 fallback-chain promotion, so both slots
+     * apply one redelivery discipline.
+     */
+    private mergeRedeliveredDistribution;
     private processGroupDistributionLocked;
     /**
      * The retired sender-key ids for a state key, hydrated from
@@ -694,5 +752,17 @@ export declare class EngineSignalProvider implements SignalProvider {
     private decodeGroupMessage;
     decryptFromGroup(groupId: string, senderId: string, body: Uint8Array): Promise<Uint8Array>;
     private decryptFromGroupLocked;
+    /**
+     * Decrypt one group envelope under a validated sender-key
+     * state and persist the advanced chain to the slot it came
+     * from — the current slot or the HB-695 addendum 8 fallback
+     * slot. The state is the guard's one-read snapshot (HB-559,
+     * HB-1004 addendum 43): the skipped-key splice and chain
+     * advance run before the decrypt, and a failed decrypt
+     * throws without saving — mutating the stored object in
+     * place would already have consumed the key, making the
+     * genuine message unretryable.
+     */
+    private decryptWithSenderKeyState;
 }
 //# sourceMappingURL=engine-provider.d.ts.map

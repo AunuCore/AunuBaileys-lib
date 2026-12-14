@@ -15,13 +15,67 @@ import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
 import { copyIntrinsicBytes } from '../kernel/safe-render.js';
-import { adoptThenable } from '../kernel/thenable.js';
+import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
 import { AppStatePatcher, SYNC_ACTION_FIELD, boolAction } from './appstate.js';
 import { parseInteropJid } from './interop.js';
 import { buildMessageProto } from './message-proto.js';
 import { isCleanIdentifier, unsupportedError } from './iq.js';
+// HB-1004 addenda 232/233: function verdicts and
+// catch-block classifications must survive a revoked
+// Proxy — `instanceof` runs the proxy's getPrototypeOf
+// trap, which throws a raw TypeError once the proxy is
+// revoked, and typeof answers 'function' for a revoked
+// callable whose bind then throws raw. A value that
+// cannot answer its own shape is simply not that shape:
+// false here lets every site's structured refusal speak
+// instead of the raw throw. (The Array.isArray twin is
+// isArrayValue below, addendum 216.)
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const textEncoder = new TextEncoder();
+// HB-1004 addendum 216: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecordValue = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !isArrayValue(value);
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * HB-795 addendum 29: one chat identity, several spellings
  * (device suffix, leading zeros) — the favorites dedupe keyed on
@@ -155,6 +209,14 @@ const MAX_FAVORITES_TOTAL = MAX_FAVORITES_PER_PATCH * 16;
 /** Longest relative mute muteChatFor accepts (366 days, a local bound on caller arithmetic). */
 const MAX_MUTE_DURATION_SECONDS = 31_622_400;
 /**
+ * HB-897 addendum 7: a mute end is an epoch-seconds stamp,
+ * and the emit carries it as muteEnd — a safe integer past
+ * the representable Date range (8,640,000,000,000 seconds)
+ * departed on the wire and surfaced as a mute end no host
+ * Date can hold. The stamp takes the tree's epoch ceiling.
+ */
+const MAX_MUTE_END_SECONDS = 8_640_000_000_000;
+/**
  * HB-1004 add. 49: snapshot the theme input field by field, each
  * read exactly once, before validation — the validated content
  * used to alias the caller's object, so mutating the input after
@@ -163,11 +225,50 @@ const MAX_MUTE_DURATION_SECONDS = 31_622_400;
  * copied. A malformed shape passes through untouched so the shared
  * builder still raises its own structured error for it.
  */
+/**
+ * HB-729 addendum 15: an unrecognised theme key (a
+ * typo'd 'colourSchemeId') was dropped by the snapshot
+ * below while the recognised fields built and the call
+ * resolved as a success — the addendum 11/13 typo class
+ * on the theme surface. Refuse keys outside the recorded
+ * theme/wallpaper sets up front, before any build.
+ */
+const CHAT_THEME_KEYS = new Set(['settingTimestampMs', 'clearTheme', 'colorSchemeId', 'wallpaper']);
+const CHAT_THEME_WALLPAPER_KEYS = new Set([
+    'kind',
+    'isDoodleEnabled',
+    'backgroundLightArgb',
+    'backgroundDarkArgb',
+    'doodleLightArgb',
+    'doodleDarkArgb',
+    'stockImageId',
+    'animatedWallpaperId',
+    'dimLevel',
+    'directPath',
+    'mediaKey',
+    'fileEncSha256',
+    'fileSha256'
+]);
+const rejectUnknownThemeKeys = (record, known, what) => {
+    let keys;
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        throw new KernelError('service/invalid-request', `${what} could not be read`, {});
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key });
+        }
+    }
+};
 const copyChatThemeInput = (input) => {
     if (typeof input !== 'object' || input === null) {
         return input;
     }
     const record = input;
+    rejectUnknownThemeKeys(record, CHAT_THEME_KEYS, 'chat theme input');
     // HB-1004 addendum 123: a throwing theme getter is the
     // structured invalid-request verdict, never a raw escape.
     let settingTimestampMs;
@@ -194,14 +295,12 @@ const copyChatThemeInput = (input) => {
         snapshot['colorSchemeId'] = colorSchemeId;
     }
     if (wallpaperRaw !== undefined) {
-        snapshot['wallpaper'] =
-            typeof wallpaperRaw === 'object' && wallpaperRaw !== null && !Array.isArray(wallpaperRaw)
-                ? copyChatThemeWallpaper(wallpaperRaw)
-                : wallpaperRaw;
+        snapshot['wallpaper'] = isRecordValue(wallpaperRaw) ? copyChatThemeWallpaper(wallpaperRaw) : wallpaperRaw;
     }
     return snapshot;
 };
 const copyChatThemeWallpaper = (record) => {
+    rejectUnknownThemeKeys(record, CHAT_THEME_WALLPAPER_KEYS, 'chat theme wallpaper');
     const snapshot = {};
     for (const field of [
         'kind',
@@ -242,7 +341,7 @@ const copyChatThemeWallpaper = (record) => {
             // The intrinsic copy measures the view itself
             // (an unmeasurable view copies as empty, which
             // the shared builder then refuses structurally).
-            snapshot[field] = value instanceof Uint8Array ? copyIntrinsicBytes(value) : value;
+            snapshot[field] = isByteArray(value) ? copyIntrinsicBytes(value) : value;
         }
     }
     return snapshot;
@@ -264,14 +363,16 @@ export class ChatsService {
         // HB-975 addendum 25: the constructor validated nothing —
         // an array port/bus/patcher constructed cleanly and the
         // first patch applied, then the emit died raw.
-        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+        // HB-1004 addendum 216: the record probe is guarded — a
+        // revoked proxy takes this same refusal.
+        if (!isRecordValue(port)) {
             throw new KernelError('service/invalid-request', 'ChatsService requires a session port', {});
         }
         // HB-1004 addendum 158: the slot reads are pinned
         // under a guard — a throwing emit/applyPatch
         // getter used to escape construction raw.
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (!isRecordValue(bus)) {
                 throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {});
             }
             let emitSlot;
@@ -281,13 +382,13 @@ export class ChatsService {
             catch {
                 throw new KernelError('service/invalid-request', 'ChatsService bus.emit could not be read', {});
             }
-            if (typeof emitSlot !== 'function') {
+            if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
                 throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {});
             }
             this.busEmit = emitSlot.bind(bus);
         }
         if (patcher !== undefined) {
-            if (typeof patcher !== 'object' || patcher === null || Array.isArray(patcher)) {
+            if (!isRecordValue(patcher)) {
                 throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
             let applyPatchSlot;
@@ -297,7 +398,7 @@ export class ChatsService {
             catch {
                 throw new KernelError('service/invalid-request', 'ChatsService patcher.applyPatch could not be read', {});
             }
-            if (typeof applyPatchSlot !== 'function') {
+            if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
                 throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
         }
@@ -317,12 +418,32 @@ export class ChatsService {
             result = this.patcher.applyPatch(spec);
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new KernelError('service/app-state-provider-failed', 'the app-state patcher threw when a patch was applied', {});
         }
         await adoptThenable(result);
+    }
+    /**
+     * HB-1004 addendum 209: forward one event through
+     * the bound snapshot, isolated — a host emit that
+     * throws synchronously (or returns a rejecting
+     * thenable) loses this event only; it must never
+     * fail a call whose patch already landed, nor skip
+     * the modifications behind it in the same call (the
+     * group-service shape).
+     */
+    emitEvent(event, payload) {
+        if (this.busEmit === undefined) {
+            return;
+        }
+        try {
+            settleThenable(this.busEmit(event, payload));
+        }
+        catch {
+            // A throwing host bus loses this event only.
+        }
     }
     /** Apply one chat modification: every key present is applied, in the order below. */
     async chatModify(jid, mod) {
@@ -347,7 +468,11 @@ export class ChatsService {
         // the domain binding — a ghost id refuses here,
         // before any patch is built.
         const chatId = canonicalChatId(jid);
-        if (!mod || typeof mod !== 'object' || Array.isArray(mod)) {
+        // The record verdict spelled out (not isRecordValue):
+        // the Record<string, unknown> guard widened every
+        // field read below to unknown, losing the typed
+        // snapshot this method validates against.
+        if (!mod || typeof mod !== 'object' || isArrayValue(mod)) {
             throw new KernelError('service/invalid-request', 'chatModify requires a modification object', {});
         }
         // HB-729 addendum 11: an unrecognised key (a typo'd
@@ -416,8 +541,9 @@ export class ChatsService {
             // explicit undefined never reaches here (the gate above),
             // so it can no longer masquerade as an unmute.
             const mute = muteRaw;
-            if (mute !== null && (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0)) {
-                throw new KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds', {});
+            if (mute !== null &&
+                (typeof mute !== 'number' || !Number.isSafeInteger(mute) || mute <= 0 || mute > MAX_MUTE_END_SECONDS)) {
+                throw new KernelError('service/invalid-request', 'chatModify mute must be null (unmute) or a positive safe-integer end timestamp in seconds within the epoch ceiling', {});
             }
         }
         const markRead = markReadRaw !== undefined ? requireBoolean(markReadRaw, 'markRead') : undefined;
@@ -432,7 +558,7 @@ export class ChatsService {
             // as an unstar, and a wrong-typed truthy `fromMe` claimed
             // the message was sent by the account owner.
             const rawStar = starRaw;
-            if (typeof rawStar !== 'object' || rawStar === null || Array.isArray(rawStar)) {
+            if (!isRecordValue(rawStar)) {
                 throw new KernelError('service/invalid-request', 'chatModify star must be an object with messageId, starred and optional fromMe', {});
             }
             // HB-729 addendum 13: an unrecognised key inside
@@ -506,7 +632,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.archive,
                 actionInner: boolAction(archive)
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId, archived: archive }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId, archived: archive }] });
             applied = true;
         }
         if (pin !== undefined) {
@@ -518,7 +644,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.pin,
                 actionInner: boolAction(pin)
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId, pinned: pin }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId, pinned: pin }] });
             applied = true;
         }
         if (muteRaw !== undefined) {
@@ -535,7 +661,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.mute,
                 actionInner: writer.finish()
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] });
             applied = true;
         }
         if (markRead !== undefined) {
@@ -547,7 +673,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.markRead,
                 actionInner: boolAction(markRead)
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId, markRead }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId, markRead }] });
             applied = true;
         }
         // HB-729 addendum 11: delete:false / clear:false are
@@ -566,7 +692,7 @@ export class ChatsService {
                 });
                 // The deleteChat patch is the recorded wire path for a chat
                 // leaving the list: announce it as a deletion, not an update.
-                this.busEmit?.('chats.delete', { ids: [chatId] });
+                this.emitEvent('chats.delete', { ids: [chatId] });
             }
             applied = true;
         }
@@ -582,7 +708,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.clearChat,
                 actionInner: new Uint8Array(0)
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId, cleared: true }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId, cleared: true }] });
             applied = true;
         }
         if (star !== undefined) {
@@ -594,7 +720,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.star,
                 actionInner: boolAction(star.starred)
             });
-            this.busEmit?.('chats.update', { chats: [{ id: chatId }] });
+            this.emitEvent('chats.update', { chats: [{ id: chatId }] });
             applied = true;
         }
         if (!applied) {
@@ -674,7 +800,7 @@ export class ChatsService {
         // verdict for an unreadable list.
         const jidList = [];
         try {
-            if (Array.isArray(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
+            if (isArrayValue(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
                 throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
                     count: jids.length,
                     max: MAX_FAVORITES_TOTAL
@@ -685,7 +811,7 @@ export class ChatsService {
             // after each await, so a mid-flight mutation sent
             // unvalidated ids or dropped validated ones, and an element
             // getter could flip between validation and the patch.
-            if (!Array.isArray(jids)) {
+            if (!isArrayValue(jids)) {
                 throw new KernelError('service/invalid-request', 'favorites requires at least one chat id', {});
             }
             const seenFavorites = new Set();
@@ -727,7 +853,7 @@ export class ChatsService {
             }
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             throw new KernelError('service/invalid-request', 'favorites chat ids could not be read', {});
@@ -759,7 +885,7 @@ export class ChatsService {
                 actionField: SYNC_ACTION_FIELD.favorites,
                 actionInner: writer.finish()
             });
-            this.busEmit?.('chats.update', { chats: batch.map((id) => ({ id })) });
+            this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) });
         }
     }
     /**
@@ -774,7 +900,7 @@ export class ChatsService {
         // HB-975 addendum 30: an array is not a theme record —
         // the snapshot copy used to launder it into an object the
         // builder accepted.
-        if (Array.isArray(input)) {
+        if (isArrayValue(input)) {
             throw new KernelError('service/invalid-request', 'buildDirectChatThemeContent requires a theme object', {});
         }
         // HB-1004 add. 49: validate and return the snapshot, never

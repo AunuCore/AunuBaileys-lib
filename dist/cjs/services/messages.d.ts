@@ -52,6 +52,10 @@ export interface StoredMessage {
     allowLidWhenPnUnknown?: boolean;
     legacyInteractive?: boolean;
     mentionFormat?: MentionFormat;
+    /** Fan-out decisions of the original send (HB-1057), replayed by a retry-receipt re-send so it reaches the same devices and status audience. */
+    peerDevices?: string[];
+    ownDevices?: string[];
+    statusAudience?: string[];
     /** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
     botMsmsg?: boolean;
     /** Receive-side only (HB-1038): the stanza carried a bot msmsg payload beside its ciphertext whose decryption has not succeeded yet (secret transiently absent or rotated). The delivery receipt is withheld while this stands, and a redelivery retries the payload instead of being swallowed by dedup. Cleared when the payload decrypts and is announced. */
@@ -342,6 +346,29 @@ export type MessagesEventMap = {
         timestamp?: number;
         pushName?: string;
     };
+    /**
+     * A peer bundle fetch for send-time session establishment
+     * failed (HB-1056): the send falls back to the permanent
+     * no-session verdict, and this event names the fetch as
+     * the reason instead of leaving the host to guess why a
+     * first send to a reachable peer dead-lettered.
+     */
+    'messages.bundle-fetch-failed': {
+        chatId: string;
+        peerId: string;
+        code: string;
+    };
+    /**
+     * One device of a per-device fan-out could not be encrypted
+     * for (HB-1057): the stanza still left for the devices that
+     * succeeded, and this event names the skipped device —
+     * its copy recovers through the retry-receipt path.
+     */
+    'messages.fanout-failed': {
+        chatId: string;
+        device: string;
+        code: string;
+    };
 };
 export interface SendOptions {
     messageId?: string;
@@ -383,6 +410,32 @@ export interface SendOptions {
     groupMembers?: string[];
     /** Pre-key bundles for group members without an established 1:1 session, keyed by session peer id (sessionPeerIdFromJid(member)); bare peer-name keys (peerIdFromJid(member)) are still honoured (HB-1045). */
     groupPeerBundles?: Record<string, PeerPreKeyBundle>;
+    /**
+     * Device JIDs of the 1:1 peer's account to fan this send out
+     * to (HB-1057): one `<participants>` entry per device, each
+     * encrypted under that device's own session. Entries naming
+     * another account are refused. When absent, the service's
+     * device roster (noteDevices / the deviceRoster option)
+     * supplies the list; with no roster the send keeps the
+     * single-device shape addressed to the target as before.
+     */
+    peerDevices?: string[];
+    /**
+     * Our own other device JIDs to receive a deviceSentMessage
+     * copy of this send (HB-1057), so the sent message appears
+     * on our companion devices. Entries naming another account
+     * are refused; the sending device itself is skipped. When
+     * absent, the device roster supplies the list.
+     */
+    ownDevices?: string[];
+    /**
+     * Recipient JIDs for a status post (target
+     * `status@broadcast`, HB-1057): the status stanza fans out
+     * per recipient device through the same participants path
+     * as a 1:1 send. A status send without an audience is
+     * refused — there is nobody to encrypt for.
+     */
+    statusAudience?: string[];
 }
 export interface MessagesServiceOptions {
     store?: MessageStore;
@@ -435,6 +488,15 @@ export interface MessagesServiceOptions {
             fromMe: boolean;
         }): Promise<boolean>;
     };
+    /**
+     * Host-supplied device roster (HB-1057): answers the device
+     * JIDs of one account (a peer's, or our own) for per-device
+     * fan-out. Consulted when a send names no explicit device
+     * list and the service's noted roster (noteDevices) holds
+     * none. A failing or malformed answer degrades to the
+     * single-device send, never a raw escape.
+     */
+    deviceRoster?: (jid: string) => string[] | undefined | Promise<string[] | undefined>;
 }
 /** Generate one message id: 16 random bytes as upper-case hex (this layer's own generator). */
 export declare const generateMessageId: () => string;
@@ -502,6 +564,14 @@ export declare class MessagesService implements DomainService {
     private readonly portCredsFn;
     private readonly portSendNode;
     private readonly portSendNodeTracked;
+    /** The port's iq query, snapshotted when offered (HB-1056): peer bundle fetches ride it. Absent on a port without query — session establishment then stays caller/receipt driven, exactly as before. */
+    private readonly portQuery;
+    /** Host device roster (HB-1057), snapshotted at construction like every other host callback. */
+    private readonly deviceRosterFn;
+    /** Device rosters noted through noteDevices (HB-1057), keyed by canonical peer name; bounded oldest-first. */
+    private readonly deviceRosters;
+    /** Peer slots whose last bundle fetch failed, with the failure time (HB-1056): the fetch is not retried inside the TTL. */
+    private readonly bundleFetchFailures;
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     private readonly portNoteAppStateSyncKeyShare;
     private readonly portNoteHistorySyncCommitted;
@@ -791,6 +861,16 @@ export declare class MessagesService implements DomainService {
      */
     private readonly decryptFailuresEvicted;
     private readonly decryptFailures;
+    /**
+     * Consecutive MAC-failure counts per (chat, canonical
+     * peer) channel (HB-609 addendum 79): the persistence
+     * accounting for the validation-class MAC failures the
+     * strike counter above never sees. Keyed and tiered
+     * exactly like the strike counts, and reset by the same
+     * successful decrypt.
+     */
+    private readonly macFailuresEvicted;
+    private readonly macFailures;
     /**
      * Ids of messages that DECRYPTED but failed to parse (HB-609
      * addendum 4), keyed chat + canonical sender + id. A parse
@@ -1110,6 +1190,95 @@ export declare class MessagesService implements DomainService {
      * corrupt record stays wedged, but the send still fails fast
      * and the next inbound-driven recovery can retry the reset.
      */
+    /**
+     * Record one account's device roster (HB-1057): the
+     * notifications surface reports device lists through its
+     * onDevicesUpdate callback, and the host feeds them here
+     * (or answers the deviceRoster option) so sends can fan
+     * out per device. Entries are shape-guarded and bounded
+     * like every other collection; a malformed roster is
+     * ignored whole, never partially trusted.
+     */
+    noteDevices(userJid: string, devices: string[]): void;
+    /**
+     * Fetch one peer device's pre-key bundle from the server
+     * (HB-1056): an iq in the recorded encrypt namespace
+     * naming the device JID, answered by the bundle shape the
+     * retry-receipt parser already reads (registration +
+     * type/identity/skey/key material). The bundle is parsed
+     * and shape-guarded, never processed — pair it with the
+     * send's peerBundle option, or let the send path fetch
+     * and establish on its own when no session exists.
+     * Failures are the structured 'messages/bundle-fetch-failed'.
+     */
+    fetchPeerBundle(jid: string): Promise<PeerPreKeyBundle>;
+    /** Whether two addresses name the same account under any linked form (HB-1057 device binding). */
+    private sameAccount;
+    /**
+     * Validate a device list against its account (HB-1057):
+     * every entry a digit user address of THAT account,
+     * deduplicated by session slot, capped. Answers undefined
+     * for a malformed list; the send path turns an explicit
+     * list's malformation into the structured refusal, while
+     * roster answers degrade to no roster.
+     */
+    private validatedDeviceEntries;
+    /**
+     * The device JIDs one account's sends fan out to
+     * (HB-1057): the send's explicit list when supplied
+     * (refused structurally when it names another account),
+     * else the noted roster, else the host roster option,
+     * else the addressed JID alone — the pre-fan-out shape.
+     * The addressed device always leads, so the primary copy
+     * is the one the caller addressed.
+     */
+    private resolvePeerDevices;
+    /** Our own other devices for deviceSentMessage copies (HB-1057); the sending device itself is always excluded. */
+    private resolveOwnDevices;
+    /**
+     * Parse a fetched-bundle iq reply (HB-1056): the reply
+     * carries the bundle under a `<list><user>` (or bare
+     * `<user>`) entry for the device, in the same key-material
+     * shape the retry-receipt bundle parser reads — a
+     * `<registration>` sibling plus type/identity/skey/key
+     * material, either under a `<keys>` child or as direct
+     * siblings (the upload shape). Every field is
+     * shape-guarded by the shared parser; anything malformed
+     * answers undefined, never a throw on wire data.
+     */
+    private parseFetchedBundle;
+    /** One bundle candidate node (HB-1056): registration plus key material, parsed by the retry-receipt bundle machinery. */
+    private parseBundleCandidate;
+    /**
+     * Fetch one device's bundle over the port query
+     * (HB-1056). Answers undefined on every failure —
+     * no query surface, a refused iq, an unparseable reply —
+     * recording the failure against the peer slot so the
+     * send retry loop does not hammer the iq inside the TTL,
+     * and announcing it on 'messages.bundle-fetch-failed'.
+     */
+    private fetchBundleForDevice;
+    /**
+     * Establish a session from a fetched bundle (HB-1056):
+     * fetch, process, report. 'unavailable' when the port
+     * offers no query (establishment stays caller/receipt
+     * driven, as before); 'failed' when a fetch ran and did
+     * not establish. Disposal mid-flight refuses as disposed,
+     * exactly like the supplied-bundle path.
+     */
+    private establishFromFetchedBundle;
+    /**
+     * Encrypt for one peer device, establishing the session
+     * when none exists (HB-1056): the canonical slot, the
+     * alternate/legacy slots, a caller-supplied bundle, then
+     * a fetched bundle — in that order — before the permanent
+     * 'messages/no-session' verdict. A corrupt stored session
+     * resets and re-establishes from a fetched bundle when
+     * one can be had. Every other failure keeps the HB-704
+     * classification: only a genuine no-session becomes the
+     * permanent verdict.
+     */
+    private encryptForPeerDevice;
     private resetCorruptPeer;
     private isSelfAddress;
     private ensureGroupDistribution;
@@ -1217,6 +1386,10 @@ export declare class MessagesService implements DomainService {
     private decryptFailureRunOf;
     /** Write the run onto the canonical key and canonicalise away the other forms' entries (HB-630 addendum 2). */
     private setDecryptFailureRun;
+    /** The channel's consecutive MAC-failure count across every linked form (HB-609 addendum 79). */
+    private macFailureRunOf;
+    /** Write the MAC run onto the canonical key, canonicalising the other forms away like the strike run. */
+    private setMacFailureRun;
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
      * addenda 1 + 4 + 5): the JID itself, the identity map's
@@ -1583,6 +1756,32 @@ export declare class MessagesService implements DomainService {
      */
     private noteValidationFailure;
     /**
+     * A validation-class MAC failure (HB-609 addendum 79):
+     * surfaced like a validation failure, but counted for
+     * PERSISTENCE on its own per-channel run. One MAC failure
+     * is a content failure (transit corruption, a buggy
+     * sender) and must never strike — that is the addendum 35
+     * premise this accounting preserves. A stored chain that
+     * has diverged from the peer's fails the MAC of EVERY
+     * following genuine message, though, and the validation
+     * branch alone wedged that channel forever: no strike, no
+     * escalation, no receipt, no recovery signal. At the
+     * escalation threshold of consecutive MAC failures the
+     * run therefore joins the strike path's outcome — the
+     * escalation event fires, and a 1:1 (or broadcast poster)
+     * channel runs the same bundle-first recovery as a
+     * strike crossing, re-arming at every multiple of the
+     * threshold. A group channel stops at the escalation,
+     * exactly like a group strike run: resetPeer preserves
+     * sender-key state by contract, so the escalation event
+     * is the host's recovery surface for the diverged
+     * sender-key chain. A successful decrypt breaks the run
+     * (the success site deletes the count beside the strike
+     * count), so transit corruption interleaved with
+     * successes never reaches the threshold.
+     */
+    private noteMacValidationFailure;
+    /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
      * the recovery bundle FIRST, drop the stale session and identity
      * pin via resetPeer SECOND, and publish the retry receipt for the
@@ -1788,6 +1987,10 @@ export declare class MessagesService implements DomainService {
     private decryptFailureCountOf;
     private setDecryptFailureCount;
     private deleteDecryptFailureCount;
+    /** MAC-failure persistence count across both tiers (HB-609 addendum 79). */
+    private macFailureCountOf;
+    private setMacFailureCount;
+    private deleteMacFailureCount;
     /** Retry re-send count across both tiers (HB-825). */
     private retryCountOf;
     private setRetryCount;

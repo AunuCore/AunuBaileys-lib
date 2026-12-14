@@ -11,6 +11,7 @@
 // Fully offline: fake sockets + an in-process noise rig.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import test from 'node:test'
 
 import { createClient } from '../dist/esm/client/client.js'
@@ -134,8 +135,11 @@ const runCountCase = async (countValue) => {
 						continue
 					}
 
-					responder.acceptClientFinish(frame)
+					const finish323 = responder.acceptClientFinish(frame)
 					cipher = responder.transport()
+					if (payloadIsLogin(finish323.clientPayload)) {
+						emitData(frameMessage(cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+					}
 					continue
 				}
 

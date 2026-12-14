@@ -36,6 +36,27 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`runtime/${code}`, message, context)
 }
 
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 225: a revoked callable proxy throws on typeof
+// probing paths that touch its prototype; probe liveness guarded.
+const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
+	try {
+		return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 82: stringifying a foreign error can itself
 // throw (a throwing message getter, a hostile toString) — inside
 // the pump's failure capture that raw throw escaped the per-entry
@@ -262,7 +283,7 @@ export class SendQueue {
 	private portReject: ((error: unknown) => void) | undefined
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
-		if (typeof port !== 'function') {
+		if (!isLiveFunction(port)) {
 			fail('send-queue-invalid-options', 'SendQueue requires a send port function')
 		}
 
@@ -270,7 +291,7 @@ export class SendQueue {
 		// null used to throw a raw TypeError reading .minDelayMs
 		// below (the default only covers undefined).
 		// HB-975 addenda 28/47: an array is not an options record.
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			fail('send-queue-invalid-options', 'SendQueue options must be an object when present')
 		}
 
@@ -361,7 +382,7 @@ export class SendQueue {
 		}
 
 		// HB-975 addenda 28/47: an array is not a content record.
-		if (!content || typeof content !== 'object' || Array.isArray(content)) {
+		if (!content || typeof content !== 'object' || isArrayValue(content)) {
 			return Promise.reject(new KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a content object'))
 		}
 

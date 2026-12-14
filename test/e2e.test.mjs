@@ -90,6 +90,22 @@ const pairedClient = async () => {
 	client.supplyChallenge({ kind: 'qr', value: 'E2E-QR-1' })
 	await client.completePairing(pairingCreds())
 	assert.equal(client.session.state(), 'registered')
+	// HB-1035 add. 22: the success stanza follows pair-success
+	// on the wire and launches post-login housekeeping. The
+	// pairing reconnect may still be installing its cipher
+	// server-side, so retry until the rig can send.
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			rig.sendNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })
+			break
+		} catch (err) {
+			if (attempt >= 100) {
+				throw err
+			}
+
+			await new Promise((resolve) => setTimeout(resolve, 20))
+		}
+	}
 	return { rig, client }
 }
 

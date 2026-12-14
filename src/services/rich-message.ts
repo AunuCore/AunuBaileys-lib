@@ -41,6 +41,17 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`content/${code}`, message, context)
 }
 
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export const MAX_RICH_PRIMITIVES = 64
 
@@ -411,9 +422,9 @@ const validateDeferredPrimitive = (kind: string, record: Record<string, unknown>
  */
 export const compileRichMessage = (primitives: readonly RichPrimitive[]): CompiledRichMessage => {
 	const raw: unknown = primitives
-	if (!Array.isArray(raw) || raw.length === 0) {
+	if (!isArrayValue(raw) || raw.length === 0) {
 		fail('rich-invalid-primitives', `a rich message needs 1..${MAX_RICH_PRIMITIVES} primitives`, {
-			count: Array.isArray(raw) ? raw.length : -1
+			count: isArrayValue(raw) ? raw.length : -1
 		})
 	}
 

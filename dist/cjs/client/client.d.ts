@@ -76,6 +76,18 @@ export type ClientEventMap = {
         failed: string[];
         code?: string;
     };
+    /**
+     * HB-1035 addendum 17: a stanza handler threw or rejected —
+     * the stanza was not committed by that handler, so an
+     * ackable stanza's ack is declined (the server redelivers)
+     * and the failure is reported here with the structured
+     * code instead of vanishing into a swallowed catch. One
+     * event per failed handler invocation.
+     */
+    'stanza-handler-error': {
+        tag: string;
+        code: string;
+    };
 };
 /**
  * HB-1035 addendum 14: one app-state sync key as the receive

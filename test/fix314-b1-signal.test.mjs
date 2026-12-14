@@ -491,9 +491,21 @@ test('HB-1004 add. 43 T1/T3: changing signingPublicKey/keyId getters cannot raw-
 			return idReads === 1 ? genuine.keyId : 999999
 		}
 	})
-	receiverStore.loadSenderKeyState = async () => idGetterState
+	// The hostile object stands in for the CURRENT slot only;
+	// the fallback slot (HB-695 addendum 8) loads through the
+	// real store, which holds nothing for it yet.
+	receiverStore.loadSenderKeyState = async (key) => (key.startsWith('peer:') ? idGetterState : realLoad(key))
 	await receiver.processGroupDistribution(GROUP, A_PEER, distB.distributionMessage)
 	receiverStore.loadSenderKeyState = realLoad
+	// HB-695 addendum 8: the first replacement demotes the
+	// genuine chain to the fallback slot; the second
+	// replacement retires it. The retired id must be the
+	// snapshot's genuine one, never the getter's second value.
+	const senderC = new EngineSignalProvider(new InMemorySignalStore())
+	const distC = await senderC.createGroupSession(GROUP)
+	await receiver.processGroupDistribution(GROUP, A_PEER, distC.distributionMessage)
+	const retired = await receiverStore.loadRetiredSenderKeyIds(`peer:${GROUP}:${A_PEER}.1`)
+	assert.deepEqual(retired, [genuine.keyId], 'the genuine id retired, the getter\u2019s second value did not')
 	assert.equal(
 		await codeOf(() => receiver.processGroupDistribution(GROUP, A_PEER, distA.distributionMessage)),
 		'signal/distribution-stale',

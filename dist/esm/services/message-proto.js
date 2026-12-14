@@ -124,6 +124,17 @@ const isRecord = (value) => {
         return false;
     }
 };
+// HB-1004 addendum 225: the same guard for the array probes —
+// an unreadable host value is not an array, and the site's
+// structured refusal decides instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('invalid-shape', `${what} must be an object`, { what });
@@ -249,6 +260,18 @@ const optCount = (value, what) => {
 // counts take the uint32 ceiling, and a dimension that is
 // present names at least one pixel.
 const MAX_UINT32 = 0xff_ff_ff_ff;
+// HB-974 addendum 43: a sender timestamp is an epoch-millisecond
+// value, and the wire epoch domain the receive side enforces
+// (2100-01-01) bounds it — past the ceiling the stamped value
+// is not a time any conformant peer can read back.
+const MAX_WIRE_TIMESTAMP_MS = 4_102_444_800_000;
+const optTimestampMs = (value, what) => {
+    const result = optCount(value, what);
+    if (result !== undefined && result > MAX_WIRE_TIMESTAMP_MS) {
+        fail('invalid-number', `${what} must be within the wire epoch domain when present`, { what });
+    }
+    return result;
+};
 const optUint32 = (value, what) => {
     const result = optCount(value, what);
     if (result !== undefined && result > MAX_UINT32) {
@@ -312,12 +335,29 @@ const reqFinite = (value, what) => {
     }
     return result;
 };
+/**
+ * HB-974 addendum 39: a float32 wire field takes only
+ * values the float32 domain represents finitely — a
+ * finite double past the float32 range (1e308) stamped
+ * as float32 Infinity, which the parse then surfaced
+ * and the re-encode refused, breaking generate/relay
+ * parity. The stamped value is the float32 rounding of
+ * the supplied one, so the domain check is on that
+ * rounding.
+ */
+const optFloat32 = (value, what) => {
+    const result = optFinite(value, what);
+    if (result !== undefined && !Number.isFinite(Math.fround(result))) {
+        fail('invalid-number', `${what} must be representable as a finite float32 when present`, { what });
+    }
+    return result;
+};
 /** Mentions are a string array by contract: a non-string element is a structured rejection, never an encode-time explosion. */
 const optMentions = (value) => {
     if (value === undefined) {
         return undefined;
     }
-    if (!Array.isArray(value)) {
+    if (!isArrayValue(value)) {
         fail('invalid-mentions', 'mentions must be an array of strings');
     }
     // HB-1004 add. 54: snapshot each element as it is validated
@@ -595,8 +635,47 @@ const optArgb = (value, what) => {
     }
     return result;
 };
+/**
+ * HB-729 addendum 15: the theme builders read only the
+ * keys they know, so an unrecognised key (a typo'd
+ * 'colourSchemeId') vanished while the rest encoded and
+ * the send resolved as a success. Keys outside the
+ * recorded theme/wallpaper sets refuse at this shared
+ * builder boundary, whichever surface supplied them.
+ */
+const CHAT_THEME_KEYS = new Set(['settingTimestampMs', 'clearTheme', 'colorSchemeId', 'wallpaper']);
+const CHAT_THEME_WALLPAPER_KEYS = new Set([
+    'kind',
+    'isDoodleEnabled',
+    'backgroundLightArgb',
+    'backgroundDarkArgb',
+    'doodleLightArgb',
+    'doodleDarkArgb',
+    'stockImageId',
+    'animatedWallpaperId',
+    'dimLevel',
+    'directPath',
+    'mediaKey',
+    'fileEncSha256',
+    'fileSha256'
+]);
+const rejectUnknownThemeKeys = (record, known, what) => {
+    let keys = [];
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        fail('invalid-chat-theme', `${what} could not be read`, { what });
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            fail('invalid-chat-theme', `${what} received an unrecognised key: ${key}`, { what, key });
+        }
+    }
+};
 const buildChatThemeWallpaperBytes = (value) => {
     const wallpaper = reqRecord(value, 'chatTheme.wallpaper');
+    rejectUnknownThemeKeys(wallpaper, CHAT_THEME_WALLPAPER_KEYS, 'chatTheme.wallpaper');
     const kind = wallpaper['kind'];
     if (kind !== 'default' && kind !== 'solidColor' && kind !== 'stockImage' && kind !== 'customImage' && kind !== 'animated') {
         fail('invalid-chat-theme', 'chatTheme.wallpaper.kind must name a recorded wallpaper arm', {});
@@ -638,7 +717,7 @@ const buildChatThemeWallpaperBytes = (value) => {
         const idField = kind === 'stockImage' ? 'stockImageId' : 'animatedWallpaperId';
         const inner = new ProtoWriter().stringField(1, reqString(wallpaper[idField], `chatTheme.wallpaper.${idField}`));
         const chunks = [inner.finish()];
-        const dim = optFinite(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel');
+        const dim = optFloat32(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel');
         if (dim !== undefined) {
             chunks.push(floatField(2, dim));
         }
@@ -659,15 +738,20 @@ const buildChatThemeWallpaperBytes = (value) => {
         inner.bytesField(4, fileSha256);
     }
     const chunks = [inner.finish()];
-    const dim = optFinite(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel');
+    const dim = optFloat32(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel');
     if (dim !== undefined) {
         chunks.push(floatField(5, dim));
     }
     return { field, bytes: joinBytes(chunks) };
 };
 const buildChatThemeSettingBytes = (record) => {
+    rejectUnknownThemeKeys(record, CHAT_THEME_KEYS, 'chatTheme');
     const inner = new ProtoWriter();
-    const timestamp = optCount(record['settingTimestampMs'], 'chatTheme.settingTimestampMs');
+    // HB-974 addendum 39: the setting stamp is an
+    // epoch-millisecond value — it takes the wire epoch
+    // domain like every other sender timestamp, not the
+    // bare safe-integer count domain.
+    const timestamp = optTimestampMs(record['settingTimestampMs'], 'chatTheme.settingTimestampMs');
     if (timestamp !== undefined) {
         inner.varintField(1, BigInt(timestamp));
     }
@@ -688,8 +772,12 @@ const buildChatThemeSettingBytes = (record) => {
 const parseChatThemeSetting = (bytes) => {
     const fields = readProtoFields(bytes);
     const parsed = {};
+    // HB-974 addendum 39: a stamp past the wire epoch
+    // domain reads as absent — surfacing 2^53-1 handed
+    // hosts a setting time no Date can hold, and the
+    // re-encode then refused what the parse produced.
     const timestamp = fNum(fields, 1);
-    if (timestamp !== undefined) {
+    if (timestamp !== undefined && timestamp <= MAX_WIRE_TIMESTAMP_MS) {
         parsed.settingTimestampMs = timestamp;
     }
     const clear = fBool(fields, 2);
@@ -745,8 +833,12 @@ const parseChatThemeSetting = (bytes) => {
                     wallpaper.animatedWallpaperId = id;
                 }
             }
+            // HB-974 addendum 39: a non-finite float32
+            // (NaN/Infinity bits) states no dim level —
+            // surfacing it verbatim broke the re-encode
+            // parity the encode side enforces.
             const dim = fFloat(arm, 2);
-            if (dim !== undefined) {
+            if (dim !== undefined && Number.isFinite(dim)) {
                 wallpaper.dimLevel = dim;
             }
         }
@@ -768,7 +860,7 @@ const parseChatThemeSetting = (bytes) => {
                 wallpaper.fileSha256 = fileSha256;
             }
             const dim = fFloat(arm, 5);
-            if (dim !== undefined) {
+            if (dim !== undefined && Number.isFinite(dim)) {
                 wallpaper.dimLevel = dim;
             }
         }
@@ -971,7 +1063,16 @@ const buildContextInfo = (patch, depth = 0) => {
         writer.stringField(1, quoted.id);
         writer.stringField(2, quoted.sender);
         if (quoted.stub !== undefined) {
-            writer.bytesField(3, buildMessageProto(quoted.stub, {}, depth + 1));
+            // HB-1055: the stub rides as a preview, never as the
+            // quoted message itself — media credentials and
+            // interactive actions are stripped before the stub
+            // encodes, so quoting a 1:1 media message into a
+            // group cannot hand its decryption key and locator
+            // to members who never received it.
+            const stubBytes = buildQuotedStubProto(quoted.stub, depth + 1);
+            if (stubBytes !== undefined) {
+                writer.bytesField(3, stubBytes);
+            }
         }
         writer.stringField(4, quoted.chat);
         any = true;
@@ -1046,10 +1147,28 @@ const parseContextInfo = (bytes, depth = 0) => {
     // HB-1018 addendum 18: a blank or whitespace-bearing mention
     // is a ghost address the encoder refuses (optMentions); on
     // the parse side it is dropped, never committed as a fact.
-    const mentions = fAllBytes(fields, 15)
-        .map((entry) => new TextDecoder().decode(entry))
-        .filter((mention) => mention.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mention))
-        .slice(0, MAX_MENTIONS);
+    // HB-953 addendum 5: the parse side mirrors the encoder's
+    // full mention binding — a group, channel or foreign-domain
+    // mention names no user and drops like a blank one, and a
+    // repeated mention is one fact, so duplicates neither commit
+    // twice nor spend the mentions cap (optMentions dedupes the
+    // same way before its cap).
+    const mentions = [];
+    const seenMentions = new Set();
+    for (const entry of fAllBytes(fields, 15)) {
+        const mention = new TextDecoder().decode(entry);
+        if (mention.length === 0 ||
+            /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mention) ||
+            !isDigitUserAddress(mention) ||
+            seenMentions.has(mention)) {
+            continue;
+        }
+        seenMentions.add(mention);
+        mentions.push(mention);
+        if (mentions.length >= MAX_MENTIONS) {
+            break;
+        }
+    }
     if (mentions.length > 0) {
         patch.mentions = mentions;
     }
@@ -1064,11 +1183,38 @@ const parseContextInfo = (bytes, depth = 0) => {
         // whitespace/control characters is a ghost reference
         // the encoder refuses (validateQuoted); drop it at
         // parse instead of committing it as a fact.
-        const ghostKey = [quoted.id, quoted.chat, quoted.sender].some((part) => part.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(part));
+        // HB-953 addendum 5: the address binding mirrors
+        // validateQuoted too — a quoted chat outside the
+        // recorded chat domains or a sender that is not a
+        // digit user address is the same ghost in domain
+        // form, and committing it stored a quote reference
+        // to a conversation that does not exist.
+        const ghostKey = [quoted.id, quoted.chat, quoted.sender].some((part) => part.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(part)) ||
+            !isDigitChatAddress(quoted.chat) ||
+            !isDigitAuthorAddress(quoted.sender);
         if (!ghostKey) {
             const stubBytes = fBytes(fields, 3);
             if (stubBytes !== undefined && stubBytes.length > 0) {
-                quoted.stub = parseMessageProto(stubBytes, depth + 1).content;
+                // HB-609 addendum 77: the stub is an optional
+                // preview of the quoted message — a stub that
+                // fails to parse (truncated bytes, a shape from
+                // a newer client) degrades to no stub, never to
+                // a lost parent message. The parent was
+                // decrypted and core-acked already; failing its
+                // parse here dropped a sound message forever.
+                // HB-1055: a stub that does parse is stored as
+                // a sanitised preview (no media credentials, no
+                // interactive actions).
+                try {
+                    const stub = sanitizeQuotedStub(parseMessageProto(stubBytes, depth + 1).content);
+                    if (stub !== undefined) {
+                        quoted.stub = stub;
+                    }
+                }
+                catch {
+                    // The preview is unreadable; the quote
+                    // reference itself stands without it.
+                }
             }
             patch.quoted = quoted;
         }
@@ -1083,10 +1229,19 @@ const parseContextInfo = (bytes, depth = 0) => {
     // HB-1052: ContextInfo field 62 carries the sender's
     // member label. A malformed label drops like a ghost
     // mention — the message itself is sound, only the tag
-    // is not.
+    // is not. HB-609 addendum 77: a label whose bytes are
+    // truncated makes the field reader throw before the
+    // shape verdict above can run — that throw degrades
+    // the same way instead of failing the parent parse.
     const memberLabelBytes = fBytes(fields, 62);
     if (memberLabelBytes !== undefined) {
-        const memberLabel = parseMemberLabel(memberLabelBytes);
+        let memberLabel;
+        try {
+            memberLabel = parseMemberLabel(memberLabelBytes);
+        }
+        catch {
+            memberLabel = undefined;
+        }
         if (memberLabel !== undefined) {
             patch.memberLabel = memberLabel;
         }
@@ -1127,7 +1282,7 @@ const validateRichTagCardInput = (value) => {
     const record = reqRecord(value, 'richTagCard');
     const subsRaw = record['submessages'];
     let submessages;
-    if (Array.isArray(subsRaw) && subsRaw.length > 0) {
+    if (isArrayValue(subsRaw) && subsRaw.length > 0) {
         submessages = subsRaw.map((entry, index) => {
             const sub = reqRecord(entry, `richTagCard.submessages[${index}]`);
             const typeRaw = sub['messageType'];
@@ -1177,7 +1332,7 @@ const validateRichTagCardInput = (value) => {
     }
     const capsRaw = record['caps'];
     if (capsRaw !== undefined) {
-        if (!Array.isArray(capsRaw)) {
+        if (!isArrayValue(capsRaw)) {
             fail('invalid-rich-tag-card', 'richTagCard.caps must be an array of capability names or numbers');
         }
         const capsList = capsRaw;
@@ -1927,7 +2082,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const record = reqRecord(input, 'pollCreation');
             const name = reqString(record['name'], 'pollCreation.name');
             const optionsRaw = record['options'];
-            if (!Array.isArray(optionsRaw) || optionsRaw.length === 0) {
+            if (!isArrayValue(optionsRaw) || optionsRaw.length === 0) {
                 fail('invalid-poll-options', 'pollCreation.options must be a non-empty array of option names');
             }
             if (optionsRaw.length > MAX_POLL_OPTIONS) {
@@ -1981,7 +2136,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
                 .bytesField(1, reqBytes(record['encPayload'], 'pollVote.encPayload'))
                 .bytesField(2, reqBytes(record['encIv'], 'pollVote.encIv'));
             inner.bytesField(2, vote.finish());
-            const senderTimestampMs = optCount(record['senderTimestampMs'], 'pollVote.senderTimestampMs');
+            const senderTimestampMs = optTimestampMs(record['senderTimestampMs'], 'pollVote.senderTimestampMs');
             if (senderTimestampMs !== undefined) {
                 inner.varintField(4, BigInt(senderTimestampMs));
             }
@@ -2019,7 +2174,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.pollResult;
             const record = reqRecord(input, 'pollResult');
             const votesRaw = record['votes'];
-            if (!Array.isArray(votesRaw)) {
+            if (!isArrayValue(votesRaw)) {
                 fail('invalid-poll-result', 'pollResult.votes must be an array');
             }
             const inner = new ProtoWriter().stringField(1, reqString(record['name'], 'pollResult.name'));
@@ -2093,7 +2248,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             let videoCount = optCount(record['expectedVideoCount'], 'album.expectedVideoCount');
             const albumItems = record['items'];
             if (albumItems !== undefined) {
-                if (!Array.isArray(albumItems) || albumItems.length === 0) {
+                if (!isArrayValue(albumItems) || albumItems.length === 0) {
                     fail('invalid-album', 'album.items must be a non-empty array when present');
                 }
                 let images = 0;
@@ -2154,7 +2309,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.contacts;
             const record = reqRecord(input, 'contacts');
             const listRaw = record['list'];
-            if (!Array.isArray(listRaw) || listRaw.length === 0) {
+            if (!isArrayValue(listRaw) || listRaw.length === 0) {
                 fail('invalid-contacts', 'contacts.list must be a non-empty array of contact cards');
             }
             const cards = [];
@@ -2245,7 +2400,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const record = reqRecord(input, 'reaction');
             const inner = new ProtoWriter().bytesField(1, buildMessageKey(record['key'], 'reaction.key'));
             inner.stringField(2, reqString(record['text'], 'reaction.text'));
-            const senderTimestampMs = optCount(record['senderTimestampMs'], 'reaction.senderTimestampMs');
+            const senderTimestampMs = optTimestampMs(record['senderTimestampMs'], 'reaction.senderTimestampMs');
             if (senderTimestampMs !== undefined) {
                 inner.varintField(4, BigInt(senderTimestampMs));
             }
@@ -2315,7 +2470,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const inner = new ProtoWriter()
                 .bytesField(1, buildMessageKey(record['key'], 'pin.key'))
                 .varintField(2, type === 'pin' ? 1 : 2);
-            const senderTimestampMs = optCount(record['senderTimestampMs'], 'pin.senderTimestampMs');
+            const senderTimestampMs = optTimestampMs(record['senderTimestampMs'], 'pin.senderTimestampMs');
             if (senderTimestampMs !== undefined) {
                 inner.varintField(3, BigInt(senderTimestampMs));
             }
@@ -2377,7 +2532,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const texts = [record['text']];
             const extra = record['additionalTexts'];
             if (extra !== undefined) {
-                if (!Array.isArray(extra)) {
+                if (!isArrayValue(extra)) {
                     fail('invalid-shape', 'aiRichResponse.additionalTexts must be an array of strings when present');
                 }
                 for (const entry of extra) {
@@ -2557,7 +2712,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.stickerPack;
             const record = reqRecord(input, 'stickerPack');
             const stickersRaw = record['stickers'];
-            if (!Array.isArray(stickersRaw) || stickersRaw.length === 0) {
+            if (!isArrayValue(stickersRaw) || stickersRaw.length === 0) {
                 fail('invalid-sticker-pack', 'stickerPack.stickers must be a non-empty array');
             }
             const inner = new ProtoWriter()
@@ -2584,7 +2739,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
                 }
                 const emojisRaw = sticker['emojis'];
                 if (emojisRaw !== undefined) {
-                    if (!Array.isArray(emojisRaw)) {
+                    if (!isArrayValue(emojisRaw)) {
                         fail('invalid-sticker-pack', 'stickerPack.stickers[].emojis must be an array of strings');
                     }
                     const seenEmojis = new Set();
@@ -2643,7 +2798,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.buttons;
             const record = reqRecord(input, 'buttons');
             const buttonsRaw = record['buttons'];
-            if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+            if (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0) {
                 fail('invalid-interactive', 'buttons.buttons must be a non-empty array');
             }
             const inner = new ProtoWriter().stringField(6, reqString(record['contentText'], 'buttons.contentText'));
@@ -2682,7 +2837,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.list;
             const record = reqRecord(input, 'list');
             const sectionsRaw = record['sections'];
-            if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
+            if (!isArrayValue(sectionsRaw) || sectionsRaw.length === 0) {
                 fail('invalid-interactive', 'list.sections must be a non-empty array');
             }
             const inner = new ProtoWriter()
@@ -2708,7 +2863,7 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             for (const entry of sectionsRaw) {
                 const section = reqRecord(entry, 'list.sections[]');
                 const rowsRaw = section['rows'];
-                if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
+                if (!isArrayValue(rowsRaw) || rowsRaw.length === 0) {
                     fail('invalid-interactive', 'list.sections[].rows must be a non-empty array');
                 }
                 const sectionWriter = new ProtoWriter();
@@ -2812,10 +2967,10 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     // `buttons` or a numeric `headerTitle` encoded as if absent, shipping
     // a different message than the one the host asked for. Fail structured
     // instead — the same rule the legacy buttons/list encoders already apply.
-    if (buttonsRaw !== undefined && (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0)) {
+    if (buttonsRaw !== undefined && (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0)) {
         fail('invalid-interactive', 'interactive.buttons must be a non-empty array when present');
     }
-    if (cardsRaw !== undefined && (!Array.isArray(cardsRaw) || cardsRaw.length === 0)) {
+    if (cardsRaw !== undefined && (!isArrayValue(cardsRaw) || cardsRaw.length === 0)) {
         fail('invalid-interactive', 'interactive.cards must be a non-empty array when present');
     }
     // HB-1004 addendum 110: pin bodyText/headerTitle exactly once —
@@ -2841,8 +2996,8 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     }
     const hasBody = typeof bodyTextRaw === 'string' && bodyTextRaw.length > 0;
     const hasHeader = typeof headerTitleRaw === 'string' && headerTitleRaw.length > 0;
-    const hasButtons = Array.isArray(buttonsRaw) && buttonsRaw.length > 0;
-    const hasCards = Array.isArray(cardsRaw) && cardsRaw.length > 0;
+    const hasButtons = isArrayValue(buttonsRaw) && buttonsRaw.length > 0;
+    const hasCards = isArrayValue(cardsRaw) && cardsRaw.length > 0;
     if (!hasBody && !hasHeader && !hasButtons && !hasCards) {
         fail('invalid-interactive', 'an interactive card must carry a header, a body, buttons or cards; an empty card is rejected');
     }
@@ -2939,9 +3094,597 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     withContext(inner, 15, input, forwardPatch, depth);
     return inner.finish();
 };
+// ---- quoted stub previews (HB-1055) ---------------------------------------------------
+/**
+ * A quoted stub is a preview of the quoted message, never the
+ * message itself: it is stored on the quoting record and
+ * re-sent to whoever the quote is addressed to. Carrying the
+ * quoted message's media credentials (url, directPath,
+ * mediaKey, digests) in that preview handed the decryption
+ * key and locator of a 1:1 media message to every member of
+ * a group it was later quoted into, and carrying its
+ * interactive actions re-armed buttons and rows in a context
+ * the sender never addressed. The stub therefore crosses
+ * both boundaries — parse and build — as a sanitised
+ * preview: media keeps its display facts (mimetype, caption,
+ * thumbnail, dimensions, file name), interactive shapes keep
+ * their text surface, and key-bearing plumbing kinds
+ * (sender-key distributions, secret-encrypted payloads,
+ * poll votes, history/app-state carriers) drop the stub
+ * whole, because no part of them is a preview.
+ */
+const STUB_DROPPED_KINDS = new Set([
+    'senderKeyDistribution',
+    'historySyncNotification',
+    'appStateSyncKeyShare',
+    'secretEncryptedMessage',
+    'pollVote'
+]);
+const MEDIA_CREDENTIAL_KEYS = ['mediaKey', 'directPath', 'fileSha256', 'fileEncSha256', 'mediaKeyTimestamp'];
+const cloneStubRecord = (value, what) => {
+    const record = reqRecord(value, what);
+    const clone = {};
+    for (const key of Object.keys(record)) {
+        clone[key] = record[key];
+    }
+    return clone;
+};
+/** Sanitise the nested quoted reference a stub content itself carries, in place on its clone. */
+const sanitizeStubNestedQuoted = (clone, depth) => {
+    const quoted = clone['quoted'];
+    if (quoted === undefined) {
+        return;
+    }
+    const quotedClone = cloneStubRecord(quoted, 'quoted');
+    const nested = quotedClone['stub'];
+    if (nested !== undefined) {
+        const sanitized = sanitizeQuotedStub(nested, depth + 1);
+        if (sanitized === undefined) {
+            delete quotedClone['stub'];
+        }
+        else {
+            quotedClone['stub'] = sanitized;
+        }
+    }
+    clone['quoted'] = quotedClone;
+};
+const sanitizeMediaPreview = (media, what, depth) => {
+    const clone = cloneStubRecord(media, what);
+    clone['url'] = '';
+    for (const key of MEDIA_CREDENTIAL_KEYS) {
+        delete clone[key];
+    }
+    sanitizeStubNestedQuoted(clone, depth);
+    return clone;
+};
+const sanitizeInteractivePreview = (input, depth) => {
+    checkDepth(depth);
+    const clone = cloneStubRecord(input, 'interactive');
+    delete clone['buttons'];
+    delete clone['messageParamsJson'];
+    const cards = clone['cards'];
+    if (cards !== undefined) {
+        if (!isArrayValue(cards)) {
+            fail('invalid-interactive', 'interactive.cards must be an array when present');
+        }
+        const previewCards = [];
+        for (const card of cards) {
+            const previewCard = sanitizeInteractivePreview(card, depth + 1);
+            // A card whose only surface was its buttons is
+            // no preview at all once the actions are gone.
+            if (previewCard['headerTitle'] !== undefined || previewCard['bodyText'] !== undefined || previewCard['cards'] !== undefined) {
+                previewCards.push(previewCard);
+            }
+        }
+        if (previewCards.length > 0) {
+            clone['cards'] = previewCards;
+        }
+        else {
+            delete clone['cards'];
+        }
+    }
+    sanitizeStubNestedQuoted(clone, depth);
+    return clone;
+};
+const sanitizeQuotedStub = (content, depth = 0) => {
+    checkDepth(depth);
+    const kind = contentKindOf(content);
+    if (STUB_DROPPED_KINDS.has(kind)) {
+        return undefined;
+    }
+    const value = content[kind];
+    switch (kind) {
+        case 'image':
+        case 'video':
+        case 'audio':
+        case 'sticker':
+        case 'document':
+            return { [kind]: sanitizeMediaPreview(value, kind, depth) };
+        case 'product': {
+            const clone = cloneStubRecord(value, 'product');
+            if (clone['image'] !== undefined) {
+                clone['image'] = sanitizeMediaPreview(clone['image'], 'product.image', depth);
+            }
+            sanitizeStubNestedQuoted(clone, depth);
+            return { product: clone };
+        }
+        case 'stickerAudio': {
+            const clone = cloneStubRecord(value, 'stickerAudio');
+            clone['sticker'] = sanitizeMediaPreview(clone['sticker'], 'stickerAudio.sticker', depth);
+            clone['audio'] = sanitizeMediaPreview(clone['audio'], 'stickerAudio.audio', depth);
+            delete clone['soundSha256'];
+            sanitizeStubNestedQuoted(clone, depth);
+            return { stickerAudio: clone };
+        }
+        case 'stickerPack': {
+            const clone = cloneStubRecord(value, 'stickerPack');
+            delete clone['fileSha256'];
+            sanitizeStubNestedQuoted(clone, depth);
+            return { stickerPack: clone };
+        }
+        case 'pollCreation': {
+            const clone = cloneStubRecord(value, 'pollCreation');
+            delete clone['encKey'];
+            sanitizeStubNestedQuoted(clone, depth);
+            return { pollCreation: clone };
+        }
+        case 'album': {
+            const clone = cloneStubRecord(value, 'album');
+            const items = clone['items'];
+            if (items !== undefined) {
+                if (!isArrayValue(items)) {
+                    fail('invalid-album', 'album.items must be an array when present');
+                }
+                // Album items never encode as bytes — the
+                // header carries only their counts — so the
+                // preview is the counts, and the items (with
+                // their media credentials) do not ride along.
+                let images = 0;
+                let videos = 0;
+                for (const item of items) {
+                    const itemKind = contentKindOf(item);
+                    if (itemKind === 'image') {
+                        images++;
+                    }
+                    else if (itemKind === 'video') {
+                        videos++;
+                    }
+                }
+                if (images > 0) {
+                    clone['expectedImageCount'] = images;
+                }
+                if (videos > 0) {
+                    clone['expectedVideoCount'] = videos;
+                }
+                delete clone['items'];
+            }
+            sanitizeStubNestedQuoted(clone, depth);
+            return { album: clone };
+        }
+        case 'interactive':
+            return { interactive: sanitizeInteractivePreview(value, depth) };
+        case 'buttons': {
+            const clone = cloneStubRecord(value, 'buttons');
+            clone['buttons'] = [];
+            sanitizeStubNestedQuoted(clone, depth);
+            return { buttons: clone };
+        }
+        case 'list': {
+            const clone = cloneStubRecord(value, 'list');
+            clone['sections'] = [];
+            sanitizeStubNestedQuoted(clone, depth);
+            return { list: clone };
+        }
+        case 'a2ui': {
+            const clone = cloneStubRecord(value, 'a2ui');
+            clone['data'] = '';
+            sanitizeStubNestedQuoted(clone, depth);
+            return { a2ui: clone };
+        }
+        case 'chatTheme': {
+            const clone = cloneStubRecord(value, 'chatTheme');
+            const wallpaper = clone['wallpaper'];
+            if (wallpaper !== undefined) {
+                const wallpaperClone = cloneStubRecord(wallpaper, 'chatTheme.wallpaper');
+                for (const key of MEDIA_CREDENTIAL_KEYS) {
+                    delete wallpaperClone[key];
+                }
+                clone['wallpaper'] = wallpaperClone;
+            }
+            return { chatTheme: clone };
+        }
+        case 'forward': {
+            const clone = cloneStubRecord(value, 'forward');
+            const inner = clone['content'];
+            if (inner === undefined) {
+                fail('invalid-forward', 'forward.content is required');
+            }
+            const sanitizedInner = sanitizeQuotedStub(inner, depth + 1);
+            if (sanitizedInner === undefined) {
+                return undefined;
+            }
+            clone['content'] = sanitizedInner;
+            return { forward: clone };
+        }
+        default: {
+            if (kind === 'text' || kind === 'sharePhoneNumber' || kind === 'requestPhoneNumber') {
+                return content;
+            }
+            const clone = cloneStubRecord(value, kind);
+            sanitizeStubNestedQuoted(clone, depth);
+            return { [kind]: clone };
+        }
+    }
+};
+/**
+ * The preview twin of writeMediaCore: the display facts a
+ * quoted preview renders (mimetype, caption, thumbnail,
+ * file length), validated by the same helpers, and none of
+ * the locator/key/digest fields a full media message
+ * carries. A preview media sub-message without those fields
+ * is well-formed wire; it simply names no downloadable
+ * blob, which is exactly the preview's contract.
+ */
+const writeMediaPreviewCore = (writer, media, fields, kind) => {
+    writer.stringField(fields.mimetype, reqMediaMimetype(media.mimetype, kind));
+    const caption = optMediaText(media.caption, 'media.caption');
+    if (caption !== undefined && fields.caption !== undefined) {
+        writer.stringField(fields.caption, caption);
+    }
+    const fileLength = optCount(media.fileLength, 'media.fileLength');
+    if (fileLength !== undefined) {
+        if (fileLength < 1 || fileLength > MAX_MEDIA_FILE_LENGTH) {
+            fail('invalid-number', `media.fileLength must name a downloadable blob of 1 to ${MAX_MEDIA_FILE_LENGTH} bytes`, { what: 'media.fileLength' });
+        }
+        if (fields.fileLength !== undefined) {
+            writer.varintField(fields.fileLength, BigInt(fileLength));
+        }
+    }
+    const jpegThumbnail = optThumbnailBytes(media.jpegThumbnail, 'media.jpegThumbnail');
+    if (jpegThumbnail !== undefined && fields.jpegThumbnail !== undefined) {
+        writer.bytesField(fields.jpegThumbnail, jpegThumbnail);
+    }
+};
+const encodePreviewShape = (content, forwardPatch, depth) => {
+    checkDepth(depth);
+    const kind = contentKindOf(content);
+    const writer = new ProtoWriter();
+    switch (kind) {
+        case 'image': {
+            const input = content.image;
+            reqRecord(input, 'image');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, input, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image');
+            const height = optDimension(input.height, 'image.height');
+            if (height !== undefined) {
+                inner.varintField(6, height);
+            }
+            const width = optDimension(input.width, 'image.width');
+            if (width !== undefined) {
+                inner.varintField(7, width);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.viewOnce, 'image.viewOnce') === true) {
+                inner.boolField(25, true);
+            }
+            writer.bytesField(3, inner.finish());
+            return writer.finish();
+        }
+        case 'video': {
+            const input = content.video;
+            reqRecord(input, 'video');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4, caption: 7, jpegThumbnail: 16 }, 'video');
+            const seconds = optUint32(input.seconds, 'video.seconds');
+            if (seconds !== undefined) {
+                inner.varintField(5, seconds);
+            }
+            if (optBool(input.gifPlayback, 'video.gifPlayback') === true) {
+                inner.boolField(8, true);
+            }
+            const height = optDimension(input.height, 'video.height');
+            if (height !== undefined) {
+                inner.varintField(9, height);
+            }
+            const width = optDimension(input.width, 'video.width');
+            if (width !== undefined) {
+                inner.varintField(10, width);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.viewOnce, 'video.viewOnce') === true) {
+                inner.boolField(20, true);
+            }
+            writer.bytesField(optBool(input.ptv, 'video.ptv') === true ? 66 : 9, inner.finish());
+            return writer.finish();
+        }
+        case 'audio': {
+            const input = content.audio;
+            reqRecord(input, 'audio');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4 }, 'audio');
+            const seconds = optUint32(input.seconds, 'audio.seconds');
+            if (seconds !== undefined) {
+                inner.varintField(5, seconds);
+            }
+            if (optBool(input.ptt, 'audio.ptt') !== undefined) {
+                inner.boolField(6, input.ptt);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            const waveform = optWaveformBytes(input.waveform, 'audio.waveform');
+            if (waveform !== undefined) {
+                inner.bytesField(19, waveform);
+            }
+            writer.bytesField(8, inner.finish());
+            return writer.finish();
+        }
+        case 'sticker': {
+            const input = content.sticker;
+            reqRecord(input, 'sticker');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, input, { mimetype: 5, fileLength: 9 }, 'sticker');
+            const height = optDimension(input.height, 'sticker.height');
+            if (height !== undefined) {
+                inner.varintField(6, height);
+            }
+            const width = optDimension(input.width, 'sticker.width');
+            if (width !== undefined) {
+                inner.varintField(7, width);
+            }
+            if (optBool(input.isAnimated, 'sticker.isAnimated') === true) {
+                inner.boolField(13, true);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            if (optBool(input.isAvatar, 'sticker.isAvatar') === true) {
+                inner.boolField(19, true);
+            }
+            if (optBool(input.isLottie, 'sticker.isLottie') === true) {
+                inner.boolField(21, true);
+            }
+            const emojis = optMediaText(input.emojis, 'sticker.emojis');
+            if (emojis !== undefined) {
+                inner.stringField(25, emojis);
+            }
+            writer.bytesField(26, inner.finish());
+            return writer.finish();
+        }
+        case 'document': {
+            const input = content.document;
+            const record = reqRecord(input, 'document');
+            const fileName = reqMediaFileName(record['fileName'], 'document.fileName');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 5, jpegThumbnail: 16, caption: 20 }, 'document');
+            const title = optMediaText(record['title'], 'document.title');
+            if (title !== undefined) {
+                inner.stringField(3, title);
+            }
+            const pageCount = optUint32(input.pageCount, 'document.pageCount');
+            if (pageCount !== undefined) {
+                inner.varintField(6, pageCount);
+            }
+            inner.stringField(8, fileName);
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(7, inner.finish());
+            return writer.finish();
+        }
+        case 'product': {
+            const input = content.product;
+            const record = reqRecord(input, 'product');
+            const snapshot = new ProtoWriter();
+            if (record['image'] !== undefined) {
+                const image = reqRecord(record['image'], 'product.image');
+                const imageWriter = new ProtoWriter();
+                writeMediaPreviewCore(imageWriter, image, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image');
+                snapshot.bytesField(1, imageWriter.finish());
+            }
+            snapshot.stringField(2, reqString(record['productId'], 'product.productId'));
+            snapshot.stringField(3, reqString(record['title'], 'product.title'));
+            const description = optString(record['description'], 'product.description');
+            if (description !== undefined) {
+                snapshot.stringField(4, description);
+            }
+            const currencyCode = optString(record['currencyCode'], 'product.currencyCode');
+            if (currencyCode !== undefined) {
+                snapshot.stringField(5, currencyCode);
+            }
+            const priceAmount1000 = optCount(record['priceAmount1000'], 'product.priceAmount1000');
+            if (priceAmount1000 !== undefined) {
+                snapshot.varintField(6, BigInt(priceAmount1000));
+            }
+            const retailerId = optString(record['retailerId'], 'product.retailerId');
+            if (retailerId !== undefined) {
+                snapshot.stringField(7, retailerId);
+            }
+            const url = optString(record['url'], 'product.url');
+            if (url !== undefined) {
+                snapshot.stringField(8, url);
+            }
+            const inner = new ProtoWriter().bytesField(1, snapshot.finish());
+            const businessOwnerJid = optString(record['businessOwnerJid'], 'product.businessOwnerJid');
+            if (businessOwnerJid !== undefined) {
+                inner.stringField(2, businessOwnerJid);
+            }
+            const body = optString(record['body'], 'product.body');
+            if (body !== undefined) {
+                inner.stringField(5, body);
+            }
+            const footer = optString(record['footer'], 'product.footer');
+            if (footer !== undefined) {
+                inner.stringField(6, footer);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            writer.bytesField(30, inner.finish());
+            return writer.finish();
+        }
+        case 'stickerAudio': {
+            const input = content.stickerAudio;
+            const record = reqRecord(input, 'stickerAudio');
+            const sticker = reqRecord(record['sticker'], 'stickerAudio.sticker');
+            const audio = reqRecord(record['audio'], 'stickerAudio.audio');
+            const inner = new ProtoWriter();
+            writeMediaPreviewCore(inner, sticker, { mimetype: 5, fileLength: 9 }, 'sticker');
+            const stickerHeight = optDimension(sticker['height'], 'stickerAudio.sticker.height');
+            if (stickerHeight !== undefined) {
+                inner.varintField(6, stickerHeight);
+            }
+            const stickerWidth = optDimension(sticker['width'], 'stickerAudio.sticker.width');
+            if (stickerWidth !== undefined) {
+                inner.varintField(7, stickerWidth);
+            }
+            if (optBool(sticker['isAnimated'], 'stickerAudio.sticker.isAnimated') === true) {
+                inner.boolField(13, true);
+            }
+            if (optBool(sticker['isAvatar'], 'stickerAudio.sticker.isAvatar') === true) {
+                inner.boolField(19, true);
+            }
+            if (optBool(sticker['isLottie'], 'stickerAudio.sticker.isLottie') === true) {
+                inner.boolField(21, true);
+            }
+            const stickerEmojis = optMediaText(sticker['emojis'], 'stickerAudio.sticker.emojis');
+            if (stickerEmojis !== undefined) {
+                inner.stringField(25, stickerEmojis);
+            }
+            const audioWriter = new ProtoWriter();
+            writeMediaPreviewCore(audioWriter, audio, { mimetype: 2, fileLength: 4 }, 'audio');
+            const seconds = optUint32(audio['seconds'], 'stickerAudio.audio.seconds');
+            if (seconds !== undefined) {
+                audioWriter.varintField(5, seconds);
+            }
+            if (optBool(audio['ptt'], 'stickerAudio.audio.ptt') === true) {
+                audioWriter.boolField(6, true);
+            }
+            const stickerAudioWaveform = optWaveformBytes(audio['waveform'], 'stickerAudio.audio.waveform');
+            if (stickerAudioWaveform !== undefined) {
+                audioWriter.bytesField(19, stickerAudioWaveform);
+            }
+            withContext(inner, 17, input, forwardPatch, depth);
+            inner.bytesField(26, audioWriter.finish());
+            writer.bytesField(26, inner.finish());
+            return writer.finish();
+        }
+        case 'buttons': {
+            const input = content.buttons;
+            const record = reqRecord(input, 'buttons');
+            const inner = new ProtoWriter().stringField(6, reqString(record['contentText'], 'buttons.contentText'));
+            const footerText = optString(record['footerText'], 'buttons.footerText');
+            if (footerText !== undefined) {
+                inner.stringField(7, footerText);
+            }
+            withContext(inner, 8, input, forwardPatch, depth);
+            inner.varintField(10, 2);
+            writer.bytesField(42, inner.finish());
+            return writer.finish();
+        }
+        case 'list': {
+            const input = content.list;
+            const record = reqRecord(input, 'list');
+            const inner = new ProtoWriter()
+                .stringField(1, reqString(record['title'], 'list.title'))
+                .stringField(3, reqString(record['buttonText'], 'list.buttonText'))
+                .varintField(4, 1);
+            const description = optString(record['description'], 'list.description');
+            if (description !== undefined) {
+                inner.stringField(2, description);
+            }
+            const footerText = optString(record['footerText'], 'list.footerText');
+            if (footerText !== undefined) {
+                inner.stringField(7, footerText);
+            }
+            withContext(inner, 8, input, forwardPatch, depth);
+            writer.bytesField(36, inner.finish());
+            return writer.finish();
+        }
+        case 'interactive': {
+            const input = content.interactive;
+            const record = reqRecord(input, 'interactive');
+            const hasSurface = (typeof record['headerTitle'] === 'string' && record['headerTitle'].length > 0) ||
+                (typeof record['bodyText'] === 'string' && record['bodyText'].length > 0) ||
+                (isArrayValue(record['cards']) && record['cards'].length > 0);
+            if (hasSurface) {
+                writer.bytesField(45, encodeInteractive(input, forwardPatch, true, depth));
+                return writer.finish();
+            }
+            const inner = new ProtoWriter();
+            withContext(inner, 15, input, forwardPatch, depth);
+            writer.bytesField(45, inner.finish());
+            return writer.finish();
+        }
+        case 'a2ui': {
+            const input = content.a2ui;
+            const record = reqRecord(input, 'a2ui');
+            const inner = new ProtoWriter();
+            const text = optString(record['text'], 'a2ui.text');
+            if (text !== undefined) {
+                inner.bytesField(2, new ProtoWriter().stringField(1, text).finish());
+            }
+            const widget = new ProtoWriter();
+            const uuid = optString(record['uuid'], 'a2ui.uuid');
+            if (uuid !== undefined) {
+                widget.stringField(1, uuid);
+            }
+            const type = optString(record['type'], 'a2ui.type');
+            if (type !== undefined) {
+                widget.stringField(3, type);
+            }
+            const fallback = optString(record['fallback'], 'a2ui.fallback');
+            if (fallback !== undefined) {
+                widget.stringField(4, fallback);
+            }
+            inner.bytesField(8, widget.finish());
+            withContext(inner, 15, input, forwardPatch, depth);
+            writer.bytesField(45, inner.finish());
+            return writer.finish();
+        }
+        case 'chatTheme': {
+            const input = content.chatTheme;
+            const record = reqRecord(input, 'chatTheme');
+            const wallpaper = record['wallpaper'];
+            // A custom-image wallpaper preview keeps the
+            // theme facts and drops the wallpaper arm: the
+            // arm's only content is the uploaded media
+            // reference the sanitiser stripped.
+            const settingRecord = isRecord(wallpaper) && wallpaper['kind'] === 'customImage'
+                ? { ...record, wallpaper: undefined }
+                : record;
+            if (settingRecord !== record) {
+                delete settingRecord['wallpaper'];
+            }
+            const inner = new ProtoWriter().varintField(2, 34).bytesField(30, buildChatThemeSettingBytes(settingRecord));
+            writer.bytesField(12, inner.finish());
+            return writer.finish();
+        }
+        case 'forward': {
+            const input = content.forward;
+            const record = reqRecord(input, 'forward');
+            if (record['content'] === undefined) {
+                fail('invalid-forward', 'forward.content is required');
+            }
+            const score = optCount(record['score'], 'forward.score');
+            const patch = { isForwarded: true, ...(score !== undefined ? { forwardingScore: score } : {}) };
+            return encodePreviewShape(record['content'], patch, depth + 1);
+        }
+        default:
+            return encodeShape(content, forwardPatch, depth);
+    }
+};
+const buildQuotedStubProto = (stub, depth) => {
+    const sanitized = sanitizeQuotedStub(stub, depth);
+    if (sanitized === undefined) {
+        return undefined;
+    }
+    return encodePreviewShape(sanitized, undefined, depth);
+};
 const VIEW_ONCE_FIELD = { v1: 37, v2: 55, v2ext: 59 };
 /** Schema field of the ephemeral wrapper message; its field 1 carries the wrapped message (HB-697). */
 const EPHEMERAL_FIELD = 40;
+// HB-1057: the own-device copy envelope (deviceSentMessage),
+// schema field 31 of the maintained message schema this layer
+// records its field numbers from; its sub-message carries the
+// destination chat JID at field 1 and the wrapped message at
+// field 2. The envelope name is recorded at the record level
+// (MESSAGE_ENVELOPE_KEYS); no golden vector for this envelope
+// exists in spec yet, so the byte layout follows the schema
+// fact alone and live-server acceptance stays unverified.
+const DEVICE_SENT_FIELD = 31;
 /**
  * Envelope keys of a decoded message RECORD (the object shape a
  * generic proto decode produces), outermost first in traversal
@@ -3006,9 +3749,9 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
     // The `= {}` default only covers undefined: a null (or otherwise
     // non-object) options value from a JS host would dereference
     // into a raw TypeError below (sweep fix, message/rich).
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    if (!options || typeof options !== 'object' || isArrayValue(options)) {
         fail('invalid-options', 'buildMessageProto options must be an object when supplied', {
-            received: options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+            received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
     checkDepth(depth);
@@ -3016,7 +3759,7 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
     // hosts once — hostname-shaped strings only, capped.
     let allowedMediaHosts;
     if (options.allowedMediaHosts !== undefined) {
-        if (!Array.isArray(options.allowedMediaHosts) || options.allowedMediaHosts.length > 64) {
+        if (!isArrayValue(options.allowedMediaHosts) || options.allowedMediaHosts.length > 64) {
             fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
         }
         const hosts = new Set();
@@ -3074,6 +3817,23 @@ export const buildMessageProto = (content, options = {}, depth = 0) => {
 export const buildSenderKeyDistributionProto = (groupId, distribution) => {
     return buildMessageProto({ senderKeyDistribution: { groupId, distribution } });
 };
+/**
+ * Wrap built message bytes in the own-device copy envelope
+ * (HB-1057): field 31 carrying the destination chat JID and
+ * the wrapped message, so a companion device receiving the
+ * copy files it under the destination chat as our own sent
+ * message instead of as an inbound message from ourselves.
+ */
+export const wrapDeviceSentMessageBytes = (protoBytes, destinationJid) => {
+    if (!(protoBytes instanceof Uint8Array) || trueByteLength(protoBytes) <= 0) {
+        fail('invalid-bytes', 'a device-sent copy needs non-empty message proto bytes', { what: 'deviceSentMessage.message' });
+    }
+    if (!isDigitChatAddress(destinationJid)) {
+        fail('invalid-address', 'a device-sent copy must name a recorded chat address as its destination', { what: 'deviceSentMessage.destinationJid' });
+    }
+    const inner = new ProtoWriter().stringField(1, destinationJid).bytesField(2, new Uint8Array(protoBytes)).finish();
+    return new ProtoWriter().bytesField(DEVICE_SENT_FIELD, inner).finish();
+};
 const parseInteractive = (bytes, depth = 0) => {
     checkDepth(depth);
     const fields = readProtoFields(bytes);
@@ -3082,36 +3842,62 @@ const parseInteractive = (bytes, depth = 0) => {
     if (headerBytes !== undefined) {
         const header = readProtoFields(headerBytes);
         const title = fString(header, 1);
-        if (title !== undefined) {
+        if (title !== undefined && title.length > 0) {
             input.headerTitle = title;
         }
         const subtitle = fString(header, 2);
-        if (subtitle !== undefined) {
+        if (subtitle !== undefined && subtitle.length > 0) {
             input.headerSubtitle = subtitle;
         }
     }
     const bodyBytes = fBytes(fields, 2);
     if (bodyBytes !== undefined) {
         const text = fString(readProtoFields(bodyBytes), 1);
-        if (text !== undefined) {
+        if (text !== undefined && text.length > 0) {
             input.bodyText = text;
         }
     }
     const footerBytes = fBytes(fields, 3);
     if (footerBytes !== undefined) {
         const text = fString(readProtoFields(footerBytes), 1);
-        if (text !== undefined) {
+        if (text !== undefined && text.length > 0) {
             input.footerText = text;
         }
     }
     const flowBytes = fBytes(fields, 6);
     if (flowBytes !== undefined) {
         const flow = readProtoFields(flowBytes);
+        // HB-609 addendum 78: a button with an empty name or
+        // empty params is a ghost the encoder refuses
+        // (reqString on both) — it drops like a ghost
+        // mention, and a repeated button keys once, exactly
+        // as the encoder dedupes it, so neither commits a
+        // shape the relay would refuse or rewrite.
         const buttons = [];
+        const seenButtonKeys = new Set();
         for (const buttonBytes of fAllBytes(flow, 1)) {
-            checkCollectionCap(buttons.length + 1, MAX_INTERACTIVE_BUTTONS, 'invalid-interactive', 'interactive.buttons');
             const button = readProtoFields(buttonBytes);
-            buttons.push({ name: fString(button, 1) ?? '', paramsJson: fString(button, 2) ?? '' });
+            const name = fString(button, 1);
+            const paramsJson = fString(button, 2);
+            if (name === undefined || name.length === 0 || paramsJson === undefined || paramsJson.length === 0) {
+                continue;
+            }
+            let buttonKey = JSON.stringify([name, paramsJson]);
+            try {
+                const params = JSON.parse(paramsJson);
+                if (params !== null && typeof params === 'object' && typeof params['id'] === 'string') {
+                    buttonKey = JSON.stringify([name, params['id']]);
+                }
+            }
+            catch {
+                // Unparseable params keep the pair key above.
+            }
+            if (seenButtonKeys.has(buttonKey)) {
+                continue;
+            }
+            seenButtonKeys.add(buttonKey);
+            checkCollectionCap(buttons.length + 1, MAX_INTERACTIVE_BUTTONS, 'invalid-interactive', 'interactive.buttons');
+            buttons.push({ name, paramsJson });
         }
         if (buttons.length > 0) {
             input.buttons = buttons;
@@ -3126,13 +3912,27 @@ const parseInteractive = (bytes, depth = 0) => {
         const carousel = readProtoFields(carouselBytes);
         const cardEntries = fAllBytes(carousel, 1);
         checkCollectionCap(cardEntries.length, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
-        const cards = cardEntries.map((card) => parseInteractive(card, depth + 1));
+        const cards = [];
+        for (const card of cardEntries) {
+            const parsedCard = parseInteractive(card, depth + 1);
+            if (parsedCard !== undefined) {
+                cards.push(parsedCard);
+            }
+        }
         if (cards.length > 0) {
             input.cards = cards;
         }
     }
     const context = parseContextInfo(fBytes(fields, 15), depth);
     applyContext(input, context);
+    // HB-609 addendum 78: the encoder refuses an interactive
+    // card with no header, body, buttons or cards — a wire
+    // shape that degrades to that emptiness is no interactive
+    // content at all, and the caller answers the structured
+    // refusal instead of committing an unrelayable record.
+    if (input.headerTitle === undefined && input.bodyText === undefined && input.buttons === undefined && input.cards === undefined) {
+        return undefined;
+    }
     return input;
 };
 const parseCore = (fields, depth = 0) => {
@@ -3157,7 +3957,13 @@ const parseCore = (fields, depth = 0) => {
         }
     };
     const conversation = fString(fields, 1);
-    if (conversation !== undefined) {
+    // HB-609 addendum 78: an empty conversation is a ghost
+    // shape — the encoder refuses empty text, so committing
+    // { text: '' } stored a record no relay could ever send.
+    // It produces no text content here (another shape on the
+    // wire may still win; otherwise the parse ends in the
+    // structured unknown-shape refusal below).
+    if (conversation !== undefined && conversation.length > 0) {
         result.content = { text: conversation };
         return result;
     }
@@ -3215,7 +4021,21 @@ const parseCore = (fields, depth = 0) => {
         // explicit fixed64 0,0 remains a real location.
         const latitude = fDouble(inner, 1);
         const longitude = fDouble(inner, 2);
-        if (latitude !== undefined && longitude !== undefined && Number.isFinite(latitude) && Number.isFinite(longitude)) {
+        // HB-1022 addendum 2: the earth range binds at parse
+        // too — a finite coordinate past the poles or the
+        // antimeridian committed as fact and then failed the
+        // encoder's own range gate on relay. Out-of-range
+        // coordinates take the same omission as absent ones
+        // (the event-location discipline): no location
+        // content is produced.
+        if (latitude !== undefined &&
+            longitude !== undefined &&
+            Number.isFinite(latitude) &&
+            Number.isFinite(longitude) &&
+            latitude >= -90 &&
+            latitude <= 90 &&
+            longitude >= -180 &&
+            longitude <= 180) {
             const parsed = { latitude, longitude };
             const name = fString(inner, 3);
             if (name !== undefined) {
@@ -3237,36 +4057,45 @@ const parseCore = (fields, depth = 0) => {
     const extended = present(6);
     if (extended !== undefined) {
         const inner = readProtoFields(extended);
-        const parsed = { text: fString(inner, 1) ?? '' };
-        const matchedText = fString(inner, 2);
-        if (matchedText !== undefined) {
-            parsed.matchedText = matchedText;
+        // HB-609 addendum 78: extended text without text is
+        // the same ghost — the encoder requires a non-empty
+        // text (reqString), so a text-less extended shape
+        // committed here could never relay. It produces no
+        // extended content; the parse falls through like
+        // the empty conversation above.
+        const extendedText = fString(inner, 1);
+        if (extendedText !== undefined && extendedText.length > 0) {
+            const parsed = { text: extendedText };
+            const matchedText = fString(inner, 2);
+            if (matchedText !== undefined) {
+                parsed.matchedText = matchedText;
+            }
+            const description = fString(inner, 5);
+            if (description !== undefined) {
+                parsed.description = description;
+            }
+            const title = fString(inner, 6);
+            if (title !== undefined) {
+                parsed.title = title;
+            }
+            const jpegThumbnail = fBytes(inner, 16);
+            // HB-982 addendum 100: same decode bound as the media
+            // core — an over-cap preview reads as absent so the
+            // extended text relays.
+            if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
+                parsed.jpegThumbnail = jpegThumbnail;
+            }
+            const context = parseContextInfo(fBytes(inner, 17), depth);
+            applyCtx(parsed, context);
+            result.content = { extendedText: parsed };
+            if (context.isForwarded === true) {
+                result.forwarded = true;
+            }
+            if (context.forwardingScore !== undefined) {
+                result.forwardingScore = context.forwardingScore;
+            }
+            return result;
         }
-        const description = fString(inner, 5);
-        if (description !== undefined) {
-            parsed.description = description;
-        }
-        const title = fString(inner, 6);
-        if (title !== undefined) {
-            parsed.title = title;
-        }
-        const jpegThumbnail = fBytes(inner, 16);
-        // HB-982 addendum 100: same decode bound as the media
-        // core — an over-cap preview reads as absent so the
-        // extended text relays.
-        if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
-            parsed.jpegThumbnail = jpegThumbnail;
-        }
-        const context = parseContextInfo(fBytes(inner, 17), depth);
-        applyCtx(parsed, context);
-        result.content = { extendedText: parsed };
-        if (context.isForwarded === true) {
-            result.forwarded = true;
-        }
-        if (context.forwardingScore !== undefined) {
-            result.forwardingScore = context.forwardingScore;
-        }
-        return result;
     }
     const document = present(7);
     if (document !== undefined) {
@@ -3553,7 +4382,16 @@ const parseCore = (fields, depth = 0) => {
         // caption-only live location fabricates no 0,0.
         const latitude = fDouble(inner, 1);
         const longitude = fDouble(inner, 2);
-        if (latitude !== undefined && longitude !== undefined && Number.isFinite(latitude) && Number.isFinite(longitude)) {
+        // HB-1022 addendum 2: the live arm takes the same
+        // earth-range binding as the plain location above.
+        if (latitude !== undefined &&
+            longitude !== undefined &&
+            Number.isFinite(latitude) &&
+            Number.isFinite(longitude) &&
+            latitude >= -90 &&
+            latitude <= 90 &&
+            longitude >= -180 &&
+            longitude <= 180) {
             const parsed = { latitude, longitude, live: true };
             const accuracy = fNum(inner, 3);
             if (accuracy !== undefined) {
@@ -3743,48 +4581,73 @@ const parseCore = (fields, depth = 0) => {
         const inner = readProtoFields(list);
         const sectionEntries = fAllBytes(inner, 5);
         checkCollectionCap(sectionEntries.length, MAX_LIST_SECTIONS, 'invalid-interactive', 'list.sections');
+        // HB-609 addendum 78: the list shape the encoder
+        // accepts needs a non-empty title and button text
+        // and at least one row with a non-empty title and
+        // row id (reqString on each; row ids dedupe across
+        // the whole list, sections dedupe by content, and
+        // a section whose rows all drop is not emitted).
+        // The parse mirrors that bar: ghost rows drop, and
+        // a shape left below it produces no list content.
         let parsedRowTotal = 0;
-        const parsed = {
-            title: fString(inner, 1) ?? '',
-            buttonText: fString(inner, 3) ?? '',
-            sections: sectionEntries.map((sectionBytes) => {
-                const section = readProtoFields(sectionBytes);
-                const rowEntries = fAllBytes(section, 2);
-                checkCollectionCap(rowEntries.length, MAX_LIST_ROWS_PER_SECTION, 'invalid-interactive', 'list.sections[].rows');
-                parsedRowTotal += rowEntries.length;
-                checkCollectionCap(parsedRowTotal, MAX_LIST_ROWS_TOTAL, 'invalid-interactive', 'list rows total');
-                const parsedSection = {
-                    rows: rowEntries.map((rowBytes) => {
-                        const row = readProtoFields(rowBytes);
-                        const parsedRow = {
-                            title: fString(row, 1) ?? '',
-                            rowId: fString(row, 3) ?? ''
-                        };
-                        const rowDescription = fString(row, 2);
-                        if (rowDescription !== undefined) {
-                            parsedRow.description = rowDescription;
-                        }
-                        return parsedRow;
-                    })
-                };
-                const sectionTitle = fString(section, 1);
-                if (sectionTitle !== undefined) {
-                    parsedSection.title = sectionTitle;
+        const seenRowIds = new Set();
+        const seenSections = new Set();
+        const parsedSections = [];
+        for (const sectionBytes of sectionEntries) {
+            const section = readProtoFields(sectionBytes);
+            const rowEntries = fAllBytes(section, 2);
+            checkCollectionCap(rowEntries.length, MAX_LIST_ROWS_PER_SECTION, 'invalid-interactive', 'list.sections[].rows');
+            parsedRowTotal += rowEntries.length;
+            checkCollectionCap(parsedRowTotal, MAX_LIST_ROWS_TOTAL, 'invalid-interactive', 'list rows total');
+            const parsedRows = [];
+            const rowKeys = [];
+            for (const rowBytes of rowEntries) {
+                const row = readProtoFields(rowBytes);
+                const rowTitle = fString(row, 1);
+                const rowId = fString(row, 3);
+                if (rowTitle === undefined || rowTitle.length === 0 || rowId === undefined || rowId.length === 0 || seenRowIds.has(rowId)) {
+                    continue;
                 }
-                return parsedSection;
-            })
-        };
-        const description = fString(inner, 2);
-        if (description !== undefined) {
-            parsed.description = description;
+                seenRowIds.add(rowId);
+                const parsedRow = { title: rowTitle, rowId };
+                const rowDescription = fString(row, 2);
+                if (rowDescription !== undefined) {
+                    parsedRow.description = rowDescription;
+                }
+                rowKeys.push(JSON.stringify([rowId, rowTitle, rowDescription ?? '']));
+                parsedRows.push(parsedRow);
+            }
+            if (parsedRows.length === 0) {
+                continue;
+            }
+            const sectionTitle = fString(section, 1);
+            const sectionKey = JSON.stringify([sectionTitle ?? '', rowKeys]);
+            if (seenSections.has(sectionKey)) {
+                continue;
+            }
+            seenSections.add(sectionKey);
+            const parsedSection = { rows: parsedRows };
+            if (sectionTitle !== undefined) {
+                parsedSection.title = sectionTitle;
+            }
+            parsedSections.push(parsedSection);
         }
-        const footerText = fString(inner, 7);
-        if (footerText !== undefined) {
-            parsed.footerText = footerText;
+        const listTitle = fString(inner, 1);
+        const listButtonText = fString(inner, 3);
+        if (listTitle !== undefined && listTitle.length > 0 && listButtonText !== undefined && listButtonText.length > 0 && parsedSections.length > 0) {
+            const parsed = { title: listTitle, buttonText: listButtonText, sections: parsedSections };
+            const description = fString(inner, 2);
+            if (description !== undefined) {
+                parsed.description = description;
+            }
+            const footerText = fString(inner, 7);
+            if (footerText !== undefined) {
+                parsed.footerText = footerText;
+            }
+            applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
+            result.content = { list: parsed };
+            return result;
         }
-        applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
-        result.content = { list: parsed };
-        return result;
     }
     const listResponse = present(39);
     if (listResponse !== undefined) {
@@ -3811,24 +4674,41 @@ const parseCore = (fields, depth = 0) => {
         const inner = readProtoFields(buttons);
         const buttonEntries = fAllBytes(inner, 9);
         checkCollectionCap(buttonEntries.length, MAX_BUTTONS, 'invalid-interactive', 'buttons.buttons');
-        const parsed = {
-            contentText: fString(inner, 6) ?? '',
-            buttons: buttonEntries.map((buttonBytes) => {
-                const button = readProtoFields(buttonBytes);
-                const textBytes = fBytes(button, 2);
-                return {
-                    buttonId: fString(button, 1) ?? '',
-                    displayText: textBytes !== undefined ? (fString(readProtoFields(textBytes), 1) ?? '') : ''
-                };
-            })
-        };
-        const footerText = fString(inner, 7);
-        if (footerText !== undefined) {
-            parsed.footerText = footerText;
+        // HB-609 addendum 78: the buttons shape the encoder
+        // accepts needs a non-empty content text and at
+        // least one button with a non-empty id and display
+        // text (reqString on each, first id wins). A wire
+        // shape below that bar is a ghost: ghost buttons
+        // drop, and a shape left with no text or no sound
+        // button produces no buttons content.
+        const parsedButtons = [];
+        const seenButtonIds = new Set();
+        for (const buttonBytes of buttonEntries) {
+            const button = readProtoFields(buttonBytes);
+            const textBytes = fBytes(button, 2);
+            const buttonId = fString(button, 1);
+            const displayText = textBytes !== undefined ? fString(readProtoFields(textBytes), 1) : undefined;
+            if (buttonId === undefined ||
+                buttonId.length === 0 ||
+                displayText === undefined ||
+                displayText.length === 0 ||
+                seenButtonIds.has(buttonId)) {
+                continue;
+            }
+            seenButtonIds.add(buttonId);
+            parsedButtons.push({ buttonId, displayText });
         }
-        applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
-        result.content = { buttons: parsed };
-        return result;
+        const contentText = fString(inner, 6);
+        if (contentText !== undefined && contentText.length > 0 && parsedButtons.length > 0) {
+            const parsed = { contentText, buttons: parsedButtons };
+            const footerText = fString(inner, 7);
+            if (footerText !== undefined) {
+                parsed.footerText = footerText;
+            }
+            applyCtx(parsed, parseContextInfo(fBytes(inner, 8), depth));
+            result.content = { buttons: parsed };
+            return result;
+        }
     }
     const buttonsResponse = present(43);
     if (buttonsResponse !== undefined) {
@@ -3842,9 +4722,15 @@ const parseCore = (fields, depth = 0) => {
     if (interactive !== undefined) {
         const inner = readProtoFields(interactive);
         const widgetBytes = fBytes(inner, 8);
-        if (widgetBytes !== undefined) {
+        // HB-609 addendum 78: a widget without payload data
+        // is not an a2ui shape the encoder can relay
+        // (reqString on data) — it falls to the interactive
+        // parse below, whose body/context surface is the
+        // preview such a widget degrades to.
+        const widgetData = widgetBytes !== undefined ? fString(readProtoFields(widgetBytes), 2) : undefined;
+        if (widgetBytes !== undefined && widgetData !== undefined && widgetData.length > 0) {
             const widget = readProtoFields(widgetBytes);
-            const parsed = { data: fString(widget, 2) ?? '' };
+            const parsed = { data: widgetData };
             const uuid = fString(widget, 1);
             if (uuid !== undefined) {
                 parsed.uuid = uuid;
@@ -3868,7 +4754,11 @@ const parseCore = (fields, depth = 0) => {
             result.content = { a2ui: parsed };
             return result;
         }
-        result.content = { interactive: parseInteractive(interactive, depth) };
+        const parsedInteractive = parseInteractive(interactive, depth);
+        if (parsedInteractive === undefined) {
+            fail('invalid-interactive', 'a parsed interactive message carries no header, body, buttons or cards');
+        }
+        result.content = { interactive: parsedInteractive };
         // parseInteractive applies the context (field 15) to the
         // content value itself; surface its forwarding context on
         // the wrapper like every other shape (HB-653).
@@ -4198,14 +5088,21 @@ const parseCore = (fields, depth = 0) => {
                 count: subs.length
             });
         }
-        const texts = subs.map((sub) => fString(readProtoFields(sub), 3) ?? '');
-        const parsed = { text: texts[0] ?? '' };
-        if (texts.length > 1) {
-            parsed.additionalTexts = texts.slice(1);
+        // HB-609 addendum 78: an empty submessage text is a
+        // ghost the encoder's reqString refuses, and a rich
+        // response with no sound text at all committed as
+        // { text: '' } no relay could send. Ghost texts
+        // drop; no sound text means no rich content.
+        const texts = subs.map((sub) => fString(readProtoFields(sub), 3) ?? '').filter((text) => text.length > 0);
+        if (texts.length > 0) {
+            const parsed = { text: texts[0] };
+            if (texts.length > 1) {
+                parsed.additionalTexts = texts.slice(1);
+            }
+            applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth));
+            result.content = { aiRichResponse: parsed };
+            return result;
         }
-        applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth));
-        result.content = { aiRichResponse: parsed };
-        return result;
     }
     const botForwarded = present(104);
     if (botForwarded !== undefined) {
@@ -4232,12 +5129,22 @@ const parseCore = (fields, depth = 0) => {
                 }
                 return entry;
             });
+            // HB-609 addendum 78: a submessage carrying
+            // neither a type nor a text is a ghost the
+            // encoder refuses, and the single-text
+            // convenience form needs a non-empty text —
+            // an empty one keeps the submessages form,
+            // which the encoder accepts.
+            const soundSubs = subs.filter((entry) => entry.messageType !== undefined || entry.messageText !== undefined);
+            if (soundSubs.length === 0) {
+                return fail('unknown-shape', 'message proto carries no content shape known to this layer');
+            }
             const parsed = {};
-            if (subs.length === 1 && subs[0].messageType === 2 && subs[0].messageText !== undefined) {
-                parsed.text = subs[0].messageText;
+            if (soundSubs.length === 1 && soundSubs[0].messageType === 2 && soundSubs[0].messageText !== undefined && soundSubs[0].messageText.length > 0) {
+                parsed.text = soundSubs[0].messageText;
             }
             else {
-                parsed.submessages = subs;
+                parsed.submessages = soundSubs;
             }
             const contextBytes = fBytes(rich, 4);
             if (contextBytes !== undefined) {
@@ -4286,6 +5193,25 @@ export const parseMessageProto = (bytes, depth = 0) => {
     // the same true bytes.
     const snapshot = new Uint8Array(bytes);
     const fields = readProtoFields(snapshot);
+    // Own-device copy envelope (HB-1057): field 31 wraps the
+    // message one of our devices sent, naming the destination
+    // chat — unwrap it like the wrappers below and surface the
+    // destination so the receive path files the copy as our
+    // own sent message in that chat.
+    const deviceSentWrapped = fBytes(fields, DEVICE_SENT_FIELD);
+    if (deviceSentWrapped !== undefined) {
+        const innerFields = readProtoFields(deviceSentWrapped);
+        const inner = fBytes(innerFields, 2);
+        if (inner === undefined) {
+            fail('invalid-device-sent', 'device-sent wrapper carries no inner message');
+        }
+        const parsed = parseMessageProto(inner, depth + 1);
+        const destination = fString(innerFields, 1);
+        if (destination !== undefined && isDigitChatAddress(destination)) {
+            parsed.deviceSentTo = destination;
+        }
+        return parsed;
+    }
     // Ephemeral wrapper (HB-697): a disappearing-message chat wraps
     // every message in field 40, whose field 1 carries the wrapped
     // message (the FutureProofMessage shape). Unwrap it exactly like

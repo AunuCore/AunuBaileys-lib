@@ -240,7 +240,10 @@ test('HB-889: a failed start() rolls back, and a retry subscribes both stanza ki
 	const events = []
 	bus.on('presence.update', (payload) => events.push(payload))
 	const presence = new PresenceService(port, bus)
-	assert.throws(() => presence.start(), /port rejects chatstate subscription/)
+	// HB-1004 addendum 211 (batch 3.0.23): a host onNode
+	// throwing at subscribe time takes the structured
+	// refusal instead of escaping with the host's own error.
+	assert.throws(() => presence.start(), (error) => error?.code === 'service/invalid-request')
 	assert.equal(port.onNodeCalls, 2, 'both subscriptions were attempted')
 	assert.equal(port.subscriptionCount('presence'), 0, 'the presence subscription was rolled back')
 	assert.equal(port.subscriptionCount('chatstate'), 0)

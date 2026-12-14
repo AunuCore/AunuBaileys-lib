@@ -90,8 +90,24 @@ const deferred = (kind: ModernConstructorKind): never => {
 
 // ---- input guards ---------------------------------------------------------------
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 const reqRecord = (value: unknown, kind: ModernConstructorKind, what: string): Record<string, unknown> => {
 	if (!isRecord(value)) {
@@ -126,7 +142,7 @@ const optText = (value: unknown, kind: ModernConstructorKind, what: string): voi
 }
 
 const reqStringList = (value: unknown, kind: ModernConstructorKind, what: string): string[] => {
-	if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MODERN_LIST_ENTRIES) {
+	if (!isArrayValue(value) || value.length === 0 || value.length > MAX_MODERN_LIST_ENTRIES) {
 		fail('modern-invalid-input', `${what} must be an array of 1..${MAX_MODERN_LIST_ENTRIES} entries`, { constructor: kind, what })
 	}
 

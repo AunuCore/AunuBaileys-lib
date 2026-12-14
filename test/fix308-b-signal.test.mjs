@@ -342,11 +342,35 @@ test('HB-712 add.3 control: the same flow at exactly the cap also works', async 
 // ---------------------------------------------------------------- HB-695 add. 5
 
 test('HB-695 add.5: a retired-id list evicted from the provider map is re-read from the durable slot', async () => {
-	const storeR = new InMemorySignalStore()
+	// HB-695 addendum 8: each peer chain now occupies two
+	// store slots (current + fallback), so a 1,000-group
+	// flood no longer fits the bundled store's sender-key
+	// state cap — states would evict before retiring and the
+	// flood would test the state cap instead of the retired
+	// map. The flood's subject is the provider's retired-map
+	// eviction, so sender-key states ride an unbounded test
+	// map while the retired slots stay on the capped store.
+	class FloodStore extends InMemorySignalStore {
+		constructor() {
+			super()
+			this.states = new Map()
+		}
+		async loadSenderKeyState(stateKey) {
+			return this.states.get(stateKey)
+		}
+		async saveSenderKeyState(stateKey, state) {
+			this.states.set(stateKey, state)
+		}
+	}
+	const storeR = new FloodStore()
 	// A rotation is a fresh sender instance for the same sender id
-	// (createGroupSession is idempotent per instance), so three
-	// sender instances provide three distinct chains per group.
+	// (createGroupSession is idempotent per instance), so four
+	// sender instances provide four distinct chains per group.
+	// HB-695 addendum 8: an id retires permanently only at the
+	// second replacement, so a retired-map entry per group now
+	// takes three distributions (the third retires the first).
 	const senders = [
+		new EngineSignalProvider(new InMemorySignalStore()),
 		new EngineSignalProvider(new InMemorySignalStore()),
 		new EngineSignalProvider(new InMemorySignalStore()),
 		new EngineSignalProvider(new InMemorySignalStore())
@@ -372,35 +396,42 @@ test('HB-695 add.5: a retired-id list evicted from the provider map is re-read f
 		if (group === GK) kFirstDistribution = message
 		await r.processGroupDistribution(group, S_ID, message)
 	}
-	// Rotation order: K first, then O1..O998, then Z (each second
-	// distribution retires the first chain's id).
+	// Rotation order: K first, then O1..O998, then Z. The second
+	// distribution demotes each first chain to the fallback
+	// slot; the third retires the first chain's id, creating
+	// the retired-map entries in rotation order.
 	for (const group of [GK, ...others, GZ]) {
 		await r.processGroupDistribution(group, S_ID, await dist(1, group))
+	}
+	for (const group of [GK, ...others, GZ]) {
+		await r.processGroupDistribution(group, S_ID, await dist(2, group))
 	}
 	// Re-rotate K: its retired slot now holds both replaced ids,
 	// and the store's delete+set moves K to the end of its own
 	// retired map, so the store cap will not evict K either.
-	await r.processGroupDistribution(GK, S_ID, await dist(2, GK))
+	await r.processGroupDistribution(GK, S_ID, await dist(3, GK))
 	const kStateKey = `peer:${GK}:${S_ID}.1`
 	const kSlot = await storeR.loadRetiredSenderKeyIds(kStateKey)
 	assert.equal(kSlot.length, 2, 'the durable slot holds both retired ids for K')
 
 	// Control, memo still intact: the stale first distribution is
-	// rejected, and the live chain (K's third) decrypts.
+	// rejected, and the live chain (K's fourth) decrypts.
 	await assert.rejects(() => r.processGroupDistribution(GK, S_ID, kFirstDistribution), hasCode('signal/distribution-stale'))
-	const liveCiphertext = await senders[2].encryptForGroup(GK, enc.encode('live chain for K'))
+	const liveCiphertext = await senders[3].encryptForGroup(GK, enc.encode('live chain for K'))
 	assert.equal(dec.decode(await r.decryptFromGroup(GK, S_ID, liveCiphertext)), 'live chain for K')
 
 	// Hydrate + rotate X: hydrating X evicts Z (oldest hydrated)
-	// from the memo, and noting X's rotation evicts K (oldest
+	// from the memo, and noting X's retirement (its third
+	// distribution, the second replacement) evicts K (oldest
 	// rotated) from the provider's retired map. Pre-fix K stayed
 	// in the hydration memo, so the guard consulted the emptied
 	// in-memory list and never re-read the durable slot.
 	await r.processGroupDistribution(GX, S_ID, await dist(0, GX))
 	await r.processGroupDistribution(GX, S_ID, await dist(1, GX))
+	await r.processGroupDistribution(GX, S_ID, await dist(2, GX))
 
 	assert.deepEqual(await storeR.loadRetiredSenderKeyIds(kStateKey), kSlot, 'the durable slot still holds both retired ids')
 	await assert.rejects(() => r.processGroupDistribution(GK, S_ID, kFirstDistribution), hasCode('signal/distribution-stale'))
-	const afterCiphertext = await senders[2].encryptForGroup(GK, enc.encode('chain still live after the flood'))
+	const afterCiphertext = await senders[3].encryptForGroup(GK, enc.encode('chain still live after the flood'))
 	assert.equal(dec.decode(await r.decryptFromGroup(GK, S_ID, afterCiphertext)), 'chain still live after the flood')
 })

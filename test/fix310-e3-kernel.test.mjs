@@ -85,6 +85,7 @@
 // except the HB-925 pinning test noted above.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { createHash, randomBytes, generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -878,8 +879,11 @@ class NoiseFakeTransport {
 					continue
 				}
 
-				this.responder.acceptClientFinish(frame)
+				const finish323 = this.responder.acceptClientFinish(frame)
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish323.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 

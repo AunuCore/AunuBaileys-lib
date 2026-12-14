@@ -130,7 +130,7 @@ const registrationMaterial = () => ({
 // locale country (unstated), and no pushName (the stored name
 // 'Tester' is not a payload source).
 const GOLDEN_LOGIN_HEX =
-	'08d2a585b6e7b60118012a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e3202200360016801900113880201c80200'
+	'08d2a585b6e7b60118012a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e3202200060016801900113880201c80200'
 // Golden bytes: the reference-semantics registration payload
 // (registrationId 4242, identity key derived from the 0x11*32
 // private seed — HB-795 add. 43 genuine pair, eIdent
@@ -139,7 +139,7 @@ const GOLDEN_LOGIN_HEX =
 // with the pinned wire schema. HB-1035 addendum 14: deviceProps
 // requireFullSync is true under the full-sync default.
 const GOLDEN_REGISTRATION_HEX =
-	'18002a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e32022003600168019a01d5010a04000010921201051a207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1322030f12062a2022222222222222222222222222222222222222222222222222222222222222223240333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333a10ddce00a3d808c624249c27e7c16dc1dc422d0a064368726f6d651206080a100f1807180120012a171880502001300038014001480150015801600170017800880200'
+	'18002a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e32022000600168019a01d7010a04000010921201051a21057b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1322030f12062a210522222222222222222222222222222222222222222222222222222222222222223240333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333a10ddce00a3d808c624249c27e7c16dc1dc422d0a064368726f6d651206080a100f1807180120012a171880502001300038014001480150015801600170017800880200'
 
 // ---- HB-715 ----------------------------------------------------------------
 
@@ -170,7 +170,7 @@ test('HB-715: the login payload carries the full field map under the real layout
 	assert.equal(ua.has(12), false, 'no locale country by default')
 	assert.equal(firstVarint(ua, 10), 0, 'releaseChannel present')
 	const web = walkFields(firstBytes(fields, 6))
-	assert.equal(firstVarint(web, 4), 3, 'webInfo.webSubPlatform = WIN_HYBRID under the full-sync default (HB-1035 addendum 14)')
+	assert.equal(firstVarint(web, 4), 0, 'webInfo.webSubPlatform = WEB_BROWSER by default (HB-1035 addendum 21)')
 	// HB-1035 addendum 14: pushName is caller-stated only; the stored
 	// name 'Tester' does not ride out.
 	assert.equal(fields.has(7), false, 'no pushName by default')
@@ -189,9 +189,12 @@ test('HB-715: the registration payload carries the full device pairing data', ()
 	const reg = walkFields(firstBytes(fields, 19))
 	assert.deepEqual([...firstBytes(reg, 1)], [0, 0, 0x10, 0x92], 'eRegid = registrationId big-endian 4')
 	assert.deepEqual([...firstBytes(reg, 2)], [5], 'eKeytype = the 0x05 key type byte')
-	assert.equal(firstBytes(reg, 3).length, 32, 'eIdent = identity public key')
+	// HB-1035 add. 20: eIdent/eSkeyVal ride in the 33-byte
+	// 0x05-prefixed form the server validates.
+	assert.equal(firstBytes(reg, 3).length, 33, 'eIdent = identity public key, 0x05-prefixed')
+	assert.equal(firstBytes(reg, 3)[0], 5, 'eIdent carries the key-type prefix')
 	assert.deepEqual([...firstBytes(reg, 4)], [0x0f, 0x12, 0x06], 'eSkeyId = signed pre-key id big-endian 3')
-	assert.equal(firstBytes(reg, 5).length, 32, 'eSkeyVal = signed pre-key public key')
+	assert.equal(firstBytes(reg, 5).length, 33, 'eSkeyVal = signed pre-key public key, 0x05-prefixed')
 	assert.equal(firstBytes(reg, 6).length, 64, 'eSkeySig = signed pre-key signature')
 	const expectedHash = createHash('md5').update('2.3000.1056665813').digest()
 	assert.deepEqual(Buffer.from(firstBytes(reg, 7)), expectedHash, 'buildHash = md5 of the version string')
@@ -279,25 +282,27 @@ test('auto-catch: fetchLatestWaVersion falls back to the pinned version line whe
 		fetchImpl: async (url) =>
 			url.includes('sw.js')
 				? { ok: false, status: 403, text: async () => '' }
-				: { ok: true, status: 200, text: async () => '// header\nconst version = [2, 3000, 1044000001]\n// footer\n' }
+				: { ok: true, status: 200, text: async () => '// header\nconst version = [2, 3000, 1059000004]\n// footer\n' }
 	})
-	assert.deepEqual(latest, { version: [2, 3000, 1044000001], isLatest: true })
+	assert.deepEqual(latest, { version: [2, 3000, 1059000004], isLatest: true })
 })
 
 test('auto-catch: fetchLatestWaWebVersion parses client_revision in both quote forms', async () => {
+	// HB-1012 add. 7 (batch 3.0.23): candidates at or below the
+	// baked floor are gated out, so fixtures sit above it.
 	const plain = await fetchLatestWaWebVersion({
-		fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'x"client_revision":1056665813,y' })
+		fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'x"client_revision":1059000001,y' })
 	})
-	assert.deepEqual(plain, { version: [2, 3000, 1056665813], isLatest: true })
+	assert.deepEqual(plain, { version: [2, 3000, 1059000001], isLatest: true })
 	const escaped = await fetchLatestWaWebVersion({
-		fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'x\\"client_revision\\":1056665814,y' })
+		fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'x\\"client_revision\\":1059000002,y' })
 	})
-	assert.deepEqual(escaped, { version: [2, 3000, 1056665814], isLatest: true })
+	assert.deepEqual(escaped, { version: [2, 3000, 1059000002], isLatest: true })
 	assert.deepEqual(
 		await fetchLatestBaileysVersion({
-			fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'const version = [2, 3000, 1043857760]\n' })
+			fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'const version = [2, 3000, 1059000003]\n' })
 		}),
-		{ version: [2, 3000, 1043857760], isLatest: true }
+		{ version: [2, 3000, 1059000003], isLatest: true }
 	)
 })
 
@@ -627,7 +632,7 @@ test('HB-715: an unregistered client sends a registration payload with device pa
 		const reg = walkFields(firstBytes(fields, 19))
 		assert.equal(firstBytes(reg, 1).length, 4, 'eRegid is 4 bytes')
 		assert.deepEqual([...firstBytes(reg, 2)], [5], 'eKeytype is the 0x05 byte')
-		assert.equal(firstBytes(reg, 3).length, 32, 'eIdent is the identity public key')
+		assert.equal(firstBytes(reg, 3).length, 33, 'eIdent is the identity public key, 0x05-prefixed (HB-1035 add. 20)')
 		assert.equal(firstBytes(reg, 7).length, 16, 'buildHash is an md5 digest')
 		const props = walkFields(firstBytes(reg, 8))
 		assert.equal(Buffer.from(firstBytes(props, 1)).toString(), 'Chrome')

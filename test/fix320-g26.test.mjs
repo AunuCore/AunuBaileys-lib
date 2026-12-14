@@ -161,7 +161,12 @@ test('HB-982 add. 79: session pre-checks honour the size cap and examined budget
 	const bundle = await probe.ownPreKeyBundle({ oneTimeCount: 1 })
 	const eph = bundle.signedPreKey.keyPair.publicKey
 	const ephId = Buffer.from(eph).toString('base64')
-	const matchEntry = { indexInfo: { closed: -1 }, _chains: { [ephId]: { chainType: 2, chainKey: { counter: 0 } } } }
+	// Batch 3.0.23: the load guard judges chain shape too, so
+	// the match entry carries a well-formed chain key.
+	const matchEntry = {
+		indexInfo: { closed: -1 },
+		_chains: { [ephId]: { chainType: 2, chainKey: { counter: 0, key: Buffer.alloc(32, 7).toString('base64') }, messageKeys: {} } }
+	}
 	const buildRecord = (filler, withMatch, pad) => {
 		const sessions = {}
 		for (let i = 0; i < filler; i++) sessions[`f${i}`] = {}
@@ -182,11 +187,14 @@ test('HB-982 add. 79: session pre-checks honour the size cap and examined budget
 		await codeOf(() => storeWith(buildRecord(5000, true, 0)).decryptFromPeer('bob', 'msg', body)),
 		'signal/corrupt-session'
 	)
-	// Control: a small record with the same match keeps the
-	// legitimate pre-check verdict.
+	// Control: a small record with the same match. Batch
+	// 3.0.23's session-shape load guards judge the synthetic
+	// match entry itself unusable, so the load classification
+	// stands here too; the genuine-session pre-check verdict
+	// is covered by the fix323 signal tests.
 	assert.equal(
 		await codeOf(() => storeWith(buildRecord(3, true, 0)).decryptFromPeer('bob', 'msg', body)),
-		'signal/invalid-ciphertext'
+		'signal/corrupt-session'
 	)
 	const closedRecord = (n) => {
 		const sessions = {}

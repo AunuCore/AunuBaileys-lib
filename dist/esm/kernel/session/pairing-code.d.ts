@@ -178,6 +178,29 @@ export declare class PairingCodeManager {
     constructor(options: PairingCodeManagerOptions);
     get hasPendingPairing(): boolean;
     /**
+     * HB-676 addendum 103: the creds host is a host injection —
+     * a synchronous throw from isRegistered/getCreds/setCreds
+     * used to escape requestPairingCode raw, and a setCreds
+     * failure at the withRef staging stranded the provisional
+     * credentials (staged, no pending record, no expiry, no
+     * rollback). Every synchronous host call on the request
+     * path runs through here: a structured SessionError passes
+     * through, anything else becomes this boundary's verdict,
+     * and the call sites below roll the provisional set back
+     * on any failure after staging.
+     */
+    private callHostSync;
+    private hostIsRegistered;
+    private hostGetCreds;
+    private hostSetCreds;
+    /**
+     * HB-676 addendum 103: the registration probe at a
+     * post-staging gate — a host read failing there must
+     * roll the provisional set back before the structured
+     * failure surfaces, exactly like a query/save failure.
+     */
+    private registrationIntervenedOrRollback;
+    /**
      * The injected clock, hardened (HB-676 addendum 10): the
      * constructor can only typeof-check the clock — one that throws
      * when CALLED surfaces here as a structured SessionError instead
@@ -271,10 +294,13 @@ export declare class PairingCodeManager {
      * replaced the credentials with server-issued ones, and
      * restoring the snapshot over them — in memory or in the
      * store — would strip a live registration. Mirrors the guard
-     * expirePending carries (HB-750 add. 2). A throwing probe is
-     * NOT swallowed here: at the request's own failure gates the
-     * caller must see its failure, and an unproven registration
-     * means the rollback is owed.
+     * expirePending carries (HB-750 add. 2). HB-676 addendum
+     * 103: a probe whose host read throws proves no
+     * registration, so the rollback is still owed — the probe
+     * failure is absorbed here (the failure gate's own
+     * structured error stands) instead of escaping raw and
+     * stranding the provisional set this rollback exists to
+     * clear.
      */
     private rollbackUnlessRegistered;
     /** Persist the live credentials back over a store a racing save overwrote; best-effort (HB-819 add. 1). */

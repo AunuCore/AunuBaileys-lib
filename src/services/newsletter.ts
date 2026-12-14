@@ -359,6 +359,27 @@ export const buildForwardChannelContent = (content: ContentInput, info: Forwarde
 	return { [kind]: { ...(inner as Record<string, unknown>), forwardedNewsletter: normalized } } as ContentInput
 }
 
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 225: a revoked callable proxy throws on
+// prototype-touching probes; check liveness guarded.
+const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
+	try {
+		return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined
+	} catch {
+		return false
+	}
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> => {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -390,6 +411,19 @@ const strictNonNegativeInt = (value: unknown): number | undefined => {
 
 	const parsed = Number(value)
 	return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
+/**
+ * HB-974 addendum 44: an epoch-second field shares the tree's one
+ * wire-epoch ceiling (2100-01-01) — a creation stamp past it
+ * (MAX_SAFE included) is not a stated fact, the groups
+ * strictEpochSeconds judgement mirrored here.
+ */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+
+const strictEpochSeconds = (value: unknown): number | undefined => {
+	const parsed = strictNonNegativeInt(value)
+	return parsed !== undefined && parsed <= MAX_EPOCH_SECONDS ? parsed : undefined
 }
 
 // HB-1004 addendum 136: read one payload field, converting a
@@ -580,7 +614,9 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		// fabricating "created at epoch". A value that is not a
 		// finite non-negative integer refuses the payload instead,
 		// like getSubscribers (HB-888) does for its count.
-		const creation = strictNonNegativeInt(creationRaw)
+		// HB-974 addendum 44: a stamp past the shared epoch
+		// ceiling is unusable the same way.
+		const creation = strictEpochSeconds(creationRaw)
 		if (creation === undefined) {
 			throw new KernelError('service/invalid-response', 'newsletter metadata payload carried an unusable creation time', {})
 		}
@@ -896,7 +932,7 @@ export class NewsletterService implements DomainService {
 		// construction raw. The slot reads are pinned under a
 		// guard (the HB-975 addendum 54 shape), before the iq
 		// client is built on them.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		if (typeof port !== 'object' || port === null || isArrayValue(port)) {
 			throw new KernelError('service/invalid-request', 'NewsletterService requires a session port', {})
 		}
 
@@ -907,7 +943,7 @@ export class NewsletterService implements DomainService {
 			throw new KernelError('service/invalid-request', 'NewsletterService port.query could not be read', {})
 		}
 
-		if (typeof querySlot !== 'function') {
+		if (!isLiveFunction(querySlot)) {
 			throw new KernelError('service/invalid-request', 'NewsletterService port.query must be a function', {})
 		}
 

@@ -80,6 +80,9 @@ const startRegistered = async ({ script, creds = registeredCreds() }) => {
 	})
 	await client.connect()
 	assert.equal(client.session.state(), 'registered')
+	// HB-1035 add. 22: housekeeping launches behind the server
+	// success stanza.
+	await pushNode(rig, { tag: 'success', attrs: { t: '1700000000' }, content: [] })
 	return { rig, client }
 }
 

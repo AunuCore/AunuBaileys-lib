@@ -108,9 +108,18 @@ export interface AppStatePatchSpec {
     deviceIndex?: number;
 }
 export declare class AppStatePatcher implements DomainService {
-    private readonly port;
     private readonly keysProvider?;
     readonly name = "appstate";
+    /**
+     * HB-1004 addendum 221: the port.query slot, snapshotted
+     * and bound at construction (the PairingCodeManager
+     * shape) — the constructor used to validate the slot
+     * once and then read `this.port.query` live at every
+     * send, so a getter flipping after construction (or a
+     * mutated shared port object) threw a raw TypeError out
+     * of applyPatch/fetchCollections.
+     */
+    private readonly queryPort;
     private readonly states;
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     private readonly applyQueue;

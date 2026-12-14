@@ -622,8 +622,18 @@ export declare const unwrapMessageRecord: (input: unknown) => UnwrappedMessageRe
 export declare const buildMessageProto: (content: ContentInput, options?: MessageBuildOptions, depth?: number) => Uint8Array;
 /** Standalone encoder for the group sender-key distribution shape (message field 2). */
 export declare const buildSenderKeyDistributionProto: (groupId: string, distribution: Uint8Array) => Uint8Array;
+/**
+ * Wrap built message bytes in the own-device copy envelope
+ * (HB-1057): field 31 carrying the destination chat JID and
+ * the wrapped message, so a companion device receiving the
+ * copy files it under the destination chat as our own sent
+ * message instead of as an inbound message from ourselves.
+ */
+export declare const wrapDeviceSentMessageBytes: (protoBytes: Uint8Array, destinationJid: string) => Uint8Array;
 export interface ParsedMessage {
     content: ContentInput;
+    /** The destination chat a deviceSentMessage copy names (HB-1057): the message was sent by one of our own devices to this chat. */
+    deviceSentTo?: string;
     messageSecret?: Uint8Array;
     /**
      * The secure-meta service label, recovered by inference: the label

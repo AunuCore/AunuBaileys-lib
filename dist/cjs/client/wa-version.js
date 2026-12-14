@@ -547,9 +547,13 @@ const fetchLatestBaileysVersion = async (options = {}) => {
         // HB-1012 addendum 2: same scan as the sw.js path —
         // every pin line is considered and a candidate needs
         // positive components (a [0, 0, 0] pin used to pass as
-        // isLatest). A stale-but-positive pin stays a fresh
-        // read here: cross-validation and the resolver's
-        // monotonic floor govern what a stale pin may win.
+        // isLatest). Addendum 7: positive is not enough — the
+        // pin takes the same floor gate as the sw.js path
+        // below, so a stale pin under the bundled floor is a
+        // stale read, never a latest one. Labelling it latest
+        // let the combined fetcher hand a below-floor version
+        // to callers (and to a resolver over empty custom
+        // storage) whenever sw.js was unreachable.
         let best;
         // HB-609 addenda 51/62: a pin inside a comment or a string
         // literal is an example, not the pin — a commented or
@@ -579,7 +583,7 @@ const fetchLatestBaileysVersion = async (options = {}) => {
                 best = version;
             }
         }
-        if (best === undefined) {
+        if (best === undefined || !isLatestCandidate(best)) {
             return fallbackLatest();
         }
         return { version: best, isLatest: true };

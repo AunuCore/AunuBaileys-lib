@@ -112,6 +112,7 @@
 // Fully offline: fake SessionPorts, a fake transport rig, and temp dirs only.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHmac, generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, rename, rm, rmdir, utimes, writeFile } from 'node:fs/promises'
@@ -1375,8 +1376,11 @@ class FakeTransport {
 					continue
 				}
 
-				this.responder.acceptClientFinish(frame)
+				const finish323 = this.responder.acceptClientFinish(frame)
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish323.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 

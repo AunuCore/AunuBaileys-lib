@@ -218,7 +218,10 @@ const listMessage = (sections, rows) => {
 	for (let s = 0; s < sections; s++) {
 		const section = new ProtoWriter()
 		for (let r = 0; r < rows; r++) {
-			section.bytesField(2, new ProtoWriter().stringField(1, `R${r}`).stringField(3, `r${r}`).finish())
+			// HB-609 addendum 78 (batch 3.0.23): parse dedupes rows
+			// by id like encode, so fixture ids are distinct per
+			// section to keep both sections represented.
+			section.bytesField(2, new ProtoWriter().stringField(1, `R${s}-${r}`).stringField(3, `r${s}-${r}`).finish())
 		}
 		inner.bytesField(5, section.finish())
 	}
@@ -564,7 +567,9 @@ test('HB-970 add. 1: an oversized groupMembers list is refused after cap+1 eleme
 			await codeOfAsync(() => h.svc.send(GROUP, { text: 'x' }, { groupMembers: members })),
 			'messages/invalid-input'
 		)
-		assert.ok(reads <= 257, `member reads ${reads}`)
+		// HB-970 addendum 2 (batch 3.0.23): the cap is the
+		// 1024 roster ceiling, so cap+1 reads is 1025.
+		assert.ok(reads <= 1025, `member reads ${reads}`)
 	} finally {
 		h.svc.dispose()
 	}

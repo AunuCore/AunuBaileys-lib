@@ -30,6 +30,50 @@ import { parseMessageProto, unwrapMessageRecord } from './message-proto.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
+// HB-974 addendum 40: the epoch-ms domain the media clocks share.
+const MAX_EPOCH_MS = 4_102_444_800_000;
+// HB-1004 addenda 212/217/234/235/236: the shape probes
+// themselves throw on a revoked proxy — a value that cannot
+// answer its own shape is simply not that shape, so the
+// caller's structured verdict speaks instead of the raw
+// TypeError.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addenda 218/235 + HB-899 addendum 12: typeof answers
+// 'function' for a revoked callable, yet every call throws — a
+// dead port or unsubscribe handle must fail its verdict at
+// construction/resolution, not at first use.
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const isRecord = (value) => {
     // HB-1004 addendum 179: the shape probe itself is guarded —
     // Array.isArray on a revoked proxy throws, and an
@@ -239,10 +283,10 @@ export class ViewOnceDownloader {
     getMessage;
     constructor(download, options = {}) {
         this.download = download;
-        if (typeof download !== 'function') {
+        if (typeof download !== 'function' || !isLiveCallable(download)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader requires a download port function');
         }
-        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        if (options === null || typeof options !== 'object' || isArrayValue(options)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied');
         }
         // HB-1004 addendum 21: snapshot each option exactly
@@ -259,10 +303,22 @@ export class ViewOnceDownloader {
         catch {
             fail('view-once-invalid-options', 'ViewOnceDownloader options could not be read (an accessor threw)');
         }
-        if (recentMessages !== undefined && !(recentMessages instanceof RecentMessageStore)) {
+        // HB-1004 addendum 234: the instanceof probe itself
+        // throws on a revoked proxy — an unprobeable store
+        // takes the same structured refusal as a wrong one.
+        let recentStoreUsable = recentMessages === undefined;
+        if (!recentStoreUsable) {
+            try {
+                recentStoreUsable = recentMessages instanceof RecentMessageStore;
+            }
+            catch {
+                recentStoreUsable = false;
+            }
+        }
+        if (!recentStoreUsable) {
             fail('view-once-invalid-options', 'ViewOnceDownloader recentMessages must be a RecentMessageStore when supplied');
         }
-        if (getMessage !== undefined && typeof getMessage !== 'function') {
+        if (getMessage !== undefined && (typeof getMessage !== 'function' || !isLiveCallable(getMessage))) {
             fail('view-once-invalid-options', 'ViewOnceDownloader getMessage must be a function when supplied');
         }
         this.recentMessages = recentMessages ?? new RecentMessageStore();
@@ -285,7 +341,7 @@ export class ViewOnceDownloader {
         // matches the recent store's default capacity: a larger
         // batch could only evict itself.
         const list = [];
-        if (Array.isArray(recovered)) {
+        if (isArrayValue(recovered)) {
             // HB-1004 addendum 144: a throwing batch element
             // getter takes the structured invalid-input refusal.
             // HB-982 addendum 63: dedupe runs during the walk
@@ -324,7 +380,7 @@ export class ViewOnceDownloader {
                 }
             }
             catch (error) {
-                if (error instanceof KernelError) {
+                if (isKernelError(error)) {
                     throw error;
                 }
                 fail('view-once-invalid-input', 'onPlaceholderResend batch could not be read (an accessor threw)');
@@ -462,7 +518,7 @@ export class ViewOnceDownloader {
         catch {
             fail('view-once-invalid-input', 'downloadViewOnce requires a stored message');
         }
-        if (!messageContent || typeof messageContent !== 'object' || Array.isArray(messageContent)) {
+        if (!messageContent || typeof messageContent !== 'object' || isArrayValue(messageContent)) {
             fail('view-once-invalid-input', 'downloadViewOnce requires a stored message');
         }
         // The quoted message is validated up front with the same
@@ -483,7 +539,7 @@ export class ViewOnceDownloader {
             fail('view-once-invalid-input', 'downloadViewOnce quoted message could not be read');
         }
         if (quoted !== undefined &&
-            (!quotedContent || typeof quotedContent !== 'object' || Array.isArray(quotedContent))) {
+            (!quotedContent || typeof quotedContent !== 'object' || isArrayValue(quotedContent))) {
             fail('view-once-invalid-input', 'downloadViewOnce requires the quoted message, when supplied, to be a stored message');
         }
         // HB-1004 addendum 179: pin each identity once at the
@@ -560,7 +616,7 @@ export class ViewOnceDownloader {
                 this.rememberIfUseful(quoted, quotedPin);
             }
             catch (error) {
-                if (!(error instanceof KernelError)) {
+                if (!(isKernelError(error))) {
                     throw error;
                 }
             }
@@ -600,7 +656,7 @@ export class ViewOnceDownloader {
         // already structured is wrapped here — no raw throw
         // leaves this API without a code.
         if (refetchFailure !== undefined) {
-            if (refetchFailure instanceof KernelError) {
+            if (isKernelError(refetchFailure)) {
                 throw refetchFailure;
             }
             fail('view-once-refetch-failed', 'the view-once re-fetch port failed', {
@@ -700,7 +756,7 @@ export class ViewOnceDownloader {
             // HB-823: a structured port failure keeps its own code;
             // a raw rejection is wrapped — a port failure must not
             // escape this API without a code.
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             fail('view-once-refetch-failed', 'the view-once re-fetch port failed', {
@@ -814,7 +870,7 @@ export class ViewOnceDownloader {
         // this gate refused it as key-missing. The gate
         // passes on a usable key OR the plaintext pair,
         // and only a usable key rides into the request.
-        const hasUsableKey = mediaKey instanceof Uint8Array && trueByteLength(mediaKey) === 32;
+        const hasUsableKey = isBytes(mediaKey) && trueByteLength(mediaKey) === 32;
         if (!hasUsableKey && !isPlaintextHashPair(fileSha256, fileEncSha256)) {
             // The recorded clear error: the media key is gone, so the
             // media can never be decrypted — say so, do not guess.
@@ -876,8 +932,8 @@ export class ViewOnceDownloader {
             // and refused across the layer boundary as
             // service/invalid-request, even when key and locator
             // were perfectly usable without it.
-            ...(fileSha256 instanceof Uint8Array && trueByteLength(fileSha256) === 32 ? { fileSha256 } : {}),
-            ...(fileEncSha256 instanceof Uint8Array && trueByteLength(fileEncSha256) === 32 ? { fileEncSha256 } : {}),
+            ...(isBytes(fileSha256) && trueByteLength(fileSha256) === 32 ? { fileSha256 } : {}),
+            ...(isBytes(fileEncSha256) && trueByteLength(fileEncSha256) === 32 ? { fileEncSha256 } : {}),
             ...(hasUrl ? { url: urlInput } : {}),
             ...(hasDirectPath ? { directPath: directPathInput } : {})
         };
@@ -905,14 +961,14 @@ export class ViewOnceDownloader {
             }
         };
         const data = await startDownload().then(undefined, (error) => {
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             return fail('view-once-download-failed', 'the view-once download port failed', {
                 reason: safeErrorMessage(error)
             });
         });
-        if (!(data instanceof Uint8Array)) {
+        if (!isBytes(data)) {
             fail('view-once-invalid-response', 'the download port did not return bytes');
         }
         const result = { type: found.kind, data };
@@ -966,7 +1022,7 @@ export class ViewOnceDownloader {
 // names a blob that is its own plaintext, downloadable
 // with no media key (the download layer's HB-724 path).
 const isPlaintextHashPair = (fileSha256, fileEncSha256) => {
-    if (!(fileSha256 instanceof Uint8Array) || !(fileEncSha256 instanceof Uint8Array)) {
+    if (!isBytes(fileSha256) || !isBytes(fileEncSha256)) {
         return false;
     }
     if (trueByteLength(fileSha256) !== 32 || trueByteLength(fileEncSha256) !== 32) {
@@ -1003,15 +1059,15 @@ const snapshotMediaCredentials = (mediaInput) => {
             return undefined;
         }
     };
-    const copyBytes = (value) => value instanceof Uint8Array && trueByteLength(value) === 32 ? new Uint8Array(value) : value;
+    const copyBytes = (value) => isBytes(value) && trueByteLength(value) === 32 ? new Uint8Array(value) : value;
     const mediaKey = copyBytes(read('mediaKey'));
     const fileSha256 = copyBytes(read('fileSha256'));
     const fileEncSha256 = copyBytes(read('fileEncSha256'));
     const url = read('url');
     const directPath = read('directPath');
     const caption = read('caption');
-    const hashUsable = (value) => value === undefined || (value instanceof Uint8Array && trueByteLength(value) === 32);
-    const usable = ((mediaKey instanceof Uint8Array &&
+    const hashUsable = (value) => value === undefined || (isBytes(value) && trueByteLength(value) === 32);
+    const usable = ((isBytes(mediaKey) &&
         trueByteLength(mediaKey) === 32 &&
         hashUsable(fileSha256) &&
         hashUsable(fileEncSha256)) ||
@@ -1147,7 +1203,7 @@ const chargeCopy = (budget, nodes, bytes) => {
 /** Deep-copy plain message data (records, arrays, byte fields); other values pass through. */
 const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
     chargeCopy(budget, 1, typeof value === 'string' ? value.length : 0);
-    if (value instanceof Uint8Array) {
+    if (isBytes(value)) {
         const byteLength = trueByteLength(value);
         if (byteLength < 0) {
             fail('recent-store-invalid-message', 'the stored message carries an unmeasurable byte field');
@@ -1170,7 +1226,17 @@ const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { node
     if (existing !== undefined) {
         return existing;
     }
-    if (Array.isArray(value)) {
+    // HB-1004 addendum 217: the shape probe is guarded — a
+    // revoked byte field or array names an unreadable stored
+    // message, refused structured like an accessor throw.
+    let valueIsArray = false;
+    try {
+        valueIsArray = Array.isArray(value);
+    }
+    catch {
+        return fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+    }
+    if (valueIsArray) {
         // Refuse on the pinned length before reading elements:
         // a flat array past the remaining node budget is not
         // materialised element by element first.
@@ -1252,7 +1318,7 @@ export class RecentMessageStore {
     ttlMs;
     now;
     constructor(options = {}) {
-        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        if (options === null || typeof options !== 'object' || isArrayValue(options)) {
             fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied');
         }
         // HB-1004 addendum 130: the option reads are guarded — a
@@ -1306,6 +1372,16 @@ export class RecentMessageStore {
         // its view-once credentials) never expired.
         if (!Number.isFinite(value)) {
             return fail('recent-store-clock-failed', 'the RecentMessageStore clock returned a non-finite reading', {
+                reason: String(value)
+            });
+        }
+        // HB-974 addendum 40: a finite reading outside the
+        // epoch-ms domain is the same broken clock — storedAt
+        // past the domain pinned the entry (and its view-once
+        // credentials) beyond any TTL a recovered wall clock
+        // could reach. Fail closed like the non-finite case.
+        if (value < 0 || value > MAX_EPOCH_MS) {
+            return fail('recent-store-clock-failed', 'the RecentMessageStore clock returned a reading outside the epoch-ms domain', {
                 reason: String(value)
             });
         }
@@ -1423,7 +1499,7 @@ export class RecentMessageStore {
  * recover nothing and yield undefined.
  */
 export const extractViewOnceFromRawMessage = (rawBytes, base) => {
-    if (!(rawBytes instanceof Uint8Array) || trueByteLength(rawBytes) <= 0) {
+    if (!isBytes(rawBytes) || trueByteLength(rawBytes) <= 0) {
         return undefined;
     }
     // HB-1004 addendum 38: snapshot the base fields exactly

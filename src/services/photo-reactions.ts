@@ -35,7 +35,7 @@ import { BoundedMap } from '../store/bounded-map.js'
 import { parseInteropJid } from './interop.js'
 import { isValidMediaDirectPath } from './media.js'
 import { buildMessageProto, isDigitUserAddress, type ContentInput, type MessageKeyInput, type StickerInput } from './message-proto.js'
-import { isWebPBuffer, webpCanvasSize } from './sticker-exif.js'
+import { isWebPBuffer, webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
@@ -49,6 +49,8 @@ const MAX_STICKER_REACTION_INPUT = 1024
 export const PHOTO_REACTION_CACHE_TTL_MS = 6 * 60 * 60 * 1_000
 /** Recorded tap freshness window: reactions older than 60 seconds are ignored. */
 export const REACTION_TAP_MAX_AGE_MS = 60_000
+// HB-974 addendum 40: the epoch-ms domain the media clocks share.
+const MAX_EPOCH_MS = 4_102_444_800_000
 const MAX_UPLOAD_CACHE_ENTRIES = 500
 const MAX_COOLDOWN_ENTRIES = 1_000
 const MAX_DELAY_MS = 60_000
@@ -82,11 +84,55 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2
 // read — a throwing then getter (or a revoked proxy)
 // escaped as a raw throw wherever the value was judged a
 // thenable. The read is guarded once, here.
+
 const tryReadThen = (value: unknown): { ok: boolean; then: unknown } => {
 	try {
 		return { ok: true, then: (value as { then?: unknown }).then }
 	} catch {
 		return { ok: false, then: undefined }
+	}
+}
+
+
+// HB-1004 addenda 212/217/234/235/236: the shape probes
+// themselves throw on a revoked proxy — a value that cannot
+// answer its own shape is simply not that shape, so the
+// caller's structured verdict speaks instead of the raw
+// TypeError.
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addenda 218/235 + HB-899 addendum 12: typeof answers
+// 'function' for a revoked callable, yet every call throws — a
+// dead port or unsubscribe handle must fail its verdict at
+// construction/resolution, not at first use.
+const isLiveCallable = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
 	}
 }
 
@@ -151,31 +197,17 @@ export const isAnimatedWebp = (bytes: unknown): boolean => {
 		return false
 	}
 
-	const data = bytes as Uint8Array
-	// Walk the RIFF chunks: FourCC + little-endian size, padded to even.
-	let offset = 12
-	while (offset + 8 <= data.length) {
-		const fourCc = String.fromCharCode(data[offset] as number, data[offset + 1] as number, data[offset + 2] as number, data[offset + 3] as number)
-		const size = (data[offset + 4] as number) | ((data[offset + 5] as number) << 8) | ((data[offset + 6] as number) << 16) | ((data[offset + 7] as number) << 24)
-		if (fourCc === 'ANIM') {
-			return true
-		}
-
-		if (fourCc === 'VP8X' && size >= 1) {
-			const flags = data[offset + 8] as number
-			if ((flags & 0x02) !== 0) {
-				return true
-			}
-		}
-
-		if (size < 0) {
-			return false
-		}
-
-		offset += 8 + size + (size % 2)
+	// HB-1004 addendum 213: one container analysis backs the
+	// animation verdict — the local walk read the view's own
+	// (shadowable) length, so a shadow length flipped the
+	// verdict and an inflated one unbound the walk past the
+	// true end. The sticker-exif analysis measures the
+	// intrinsic length and judges the whole container.
+	try {
+		return webpIsAnimated(bytes as Uint8Array)
+	} catch {
+		return false
 	}
-
-	return false
 }
 
 // ---- reaction sender -----------------------------------------------------------
@@ -209,7 +241,7 @@ const hostRead = <T>(read: () => T, code: string, message: string): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -401,7 +433,7 @@ const MAX_MENTIONS = 256
 const MAX_MENTIONS_EXAMINED = MAX_MENTIONS * 64
 
 const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
-	if (value instanceof Uint8Array) {
+	if (isBytes(value)) {
 		if (intrinsicByteLength(value) < 0) {
 			fail('photo-reaction-invalid-input', 'the sticker descriptor carried an unreadable byte field')
 		}
@@ -417,7 +449,7 @@ const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
 		fail('photo-reaction-invalid-input', 'the sticker descriptor nested too deeply to snapshot')
 	}
 
-	if (Array.isArray(value)) {
+	if (isArrayValue(value)) {
 		const length = value.length
 		const out: unknown[] = []
 		const take = Math.min(length, MAX_DESCRIPTOR_CLONE_KEYS)
@@ -450,7 +482,7 @@ const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
 // addresses to a silent partial set, and 300 unique
 // addresses passed as 256 instead of refusing.
 const snapshotMentions = (value: unknown): unknown => {
-	if (!Array.isArray(value)) {
+	if (!isArrayValue(value)) {
 		return cloneDescriptorValue(value, 0)
 	}
 
@@ -496,7 +528,7 @@ const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
 		try {
 			copy[field] = field === 'mentions' ? snapshotMentions(value) : cloneDescriptorValue(value, 0)
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -546,13 +578,13 @@ export class PhotoReactions {
 		// retaining the caller's options object let a later
 		// mutation swap the upload/send ports mid-flight.
 		// HB-975 addendum 26: an array is not an options record.
-		const optionsRecord = options && typeof options === 'object' && !Array.isArray(options) ? options : undefined
+		const optionsRecord = options && typeof options === 'object' && !isArrayValue(options) ? options : undefined
 		const upload = hostRead(() => (optionsRecord ? optionsRecord.upload : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)')
 		const send = hostRead(() => (optionsRecord ? optionsRecord.send : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)')
 		const convertToSticker = hostRead(() => (optionsRecord ? optionsRecord.convertToSticker : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)')
 		const sleepOption = hostRead(() => (optionsRecord ? optionsRecord.sleep : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)')
 		const nowOption = hostRead(() => (optionsRecord ? optionsRecord.now : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)')
-		if (typeof upload !== 'function' || typeof send !== 'function') {
+		if (typeof upload !== 'function' || !isLiveCallable(upload) || typeof send !== 'function' || !isLiveCallable(send)) {
 			fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports')
 		}
 
@@ -560,11 +592,11 @@ export class PhotoReactions {
 		// the upload/send ports — a truthy non-function sleep used
 		// to pass construction and escape the send loop as a raw
 		// "sleep is not a function" TypeError with no code.
-		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
+		if (sleepOption !== undefined && (typeof sleepOption !== 'function' || !isLiveCallable(sleepOption))) {
 			fail('photo-reaction-invalid-options', 'PhotoReactions sleep must be a function when supplied')
 		}
 
-		if (convertToSticker !== undefined && typeof convertToSticker !== 'function') {
+		if (convertToSticker !== undefined && (typeof convertToSticker !== 'function' || !isLiveCallable(convertToSticker))) {
 			fail('photo-reaction-invalid-options', 'PhotoReactions convertToSticker must be a function when supplied')
 		}
 
@@ -683,7 +715,7 @@ export class PhotoReactions {
 						{ count: examined, max: MAX_STICKER_REACTION_INPUT }
 					)
 				}
-				const itemByteLength = item instanceof Uint8Array ? intrinsicByteLength(item) : -1
+				const itemByteLength = isBytes(item) ? intrinsicByteLength(item) : -1
 				if (itemByteLength <= 0) {
 					fail('photo-reaction-invalid-input', 'every sticker must be a non-empty Uint8Array')
 				}
@@ -724,7 +756,7 @@ export class PhotoReactions {
 				}
 			}
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -783,7 +815,7 @@ export class PhotoReactions {
 			try {
 				await adoptThenable(this.options.send(target.chat, { sticker }))
 			} catch (error) {
-				if (error instanceof KernelError) {
+				if (isKernelError(error)) {
 					throw error
 				}
 
@@ -995,7 +1027,7 @@ export class PhotoReactions {
 		}
 
 		const descriptorSha256: Uint8Array =
-			descriptor.fileSha256 instanceof Uint8Array && descriptor.fileSha256.length === 32
+			isBytes(descriptor.fileSha256) && descriptor.fileSha256.length === 32
 				? descriptor.fileSha256
 				: fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying no 32-byte fileSha256')
 
@@ -1021,12 +1053,12 @@ export class PhotoReactions {
 
 		if (
 			descriptor.fileEncSha256 !== undefined &&
-			(!(descriptor.fileEncSha256 instanceof Uint8Array) || descriptor.fileEncSha256.length !== 32)
+			(!isBytes(descriptor.fileEncSha256) || descriptor.fileEncSha256.length !== 32)
 		) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a fileEncSha256 that is not 32 bytes')
 		}
 
-		if (descriptor.mediaKey !== undefined && (!(descriptor.mediaKey instanceof Uint8Array) || descriptor.mediaKey.length !== 32)) {
+		if (descriptor.mediaKey !== undefined && (!isBytes(descriptor.mediaKey) || descriptor.mediaKey.length !== 32)) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a mediaKey that is not 32 bytes')
 		}
 
@@ -1082,7 +1114,7 @@ export class PhotoReactions {
 
 		if (
 			descriptor.jpegThumbnail !== undefined &&
-			(!(descriptor.jpegThumbnail instanceof Uint8Array) || descriptor.jpegThumbnail.length === 0)
+			(!isBytes(descriptor.jpegThumbnail) || descriptor.jpegThumbnail.length === 0)
 		) {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a jpegThumbnail that is not non-empty bytes')
 		}
@@ -1209,7 +1241,7 @@ export class ReactionTapWatcher {
 			source && typeof source === 'object' && !sourceIsArray
 				? hostRead(() => (source as ReactionTapSource).onReaction, 'reaction-tap-invalid-options', 'ReactionTapWatcher source could not be read (an accessor threw)')
 				: undefined
-		if (typeof onReaction !== 'function' || typeof handler !== 'function') {
+		if (typeof onReaction !== 'function' || !isLiveCallable(onReaction) || typeof handler !== 'function' || !isLiveCallable(handler)) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler')
 		}
 
@@ -1234,7 +1266,7 @@ export class ReactionTapWatcher {
 		const allow = hostRead(() => options.allow, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
 		const cooldownMs = hostRead(() => options.cooldownMs, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
 		const nowOption = hostRead(() => options.now, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
-		if (allow !== undefined && typeof allow !== 'function') {
+		if (allow !== undefined && (typeof allow !== 'function' || !isLiveCallable(allow))) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher allow must be a function when present')
 		}
 
@@ -1285,7 +1317,7 @@ export class ReactionTapWatcher {
 		} else if (typeof thenRead.then === 'function') {
 			void Promise.resolve(subscribed as Promise<unknown>).then(
 				(resolved) => {
-					if (typeof resolved !== 'function') {
+					if (typeof resolved !== 'function' || !isLiveCallable(resolved)) {
 						// HB-899 addendum 9: an async answer that is
 						// not an unsubscribe leaves the handler
 						// registered with no way to release it —
@@ -1360,7 +1392,11 @@ export class ReactionTapWatcher {
 			return Date.now()
 		}
 
-		return Number.isFinite(value) ? value : Date.now()
+		// HB-974 addendum 40: a finite reading outside the
+		// epoch-ms domain made every fresh tap read as stale
+		// and drop silently — degrade to the wall clock like
+		// a non-finite reading.
+		return Number.isFinite(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now()
 	}
 
 	private handle(event: ReactionTapEvent, handler: (event: ReactionTapEvent) => void | Promise<void>): void {
@@ -1390,6 +1426,14 @@ export class ReactionTapWatcher {
 			removed = event.removed
 			timestampMs = event.timestampMs
 		} catch {
+			return
+		}
+
+		// HB-676 addendum 105: removed is a boolean in the tap
+		// contract — a truthy non-boolean is a malformed event,
+		// dropped like an unreadable one, not judged a live tap
+		// the handler then reacts to after a withdrawal.
+		if (removed !== undefined && typeof removed !== 'boolean') {
 			return
 		}
 

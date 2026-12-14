@@ -44,13 +44,52 @@ const typedArraySubarray = Uint8Array.prototype.subarray as (this: Uint8Array, b
 
 const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array => typedArraySubarray.call(bytes, begin, end)
 
+// HB-1004 addendum 219: shape probes must survive a revoked
+// Proxy — `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once the
+// proxy is revoked. A value that cannot answer its own shape
+// is simply not that shape: false here lets every site's
+// structured refusal (or the extractor's shapeless verdict)
+// speak instead of the raw throw.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isByteArray = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isErrorValue = (value: unknown): value is Error => {
+	try {
+		return value instanceof Error
+	} catch {
+		return false
+	}
+}
+
+const isSessionError = (value: unknown): value is SessionError => {
+	try {
+		return value instanceof SessionError
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addenda 134/141: read one host-supplied value, converting
 // a throwing getter into the structured refusal for that boundary.
 const hostRead = <T>(read: () => T, code: string, message: string): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof SessionError) {
+		if (isSessionError(error)) {
 			throw error
 		}
 
@@ -341,16 +380,16 @@ export const buildPairingCompanionHelloNode = (input: {
 	// code verbatim, values normalizePairingPhone and
 	// validatePairingCustomCode both refuse. Route through them
 	// so the stanza only ever carries the normalized forms.
-	const phoneInput: unknown = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.phone : undefined), 'bad-pairing-phone', 'a pairing phone number could not be read (an accessor threw)')
-	const codeInput: unknown = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.code : undefined), 'bad-pairing-code', 'a pairing code could not be read (an accessor threw)')
-	const ephemeralPublicKey = hostRead(() => (input && typeof input === 'object' && !Array.isArray(input) ? input.ephemeralPublicKey : undefined), 'bad-pairing-ephemeral', 'a pairing ephemeral public key could not be read (an accessor threw)')
+	const phoneInput: unknown = hostRead(() => (input && typeof input === 'object' && !isArrayValue(input) ? input.phone : undefined), 'bad-pairing-phone', 'a pairing phone number could not be read (an accessor threw)')
+	const codeInput: unknown = hostRead(() => (input && typeof input === 'object' && !isArrayValue(input) ? input.code : undefined), 'bad-pairing-code', 'a pairing code could not be read (an accessor threw)')
+	const ephemeralPublicKey = hostRead(() => (input && typeof input === 'object' && !isArrayValue(input) ? input.ephemeralPublicKey : undefined), 'bad-pairing-ephemeral', 'a pairing ephemeral public key could not be read (an accessor threw)')
 	const phone = normalizePairingPhone(phoneInput)
 	const code = validatePairingCustomCode(codeInput)
 
 	// HB-1004 addendum 72: judge the intrinsic view length, not a
 	// shadowable own `length` — a 1-byte view claiming 32 used to
 	// pass and Buffer.from copied bytes from outside it.
-	if (!(ephemeralPublicKey instanceof Uint8Array) || intrinsicByteLength(ephemeralPublicKey) !== 32) {
+	if (!isByteArray(ephemeralPublicKey) || intrinsicByteLength(ephemeralPublicKey) !== 32) {
 		throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array')
 	}
 
@@ -411,7 +450,7 @@ const childEntriesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots)
 	}
 
 	const content = snapshotNode(node, snapshots).content
-	return Array.isArray(content) ? content : []
+	return isArrayValue(content) ? content : []
 }
 
 const isChildNode = (entry: unknown, snapshots?: NodeSnapshots): entry is BinaryNode =>
@@ -477,7 +516,7 @@ const bytesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): Buffe
 	}
 
 	const content = snapshotNode(node, snapshots).content
-	if (content instanceof Uint8Array) {
+	if (isByteArray(content)) {
 		return refToBuffer(content)
 	}
 
@@ -574,7 +613,7 @@ export const buildCompanionFinishNode = (ref: PairingRefInput): BinaryNode => {
 		throw new SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes')
 	}
 
-	const bytes = typeof ref === 'string' || ref instanceof Uint8Array ? refToBuffer(ref) : undefined
+	const bytes = typeof ref === 'string' || isByteArray(ref) ? refToBuffer(ref) : undefined
 	if (bytes === undefined) {
 		throw new SessionError('bad-pairing-ref', 'a pairing reference must be a non-empty string without whitespace, or non-empty bytes')
 	}
@@ -634,7 +673,7 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 	// A thrown Error is not an attrs record: only stanza attrs it
 	// explicitly carries count — its own `code` property is a library
 	// error code, never a stanza code, and must not be reclassified.
-	if (input instanceof Error) {
+	if (isErrorValue(input)) {
 		let carried: unknown
 		try {
 			carried = (input as Error & { attrs?: unknown }).attrs
@@ -870,7 +909,7 @@ export class PairingCodeManager {
 	private readonly savesInFlight = new Set<Promise<void>>()
 
 	constructor(options: PairingCodeManagerOptions) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host')
 		}
 
@@ -900,7 +939,7 @@ export class PairingCodeManager {
 		const port = hostRead(() => options.port, 'bad-pairing-code-options', optFail) as PairingCodePort | undefined
 		const portQuery = hostRead(() => (port && typeof port === 'object' ? port.query : undefined), 'bad-pairing-code-options', optFail)
 		const portSendNode = hostRead(() => (port && typeof port === 'object' ? port.sendNode : undefined), 'bad-pairing-code-options', optFail)
-		if (!port || typeof port !== 'object' || Array.isArray(port) || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
+		if (!port || typeof port !== 'object' || isArrayValue(port) || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions')
 		}
 
@@ -912,7 +951,7 @@ export class PairingCodeManager {
 		if (
 			!host ||
 			typeof host !== 'object' ||
-			Array.isArray(host) ||
+			isArrayValue(host) ||
 			typeof hostGetCreds !== 'function' ||
 			typeof hostSetCreds !== 'function' ||
 			typeof hostSaveCreds !== 'function' ||
@@ -956,6 +995,60 @@ export class PairingCodeManager {
 
 	get hasPendingPairing(): boolean {
 		return this.pending !== undefined
+	}
+
+	/**
+	 * HB-676 addendum 103: the creds host is a host injection —
+	 * a synchronous throw from isRegistered/getCreds/setCreds
+	 * used to escape requestPairingCode raw, and a setCreds
+	 * failure at the withRef staging stranded the provisional
+	 * credentials (staged, no pending record, no expiry, no
+	 * rollback). Every synchronous host call on the request
+	 * path runs through here: a structured SessionError passes
+	 * through, anything else becomes this boundary's verdict,
+	 * and the call sites below roll the provisional set back
+	 * on any failure after staging.
+	 */
+	private callHostSync<T>(call: () => T, operation: string): T {
+		try {
+			return call()
+		} catch (error) {
+			if (isSessionError(error)) {
+				throw error
+			}
+
+			throw new SessionError('pairing-host-failed', `the pairing creds host threw when "${operation}" was called`, {
+				operation,
+				reason: safeErrorMessage(error)
+			})
+		}
+	}
+
+	private hostIsRegistered(): boolean {
+		return this.callHostSync(() => this.host.isRegistered(), 'isRegistered') === true
+	}
+
+	private hostGetCreds(): Credentials | undefined {
+		return this.callHostSync(() => this.host.getCreds(), 'getCreds')
+	}
+
+	private hostSetCreds(creds: Credentials | undefined): void {
+		this.callHostSync(() => this.host.setCreds(creds), 'setCreds')
+	}
+
+	/**
+	 * HB-676 addendum 103: the registration probe at a
+	 * post-staging gate — a host read failing there must
+	 * roll the provisional set back before the structured
+	 * failure surfaces, exactly like a query/save failure.
+	 */
+	private async registrationIntervenedOrRollback(snapshot: Credentials, code: string): Promise<boolean> {
+		try {
+			return this.registrationIntervened(code)
+		} catch (error) {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw error
+		}
 	}
 
 	/**
@@ -1050,15 +1143,17 @@ export class PairingCodeManager {
 		// HB-729 addendum 9: only a literal true is a
 		// registration — a truthy non-boolean host answer
 		// (the string 'false') refused every pairing-code
-		// request as already-registered.
-		if (this.host.isRegistered() === true) {
+		// request as already-registered. HB-676 addendum
+		// 103: the probe runs through callHostSync — a host
+		// throwing here used to escape raw.
+		if (this.hostIsRegistered()) {
 			throw new PairingConflictError('this client is already registered; a pairing code cannot be requested', { reason: 'registered' })
 		}
 
 		const phone = normalizePairingPhone(phoneInput)
 		const code = customCode !== undefined ? validatePairingCustomCode(customCode) : generatePairingCode()
 
-		const base = this.host.getCreds()
+		const base = this.hostGetCreds()
 		if (!base) {
 			throw new SessionError('no-credentials', 'credentials were not loaded before requesting a pairing code')
 		}
@@ -1074,7 +1169,17 @@ export class PairingCodeManager {
 		// used to be re-read after the query, so a host mutating it
 		// mid-flight rewrote the saved code/me.
 		const provisionalSnapshot = snapshotCredentials(provisional)
-		this.host.setCreds(provisional)
+		// HB-676 addendum 103: a setCreds failure at staging
+		// rolls back like every other pre-pending failure —
+		// the host may have taken the provisional set before
+		// throwing, and leaving it staged strands it with
+		// no pending record and no expiry.
+		try {
+			this.hostSetCreds(provisional)
+		} catch (error) {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw error
+		}
 
 		let response: BinaryNode
 		try {
@@ -1096,7 +1201,7 @@ export class PairingCodeManager {
 			throw err
 		}
 
-		if (this.registrationIntervened(code)) {
+		if (await this.registrationIntervenedOrRollback(snapshot, code)) {
 			// A QR pairing completed while the companion-hello query
 			// was in flight (HB-819): the live credentials are the
 			// server-issued registered ones. The provisional set this
@@ -1149,7 +1254,17 @@ export class PairingCodeManager {
 		const withRef = snapshotCredentials(provisionalSnapshot)
 		withRef.pairingCodeRef = Buffer.from(ref)
 		withRef.pairingCodeGeneratedAt = generatedAt
-		this.host.setCreds(withRef)
+		// HB-676 addendum 103: the second staging is the
+		// stranding site — setCreds succeeding on the
+		// provisional set and throwing here used to leave
+		// provisional credentials in the host with no
+		// pending record, no expiry timer and no rollback.
+		try {
+			this.hostSetCreds(withRef)
+		} catch (error) {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw error
+		}
 		try {
 			await this.saveCredsBounded(snapshotCredentials(withRef))
 		} catch (err) {
@@ -1157,14 +1272,23 @@ export class PairingCodeManager {
 			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${safeErrorMessage(err)}`)
 		}
 
-		if (this.registrationIntervened(code)) {
+		if (await this.registrationIntervenedOrRollback(snapshot, code)) {
 			// Registration intervened while the provisional
 			// credentials were being persisted (HB-819): the save
 			// above may have landed over the registered set in the
 			// store, so persist the live (registered) credentials
 			// back before refusing — and never create the pending
 			// state for a pairing that has already completed.
-			const live = this.host.getCreds()
+			// HB-676 addendum 103: the repair read is
+			// best-effort — a host failing it must not replace
+			// the structured refusal below.
+			let live: Credentials | undefined
+			try {
+				live = this.hostGetCreds()
+			} catch {
+				live = undefined
+			}
+
 			if (live) {
 				try {
 					await this.saveCredsBounded(snapshotCredentials(live))
@@ -1679,7 +1803,16 @@ export class PairingCodeManager {
 			return
 		}
 
-		const live = this.host.getCreds()
+		// HB-676 addendum 103: this runs from a promise
+		// continuation — a throwing host read here would
+		// orphan as an unhandled rejection. The repair is
+		// best-effort; an unreadable host simply draws none.
+		let live: Credentials | undefined
+		try {
+			live = this.hostGetCreds()
+		} catch {
+			return
+		}
 		if (live === undefined || sameCredentialsSnapshot(live, lateSnapshot)) {
 			return
 		}
@@ -1697,13 +1830,23 @@ export class PairingCodeManager {
 	 * replaced the credentials with server-issued ones, and
 	 * restoring the snapshot over them — in memory or in the
 	 * store — would strip a live registration. Mirrors the guard
-	 * expirePending carries (HB-750 add. 2). A throwing probe is
-	 * NOT swallowed here: at the request's own failure gates the
-	 * caller must see its failure, and an unproven registration
-	 * means the rollback is owed.
+	 * expirePending carries (HB-750 add. 2). HB-676 addendum
+	 * 103: a probe whose host read throws proves no
+	 * registration, so the rollback is still owed — the probe
+	 * failure is absorbed here (the failure gate's own
+	 * structured error stands) instead of escaping raw and
+	 * stranding the provisional set this rollback exists to
+	 * clear.
 	 */
 	private async rollbackUnlessRegistered(snapshot: Credentials | undefined, stagedCode: string): Promise<void> {
-		if (this.registrationIntervened(stagedCode)) {
+		let intervened = false
+		try {
+			intervened = this.registrationIntervened(stagedCode)
+		} catch {
+			intervened = false
+		}
+
+		if (intervened) {
 			return
 		}
 
@@ -1714,15 +1857,33 @@ export class PairingCodeManager {
 		// the store diverged from the live registered credentials
 		// in memory. Re-check after the save lands and repair the
 		// store with the live set, mirroring the post-save gate on
-		// the success path.
-		if (this.registrationIntervened(stagedCode)) {
+		// the success path. HB-676 addendum 103: a re-check
+		// whose host read throws proves no late registration —
+		// the rollback already landed and stands.
+		let intervenedAfter = false
+		try {
+			intervenedAfter = this.registrationIntervened(stagedCode)
+		} catch {
+			intervenedAfter = false
+		}
+
+		if (intervenedAfter) {
 			await this.repairStoreWithLiveCreds()
 		}
 	}
 
 	/** Persist the live credentials back over a store a racing save overwrote; best-effort (HB-819 add. 1). */
 	private async repairStoreWithLiveCreds(): Promise<void> {
-		const live = this.host.getCreds()
+		// HB-676 addendum 103: the repair read is best-effort
+		// like the repair save — a throwing host read must
+		// not escape the rollback that already landed.
+		let live: Credentials | undefined
+		try {
+			live = this.hostGetCreds()
+		} catch {
+			return
+		}
+
 		if (live) {
 			try {
 				await this.saveCredsBounded(snapshotCredentials(live))
@@ -1752,12 +1913,23 @@ export class PairingCodeManager {
 	 * before.
 	 */
 	private registrationIntervened(stagedCode: string): boolean {
-		const live = this.host.getCreds()
-		return (
-			live !== undefined &&
-			live.pairingCode !== stagedCode &&
-			live.me !== undefined &&
-			!hasProvisionalPairingMarkers(live)
+		// HB-676 addendum 103: the probe read runs through
+		// callHostSync, so a throwing host surfaces the
+		// structured pairing-host-failed verdict; callers
+		// that must not strand staged credentials catch it
+		// and roll back (see rollbackUnlessRegistered).
+		const live = this.hostGetCreds()
+		// The live set's own field reads take the same
+		// structured verdict — a throwing getter on the
+		// host's credentials object is a host read failure,
+		// not a raw escape from the probe.
+		return this.callHostSync(
+			() =>
+				live !== undefined &&
+				live.pairingCode !== stagedCode &&
+				live.me !== undefined &&
+				!hasProvisionalPairingMarkers(live),
+			'getCreds'
 		)
 	}
 
@@ -1773,7 +1945,11 @@ export class PairingCodeManager {
 	 * persistence failure.
 	 */
 	private async rollbackTo(snapshot: Credentials | undefined): Promise<void> {
-		this.host.setCreds(snapshot ? snapshotCredentials(snapshot) : undefined)
+		// HB-676 addendum 103: the restore write runs through
+		// callHostSync — a throwing host surfaces the
+		// structured verdict instead of a raw throw out of
+		// the rollback itself.
+		this.hostSetCreds(snapshot ? snapshotCredentials(snapshot) : undefined)
 		if (snapshot) {
 			try {
 				await this.saveCredsBounded(snapshotCredentials(snapshot))

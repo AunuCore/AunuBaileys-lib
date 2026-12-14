@@ -756,16 +756,18 @@ test('HB-912 addendum 7: the groups description emit carries the id its wire wri
 	assert.equal(setEmit.description, 'Baru')
 	assert.equal(setEmit.descriptionId, descAttrs.id)
 
-	// The delete forms state no description and no id.
+	// The delete forms state no id; since HB-912 addendum 11
+	// (batch 3.0.23) they state description: null, the merge's
+	// delete form, instead of naming no description at all.
 	await groups.updateDescription('111@g.us')
 	assert.equal(descAttrs.delete, 'true')
 	assert.equal('id' in descAttrs, false)
 	const deleteEmit = updates.at(-1).groups[0]
-	assert.equal('description' in deleteEmit, false)
+	assert.equal(deleteEmit.description, null)
 	assert.equal('descriptionId' in deleteEmit, false)
 	await groups.updateDescription('111@g.us', '')
 	const emptyEmit = updates.at(-1).groups[0]
-	assert.equal('description' in emptyEmit, false)
+	assert.equal(emptyEmit.description, null)
 	assert.equal('descriptionId' in emptyEmit, false)
 	groups.dispose()
 
@@ -836,18 +838,23 @@ test('HB-795 addendum 39: a shared bus registration survives until its last hand
 	assert.equal(calls, 3)
 	assert.equal(bus.listenerCount('x'), 0)
 
-	// off() by handler removes the shared registration
-	// outright; spent handles cannot delete a newer one.
+	// HB-795 addendum 50 (batch 3.0.23): off() by handler removes
+	// ONE shared instance (removeListener semantics), not the
+	// whole registration; spent handles cannot delete a newer one.
 	const h3 = bus.on('x', handler)
 	const h4 = bus.on('x', handler)
 	bus.off('x', handler)
 	bus.emit('x', {})
-	assert.equal(calls, 3)
+	assert.equal(calls, 4)
+	assert.equal(bus.listenerCount('x'), 1)
 	const h5 = bus.on('x', handler)
 	h3()
 	h4()
 	bus.emit('x', {})
+	// off() spent one instance anonymously; h3+h4 spend the two
+	// remaining refs (h4's and h5's), so the record is gone.
 	assert.equal(calls, 4)
+	assert.equal(bus.listenerCount('x'), 0)
 	h5()
 
 	// Control: distinct handlers stay independent.

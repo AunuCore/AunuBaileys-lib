@@ -57,6 +57,14 @@ const rigScript = (node) => {
 
 const presences = (rig) => rig.receivedNodes.filter((node) => node.tag === 'presence')
 
+// HB-1035 add. 22: housekeeping launches behind the server
+// success stanza; wait for the rig-side handshake to finish
+// before pushing it.
+const sendSuccess = async (rig) => {
+	await waitFor(() => rig.clientPayloads.length >= 1, 'rig handshake finished')
+	rig.sendNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })
+}
+
 const iqIndex = (rig, xmlns, childTag) =>
 	rig.receivedNodes.findIndex(
 		(node) =>
@@ -82,6 +90,7 @@ test('HB-1035 add. 14: an unnamed registered session still announces presence av
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
+		await sendSuccess(rig)
 		await waitFor(() => presences(rig).length >= 1, 'presence announcement')
 		const presence = presences(rig)[0]
 		assert.equal(presence.attrs.type, 'available')
@@ -108,6 +117,7 @@ test('HB-1035 add. 14: a named session announces presence with its name, in reco
 	})
 	try {
 		await client.connect()
+		await sendSuccess(rig)
 		await waitFor(() => presences(rig).length >= 1, 'presence announcement')
 		const presence = presences(rig)[0]
 		assert.equal(presence.attrs.type, 'available')
@@ -169,6 +179,10 @@ test('HB-1035 add. 14: a name arriving at pairing completion is announced on the
 			me: { id: '12345@s.whatsapp.net', name: 'Paired Name' }
 		})
 		assert.equal(client.session.state(), 'registered')
+		// The success stanza follows pair-success on the wire;
+		// housekeeping (and the presence announcement) launches
+		// behind it (HB-1035 add. 22).
+		await sendSuccess(rig)
 		await waitFor(() => presences(rig).length >= 1, 'presence after pairing')
 		assert.equal(presences(rig)[0].attrs.type, 'available')
 		assert.equal(presences(rig)[0].attrs.name, 'Paired Name', 'the name learned at pairing rides the announcement')

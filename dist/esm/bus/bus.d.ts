@@ -15,7 +15,7 @@ export declare class TypedBus<Events extends Record<string, unknown>> {
      * listenerCount(null) answered 0 as if the name were real.
      */
     private assertEvent;
-    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. */
+    /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. HB-1004 addendum 215: the handler verdict probes liveness — a revoked callable Proxy registered as a listener that never ran while listenerCount reported it live. */
     private assertRegistration;
     get isDisposed(): boolean;
     /** Subscribe; returns an unsubscribe function. */

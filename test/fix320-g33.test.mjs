@@ -284,7 +284,11 @@ test('HB-636 addendum 30 (fix320-skipped-slot-counter-invariant): a slot at the 
 				chain.messageKeys = withSlot ? { 1: mk1.toString('base64') } : {}
 			}
 		}
-		await aliceStore.saveSession('bob.1', JSON.stringify(rec))
+		// HB-636 add. 33 (batch 3.0.23): the save guard mirrors
+		// the load guard, so the slot-at-counter record is
+		// injected at load — the shape a torn write leaves.
+		const crafted = JSON.stringify(rec)
+		aliceStore.loadSession = async () => crafted
 	}
 	// Genuine replay control.
 	{

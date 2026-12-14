@@ -35,6 +35,16 @@ export declare class ChatsService implements DomainService {
     start(): void;
     dispose(): void;
     private apply;
+    /**
+     * HB-1004 addendum 209: forward one event through
+     * the bound snapshot, isolated — a host emit that
+     * throws synchronously (or returns a rejecting
+     * thenable) loses this event only; it must never
+     * fail a call whose patch already landed, nor skip
+     * the modifications behind it in the same call (the
+     * group-service shape).
+     */
+    private emitEvent;
     /** Apply one chat modification: every key present is applied, in the order below. */
     chatModify(jid: string, mod: ChatModification): Promise<void>;
     archiveChat(jid: string, archived: boolean): Promise<void>;

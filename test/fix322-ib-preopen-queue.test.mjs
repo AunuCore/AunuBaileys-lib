@@ -198,7 +198,11 @@ const rawPair = () => {
 
 test('HB-1035 add. 14: ib stanzas arriving before open are queued and replayed after open', async () => {
 	const rig = makeRig()
+	// HB-1035 add. 22: housekeeping (and the ib replay riding
+	// it) launches behind the success stanza — the rig sends
+	// one in the same early-frame window.
 	rig.earlyStanzas = [
+		{ tag: 'success', attrs: { t: '1700000000' }, content: [] },
 		{ tag: 'ib', attrs: {}, content: [{ tag: 'offline_preview', attrs: {} }] },
 		{ tag: 'ib', attrs: {}, content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '222' } }] }
 	]
@@ -248,6 +252,7 @@ test('HB-1035 add. 14: ib stanzas arriving before open are queued and replayed a
 test('HB-1035 add. 14: a peer-spoofed pre-open ib is never queued', async () => {
 	const rig = makeRig()
 	rig.earlyStanzas = [
+		{ tag: 'success', attrs: { t: '1700000000' }, content: [] },
 		{
 			tag: 'ib',
 			attrs: { from: '999@s.whatsapp.net' },

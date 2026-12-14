@@ -386,18 +386,21 @@ test('HB-960 add. 1: oversize content failing the proto writer is permanent — 
 // ---- HB-970 --------------------------------------------------------------------
 
 test('HB-970: groupMembers above the cap is refused up front; a list at the cap still sends', async () => {
+	// HB-970 addendum 2 (batch 3.0.23): the cap aligned with
+	// the recorded roster ceiling — 1024, not 256 — so the
+	// refusal/at-cap counts move with it.
 	const { port, service } = makeService()
 	const members = (count) => Array.from({ length: count }, (_, i) => `628${10000 + i}@s.whatsapp.net`)
 	await assert.rejects(
-		service.send(GROUP, { text: 'grup' }, { groupMembers: members(257) }),
+		service.send(GROUP, { text: 'grup' }, { groupMembers: members(1025) }),
 		(err) => err instanceof KernelError && err.code === 'messages/invalid-input',
-		'257 members exceeds the cap'
+		'1025 members exceeds the cap'
 	)
 	assert.equal(port.messages().length, 0, 'no frame left for the refused list')
 	assert.equal(service.deadLetters().length, 0, 'no dead letter for the refused list')
 
-	await service.send(GROUP, { text: 'grup' }, { groupMembers: members(256) })
-	assert.equal(port.groupFrames().length, 1, 'a 256-member list at the cap sends')
+	await service.send(GROUP, { text: 'grup' }, { groupMembers: members(1024) })
+	assert.equal(port.groupFrames().length, 1, 'a 1024-member list at the cap sends')
 	service.dispose()
 })
 

@@ -55,7 +55,25 @@ const deferred = (kind) => {
     return fail('modern-constructor-deferred', `the "${kind}" constructor is deferred: ${exports.MODERN_CONSTRUCTOR_DEFERRED_REASON}`, { constructor: kind, reason: exports.MODERN_CONSTRUCTOR_DEFERRED_REASON });
 };
 // ---- input guards ---------------------------------------------------------------
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, kind, what) => {
     if (!isRecord(value)) {
         fail('modern-invalid-input', `${what} must be an object`, { constructor: kind, what });
@@ -82,7 +100,7 @@ const optText = (value, kind, what) => {
     reqText(value, kind, what);
 };
 const reqStringList = (value, kind, what) => {
-    if (!Array.isArray(value) || value.length === 0 || value.length > exports.MAX_MODERN_LIST_ENTRIES) {
+    if (!isArrayValue(value) || value.length === 0 || value.length > exports.MAX_MODERN_LIST_ENTRIES) {
         fail('modern-invalid-input', `${what} must be an array of 1..${exports.MAX_MODERN_LIST_ENTRIES} entries`, { constructor: kind, what });
     }
     for (const entry of value) {

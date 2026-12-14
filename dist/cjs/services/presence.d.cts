@@ -17,7 +17,32 @@ export declare class PresenceService implements DomainService {
      * had already departed.
      */
     private readonly busEmit;
+    /**
+     * HB-1004 addendum 211: the port slots, snapshotted
+     * and bound at construction (the busEmit shape) —
+     * the constructor validated onNode/sendNode/creds
+     * once and every call site then read them live off
+     * the port, so a getter flipping after construction
+     * threw raw mid-send.
+     */
+    private readonly portOnNode;
+    private readonly portSendNode;
+    private readonly portCreds;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    /**
+     * HB-1004 addendum 211: subscribe through the bound
+     * slot, wrapped — a host onNode throwing
+     * synchronously escaped start() raw instead of the
+     * structured refusal its handle verdicts take.
+     */
+    private subscribePresence;
+    /**
+     * HB-1004 addendum 211: send through the bound slot,
+     * wrapped — a host sendNode throwing synchronously
+     * escaped raw; a structured failure passes through,
+     * anything else is the send verdict.
+     */
+    private sendPresenceNode;
     start(): void;
     dispose(): void;
     private handlePresence;

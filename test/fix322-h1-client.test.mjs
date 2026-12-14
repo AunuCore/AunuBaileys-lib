@@ -24,6 +24,7 @@
 // pipeline driven directly with golden proto bytes.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { deflateSync } from 'node:zlib'
 import test, { after } from 'node:test'
 
@@ -209,6 +210,9 @@ class FakeTransport {
 				const finish = this.responder.acceptClientFinish(frame)
 				this.rig.payloads.push(decodeClientPayload(finish.clientPayload))
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				continue
 			}
 

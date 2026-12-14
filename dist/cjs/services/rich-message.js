@@ -34,6 +34,17 @@ const message_proto_js_1 = require("./message-proto.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
 };
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 exports.MAX_RICH_PRIMITIVES = 64;
 const MAX_RICH_TEXT_LENGTH = 65536;
@@ -229,9 +240,9 @@ const validateDeferredPrimitive = (kind, record, what) => {
  */
 const compileRichMessage = (primitives) => {
     const raw = primitives;
-    if (!Array.isArray(raw) || raw.length === 0) {
+    if (!isArrayValue(raw) || raw.length === 0) {
         fail('rich-invalid-primitives', `a rich message needs 1..${exports.MAX_RICH_PRIMITIVES} primitives`, {
-            count: Array.isArray(raw) ? raw.length : -1
+            count: isArrayValue(raw) ? raw.length : -1
         });
     }
     // HB-1004 addendum 34: snapshot the elements once (bounded

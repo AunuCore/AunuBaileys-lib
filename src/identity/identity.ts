@@ -195,7 +195,7 @@ export class IdentityMap {
 	 * whole or absent whole, and the index can never assert a pair
 	 * the primary no longer holds.
 	 */
-	private readonly pairs: BoundedMap<string, { lid: string; verified: boolean }>
+	private readonly pairs: BoundedMap<string, { lid: string; verified: boolean; pnForm: string; lidForm: string }>
 	private readonly byLid = new Map<string, string>()
 	private readonly maxEntries: number
 
@@ -232,6 +232,30 @@ export class IdentityMap {
 		}
 
 		return `${parsed.user}@${parsed.server}`
+	}
+
+	/**
+	 * HB-1039 addendum 2: the map key canonicalises the
+	 * server — 'hosted' and 's.whatsapp.net' are one PN
+	 * class, 'hosted.lid' and 'lid' one LID class, but
+	 * the verbatim key split them: a hosted pair was
+	 * invisible to the plain-form lookups in-tree
+	 * consumers guess, and a hosted claim beside a plain
+	 * pair minted a second, divergent mapping for the
+	 * same digits. Keys ride the plain server; the form
+	 * a link stated is kept beside the pair and answers
+	 * lookups, so a hosted peer still answers in its
+	 * hosted form.
+	 */
+	private canonicalKey(jid: string): string {
+		const parsed = parseJid(jid)
+		if (!parsed) {
+			return jid
+		}
+
+		const server =
+			parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server
+		return `${parsed.user}@${server}`
 	}
 
 	/**
@@ -311,8 +335,10 @@ export class IdentityMap {
 			)
 		}
 
-		const pn = this.stripDevice(pnJid)
-		const lid = this.stripDevice(lidJid)
+		const pn = this.canonicalKey(pnJid)
+		const lid = this.canonicalKey(lidJid)
+		const pnForm = this.stripDevice(pnJid)
+		const lidForm = this.stripDevice(lidJid)
 		const existingPair = this.pairs.get(pn)
 		const existingPn = this.pnMappedTo(lid)
 		if (!verified) {
@@ -349,14 +375,14 @@ export class IdentityMap {
 			this.pairs.delete(existingPn)
 		}
 
-		this.pairs.set(pn, { lid, verified })
+		this.pairs.set(pn, { lid, verified, pnForm, lidForm })
 		this.byLid.set(lid, pn)
 		this.pruneIndex()
 		return true
 	}
 
 	lidFor(pnJid: string): string | undefined {
-		const pn = this.stripDevice(pnJid)
+		const pn = this.canonicalKey(pnJid)
 		const pair = this.pairs.get(pn)
 		if (pair === undefined) {
 			return undefined
@@ -370,12 +396,17 @@ export class IdentityMap {
 			return undefined
 		}
 
-		return pair.lid
+		return pair.lidForm
 	}
 
 	pnFor(lidJid: string): string | undefined {
-		const lid = this.stripDevice(lidJid)
-		return this.pnMappedTo(lid)
+		const lid = this.canonicalKey(lidJid)
+		const pn = this.pnMappedTo(lid)
+		if (pn === undefined) {
+			return undefined
+		}
+
+		return this.pairs.get(pn)?.pnForm
 	}
 
 	get size(): number {

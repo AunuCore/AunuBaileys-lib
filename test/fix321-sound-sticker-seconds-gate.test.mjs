@@ -145,8 +145,16 @@ test('item 87 controls: claims inside the probed duration and cap still build', 
 	const probed = await buildSoundSticker(mkUpload(counter), WEBP, AUDIO_2S, { maxSeconds: 2 })
 	assert.equal(probed.audio.seconds, 2)
 
-	const claimed = await buildSoundSticker(mkUpload(counter), WEBP, AUDIO_2S, { seconds: 1, maxSeconds: 5 })
-	assert.equal(claimed.audio.seconds, 1)
+	// HB-1041 addendum 6 (batch 3.0.23 item 49) amended this
+	// control: a positive claim below the probed floor (1 on a
+	// 2-second audio) is now a false duration and is refused;
+	// the in-band claim is the exact probed duration.
+	await assert.rejects(
+		() => buildSoundSticker(mkUpload(counter), WEBP, AUDIO_2S, { seconds: 1, maxSeconds: 5 }),
+		hasCode('service/invalid-request')
+	)
+	const claimed = await buildSoundSticker(mkUpload(counter), WEBP, AUDIO_2S, { seconds: 2, maxSeconds: 5 })
+	assert.equal(claimed.audio.seconds, 2)
 
 	// A claim past the probed duration is still refused (addendum 2).
 	await assert.rejects(

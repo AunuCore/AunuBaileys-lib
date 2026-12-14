@@ -39,6 +39,7 @@
 // test/fix307-e-pairing-code.test.mjs.
 
 import assert from 'node:assert/strict'
+import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { generateKeyPairSync } from 'node:crypto'
 import test, { after } from 'node:test'
 
@@ -178,8 +179,11 @@ class FakeTransport {
 					continue
 				}
 
-				this.responder.acceptClientFinish(frame)
+				const finish323 = this.responder.acceptClientFinish(frame)
 				this.cipher = this.responder.transport()
+				if (payloadIsLogin(finish323.clientPayload)) {
+					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(SUCCESS_STANZA))))
+				}
 				if (this.rig.earlyStanza) {
 					this.deliver(frameMessage(this.cipher.encrypt(encodeNode(this.rig.earlyStanza))))
 				}
@@ -770,14 +774,15 @@ test('HB-945: composeClientPayload rejects wrong-length key material with a stru
 	// Control: the exact wire lengths compose, and the 33-byte
 	// type-prefixed signed pre-key form is accepted.
 	const composed = composeClientPayload(payloadCreds(32), {}, registrationMaterial(32, 64))
-	assert.equal(composed.devicePairingData.eIdent.length, 32)
-	assert.equal(composed.devicePairingData.eSkeyVal.length, 32)
+	// HB-1035 addendum 20: eIdent/eSkeyVal compose in the
+	// 33-byte 0x05-prefixed form the server validates.
+	assert.equal(composed.devicePairingData.eIdent.length, 33)
+	assert.equal(composed.devicePairingData.eSkeyVal.length, 33)
 	assert.equal(composed.devicePairingData.eSkeySig.length, 64)
 	const composed33 = composeClientPayload(payloadCreds(32), {}, registrationMaterial(33, 64))
-	// HB-1035 addendum 14: the composer normalizes the 33-byte
-	// type-prefixed form to the raw 32-byte eSkeyVal.
-	assert.equal(composed33.devicePairingData.eSkeyVal.length, 32)
-	assert.deepEqual([...composed33.devicePairingData.eSkeyVal], Array(32).fill(0), 'the 0x05 type prefix is stripped')
+	// The 33-byte type-prefixed input rides verbatim.
+	assert.equal(composed33.devicePairingData.eSkeyVal.length, 33)
+	assert.deepEqual([...composed33.devicePairingData.eSkeyVal], [5, ...Array(32).fill(0)], 'the 0x05 type prefix rides verbatim')
 })
 
 // ---- HB-963: SessionWatchdogService interval clamp -------------------------------

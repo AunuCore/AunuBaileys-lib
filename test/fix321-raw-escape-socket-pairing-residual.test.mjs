@@ -69,7 +69,10 @@ test('HB-1004 add. 187: payload key copy survives a subarray shadow; a Proxy vie
 	}
 	const payload = composeClientPayload(creds, {}, registration)
 	assert.ok(payload.devicePairingData)
-	assert.equal(payload.devicePairingData.eIdent[0], identity.publicKey[0])
+	// HB-1035 addendum 20: eIdent rides 33-byte 0x05-prefixed; the
+	// key bytes after the prefix are the shadow-surviving copy.
+	assert.equal(payload.devicePairingData.eIdent[0], 0x05)
+	assert.deepEqual([...payload.devicePairingData.eIdent.subarray(1)], [...identity.publicKey])
 	const proxyCreds = {
 		...creds,
 		identityKey: { publicKey: new Proxy(new Uint8Array(32), {}), privateKey: identity.privateKey }

@@ -106,8 +106,11 @@ test('HB-695 add. 3: the oldest retired id is still refused after ten rotations'
 	}
 	// The persisted list carries every retired id, the oldest
 	// included — the old cap of 8 dropped it from both tiers.
+	// HB-695 add. 8 (batch 3.0.23): the most recent retired id
+	// rides the fallback slot instead of the list, so nine
+	// retirements persist eight list entries plus the fallback.
 	const persisted = await store.loadRetiredSenderKeyIds(STATE_KEY)
-	assert.equal(persisted?.length, 9)
+	assert.equal(persisted?.length, 8)
 	assert.ok(persisted?.includes(keyIds[0]))
 	// A delayed backlog copy of the first distribution is refused
 	// as stale; before the fix it was accepted as a rotation and
@@ -165,7 +168,10 @@ test('HB-695 add. 4: one transient retired-list load failure does not poison the
 	const k2 = (k1 + 1) >>> 0
 	await life1.processGroupDistribution(GROUP, SENDER, dist.distributionMessage)
 	await life1.processGroupDistribution(GROUP, SENDER, reencodeDistribution(dist.distributionMessage, k2))
-	assert.deepEqual(await store.loadRetiredSenderKeyIds(STATE_KEY), [k1])
+	// HB-695 add. 8: k1 rides the fallback slot after one
+	// rotation; the retired list is still empty.
+	assert.equal(await store.loadRetiredSenderKeyIds(STATE_KEY), undefined)
+	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.1`))?.keyId, k1)
 	// Life 2: a fresh provider whose first hydration load throws
 	// once. The failure itself surfaces as a store failure and the
 	// live state is untouched.
@@ -177,16 +183,16 @@ test('HB-695 add. 4: one transient retired-list load failure does not poison the
 	)
 	const state = await store.loadSenderKeyState(STATE_KEY)
 	assert.equal(state?.keyId, k2)
-	// The retry hydrates for real this time: the stale k1
-	// distribution is refused. Before the fix the poisoned memo
-	// skipped the load, the guard consulted an empty list, and
-	// the retry ACCEPTED k1 — rolling the state back and
-	// retiring the live k2 in its place.
-	await assert.rejects(
-		life2.processGroupDistribution(GROUP, SENDER, dist.distributionMessage),
-		hasCode('signal/distribution-stale')
-	)
+	// The retry hydrates for real this time. Before the fix the
+	// poisoned memo skipped the load, the guard consulted an
+	// empty list, and the retry ACCEPTED k1 as a rotation —
+	// retiring the live k2 permanently. HB-695 add. 8: k1 is
+	// the fallback chain, so its redistribution promotes it
+	// back and demotes k2 to the fallback slot — nothing is
+	// retired, and k2's next redistribution swaps back.
+	await life2.processGroupDistribution(GROUP, SENDER, dist.distributionMessage)
 	const stateAfter = await store.loadSenderKeyState(STATE_KEY)
-	assert.equal(stateAfter?.keyId, k2)
-	assert.deepEqual(await store.loadRetiredSenderKeyIds(STATE_KEY), [k1])
+	assert.equal(stateAfter?.keyId, k1)
+	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.1`))?.keyId, k2)
+	assert.equal(await store.loadRetiredSenderKeyIds(STATE_KEY), undefined)
 })

@@ -75,6 +75,10 @@ test('HB-1035 add. 14: the real client ping frame is byte-identical to the healt
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
+		// HB-1035 add. 22: the housekeeping queries this test
+		// binds launch behind the server success stanza.
+		await waitFor(() => rig.clientPayloads.length >= 1, 'rig handshake finished')
+		rig.sendNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })
 		const isPing = (node) =>
 			node.tag === 'iq' && node.attrs?.xmlns === 'w:p' && Array.isArray(node.content) && node.content[0]?.tag === 'ping'
 		await waitFor(() => rig.receivedNodes.some(isPing), 'keepalive ping')

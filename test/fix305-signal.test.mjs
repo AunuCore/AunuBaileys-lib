@@ -239,17 +239,27 @@ test('HB-695 add.1: a retired distribution is rejected even when the stored send
 			this.dropPeerStates = false
 		}
 		async loadSenderKeyState(stateKey) {
-			if (this.dropPeerStates && stateKey.startsWith('peer:')) return undefined
+			// HB-695 addendum 8: a peer chain lives in two slots
+			// (current + fallback); an eviction that models the
+			// state being gone must hide both.
+			if (this.dropPeerStates && (stateKey.startsWith('peer:') || stateKey.startsWith('peer-previous:'))) return undefined
 			return super.loadSenderKeyState(stateKey)
 		}
 	}
 	const receiverStore = new EvictingStore()
 	const receiver = new EngineSignalProvider(receiverStore)
 	const { first, second, dist1, dist2 } = await rotatedSenders()
+	const third = new EngineSignalProvider()
+	const dist3 = await third.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, A_ID, dist1.distributionMessage)
 	await receiver.processGroupDistribution(GROUP, A_ID, dist2.distributionMessage)
-	const live = await second.encryptForGroup(GROUP, enc.encode('under k2'))
-	assert.equal(dec.decode(await receiver.decryptFromGroup(GROUP, A_ID, live)), 'under k2')
+	// HB-695 addendum 8: K1 retires permanently only at the
+	// second replacement (K2 demotes it to the fallback slot,
+	// K3 pushes it out) — the third distribution is what
+	// makes K1 a retired id the guard below can speak for.
+	await receiver.processGroupDistribution(GROUP, A_ID, dist3.distributionMessage)
+	const live = await third.encryptForGroup(GROUP, enc.encode('under k3'))
+	assert.equal(dec.decode(await receiver.decryptFromGroup(GROUP, A_ID, live)), 'under k3')
 
 	// The (group, sender) state is evicted at the store cap while
 	// the provider lives on; the delayed K1 backlog copy arrives.
@@ -260,8 +270,10 @@ test('HB-695 add.1: a retired distribution is rejected even when the stored send
 	)
 	// The live chain is unharmed once the state is visible again.
 	receiverStore.dropPeerStates = false
-	const after = await second.encryptForGroup(GROUP, enc.encode('still k2'))
-	assert.equal(dec.decode(await receiver.decryptFromGroup(GROUP, A_ID, after)), 'still k2')
+	const after = await third.encryptForGroup(GROUP, enc.encode('still k3'))
+	assert.equal(dec.decode(await receiver.decryptFromGroup(GROUP, A_ID, after)), 'still k3')
+	void first
+	void second
 })
 
 // ---------------------------------------------------------------- HB-695 add.2
@@ -270,8 +282,14 @@ test('HB-695 add.2: retired sender-key ids survive a provider restart over the s
 	const receiverStore = new InMemorySignalStore()
 	const receiver = new EngineSignalProvider(receiverStore)
 	const { first, second, dist1, dist2 } = await rotatedSenders()
+	const third = new EngineSignalProvider()
+	const dist3 = await third.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, A_ID, dist1.distributionMessage)
 	await receiver.processGroupDistribution(GROUP, A_ID, dist2.distributionMessage)
+	// HB-695 addendum 8: the first replacement only demotes
+	// K1 to the fallback slot; the second replacement is
+	// what retires it into the persisted list.
+	await receiver.processGroupDistribution(GROUP, A_ID, dist3.distributionMessage)
 
 	// The retired list was persisted through the store slot.
 	const stateKey = `peer:${GROUP}:${A_ID}.1`

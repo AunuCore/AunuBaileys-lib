@@ -148,6 +148,15 @@ export type ClientEventMap = {
 		failed: string[]
 		code?: string
 	}
+	/**
+	 * HB-1035 addendum 17: a stanza handler threw or rejected —
+	 * the stanza was not committed by that handler, so an
+	 * ackable stanza's ack is declined (the server redelivers)
+	 * and the failure is reported here with the structured
+	 * code instead of vanishing into a swallowed catch. One
+	 * event per failed handler invocation.
+	 */
+	'stanza-handler-error': { tag: string; code: string }
 }
 
 /**
@@ -561,6 +570,16 @@ const ACK_SETTLE_BOUND_MS = 5_000
  * never drops a stanza's ack bound.
  */
 const MAX_ACK_BOUND_TIMERS = 1_000
+/**
+ * HB-1035 addendum 18: ceiling on the overflow deadline queue
+ * itself. The queue used to grow without bound past the timer
+ * cap — every entry retains its stanza closure until its
+ * deadline, so retention scaled with flood rate × bound.
+ * Past this ceiling a stanza is acked immediately (its bound
+ * shortens to zero; the ack is never dropped), keeping total
+ * outstanding ack waits at timers + overflow.
+ */
+const MAX_ACK_OVERFLOW_ENTRIES = 1_000
 /**
  * HB-895 addendum 9: bound on waiting for a host transport's
  * close() to settle on the failure-close path before the close
@@ -1304,7 +1323,18 @@ class ClientFacade implements Client, SessionPort {
 			)
 		}
 	})
-	private readonly nodeHandlers = new Map<string, Set<(node: BinaryNode) => void>>()
+	/**
+	 * HB-795 addendum 49: one (tag, handler) pair is one
+	 * registration, refcounted across its live unsubscribe
+	 * handles (the bus pattern) — a plain Set<handler> let the
+	 * first owner's unsubscribe delete the second owner's
+	 * subscription silently.
+	 */
+	private readonly nodeHandlers = new Map<string, Set<{ handler: (node: BinaryNode) => unknown; refs: number }>>()
+	/** HB-750 addendum 3: the transport whose registration onRegistered already announced — one housekeeping launch per connection. */
+	private registeredForTransport: Transport | undefined
+	/** HB-1035 addendum 22: the transport whose server success stanza already arrived — post-login housekeeping launches only behind it, never in the pre-success window. */
+	private successForTransport: Transport | undefined
 	private readonly reconnectTimer: ReconnectTimer
 
 	private transport: Transport | undefined
@@ -2002,7 +2032,28 @@ class ClientFacade implements Client, SessionPort {
 			return
 		}
 
-		if (typeof transport.sendTracked !== 'function') {
+		// HB-891 addendum 5: read the sendTracked slot ONCE,
+		// inside a guard, and use that one reading for both
+		// the verdict and the call. The verdict read used to
+		// sit outside every try, after encryption had spent
+		// the Noise nonce: a throwing getter escaped raw to
+		// sendNodeTracked's catch, which settled the send
+		// WITHOUT poisoning — the frame never reached the
+		// peer, the send counter ran one ahead, and every
+		// later frame failed AEAD at the peer while this
+		// client reported success. An unreadable slot is a
+		// broken write verdict: settle and poison exactly
+		// like a failed write.
+		let sendTracked: unknown
+		try {
+			sendTracked = transport.sendTracked
+		} catch (err) {
+			controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'))
+			this.poisonAfterFailedSend(transport)
+			return
+		}
+
+		if (typeof sendTracked !== 'function') {
 			// Documented degradation: a transport without a tracked send
 			// can only hand the frame to the socket synchronously, so
 			// the promise resolves at handoff — exactly sendNode's
@@ -2026,7 +2077,7 @@ class ClientFacade implements Client, SessionPort {
 
 		let tracked: Promise<void>
 		try {
-			tracked = transport.sendTracked(bytes)
+			tracked = (sendTracked as (frame: Uint8Array) => Promise<void>).call(transport, bytes)
 		} catch (err) {
 			// A transport that throws synchronously instead of
 			// rejecting still settles the send here (HB-526) —
@@ -2502,9 +2553,38 @@ class ClientFacade implements Client, SessionPort {
 			this.nodeHandlers.set(tag, set)
 		}
 
-		set.add(handler)
+		// HB-795 addendum 49: a repeat subscription of the same
+		// handler returns a handle on the existing registration
+		// and holds one more reference; the registration leaves
+		// only when its last handle unsubscribes, and a spent
+		// handle can never delete a newer registration.
+		let registration: { handler: (node: BinaryNode) => unknown; refs: number } | undefined
+		for (const existing of set) {
+			if (existing.handler === handler) {
+				registration = existing
+				break
+			}
+		}
+
+		if (!registration) {
+			registration = { handler, refs: 0 }
+			set.add(registration)
+		}
+
+		registration.refs += 1
+		let active = true
 		return () => {
-			set.delete(handler)
+			if (!active) {
+				return
+			}
+
+			active = false
+			registration.refs -= 1
+			if (registration.refs > 0) {
+				return
+			}
+
+			set.delete(registration)
 			if (set.size === 0 && this.nodeHandlers.get(tag) === set) {
 				this.nodeHandlers.delete(tag)
 			}
@@ -2674,6 +2754,13 @@ class ClientFacade implements Client, SessionPort {
 	 * finds nothing due and simply re-arms.
 	 */
 	private armAckOverflowTimer(): void {
+		// HB-1035 addendum 19: an ended client arms no ack
+		// timer — the re-arm after a firing must not resurrect
+		// one past teardown.
+		if (this.ended) {
+			return
+		}
+
 		if (this.ackOverflowTimer !== undefined) {
 			clearTimeout(this.ackOverflowTimer)
 			this.ackOverflowTimer = undefined
@@ -2829,6 +2916,13 @@ class ClientFacade implements Client, SessionPort {
 
 		// HB-989 add. 1: dispose leaves zero node handlers behind.
 		this.nodeHandlers.clear()
+		// HB-1035 addendum 19: repeat the ack-timer clear after
+		// the handlers leave — a stanza routed while this
+		// teardown was parked on its awaits (a handler that
+		// called end() itself) could arm a bound timer after
+		// the first clear; teardown must still resolve with
+		// zero ack timers registered.
+		this.clearAckBoundTimers()
 		this.reconnectTimer.stop()
 		this.cancelScheduledPrewarm('client-ended')
 		this.stopSignedPreKeyRotation()
@@ -2865,9 +2959,23 @@ class ClientFacade implements Client, SessionPort {
 				}
 			}
 
-			if (typeof transport.dispose === 'function') {
+			// HB-1004 addendum 228: the dispose verdict read
+			// itself sits inside a guard — a throwing getter
+			// used to abort end() raw before the close event
+			// and the state transition below. An unreadable
+			// slot counts as absent; the reading is taken
+			// once and the call uses it.
+			let dispose: unknown
+			try {
+				dispose = transport.dispose
+			} catch {
+				dispose = undefined
+			}
+
+			if (typeof dispose === 'function') {
 				try {
-					transport.dispose()
+					const disposeFn = dispose as () => void
+					disposeFn.call(transport)
 				} catch {
 					// A failing dispose during end() must not block the shutdown (HB-797).
 				}
@@ -2947,6 +3055,17 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.transition('challenge-reissued')
+		// HB-1033 addendum 2: transition() emits pairingState
+		// synchronously, and a listener may switch the channel
+		// or start end() before this frame resumes — emitting
+		// then would hand the host a challenge the machine no
+		// longer awaits (or one from a closing client). Act
+		// on the state the machine is actually in now, the
+		// HB-1033 addendum 1 pattern.
+		if (this.ended || this.machine.state !== expectedState) {
+			return
+		}
+
 		if (kind === 'qr') {
 			this.events.emit('qr', {
 				value,
@@ -3123,11 +3242,22 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('creds-save-failed', `credentials could not be persisted: ${safeErrorMessage(err)}`)
 		}
 
-		if (this.currentCreds !== normalized) {
+		if (this.currentCreds !== normalized && !sameRegistration(this.currentCreds, normalized)) {
 			// A rollback (cancel/expiry on a still-live pending, or a
 			// shutdown restore) replaced the credentials while the save
 			// was in flight: the saved set is no longer the live one,
 			// so announcing it would contradict creds() and the store.
+			// HB-750 addendum 3: object identity alone is not the
+			// rollback signal — when the transport drops mid-save
+			// and the reconnect promotes this same registration,
+			// its session-bookkeeping writes (props hash, app-state
+			// marks) replace the creds OBJECT with a snapshot of
+			// the same registration, and the identity guard read
+			// that promotion as a rollback, refusing a completion
+			// whose session stands registered and live. Compare
+			// the registration identity (me.id + key fingerprint);
+			// only a genuinely different registration is a
+			// rollback.
 			throw new SessionError('pairing-cancelled', 'the pairing credentials were rolled back while the completion save was in flight', {
 				state: this.machine.state
 			})
@@ -3150,7 +3280,14 @@ class ClientFacade implements Client, SessionPort {
 			// pending expiry to roll registered credentials back.
 			this.events.emit('creds', { creds: publicCredsView(normalized) })
 			this.pairingCodeManager.markPairingCompleted()
-			this.onRegistered()
+			// HB-1035 addendum 22: housekeeping waits for the
+			// success stanza; when it already landed during the
+			// save, launch now, otherwise the success handler
+			// launches it on arrival.
+			if (this.successForTransport === this.transport) {
+				this.onRegistered()
+			}
+
 			return
 		}
 
@@ -3171,7 +3308,12 @@ class ClientFacade implements Client, SessionPort {
 		// registered ones (the companion handler itself never registers).
 		this.pairingCodeManager.markPairingCompleted()
 		this.transition('validation-ok')
-		this.onRegistered()
+		// HB-1035 addendum 22: same success gate as the
+		// registered branch above — the success stanza that
+		// follows pair-success launches the housekeeping.
+		if (this.successForTransport === this.transport) {
+			this.onRegistered()
+		}
 	}
 
 	requestPairingCode(phoneNumber: string, customCode?: string): Promise<string> {
@@ -3314,6 +3456,21 @@ class ClientFacade implements Client, SessionPort {
 
 	/** Registered-state entry point: start the rotation timer and kick one deduplicated replenishment pass. */
 	private onRegistered(): void {
+		// HB-750 addendum 3: one announcement per connection.
+		// A completion whose save spanned a drop-and-reconnect
+		// promotion reaches its registered branch after the
+		// reconnect already announced this connection — a
+		// second launch would duplicate the housekeeping
+		// queries and the resync trigger on the same socket.
+		const transport = this.transport
+		if (transport !== undefined) {
+			if (this.registeredForTransport === transport) {
+				return
+			}
+
+			this.registeredForTransport = transport
+		}
+
 		this.stopQrChain()
 		this.startSignedPreKeyRotation()
 		// HB-1026: the post-login housekeeping the healthy wire flow
@@ -3330,6 +3487,13 @@ class ClientFacade implements Client, SessionPort {
 		// app-state keys resyncs on open — the reconnect case of
 		// the recorded resync triggers. Keys-gated inside.
 		this.triggerAppStateResync()
+		// HB-1035 addendum 14 (facet 5): registered
+		// housekeeping has launched — replay the ib stanzas
+		// queued from the early-frame window. Addendum 22
+		// moved the launch behind the success stanza, so the
+		// replay rides the same gate instead of firing in the
+		// pre-success window.
+		this.replayPreOpenIb()
 	}
 
 	private async runRegisteredHousekeeping(): Promise<void> {
@@ -3920,6 +4084,18 @@ class ClientFacade implements Client, SessionPort {
 	private handleServerSuccess(node: BinaryNode): void {
 		if (this.ended || !isServerStanza(node)) {
 			return
+		}
+
+		// HB-1035 addendum 22: the success stanza is the
+		// post-login housekeeping trigger (the recorded healthy
+		// flow sends no stanza before success). Record the
+		// witness for this transport first; a registered
+		// session launches housekeeping now, a pairing still
+		// persisting its credentials launches it from the
+		// completion path once the witness stands.
+		this.successForTransport = this.transport
+		if (this.machine.state === 'registered') {
+			this.onRegistered()
 		}
 
 		this.stopQrChain()
@@ -5322,14 +5498,17 @@ class ClientFacade implements Client, SessionPort {
 			// HB-1026: refs may have arrived as early frames before
 			// the awaiting state was entered; start the chain now.
 			this.maybeStartQrChain()
-			if (this.machine.state === 'registered') {
+			// HB-1035 addendum 22: handshake completion alone no
+			// longer launches post-login housekeeping — the
+			// recorded healthy flow triggers it from the server
+			// success stanza and sends nothing before success.
+			// A success that already landed as an early frame
+			// launches here; otherwise handleServerSuccess
+			// launches when the stanza arrives, and a success
+			// that never arrives leaves no orphan queries.
+			if (this.machine.state === 'registered' && this.successForTransport === this.transport) {
 				this.onRegistered()
 			}
-
-			// HB-1035 addendum 14 (facet 5): the session is open
-			// and registered housekeeping has launched — replay
-			// the ib stanzas queued from the early-frame window.
-			this.replayPreOpenIb()
 		} catch (err) {
 			this.cleanupFailedAttempt()
 			let exhausted = false
@@ -6311,15 +6490,16 @@ class ClientFacade implements Client, SessionPort {
 			const candidate = this.transport as unknown as { notePartialFramePending?: unknown } | undefined
 			if (candidate && typeof candidate.notePartialFramePending === 'function') {
 				const result: unknown = (candidate.notePartialFramePending as (pending: boolean) => unknown).call(candidate, this.reassembler.partialTimeoutPending)
-				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-					const then = (result as { then?: unknown }).then
-					if (typeof then === 'function') {
-						// HB-676 addendum 75: settleThenable also
-						// settles whatever then() returns, which
-						// Promise.resolve assimilation discarded.
-						settleThenable(result)
-					}
-				}
+				// HB-676 addendum 75: settleThenable also settles
+				// whatever then() returns, which Promise.resolve
+				// assimilation discarded. Addendum 101: settle
+				// directly, with no pre-read of `then` here —
+				// the pre-read consumed a flipping getter's one
+				// function answer and the helper's own read then
+				// saw a non-thenable, so the hook's then() was
+				// never called. The helper's single read is the
+				// only read; plain results settle trivially.
+				settleThenable(result)
 			}
 		} catch {
 			// The hook is advisory (HB-895 add. 7): a throwing getter
@@ -6442,6 +6622,18 @@ class ClientFacade implements Client, SessionPort {
 		return true
 	}
 
+	/**
+	 * HB-1035 addendum 17: surface one stanza-handler failure
+	 * on the event channel with its structured code — the
+	 * receive loop's failures are observable, never swallowed.
+	 */
+	private reportHandlerFailure(tag: string, err: unknown): void {
+		this.events.emit('stanza-handler-error', {
+			tag,
+			code: err instanceof KernelError ? err.code : 'session/handler-failed'
+		})
+	}
+
 	private routeNode(node: BinaryNode): void {
 		if (node.tag === 'iq') {
 			const id = node.attrs?.id
@@ -6515,28 +6707,50 @@ class ClientFacade implements Client, SessionPort {
 
 		const ackable = node.tag === 'message' || node.tag === 'notification' || node.tag === 'receipt'
 		const handlerSettlements: Promise<unknown>[] = []
+		// HB-1035 addendum 17: a handler that throws, rejects,
+		// or answers ACK_DECLINED did not commit the stanza —
+		// the ack is declined so the server redelivers, and
+		// the failure is reported on 'stanza-handler-error'
+		// instead of vanishing into a swallowed catch while
+		// the stanza was acked as processed.
+		let handlerDeclined = false
 		const handlers = this.nodeHandlers.get(node.tag)
 		if (handlers) {
-			for (const handler of [...handlers]) {
+			for (const registration of [...handlers]) {
 				try {
-					const result: unknown = handler(node)
-					if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-						const then = (result as { then?: unknown }).then
-						if (typeof then === 'function') {
-							// An async handler is legal for a void type;
-							// its rejection must not orphan (HB-676 add. 25).
-							// HB-676 addendum 75: adopt so a then()
-							// returning a rejected promise cannot
-							// orphan it either — assimilation
-							// discarded that return value.
-							const settled = adoptThenable(result as PromiseLike<unknown>).then(undefined, () => {})
-							if (ackable) {
-								handlerSettlements.push(settled)
-							}
+					const result: unknown = registration.handler(node)
+					if (result === ACK_DECLINED) {
+						handlerDeclined = true
+					} else if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+						// An async handler is legal for a void type;
+						// its rejection must not orphan (HB-676 add. 25).
+						// HB-676 addendum 75: adopt so a then()
+						// returning a rejected promise cannot
+						// orphan it either — assimilation
+						// discarded that return value.
+						// HB-676 addendum 101: adopt directly, with
+						// no pre-read of `then` — the pre-read
+						// consumed a flipping getter's one
+						// function answer and the helper's own
+						// read then saw a non-thenable, so the
+						// handler's then() was never called and
+						// the stanza was acked unprocessed. The
+						// helper's single read is the only read.
+						const settled = adoptThenable(result as PromiseLike<unknown>)
+						if (ackable) {
+							handlerSettlements.push(settled)
+						} else {
+							void settled.then(undefined, (err: unknown) => {
+								this.reportHandlerFailure(node.tag, err)
+							})
 						}
 					}
-				} catch {
-					// A throwing stanza handler must not break the receive loop.
+				} catch (err) {
+					// A throwing stanza handler must not break
+					// the receive loop — and must not pass as a
+					// commit either (HB-1035 addendum 17).
+					handlerDeclined = true
+					this.reportHandlerFailure(node.tag, err)
 				}
 			}
 		}
@@ -6556,7 +6770,9 @@ class ClientFacade implements Client, SessionPort {
 		// in time.
 		if (ackable) {
 			if (handlerSettlements.length === 0) {
-				this.sendStanzaAck(node)
+				if (!handlerDeclined) {
+					this.sendStanzaAck(node)
+				}
 			} else {
 				let acked = false
 				const ackOnce = (): void => {
@@ -6577,21 +6793,41 @@ class ClientFacade implements Client, SessionPort {
 				// the one shared overflow timer.
 				let bound: ReturnType<typeof setTimeout> | undefined
 				let overflowEntry: { deadline: number; ackOnce: () => void } | undefined
-				if (this.ackBoundTimers.size < MAX_ACK_BOUND_TIMERS) {
-					bound = setTimeout(() => {
-						if (bound !== undefined) {
-							this.ackBoundTimers.delete(bound)
-						}
+				// HB-1035 addendum 19: teardown may have begun
+				// while the handlers above ran (a handler that
+				// called end() itself) — performEnd already
+				// cleared the registries, and arming now would
+				// leave a live ack timer past end()'s
+				// resolution. An ended client arms nothing;
+				// the settlements below are still consumed so
+				// no rejection orphans, and sendStanzaAck's own
+				// ended guard keeps the ack off the wire.
+				if (!this.ended) {
+					if (this.ackBoundTimers.size < MAX_ACK_BOUND_TIMERS) {
+						bound = setTimeout(() => {
+							if (bound !== undefined) {
+								this.ackBoundTimers.delete(bound)
+							}
 
+							ackOnce()
+						}, ACK_SETTLE_BOUND_MS)
+						bound.unref?.()
+						this.ackBoundTimers.add(bound)
+					} else if (this.ackOverflowEntries.size < MAX_ACK_OVERFLOW_ENTRIES) {
+						overflowEntry = { deadline: Date.now() + ACK_SETTLE_BOUND_MS, ackOnce }
+						this.ackOverflowEntries.add(overflowEntry)
+						if (this.ackOverflowTimer === undefined) {
+							this.armAckOverflowTimer()
+						}
+					} else {
+						// HB-1035 addendum 18: both registries
+						// are at their caps — ack immediately
+						// (the bound shortens to zero) instead
+						// of retaining one more stanza closure
+						// in an unbounded queue. The ack is
+						// never dropped; a later handler
+						// failure is still reported below.
 						ackOnce()
-					}, ACK_SETTLE_BOUND_MS)
-					bound.unref?.()
-					this.ackBoundTimers.add(bound)
-				} else {
-					overflowEntry = { deadline: Date.now() + ACK_SETTLE_BOUND_MS, ackOnce }
-					this.ackOverflowEntries.add(overflowEntry)
-					if (this.ackOverflowTimer === undefined) {
-						this.armAckOverflowTimer()
 					}
 				}
 
@@ -6609,7 +6845,24 @@ class ClientFacade implements Client, SessionPort {
 						}
 					}
 
-					const declined = results.some((r) => r.status === 'fulfilled' && r.value === ACK_DECLINED)
+					// HB-1035 addendum 17: a rejected handler
+					// settlement declines the ack exactly
+					// like an ACK_DECLINED resolution — the
+					// stanza was not committed — and every
+					// failure is reported, including one
+					// that settles after the bound already
+					// acked (the ack stands, the failure is
+					// still observable).
+					let declined = handlerDeclined
+					for (const result of results) {
+						if (result.status === 'rejected') {
+							declined = true
+							this.reportHandlerFailure(node.tag, result.reason)
+						} else if (result.value === ACK_DECLINED) {
+							declined = true
+						}
+					}
+
 					if (!declined) {
 						ackOnce()
 					} else {
@@ -6734,9 +6987,23 @@ class ClientFacade implements Client, SessionPort {
 			// close path — the frame waiter, the 'close' event, the
 			// pending-send settlement and the reconnect scheduling
 			// below are all still owed. Guarded exactly as in end().
-			if (typeof released.dispose === 'function') {
+			// HB-1004 addendum 228: guard the verdict read
+			// itself — a throwing dispose getter used to
+			// abort this close path raw, before the frame
+			// waiter, the 'close' event, and the reconnect
+			// scheduling below. An unreadable slot counts
+			// as absent; the reading is taken once.
+			let dispose: unknown
+			try {
+				dispose = released.dispose
+			} catch {
+				dispose = undefined
+			}
+
+			if (typeof dispose === 'function') {
 				try {
-					released.dispose()
+					const disposeFn = dispose as () => void
+					disposeFn.call(released)
 				} catch {
 					// The close path continues; see the note above.
 				}
@@ -6872,7 +7139,20 @@ class ClientFacade implements Client, SessionPort {
 			// guards every call: a close()/dispose() that is missing or
 			// throws is swallowed — the attempt is already failing and
 			// nothing further may surface from its cleanup.
-			if (typeof transport.close === 'function') {
+			// HB-1004 addendum 228: guard both verdict reads —
+			// a throwing close/dispose getter used to abort
+			// this cleanup raw inside doConnect's catch,
+			// wedging the machine mid-attempt. An unreadable
+			// slot counts as absent; each reading is taken
+			// once and the call uses it.
+			let close: unknown
+			try {
+				close = transport.close
+			} catch {
+				close = undefined
+			}
+
+			if (typeof close === 'function') {
 				try {
 					// HB-676 addendum 85: settle through
 					// settleThenable — Promise.resolve
@@ -6880,15 +7160,24 @@ class ClientFacade implements Client, SessionPort {
 					// whatever a foreign close() thenable's
 					// then() returned, orphaning a rejected
 					// return during an already-failing cleanup.
-					settleThenable(transport.close())
+					const closeFn = close as () => unknown
+					settleThenable(closeFn.call(transport))
 				} catch {
 					// close() threw synchronously; nothing further to surface
 				}
 			}
 
-			if (typeof transport.dispose === 'function') {
+			let dispose: unknown
+			try {
+				dispose = transport.dispose
+			} catch {
+				dispose = undefined
+			}
+
+			if (typeof dispose === 'function') {
 				try {
-					transport.dispose()
+					const disposeFn = dispose as () => void
+					disposeFn.call(transport)
 				} catch {
 					// already failing; nothing further to surface
 				}
@@ -6910,12 +7199,24 @@ class ClientFacade implements Client, SessionPort {
 		// re-throw on every later detach.
 		this.transportOffs = []
 		this.transport = undefined
+		// HB-750 addendum 3: the per-connection registration
+		// announcement dies with its transport — the next
+		// connection announces afresh.
+		this.registeredForTransport = undefined
+		// HB-1035 addendum 22: the success witness is
+		// per-connection too — a fresh transport must earn its
+		// own success stanza before housekeeping may launch.
+		this.successForTransport = undefined
 		for (const off of offs) {
-			if (typeof off !== 'function') {
-				continue
-			}
-
 			try {
+				// HB-1004 addendum 228: the verdict on a
+				// host-returned entry sits inside the same
+				// guard as its call — nothing a stored
+				// unsubscribe value does may abort teardown.
+				if (typeof off !== 'function') {
+					continue
+				}
+
 				// HB-676 addendum 51: an unsubscribe may answer
 				// asynchronously; settle its result (and whatever
 				// its then() returns) instead of discarding a
@@ -6965,6 +7266,22 @@ class ClientFacade implements Client, SessionPort {
 
 const pairOf = (pair: { publicKey: Buffer; privateKey: Buffer }): { public: Buffer; private: Buffer } => {
 	return { public: pair.publicKey, private: pair.privateKey }
+}
+
+/**
+ * HB-750 addendum 3: two credential sets name the same
+ * registration when the server-issued identity, the
+ * registration id, and both public keys agree — the
+ * fingerprint a session-bookkeeping snapshot preserves
+ * while replacing the creds object.
+ */
+const sameRegistration = (live: Credentials | undefined, issued: Credentials): boolean => {
+	if (!live?.me || !issued.me || live.me.id !== issued.me.id || live.registrationId !== issued.registrationId) {
+		return false
+	}
+
+	const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((byte, index) => byte === b[index])
+	return sameBytes(live.identityKey.publicKey, issued.identityKey.publicKey) && sameBytes(live.noiseKey.publicKey, issued.noiseKey.publicKey)
 }
 
 /**

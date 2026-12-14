@@ -23,28 +23,34 @@ export declare const isServerJid: (value: unknown) => boolean;
 export declare const GROUP_SERVER_JID = "g.us";
 export declare const MAX_IDENTIFIER_LENGTH = 256;
 export declare const isCleanIdentifier: (value: unknown) => value is string;
-/**
- * HB-982 addendum 8 / HB-1004 addendum 60: the child helpers used to
- * filter the WHOLE content array (re-reading node.content and every
- * entry's tag) before callers sliced to their cap, and childOf
- * rescanned from zero per tag — a 100k-participant group node cost
- * ~20 full scans in one parse. Content is snapshotted once, entries
- * are walked directly, and a cap stops the walk as soon as it is
- * filled. iterateChildren yields each guarded entry with its tag
- * read exactly once, for single-pass parsers.
- */
 export declare function iterateChildren(node: BinaryNode | undefined): Generator<{
     tag: string;
     node: BinaryNode;
 }>;
 /** Children of a node (at most cap), or an empty list when the node carries none. */
 export declare const childrenOf: (node: BinaryNode | undefined, cap?: number) => BinaryNode[];
-/** First child with the given tag, guarded; stops at the match. */
+/** First child with the given tag, guarded; stops at the match. HB-982 addendum 111: every examined child counts — wrong-tag junk ahead of the target is bounded work, not free. */
 export declare const childOf: (node: BinaryNode | undefined, tag: string) => BinaryNode | undefined;
-/** All children with the given tag (at most cap), guarded. */
+/** All children with the given tag (at most cap), guarded. HB-982 addendum 111: the examined budget scales with the cap so a small cap still scans past a bounded junk prefix. */
 export declare const childrenNamed: (node: BinaryNode | undefined, tag: string, cap?: number) => BinaryNode[];
 /** Text payload of a node: string content, or UTF-8 decoded bytes. */
 export declare const textOf: (node: BinaryNode | undefined) => string | undefined;
+/**
+ * HB-849 addendum 20: a bare phone_number is a formatted
+ * number, not a digit mine — extracting every digit from
+ * 'abc123def' fabricated the PN 123@s.whatsapp.net (and
+ * the LID slot beside it locked onto the same ghost).
+ * The bare form takes the phone-format alphabet only:
+ * digits with an optional leading '+' and space/dot/
+ * dash/parenthesis grouping; a letter anywhere refuses
+ * the value. The extracted digits then take the same
+ * canonical cap as every roster identity (a leading-zero
+ * spelling does not qualify). This one predicate is the
+ * identity source and the roster field gate alike, so a
+ * spaced number the source accepts is the number the
+ * field surfaces — one person, one roster slot.
+ */
+export declare const barePhonePnAddressOf: (value: string | undefined) => string | undefined;
 /**
  * Resolve the participant id carried by a wire node: the `jid`
  * attribute wins, then `phone_number` normalised to a phone JID (a
@@ -84,7 +90,27 @@ export interface IqRequest {
 }
 export declare class IqClient {
     private readonly port;
+    /**
+     * HB-1004 addendum 211: the port.query slot,
+     * snapshotted and bound at construction — every
+     * query read it live off the port, so a getter
+     * flipping after construction (or a mutated shared
+     * port) threw raw out of queryIq/queryMex.
+     */
+    private readonly queryPort;
     constructor(port: SessionPort);
+    /**
+     * HB-1004 addendum 211: run the bound query slot
+     * wrapped — a host query throwing synchronously at
+     * call time escaped raw; a structured failure passes
+     * through, anything else is the iq query verdict. A
+     * rejection of the returned promise is the query's
+     * own failure and travels as-is: the domain layers
+     * above wrap it with their context (partial
+     * outcomes, the original error), and re-wrapping it
+     * here would replace both.
+     */
+    private runQuery;
     /** Build one iq stanza, send it through the port, and validate the reply. */
     queryIq(request: IqRequest): Promise<BinaryNode>;
     /**

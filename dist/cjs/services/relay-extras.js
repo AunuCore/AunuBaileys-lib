@@ -28,7 +28,36 @@ const serviceFail = (code, message, context) => {
 const contentFail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 133: read one host-supplied field, converting a
 // throwing getter into the call site's structured refusal instead
 // of letting the raw host throw escape the snapshot.
@@ -37,7 +66,7 @@ const hostRead = (read, fail) => {
         return read();
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return fail();
@@ -96,7 +125,7 @@ const sendViaPort = async (what, send) => {
         return await (0, thenable_js_1.adoptThenable)(send());
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return serviceFail('sender-failed', `${what} sender port failed`, {
@@ -113,7 +142,7 @@ const sendViaPort = async (what, send) => {
 const pinSend = (sender) => {
     // HB-975 addendum 28: an array carrying a send property is
     // not a sender port.
-    if (sender === null || sender === undefined || typeof sender !== 'object' || Array.isArray(sender)) {
+    if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
         return undefined;
     }
     try {
@@ -178,7 +207,7 @@ const canonicalBroadcastJid = (entry) => {
  * structurally before any send happens.
  */
 const validateBroadcastJidList = (input) => {
-    if (!Array.isArray(input) || input.length === 0) {
+    if (!isArrayValue(input) || input.length === 0) {
         return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs');
     }
     if (input.length > exports.MAX_BROADCAST_JIDS * 64) {
@@ -276,7 +305,7 @@ class BroadcastRelay {
         // property is no sender port — the absent-sender
         // verdict precedes list validation, as the
         // construction-level fact it is.
-        if (this.sender === undefined || Array.isArray(this.sender)) {
+        if (this.sender === undefined || isArrayValue(this.sender)) {
             return serviceFail('broadcast-no-sender', 'this broadcast relay was created without a sender port; build the content yourself and deliver it per JID');
         }
         const jids = (0, exports.validateBroadcastJidList)(jidListInput);
@@ -295,7 +324,7 @@ class BroadcastRelay {
         const built = (0, content_js_1.buildOutgoing)(content, { legacyInteractive });
         // HB-975 addendum 28: an array carrying a send()
         // property is no sender port.
-        if (this.sender === undefined || Array.isArray(this.sender)) {
+        if (this.sender === undefined || isArrayValue(this.sender)) {
             return serviceFail('broadcast-no-sender', 'this broadcast relay was created without a sender port; build the content yourself and deliver it per JID');
         }
         const sender = this.sender;
@@ -377,7 +406,7 @@ class BroadcastRelay {
                     // to escape this capture raw and abort
                     // the fan-out before later recipients
                     // were attempted.
-                    code: error instanceof errors_js_1.KernelError ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-send-failed') : 'service/broadcast-send-failed',
+                    code: isKernelErrorValue(error) ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-send-failed') : 'service/broadcast-send-failed',
                     message: safeErrorMessage(error)
                 });
             }
@@ -753,7 +782,7 @@ const sendLocationButtonCard = async (sender, jidInput, spec) => {
             // structured partial error with a raw throw,
             // and repeating the whole call duplicated
             // the location.
-            cause: err instanceof errors_js_1.KernelError ? ((0, safe_render_js_1.safeErrorCode)(err) ?? 'unknown') : 'unknown'
+            cause: isKernelErrorValue(err) ? ((0, safe_render_js_1.safeErrorCode)(err) ?? 'unknown') : 'unknown'
         });
     }
     const sent = {
@@ -852,8 +881,13 @@ const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput) => {
         // encoder's count domain — a fractional value used
         // to be floored silently, stamping a time the
         // caller never supplied.
-        if (typeof senderTimestampMsInput !== 'number' || !Number.isSafeInteger(senderTimestampMsInput) || senderTimestampMsInput < 0) {
-            return contentFail('sticker-reaction-invalid-timestamp', 'a sticker reaction timestamp must be a non-negative safe integer when present');
+        // HB-974 addendum 43: the wire epoch domain the
+        // receive side enforces (2100-01-01) bounds the
+        // send side too — an absurd millisecond epoch
+        // departed verbatim and no conformant peer could
+        // read it back as the time supplied.
+        if (typeof senderTimestampMsInput !== 'number' || !Number.isSafeInteger(senderTimestampMsInput) || senderTimestampMsInput < 0 || senderTimestampMsInput > 4_102_444_800_000) {
+            return contentFail('sticker-reaction-invalid-timestamp', 'a sticker reaction timestamp must be a non-negative safe integer within the wire epoch domain when present');
         }
         reaction.senderTimestampMs = senderTimestampMsInput;
     }

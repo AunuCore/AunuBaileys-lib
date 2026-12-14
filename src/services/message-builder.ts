@@ -121,8 +121,35 @@ const buildForBuilder = (
 
 // ---- input guards --------------------------------------------------------------
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-1004 addendum 225: Array.isArray itself throws on a revoked
+// proxy; the shape probes are guarded so a revoked host value
+// takes the site's structured refusal instead of a raw TypeError.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 226: instanceof runs getPrototypeOf on the
+// caught value, which throws afresh on a revoked proxy inside
+// the catch that exists to produce the structured verdict.
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
 
 const reqText = (value: unknown, what: string, max = MAX_BUILDER_TEXT_LENGTH): string => {
 	// HB-1018 add. 6: a whitespace-only label/id/code (or body)
@@ -244,7 +271,7 @@ const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, bui
 	// fix, rich/sticker): a non-object sender, or one without a
 	// send() method, would otherwise throw a raw TypeError out of
 	// every builder's send().
-	if (typeof sender !== 'object' || sender === null || Array.isArray(sender)) {
+	if (typeof sender !== 'object' || sender === null || isArrayValue(sender)) {
 		return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method')
 	}
 
@@ -339,12 +366,12 @@ export class AIRichBuilder {
 		// rewrite a built message.
 		let copied: string[][]
 		try {
-			if (!Array.isArray(rows)) {
+			if (!isArrayValue(rows)) {
 				fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' })
 			}
 
 			copied = rows.map((row) => {
-				if (!Array.isArray(row)) {
+				if (!isArrayValue(row)) {
 					return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' })
 				}
 
@@ -357,7 +384,7 @@ export class AIRichBuilder {
 				})
 			})
 		} catch (err) {
-			if (err instanceof KernelError) {
+			if (isKernelErrorValue(err)) {
 				throw err
 			}
 
@@ -375,7 +402,7 @@ export class AIRichBuilder {
 		// refused at build() time.
 		let copied: string[]
 		try {
-			if (!Array.isArray(suggestions)) {
+			if (!isArrayValue(suggestions)) {
 				fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' })
 			}
 
@@ -387,7 +414,7 @@ export class AIRichBuilder {
 				return suggestion
 			})
 		} catch (err) {
-			if (err instanceof KernelError) {
+			if (isKernelErrorValue(err)) {
 				throw err
 			}
 
@@ -710,7 +737,7 @@ export class CarouselBuilder {
 		// caller's array and then spreading it let a getter
 		// element answer a real card at validation and null
 		// at the spread, so build() died with a raw TypeError.
-		if (!Array.isArray(cards)) {
+		if (!isArrayValue(cards)) {
 			fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' })
 		}
 
@@ -750,7 +777,7 @@ export class CarouselBuilder {
 				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' })
 			}
 			const rawDeferred = record['deferred']
-			if (!Array.isArray(rawDeferred)) {
+			if (!isArrayValue(rawDeferred)) {
 				fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' })
 			}
 

@@ -222,11 +222,13 @@ test('HB-859 add. 1 control: absent t keeps the 0 default and an at-ceiling t st
 	const modes = []
 	const { port, events, service, bus } = makeNotifications({ onDisappearingMode: (duration, t) => modes.push([duration, t]) })
 	port.emitNode('notification', accountSync('N-4', { duration: '86400' }))
-	port.emitNode('notification', accountSync('N-5', { duration: '86400', t: '8640000000000' }))
+	// HB-974 addendum 44 (batch 3.0.23): the disappearing-mode t
+	// ceiling aligns to the recorded epoch ceiling 4102444800.
+	port.emitNode('notification', accountSync('N-5', { duration: '86400', t: '4102444800' }))
 	await flush()
 	assert.deepEqual(modes, [
 		[86400, 0],
-		[86400, 8640000000000]
+		[86400, 4102444800]
 	])
 	assert.equal(events.length, 2)
 	service.dispose()

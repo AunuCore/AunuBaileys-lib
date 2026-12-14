@@ -35,6 +35,27 @@ const content_js_1 = require("./content.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
 };
+// HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
+// raw TypeError; the guarded probe answers false so the site's
+// structured refusal runs instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 225: a revoked callable proxy throws on typeof
+// probing paths that touch its prototype; probe liveness guarded.
+const isLiveFunction = (value) => {
+    try {
+        return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 82: stringifying a foreign error can itself
 // throw (a throwing message getter, a hostile toString) — inside
 // the pump's failure capture that raw throw escaped the per-entry
@@ -180,14 +201,14 @@ class SendQueue {
     portTimer;
     portReject;
     constructor(port, options = {}) {
-        if (typeof port !== 'function') {
+        if (!isLiveFunction(port)) {
             fail('send-queue-invalid-options', 'SendQueue requires a send port function');
         }
         // HB-842: the options argument is validated like the port —
         // null used to throw a raw TypeError reading .minDelayMs
         // below (the default only covers undefined).
         // HB-975 addenda 28/47: an array is not an options record.
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             fail('send-queue-invalid-options', 'SendQueue options must be an object when present');
         }
         // HB-1004 addendum 28: snapshot every option exactly
@@ -270,7 +291,7 @@ class SendQueue {
             return Promise.reject(new errors_js_1.KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a chatId naming a recorded chat address'));
         }
         // HB-975 addenda 28/47: an array is not a content record.
-        if (!content || typeof content !== 'object' || Array.isArray(content)) {
+        if (!content || typeof content !== 'object' || isArrayValue(content)) {
             return Promise.reject(new errors_js_1.KernelError('runtime/send-queue-invalid-entry', 'a queued send needs a content object'));
         }
         if (this.entries.length >= this.maxQueueSize) {

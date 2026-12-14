@@ -20,6 +20,48 @@ const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const groups_js_1 = require("./groups.js");
 const iq_js_1 = require("./iq.js");
+/**
+ * HB-1004 addendum 207: shape probes on host values
+ * (Array.isArray, instanceof, a callable's bind) throw
+ * raw on revoked proxies — the probe itself escaped
+ * instead of the site's structured refusal. A value
+ * that cannot answer its own shape is simply not that
+ * shape; false here lets every site's structured
+ * verdict speak (mirrors the group service).
+ */
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecordValue = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isLiveCallable = (value) => {
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const MAX_PARTICIPANTS = 1024;
 /** HB-982 addendum 41: roster entries examined per community parse (mirrors groups) — the participant cap counts valid unique participants. HB-982 addendum 108: the budget counts every child examined, whatever its tag, in the node parse and the response/outcome scans below. */
 const MAX_PARTICIPANT_EXAMINE = 8192;
@@ -45,6 +87,13 @@ const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000;
  * surfaced, and only the recorded participant admin values are.
  */
 const RECORDED_PARTICIPANT_ADMIN = new Set(['admin', 'superadmin']);
+/**
+ * HB-914 addendum 10: the recorded bot-product closed set
+ * (mirrors groups) — a community participant's
+ * `bot_product` attribute outside this set is not a
+ * recorded value and is not surfaced.
+ */
+const GROUP_BOT_PRODUCT_SET = new Set(groups_js_1.GROUP_BOT_PRODUCTS);
 // HB-849 addendum 9: the domain check alone let a
 // device-suffixed or leading-zero spelling surface verbatim
 // as a ghost owner/phone/lid no canonical lookup could
@@ -71,8 +120,13 @@ const pnAddressOf = (value) => {
     // A bare phone_number is the same identity source
     // participantIdOf accepts: canonical digits qualify as the
     // PN address, a leading-zero spelling does not.
-    const digits = value.replace(/\D/g, '');
-    return /^(?:0|[1-9][0-9]{0,31})$/.test(digits) ? `${digits}@s.whatsapp.net` : undefined;
+    // HB-849 addendum 20 (mirrors groups): the bare form
+    // takes the shared phone-format alphabet — letters
+    // mined digits into a fabricated PN here while the
+    // field gate beside it refused the spaced form the
+    // identity source accepts, splitting one person
+    // into two slots.
+    return (0, iq_js_1.barePhonePnAddressOf)(value);
 };
 const lidAddressOf = (value) => canonicalUserAddressOf(value, ['user-lid']);
 const newDescriptionId = () => (0, node_crypto_1.randomBytes)(6).toString('hex');
@@ -137,6 +191,57 @@ const canonicalParticipantSpelling = (value) => {
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
     return `${user}@${parsed.server}`;
+};
+/**
+ * HB-1004 addendum 208 + HB-852 addenda 5/6 (mirrors
+ * groups): the identity forms one outcome entry states.
+ * Each identity attribute is read exactly once into a
+ * snapshot, and the participant chain plus the raw-jid
+ * fallback both resolve from that snapshot — the fallback
+ * used to re-read attrs.jid, so a flipping getter
+ * retargeted the outcome at a participant the first read
+ * never named. This parser also gains the raw-jid fallback
+ * the group outcome scan has: a leading-zero answer used
+ * to earn no outcome here, and the fill reported 'missing'
+ * for an explicit server verdict. Every valid form the
+ * entry states is a match candidate, mirroring the
+ * roster's identities list — a cross-form (PN<->LID) answer
+ * naming the requested participant only through its
+ * pairing field is matched, while a same-domain pairing
+ * field naming a different userpart names someone else and
+ * is omitted (HB-849 addendum 16, as in the roster).
+ */
+const outcomeIdentitiesOf = (entry) => {
+    const rawJid = (0, iq_js_1.attrOf)(entry, 'jid');
+    const rawPhoneNumber = (0, iq_js_1.attrOf)(entry, 'phone_number');
+    const rawLid = (0, iq_js_1.attrOf)(entry, 'lid');
+    const snapshotAttrs = {};
+    if (rawJid !== undefined) {
+        snapshotAttrs['jid'] = rawJid;
+    }
+    if (rawPhoneNumber !== undefined) {
+        snapshotAttrs['phone_number'] = rawPhoneNumber;
+    }
+    if (rawLid !== undefined) {
+        snapshotAttrs['lid'] = rawLid;
+    }
+    const chainId = userAddressOf((0, iq_js_1.participantIdOf)({ tag: 'participant', attrs: snapshotAttrs }));
+    const primary = chainId ?? (rawJid !== undefined ? canonicalParticipantSpelling(rawJid) : undefined);
+    if (primary === undefined) {
+        return [];
+    }
+    const primaryKind = (0, identity_js_1.classifyAddress)(primary);
+    if (primaryKind !== 'user-pn' && primaryKind !== 'user-lid') {
+        return [primary];
+    }
+    const primaryUser = primary.split('@')[0];
+    const primaryIsLid = primaryKind === 'user-lid';
+    const phoneCandidate = pnAddressOf(nonBlankId(rawPhoneNumber));
+    const phoneNumber = phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate;
+    const lidCandidate = lidAddressOf(nonBlankId(rawLid));
+    const lid = lidCandidate !== undefined && primaryIsLid && lidCandidate.split('@')[0] !== primaryUser ? undefined : lidCandidate;
+    const identities = [primary, phoneNumber, lid].filter((identity) => identity !== undefined);
+    return [...new Set(identities)];
 };
 /**
  * HB-795 addendum 32: an outbound user address departs in
@@ -204,7 +309,7 @@ const assertNonBlankId = (value, what) => {
  * would silently change the operation's meaning.
  */
 const assertParticipants = (participants, what) => {
-    if (!Array.isArray(participants)) {
+    if (!isArrayValue(participants)) {
         throw new errors_js_1.KernelError('service/invalid-request', `${what} requires at least one participant`, {});
     }
     // HB-1004 add. 30: snapshot the elements once, before
@@ -271,7 +376,7 @@ const assertParticipants = (participants, what) => {
         }
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('service/invalid-request', `${what} participants could not be read (an accessor threw)`, {});
@@ -358,7 +463,11 @@ const usableDescriptionBodyOf = (descNode) => {
     return undefined;
 };
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pinnedId) => {
+const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pinnedId, 
+// HB-982 addendum 111: a caller scanning several
+// containers hands one examined budget through —
+// each container used to restart its own.
+examinedBudget) => {
     if (!community) {
         throw new errors_js_1.KernelError('communities/invalid-response', 'community response carried no community node', {});
     }
@@ -426,6 +535,12 @@ const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pin
         childrenExamined += 1;
         if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
             break;
+        }
+        if (examinedBudget !== undefined) {
+            examinedBudget.remaining -= 1;
+            if (examinedBudget.remaining < 0) {
+                break;
+            }
         }
         if (tag !== 'participant') {
             seenTags.add(tag);
@@ -505,12 +620,26 @@ const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pin
                 // naming a different userpart is omitted;
                 // a cross-domain field is the legitimate
                 // PN<->LID pairing and stands.
-                const phoneCandidate = pnAddressOf(nonBlankId((0, iq_js_1.attrOf)(entry, 'phone_number')));
+                // HB-849 addendum 20 (mirrors groups): the
+                // field gate takes the raw attribute —
+                // nonBlankId refused the spaced bare form
+                // the identity source accepts, so the
+                // pairing field vanished and the person
+                // rostered twice. pnAddressOf binds both
+                // forms itself.
+                const phoneCandidate = pnAddressOf((0, iq_js_1.attrOf)(entry, 'phone_number'));
                 const phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
                 const lidCandidate = lidAddressOf(nonBlankId((0, iq_js_1.attrOf)(entry, 'lid')));
                 const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
                 const adminCandidate = nonBlankId((0, iq_js_1.attrOf)(entry, 'type'));
                 const admin = adminCandidate !== undefined && RECORDED_PARTICIPANT_ADMIN.has(adminCandidate) ? adminCandidate : undefined;
+                // HB-914 addendum 10: the community roster
+                // never read bot_product, so a bot
+                // participant's recorded product was dropped
+                // here while the group roster surfaced it.
+                // The closed-set read mirrors groups.
+                const botCandidate = (0, iq_js_1.attrOf)(entry, 'bot_product');
+                const botProduct = botCandidate !== undefined && GROUP_BOT_PRODUCT_SET.has(botCandidate) ? botCandidate : undefined;
                 const identities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
                 let matched = false;
                 let existing;
@@ -536,6 +665,14 @@ const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pin
                         if (existing.lid === undefined && lid !== undefined) {
                             existing.lid = lid;
                         }
+                        // HB-914 addendum 10 (mirrors
+                        // groups): only a cross-form match
+                        // completes the bot verdict; an
+                        // exact same-id duplicate keeps the
+                        // first copy's verdict whole.
+                        if (existing.id !== participantId && existing.botProduct === undefined && botProduct !== undefined) {
+                            existing.botProduct = botProduct;
+                        }
                     }
                     for (const identity of identities) {
                         seenIdentities.set(identity, existing);
@@ -554,6 +691,9 @@ const parseCommunityNode = (community, participantBudget = MAX_PARTICIPANTS, pin
                         }
                         if (lid !== undefined) {
                             stored.lid = lid;
+                        }
+                        if (botProduct !== undefined) {
+                            stored.botProduct = botProduct;
                         }
                         participants.push(stored);
                     }
@@ -675,9 +815,16 @@ const parseCommunityResponse = (result, requested) => {
     // parsed) without bound, where the group mirror stops
     // at its budget.
     let childrenExamined = 0;
+    // HB-982 addendum 111: one examined budget spans the
+    // scan and every candidate parse.
+    const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
     for (const { tag, node } of (0, iq_js_1.iterateChildren)(result)) {
         childrenExamined += 1;
         if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+            break;
+        }
+        examinedBudget.remaining -= 1;
+        if (examinedBudget.remaining < 0) {
             break;
         }
         if (tag !== 'community') {
@@ -685,7 +832,7 @@ const parseCommunityResponse = (result, requested) => {
         }
         let metadata;
         try {
-            metadata = (0, exports.parseCommunityNode)(node);
+            metadata = (0, exports.parseCommunityNode)(node, MAX_PARTICIPANTS, undefined, examinedBudget);
         }
         catch (error) {
             firstError ??= error;
@@ -714,9 +861,16 @@ const parseGroupResponse = (result, requested) => {
     // HB-982 addendum 108: same examined budget as the
     // community scan above.
     let childrenExamined = 0;
+    // HB-982 addendum 111: one examined budget spans the
+    // scan and every candidate parse.
+    const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
     for (const { tag, node } of (0, iq_js_1.iterateChildren)(result)) {
         childrenExamined += 1;
         if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+            break;
+        }
+        examinedBudget.remaining -= 1;
+        if (examinedBudget.remaining < 0) {
             break;
         }
         if (tag !== 'group') {
@@ -724,7 +878,7 @@ const parseGroupResponse = (result, requested) => {
         }
         let metadata;
         try {
-            metadata = (0, groups_js_1.parseGroupNode)(node);
+            metadata = (0, groups_js_1.parseGroupNode)(node, MAX_PARTICIPANTS, undefined, examinedBudget);
         }
         catch (error) {
             firstError ??= error;
@@ -771,7 +925,11 @@ const inviteCodeOf = (result) => {
     return undefined;
 };
 /** Read the per-participant outcomes under one named response node. */
-const parseParticipantOutcomes = (node, operation, participantList) => {
+const parseParticipantOutcomes = (node, operation, participantList, 
+// HB-982 addendum 111: the caller hands one examined
+// budget across every action container in the
+// response — the budget used to restart per call.
+examinedBudget) => {
     if (!node) {
         throw new errors_js_1.KernelError('communities/invalid-response', `${operation} response carried no outcome node`, {});
     }
@@ -807,28 +965,54 @@ const parseParticipantOutcomes = (node, operation, participantList) => {
         if (outcomesExamined > MAX_PARTICIPANT_EXAMINE || outcomes.length >= MAX_PARTICIPANTS) {
             break;
         }
+        if (examinedBudget !== undefined) {
+            examinedBudget.remaining -= 1;
+            if (examinedBudget.remaining < 0) {
+                break;
+            }
+        }
         if (entryTag !== 'participant') {
             continue;
         }
-        const jid = (0, iq_js_1.participantIdOf)(entry);
-        if (!jid) {
+        // HB-852 addenda 5/6 + HB-1004 addendum 208
+        // (mirrors groups): identity resolves through the
+        // roster chain with the raw jid as fallback, from
+        // one snapshot read, and every valid identity form
+        // the entry states is matched — a leading-zero or
+        // cross-form (PN<->LID) answer used to earn no
+        // outcome here and read as 'missing'.
+        const identities = outcomeIdentitiesOf(entry);
+        if (identities.length === 0) {
             continue;
         }
         // HB-795 addendum 29: matching keys on the canonical
         // spelling — a device-suffixed or leading-zero answer
         // names the requested participant, and two spellings
         // of one answer earn one outcome (mirrors groups).
-        const canonicalJid = canonicalParticipantSpelling(jid);
-        const bareMatch = (canonicalJid.endsWith('@s.whatsapp.net') || canonicalJid.endsWith('@lid')) &&
-            requestedBare.has(canonicalJid.split('@')[0] ?? '');
-        if (!requested.has(canonicalJid) && !bareMatch) {
+        // HB-852 addendum 6: the outcome names the requested
+        // form that matched, so the fill and the emit credit
+        // the participant the host asked about, in the form
+        // it asked.
+        let matchedRequested;
+        for (const identity of identities) {
+            if (requested.has(identity)) {
+                matchedRequested = identity;
+                break;
+            }
+            const bareUser = identity.endsWith('@s.whatsapp.net') || identity.endsWith('@lid') ? identity.split('@')[0] : undefined;
+            if (bareUser !== undefined && requestedBare.has(bareUser)) {
+                matchedRequested = bareUser;
+                break;
+            }
+        }
+        if (matchedRequested === undefined) {
             continue;
         }
         // HB-795 add. 26: one bare requested id answered in
         // both address forms (PN and LID) earned two
         // outcomes for one participant (mirrors groups).
         // The dedupe key is the matched requested identity.
-        const outcomeKey = bareMatch ? `bare:${canonicalJid.split('@')[0] ?? ''}` : `jid:${canonicalJid}`;
+        const outcomeKey = `req:${matchedRequested}`;
         if (seenOutcomeJids.has(outcomeKey)) {
             continue;
         }
@@ -840,7 +1024,7 @@ const parseParticipantOutcomes = (node, operation, participantList) => {
             continue;
         }
         seenOutcomeJids.add(outcomeKey);
-        outcomes.push({ jid: canonicalJid, status });
+        outcomes.push({ jid: matchedRequested, status });
     }
     return outcomes;
 };
@@ -870,7 +1054,7 @@ const fillMissingOutcomes = (outcomes, participantList) => {
  * fresh record so the caller never receives the response
  * node's own map.
  */
-const parseApprovalRequestRecords = (node) => {
+const parseApprovalRequestRecords = (node, examinedBudget) => {
     // HB-982 addendum 68: the cap counts records that state
     // at least one copied attribute, deduplicated — capping
     // the raw child scan first let 1024 empty or duplicate
@@ -889,6 +1073,14 @@ const parseApprovalRequestRecords = (node) => {
         examinedRequests++;
         if (examinedRequests > MAX_APPROVAL_REQUESTS * 8) {
             break;
+        }
+        // HB-982 addendum 111: the caller's budget spans
+        // every approval container in the response.
+        if (examinedBudget !== undefined) {
+            examinedBudget.remaining -= 1;
+            if (examinedBudget.remaining < 0) {
+                break;
+            }
         }
         if (requestTag !== 'membership_approval_request') {
             continue;
@@ -1013,7 +1205,7 @@ class CommunitiesService {
         // construction with a structured error instead (mirrors the
         // group service guard).
         // HB-975 addendum 25: an array is not a port or a bus.
-        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+        if (!isRecordValue(port)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService requires a session port', {});
         }
         // HB-975 addendum 54: the required port slot was
@@ -1032,7 +1224,7 @@ class CommunitiesService {
             throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService port.query must be a function', {});
         }
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (!isRecordValue(bus)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {});
             }
             let emitSlot;
@@ -1042,10 +1234,20 @@ class CommunitiesService {
             catch {
                 throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService bus.emit could not be read', {});
             }
-            if (typeof emitSlot !== 'function') {
+            // HB-1004 addendum 207: a revoked callable
+            // answers typeof 'function' while its bind
+            // throws raw — the verdict probes liveness
+            // and the bind is guarded into the same
+            // structured refusal.
+            if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {});
             }
-            this.busEmit = emitSlot.bind(bus);
+            try {
+                this.busEmit = emitSlot.bind(bus);
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'CommunitiesService bus.emit could not be bound', {});
+            }
         }
         this.iq = new iq_js_1.IqClient(port);
     }
@@ -1319,6 +1521,10 @@ class CommunitiesService {
         // not spend the listing cap either.
         const seenLinkedIds = new Set();
         let candidatesExamined = 0;
+        // HB-982 addendum 111: the linked examined budget
+        // spans every sub_groups container — it used to
+        // restart per container.
+        let linkedExamined = 0;
         for (const { tag: candidateTag, node: subGroupsNode } of (0, iq_js_1.iterateChildren)(result)) {
             // HB-982 addendum 108: every child examined
             // spends the budget, whatever its tag.
@@ -1334,7 +1540,6 @@ class CommunitiesService {
             // validation — capping the raw scan first let 2048
             // invalid entries shadow a valid linked group behind
             // them. A separate examined budget bounds the scan.
-            let linkedExamined = 0;
             for (const { tag: groupTag, node: groupNode } of (0, iq_js_1.iterateChildren)(subGroupsNode)) {
                 // HB-982 addendum 108: junk-tag children
                 // spend the budget too.
@@ -1439,11 +1644,18 @@ class CommunitiesService {
         let sawCleanParse = false;
         let firstError;
         let candidatesExamined = 0;
+        // HB-982 addendum 111: one examined budget spans
+        // the scan and every container's records.
+        const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
         for (const { tag: candidateTag, node } of (0, iq_js_1.iterateChildren)(result)) {
             // HB-982 addendum 108: every child examined
             // spends the budget, whatever its tag.
             candidatesExamined += 1;
             if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+                break;
+            }
+            examinedBudget.remaining -= 1;
+            if (examinedBudget.remaining < 0) {
                 break;
             }
             if (candidateTag !== 'membership_approval_requests') {
@@ -1458,7 +1670,7 @@ class CommunitiesService {
                 // own (HB-795 addendum 26): by jid when
                 // stated, else by the whole record; first
                 // copy wins.
-                for (const record of parseApprovalRequestRecords(node)) {
+                for (const record of parseApprovalRequestRecords(node, examinedBudget)) {
                     if (records.length >= MAX_APPROVAL_REQUESTS) {
                         break;
                     }
@@ -1521,11 +1733,16 @@ class CommunitiesService {
             outcomes = [];
             let sawActionNode = false;
             let candidatesExamined = 0;
+            // HB-982 addendum 111: one examined budget spans
+            // the wrapper scan, the action scan, and every
+            // outcome parse.
+            const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
             for (const { tag: wrapperTag, node: wrapper } of (0, iq_js_1.iterateChildren)(result)) {
                 // HB-982 addendum 108: every child examined
                 // spends the shared budget, whatever its tag.
                 candidatesExamined += 1;
-                if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+                examinedBudget.remaining -= 1;
+                if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
                     break;
                 }
                 if (wrapperTag !== 'membership_requests_action') {
@@ -1533,7 +1750,8 @@ class CommunitiesService {
                 }
                 for (const { tag: actionTag, node: actionNode } of (0, iq_js_1.iterateChildren)(wrapper)) {
                     candidatesExamined += 1;
-                    if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+                    examinedBudget.remaining -= 1;
+                    if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
                         break;
                     }
                     if (actionTag !== action) {
@@ -1547,7 +1765,7 @@ class CommunitiesService {
                     // missing-fill reported unstated
                     // failures. The scan stops once every
                     // requested participant is answered.
-                    for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList)) {
+                    for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList, examinedBudget)) {
                         if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
                             outcomes.push(outcome);
                         }
@@ -1611,11 +1829,15 @@ class CommunitiesService {
             outcomes = [];
             let sawActionNode = false;
             let candidatesExamined = 0;
+            // HB-982 addendum 111: one examined budget spans
+            // the action scan and every outcome parse.
+            const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE };
             for (const { tag: candidateTag, node: actionNode } of (0, iq_js_1.iterateChildren)(result)) {
                 // HB-982 addendum 108: every child examined
                 // spends the budget, whatever its tag.
                 candidatesExamined += 1;
-                if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+                examinedBudget.remaining -= 1;
+                if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
                     break;
                 }
                 if (candidateTag !== action) {
@@ -1628,7 +1850,7 @@ class CommunitiesService {
                 // answered — a partial first container
                 // used to shadow the fuller answer
                 // behind it.
-                for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList)) {
+                for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList, examinedBudget)) {
                     if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
                         outcomes.push(outcome);
                     }
@@ -1812,10 +2034,10 @@ class CommunitiesService {
         return true;
     }
     async communityAcceptInviteV4(key, inviteMessage) {
-        if (typeof key !== 'object' || key === null || Array.isArray(key)) {
+        if (!isRecordValue(key)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message key', {});
         }
-        if (typeof inviteMessage !== 'object' || inviteMessage === null || Array.isArray(inviteMessage)) {
+        if (!isRecordValue(inviteMessage)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message', {});
         }
         // HB-1004 add. 16: snapshot every field exactly once.
@@ -1851,9 +2073,17 @@ class CommunitiesService {
         // and stringified verbatim, so a negative, fractional or
         // exponent-form value (-5, 1.5, 1e21) departed as the wire
         // attribute. Only a non-negative safe integer is a stamp.
+        // HB-1005 addendum 2: the safe-integer gate carried no
+        // epoch ceiling — 2^53-1 departed verbatim as an
+        // expiration no peer can represent. The stamp takes
+        // the tree's shared 2100 ceiling, like its epoch
+        // siblings.
         if (inviteExpiration !== undefined &&
-            (typeof inviteExpiration !== 'number' || !Number.isSafeInteger(inviteExpiration) || inviteExpiration < 0)) {
-            throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 inviteExpiration must be a non-negative safe integer when present', {});
+            (typeof inviteExpiration !== 'number' ||
+                !Number.isSafeInteger(inviteExpiration) ||
+                inviteExpiration < 0 ||
+                inviteExpiration > MAX_EPOCH_SECONDS)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 inviteExpiration must be a non-negative safe integer within the epoch ceiling when present', {});
         }
         const result = await this.communityQuery(groupJid, 'set', [
             {

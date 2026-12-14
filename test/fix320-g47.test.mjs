@@ -135,6 +135,10 @@ const runQuiescenceCase = async (marks) => {
 	})
 	try {
 		await client.connect()
+		// HB-1035 add. 22: housekeeping (and its save) launches
+		// behind the server success stanza.
+		await waitFor(() => rig.clientPayloads.length >= 1)
+		rig.sendNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })
 		// Let the initial housekeeping save land so the chain is clean.
 		assert.equal(await waitFor(() => landed >= 1), true)
 		await sleep(100)
@@ -202,12 +206,15 @@ test('HB-944 add. 2 control: a single in-flight save still lands before end() re
 // ---- HB-609 add. 62: pin in block comment / string literal --------------------
 
 const fetchWith = (body) => async () => ({ ok: true, status: 200, text: async () => body })
-const REAL_PIN = 'const version = [2, 3000, 1050000000]'
+// HB-1012 add. 7 (batch 3.0.23): candidates below the baked
+// floor [2,3000,1056665813] are gated out, so the real pin
+// fixture sits above the floor.
+const REAL_PIN = 'const version = [2, 3000, 1059000000]'
 const FAKE_PIN = 'const version = [2, 3000, 4000000000]'
 
 test('HB-609 add. 62: a pin in a multi-line block comment without a star lead never wins', async () => {
 	const result = await fetchLatestBaileysVersion({ fetchImpl: fetchWith(`/*\n${FAKE_PIN}\n*/\n${REAL_PIN}\n`) })
-	assert.deepEqual(result.version, [2, 3000, 1050000000])
+	assert.deepEqual(result.version, [2, 3000, 1059000000])
 	assert.equal(result.isLatest, true)
 })
 
@@ -219,14 +226,14 @@ test('HB-609 add. 62: a pin inside a string literal never wins', async () => {
 		`const example = "a\\" ${FAKE_PIN}"\n${REAL_PIN}\n`
 	]) {
 		const result = await fetchLatestBaileysVersion({ fetchImpl: fetchWith(body) })
-		assert.deepEqual(result.version, [2, 3000, 1050000000])
+		assert.deepEqual(result.version, [2, 3000, 1059000000])
 		assert.equal(result.isLatest, true)
 	}
 })
 
 test('HB-609 add. 62: a real pin after a block comment closes on the same line still counts', async () => {
 	const result = await fetchLatestBaileysVersion({ fetchImpl: fetchWith(`/* note */ ${REAL_PIN}\n`) })
-	assert.deepEqual(result.version, [2, 3000, 1050000000])
+	assert.deepEqual(result.version, [2, 3000, 1059000000])
 	assert.equal(result.isLatest, true)
 })
 
@@ -238,7 +245,7 @@ test('HB-609 add. 62 controls: line comment, same-line block, and star-lead pins
 		`const opener = "/*"\n${REAL_PIN}\n`
 	]) {
 		const result = await fetchLatestBaileysVersion({ fetchImpl: fetchWith(body) })
-		assert.deepEqual(result.version, [2, 3000, 1050000000])
+		assert.deepEqual(result.version, [2, 3000, 1059000000])
 		assert.equal(result.isLatest, true)
 	}
 })

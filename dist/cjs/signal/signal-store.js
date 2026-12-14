@@ -364,7 +364,11 @@ const assertSerializedSessionConsistent = (parsed, fail) => {
     let openEntries = 0;
     for (const [mapKey, entryRaw] of Object.entries(sessions)) {
         const entry = rec(entryRaw, 'a session entry is not an object');
-        if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 0, 0x3fff)) {
+        // HB-636 addendum 33: the domain is the load guard's
+        // [1, 0x3fff] — 0 is the no-pre-key sentinel, never a
+        // registration id an entry can carry, and accepting it
+        // here stored a record every load then refused.
+        if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 1, 0x3fff)) {
             fail('a session entry registrationId is out of range');
         }
         const indexInfo = rec(entry['indexInfo'], 'a session entry indexInfo is missing');
@@ -467,7 +471,12 @@ const assertSerializedSessionConsistent = (parsed, fail) => {
             }
             const chainCounter = chainKey['counter'];
             for (const [slot, messageKey] of Object.entries(messageKeys)) {
-                if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) > chainCounter) {
+                // HB-636 addendum 33: the bound is the load
+                // guard's strict one — a slot AT the chain
+                // counter resurrects a consumed key, and
+                // accepting it here stored a record every
+                // load then refused.
+                if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) >= chainCounter) {
                     fail('a stored message key slot is not a canonical counter within the chain');
                 }
                 if (measure(messageKey) !== 32) {

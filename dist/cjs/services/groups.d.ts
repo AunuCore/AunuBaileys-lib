@@ -86,7 +86,9 @@ export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
  */
 export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
-export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string) => GroupMetadata;
+export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string, examinedBudget?: {
+    remaining: number;
+}) => GroupMetadata;
 export interface GroupsServiceOptions {
     /**
      * D-1703-C: bound of the built-in group-metadata cache (LRU).
@@ -117,14 +119,30 @@ export declare class GroupsService implements DomainService {
      * counter, never a per-key +1 — a per-key sequence reset to 1
      * after eviction and aliased a bulk snapshot taken at 1, so
      * the guard waved a pre-fetch record over the refetched
-     * entry. The epoch moves whenever a tombstone is pruned:
-     * pruning returns a key to "no sequence", which would alias
-     * a snapshot that also read none, so the bulk guard compares
-     * epoch + sequence.
+     * entry. Pruning returns a key to "no sequence", which
+     * would alias a snapshot that also read none, so the bulk
+     * guard compares epoch + sequence + the per-key prune
+     * marks (addendum 47).
      */
     private readonly metadataCacheSeq;
     private metadataSeqCounter;
     private metadataCacheEpoch;
+    /**
+     * HB-795 addendum 47: per-key prune marks. Eviction
+     * used to delete the evicted key's sequence, so the
+     * bulk guard read "sequence gone" as "a newer write
+     * landed" and dropped a fresh bulk record whose only
+     * sin was being evicted by a sibling record in the
+     * same pass; and a tombstone prune moved the global
+     * epoch, staling every uncached record in flight.
+     * Eviction now keeps the sequence as a tombstone
+     * (bounded by the same prune budget), and a prune
+     * records its key here instead of moving the epoch —
+     * the guard stales only the pruned key. The epoch
+     * remains the dispose/overflow fallback.
+     */
+    private readonly metadataPrunedSeq;
+    private metadataPruneCounter;
     /** HB-631 add. 1: set by dispose(), cleared by start() — cache writes are refused while disposed, so an in-flight create resolving after dispose() cannot resurrect a cache entry the dispose cleared. */
     private disposedFlag;
     /** HB-912: unsubscribe handle for the groups.update merge listener. */
@@ -193,6 +211,16 @@ export declare class GroupsService implements DomainService {
      * cache does not hold are pruned (invariant A).
      */
     private bumpCacheSeq;
+    /**
+     * HB-795 addendum 47: bound the tombstones (sequences
+     * of keys the cache does not hold) at the tombstone
+     * budget, oldest first. A pruned key records its
+     * prune mark so a bulk snapshot spanning the prune
+     * stales that key alone; only a prune-mark overflow
+     * (the marks themselves outnumbering the budget)
+     * falls back to moving the epoch.
+     */
+    private pruneSeqTombstones;
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
     invalidateGroupMetadata(jid?: string): void;
     private cacheMetadata;

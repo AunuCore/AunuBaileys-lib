@@ -21,9 +21,51 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
-import { copyGroupMetadata, parseGroupNode, participantOutcomeStatus, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
+import { GROUP_BOT_PRODUCTS, copyGroupMetadata, parseGroupNode, participantOutcomeStatus, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
-import { GROUP_SERVER_JID, IqClient, attrOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
+import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
+
+/**
+ * HB-1004 addendum 207: shape probes on host values
+ * (Array.isArray, instanceof, a callable's bind) throw
+ * raw on revoked proxies — the probe itself escaped
+ * instead of the site's structured refusal. A value
+ * that cannot answer its own shape is simply not that
+ * shape; false here lets every site's structured
+ * verdict speak (mirrors the group service).
+ */
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isRecordValue = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+const isLiveCallable = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
+	}
+}
 
 export interface CommunityMetadata {
 	id: string
@@ -120,6 +162,14 @@ const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
  */
 const RECORDED_PARTICIPANT_ADMIN: ReadonlySet<string> = new Set(['admin', 'superadmin'])
 
+/**
+ * HB-914 addendum 10: the recorded bot-product closed set
+ * (mirrors groups) — a community participant's
+ * `bot_product` attribute outside this set is not a
+ * recorded value and is not surfaced.
+ */
+const GROUP_BOT_PRODUCT_SET: ReadonlySet<string> = new Set(GROUP_BOT_PRODUCTS)
+
 // HB-849 addendum 9: the domain check alone let a
 // device-suffixed or leading-zero spelling surface verbatim
 // as a ghost owner/phone/lid no canonical lookup could
@@ -152,8 +202,13 @@ const pnAddressOf = (value: string | undefined): string | undefined => {
 	// A bare phone_number is the same identity source
 	// participantIdOf accepts: canonical digits qualify as the
 	// PN address, a leading-zero spelling does not.
-	const digits = value.replace(/\D/g, '')
-	return /^(?:0|[1-9][0-9]{0,31})$/.test(digits) ? `${digits}@s.whatsapp.net` : undefined
+	// HB-849 addendum 20 (mirrors groups): the bare form
+	// takes the shared phone-format alphabet — letters
+	// mined digits into a fabricated PN here while the
+	// field gate beside it refused the spaced form the
+	// identity source accepts, splitting one person
+	// into two slots.
+	return barePhonePnAddressOf(value)
 }
 
 const lidAddressOf = (value: string | undefined): string | undefined =>
@@ -233,6 +288,64 @@ const canonicalParticipantSpelling = (value: string): string => {
 }
 
 /**
+ * HB-1004 addendum 208 + HB-852 addenda 5/6 (mirrors
+ * groups): the identity forms one outcome entry states.
+ * Each identity attribute is read exactly once into a
+ * snapshot, and the participant chain plus the raw-jid
+ * fallback both resolve from that snapshot — the fallback
+ * used to re-read attrs.jid, so a flipping getter
+ * retargeted the outcome at a participant the first read
+ * never named. This parser also gains the raw-jid fallback
+ * the group outcome scan has: a leading-zero answer used
+ * to earn no outcome here, and the fill reported 'missing'
+ * for an explicit server verdict. Every valid form the
+ * entry states is a match candidate, mirroring the
+ * roster's identities list — a cross-form (PN<->LID) answer
+ * naming the requested participant only through its
+ * pairing field is matched, while a same-domain pairing
+ * field naming a different userpart names someone else and
+ * is omitted (HB-849 addendum 16, as in the roster).
+ */
+const outcomeIdentitiesOf = (entry: BinaryNode): string[] => {
+	const rawJid = attrOf(entry, 'jid')
+	const rawPhoneNumber = attrOf(entry, 'phone_number')
+	const rawLid = attrOf(entry, 'lid')
+	const snapshotAttrs: Record<string, string> = {}
+	if (rawJid !== undefined) {
+		snapshotAttrs['jid'] = rawJid
+	}
+
+	if (rawPhoneNumber !== undefined) {
+		snapshotAttrs['phone_number'] = rawPhoneNumber
+	}
+
+	if (rawLid !== undefined) {
+		snapshotAttrs['lid'] = rawLid
+	}
+
+	const chainId = userAddressOf(participantIdOf({ tag: 'participant', attrs: snapshotAttrs }))
+	const primary = chainId ?? (rawJid !== undefined ? canonicalParticipantSpelling(rawJid) : undefined)
+	if (primary === undefined) {
+		return []
+	}
+
+	const primaryKind = classifyAddress(primary)
+	if (primaryKind !== 'user-pn' && primaryKind !== 'user-lid') {
+		return [primary]
+	}
+
+	const primaryUser = primary.split('@')[0] as string
+	const primaryIsLid = primaryKind === 'user-lid'
+	const phoneCandidate = pnAddressOf(nonBlankId(rawPhoneNumber))
+	const phoneNumber =
+		phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate
+	const lidCandidate = lidAddressOf(nonBlankId(rawLid))
+	const lid = lidCandidate !== undefined && primaryIsLid && lidCandidate.split('@')[0] !== primaryUser ? undefined : lidCandidate
+	const identities = [primary, phoneNumber, lid].filter((identity): identity is string => identity !== undefined)
+	return [...new Set(identities)]
+}
+
+/**
  * HB-795 addendum 32: an outbound user address departs in
  * canonical spelling — a bare digit string keys as its
  * phone-number address, a device suffix and leading zeros
@@ -306,7 +419,7 @@ const assertNonBlankId = (value: unknown, what: string): string => {
  * would silently change the operation's meaning.
  */
 const assertParticipants = (participants: string[], what: string): string[] => {
-	if (!Array.isArray(participants)) {
+	if (!isArrayValue(participants)) {
 		throw new KernelError('service/invalid-request', `${what} requires at least one participant`, {})
 	}
 
@@ -389,7 +502,7 @@ const assertParticipants = (participants: string[], what: string): string[] => {
 			participantList.push(participantId)
 		}
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -493,7 +606,15 @@ const usableDescriptionBodyOf = (descNode: BinaryNode): string | undefined => {
 }
 
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-export const parseCommunityNode = (community: BinaryNode | undefined, participantBudget = MAX_PARTICIPANTS, pinnedId?: string): CommunityMetadata => {
+export const parseCommunityNode = (
+	community: BinaryNode | undefined,
+	participantBudget = MAX_PARTICIPANTS,
+	pinnedId?: string,
+	// HB-982 addendum 111: a caller scanning several
+	// containers hands one examined budget through —
+	// each container used to restart its own.
+	examinedBudget?: { remaining: number }
+): CommunityMetadata => {
 	if (!community) {
 		throw new KernelError('communities/invalid-response', 'community response carried no community node', {})
 	}
@@ -564,6 +685,13 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 		childrenExamined += 1
 		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
 			break
+		}
+
+		if (examinedBudget !== undefined) {
+			examinedBudget.remaining -= 1
+			if (examinedBudget.remaining < 0) {
+				break
+			}
 		}
 
 		if (tag !== 'participant') {
@@ -638,13 +766,27 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 				// naming a different userpart is omitted;
 				// a cross-domain field is the legitimate
 				// PN<->LID pairing and stands.
-				const phoneCandidate = pnAddressOf(nonBlankId(attrOf(entry, 'phone_number')))
+				// HB-849 addendum 20 (mirrors groups): the
+				// field gate takes the raw attribute —
+				// nonBlankId refused the spaced bare form
+				// the identity source accepts, so the
+				// pairing field vanished and the person
+				// rostered twice. pnAddressOf binds both
+				// forms itself.
+				const phoneCandidate = pnAddressOf(attrOf(entry, 'phone_number'))
 				const phoneNumber =
 					phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate
 				const lidCandidate = lidAddressOf(nonBlankId(attrOf(entry, 'lid')))
 				const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate
 				const adminCandidate = nonBlankId(attrOf(entry, 'type'))
 				const admin = adminCandidate !== undefined && RECORDED_PARTICIPANT_ADMIN.has(adminCandidate) ? adminCandidate : undefined
+				// HB-914 addendum 10: the community roster
+				// never read bot_product, so a bot
+				// participant's recorded product was dropped
+				// here while the group roster surfaced it.
+				// The closed-set read mirrors groups.
+				const botCandidate = attrOf(entry, 'bot_product')
+				const botProduct = botCandidate !== undefined && GROUP_BOT_PRODUCT_SET.has(botCandidate) ? (botCandidate as GroupBotProduct) : undefined
 				const identities = [participantId, phoneNumber, lid].filter((identity): identity is string => identity !== undefined)
 				let matched = false
 				let existing: GroupParticipant | undefined
@@ -673,6 +815,15 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 						if (existing.lid === undefined && lid !== undefined) {
 							existing.lid = lid
 						}
+
+						// HB-914 addendum 10 (mirrors
+						// groups): only a cross-form match
+						// completes the bot verdict; an
+						// exact same-id duplicate keeps the
+						// first copy's verdict whole.
+						if (existing.id !== participantId && existing.botProduct === undefined && botProduct !== undefined) {
+							existing.botProduct = botProduct
+						}
 					}
 
 					for (const identity of identities) {
@@ -693,6 +844,10 @@ export const parseCommunityNode = (community: BinaryNode | undefined, participan
 
 						if (lid !== undefined) {
 							stored.lid = lid
+						}
+
+						if (botProduct !== undefined) {
+							stored.botProduct = botProduct
 						}
 
 						participants.push(stored)
@@ -826,9 +981,17 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 	// parsed) without bound, where the group mirror stops
 	// at its budget.
 	let childrenExamined = 0
+	// HB-982 addendum 111: one examined budget spans the
+	// scan and every candidate parse.
+	const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE }
 	for (const { tag, node } of iterateChildren(result)) {
 		childrenExamined += 1
 		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
+		examinedBudget.remaining -= 1
+		if (examinedBudget.remaining < 0) {
 			break
 		}
 
@@ -838,7 +1001,7 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 
 		let metadata: CommunityMetadata
 		try {
-			metadata = parseCommunityNode(node)
+			metadata = parseCommunityNode(node, MAX_PARTICIPANTS, undefined, examinedBudget)
 		} catch (error) {
 			firstError ??= error
 			continue
@@ -871,9 +1034,17 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
 	// HB-982 addendum 108: same examined budget as the
 	// community scan above.
 	let childrenExamined = 0
+	// HB-982 addendum 111: one examined budget spans the
+	// scan and every candidate parse.
+	const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE }
 	for (const { tag, node } of iterateChildren(result)) {
 		childrenExamined += 1
 		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			break
+		}
+
+		examinedBudget.remaining -= 1
+		if (examinedBudget.remaining < 0) {
 			break
 		}
 
@@ -883,7 +1054,7 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
 
 		let metadata: GroupMetadata
 		try {
-			metadata = parseGroupNode(node)
+			metadata = parseGroupNode(node, MAX_PARTICIPANTS, undefined, examinedBudget)
 		} catch (error) {
 			firstError ??= error
 			continue
@@ -941,7 +1112,11 @@ const inviteCodeOf = (result: BinaryNode): string | undefined => {
 const parseParticipantOutcomes = (
 	node: BinaryNode | undefined,
 	operation: string,
-	participantList: string[]
+	participantList: string[],
+	// HB-982 addendum 111: the caller hands one examined
+	// budget across every action container in the
+	// response — the budget used to restart per call.
+	examinedBudget?: { remaining: number }
 ): ParticipantOutcome[] => {
 	if (!node) {
 		throw new KernelError('communities/invalid-response', `${operation} response carried no outcome node`, {})
@@ -980,12 +1155,26 @@ const parseParticipantOutcomes = (
 			break
 		}
 
+		if (examinedBudget !== undefined) {
+			examinedBudget.remaining -= 1
+			if (examinedBudget.remaining < 0) {
+				break
+			}
+		}
+
 		if (entryTag !== 'participant') {
 			continue
 		}
 
-		const jid = participantIdOf(entry)
-		if (!jid) {
+		// HB-852 addenda 5/6 + HB-1004 addendum 208
+		// (mirrors groups): identity resolves through the
+		// roster chain with the raw jid as fallback, from
+		// one snapshot read, and every valid identity form
+		// the entry states is matched — a leading-zero or
+		// cross-form (PN<->LID) answer used to earn no
+		// outcome here and read as 'missing'.
+		const identities = outcomeIdentitiesOf(entry)
+		if (identities.length === 0) {
 			continue
 		}
 
@@ -993,11 +1182,26 @@ const parseParticipantOutcomes = (
 		// spelling — a device-suffixed or leading-zero answer
 		// names the requested participant, and two spellings
 		// of one answer earn one outcome (mirrors groups).
-		const canonicalJid = canonicalParticipantSpelling(jid)
-		const bareMatch =
-			(canonicalJid.endsWith('@s.whatsapp.net') || canonicalJid.endsWith('@lid')) &&
-			requestedBare.has(canonicalJid.split('@')[0] ?? '')
-		if (!requested.has(canonicalJid) && !bareMatch) {
+		// HB-852 addendum 6: the outcome names the requested
+		// form that matched, so the fill and the emit credit
+		// the participant the host asked about, in the form
+		// it asked.
+		let matchedRequested: string | undefined
+		for (const identity of identities) {
+			if (requested.has(identity)) {
+				matchedRequested = identity
+				break
+			}
+
+			const bareUser =
+				identity.endsWith('@s.whatsapp.net') || identity.endsWith('@lid') ? identity.split('@')[0] : undefined
+			if (bareUser !== undefined && requestedBare.has(bareUser)) {
+				matchedRequested = bareUser
+				break
+			}
+		}
+
+		if (matchedRequested === undefined) {
 			continue
 		}
 
@@ -1005,7 +1209,7 @@ const parseParticipantOutcomes = (
 		// both address forms (PN and LID) earned two
 		// outcomes for one participant (mirrors groups).
 		// The dedupe key is the matched requested identity.
-		const outcomeKey = bareMatch ? `bare:${canonicalJid.split('@')[0] ?? ''}` : `jid:${canonicalJid}`
+		const outcomeKey = `req:${matchedRequested}`
 		if (seenOutcomeJids.has(outcomeKey)) {
 			continue
 		}
@@ -1019,7 +1223,7 @@ const parseParticipantOutcomes = (
 		}
 
 		seenOutcomeJids.add(outcomeKey)
-		outcomes.push({ jid: canonicalJid, status })
+		outcomes.push({ jid: matchedRequested, status })
 	}
 
 	return outcomes
@@ -1053,7 +1257,7 @@ const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantList: st
  * fresh record so the caller never receives the response
  * node's own map.
  */
-const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[] => {
+const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: { remaining: number }): Record<string, string>[] => {
 	// HB-982 addendum 68: the cap counts records that state
 	// at least one copied attribute, deduplicated — capping
 	// the raw child scan first let 1024 empty or duplicate
@@ -1072,6 +1276,15 @@ const parseApprovalRequestRecords = (node: BinaryNode): Record<string, string>[]
 		examinedRequests++
 		if (examinedRequests > MAX_APPROVAL_REQUESTS * 8) {
 			break
+		}
+
+		// HB-982 addendum 111: the caller's budget spans
+		// every approval container in the response.
+		if (examinedBudget !== undefined) {
+			examinedBudget.remaining -= 1
+			if (examinedBudget.remaining < 0) {
+				break
+			}
 		}
 
 		if (requestTag !== 'membership_approval_request') {
@@ -1209,7 +1422,7 @@ export class CommunitiesService implements DomainService {
 		// construction with a structured error instead (mirrors the
 		// group service guard).
 		// HB-975 addendum 25: an array is not a port or a bus.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		if (!isRecordValue(port)) {
 			throw new KernelError('service/invalid-request', 'CommunitiesService requires a session port', {})
 		}
 
@@ -1230,7 +1443,7 @@ export class CommunitiesService implements DomainService {
 		}
 
 		if (bus !== undefined) {
-			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+			if (!isRecordValue(bus)) {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {})
 			}
 
@@ -1241,11 +1454,20 @@ export class CommunitiesService implements DomainService {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus.emit could not be read', {})
 			}
 
-			if (typeof emitSlot !== 'function') {
+			// HB-1004 addendum 207: a revoked callable
+			// answers typeof 'function' while its bind
+			// throws raw — the verdict probes liveness
+			// and the bind is guarded into the same
+			// structured refusal.
+			if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {})
 			}
 
-			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			try {
+				this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			} catch {
+				throw new KernelError('service/invalid-request', 'CommunitiesService bus.emit could not be bound', {})
+			}
 		}
 
 		this.iq = new IqClient(port)
@@ -1546,6 +1768,10 @@ export class CommunitiesService implements DomainService {
 		// not spend the listing cap either.
 		const seenLinkedIds = new Set<string>()
 		let candidatesExamined = 0
+		// HB-982 addendum 111: the linked examined budget
+		// spans every sub_groups container — it used to
+		// restart per container.
+		let linkedExamined = 0
 		for (const { tag: candidateTag, node: subGroupsNode } of iterateChildren(result)) {
 			// HB-982 addendum 108: every child examined
 			// spends the budget, whatever its tag.
@@ -1563,7 +1789,6 @@ export class CommunitiesService implements DomainService {
 			// validation — capping the raw scan first let 2048
 			// invalid entries shadow a valid linked group behind
 			// them. A separate examined budget bounds the scan.
-			let linkedExamined = 0
 			for (const { tag: groupTag, node: groupNode } of iterateChildren(subGroupsNode)) {
 				// HB-982 addendum 108: junk-tag children
 				// spend the budget too.
@@ -1684,11 +1909,19 @@ export class CommunitiesService implements DomainService {
 		let sawCleanParse = false
 		let firstError: unknown
 		let candidatesExamined = 0
+		// HB-982 addendum 111: one examined budget spans
+		// the scan and every container's records.
+		const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE }
 		for (const { tag: candidateTag, node } of iterateChildren(result)) {
 			// HB-982 addendum 108: every child examined
 			// spends the budget, whatever its tag.
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				break
+			}
+
+			examinedBudget.remaining -= 1
+			if (examinedBudget.remaining < 0) {
 				break
 			}
 
@@ -1706,7 +1939,7 @@ export class CommunitiesService implements DomainService {
 				// own (HB-795 addendum 26): by jid when
 				// stated, else by the whole record; first
 				// copy wins.
-				for (const record of parseApprovalRequestRecords(node)) {
+				for (const record of parseApprovalRequestRecords(node, examinedBudget)) {
 					if (records.length >= MAX_APPROVAL_REQUESTS) {
 						break
 					}
@@ -1780,11 +2013,16 @@ export class CommunitiesService implements DomainService {
 			outcomes = []
 			let sawActionNode = false
 			let candidatesExamined = 0
+			// HB-982 addendum 111: one examined budget spans
+			// the wrapper scan, the action scan, and every
+			// outcome parse.
+			const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE }
 			for (const { tag: wrapperTag, node: wrapper } of iterateChildren(result)) {
 				// HB-982 addendum 108: every child examined
 				// spends the shared budget, whatever its tag.
 				candidatesExamined += 1
-				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				examinedBudget.remaining -= 1
+				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
 					break
 				}
 
@@ -1794,7 +2032,8 @@ export class CommunitiesService implements DomainService {
 
 				for (const { tag: actionTag, node: actionNode } of iterateChildren(wrapper)) {
 					candidatesExamined += 1
-					if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+					examinedBudget.remaining -= 1
+					if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
 						break
 					}
 
@@ -1811,7 +2050,7 @@ export class CommunitiesService implements DomainService {
 					// missing-fill reported unstated
 					// failures. The scan stops once every
 					// requested participant is answered.
-					for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList)) {
+					for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList, examinedBudget)) {
 						if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
 							outcomes.push(outcome)
 						}
@@ -1885,11 +2124,15 @@ export class CommunitiesService implements DomainService {
 			outcomes = []
 			let sawActionNode = false
 			let candidatesExamined = 0
+			// HB-982 addendum 111: one examined budget spans
+			// the action scan and every outcome parse.
+			const examinedBudget = { remaining: MAX_PARTICIPANT_EXAMINE }
 			for (const { tag: candidateTag, node: actionNode } of iterateChildren(result)) {
 				// HB-982 addendum 108: every child examined
 				// spends the budget, whatever its tag.
 				candidatesExamined += 1
-				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				examinedBudget.remaining -= 1
+				if (candidatesExamined > MAX_PARTICIPANT_EXAMINE || examinedBudget.remaining < 0) {
 					break
 				}
 
@@ -1905,7 +2148,7 @@ export class CommunitiesService implements DomainService {
 				// answered — a partial first container
 				// used to shadow the fuller answer
 				// behind it.
-				for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList)) {
+				for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList, examinedBudget)) {
 					if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
 						outcomes.push(outcome)
 					}
@@ -2109,11 +2352,11 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityAcceptInviteV4(key: CommunityInviteKeyInput, inviteMessage: CommunityInviteMessageInput): Promise<string> {
-		if (typeof key !== 'object' || key === null || Array.isArray(key)) {
+		if (!isRecordValue(key)) {
 			throw new KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message key', {})
 		}
 
-		if (typeof inviteMessage !== 'object' || inviteMessage === null || Array.isArray(inviteMessage)) {
+		if (!isRecordValue(inviteMessage)) {
 			throw new KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message', {})
 		}
 
@@ -2149,13 +2392,21 @@ export class CommunitiesService implements DomainService {
 		// and stringified verbatim, so a negative, fractional or
 		// exponent-form value (-5, 1.5, 1e21) departed as the wire
 		// attribute. Only a non-negative safe integer is a stamp.
+		// HB-1005 addendum 2: the safe-integer gate carried no
+		// epoch ceiling — 2^53-1 departed verbatim as an
+		// expiration no peer can represent. The stamp takes
+		// the tree's shared 2100 ceiling, like its epoch
+		// siblings.
 		if (
 			inviteExpiration !== undefined &&
-			(typeof inviteExpiration !== 'number' || !Number.isSafeInteger(inviteExpiration) || inviteExpiration < 0)
+			(typeof inviteExpiration !== 'number' ||
+				!Number.isSafeInteger(inviteExpiration) ||
+				inviteExpiration < 0 ||
+				inviteExpiration > MAX_EPOCH_SECONDS)
 		) {
 			throw new KernelError(
 				'service/invalid-request',
-				'communityAcceptInviteV4 inviteExpiration must be a non-negative safe integer when present',
+				'communityAcceptInviteV4 inviteExpiration must be a non-negative safe integer within the epoch ceiling when present',
 				{}
 			)
 		}

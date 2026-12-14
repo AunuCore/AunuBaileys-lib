@@ -33,6 +33,46 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 	}
 }
 
+// HB-1004 addenda 217/234/236: the shape probes themselves
+// throw on a revoked proxy — a value that cannot answer its own
+// shape is simply not that shape, so the caller's structured
+// verdict speaks instead of the raw TypeError.
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 218: typeof answers 'function' for a revoked
+// callable, yet every call throws — a dead port must fail the
+// construction verdict, not the first use.
+const isLiveCallable = (value: unknown): boolean => {
+	try {
+		Object.getPrototypeOf(value as object)
+		return true
+	} catch {
+		return false
+	}
+}
+
 /** The recorded sticker metadata document (D-1100-A), in caller-side shape. */
 export interface StickerExifData {
 	/** Pack identifier, written as "sticker-pack-id". */
@@ -150,7 +190,7 @@ export const readWebpChunks = (webp: Uint8Array): WebpChunk[] => {
 	// boundary — null/undefined used to throw a raw TypeError
 	// reading .length (the guarded reader tryReadWebpChunks was
 	// already protected through isWebPBuffer).
-	if (!(webp instanceof Uint8Array)) {
+	if (!isBytes(webp)) {
 		return invalid('readWebpChunks requires the WebP bytes')
 	}
 
@@ -192,7 +232,7 @@ export const readWebpChunks = (webp: Uint8Array): WebpChunk[] => {
 
 		return chunks
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -283,7 +323,10 @@ const walkWebpHeaders = <T>(webp: Uint8Array, visit: (fourCC: string, data: Uint
 
 const MAX_WEBP_DIMENSION = 16384
 
-const readWebpImageSize = (fourCC: string, data: Uint8Array): { width: number; height: number } | undefined => {
+const readWebpImageSize = (
+	fourCC: string,
+	data: Uint8Array
+): { width: number; height: number; alphaUsed: boolean } | undefined => {
 	if (fourCC === 'VP8L') {
 		if (data.length < 5 || data[0] !== 0x2f) {
 			return undefined
@@ -294,7 +337,10 @@ const readWebpImageSize = (fourCC: string, data: Uint8Array): { width: number; h
 			return undefined
 		}
 
-		return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }
+		// The lossless header's alpha_used bit (bit 28) is
+		// the VP8L alpha evidence the VP8X flag is judged
+		// against (HB-1037 addendum 6).
+		return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1, alphaUsed: ((bits >>> 28) & 0x01) !== 0 }
 	}
 
 	if (fourCC === 'VP8 ') {
@@ -308,7 +354,7 @@ const readWebpImageSize = (fourCC: string, data: Uint8Array): { width: number; h
 			return undefined
 		}
 
-		return { width, height }
+		return { width, height, alphaUsed: false }
 	}
 
 	return undefined
@@ -335,7 +381,7 @@ const readWebpFrame = (data: Uint8Array): WebpFrameInfo | undefined => {
 		return undefined
 	}
 
-	let imageSize: { width: number; height: number } | undefined
+	let imageSize: { width: number; height: number; alphaUsed: boolean } | undefined
 	let imageCount = 0
 	let alphCount = 0
 	let offset = 16
@@ -400,12 +446,16 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 
 	try {
 		let vp8x: { width: number; height: number; flags: number } | undefined
-		let imageSize: { width: number; height: number } | undefined
+		let imageSize: { width: number; height: number; alphaUsed: boolean } | undefined
+		let imageFourCC = ''
 		let imageCount = 0
 		let animCount = 0
 		let exifCount = 0
 		let iccCount = 0
 		let xmpCount = 0
+		let alphCount = 0
+		let chunkIndex = 0
+		let seenAnmf = false
 		const frames: WebpFrameInfo[] = []
 		let offset = 12
 		let examined = 0
@@ -422,6 +472,14 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 
 			const fourCC = fourCCAt(webp, offset)
 			const data = webp.subarray(offset + 8, offset + 8 + size)
+			// HB-1037 addendum 7: chunk position is part of
+			// container coherence — the extended header is
+			// only the extended header as the first chunk.
+			if (fourCC === 'VP8X' && chunkIndex !== 0) {
+				return undefined
+			}
+
+			chunkIndex += 1
 			if (fourCC === 'VP8X') {
 				if (vp8x !== undefined || data.length !== 10 || (data[1] ?? 0) !== 0 || (data[2] ?? 0) !== 0 || (data[3] ?? 0) !== 0) {
 					return undefined
@@ -436,11 +494,20 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 
 				vp8x = { width, height, flags }
 			} else if (fourCC === 'ANIM') {
+				// HB-1037 addendum 7: ANIM carries the loop
+				// count the frames need — an ANIM landing
+				// after the first frame is not the animation
+				// header it claims to be.
+				if (seenAnmf) {
+					return undefined
+				}
+
 				animCount += 1
 				if (data.length !== 6) {
 					return undefined
 				}
 			} else if (fourCC === 'ANMF') {
+				seenAnmf = true
 				const frame = readWebpFrame(data)
 				if (frame === undefined) {
 					return undefined
@@ -453,12 +520,23 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 				iccCount += 1
 			} else if (fourCC === 'XMP ') {
 				xmpCount += 1
+			} else if (fourCC === 'ALPH') {
+				// HB-1037 addendum 6: the top-level alpha chunk
+				// is judged like the metadata chunks — at most
+				// one, and only ahead of the image it describes
+				// (the frame walk already refuses ALPH after
+				// its image).
+				alphCount += 1
+				if (alphCount > 1 || imageCount > 0) {
+					return undefined
+				}
 			} else if (fourCC === 'VP8L' || fourCC === 'VP8 ') {
 				imageCount += 1
 				if (imageCount > 1) {
 					return undefined
 				}
 
+				imageFourCC = fourCC
 				imageSize = readWebpImageSize(fourCC, data)
 				if (imageSize === undefined) {
 					return undefined
@@ -486,7 +564,8 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 				imageSize === undefined ||
 				exifCount > 0 ||
 				iccCount > 0 ||
-				xmpCount > 0
+				xmpCount > 0 ||
+				alphCount > 0
 			) {
 				return undefined
 			}
@@ -514,6 +593,33 @@ const analyzeWebp = (webp: Uint8Array): WebpAnalysis | undefined => {
 			xmpCount > 1
 		) {
 			return undefined
+		}
+
+		// HB-1037 addendum 6: the alpha flag is judged against
+		// its evidence like the metadata flags. A still lossy
+		// image carries alpha only in an ALPH chunk, so flag
+		// and chunk must agree; a lossless image carries alpha
+		// in its own bitstream, so an ALPH chunk beside it is
+		// incoherent and the flag answers to the header's
+		// alpha_used bit. An animated container keeps alpha
+		// inside its frames (judged per frame), so a top-level
+		// ALPH there has no still image to describe; the flag
+		// itself is not judged for animation, where frame
+		// alpha may ride a lossless bitstream this analysis
+		// does not parse for alpha.
+		const alphaFlag = (vp8x.flags & 0x10) !== 0
+		if (animationFlag) {
+			if (alphCount > 0) {
+				return undefined
+			}
+		} else if (imageFourCC === 'VP8 ') {
+			if (alphaFlag !== (alphCount === 1)) {
+				return undefined
+			}
+		} else if (imageFourCC === 'VP8L') {
+			if (alphCount > 0 || imageSize === undefined || alphaFlag !== imageSize.alphaUsed) {
+				return undefined
+			}
 		}
 
 		if (animationFlag) {
@@ -705,7 +811,7 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
 	}
 
 	if (emojisInput !== undefined) {
-		if (!Array.isArray(emojisInput)) {
+		if (!isArrayValue(emojisInput)) {
 			return invalid('sticker EXIF emojis must be an array of strings')
 		}
 
@@ -762,7 +868,7 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
 				emojis.push(emoji)
 			}
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -808,7 +914,7 @@ export const buildStickerExifPayload = (input: unknown): Uint8Array => {
  * needed.
  */
 export const writeWebpExif = (webp: Uint8Array, exif: Uint8Array): Uint8Array => {
-	if (!(webp instanceof Uint8Array) || !isWebPBuffer(webp)) {
+	if (!isBytes(webp) || !isWebPBuffer(webp)) {
 		return invalid('sticker EXIF can only be written into a WebP image')
 	}
 
@@ -817,7 +923,7 @@ export const writeWebpExif = (webp: Uint8Array, exif: Uint8Array): Uint8Array =>
 	// below too small for the real bytes and the chunk
 	// copy threw a raw RangeError. An unmeasurable view
 	// reports -1 and is refused here.
-	if (!(exif instanceof Uint8Array) || intrinsicByteLength(exif) <= 0) {
+	if (!isBytes(exif) || intrinsicByteLength(exif) <= 0) {
 		return invalid('the EXIF chunk data must be a non-empty Uint8Array')
 	}
 
@@ -861,6 +967,14 @@ export const writeWebpExif = (webp: Uint8Array, exif: Uint8Array): Uint8Array =>
 
 		const data = new Uint8Array(10)
 		data[0] = 0x08 // EXIF flag
+		// HB-1037 addendum 6: a synthesised header must carry
+		// the lossless image's own alpha claim — writing the
+		// EXIF flag alone produced a container whose alpha
+		// flag contradicted the VP8L bitstream it wrapped.
+		const lossless = kept.find((chunk) => chunk.fourCC === 'VP8L')
+		if (lossless !== undefined && (readWebpImageSize('VP8L', lossless.data)?.alphaUsed ?? false)) {
+			data[0] = (data[0] ?? 0) | 0x10
+		}
 		writeUIntLE(data, 4, size.width - 1, 3)
 		writeUIntLE(data, 7, size.height - 1, 3)
 		kept.unshift({ fourCC: 'VP8X', data })
@@ -904,7 +1018,7 @@ export const writeStickerExifToWebP = (webp: Uint8Array, data: StickerExifData):
  * without first materialising a copy of it.
  */
 const readWebpExifView = (webp: Uint8Array): Uint8Array | undefined => {
-	if (!(webp instanceof Uint8Array)) {
+	if (!isBytes(webp)) {
 		return undefined
 	}
 
